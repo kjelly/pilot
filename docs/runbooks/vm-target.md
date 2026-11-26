@@ -208,7 +208,7 @@ VM 建在另一台 KVM host 上；Ansible、`pilot verify`、evidence 仍在本�
 ProxyJump 連進遠端 libvirt NAT 內的 guest，不開 DNAT、本機不需要到 NAT 子網的路由。
 設計與完整驗收表見 `docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md`。
 
-**目前有效的事實快照**（2026-11-26，candidate `55359bd`）
+**目前有效的事實快照**（2026-11-26：單機 candidate `55359bd`，topology candidate `c119018`）
 
 | 項目 | 事實 |
 |------|------|
@@ -217,7 +217,7 @@ ProxyJump 連進遠端 libvirt NAT 內的 guest，不開 DNAT、本機不需要�
 | inventory | `pilot vm-target show-inventory --remote <id> --name <n>` 產生；host 是邏輯名稱，`--hosts` 的 alias 是只含這台的 group |
 | vault / 外部 state | 無 |
 | spec ↔ inventory 對齊 | §8 驗收用 `core-infra-provider.md` 的 NTP 列，VM 以 `--hosts ntp` 建立並帶 `-e target_group=ntp`，對齊在 `-e target_group=` override |
-| 證據 | `docs/evidence/vm-target/LATEST.md`（`vm-target test --remote` 的 L1–L6：L4 `changed=3 failed=0`、L5 PASS 3/3、L6 `changed=0`） |
+| 證據 | `docs/evidence/vm-target/LATEST.md`。單機：`docs/evidence/vm-target/remote-vm-target.md`（`vm-target test --remote`：L4 `changed=3 failed=0`、L5 PASS 3/3、L6 `changed=0`，A1–A15）。topology：`docs/evidence/vm-target/remote-vm-target-topology.md`（`topology test --remote --ephemeral` 兩台：L5 PASS 6/6、L6 `changed=0`，B1–B5） |
 
 本機設定（不進 Git，`ssh_host` 填自己的 alias）：
 
@@ -254,6 +254,18 @@ pilot vm-target test --remote lab --name t3 \
     -- -e infra_role=ntp -e target_group=ntp
 # 🎉 ALL TESTS PASSED SUCCESSFULLY!
 pilot vm-target down --remote lab --name t3
+
+# topology（兩台互相 wire；檔案格式與 §3.7 相同，services 只能是 none）
+pilot vm-target topology up --remote lab --topology topo-b.yaml --fresh
+# ✓ wired r2 -> r1 (192.168.122.10)
+# ✓ wired r1 -> r2 (192.168.122.9)
+pilot vm-target topology inventory --remote lab --topology topo-b.yaml --out inv-b.yml
+pilot vm-target topology down --remote lab --topology topo-b.yaml
+pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
+    --playbook playbooks/apply/core-infra-provider-apply.yml \
+    --verify docs/verification/core-infra-provider.md=ntp --verify-timeout 40 \
+    -- -e infra_role=ntp -e target_group=ntp
+# 🎉 ALL TESTS PASSED SUCCESSFULLY!  （結束後兩台都拆掉）
 ```
 
 產生的 inventory 走跳板機並 pin guest host key（`sshdial` 也接受同一份，Go engine 連得到）：
@@ -277,6 +289,8 @@ pilot vm-target down --remote lab --name t3
   但遠端 worker 不會因此停下（`ssh -T` 沒有 tty，sshd 不會送 SIGHUP），`up` 會在遠端自己做完；
   `list` 看得到它，`down` 會等它（同一個 domain lock）再拆掉。
 - 一個 target 只能從建立它的 controller data dir 操作（金鑰在那裡）；換 data dir 會被拒絕。
+- topology：所有 node 共用一個 remote backend，同時進行的請求不超過 `max_parallel`；`--fresh`、`--ephemeral` 只看自己前綴的 target；套用失敗時每台 rollback 後重新 wire。
+- 已知小缺陷：`topology up --remote` 結尾印的 inventory 提示少了 `--remote <id>`，請自行加上。
 
 踩過的坑：
 
@@ -291,7 +305,7 @@ pilot vm-target down --remote lab --name t3
   `isc-dhcp-client`。
 
 不支援（遇到會報錯，不會改走本機）：`run --sandbox`、`test --evidence-controller`、`--services`
-非 `none`、`--vm-dir`、topology 指令（Phase 2）。
+非 `none`（topology 的 `services:`／`service_capabilities` 亦同）、`--vm-dir`。
 
 ---
 
@@ -421,6 +435,7 @@ return——`return nil, err` 不能把 teardown 的對象 null 掉（這個 nil
 
 | 日期 | 版本 | 變更 |
 |------|------|------|
+| 2026-11-26 | v1.5 | §3.8 補上 topology（`topology up/inventory/test --remote`），證據 `docs/evidence/vm-target/remote-vm-target-topology.md` |
 | 2026-11-26 | v1.4 | 新增 §3.8：`--remote` 把 VM 建在遠端 KVM host（SSH worker + ProxyJump），實跑證據見 `docs/evidence/vm-target/LATEST.md`；同一輪實跑修了 libvirt 接管 base image 後 `up` 失敗的兩個問題 |
 | 2026-10-01 | v1.3 | §5.4：`--hosts` alias 改成 group、每台 VM 自己的 SSH ControlPath、`up`/`down` 刪除 fact cache 舊紀錄（`docs/evidence/vm-target/2026-10-01-198fb03.md`） |
 | 2026-06-30 | v1.0 | 初版：QEMU/KVM vm-target（up/down/list/show-inventory/run/verify/exec/snapshot/rollback），cloud-init NoCloud + qcow2 overlay + 權威 IP；修 virtio-seed / undefine-snapshots-metadata / up-cleanup 三個坑 |

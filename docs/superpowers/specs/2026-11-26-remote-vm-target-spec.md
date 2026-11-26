@@ -486,5 +486,6 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | 日期 | 變更 |
 |---|---|
 | 2026-11-26 | 初版計畫（26–43 人日，PR 0–8）。 |
+| 2026-11-26 | Phase 2（W10）完成：實跑紀錄 `docs/evidence/vm-target/remote-vm-target-topology.md`（candidate `c119018`，B1–B5 全過）；已知小缺陷：`topology up --remote` 的 inventory 提示少了 `--remote`。 |
 | 2026-11-26 | Phase 1（W1–W9）完成：實跑紀錄 `docs/evidence/vm-target/remote-vm-target.md`（candidate `55359bd`，A1–A15 全過）；驗收中發現並修正的問題記在該紀錄。 |
 | 2026-11-26 | 自 `docs/tmp/` 移入 `docs/superpowers/specs/`。改寫成可實作規格：納入使用者的三項決策（D1–D3）與驗收主機的事實；以一次 SSH 一個 request 取代 framing／handshake；以 CLI 端小介面加 `Target.Conn` 取代 `Backend` 大介面；移除 `workflow test`、Go-native remote 驗收、session registry、pinned controller 路由、KVM CI；新增 W1–W3 三個獨立修正。 |
