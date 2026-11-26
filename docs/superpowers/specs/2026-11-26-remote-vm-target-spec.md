@@ -274,7 +274,7 @@ Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(
 - `extra_authorized_keys` 的每一項在 Worker 端驗證：單行、`ssh-ed25519`／`ssh-rsa`／`ecdsa-sha2-*` 開頭、第二欄是合法 base64、沒有控制字元、不以 option（`command=`、`from=` 等）開頭、長度上限 8 KiB；去除重複。任何一項不符就 `invalid_request`，不建 VM。
 - `Options` 新增 `ExtraAuthorizedKeys []string`；`buildSeed` 把它們接在既有那把公鑰之後。欄位為空時產生的 user-data 與現在逐 byte 相同（golden test）。
 - `Manager.Up` 在 SSH 可用後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證為 ed25519 後存進 state 的 `Target.HostKey`（本機 target 讀不到只記 warning，`Up` 照常成功）。所有 snapshot 都在第一次開機之後建立，所以 rollback／reset 不會改變 host key。
-- Worker 回應 `up`、`get`、`rollback`、`reset` 時，running 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時該操作失敗，不回傳沒有 host key 的 running target。停止的 target 不讀。
+- Worker 回應 `up`、`get`、`rollback`、`reset` 時，running 且已有 IP 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時該操作失敗，不回傳連得到卻沒有 host key 的 target。停止的、或還沒有 IP 的 target（連線中斷而仍在遠端進行的 `up`）不讀，照原樣回傳，`down` 才找得到它。
 - session 目錄的路徑必須符合 `sshdial` 的 `optionValueRe`（`^[A-Za-z0-9._,:@/+=-]+$`）；本機 data dir 路徑含其他字元時 `up` 直接報錯並說明原因。
 
 ### 5.4 `Target.Conn` 與 inventory

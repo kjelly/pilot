@@ -112,6 +112,10 @@ func fakeTarget(name string) *vmtarget.Target {
 		t.HostKey = "" // and the guest's file cannot be read
 	case "stopped":
 		t.Status, t.HostKey = vmtarget.StatusStopped, ""
+	case "booting":
+		// The domain runs but its Up has not got an IP yet (state seen on
+		// the acceptance host after an up's connection was cut).
+		t.IP, t.HostKey = "", ""
 	}
 	return t
 }

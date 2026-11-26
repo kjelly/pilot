@@ -204,6 +204,11 @@ func TestServeAnswersRunningTargetsWithAHostKey(t *testing.T) {
 		t.Fatalf("stopped target: %+v, calls %q", r, m.calls)
 	}
 	m = &fakeManager{}
+	r = serve(t, m, `{"v":1,"op":"get","name":"booting"}`)
+	if !r.OK || r.Target.HostKey != "" || len(m.calls) != 1 {
+		t.Fatalf("a running target without an IP: %+v %+v, calls %q", r, r.Error, m.calls)
+	}
+	m = &fakeManager{}
 	r = serve(t, m, `{"v":1,"op":"get","name":"tester-dns"}`)
 	if !r.OK || len(m.calls) != 1 {
 		t.Fatalf("a recorded host key is not read again: calls %q", m.calls)

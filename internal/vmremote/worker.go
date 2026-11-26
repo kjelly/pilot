@@ -200,9 +200,12 @@ func handle(ctx context.Context, in io.Reader, m Manager) Response {
 
 // ensureHostKey fills in the host key of a running target that has none
 // recorded (Up could not read it, or the target predates host keys): the
-// controller pins it, so a running target is never answered without one.
+// controller pins it, so a target it can connect to is never answered
+// without one. A target without an IP yet (an Up still in progress, whose
+// connection was cut) has nothing to connect to and is answered as it is,
+// so down can find it.
 func ensureHostKey(ctx context.Context, m Manager, t *vmtarget.Target) error {
-	if t.Status != vmtarget.StatusRunning || t.HostKey != "" {
+	if t.Status != vmtarget.StatusRunning || t.HostKey != "" || t.IP == "" {
 		return nil
 	}
 	res, err := m.ExecStdin(ctx, t.Name, vmtarget.HostKeyCommand, nil)
