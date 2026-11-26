@@ -1,0 +1,255 @@
+package vmremote
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kjelly/pilot/internal/config"
+	"github.com/kjelly/pilot/internal/vmtarget"
+)
+
+// The tests run the real Client against a fake ssh (a shell script that
+// runs the remote command locally, the way a remote login shell would) and
+// this test binary as the uploaded worker: TestMain turns it into a worker
+// when VMREMOTE_TEST_WORKER names a mode.
+func TestMain(m *testing.M) {
+	if mode := os.Getenv("VMREMOTE_TEST_WORKER"); mode != "" {
+		os.Exit(fakeWorkerMain(mode, os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// fakeWorkerMain is the uploaded binary in a test: `version` is the probe
+// EnsureWorker runs after an upload, `vm-target worker ...` serves one
+// request in the given mode.
+func fakeWorkerMain(mode string, args []string) int {
+	if len(args) > 0 && args[0] == "version" {
+		if mode == "broken-binary" {
+			fmt.Fprintln(os.Stderr, "cannot execute binary file: Exec format error")
+			return 126
+		}
+		fmt.Println("pilot test-worker")
+		return 0
+	}
+	if len(args) < 2 || args[0] != "vm-target" || args[1] != "worker" {
+		fmt.Fprintf(os.Stderr, "fake worker: unexpected args %q\n", args)
+		return 2
+	}
+	switch mode {
+	case "stray-stdout":
+		fmt.Println("▶ downloading official cloud image for ubuntu-24.04...")
+	case "crash":
+		fmt.Print(`{"v":1,"ok":`)
+		return 3
+	case "no-response":
+		return 0
+	case "bad-version":
+		fmt.Println(`{"v":2,"ok":true,"error":null}`)
+		return 0
+	case "hang":
+		if f := os.Getenv("VMREMOTE_TEST_PIDFILE"); f != "" {
+			_ = os.WriteFile(f, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		}
+		time.Sleep(time.Hour)
+		return 0
+	}
+	fmt.Fprintln(os.Stderr, "fake worker: serving")
+	if err := Serve(context.Background(), os.Stdin, os.Stdout, &fakeManager{log: os.Getenv("VMREMOTE_TEST_LOG"), stdinFile: os.Getenv("VMREMOTE_TEST_STDIN")}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// fakeManager records each call (one line per call to log, when set) and
+// answers with canned targets. "missing" is a name it has no target for.
+type fakeManager struct {
+	log       string
+	stdinFile string
+	calls     []string
+}
+
+func (f *fakeManager) record(format string, a ...any) {
+	line := fmt.Sprintf(format, a...)
+	f.calls = append(f.calls, line)
+	if f.log == "" {
+		return
+	}
+	file, err := os.OpenFile(f.log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err == nil {
+		fmt.Fprintln(file, line)
+		_ = file.Close()
+	}
+}
+
+func fakeTarget(name string) *vmtarget.Target {
+	return &vmtarget.Target{Name: name, Status: vmtarget.StatusRunning, IP: "192.168.122.101", SSHUser: "root", SSHPort: 22,
+		Network: "default", KeyPath: "/remote/vms/" + name + "/id_ed25519", Hosts: []string{"dns"}}
+}
+
+func notFound(name string) error { return fmt.Errorf("lookup %q: %w", name, vmtarget.ErrNotFound) }
+
+func (f *fakeManager) Up(_ context.Context, o vmtarget.Options) (*vmtarget.Target, error) {
+	b, _ := json.Marshal(o)
+	f.record("up %s %s", o.Name, b)
+	return fakeTarget(o.Name), nil
+}
+
+func (f *fakeManager) Get(_ context.Context, name string) (*vmtarget.Target, error) {
+	f.record("get %s", name)
+	if name == "missing" {
+		return nil, notFound(name)
+	}
+	return fakeTarget(name), nil
+}
+
+func (f *fakeManager) List(context.Context) ([]vmtarget.Target, error) {
+	f.record("list")
+	return []vmtarget.Target{*fakeTarget("alice-a"), *fakeTarget("bob-b")}, nil
+}
+
+func (f *fakeManager) Down(_ context.Context, name string) error {
+	f.record("down %s", name)
+	return nil
+}
+
+func (f *fakeManager) ExecStdin(_ context.Context, name string, argv []string, stdin io.Reader) (*vmtarget.CommandResult, error) {
+	f.record("exec %s %q stdin=%t", name, argv, stdin != nil)
+	if stdin != nil && f.stdinFile != "" {
+		data, _ := io.ReadAll(stdin)
+		_ = os.WriteFile(f.stdinFile, data, 0o600)
+	}
+	if name == "missing" {
+		return nil, notFound(name)
+	}
+	if len(argv) > 0 && argv[0] == "fail-call" {
+		return nil, fmt.Errorf("ssh to the guest failed")
+	}
+	return &vmtarget.CommandResult{Stdout: "out:" + strings.Join(argv, " "), Stderr: "err-line", ExitCode: 7}, nil
+}
+
+func (f *fakeManager) Snapshot(_ context.Context, name, tag string) error {
+	f.record("snapshot %s %s", name, tag)
+	return nil
+}
+
+func (f *fakeManager) Rollback(_ context.Context, name, tag string) error {
+	f.record("rollback %s %s", name, tag)
+	if name == "missing" {
+		return notFound(name)
+	}
+	return nil
+}
+
+func (f *fakeManager) Reset(_ context.Context, name string) error {
+	f.record("reset %s", name)
+	return nil
+}
+
+func (f *fakeManager) ResizeDisk(_ context.Context, name string, gb int) error {
+	f.record("resize_disk %s %d", name, gb)
+	return nil
+}
+
+// fakeSSH is an ssh that runs the remote command on this host: it records
+// its options and the host to $FAKE_SSH_LOG, then runs the command string
+// with /bin/sh -c as a remote login shell would. FAKE_SSH_FAIL makes it
+// fail as a real ssh does for an unknown host (captured: exit 255).
+const fakeSSH = `#!/bin/sh
+log="${FAKE_SSH_LOG:-/dev/null}"
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do printf '%s\n' "arg $1" >> "$log"; shift; done
+shift
+printf '%s\n' "cmd $*" >> "$log"
+if [ -n "$FAKE_SSH_FAIL" ]; then
+  echo "ssh: Could not resolve hostname kvm-lab: Name or service not known" >&2
+  exit 255
+fi
+exec /bin/sh -c "$*"
+`
+
+// remoteEnv is one fake remote host: a data dir on this host, a fake ssh
+// and the worker mode the uploaded binary runs in.
+type remoteEnv struct {
+	dir, sshLog, workerLog, stdinFile string
+	client                            *Client
+	stderr                            *lockedBuffer
+}
+
+func newRemoteEnv(t *testing.T, mode string) *remoteEnv {
+	t.Helper()
+	root := t.TempDir()
+	e := &remoteEnv{
+		dir:       filepath.Join(root, "remote-data"),
+		sshLog:    filepath.Join(root, "ssh.log"),
+		workerLog: filepath.Join(root, "worker.log"),
+		stdinFile: filepath.Join(root, "stdin"),
+		stderr:    &lockedBuffer{},
+	}
+	ssh := filepath.Join(root, "ssh")
+	if err := os.WriteFile(ssh, []byte(fakeSSH), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_SSH_LOG", e.sshLog)
+	t.Setenv("VMREMOTE_TEST_WORKER", mode)
+	t.Setenv("VMREMOTE_TEST_LOG", e.workerLog)
+	t.Setenv("VMREMOTE_TEST_STDIN", e.stdinFile)
+	e.client = &Client{
+		Remote: remoteConfig(e.dir),
+		SSH:    ssh,
+		Stderr: e.stderr,
+	}
+	return e
+}
+
+// lines returns the lines of a log file.
+func lines(t *testing.T, path string) []string {
+	t.Helper()
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		out = append(out, sc.Text())
+	}
+	return out
+}
+
+// lockedBuffer collects the client's stderr; ssh's stderr is copied in by
+// exec's goroutine.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (w *lockedBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *lockedBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+func remoteConfig(dir string) config.ResolvedRemote {
+	return config.ResolvedRemote{ID: "lab", SSHHost: "kvm-lab", RemoteDataDir: dir, VMDir: "/srv/vms",
+		NamePrefix: "tester", MaxParallel: 2, RequestTimeout: 30 * time.Second}
+}

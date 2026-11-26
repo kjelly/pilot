@@ -200,3 +200,54 @@ func TestExtractRemoteFlag(t *testing.T) {
 		}
 	}
 }
+
+// runWorker runs `vm-target worker` with request on stdin and returns its
+// stdout and stderr separately.
+func runWorker(t *testing.T, request string, args ...string) (string, string, error) {
+	t.Helper()
+	savedState, savedVM := vtWorkerStateDir, vtWorkerVMDir
+	t.Cleanup(func() { vtWorkerStateDir, vtWorkerVMDir = savedState, savedVM })
+	vtWorkerStateDir, vtWorkerVMDir = "", ""
+	var stdout, stderr bytes.Buffer
+	rootCmd.SetArgs(append([]string{"vm-target", "worker"}, args...))
+	rootCmd.SetIn(strings.NewReader(request))
+	rootCmd.SetOut(&stdout)
+	rootCmd.SetErr(&stderr)
+	t.Cleanup(func() { rootCmd.SetArgs(nil); rootCmd.SetIn(nil); rootCmd.SetOut(nil); rootCmd.SetErr(nil) })
+	err := rootCmd.Execute()
+	return stdout.String(), stderr.String(), err
+}
+
+// TestVMTargetWorkerAnswersOnStdout: the worker command serves one request
+// with exactly one JSON line on stdout, from its own state dir and never
+// from the remote user's config (a default_remote there must not matter).
+func TestVMTargetWorkerAnswersOnStdout(t *testing.T) {
+	resetVtRemote(t)
+	remoteTestConfig(t, "lab")
+	state := t.TempDir()
+	stdout, _, err := runWorker(t, `{"v":1,"op":"list"}`, "--state-dir", state, "--vm-dir", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stdout != "{\"v\":1,\"ok\":true,\"error\":null}\n" {
+		t.Fatalf("stdout = %q, want one empty-list response", stdout)
+	}
+
+	stdout, _, err = runWorker(t, `{"v":1,"op":"shell","name":"x"}`, "--state-dir", state, "--vm-dir", t.TempDir())
+	if err != nil || !strings.Contains(stdout, `"kind":"invalid_request"`) || strings.Count(stdout, "\n") != 1 {
+		t.Fatalf("unknown op: %q, %v", stdout, err)
+	}
+
+	stdout, _, err = runWorker(t, `{"v":1,"op":"list"}`, "--state-dir", "relative", "--vm-dir", "/x")
+	if err != nil || !strings.Contains(stdout, `"kind":"failed"`) || !strings.Contains(stdout, "must be absolute paths") {
+		t.Fatalf("relative state dir: %q, %v", stdout, err)
+	}
+}
+
+// TestVMTargetWorkerIsHidden: the worker is run by pilot over ssh, not by
+// hand, so it is not listed in the help.
+func TestVMTargetWorkerIsHidden(t *testing.T) {
+	if !vtWorkerCmd.Hidden {
+		t.Fatal("vm-target worker must be hidden")
+	}
+}

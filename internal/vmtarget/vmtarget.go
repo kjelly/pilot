@@ -271,6 +271,26 @@ func (m *Manager) load() (*state, error) {
 
 // ---- external command seams -----------------------------------------------
 
+// ErrNotFound matches (errors.Is) the error of an operation on a name that
+// has no target in state. A remote vm-target worker reports it as its own
+// kind, so the controller can tell "no such VM" from a failure.
+var ErrNotFound = errors.New("vmtarget: no such target")
+
+// notFoundError keeps the message these errors always had and matches
+// ErrNotFound.
+type notFoundError struct{ name, suffix string }
+
+func (e *notFoundError) Error() string {
+	return fmt.Sprintf("vmtarget: no target named %q%s", e.name, e.suffix)
+}
+
+func (e *notFoundError) Is(target error) bool { return target == ErrNotFound }
+
+// CommandResult is the outcome of a command run in the guest (Exec,
+// ExecStdin): its output and exit code. A non-zero ExitCode is the guest
+// command's own failure, not an error of the call.
+type CommandResult = cmdResult
+
 type cmdResult struct {
 	Stdout   string
 	Stderr   string
@@ -1214,7 +1234,7 @@ func (m *Manager) Get(ctx context.Context, name string) (*Target, error) {
 			return &live, nil
 		}
 	}
-	return nil, fmt.Errorf("vmtarget: no target named %q", name)
+	return nil, &notFoundError{name: name}
 }
 
 func (m *Manager) List(ctx context.Context) ([]Target, error) {
@@ -1407,7 +1427,7 @@ func (m *Manager) ResizeDisk(ctx context.Context, name string, newGB int) error 
 		}
 	}
 	if idx < 0 {
-		return fmt.Errorf("vmtarget: no target named %q in state", name)
+		return &notFoundError{name: name, suffix: " in state"}
 	}
 	t := &s.Targets[idx]
 

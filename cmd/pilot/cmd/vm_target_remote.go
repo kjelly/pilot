@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/kjelly/pilot/internal/config"
+	"github.com/kjelly/pilot/internal/vmremote"
+	"github.com/kjelly/pilot/internal/vmtarget"
 )
 
 // optionalString is a string flag that records whether it was given, so an
@@ -89,4 +93,48 @@ func vtSelectedRemote() (*config.ResolvedRemote, error) {
 // it cannot run against yet.
 func errRemoteNotSupported(r *config.ResolvedRemote) error {
 	return fmt.Errorf("vm-target: remote %q is configured, but remote vm-targets are not supported by this pilot yet", r.ID)
+}
+
+// ---- worker (remote side) -------------------------------------------------
+
+var (
+	vtWorkerStateDir string
+	vtWorkerVMDir    string
+)
+
+// vtWorkerCmd is the remote end of `--remote`: the controller runs it over
+// ssh for each request, with one JSON request on stdin and one JSON
+// response on stdout (spec §4.4). It is not meant to be run by hand.
+var vtWorkerCmd = &cobra.Command{
+	Use:    "worker",
+	Short:  "Serve one remote vm-target request on stdin (run by pilot over ssh)",
+	Hidden: true,
+	Args:   cobra.NoArgs,
+	RunE:   runVtWorker,
+}
+
+func init() {
+	vmTargetCmd.AddCommand(vtWorkerCmd)
+	vtWorkerCmd.Flags().StringVar(&vtWorkerStateDir, "state-dir", "", "directory of the worker's vm-targets.json")
+	vtWorkerCmd.Flags().StringVar(&vtWorkerVMDir, "vm-dir", "", "directory of the overlays and seed ISOs")
+}
+
+func runVtWorker(cmd *cobra.Command, _ []string) error {
+	out := cmd.OutOrStdout()
+	if !config.ValidRemotePath(vtWorkerStateDir) || !config.ValidRemotePath(vtWorkerVMDir) {
+		return vmremote.Fail(out, fmt.Errorf("worker: --state-dir %q and --vm-dir %q must be absolute paths", vtWorkerStateDir, vtWorkerVMDir))
+	}
+	var m *vmtarget.Manager
+	var err error
+	if s := vtManagerHostSeams; s != nil {
+		m, err = vmtarget.NewManagerWithHostSeams(vtWorkerStateDir, vtWorkerVMDir, *s)
+	} else {
+		m, err = vmtarget.NewManager(vtWorkerStateDir, vtWorkerVMDir)
+	}
+	if err != nil {
+		return vmremote.Fail(out, fmt.Errorf("worker: %w", err))
+	}
+	// Stdout carries only the response.
+	m.SetProgress(cmd.ErrOrStderr())
+	return vmremote.Serve(cmd.Context(), cmd.InOrStdin(), out, m)
 }

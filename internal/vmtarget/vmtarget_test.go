@@ -1259,3 +1259,27 @@ func TestUp_GrantsQEMUOverlayAccessBeforeStart(t *testing.T) {
 		t.Errorf("ACL path = %q, want %q", got, want)
 	}
 }
+
+// TestErrNotFound: an operation on a name with no target matches
+// ErrNotFound and keeps its message; other failures do not match it.
+func TestErrNotFound(t *testing.T) {
+	m, _ := newTestManager(t, happyVirsh)
+	ctx := context.Background()
+	for name, err := range map[string]error{
+		"get":         func() error { _, err := m.Get(ctx, "nope"); return err }(),
+		"exec":        func() error { _, err := m.Exec(ctx, "nope", []string{"true"}); return err }(),
+		"snapshot":    m.Snapshot(ctx, "nope", "t"),
+		"rollback":    m.Rollback(ctx, "nope", "t"),
+		"resize-disk": m.ResizeDisk(ctx, "nope", 50),
+	} {
+		if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), `no target named "nope"`) {
+			t.Errorf("%s: %v, want ErrNotFound with the name", name, err)
+		}
+	}
+	if _, err := m.Get(ctx, ""); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("a missing name is not a missing target: %v", err)
+	}
+	if err := m.Down(ctx, "nope"); err != nil {
+		t.Errorf("Down of an unknown name stays idempotent: %v", err)
+	}
+}
