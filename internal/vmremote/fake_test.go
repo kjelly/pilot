@@ -72,7 +72,7 @@ func fakeWorkerMain(mode string, args []string) int {
 }
 
 // fakeManager records each call (one line per call to log, when set) and
-// answers with canned targets. "missing" is a name it has no target for.
+// answers with canned targets. A name ending in "missing" has no target.
 type fakeManager struct {
 	log       string
 	stdinFile string
@@ -124,7 +124,7 @@ func (f *fakeManager) Up(_ context.Context, o vmtarget.Options) (*vmtarget.Targe
 
 func (f *fakeManager) Get(_ context.Context, name string) (*vmtarget.Target, error) {
 	f.record("get %s", name)
-	if name == "missing" {
+	if strings.HasSuffix(name, "missing") {
 		return nil, notFound(name)
 	}
 	return fakeTarget(name), nil
@@ -146,7 +146,7 @@ func (f *fakeManager) ExecStdin(_ context.Context, name string, argv []string, s
 		data, _ := io.ReadAll(stdin)
 		_ = os.WriteFile(f.stdinFile, data, 0o600)
 	}
-	if name == "missing" {
+	if strings.HasSuffix(name, "missing") {
 		return nil, notFound(name)
 	}
 	if strings.Join(argv, " ") == strings.Join(vmtarget.HostKeyCommand, " ") {
@@ -155,7 +155,7 @@ func (f *fakeManager) ExecStdin(_ context.Context, name string, argv []string, s
 		}
 		return &vmtarget.CommandResult{Stdout: guestHostKeyFile}, nil
 	}
-	if name == "uuid-changed" {
+	if strings.HasSuffix(name, "uuid-changed") {
 		return nil, fmt.Errorf("exec: %w", vmtarget.ErrUUIDMismatch)
 	}
 	if len(argv) > 0 && argv[0] == "fail-call" {
@@ -171,7 +171,7 @@ func (f *fakeManager) Snapshot(_ context.Context, name, tag string) error {
 
 func (f *fakeManager) Rollback(_ context.Context, name, tag string) error {
 	f.record("rollback %s %s", name, tag)
-	if name == "missing" {
+	if strings.HasSuffix(name, "missing") {
 		return notFound(name)
 	}
 	return nil

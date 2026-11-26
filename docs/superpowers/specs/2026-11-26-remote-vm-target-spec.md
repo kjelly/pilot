@@ -200,7 +200,7 @@ Controller 對結果的分類（每一種都有測試）：
 |---|---|
 | ssh 結束碼 255，或沒有收到完整的 JSON | 傳輸失敗。`up`、`down`、`rollback`、`reset`、`resize_disk`、`snapshot` 的訊息要說「結果未知，請用 `list --remote` 確認」；不自動重試 |
 | 收到 JSON，`ok: false` | 操作失敗，顯示 `error.kind` 與 `message` |
-| `exec` 的 `ok: true`、`exit_code` 非 0 | guest 指令失敗；`vm-target exec` 以該結束碼結束 |
+| `exec` 的 `ok: true`、`exit_code` 非 0 | 這是 guest 指令的結果，不是錯誤：結束碼原樣交給呼叫者（wire、clock recovery 讀它）。`vm-target exec` 與本機一致，不因 guest 指令的非 0 結束碼而失敗 |
 | 超過 `request_timeout` | 逾時；終止 ssh 子行程（含其 process group），訊息同傳輸失敗 |
 
 ### 4.5 Worker binary 上傳
@@ -436,12 +436,12 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | A4 | `vm-target ssh --remote <id> --name t1 -- hostname` | 結束碼 0，印出 guest 的 hostname |
 | A5 | `vm-target show-inventory --remote <id> --name t1` 的輸出存檔後 `ansible all -i <檔> -m ping` | `pong`，結束碼 0 |
 | A6 | 同一份 inventory 交給 `sshdial.TargetFromHostVars` 再開 tunnel（live test） | 連到同一台 guest（比對 `/etc/machine-id`） |
-| A7 | `vm-target exec --remote <id> --name t1 -- sh -c 'exit 7'` | 結束碼 7 |
+| A7 | `vm-target exec --remote <id> --name t1 -- sh -c 'echo out; echo err >&2; exit 7'` | stdout `out`、stderr `err`，結束碼 0（與本機 `exec` 一致）；結束碼 7 送達 controller 由 `vmremote` 的測試鎖住 |
 | A8 | `snapshot --tag s1` → 在 guest 建一個檔案 → `rollback --tag s1` → 檢查檔案 | 檔案不存在；之後 A4、A5 仍通過 |
 | A9 | 把 session 目錄的 `known_hosts` 換成另一把合法但不相符的 key 後跑 A4 | 連線被拒絕，結束碼非 0；沒有退回不檢查 host key |
 | A10 | 在遠端 `virsh undefine`＋重新定義一個同名但不同 UUID 的 domain（或直接改 state 檔的 `domain_uuid`）後跑 `vm-target exec` 與 `down` | 兩者都回 `uuid_mismatch`，domain 沒有被動到 |
 | A11 | 預先在本機 fact cache 放入 `t1` 的假 facts → `rollback` | 該 cache 項目被移除 |
-| A12 | `vm-target down --remote <id> --name t1`，再跑一次 | 兩次都結束碼 0；遠端沒有該 domain、overlay、seed、DHCP reservation；本機 session 目錄與 ControlPath 目錄已刪除 |
+| A12 | `vm-target down --remote <id> --name t1`，再跑一次 | 第一次結束碼 0：遠端沒有該 domain、overlay、seed、DHCP reservation，本機 session 目錄與 ControlPath 目錄已刪除。第二次與本機一致，回報沒有這個 target（CLI 的打錯名字檢查；`Backend.Down` 本身對 not_found 冪等） |
 | A13 | `vm-target test --remote <id> --name t2 --playbook <playbook> --spec <spec> --evidence-record <record>`（選一組能對空白 Ubuntu 跑完整 L1–L6 的 playbook 與 spec；實作時從 repo 既有的 vm-target 實跑紀錄挑） | L1–L6 全過；record 含 §5.7 的欄位，redaction 掃描 0 筆 |
 
 另外兩個故障案例：

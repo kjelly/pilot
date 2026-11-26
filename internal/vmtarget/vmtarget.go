@@ -130,6 +130,58 @@ type Target struct {
 	HostKey   string    `json:"host_key,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	StartedAt time.Time `json:"started_at"`
+
+	// Conn, when set, replaces the local connection settings everywhere a
+	// target turns into ssh arguments or an inventory entry (SSHBaseArgs,
+	// ControlDir, RenderInventory): a remote vm-target's guest is reached
+	// through a jump host with a pinned host key. It is never persisted.
+	Conn *ConnProfile `json:"-"`
+}
+
+// ConnProfile is how this host reaches a remote vm-target's guest
+// (docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md §5.4):
+// through the KVM host as a ProxyJump, with the controller's own key
+// (Target.KeyPath) only, and a host key pinned under an alias that does
+// not depend on the guest IP.
+type ConnProfile struct {
+	// ProxyJump is the ~/.ssh/config alias of the KVM host.
+	ProxyJump string
+	// KnownHostsFile holds only the pinned guest host key.
+	KnownHostsFile string
+	// HostKeyAlias is the name the host key is pinned under.
+	HostKeyAlias string
+	// ControlKey identifies the guest for its ControlMaster directory:
+	// the remote and the remote domain name, since two remote hosts can
+	// hand out the same guest IP and a local name.
+	ControlKey string
+}
+
+// commonArgs are the ssh options of the profile, in the order the
+// inventory and SSHBaseArgs write them.
+func (c *ConnProfile) commonArgs() []string {
+	return []string{
+		"-o", "ProxyJump=" + c.ProxyJump,
+		"-o", "IdentitiesOnly=yes",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UserKnownHostsFile=" + c.KnownHostsFile,
+		"-o", "HostKeyAlias=" + c.HostKeyAlias,
+	}
+}
+
+// CheckConn reports a target this host cannot connect to as its profile
+// says: the controller key or the pinned known_hosts is missing (the
+// target was created from another controller data dir, or its host key
+// was never pinned). A target without a profile is always fine.
+func (t *Target) CheckConn() error {
+	if t.Conn == nil {
+		return nil
+	}
+	for what, path := range map[string]string{"controller key": t.KeyPath, "pinned known_hosts": t.Conn.KnownHostsFile} {
+		if _, err := os.Stat(path); err != nil {
+			return fmt.Errorf("vmtarget: cannot connect to %q: its %s %s is missing (a remote target is reachable only from the controller data dir that created it): %w", t.Name, what, path, err)
+		}
+	}
+	return nil
 }
 
 // Options bundles user-facing knobs for Up.
@@ -475,6 +527,15 @@ func shellQuoteArg(s string) string {
 // targets (mirrors the docker-target stance of not caring about
 // target hardening).
 func SSHBaseArgs(t *Target) []string {
+	if t.Conn != nil {
+		args := append([]string{"-i", t.KeyPath}, t.Conn.commonArgs()...)
+		return append(args,
+			"-o", "ConnectTimeout=20",
+			"-o", "BatchMode=yes",
+			"-p", fmt.Sprintf("%d", t.SSHPort),
+			fmt.Sprintf("%s@%s", t.SSHUser, t.IP),
+		)
+	}
 	return []string{
 		"-i", t.KeyPath,
 		"-o", "StrictHostKeyChecking=no",
@@ -1555,6 +1616,9 @@ func (t *Target) RenderInventory() (string, error) {
 // name a new directory, so it never reaches a master left over from the
 // VM it replaced; teardown removes the directory.
 func (t *Target) ControlDir() string {
+	if t.Conn != nil {
+		return sshcontrol.Dir("vmr", t.Conn.ControlKey+"\x00"+t.CreatedAt.UTC().Format(time.RFC3339Nano))
+	}
 	return sshcontrol.Dir("vmt", t.Name+"\x00"+t.CreatedAt.UTC().Format(time.RFC3339Nano))
 }
 
@@ -1572,6 +1636,9 @@ func (t *Target) inventoryNames() []string {
 // ansible.cfg's ssh_args (shared by every target and session). A host
 // variable also outranks ANSIBLE_SSH_ARGS and ansible.cfg.
 func writeSSHHost(sb *strings.Builder, key string, t *Target) error {
+	if err := t.CheckConn(); err != nil {
+		return err
+	}
 	dir := t.ControlDir()
 	if err := sshcontrol.Ensure(dir); err != nil {
 		return fmt.Errorf("vmtarget: %w", err)
@@ -1583,7 +1650,13 @@ func writeSSHHost(sb *strings.Builder, key string, t *Target) error {
 	fmt.Fprintf(sb, "      ansible_port: %d\n", t.SSHPort)
 	fmt.Fprintf(sb, "      ansible_ssh_private_key_file: %s\n", t.KeyPath)
 	fmt.Fprintf(sb, "      ansible_ssh_args: -o ControlMaster=auto -o ControlPath=%s -o ControlPersist=60s\n", strconv.Quote(sshcontrol.ControlPath(dir)))
-	fmt.Fprintf(sb, "      ansible_ssh_common_args: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null\n")
+	if t.Conn != nil {
+		// sshdial (the Go engine, the identity lock) reads the same
+		// entry: every option here is one its allowlist takes.
+		fmt.Fprintf(sb, "      ansible_ssh_common_args: %s\n", strings.Join(t.Conn.commonArgs(), " "))
+	} else {
+		fmt.Fprintf(sb, "      ansible_ssh_common_args: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null\n")
+	}
 	// Pipelining collapses each task to a single SSH round-trip
 	// (no per-task sftp of the module) — a large win on the many
 	// small tasks in a hardening playbook. Cloud images have no

@@ -119,6 +119,9 @@ func resolveVMDir() string {
 // the real command can run against shim binaries on a host without libvirt.
 var vtManagerHostSeams *vmtarget.HostSeams
 
+// vtNewManager is this host's Manager for the commands that do not support
+// remote vm-targets yet (topology); a selected remote is refused, never run
+// here.
 func vtNewManager() (*vmtarget.Manager, error) {
 	// A command meant for a remote host must never fall back to this one.
 	if r, err := vtSelectedRemote(); err != nil {
@@ -126,6 +129,11 @@ func vtNewManager() (*vmtarget.Manager, error) {
 	} else if r != nil {
 		return nil, errRemoteNotSupported(r)
 	}
+	return vtNewLocalManager()
+}
+
+// vtNewLocalManager is this host's Manager.
+func vtNewLocalManager() (*vmtarget.Manager, error) {
 	stateDir, vmDir := resolveStateDir(vmTargetStateFiles...), resolveVMDir()
 	if s := vtManagerHostSeams; s != nil {
 		return vmtarget.NewManagerWithHostSeams(stateDir, vmDir, *s)
@@ -174,9 +182,12 @@ func runVtUp(cmd *cobra.Command, args []string) error {
 	if vtBaseImage == "" {
 		vtBaseImage = "ubuntu-24.04"
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
+	}
+	if rb := vtRemoteBackend(m); rb != nil && (vtServices != "none" || cmd.Flags().Changed("service-capabilities")) {
+		return fmt.Errorf("vm-target: remote %q does not support host services (--services none only)", rb.Client.Remote.ID)
 	}
 	var required services.Requirements
 	if cmd.Flags().Changed("service-capabilities") {
@@ -218,7 +229,7 @@ func runVtUp(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(out, "  base_image: %s\n", tgt.BaseImage)
 	fmt.Fprintf(out, "  vcpus/mem : %d / %d MiB\n", tgt.VCPUs, tgt.MemoryMB)
 	fmt.Fprintf(out, "  disk      : %d GiB\n", tgt.DiskGB)
-	fmt.Fprintf(out, "  inventory : `pilot vm-target show-inventory --name %s`\n", tgt.Name)
+	fmt.Fprintf(out, "  inventory : `pilot vm-target show-inventory%s --name %s`\n", vtRemoteFlagFor(m), tgt.Name)
 	return nil
 }
 
@@ -277,7 +288,7 @@ func runVtDown(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -304,13 +315,22 @@ var vtListCmd = &cobra.Command{
 func init() { vtListCmd.Flags().BoolP("json", "j", false, "output as JSON (for scripts)") }
 
 func runVtList(cmd *cobra.Command, args []string) error {
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
-	all, err := m.List(context.Background())
+	var all []vmtarget.Target
+	others := 0
+	if rb := vtRemoteBackend(m); rb != nil {
+		all, others, err = rb.ListWithOthers(context.Background())
+	} else {
+		all, err = m.List(context.Background())
+	}
 	if err != nil {
 		return err
+	}
+	if others > 0 {
+		defer fmt.Fprintf(cmd.ErrOrStderr(), "(%d more target(s) on remote %s belong to other name prefixes)\n", others, vtRemoteBackend(m).Client.Remote.ID)
 	}
 	if cmd.Flags().Changed("json") {
 		enc := json.NewEncoder(cmd.OutOrStdout())
@@ -348,7 +368,7 @@ func runVtShowInventory(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -590,6 +610,15 @@ func runVtRun(cmd *cobra.Command, args []string) error {
 	args, groupVals = extractRepeatedValueFlag(args, "--group")
 	if wantJSON && useSandbox {
 		return fmt.Errorf("--json is not supported together with --sandbox")
+	}
+	if useSandbox {
+		// The sandbox container has none of this host's ssh_config, jump
+		// key or pinned known_hosts (spec §3.2).
+		if r, err := vtSelectedRemote(); err != nil {
+			return err
+		} else if r != nil {
+			return fmt.Errorf("vm-target run: --sandbox does not support remote %q: the container cannot reach the jump host", r.ID)
+		}
 	}
 	groupOrder, groups, gerr := parseVtGroups(groupVals)
 	if gerr != nil {
@@ -1083,7 +1112,7 @@ func vtStageInventory() (*vmtarget.Target, func(), string, error) {
 	if vtName == "" {
 		return nil, func() {}, "", fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return nil, func() {}, "", err
 	}
@@ -1114,7 +1143,7 @@ func vtStageInventory() (*vmtarget.Target, func(), string, error) {
 // --sandbox, which needs to mount each one's own SSH key).
 func vtStageGroupInventory(groupOrder []string, groups map[string][]string) (primary *vmtarget.Target, all []*vmtarget.Target, cleanup func(), invPath string, err error) {
 	noop := func() {}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return nil, nil, noop, "", err
 	}
@@ -1180,7 +1209,7 @@ func runVtExec(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1274,7 +1303,7 @@ func runVtWire(cmd *cobra.Command, args []string) error {
 	if len(vtWirePeers) == 0 {
 		return fmt.Errorf("at least one --peer is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1285,7 +1314,7 @@ func runVtWire(cmd *cobra.Command, args []string) error {
 // its current IP and idempotently pins it into name's /etc/hosts. Pulled
 // out of runVtWire so `vm-target topology up` can wire every declared
 // node without shelling back out to `pilot vm-target wire`.
-func wireTargetToPeers(ctx context.Context, m *vmtarget.Manager, out io.Writer, name string, peerSpecs []string) error {
+func wireTargetToPeers(ctx context.Context, m vtBackend, out io.Writer, name string, peerSpecs []string) error {
 	var lines [][2]string
 	for _, p := range peerSpecs {
 		peerName, alias := p, p
@@ -1384,7 +1413,7 @@ func runVtSSH(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1394,6 +1423,9 @@ func runVtSSH(cmd *cobra.Command, args []string) error {
 	}
 	if t.Status != vmtarget.StatusRunning {
 		return fmt.Errorf("target %q is not running (status=%s); bring it up first", vtName, t.Status)
+	}
+	if err := t.CheckConn(); err != nil {
+		return err
 	}
 	if len(args) == 0 {
 		args = []string{"$SHELL"}
@@ -1407,7 +1439,7 @@ func runVtShell(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1417,6 +1449,9 @@ func runVtShell(cmd *cobra.Command, args []string) error {
 	}
 	if t.Status != vmtarget.StatusRunning {
 		return fmt.Errorf("target %q is not running (status=%s); bring it up first", vtName, t.Status)
+	}
+	if err := t.CheckConn(); err != nil {
+		return err
 	}
 	if len(args) == 0 {
 		args = []string{"sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash -l || exec sh -l"}
@@ -1459,7 +1494,7 @@ func runVtSnapshot(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1488,7 +1523,7 @@ func runVtRollback(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1527,7 +1562,7 @@ func runVtReset(cmd *cobra.Command, args []string) error {
 	if vtName == "" {
 		return fmt.Errorf("--name is required")
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1580,7 +1615,7 @@ func runVtResizeDisk(cmd *cobra.Command, args []string) error {
 	if vtResizeDiskGB <= 0 {
 		return fmt.Errorf("--disk must be a positive integer (got %d)", vtResizeDiskGB)
 	}
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
 	}
@@ -1683,9 +1718,19 @@ var vtTestEvidenceSteps = []string{"L1 syntax check", "L3 check-mode dry-run", "
 
 func runVtTest(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
-	m, err := vtNewManager()
+	m, err := vtNewBackend()
 	if err != nil {
 		return err
+	}
+	if rb := vtRemoteBackend(m); rb != nil {
+		switch {
+		case vtEvidenceController != "":
+			// The pinned controller runs Ansible in a container that has
+			// no route to the jump host (spec §3.2).
+			return fmt.Errorf("vm-target test: --evidence-controller does not support remote %q", rb.Client.Remote.ID)
+		case vtEvidenceRecord != "":
+			return fmt.Errorf("vm-target test: --evidence-record does not support remote %q yet", rb.Client.Remote.ID)
+		}
 	}
 	t, err := m.Get(ctx, vtName)
 	if err != nil {
@@ -1706,7 +1751,7 @@ func runVtTest(cmd *cobra.Command, args []string) error {
 
 // runVtTestChain is the L1..L6 chain of `vm-target test`. recOutcome receives
 // the transaction's result (success, rolled_back, ...) for the evidence record.
-func runVtTestChain(cmd *cobra.Command, args []string, m *vmtarget.Manager, sess *evidenceSession, recOutcome *string) error {
+func runVtTestChain(cmd *cobra.Command, args []string, m vtBackend, sess *evidenceSession, recOutcome *string) error {
 	ctx := context.Background()
 	t, cleanup, invPath, err := vtStageInventory()
 	if err != nil {

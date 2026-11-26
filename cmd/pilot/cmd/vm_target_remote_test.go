@@ -40,6 +40,35 @@ func remoteTestConfig(t *testing.T, defaultRemote string) {
 	t.Cleanup(func() { cfgFile, dataDir = savedCfg, savedData })
 	cfgFile = path
 	dataDir = t.TempDir()
+	unreachableRemote(t)
+}
+
+// unreachableRemote points the remote backend at an ssh that logs its
+// arguments and fails as ssh does for a host it cannot resolve (exit 255,
+// captured from OpenSSH); it returns the log.
+func unreachableRemote(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "ssh.log")
+	ssh := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(ssh, []byte("#!/bin/sh\necho \"$@\" >> "+log+"\necho 'ssh: Could not resolve hostname kvm-lab: Name or service not known' >&2\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saved := vtRemoteSSH
+	vtRemoteSSH = ssh
+	t.Cleanup(func() { vtRemoteSSH = saved })
+	return log
+}
+
+// wentToTheRemote asserts err is the fake unreachable remote's failure.
+func wentToTheRemote(t *testing.T, err error, out string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "remote lab:") || !strings.Contains(err.Error(), "ssh failed (exit 255)") {
+		t.Fatalf("err = %v, want the remote host's failure (output %q)", err, out)
+	}
+	if strings.Contains(out, "no targets") {
+		t.Fatalf("the command listed this host's targets: %q", out)
+	}
 }
 
 func executeVT(t *testing.T, args ...string) (string, error) {
@@ -60,8 +89,7 @@ func executeVT(t *testing.T, args ...string) (string, error) {
 
 // TestVMTargetRemoteFlagSelectsTheRemote: --remote picks a configured
 // remote wherever it sits on the command line, and a command meant for a
-// remote host never runs against this one (here: it is refused until remote
-// vm-targets are implemented).
+// remote host goes there (here an unreachable one), never to this host.
 func TestVMTargetRemoteFlagSelectsTheRemote(t *testing.T) {
 	for _, args := range [][]string{
 		{"vm-target", "list", "--remote", "lab"},
@@ -77,12 +105,7 @@ func TestVMTargetRemoteFlagSelectsTheRemote(t *testing.T) {
 				args[1] = cfgFile
 			}
 			out, err := executeVT(t, args...)
-			if err == nil || !strings.Contains(err.Error(), `remote "lab" is configured, but remote vm-targets are not supported`) {
-				t.Fatalf("err = %v, want the remote refused (output %q)", err, out)
-			}
-			if strings.Contains(out, "no targets") {
-				t.Fatalf("the command listed the local host's targets: %q", out)
-			}
+			wentToTheRemote(t, err, out)
 		})
 	}
 }
@@ -92,11 +115,10 @@ func TestVMTargetRemoteFlagSelectsTheRemote(t *testing.T) {
 func TestVMTargetRemoteDefaultAndExplicitLocal(t *testing.T) {
 	resetVtRemote(t)
 	remoteTestConfig(t, "lab")
-	if _, err := executeVT(t, "vm-target", "list"); err == nil || !strings.Contains(err.Error(), `remote "lab"`) {
-		t.Fatalf("default_remote not applied: %v", err)
-	}
+	out, err := executeVT(t, "vm-target", "list")
+	wentToTheRemote(t, err, out)
 	resetVtRemote(t)
-	out, err := executeVT(t, "vm-target", "list", "--remote", "")
+	out, err = executeVT(t, "vm-target", "list", "--remote", "")
 	if err != nil || !strings.Contains(out, "no targets") {
 		t.Fatalf(`--remote "" did not list this host: %q, %v`, out, err)
 	}
@@ -167,10 +189,8 @@ func TestVMTargetRunAndVerifyTakeRemote(t *testing.T) {
 			savedName := vtName
 			t.Cleanup(func() { vtName = savedName })
 			vtName = ""
-			_, err := executeVT(t, args...)
-			if err == nil || !strings.Contains(err.Error(), `remote "lab" is configured`) {
-				t.Fatalf("err = %v, want the remote refused", err)
-			}
+			out, err := executeVT(t, args...)
+			wentToTheRemote(t, err, out)
 		})
 	}
 }

@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/kjelly/pilot/internal/config"
+	"github.com/kjelly/pilot/internal/factcache"
 	"github.com/kjelly/pilot/internal/vmremote"
 	"github.com/kjelly/pilot/internal/vmtarget"
 )
@@ -92,7 +95,68 @@ func vtSelectedRemote() (*config.ResolvedRemote, error) {
 // errRemoteNotSupported is what a vm-target command returns for a remote
 // it cannot run against yet.
 func errRemoteNotSupported(r *config.ResolvedRemote) error {
-	return fmt.Errorf("vm-target: remote %q is configured, but remote vm-targets are not supported by this pilot yet", r.ID)
+	return fmt.Errorf("vm-target: remote %q is configured, but this command does not support remote vm-targets yet", r.ID)
+}
+
+// vtBackend is what the single-target vm-target commands call on the host
+// that runs the VMs: *vmtarget.Manager for this host, *vmremote.Backend for
+// a remote one (spec §5.1). It lists exactly the methods the commands use.
+type vtBackend interface {
+	Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Target, error)
+	Get(ctx context.Context, name string) (*vmtarget.Target, error)
+	List(ctx context.Context) ([]vmtarget.Target, error)
+	Down(ctx context.Context, name string) error
+	ExecStdin(ctx context.Context, name string, argv []string, stdin io.Reader) (*vmtarget.CommandResult, error)
+	Snapshot(ctx context.Context, name, tag string) error
+	Rollback(ctx context.Context, name, tag string) error
+	Reset(ctx context.Context, name string) error
+	ResizeDisk(ctx context.Context, name string, newGB int) error
+}
+
+var (
+	_ vtBackend = (*vmtarget.Manager)(nil)
+	_ vtBackend = (*vmremote.Backend)(nil)
+)
+
+// Test seams of the remote backend: the ssh program ("" is ssh) and the
+// binary uploaded as the worker (nil is this one). Only tests set them.
+var (
+	vtRemoteSSH        string
+	vtRemoteExecutable func() (string, error)
+)
+
+// vtNewBackend returns the backend of the selected host: this host's
+// Manager, or the remote host's Backend. A remote command never falls back
+// to this host.
+func vtNewBackend() (vtBackend, error) {
+	r, err := vtSelectedRemote()
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return vtNewLocalManager()
+	}
+	if vtVMDir != "" {
+		return nil, fmt.Errorf("vm-target: --vm-dir is a directory on this host; remote %q keeps its VMs in its configured vm_dir", r.ID)
+	}
+	client := vmremote.NewClient(*r)
+	client.SSH, client.Executable = vtRemoteSSH, vtRemoteExecutable
+	dir := resolvePilotDataDir()
+	return &vmremote.Backend{Client: client, DataDir: dir, DropFacts: factcache.Dropper(dir)}, nil
+}
+
+// vtRemoteBackend is b as a remote backend, or nil for this host.
+func vtRemoteBackend(b vtBackend) *vmremote.Backend {
+	rb, _ := b.(*vmremote.Backend)
+	return rb
+}
+
+// vtRemoteFlagFor is the `--remote <id>` to repeat in a hint for b, or "".
+func vtRemoteFlagFor(b vtBackend) string {
+	if rb := vtRemoteBackend(b); rb != nil {
+		return " --remote " + rb.Client.Remote.ID
+	}
+	return ""
 }
 
 // ---- worker (remote side) -------------------------------------------------
