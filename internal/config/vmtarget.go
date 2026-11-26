@@ -143,12 +143,12 @@ func (r VMTargetRemote) resolve(id string) (*ResolvedRemote, error) {
 		RequestTimeout: r.RequestTimeout,
 	}
 	if out.RemoteDataDir != "" && !ValidRemotePath(out.RemoteDataDir) {
-		return nil, fmt.Errorf("%s %q must be an absolute path of [A-Za-z0-9._/-] without ..", field("remote_data_dir"), out.RemoteDataDir)
+		return nil, fmt.Errorf("%s %q must be an absolute path of [A-Za-z0-9._/-] with no \"..\" component", field("remote_data_dir"), out.RemoteDataDir)
 	}
 	if out.VMDir == "" {
 		out.VMDir = DefaultRemoteVMDir
 	} else if !ValidRemotePath(out.VMDir) {
-		return nil, fmt.Errorf("%s %q must be an absolute path of [A-Za-z0-9._/-] without ..", field("vm_dir"), out.VMDir)
+		return nil, fmt.Errorf("%s %q must be an absolute path of [A-Za-z0-9._/-] with no \"..\" component", field("vm_dir"), out.VMDir)
 	}
 	if out.NamePrefix == "" {
 		name, err := currentUserName()
