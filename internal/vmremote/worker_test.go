@@ -56,10 +56,11 @@ func TestServeRoundTripsEveryOp(t *testing.T) {
 		call     string
 		check    func(t *testing.T, r Response)
 	}{
-		{op: OpUp, name: "tester-dns", args: UpArgs{BaseImage: "ubuntu-24.04", VCPUs: 2, MemoryMB: 2048, DiskGB: 20, Network: "default", Hosts: []string{"dns"}, SSHTimeout: time.Minute, KeepOnFailure: true},
-			call: `up tester-dns {"Name":"tester-dns","BaseImage":"ubuntu-24.04","SSHUser":"","VCPUs":2,"MemoryMB":2048,"DiskGB":20,"Network":"default","Hosts":["dns"],"SSHTimeout":60000000000,"BootTimeout":0,"KeepOnFailure":true,"Services":null}`,
+		{op: OpUp, name: "tester-dns", args: UpArgs{BaseImage: "ubuntu-24.04", VCPUs: 2, MemoryMB: 2048, DiskGB: 20, Network: "default", Hosts: []string{"dns"}, SSHTimeout: time.Minute, KeepOnFailure: true, ExtraAuthorizedKeys: []string{"ssh-ed25519 AAAA ctl"}},
+			call: `up tester-dns {"Name":"tester-dns","BaseImage":"ubuntu-24.04","SSHUser":"","VCPUs":2,"MemoryMB":2048,"DiskGB":20,"Network":"default","Hosts":["dns"],"SSHTimeout":60000000000,"BootTimeout":0,"KeepOnFailure":true,"ExtraAuthorizedKeys":["ssh-ed25519 AAAA ctl"],"Services":null}`,
 			check: func(t *testing.T, r Response) {
-				if r.Target == nil || r.Target.Name != "tester-dns" || r.Target.IP != "192.168.122.101" {
+				if r.Target == nil || r.Target.Name != "tester-dns" || r.Target.IP != "192.168.122.101" ||
+					r.Target.HostKey != guestHostKey || r.Target.DomainUUID != "0aea78d3-778e-4a60-b2d8-35e41947dfbd" {
 					t.Fatalf("target = %+v", r.Target)
 				}
 			}},
@@ -154,6 +155,7 @@ func TestServeReportsManagerFailures(t *testing.T) {
 		{raw: `{"v":1,"op":"get","name":"missing"}`, kind: KindNotFound, msg: `lookup "missing"`},
 		{raw: `{"v":1,"op":"rollback","name":"missing","args":{"tag":"s1"}}`, kind: KindNotFound, msg: "no such target"},
 		{raw: `{"v":1,"op":"exec","name":"x","args":{"argv":["fail-call"],"stdin_b64":"c2VjcmV0"}}`, kind: KindFailed, msg: "ssh to the guest failed"},
+		{raw: `{"v":1,"op":"exec","name":"uuid-changed","args":{"argv":["id"]}}`, kind: KindUUIDMismatch, msg: "not the one pilot created"},
 	} {
 		r := serve(t, &fakeManager{}, tc.raw)
 		if r.OK || r.Error == nil || r.Error.Kind != tc.kind || !strings.Contains(r.Error.Message, tc.msg) {
@@ -181,3 +183,29 @@ func TestFailWritesOneResponse(t *testing.T) {
 type errFake string
 
 func (e errFake) Error() string { return string(e) }
+
+// TestServeAnswersRunningTargetsWithAHostKey: a running target recorded
+// without a host key gets it read from the guest; one whose key cannot be
+// read is a failure, never a target without a key; a stopped target has
+// no key to read.
+func TestServeAnswersRunningTargetsWithAHostKey(t *testing.T) {
+	r := serve(t, &fakeManager{}, `{"v":1,"op":"get","name":"nokey"}`)
+	if !r.OK || r.Target.HostKey != guestHostKey {
+		t.Fatalf("filled host key: %+v %+v", r, r.Error)
+	}
+	m := &fakeManager{}
+	r = serve(t, m, `{"v":1,"op":"get","name":"nokey-unreadable"}`)
+	if r.OK || r.Error.Kind != KindFailed || !strings.Contains(r.Error.Message, "read the guest host key of nokey-unreadable") || !strings.Contains(r.Error.Message, "No such file") {
+		t.Fatalf("unreadable host key: %+v %+v", r, r.Error)
+	}
+	m = &fakeManager{}
+	r = serve(t, m, `{"v":1,"op":"get","name":"stopped"}`)
+	if !r.OK || r.Target.HostKey != "" || len(m.calls) != 1 {
+		t.Fatalf("stopped target: %+v, calls %q", r, m.calls)
+	}
+	m = &fakeManager{}
+	r = serve(t, m, `{"v":1,"op":"get","name":"tester-dns"}`)
+	if !r.OK || len(m.calls) != 1 {
+		t.Fatalf("a recorded host key is not read again: calls %q", m.calls)
+	}
+}

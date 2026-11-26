@@ -78,6 +78,9 @@ type UpArgs struct {
 	SSHTimeout    time.Duration `json:"ssh_timeout,omitempty"`
 	BootTimeout   time.Duration `json:"boot_timeout,omitempty"`
 	KeepOnFailure bool          `json:"keep_on_failure,omitempty"`
+	// ExtraAuthorizedKeys are the controller's public keys; the worker's
+	// vmtarget validates them (vmtarget.ValidateAuthorizedKeys).
+	ExtraAuthorizedKeys []string `json:"extra_authorized_keys,omitempty"`
 }
 
 // ExecArgs run argv in the guest with Stdin as its standard input. Stdin
@@ -108,7 +111,8 @@ type Response struct {
 }
 
 // Target is a target as the worker's Manager sees it. Its paths (Dir,
-// KeyPath, ...) are paths on the remote host.
+// KeyPath, ...) are paths on the remote host. A running target in a
+// response to up, get, rollback or reset always carries its HostKey.
 type Target struct {
 	vmtarget.Target
 }

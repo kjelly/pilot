@@ -189,7 +189,7 @@ Response：
 {"v": 1, "ok": true, "target": { }, "error": null}
 ```
 
-- `target` 是 `vmtarget.Target` 的 JSON 加上 `domain_uuid`、`host_key`（guest 的 `/etc/ssh/ssh_host_ed25519_key.pub` 內容）、`base_image_sha256`。Controller 不使用其中的 `key_path`、`dir`、`overlay_path`、`seed_path`。
+- `target` 是 `vmtarget.Target` 的 JSON，含 `domain_uuid`、`host_key`（`ssh-ed25519 <base64>`，不含 comment），W8 再加 `base_image_sha256`。Controller 不使用其中的 `key_path`、`dir`、`overlay_path`、`seed_path`。
 - `error`：`{"kind": "...", "message": "..."}`。`kind` 至少有 `not_found`、`uuid_mismatch`、`invalid_request`、`failed`。
 - 未知的 `v`、`op` 或 `args` 欄位：`invalid_request`，不執行任何操作。
 - `exec` 的 `stdin_b64` 與輸出不得寫進任何 log 或 error message。
@@ -273,7 +273,8 @@ Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(
 - `HostKeyAlias` 是 `pilot-<remote-id>-<遠端 domain 名稱>`，與 IP 無關。
 - `extra_authorized_keys` 的每一項在 Worker 端驗證：單行、`ssh-ed25519`／`ssh-rsa`／`ecdsa-sha2-*` 開頭、第二欄是合法 base64、沒有控制字元、不以 option（`command=`、`from=` 等）開頭、長度上限 8 KiB；去除重複。任何一項不符就 `invalid_request`，不建 VM。
 - `Options` 新增 `ExtraAuthorizedKeys []string`；`buildSeed` 把它們接在既有那把公鑰之後。欄位為空時產生的 user-data 與現在逐 byte 相同（golden test）。
-- Worker 在 `Up`、`Get`、`Rollback`、`Reset` 之後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證格式後放進 `host_key`。讀不到時該操作失敗（不回傳沒有 host key 的 target）。
+- `Manager.Up` 在 SSH 可用後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證為 ed25519 後存進 state 的 `Target.HostKey`（本機 target 讀不到只記 warning，`Up` 照常成功）。所有 snapshot 都在第一次開機之後建立，所以 rollback／reset 不會改變 host key。
+- Worker 回應 `up`、`get`、`rollback`、`reset` 時，running 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時該操作失敗，不回傳沒有 host key 的 running target。停止的 target 不讀。
 - session 目錄的路徑必須符合 `sshdial` 的 `optionValueRe`（`^[A-Za-z0-9._,:@/+=-]+$`）；本機 data dir 路徑含其他字元時 `up` 直接報錯並說明原因。
 
 ### 5.4 `Target.Conn` 與 inventory
@@ -322,7 +323,7 @@ Remote 的 host 條目：
 
 ### 5.6 Domain UUID 檢查（D3）
 
-- `Target` 新增 `DomainUUID string`（`json:"domain_uuid,omitempty"`）。`Up` 在 domain 啟動後以 `virsh domuuid` 讀回並存進 state。
+- `Target` 新增 `DomainUUID string`（`json:"domain_uuid,omitempty"`）。`Up` 在 SSH 可用後以 `virsh domuuid` 讀回並存進 state；讀不到（virsh 失敗或輸出不是 UUID）時記 warning、不存，之後不檢查。
 - `Down`、`Exec`/`ExecStdin`、`Snapshot`、`Rollback`、`Reset`、`ResizeDisk` 開始前：state 有 UUID 時讀目前的 `virsh domuuid` 比對，不符就拒絕並回 `uuid_mismatch`，不做任何變更。domain 不存在的處理維持現狀。
 - state 沒有 UUID 的舊 target 不檢查。這個檢查對本機與 remote 都生效。
 - 讀 UUID 的方式比照 `service_consumer.go` 既有的寫法。
@@ -393,7 +394,7 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 
 ### W6：Controller 金鑰、host key、UUID
 
-- §5.3、§5.6；`Options.ExtraAuthorizedKeys` 與 `buildSeed`；`Target.DomainUUID`；Worker 的 `host_key`、`base_image_sha256`。
+- §5.3、§5.6；`Options.ExtraAuthorizedKeys` 與 `buildSeed`；`Target.DomainUUID`、`Target.HostKey`；Worker 補讀 host key；Controller 的 session 目錄（`internal/vmremote.Session`：金鑰、known_hosts、`HostKeyAlias`）。`base_image_sha256` 移到 W8。
 - 測試：公鑰驗證的每條規則；`ExtraAuthorizedKeys` 為空時 user-data 的 golden；UUID 相符、不符、state 沒有 UUID 三種情況；known_hosts 的內容與權限；路徑含不允許字元時 `up` 報錯。
 
 ### W7：`Target.Conn`、inventory、Phase 1 的 CLI 接線

@@ -51,8 +51,11 @@ func invalid(format string, a ...any) Response {
 // failure maps an error of the Manager to the kind the controller acts on.
 func failure(err error) Response {
 	kind := KindFailed
-	if errors.Is(err, vmtarget.ErrNotFound) {
+	switch {
+	case errors.Is(err, vmtarget.ErrNotFound):
 		kind = KindNotFound
+	case errors.Is(err, vmtarget.ErrUUIDMismatch):
+		kind = KindUUIDMismatch
 	}
 	return Response{Error: &Error{Kind: kind, Message: err.Error()}}
 }
@@ -94,6 +97,9 @@ func handle(ctx context.Context, in io.Reader, m Manager) Response {
 		if err != nil {
 			return failure(err)
 		}
+		if err := ensureHostKey(ctx, m, t); err != nil {
+			return failure(err)
+		}
 		return Response{OK: true, Target: &Target{Target: *t}}
 	}
 	done := func(err error) Response {
@@ -113,7 +119,7 @@ func handle(ctx context.Context, in io.Reader, m Manager) Response {
 			Name: req.Name, BaseImage: a.BaseImage, SSHUser: a.SSHUser,
 			VCPUs: a.VCPUs, MemoryMB: a.MemoryMB, DiskGB: a.DiskGB, Network: a.Network,
 			Hosts: a.Hosts, SSHTimeout: a.SSHTimeout, BootTimeout: a.BootTimeout,
-			KeepOnFailure: a.KeepOnFailure,
+			KeepOnFailure: a.KeepOnFailure, ExtraAuthorizedKeys: a.ExtraAuthorizedKeys,
 		}))
 	case OpGet:
 		if err := noArgs(); err != nil {
@@ -190,6 +196,28 @@ func handle(ctx context.Context, in io.Reader, m Manager) Response {
 	default:
 		return invalid("unknown op %q", req.Op)
 	}
+}
+
+// ensureHostKey fills in the host key of a running target that has none
+// recorded (Up could not read it, or the target predates host keys): the
+// controller pins it, so a running target is never answered without one.
+func ensureHostKey(ctx context.Context, m Manager, t *vmtarget.Target) error {
+	if t.Status != vmtarget.StatusRunning || t.HostKey != "" {
+		return nil
+	}
+	res, err := m.ExecStdin(ctx, t.Name, vmtarget.HostKeyCommand, nil)
+	if err != nil {
+		return fmt.Errorf("read the guest host key of %s: %w", t.Name, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("read the guest host key of %s: exit %d: %s", t.Name, res.ExitCode, res.Stderr)
+	}
+	key, err := vmtarget.ParseHostKey(res.Stdout)
+	if err != nil {
+		return err
+	}
+	t.HostKey = key
+	return nil
 }
 
 // Fail writes the response of a worker that cannot serve at all (its

@@ -119,7 +119,15 @@ type Target struct {
 	KeyPath     string `json:"key_path"`
 	// Hosts, when non-empty, gives the target multiple ansible host
 	// names all routing to the same VM (mirrors dockertarget.Hosts).
-	Hosts     []string  `json:"hosts,omitempty"`
+	Hosts []string `json:"hosts,omitempty"`
+	// DomainUUID is the libvirt UUID of the domain Up created; operations
+	// refuse a domain of the same name with another UUID. Empty for
+	// targets created before it was kept or when it could not be read.
+	DomainUUID string `json:"domain_uuid,omitempty"`
+	// HostKey is the guest's ed25519 host key (`ssh-ed25519 <base64>`),
+	// read once SSH answered; a remote controller pins it. Empty when it
+	// could not be read.
+	HostKey   string    `json:"host_key,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	StartedAt time.Time `json:"started_at"`
 }
@@ -137,6 +145,10 @@ type Options struct {
 	SSHTimeout    time.Duration // override sshTimeout  (0 = use default 2m)
 	BootTimeout   time.Duration // override bootTimeout (0 = use default 3m)
 	KeepOnFailure bool          // keep VM on failure for debugging
+	// ExtraAuthorizedKeys are public keys authorized for the login user
+	// besides the target's own (a remote controller's key); they must pass
+	// ValidateAuthorizedKeys.
+	ExtraAuthorizedKeys []string
 	// Services optionally bootstraps the guest from host-local package/image
 	// services. A nil value preserves the legacy SSH-only cloud-init.
 	Services *ServiceBootstrap
@@ -509,6 +521,10 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	if !validName(opt.Name) {
 		return nil, fmt.Errorf("vmtarget: invalid name %q (want [a-zA-Z0-9_.-]+)", opt.Name)
 	}
+	extraKeys, err := ValidateAuthorizedKeys(opt.ExtraAuthorizedKeys)
+	if err != nil {
+		return nil, err
+	}
 	unlockDomain, err := services.LockConsumerDomain(ctx, opt.Name)
 	if err != nil {
 		return nil, err
@@ -671,7 +687,7 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	if pubKey, err = os.ReadFile(tg.KeyPath + ".pub"); err != nil {
 		return nil, fmt.Errorf("vmtarget: read public key: %w", err)
 	}
-	if err = m.buildSeed(ctx, tg, string(pubKey), opt.Services); err != nil {
+	if err = m.buildSeed(ctx, tg, string(pubKey), extraKeys, opt.Services); err != nil {
 		return nil, err
 	}
 	if err = m.createOverlay(ctx, tg); err != nil {
@@ -713,6 +729,7 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	if err = m.waitForSSH(ctx, tg, sshTimeout); err != nil {
 		return nil, err
 	}
+	m.recordIdentity(ctx, tg)
 	tg.Status = StatusRunning
 
 	// Promote the reservation to the final record — again under the
@@ -772,8 +789,8 @@ func (m *Manager) generateKey(ctx context.Context, t *Target) error {
 // a NoCloud seed ISO. Provisioning is fully declarative: the only thing
 // injected is the SSH public key (authorised for the login user) and the
 // hostname.
-func (m *Manager) buildSeed(ctx context.Context, t *Target, pubKey string, services *ServiceBootstrap) error {
-	userData, err := renderUserData(t, pubKey, services)
+func (m *Manager) buildSeed(ctx context.Context, t *Target, pubKey string, extraKeys []string, services *ServiceBootstrap) error {
+	userData, err := renderUserData(t, pubKey, extraKeys, services)
 	if err != nil {
 		return fmt.Errorf("vmtarget: render user-data: %w", err)
 	}
@@ -798,10 +815,12 @@ func (m *Manager) buildSeed(ctx context.Context, t *Target, pubKey string, servi
 }
 
 // renderUserData produces the cloud-config that authorises the SSH key
-// for the login user. For root we both flip disable_root off and write
-// the key directly, so cloud images with varied root policies all work.
-func renderUserData(t *Target, pubKey string, services *ServiceBootstrap) (string, error) {
-	pubKey = strings.TrimSpace(pubKey)
+// (and any validated extra keys) for the login user. For root we both flip
+// disable_root off and write the keys directly, so cloud images with varied
+// root policies all work. Without extra keys the output is what it always
+// was.
+func renderUserData(t *Target, pubKey string, extraKeys []string, services *ServiceBootstrap) (string, error) {
+	keys := append([]string{strings.TrimSpace(pubKey)}, extraKeys...)
 	var sb strings.Builder
 	sb.WriteString("#cloud-config\n")
 	fmt.Fprintf(&sb, "hostname: %s\n", t.Name)
@@ -813,14 +832,18 @@ func renderUserData(t *Target, pubKey string, services *ServiceBootstrap) (strin
 		sb.WriteString("  - name: root\n")
 		sb.WriteString("    lock_passwd: true\n")
 		sb.WriteString("    ssh_authorized_keys:\n")
-		fmt.Fprintf(&sb, "      - %s\n", pubKey)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "      - %s\n", k)
+		}
 		// Belt and suspenders for images that ignore the users: block
 		// for root.
 		sb.WriteString("write_files:\n")
 		sb.WriteString("  - path: /root/.ssh/authorized_keys\n")
 		sb.WriteString("    permissions: '0600'\n")
 		sb.WriteString("    content: |\n")
-		fmt.Fprintf(&sb, "      %s\n", pubKey)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "      %s\n", k)
+		}
 	} else {
 		sb.WriteString("users:\n")
 		fmt.Fprintf(&sb, "  - name: %s\n", t.SSHUser)
@@ -828,7 +851,9 @@ func renderUserData(t *Target, pubKey string, services *ServiceBootstrap) (strin
 		sb.WriteString("    groups: [sudo, wheel]\n")
 		sb.WriteString("    shell: /bin/bash\n")
 		sb.WriteString("    ssh_authorized_keys:\n")
-		fmt.Fprintf(&sb, "      - %s\n", pubKey)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "      - %s\n", k)
+		}
 	}
 	if services != nil {
 		fragment, err := services.RenderCloudInit()
@@ -1193,6 +1218,9 @@ func (m *Manager) Down(ctx context.Context, name string) error {
 		// Idempotent: a target that was already removed is already gone.
 		return nil
 	}
+	if err := m.checkDomainUUID(ctx, found); err != nil {
+		return err
+	}
 	// Teardown happens OUTSIDE the state lock (it can take minutes for a
 	// running domain); the record is then dropped under the lock via
 	// Mutate so a concurrent writer's entries are never clobbered. If the
@@ -1302,6 +1330,9 @@ func (m *Manager) ExecStdin(ctx context.Context, name string, argv []string, std
 	if err != nil {
 		return nil, err
 	}
+	if err := m.checkDomainUUID(ctx, t); err != nil {
+		return nil, err
+	}
 	if t.IP == "" {
 		return nil, fmt.Errorf("vmtarget: target %q has no IP yet", name)
 	}
@@ -1319,6 +1350,9 @@ func (m *Manager) Snapshot(ctx context.Context, name, tag string) error {
 	}
 	t, err := m.Get(ctx, name)
 	if err != nil {
+		return err
+	}
+	if err := m.checkDomainUUID(ctx, t); err != nil {
 		return err
 	}
 	res, err := m.virshWithTimeout(ctx, snapshotOpTimeout, "snapshot-create-as", t.Name, tag)
@@ -1339,6 +1373,9 @@ func (m *Manager) Rollback(ctx context.Context, name, tag string) error {
 	}
 	t, err := m.Get(ctx, name)
 	if err != nil {
+		return err
+	}
+	if err := m.checkDomainUUID(ctx, t); err != nil {
 		return err
 	}
 	res, err := m.virshWithTimeout(ctx, snapshotOpTimeout, "snapshot-revert", t.Name, tag)
@@ -1430,6 +1467,9 @@ func (m *Manager) ResizeDisk(ctx context.Context, name string, newGB int) error 
 		return &notFoundError{name: name, suffix: " in state"}
 	}
 	t := &s.Targets[idx]
+	if err := m.checkDomainUUID(ctx, t); err != nil {
+		return err
+	}
 
 	// Guard: only grow. A current DiskGB of 0 means "legacy / base image
 	// size" — we don't know the exact size, so we allow the resize and

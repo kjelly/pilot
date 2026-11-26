@@ -92,9 +92,26 @@ func (f *fakeManager) record(format string, a ...any) {
 	}
 }
 
+// guestHostKey is an ed25519 public key made with ssh-keygen for these
+// tests, as the guest's host key file holds it (with its comment).
+const (
+	guestHostKeyFile = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKBbxX4yOrVeK5yC4wJBvbJqLSnJhwn6n0O+XJgzUMs1 root@dev-guest\n"
+	guestHostKey     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKBbxX4yOrVeK5yC4wJBvbJqLSnJhwn6n0O+XJgzUMs1"
+)
+
 func fakeTarget(name string) *vmtarget.Target {
-	return &vmtarget.Target{Name: name, Status: vmtarget.StatusRunning, IP: "192.168.122.101", SSHUser: "root", SSHPort: 22,
-		Network: "default", KeyPath: "/remote/vms/" + name + "/id_ed25519", Hosts: []string{"dns"}}
+	t := &vmtarget.Target{Name: name, Status: vmtarget.StatusRunning, IP: "192.168.122.101", SSHUser: "root", SSHPort: 22,
+		Network: "default", KeyPath: "/remote/vms/" + name + "/id_ed25519", Hosts: []string{"dns"},
+		DomainUUID: "0aea78d3-778e-4a60-b2d8-35e41947dfbd", HostKey: guestHostKey}
+	switch name {
+	case "nokey":
+		t.HostKey = "" // recorded without a host key; the guest has one
+	case "nokey-unreadable":
+		t.HostKey = "" // and the guest's file cannot be read
+	case "stopped":
+		t.Status, t.HostKey = vmtarget.StatusStopped, ""
+	}
+	return t
 }
 
 func notFound(name string) error { return fmt.Errorf("lookup %q: %w", name, vmtarget.ErrNotFound) }
@@ -131,6 +148,15 @@ func (f *fakeManager) ExecStdin(_ context.Context, name string, argv []string, s
 	}
 	if name == "missing" {
 		return nil, notFound(name)
+	}
+	if strings.Join(argv, " ") == strings.Join(vmtarget.HostKeyCommand, " ") {
+		if name == "nokey-unreadable" {
+			return &vmtarget.CommandResult{Stderr: "cat: /etc/ssh/ssh_host_ed25519_key.pub: No such file or directory", ExitCode: 1}, nil
+		}
+		return &vmtarget.CommandResult{Stdout: guestHostKeyFile}, nil
+	}
+	if name == "uuid-changed" {
+		return nil, fmt.Errorf("exec: %w", vmtarget.ErrUUIDMismatch)
 	}
 	if len(argv) > 0 && argv[0] == "fail-call" {
 		return nil, fmt.Errorf("ssh to the guest failed")

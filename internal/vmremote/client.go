@@ -73,8 +73,7 @@ func (e *TransportError) Error() string {
 // Unknown reports whether the operation may have changed the remote host.
 func (e *TransportError) Unknown() bool { return mutatingOps[e.Op] }
 
-// RemoteError is a request the worker ran and reported as failed. A Kind of
-// KindNotFound matches vmtarget.ErrNotFound.
+// RemoteError is a request the worker ran and reported as failed.
 type RemoteError struct {
 	Remote  string
 	Op      string
@@ -86,9 +85,11 @@ func (e *RemoteError) Error() string {
 	return fmt.Sprintf("remote %s: %s", e.Remote, e.Message)
 }
 
-// Is lets errors.Is see a remote not_found as vmtarget.ErrNotFound.
+// Is lets errors.Is see a remote not_found as vmtarget.ErrNotFound and a
+// remote uuid_mismatch as vmtarget.ErrUUIDMismatch.
 func (e *RemoteError) Is(target error) bool {
-	return e.Kind == KindNotFound && target == vmtarget.ErrNotFound
+	return e.Kind == KindNotFound && target == vmtarget.ErrNotFound ||
+		e.Kind == KindUUIDMismatch && target == vmtarget.ErrUUIDMismatch
 }
 
 // Do runs one operation on the remote host and returns the worker's
