@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1281,5 +1282,52 @@ func TestErrNotFound(t *testing.T) {
 	}
 	if err := m.Down(ctx, "nope"); err != nil {
 		t.Errorf("Down of an unknown name stays idempotent: %v", err)
+	}
+}
+
+// TestUp_BackingFileTakenOverByLibvirt: a base image libvirt owns (0600,
+// libvirt-qemu; seen on the acceptance host after a domain used it) cannot
+// be opened by qemu-img here, so the overlay is created with -u and an
+// explicit size. qemu-img stderr captured on that host:
+//
+//	qemu-img: .../overlay.qcow2: Could not open '.../ubuntu-24.04-raw.qcow2': Permission denied
+//	Could not open backing image.
+func TestUp_BackingFileTakenOverByLibvirt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a 0000 file")
+	}
+	m, base := newTestManager(t, happyVirsh)
+	log := filepath.Join(t.TempDir(), "qemu-img.log")
+	writeShim(t, t.TempDir(), "qemu-img", "PILOT_QEMU_IMG_BIN", `echo "$@" >> `+log+`
+case " $* " in
+  *" -u "*) exit 0 ;;
+esac
+echo "qemu-img: overlay.qcow2: Could not open 'base.qcow2': Permission denied" >&2
+echo "Could not open backing image." >&2
+exit 1`)
+	m.SetProgress(io.Discard)
+	if err := os.Chmod(base, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Up(context.Background(), Options{Name: "owned", BaseImage: base}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	data, _ := os.ReadFile(log)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[1], "create -u -f qcow2 -b "+base) || !strings.HasSuffix(lines[1], " 30G") {
+		t.Fatalf("qemu-img calls:\n%s", data)
+	}
+
+	// A readable base image that qemu-img refuses for another reason is
+	// not retried: that error is the answer.
+	if err := os.Chmod(base, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(log)
+	if _, err := m.Up(context.Background(), Options{Name: "refused", BaseImage: base}); err == nil || !strings.Contains(err.Error(), "qemu-img create overlay failed") {
+		t.Fatalf("Up with a readable base: %v", err)
+	}
+	if data, _ := os.ReadFile(log); strings.Contains(string(data), " -u ") {
+		t.Fatalf("retried with -u although the base image is readable:\n%s", data)
 	}
 }

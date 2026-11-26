@@ -957,10 +957,34 @@ func (m *Manager) createOverlay(ctx context.Context, t *Target) error {
 	if err != nil {
 		return err
 	}
+	if res.ExitCode != 0 && t.DiskGB > 0 && backingUnreadable(t.BaseImage) {
+		// libvirt's DAC driver hands every image of a running domain's
+		// backing chain to its qemu account (mode 0600) and does not
+		// always give it back (seen on Ubuntu 24.04 hosts), so qemu-img,
+		// running as this user, cannot open the backing file to read its
+		// size. -u skips that read: the size is given, and qemu, which
+		// owns the file, opens it at boot. What -u gives up is the check
+		// that the size is not below the backing image's.
+		fmt.Fprintf(m.progressWriter(), "warning: the base image %s is not readable by this user (libvirt owns it); creating the overlay without reading it\n", t.BaseImage)
+		unsafe := append([]string{"create", "-u"}, args[1:]...)
+		if res, err = m.qemuImg(ctx, unsafe...); err != nil {
+			return err
+		}
+	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("vmtarget: qemu-img create overlay failed: %s", res.Stderr)
 	}
 	return nil
+}
+
+// backingUnreadable reports whether this user is denied reading path.
+func backingUnreadable(path string) bool {
+	f, err := os.Open(path)
+	if err == nil {
+		_ = f.Close()
+		return false
+	}
+	return errors.Is(err, os.ErrPermission)
 }
 
 // defineAndStart writes the domain XML, defines it persistently, then
