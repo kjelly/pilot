@@ -468,6 +468,77 @@ func TestDown_UnknownNameDropsNothing(t *testing.T) {
 	}
 }
 
+// TestRollback_DropsCachedFactsAfterRevert: after a snapshot revert the
+// guest is the machine the snapshot captured, so the facts cached since
+// then are dropped for every name of the target, after the revert and
+// before the clock recovery talks to the guest. Reset reverts through
+// Rollback and drops them the same way.
+func TestRollback_DropsCachedFactsAfterRevert(t *testing.T) {
+	for _, op := range []string{"rollback", "reset"} {
+		t.Run(op, func(t *testing.T) {
+			m, base := newTestManager(t, happyVirsh)
+			r := recordFacts(t, m)
+			if _, err := m.Up(context.Background(), Options{Name: "vb-rb", BaseImage: base, Hosts: []string{"dns", "ntp"}}); err != nil {
+				t.Fatalf("Up: %v", err)
+			}
+			m.now = func() time.Time { return time.Unix(1792468486, 0) }
+			writeShim(t, t.TempDir(), "ssh-clock", "PILOT_SSH_BIN", `
+case "$*" in *pilot-restore-clock*) echo 1792468486 ;; esac`)
+			var err error
+			if op == "reset" {
+				err = m.Reset(context.Background(), "vb-rb")
+			} else {
+				err = m.Rollback(context.Background(), "vb-rb", "baseline")
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", op, err)
+			}
+			if len(r.calls) != 2 || strings.Join(r.calls[1], ",") != "vb-rb,dns,ntp" {
+				t.Fatalf("dropFacts calls = %v, want Up then %s for vb-rb,dns,ntp", r.calls, op)
+			}
+			data, _ := os.ReadFile(r.logFile)
+			revertAt := -1
+			for i, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "snapshot-revert ") {
+					revertAt = i
+				}
+			}
+			if revertAt < 0 || r.virshCallsAtDrop[1] <= revertAt {
+				t.Fatalf("facts were not dropped after the revert (revert at line %d, drop after %d virsh calls):\n%s", revertAt, r.virshCallsAtDrop[1], data)
+			}
+		})
+	}
+}
+
+// TestRollback_FailsWhenCachedFactsCannotBeDropped is the should-not side:
+// a rollback whose stale facts stay in the cache is reported as failed (the
+// next deploy would plan against the machine the guest no longer is), and a
+// revert that itself failed drops nothing.
+func TestRollback_FailsWhenCachedFactsCannotBeDropped(t *testing.T) {
+	m, base := newTestManager(t, happyVirsh)
+	r := recordFacts(t, m)
+	if _, err := m.Up(context.Background(), Options{Name: "vb-rbf", BaseImage: base}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	r.err = errors.New("permission denied")
+	err := m.Rollback(context.Background(), "vb-rbf", "baseline")
+	if err == nil || !strings.Contains(err.Error(), "cached Ansible facts could not be dropped") || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("Rollback error = %v, want the fact cache failure", err)
+	}
+
+	m2, base2 := newTestManager(t, strings.Replace(happyVirsh, "snapshot-revert)    exit 0", "snapshot-revert)    echo no such snapshot >&2; exit 1", 1))
+	r2 := recordFacts(t, m2)
+	if _, err := m2.Up(context.Background(), Options{Name: "vb-rbn", BaseImage: base2}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if err := m2.Rollback(context.Background(), "vb-rbn", "missing"); err == nil || !strings.Contains(err.Error(), "snapshot-revert failed") {
+		t.Fatalf("Rollback error = %v, want the revert failure", err)
+	}
+	if len(r2.calls) != 1 {
+		t.Fatalf("dropFacts calls = %v, want only Up's: a failed revert left the guest as it was", r2.calls)
+	}
+}
+
 func TestSnapshotRollback(t *testing.T) {
 	m, base := newTestManager(t, happyVirsh)
 	if _, err := m.Up(context.Background(), Options{Name: "s", BaseImage: base}); err != nil {

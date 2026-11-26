@@ -181,10 +181,11 @@ type Manager struct {
 	// dropFacts removes the Ansible fact-cache entries of the given
 	// inventory host names from the cache ansible.cfg resolves and from
 	// the one `pilot deploy` reads under stateDir (factcache.DropAll).
-	// Up calls it before creating anything and teardown after removing
-	// the VM, so a VM recreated under a name used within the cache
-	// timeout never gets the facts of the one it replaced. A field so
-	// tests can record the calls.
+	// Up calls it before creating anything, teardown after removing
+	// the VM and Rollback (so Reset too) after reverting a snapshot, so a
+	// VM recreated under a name used within the cache timeout, or put
+	// back to an earlier state, never gets facts of the machine it no
+	// longer is. A field so tests can record the calls.
 	dropFacts func(ctx context.Context, hosts []string) error
 
 	// Tunables — real defaults in NewManager; tests shrink them so the
@@ -1307,6 +1308,13 @@ func (m *Manager) Rollback(ctx context.Context, name, tag string) error {
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("vmtarget: snapshot-revert failed: %s", res.Stderr)
+	}
+	// The guest is now the one the snapshot captured: facts cached since
+	// then (packages, services, files) describe a machine that no longer
+	// exists. Drop them for every name of the target before anything else
+	// talks to it; Reset and every CLI rollback path come through here.
+	if err := m.dropFacts(ctx, t.inventoryNames()); err != nil {
+		return fmt.Errorf("vmtarget: snapshot %q restored for %q, but its cached Ansible facts could not be dropped: %w", tag, name, err)
 	}
 	// Memory snapshots restore the guest's old clock and time-daemon state.
 	// Every rollback caller (including Reset and topology auto-rollback) must
