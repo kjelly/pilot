@@ -188,6 +188,12 @@ type Manager struct {
 	// longer is. A field so tests can record the calls.
 	dropFacts func(ctx context.Context, hosts []string) error
 
+	// progress receives the manager's progress lines (image download and
+	// customization, virt-customize's own stdout). nil is os.Stdout, read at
+	// write time. A remote vm-target worker points it at stderr: its stdout
+	// carries only the JSON response (remote vm-target spec §4.4).
+	progress io.Writer
+
 	// Tunables — real defaults in NewManager; tests shrink them so the
 	// boot/ssh polling loops return immediately against shims.
 	bootTimeout  time.Duration
@@ -231,6 +237,19 @@ func NewManager(stateDir, vmDir string) (*Manager, error) {
 		sshTimeout:                    2 * time.Minute,
 		pollInterval:                  2 * time.Second,
 	}, nil
+}
+
+// SetProgress sets where the manager writes its progress lines; nil
+// restores the default, os.Stdout. Set it before the manager is used:
+// it is configuration of the manager, not a per-call option.
+func (m *Manager) SetProgress(w io.Writer) { m.progress = w }
+
+// progressWriter is the writer progress lines go to.
+func (m *Manager) progressWriter() io.Writer {
+	if m.progress != nil {
+		return m.progress
+	}
+	return os.Stdout
 }
 
 // ---- state load/save (atomic; mirrors dockertarget) -----------------------
