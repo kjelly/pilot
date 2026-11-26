@@ -234,3 +234,44 @@ func TestOperationsRefuseAnotherDomainUnderTheName(t *testing.T) {
 		t.Fatalf("state after Down: %+v", all)
 	}
 }
+
+// TestBaseImageSHA256KeepsTheDigest: the digest computed while the image is
+// readable is reused once it is not (libvirt took it over), and recomputed
+// when the image changed.
+func TestBaseImageSHA256KeepsTheDigest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a 0000 file")
+	}
+	img := filepath.Join(t.TempDir(), "base.qcow2")
+	if err := os.WriteFile(img, []byte("image v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first, err := baseImageSHA256(img)
+	if err != nil || len(first) != 64 {
+		t.Fatalf("digest = %q, %v", first, err)
+	}
+	if err := os.Chmod(img, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := baseImageSHA256(img); err != nil || got != first {
+		t.Fatalf("unreadable image: %q, %v; want the kept %q", got, err, first)
+	}
+	if err := os.Chmod(img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(img, []byte("image v2, longer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := baseImageSHA256(img); err != nil || got == first {
+		t.Fatalf("changed image: %q, %v; want a new digest", got, err)
+	}
+	if err := os.Remove(img + ".sha256"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(img, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := baseImageSHA256(img); err == nil {
+		t.Fatal("an unreadable image without a kept digest was hashed")
+	}
+}

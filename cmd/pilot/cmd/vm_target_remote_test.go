@@ -2,11 +2,17 @@ package cmd
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/config"
+	"github.com/kjelly/pilot/internal/evidence"
+	"github.com/kjelly/pilot/internal/vmremote"
+	"github.com/kjelly/pilot/internal/vmtarget"
 )
 
 // resetVtRemote clears --remote between tests: cobra keeps a flag's value
@@ -269,5 +275,42 @@ func TestVMTargetWorkerAnswersOnStdout(t *testing.T) {
 func TestVMTargetWorkerIsHidden(t *testing.T) {
 	if !vtWorkerCmd.Hidden {
 		t.Fatal("vm-target worker must be hidden")
+	}
+}
+
+// TestVMTargetEvidenceTargets: a remote target's evidence names the remote
+// by its config id only and keeps the digest the remote host reported; a
+// remote target without one is never hashed from a local file of the same
+// path, while a local target still is.
+func TestVMTargetEvidenceTargets(t *testing.T) {
+	rb := &vmremote.Backend{Client: vmremote.NewClient(config.ResolvedRemote{ID: "lab", SSHHost: "kvm-lab", NamePrefix: "tester"})}
+	tg := &vmtarget.Target{Name: "dev-dns", Hosts: []string{"dev-dns", "dns"}, IP: "192.168.122.2", BaseImage: "/remote/images/u.qcow2",
+		BaseImageSHA256: strings.Repeat("c", 64), DomainUUID: "e3dec9be-6805-4caf-966a-911558d240c6"}
+	et := vtEvidenceTarget(rb, tg)
+	if et.Remote == nil || et.Remote.ID != "lab" || et.Remote.Domain != "tester-dev-dns" || et.Remote.DomainUUID != tg.DomainUUID || et.BaseImageSHA256 != tg.BaseImageSHA256 {
+		t.Fatalf("remote evidence target = %+v (%+v)", et, et.Remote)
+	}
+	if strings.Contains(fmt.Sprintf("%+v %+v", et, *et.Remote), "kvm-lab") {
+		t.Fatal("the evidence names the ssh alias")
+	}
+	if local := vtEvidenceTarget(&vmtarget.Manager{}, tg); local.Remote != nil {
+		t.Fatalf("a local target got a remote part: %+v", local)
+	}
+
+	// A local file at the remote target's path must not be hashed.
+	img := filepath.Join(t.TempDir(), "u.qcow2")
+	if err := os.WriteFile(img, []byte("a local file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	targets := []evidence.Target{
+		{Name: "remote", BaseImage: img, Remote: &evidence.RemoteTarget{ID: "lab"}},
+		{Name: "local", BaseImage: img},
+	}
+	hashTargetImages(targets)
+	if targets[0].BaseImageSHA256 != "" || !strings.Contains(targets[0].Note, "remote host did not report") {
+		t.Fatalf("remote target = %+v", targets[0])
+	}
+	if len(targets[1].BaseImageSHA256) != 64 {
+		t.Fatalf("local target = %+v", targets[1])
 	}
 }

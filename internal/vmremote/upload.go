@@ -87,6 +87,18 @@ func (c *Client) EnsureWorker(ctx context.Context) error {
 	return nil
 }
 
+// WorkerSHA256 is the digest of the worker binary on the remote host, ""
+// before EnsureWorker succeeded.
+func (c *Client) WorkerSHA256() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, sum, ok := strings.Cut(c.worker, "/bin/pilot-")
+	if !ok {
+		return ""
+	}
+	return sum
+}
+
 func (c *Client) executable() (string, error) {
 	if c.Executable != nil {
 		return c.Executable()

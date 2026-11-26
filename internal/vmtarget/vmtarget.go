@@ -127,9 +127,13 @@ type Target struct {
 	// HostKey is the guest's ed25519 host key (`ssh-ed25519 <base64>`),
 	// read once SSH answered; a remote controller pins it. Empty when it
 	// could not be read.
-	HostKey   string    `json:"host_key,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	StartedAt time.Time `json:"started_at"`
+	HostKey string `json:"host_key,omitempty"`
+	// BaseImageSHA256 is the digest of BaseImage when Up created the
+	// target, computed where the image is (a remote host's worker), so an
+	// evidence record never hashes a path on another machine.
+	BaseImageSHA256 string    `json:"base_image_sha256,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	StartedAt       time.Time `json:"started_at"`
 
 	// Conn, when set, replaces the local connection settings everywhere a
 	// target turns into ssh arguments or an inventory entry (SSHBaseArgs,
@@ -595,6 +599,10 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vmtarget: prepare base image: %w", err)
 	}
+	baseSHA, hashErr := baseImageSHA256(baseAbs)
+	if hashErr != nil {
+		slog.Warn("could not hash the base image; evidence will not record its digest", "image", baseAbs, "err", hashErr)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -650,23 +658,24 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	dir := filepath.Join(m.vmDir, opt.Name)
 	now := m.now()
 	tg := &Target{
-		Name:        opt.Name,
-		BaseImage:   baseAbs,
-		Status:      StatusCreating,
-		MAC:         macFor(opt.Name),
-		SSHUser:     user,
-		SSHPort:     22,
-		Network:     network,
-		VCPUs:       vcpus,
-		MemoryMB:    mem,
-		DiskGB:      disk,
-		Dir:         dir,
-		OverlayPath: filepath.Join(dir, "overlay.qcow2"),
-		SeedPath:    filepath.Join(dir, "seed.iso"),
-		KeyPath:     filepath.Join(dir, "id_ed25519"),
-		Hosts:       hosts,
-		CreatedAt:   now,
-		StartedAt:   now,
+		Name:            opt.Name,
+		BaseImage:       baseAbs,
+		BaseImageSHA256: baseSHA,
+		Status:          StatusCreating,
+		MAC:             macFor(opt.Name),
+		SSHUser:         user,
+		SSHPort:         22,
+		Network:         network,
+		VCPUs:           vcpus,
+		MemoryMB:        mem,
+		DiskGB:          disk,
+		Dir:             dir,
+		OverlayPath:     filepath.Join(dir, "overlay.qcow2"),
+		SeedPath:        filepath.Join(dir, "seed.iso"),
+		KeyPath:         filepath.Join(dir, "id_ed25519"),
+		Hosts:           hosts,
+		CreatedAt:       now,
+		StartedAt:       now,
 	}
 	if err = m.registerServiceConsumer(ctx, tg, opt.Services); err != nil {
 		return nil, fmt.Errorf("vmtarget: register service consumer: %w", err)

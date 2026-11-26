@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kjelly/pilot/internal/config"
+	"github.com/kjelly/pilot/internal/evidence"
 	"github.com/kjelly/pilot/internal/factcache"
 	"github.com/kjelly/pilot/internal/vmremote"
 	"github.com/kjelly/pilot/internal/vmtarget"
@@ -149,6 +150,18 @@ func vtNewBackend() (vtBackend, error) {
 func vtRemoteBackend(b vtBackend) *vmremote.Backend {
 	rb, _ := b.(*vmremote.Backend)
 	return rb
+}
+
+// vtEvidenceTarget is t as an evidence record lists it. A remote target
+// names its remote by the config id only (spec §5.7): never the remote
+// host's name, address or ssh alias. Its base image digest comes from the
+// remote host, where the image is.
+func vtEvidenceTarget(b vtBackend, t *vmtarget.Target) evidence.Target {
+	et := evidence.Target{Name: t.Name, Groups: t.Hosts, IP: t.IP, BaseImage: t.BaseImage, BaseImageSHA256: t.BaseImageSHA256}
+	if rb := vtRemoteBackend(b); rb != nil {
+		et.Remote = &evidence.RemoteTarget{ID: rb.Client.Remote.ID, Domain: rb.Domain(t.Name), DomainUUID: t.DomainUUID, WorkerSHA256: rb.Client.WorkerSHA256()}
+	}
+	return et
 }
 
 // vtRemoteFlagFor is the `--remote <id>` to repeat in a hint for b, or "".

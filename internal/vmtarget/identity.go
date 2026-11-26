@@ -2,10 +2,14 @@ package vmtarget
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 )
@@ -170,4 +174,45 @@ func (m *Manager) recordIdentity(ctx context.Context, t *Target) {
 	} else {
 		slog.Debug("could not read the guest host key", "target", t.Name, "err", err)
 	}
+}
+
+// baseImageSHA256 is the digest of a base image. libvirt hands a backing
+// file to its qemu account (mode 0600) while a domain uses it, so the
+// digest is also kept next to the image (<image>.sha256: digest, size and
+// mtime) when it could be computed, and reused while the image's size and
+// mtime still match.
+func baseImageSHA256(path string) (string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	sidecar := path + ".sha256"
+	stamp := fmt.Sprintf("%d %d", fi.Size(), fi.ModTime().UnixNano())
+	if data, err := os.ReadFile(sidecar); err == nil {
+		if sum, rest, ok := strings.Cut(strings.TrimSpace(string(data)), " "); ok && rest == stamp && len(sum) == sha256.Size*2 {
+			return sum, nil
+		}
+	}
+	sum, err := fileSHA256(path)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(sidecar, []byte(sum+" "+stamp+"\n"), 0o644); err != nil {
+		slog.Debug("could not keep the base image digest", "path", sidecar, "err", err)
+	}
+	return sum, nil
+}
+
+// fileSHA256 is the hex digest of the file at path.
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

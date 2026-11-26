@@ -1728,8 +1728,6 @@ func runVtTest(cmd *cobra.Command, args []string) error {
 			// The pinned controller runs Ansible in a container that has
 			// no route to the jump host (spec §3.2).
 			return fmt.Errorf("vm-target test: --evidence-controller does not support remote %q", rb.Client.Remote.ID)
-		case vtEvidenceRecord != "":
-			return fmt.Errorf("vm-target test: --evidence-record does not support remote %q yet", rb.Client.Remote.ID)
 		}
 	}
 	t, err := m.Get(ctx, vtName)
@@ -1762,7 +1760,7 @@ func runVtTestChain(cmd *cobra.Command, args []string, m vtBackend, sess *eviden
 		return err
 	}
 	if inv, rerr := os.ReadFile(invPath); rerr == nil {
-		sess.targets([]evidence.Target{{Name: t.Name, Groups: t.Hosts, IP: t.IP, BaseImage: t.BaseImage}}, string(inv))
+		sess.targets([]evidence.Target{vtEvidenceTarget(m, t)}, string(inv))
 	}
 
 	// Step 1: L1 Syntax Check

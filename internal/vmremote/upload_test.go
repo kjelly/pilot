@@ -28,8 +28,14 @@ func TestEnsureWorkerUploads(t *testing.T) {
 	sum := testBinaryDigest(t)
 	final := filepath.Join(e.dir, "bin", "pilot-"+sum)
 
+	if got := e.client.WorkerSHA256(); got != "" {
+		t.Fatalf("worker digest before EnsureWorker = %q", got)
+	}
 	if err := e.client.EnsureWorker(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if got := e.client.WorkerSHA256(); got != sum {
+		t.Fatalf("worker digest = %q, want %s", got, sum)
 	}
 	if got, err := fileSHA256(final); err != nil || got != sum {
 		t.Fatalf("uploaded digest %q (%v), want %s", got, err, sum)
