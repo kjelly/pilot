@@ -124,3 +124,35 @@ func TestPrepareBaseImage_DefaultProgressIsStdout(t *testing.T) {
 		}
 	}
 }
+
+// TestPrepareBaseImage_UnreadableRawImageFallsBack: libvirt takes over the
+// raw image once a domain uses it as its backing file (libvirt-qemu, 0600,
+// seen on the acceptance host). Without a golden image, the next Up must
+// still get the raw image instead of failing on the copy that builds one.
+func TestPrepareBaseImage_UnreadableRawImageFallsBack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a 0000 file")
+	}
+	m, _ := newTestManager(t, happyVirsh)
+	alias := fakeOSImage(t)
+	pathWithVirtCustomize(t, "echo should-not-run; exit 0")
+	raw := filepath.Join(m.vmDir, "images", alias+"-raw.qcow2")
+	if err := os.MkdirAll(filepath.Dir(raw), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(raw, []byte("taken over by libvirt"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	var progress bytes.Buffer
+	m.SetProgress(&progress)
+	got, err := m.PrepareBaseImage(context.Background(), alias)
+	if err != nil || got != raw {
+		t.Fatalf("PrepareBaseImage = %q, %v; want the raw image %s", got, err, raw)
+	}
+	if !strings.Contains(progress.String(), "cannot copy") || strings.Contains(progress.String(), "should-not-run") {
+		t.Fatalf("progress:\n%s", progress.String())
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(raw), alias+"-golden.qcow2.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("a partial golden image was left: %v", err)
+	}
+}
