@@ -135,19 +135,21 @@ func init() {
 	_ = vtTopologyTestCmd.MarkFlagRequired("verify")
 }
 
-// runTopologyNodesConcurrently runs fn once per spec node, each on its own
-// *vmtarget.Manager (mirrors runVtTopologyUp: Snapshot/Rollback/Reset don't
-// hold Manager's long in-process lock the way Up does, but a fresh Manager
-// per goroutine keeps the pattern consistent and costs nothing). Returns
+// runTopologyNodesConcurrently runs fn once per spec node, each with the
+// backend vtTopoBackend gives it: its own local *vmtarget.Manager
+// (mirrors runVtTopologyUp: Snapshot/Rollback/Reset don't hold Manager's
+// long in-process lock the way Up does, but a fresh Manager per goroutine
+// keeps the pattern consistent and costs nothing), or the one remote
+// Backend, which bounds the requests in flight to max_parallel. Returns
 // the first error encountered, if any.
-func runTopologyNodesConcurrently(spec *vmtarget.TopologySpec, fn func(nm *vmtarget.Manager, n vmtarget.TopologyNode) error) error {
+func runTopologyNodesConcurrently(spec *vmtarget.TopologySpec, fn func(nm vtBackend, n vmtarget.TopologyNode) error) error {
 	var wg sync.WaitGroup
 	errs := make([]error, len(spec.Nodes))
 	for i, n := range spec.Nodes {
 		wg.Add(1)
 		go func(i int, n vmtarget.TopologyNode) {
 			defer wg.Done()
-			nm, merr := vtNewManager()
+			nm, merr := vtTopoBackend()
 			if merr != nil {
 				errs[i] = merr
 				return
@@ -170,7 +172,7 @@ func runTopologyNodesConcurrently(spec *vmtarget.TopologySpec, fn func(nm *vmtar
 // wiring loop, so reverting a node's disk to that snapshot drops its
 // /etc/hosts entries.
 func rewireTopology(spec *vmtarget.TopologySpec, out io.Writer) error {
-	m, err := vtNewManager()
+	m, err := vtTopoBackend()
 	if err != nil {
 		return err
 	}
@@ -203,7 +205,7 @@ func runVtTopologyUp(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	m, err := vtNewManager()
+	m, err := vtTopoBackend()
 	if err != nil {
 		return err
 	}
@@ -228,7 +230,8 @@ func runVtTopologyUp(cmd *cobra.Command, args []string) error {
 		toProvision = append(toProvision, n)
 	}
 
-	// Provision concurrently: each node gets its own *vmtarget.Manager
+	// Provision concurrently: each node gets its own backend (a remote
+	// shares one, see vtTopoBackend); locally its own *vmtarget.Manager
 	// pointed at the same state/vm dirs (mirrors newSiblingManager in
 	// vmtarget_test.go), because Manager.Up holds an in-process mutex
 	// for its ENTIRE call — including the multi-minute boot/SSH wait —
@@ -241,7 +244,7 @@ func runVtTopologyUp(cmd *cobra.Command, args []string) error {
 		wg.Add(1)
 		go func(i int, n vmtarget.TopologyNode) {
 			defer wg.Done()
-			nm, merr := vtNewManager()
+			nm, merr := vtTopoBackend()
 			if merr != nil {
 				errs[i] = merr
 				return
@@ -290,7 +293,7 @@ func runVtTopologyUp(cmd *cobra.Command, args []string) error {
 // adopted). If provisioning or wiring fails, only the nodes this run
 // created are torn down. On success every node belongs to the caller, so a
 // later `topology down` of the same spec removes only the caller's VMs.
-func runFreshTopologyUp(ctx context.Context, cmd *cobra.Command, m *vmtarget.Manager, spec *vmtarget.TopologySpec, serviceBootstrap *vmtarget.ServiceBootstrap) error {
+func runFreshTopologyUp(ctx context.Context, cmd *cobra.Command, m vtBackend, spec *vmtarget.TopologySpec, serviceBootstrap *vmtarget.ServiceBootstrap) error {
 	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
 	if err := requireTopologyAbsent(ctx, m, spec, "--fresh", "tear it down if it is yours, or give this run's nodes names no other session uses"); err != nil {
 		return err
@@ -321,6 +324,20 @@ func runFreshTopologyUp(ctx context.Context, cmd *cobra.Command, m *vmtarget.Man
 }
 
 func resolveTopologyServiceBootstrap(ctx context.Context, spec *vmtarget.TopologySpec) (*vmtarget.ServiceBootstrap, error) {
+	// A remote topology bootstraps without host services: where they run
+	// would have to be decided on the remote host (spec §3.2).
+	if r, err := vtSelectedRemote(); err != nil {
+		return nil, err
+	} else if r != nil {
+		withCapabilities := spec.ServiceCapabilities != nil
+		for _, n := range spec.Nodes {
+			withCapabilities = withCapabilities || n.ServiceCapabilities != nil
+		}
+		if (spec.Services != "" && spec.Services != "none") || withCapabilities {
+			return nil, fmt.Errorf("vm-target topology: remote %q does not support host services (services: none only, no service_capabilities)", r.ID)
+		}
+		return nil, nil
+	}
 	if spec.Services == "" || spec.Services == "none" {
 		return nil, nil
 	}
@@ -356,7 +373,7 @@ func runVtTopologyDown(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	m, err := vtNewManager()
+	m, err := vtTopoBackend()
 	if err != nil {
 		return err
 	}
@@ -390,7 +407,7 @@ var vtTopologyInventoryCmd = &cobra.Command{
 // ansible inventory its 'groups:' declarations describe. Shared by
 // 'topology inventory' (prints/writes it) and 'topology test' (stages it
 // to a temp file for the apply/verify/idempotency runs).
-func renderTopologyInventory(ctx context.Context, m *vmtarget.Manager, spec *vmtarget.TopologySpec, specPath string) (string, error) {
+func renderTopologyInventory(ctx context.Context, m vtBackend, spec *vmtarget.TopologySpec, specPath string) (string, error) {
 	order, groups := spec.Groups()
 	if len(order) == 0 {
 		return "", fmt.Errorf("topology spec %s declares no node 'groups:' — nothing to render", specPath)
@@ -414,7 +431,7 @@ func runVtTopologyInventory(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	m, err := vtNewManager()
+	m, err := vtTopoBackend()
 	if err != nil {
 		return err
 	}
@@ -446,7 +463,7 @@ func runVtTopologyStatus(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	m, err := vtNewManager()
+	m, err := vtTopoBackend()
 	if err != nil {
 		return err
 	}
@@ -488,7 +505,7 @@ func runVtTopologySnapshot(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := runTopologyNodesConcurrently(spec, func(nm *vmtarget.Manager, n vmtarget.TopologyNode) error {
+	if err := runTopologyNodesConcurrently(spec, func(nm vtBackend, n vmtarget.TopologyNode) error {
 		if err := nm.Snapshot(context.Background(), n.Name, vtTopoTag); err != nil {
 			return fmt.Errorf("node %q: %w", n.Name, err)
 		}
@@ -521,7 +538,7 @@ func runVtTopologyRollback(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	out := cmd.OutOrStdout()
-	if err := runTopologyNodesConcurrently(spec, func(nm *vmtarget.Manager, n vmtarget.TopologyNode) error {
+	if err := runTopologyNodesConcurrently(spec, func(nm vtBackend, n vmtarget.TopologyNode) error {
 		if err := nm.Rollback(context.Background(), n.Name, vtTopoTag); err != nil {
 			return fmt.Errorf("node %q: %w", n.Name, err)
 		}
@@ -558,7 +575,7 @@ func runVtTopologyReset(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	out := cmd.OutOrStdout()
-	if err := runTopologyNodesConcurrently(spec, func(nm *vmtarget.Manager, n vmtarget.TopologyNode) error {
+	if err := runTopologyNodesConcurrently(spec, func(nm vtBackend, n vmtarget.TopologyNode) error {
 		if err := nm.Reset(context.Background(), n.Name); err != nil {
 			return fmt.Errorf("node %q: %w", n.Name, err)
 		}
@@ -683,7 +700,7 @@ func runTopologySyntaxCheck(cmd *cobra.Command, sess *evidenceSession) error {
 // requireTopologyAbsent prevents --ephemeral (topology test) and --fresh
 // (topology up) from adopting or later destroying a VM that existed before
 // this invocation. hint says what the operator can do instead.
-func requireTopologyAbsent(ctx context.Context, m *vmtarget.Manager, spec *vmtarget.TopologySpec, flag, hint string) error {
+func requireTopologyAbsent(ctx context.Context, m vtBackend, spec *vmtarget.TopologySpec, flag, hint string) error {
 	targets, err := m.List(ctx)
 	if err != nil {
 		return err
@@ -719,7 +736,7 @@ func provisionEphemeralTopology(ctx context.Context, spec *vmtarget.TopologySpec
 		wg.Add(1)
 		go func(i int, n vmtarget.TopologyNode) {
 			defer wg.Done()
-			nm, err := vtNewManager()
+			nm, err := vtTopoBackend()
 			if err != nil {
 				errs[i] = err
 				return
@@ -763,7 +780,7 @@ func provisionEphemeralTopology(ctx context.Context, spec *vmtarget.TopologySpec
 	return owned, firstErr
 }
 
-func teardownEphemeralTopology(ctx context.Context, m *vmtarget.Manager, out, errOut io.Writer, names []string) error {
+func teardownEphemeralTopology(ctx context.Context, m vtBackend, out, errOut io.Writer, names []string) error {
 	var firstErr error
 	for _, name := range names {
 		if err := m.Down(ctx, name); err != nil {
@@ -824,12 +841,13 @@ func runTopologyTestPipeline(cmd *cobra.Command, spec *vmtarget.TopologySpec, ve
 		// The record names every node with its groups, IP and base image; a
 		// node that cannot be read is still listed by name.
 		var targets []evidence.Target
-		nm, merr := vtNewManager()
+		nm, merr := vtTopoBackend()
 		for _, n := range spec.Nodes {
 			tgt := evidence.Target{Name: n.Name, Groups: n.Groups}
 			if merr == nil {
 				if t, err := nm.Get(context.Background(), n.Name); err == nil {
-					tgt.IP, tgt.BaseImage = t.IP, t.BaseImage
+					tgt = vtEvidenceTarget(nm, t)
+					tgt.Groups = n.Groups
 				}
 			}
 			targets = append(targets, tgt)
@@ -858,7 +876,7 @@ func runTopologyTestPipeline(cmd *cobra.Command, spec *vmtarget.TopologySpec, ve
 
 	snapTag := fmt.Sprintf("pre-test-%d", time.Now().Unix())
 	fmt.Fprintf(out, "=== [Step 3/6] Cluster snapshot: %d node(s) (tag: %s) ===\n", len(spec.Nodes), snapTag)
-	if err := runTopologyNodesConcurrently(spec, func(nm *vmtarget.Manager, n vmtarget.TopologyNode) error {
+	if err := runTopologyNodesConcurrently(spec, func(nm vtBackend, n vmtarget.TopologyNode) error {
 		if serr := nm.Snapshot(context.Background(), n.Name, snapTag); serr != nil {
 			return fmt.Errorf("node %q: %w", n.Name, serr)
 		}
@@ -874,7 +892,7 @@ func runTopologyTestPipeline(cmd *cobra.Command, spec *vmtarget.TopologySpec, ve
 	rollback := delivery.StepFunc(func(context.Context) error {
 		fmt.Fprintf(cmd.ErrOrStderr(), "❌ Test failed. Rolling back every node to %s...\n", snapTag)
 		if err := sess.step("rollback", out, func(io.Writer) error {
-			return runTopologyNodesConcurrently(spec, func(nm *vmtarget.Manager, n vmtarget.TopologyNode) error {
+			return runTopologyNodesConcurrently(spec, func(nm vtBackend, n vmtarget.TopologyNode) error {
 				if err := nm.Rollback(context.Background(), n.Name, snapTag); err != nil {
 					return fmt.Errorf("node %q: %w", n.Name, err)
 				}
@@ -993,7 +1011,7 @@ func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 		}
 		sess.finish(cmd.OutOrStdout(), cmd.ErrOrStderr(), outcome, retErr)
 	}()
-	m, err := vtNewManager()
+	m, err := vtTopoBackend()
 	if err != nil {
 		return err
 	}

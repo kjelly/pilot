@@ -119,19 +119,6 @@ func resolveVMDir() string {
 // the real command can run against shim binaries on a host without libvirt.
 var vtManagerHostSeams *vmtarget.HostSeams
 
-// vtNewManager is this host's Manager for the commands that do not support
-// remote vm-targets yet (topology); a selected remote is refused, never run
-// here.
-func vtNewManager() (*vmtarget.Manager, error) {
-	// A command meant for a remote host must never fall back to this one.
-	if r, err := vtSelectedRemote(); err != nil {
-		return nil, err
-	} else if r != nil {
-		return nil, errRemoteNotSupported(r)
-	}
-	return vtNewLocalManager()
-}
-
 // vtNewLocalManager is this host's Manager.
 func vtNewLocalManager() (*vmtarget.Manager, error) {
 	stateDir, vmDir := resolveStateDir(vmTargetStateFiles...), resolveVMDir()

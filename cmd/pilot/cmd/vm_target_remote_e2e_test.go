@@ -263,3 +263,145 @@ func mustRead(t *testing.T, path string) string {
 	}
 	return string(data)
 }
+
+// TestVMTargetRemoteTopologyEndToEnd drives `topology up --fresh`,
+// `topology inventory`, `topology snapshot`/`rollback` and `topology down`
+// with --remote (spec §5.8, §7 W10): both nodes exist only on the remote
+// host under the name prefix, they are wired to each other through the
+// worker, the inventory reaches each through the jump host, --fresh refuses
+// a node that already exists, and down leaves nothing on either side.
+func TestVMTargetRemoteTopologyEndToEnd(t *testing.T) {
+	e := newE2ERemote(t)
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.qcow2")
+	if err := os.WriteFile(base, []byte("fake-qcow2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	topo := filepath.Join(dir, "remote-lab.yaml")
+	if err := os.WriteFile(topo, []byte("services: none\nnodes:\n"+
+		"  - name: dev-dns\n    base_image: "+base+"\n    groups: [dns]\n    wire: [dev-client]\n"+
+		"  - name: dev-client\n    base_image: "+base+"\n    groups: [client]\n    wire: [dev-dns]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Flags of other topology commands bind these too: restore them.
+	savedTopo, savedFresh, savedTag := vtTopoSpecPath, vtTopoUpFresh, vtTopoTag
+	t.Cleanup(func() { vtTopoSpecPath, vtTopoUpFresh, vtTopoTag = savedTopo, savedFresh, savedTag })
+
+	out := e.run(t, "vm-target", "topology", "up", "--remote", "lab", "--topology", topo, "--fresh")
+	for _, want := range []string{"✓ wired dev-client -> dev-dns", "✓ wired dev-dns -> dev-client"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("topology up output is missing %q:\n%s", want, out)
+		}
+	}
+	names := map[string]bool{}
+	for _, tg := range e.state(t) {
+		names[tg["name"].(string)] = true
+	}
+	if len(names) != 2 || !names["tester-dev-dns"] || !names["tester-dev-client"] {
+		t.Fatalf("remote state names = %v", names)
+	}
+	if _, err := os.Stat(filepath.Join(e.localData, "vm-targets.json")); !os.IsNotExist(err) {
+		t.Fatalf("a remote topology wrote this host's vm-target state: %v", err)
+	}
+
+	inv := filepath.Join(dir, "inventory.yml")
+	e.run(t, "vm-target", "topology", "inventory", "--remote", "lab", "--topology", topo, "--out", inv)
+	text := mustRead(t, inv)
+	for _, want := range []string{"    dev-dns:\n", "    dev-client:\n", "-o ProxyJump=kvm-lab", "-o HostKeyAlias=pilot-lab-tester-dev-dns", "-o HostKeyAlias=pilot-lab-tester-dev-client",
+		"    dns:\n      hosts:\n        dev-dns: {}", "    client:\n      hosts:\n        dev-client: {}"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("topology inventory is missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "tester-dev-dns:") || strings.Contains(text, e.vmDir) {
+		t.Fatalf("the inventory names the remote domain or a remote path:\n%s", text)
+	}
+
+	e.run(t, "vm-target", "topology", "snapshot", "--remote", "lab", "--topology", topo, "--tag", "t1")
+	e.run(t, "vm-target", "topology", "rollback", "--remote", "lab", "--topology", topo, "--tag", "t1")
+	virsh := mustRead(t, e.virshLog)
+	for _, want := range []string{"snapshot-create-as tester-dev-dns t1", "snapshot-create-as tester-dev-client t1", "snapshot-revert tester-dev-dns t1", "snapshot-revert tester-dev-client t1"} {
+		if !strings.Contains(virsh, want) {
+			t.Errorf("the worker did not run virsh %q", want)
+		}
+	}
+
+	// --fresh refuses a topology whose node already exists, before
+	// creating anything.
+	before := len(e.state(t))
+	if out, err := executeVT(t, "vm-target", "topology", "up", "--remote", "lab", "--topology", topo, "--fresh"); err == nil || !strings.Contains(err.Error(), `--fresh requires node "dev-dns" to be absent`) {
+		t.Fatalf("--fresh over an existing topology: %v\n%s", err, out)
+	}
+	if len(e.state(t)) != before {
+		t.Fatal("a refused --fresh changed the remote state")
+	}
+
+	e.run(t, "vm-target", "topology", "down", "--remote", "lab", "--topology", topo)
+	if st := e.state(t); len(st) != 0 {
+		t.Fatalf("remote state after topology down = %v", st)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(e.localData, "vm-target-remote", "lab")); len(entries) != 0 {
+		t.Fatalf("sessions left after topology down: %v", entries)
+	}
+}
+
+// TestVMTargetRemoteTopologyRefusesHostServices: a remote topology cannot
+// use host services; asking for them is refused before ssh runs.
+func TestVMTargetRemoteTopologyRefusesHostServices(t *testing.T) {
+	for name, header := range map[string]string{
+		"services local":        "services: local\n",
+		"service capabilities":  "service_capabilities: [apt]\n",
+		"a node's capabilities": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetVtRemote(t)
+			remoteTestConfig(t, "")
+			log := unreachableRemote(t)
+			savedTopo := vtTopoSpecPath
+			t.Cleanup(func() { vtTopoSpecPath = savedTopo })
+			node := "  - name: n1\n    base_image: ubuntu-24.04\n"
+			if header == "" {
+				node += "    service_capabilities: [apt]\n"
+			}
+			topo := filepath.Join(t.TempDir(), "t.yaml")
+			if err := os.WriteFile(topo, []byte(header+"nodes:\n"+node), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := executeVT(t, "vm-target", "topology", "up", "--remote", "lab", "--topology", topo)
+			if err == nil || !strings.Contains(err.Error(), "does not support host services") {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			if data, _ := os.ReadFile(log); len(data) != 0 {
+				t.Fatalf("ssh ran: %s", data)
+			}
+		})
+	}
+}
+
+// TestVMTargetTopologySharesOneRemoteBackend: every node of a remote
+// topology goes through one Backend, so max_parallel bounds the whole
+// topology; this host still gets a Manager per node.
+func TestVMTargetTopologySharesOneRemoteBackend(t *testing.T) {
+	resetVtRemote(t)
+	remoteTestConfig(t, "lab")
+	a, err := vtTopoBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := vtTopoBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vtRemoteBackend(a) == nil || a != b {
+		t.Fatalf("remote backends %p and %p are not one", a, b)
+	}
+	_ = vtRemote.Set("")
+	l1, err := vtTopoBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, _ := vtTopoBackend()
+	if vtRemoteBackend(l1) != nil || l1 == l2 {
+		t.Fatalf("local managers %p and %p: want two separate ones", l1, l2)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -93,11 +94,38 @@ func vtSelectedRemote() (*config.ResolvedRemote, error) {
 	return cfg.VMTarget.Resolve(vtRemote.value, vtRemote.set)
 }
 
-// errRemoteNotSupported is what a vm-target command returns for a remote
-// it cannot run against yet.
-func errRemoteNotSupported(r *config.ResolvedRemote) error {
-	return fmt.Errorf("vm-target: remote %q is configured, but this command does not support remote vm-targets yet", r.ID)
+// vtTopoBackend is the backend a topology command (and each of its
+// per-node goroutines) uses. This host gets a new Manager per call: a local
+// Manager.Up holds its mutex for the whole boot, so goroutines sharing one
+// would only queue. A remote gets one Backend per remote, config and data
+// dir, shared by every call: its client prepares the worker once and keeps
+// the requests in flight within max_parallel (spec §5.8).
+func vtTopoBackend() (vtBackend, error) {
+	r, err := vtSelectedRemote()
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return vtNewLocalManager()
+	}
+	key := strings.Join([]string{cfgFile, resolvePilotDataDir(), r.ID, vtRemoteSSH}, "\x00")
+	vtTopoBackendsMu.Lock()
+	defer vtTopoBackendsMu.Unlock()
+	if b, ok := vtTopoBackends[key]; ok {
+		return b, nil
+	}
+	b, err := vtNewBackend()
+	if err != nil {
+		return nil, err
+	}
+	vtTopoBackends[key] = b
+	return b, nil
 }
+
+var (
+	vtTopoBackendsMu sync.Mutex
+	vtTopoBackends   = map[string]vtBackend{}
+)
 
 // vtBackend is what the single-target vm-target commands call on the host
 // that runs the VMs: *vmtarget.Manager for this host, *vmremote.Backend for
