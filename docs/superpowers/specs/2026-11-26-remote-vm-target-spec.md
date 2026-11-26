@@ -69,6 +69,8 @@
 
 coding agent 不得自行對驗收主機做下列變更；使用者同意後才執行，並把執行結果記進實跑紀錄。
 
+**狀態**：使用者 2026-11-26 同意 H1–H3，已執行（`cloud-localds`、`virt-customize` 已安裝；`/var/lib/libvirt/images/pilot` 為 `<worker-user>:libvirt 0755`）。
+
 | # | 變更 | 原因 | 建議 |
 |---|---|---|---|
 | H1 | `sudo apt-get install -y cloud-image-utils` | `cloud-localds` 不存在，`Up` 建不出 seed ISO | 同意 agent 執行 |
@@ -474,6 +476,8 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | pilot binary 若為動態連結，遠端 glibc 不同時無法啟動 | W5 實跑時確認；上傳後先執行一次遠端 binary 的檢查並給出明確錯誤 |
 | 驗收主機磁碟只剩 43 GiB | 驗收用最小的磁碟大小；結束後清理；擴充由使用者處理（§2.4） |
 | 重構碰到 evidence 最密集的 CLI 程式碼 | `Conn == nil` 的 golden 測試先寫、先綠，再改呼叫點 |
+| libvirt 把 base image（整條 backing chain）改成 `libvirt-qemu 0600`，domain 拆掉後沒有改回（驗收主機實測） | 無法讀取時：golden image 改用 raw image、overlay 以 `qemu-img create -u` 建立、digest 取自 `<image>.sha256`（已實作並實跑） |
+| 連線中斷後遠端 worker 仍繼續（`ssh -T` 沒有 tty，sshd 不送 SIGHUP） | 回報「結果未知」；`list` 看得到、`down` 經同一個 domain lock 等它做完再拆（A15 實跑） |
 
 ---
 
@@ -482,4 +486,5 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | 日期 | 變更 |
 |---|---|
 | 2026-11-26 | 初版計畫（26–43 人日，PR 0–8）。 |
+| 2026-11-26 | Phase 1（W1–W9）完成：實跑紀錄 `docs/evidence/vm-target/remote-vm-target.md`（candidate `55359bd`，A1–A15 全過）；驗收中發現並修正的問題記在該紀錄。 |
 | 2026-11-26 | 自 `docs/tmp/` 移入 `docs/superpowers/specs/`。改寫成可實作規格：納入使用者的三項決策（D1–D3）與驗收主機的事實；以一次 SSH 一個 request 取代 framing／handshake；以 CLI 端小介面加 `Target.Conn` 取代 `Backend` 大介面；移除 `workflow test`、Go-native remote 驗收、session registry、pinned controller 路由、KVM CI；新增 W1–W3 三個獨立修正。 |
