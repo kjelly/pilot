@@ -176,3 +176,26 @@ func TestBackendExecAndRevert(t *testing.T) {
 		t.Fatalf("exec on a domain pilot did not create: %v", err)
 	}
 }
+
+// TestBackendUpFailureLeavesNoSession: an up the worker reports as failed
+// created nothing remotely, so no session is left here; with
+// keep-on-failure the session stays to reach what was kept.
+func TestBackendUpFailureLeavesNoSession(t *testing.T) {
+	e := newRemoteEnv(t, "serve")
+	b, _ := newBackend(t, e)
+	for keep, wantSession := range map[bool]bool{false: false, true: true} {
+		_, err := b.Up(context.Background(), vmtarget.Options{Name: "up-fails", BaseImage: "u", KeepOnFailure: keep})
+		var re *RemoteError
+		if !errors.As(err, &re) {
+			t.Fatalf("keep=%v: err = %v", keep, err)
+		}
+		s, _ := NewSession(b.DataDir, "lab", "up-fails")
+		if _, statErr := os.Stat(s.Dir); (statErr == nil) != wantSession {
+			t.Fatalf("keep=%v: session present = %v", keep, statErr == nil)
+		}
+	}
+	// A missing target is named as the user typed it.
+	if _, err := b.Get(context.Background(), "gone-missing"); !errors.Is(err, vmtarget.ErrNotFound) || !strings.Contains(err.Error(), `no target named "gone-missing" on remote lab (domain tester-gone-missing)`) {
+		t.Fatalf("get of a missing target: %v", err)
+	}
+}

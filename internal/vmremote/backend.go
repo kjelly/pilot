@@ -125,6 +125,16 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 		ExtraAuthorizedKeys: append([]string{pub}, opt.ExtraAuthorizedKeys...),
 	})
 	if err != nil {
+		// The worker answered: its Up failed and tore down what it built
+		// (unless asked to keep it), so this host's session has nothing to
+		// reach. A transport failure leaves the result unknown; the session
+		// stays for the down that cleans up.
+		var re *RemoteError
+		if errors.As(err, &re) && !opt.KeepOnFailure {
+			if rmErr := s.Remove(); rmErr != nil {
+				slog.Warn("could not remove the session of a failed up", "target", opt.Name, "err", rmErr)
+			}
+		}
 		return nil, err
 	}
 	if resp.Target == nil || resp.Target.HostKey == "" {
@@ -137,6 +147,9 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 // host key from the worker's record.
 func (b *Backend) Get(ctx context.Context, name string) (*vmtarget.Target, error) {
 	resp, err := b.Client.Do(ctx, OpGet, b.Domain(name), nil)
+	if errors.Is(err, vmtarget.ErrNotFound) {
+		return nil, fmt.Errorf("no target named %q on remote %s (domain %s): %w", name, b.remoteID(), b.Domain(name), err)
+	}
 	if err != nil {
 		return nil, err
 	}

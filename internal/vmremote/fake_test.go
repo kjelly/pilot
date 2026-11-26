@@ -121,6 +121,9 @@ func notFound(name string) error { return fmt.Errorf("lookup %q: %w", name, vmta
 func (f *fakeManager) Up(_ context.Context, o vmtarget.Options) (*vmtarget.Target, error) {
 	b, _ := json.Marshal(o)
 	f.record("up %s %s", o.Name, b)
+	if strings.HasSuffix(o.Name, "up-fails") {
+		return nil, fmt.Errorf("vmtarget: prepare base image: permission denied")
+	}
 	return fakeTarget(o.Name), nil
 }
 
