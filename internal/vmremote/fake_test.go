@@ -100,8 +100,10 @@ const (
 )
 
 func fakeTarget(name string) *vmtarget.Target {
+	// Hosts starts with the target's own name, as vmtarget's Up stores it
+	// (captured from a worker's state on the acceptance host).
 	t := &vmtarget.Target{Name: name, Status: vmtarget.StatusRunning, IP: "192.168.122.101", SSHUser: "root", SSHPort: 22,
-		Network: "default", KeyPath: "/remote/vms/" + name + "/id_ed25519", Hosts: []string{"dns"},
+		Network: "default", KeyPath: "/remote/vms/" + name + "/id_ed25519", Hosts: []string{name, "dns"},
 		DomainUUID: "0aea78d3-778e-4a60-b2d8-35e41947dfbd", HostKey: guestHostKey}
 	switch name {
 	case "nokey":

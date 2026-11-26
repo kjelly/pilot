@@ -70,6 +70,17 @@ func TestBackendUp(t *testing.T) {
 	if err := tg.CheckConn(); err != nil {
 		t.Fatalf("the new target is not connectable from here: %v", err)
 	}
+	// The remote domain is not an alias of the logical name.
+	if strings.Join(tg.Hosts, ",") != "dev-dns,dns" {
+		t.Fatalf("hosts = %q, want the logical name and its alias", tg.Hosts)
+	}
+	inv, err := tg.RenderInventory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(inv, "tester-dev-dns:") || !strings.Contains(inv, "    dns:\n      hosts:\n        dev-dns: {}") {
+		t.Fatalf("inventory groups:\n%s", inv)
+	}
 }
 
 // TestBackendUpRefusesServices: a remote target bootstraps without host

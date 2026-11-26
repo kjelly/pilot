@@ -169,6 +169,9 @@ func TestVMTargetRemoteEndToEnd(t *testing.T) {
 			t.Errorf("inventory is missing %q:\n%s", want, inv)
 		}
 	}
+	if strings.Contains(inv, "tester-dev-dns:") {
+		t.Fatalf("the remote domain became an inventory group:\n%s", inv)
+	}
 	if strings.Contains(inv, e.vmDir) || strings.Contains(inv, e.dataDir) {
 		t.Fatalf("the inventory names a path on the remote host:\n%s", inv)
 	}

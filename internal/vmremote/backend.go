@@ -46,6 +46,15 @@ func (b *Backend) local(rt *Target, name string) (*vmtarget.Target, error) {
 	t := rt.Target
 	domain := t.Name
 	t.Name = name
+	// The worker's Up lists the target's own name first in Hosts, as a
+	// local Up does: here that is the remote domain, which must not
+	// become an alias group of the logical name.
+	t.Hosts = append([]string(nil), t.Hosts...)
+	for i, h := range t.Hosts {
+		if h == domain {
+			t.Hosts[i] = name
+		}
+	}
 	t.Dir, t.OverlayPath, t.SeedPath = s.Dir, "", ""
 	t.KeyPath = s.KeyPath()
 	t.Conn = &vmtarget.ConnProfile{
