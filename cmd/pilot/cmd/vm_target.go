@@ -120,6 +120,12 @@ func resolveVMDir() string {
 var vtManagerHostSeams *vmtarget.HostSeams
 
 func vtNewManager() (*vmtarget.Manager, error) {
+	// A command meant for a remote host must never fall back to this one.
+	if r, err := vtSelectedRemote(); err != nil {
+		return nil, err
+	} else if r != nil {
+		return nil, errRemoteNotSupported(r)
+	}
 	stateDir, vmDir := resolveStateDir(vmTargetStateFiles...), resolveVMDir()
 	if s := vtManagerHostSeams; s != nil {
 		return vmtarget.NewManagerWithHostSeams(stateDir, vmDir, *s)
@@ -546,6 +552,7 @@ func runVtRun(cmd *cobra.Command, args []string) error {
 	// child ansible-playbook. But we still need to honour --name
 	// and --sandbox. Parse them ourselves and strip from `args`.
 	args = applyRootFlags(args)
+	args = applyRemoteFlag(args)
 	if vtName == "" {
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--name" && i+1 < len(args) {
@@ -1021,6 +1028,7 @@ func runVtVerify(cmd *cobra.Command, args []string) error {
 	// `args` so we don't re-forward it to `pilot verify` (which
 	// doesn't know --name).
 	args = applyRootFlags(args)
+	args = applyRemoteFlag(args)
 	if vtName == "" {
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--name" && i+1 < len(args) {

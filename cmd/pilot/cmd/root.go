@@ -93,6 +93,14 @@ var versionCmd = &cobra.Command{
 	},
 }
 
+// loadConfigStrict reads the config file and returns its error instead of
+// falling back to the defaults: a caller whose decision the file changes
+// (vm-target's remote host) must not guess what an unreadable file said.
+// The data dir is not resolved here; use loadConfig for that.
+func loadConfigStrict() (*config.Config, error) {
+	return config.Load(cfgFile)
+}
+
 // loadConfig reads the config file and sets cfg.DataDir by the one
 // precedence every command uses: --data-dir, then $PILOT_DATA_DIR, then the
 // config file's data_dir, then ~/.local/share/pilot.

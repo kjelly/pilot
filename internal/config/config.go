@@ -16,6 +16,8 @@ type Config struct {
 	ServicesDir  string        `yaml:"services_dir,omitempty"`
 	Sandbox      SandboxConfig `yaml:"sandbox,omitempty"`
 	HBACServices []string      `yaml:"hbac_services,omitempty"`
+	// VMTarget configures remote KVM hosts for `pilot vm-target --remote`.
+	VMTarget VMTargetConfig `yaml:"vm_target,omitempty"`
 }
 
 // SandboxConfig configures the optional Docker-sandbox mode used by

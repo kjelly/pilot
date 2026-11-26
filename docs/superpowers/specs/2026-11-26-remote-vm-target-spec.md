@@ -130,7 +130,7 @@ vm_target:
       request_timeout: 15m      # 選填；單一 request 的上限
 ```
 
-驗證（設定載入時，任何一項不符就報錯並指名欄位）：
+驗證（vm-target 指令選定 remote 時，對被選中的那一筆執行；任何一項不符就報錯並指名欄位，不改用本機）：
 
 - `<remote-id>`、`name_prefix`：`^[a-z0-9][a-z0-9-]{0,30}$`。
 - `ssh_host`：`^[A-Za-z0-9._-]+$`，不以 `-` 開頭。
@@ -141,6 +141,7 @@ vm_target:
 
 - `vm-target` 的 persistent flag `--remote <remote-id>`。解析順序：旗標，其次 `vm_target.default_remote`，都沒有就是本機。
 - `--remote ""` 明確指定本機，蓋過 `default_remote`。
+- 設定檔讀不到或不是合法 YAML 時，除了 `--remote ""` 之外一律報錯：此時無法判斷 `default_remote` 是否指定了遠端，猜成本機會把 VM 建錯主機（其他指令維持既有的「警告後用預設值」）。
 - `run`、`verify`（`DisableFlagParsing`）用 `extractValueFlag` 取出 `--remote id` 與 `--remote=id`，取出後不得出現在傳給 `ansible-playbook` 的參數裡。`--` 之後的 `--remote` 不處理。
 - remote 模式下 `--vm-dir` 與 `--data-dir` 指的是本機；遠端路徑只來自設定檔。remote 模式下帶 `--vm-dir` 報錯。
 
