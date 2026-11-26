@@ -1,0 +1,483 @@
+# Pilot Remote VM Target：SSH Worker + ProxyJump — 實作規格
+
+> **文件狀態：可開始實作（2026-11-26 修訂）**
+> **設計基準：** `main@d6146db8`（本檔引用的程式碼位置都在這個 commit 核對過）。
+> **本檔位置：** `docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md`（2026-11-26 自 `docs/tmp/` 移入）。
+> **範圍：** `pilot vm-target` 的 VM 改在一台遠端 KVM Host 上建立；Ansible、`pilot verify`、evidence 仍在本機執行，經 SSH ProxyJump 連進遠端 libvirt NAT 內的 guest。
+> **工作項目：** §7 只列 coding agent 能獨立完成的工作。需要使用者授權或操作的事列在 §2，不是工作項目。
+> **名稱：** 依本規格新增、會進 Git 的檔案（runbook、evidence、範例設定、測試 fixture）只能用佔位符（`<kvm-alias>`、`<worker-user>`、`<remote-id>`）或測試用假值，不得寫入真實主機名稱、IP 或 SSH alias。
+
+---
+
+## 0. 決策摘要
+
+| ID | 決策 | 來源 |
+|---|---|---|
+| D1 | 驗收主機是使用者指定的一台遠端 KVM Host（也是之後的遠端開發機），本檔以 `<kvm-alias>` 表示它的 SSH alias。coding agent 直接對它實跑驗收；真實的 alias 由使用者在開工時提供，只存在使用者本機設定與 `tmp/` 下的驗收設定檔，不進 Git。 | 使用者，2026-11-26 |
+| D2 | Worker binary 由 Controller 自動上傳：遠端沒有 `<remote_data_dir>/bin/pilot-<sha256>` 時，把本機正在執行的 pilot binary 經 SSH 傳過去。不需要人手安裝，也不做版本協商（兩端是同一個 binary）。 | 使用者，2026-11-26 |
+| D3 | 隔離只做三件事：SSH 帳號（各自的 `remote_data_dir`）、domain 名稱前綴、操作前比對 domain UUID。不做 request 重放、recover、session registry、GC。 | 使用者，2026-11-26 |
+| D4 | 一次 SSH 執行就是一個 request：固定的指令列、stdin 一份 JSON request、stdout 一份 JSON response。沒有長連線、framing 或 daemon。 | 本規格 |
+| D5 | 不抽 `vmtarget.Backend` 大介面。CLI 端用一個只含它實際呼叫的方法的小介面；遠端實作回傳一般的 `vmtarget.Target`，連線方式放在新的 `Target.Conn` 欄位。`Conn` 為 nil 時所有既有輸出逐 byte 不變。 | 本規格 |
+| D6 | 只有 vm backend 支援 `--remote`。docker-target 不做（AGENTS §5.1 的問題的答案：容器 target 的用途是本機快速測試，沒有把它移到遠端的需求）。 | 本規格 |
+| D7 | 分兩階段交付：Phase 1 單一 VM，Phase 2 topology。Phase 2 在 Phase 1 的實跑紀錄提交後才開始。 | 本規格 |
+
+不變式：
+
+1. 沒有設定 `--remote` 或 `vm_target.default_remote` 時，行為與現在完全相同。remote 失敗時一律報錯，不改用本機 backend。
+2. 私鑰不跨主機：跳板機金鑰由使用者的 `~/.ssh/config` 管理，pilot 不讀；Worker 對 guest 的金鑰留在遠端；Controller 對 guest 的金鑰留在本機，只有公鑰傳給 Worker。
+3. Controller 對 guest 的連線一律 `StrictHostKeyChecking=yes`，host key 來自 Worker 讀回的值。不關閉跳板機的 host key 檢查。
+4. SSH 指令列上不出現任何使用者輸入的資料。指令列只有設定檔裡通過字元檢查的路徑；其餘全部在 stdin 的 JSON 裡。
+5. 不開 DNAT，不要求本機有到 NAT 子網的路由，guest 不暴露到 LAN。
+
+---
+
+## 1. 現況（已核對）
+
+| 項目 | `main@d6146db8` 的現況 | 位置 |
+|---|---|---|
+| Manager 建立 | `vtNewManager()` 直接回傳 `*vmtarget.Manager`；具體型別引用 41 處，都在兩個檔案 | `cmd/pilot/cmd/vm_target.go:122`、`vm_target_topology.go` |
+| libvirt URI | 固定 `LIBVIRT_DEFAULT_URI=qemu:///system` | `internal/vmtarget/vmtarget.go:283` |
+| Manager 對 guest 的 SSH | `StrictHostKeyChecking=no`、`UserKnownHostsFile=/dev/null`，金鑰是 `Target.KeyPath` | `vmtarget.go:428` |
+| cloud-init 公鑰 | `buildSeed` 只寫入一把公鑰 | `vmtarget.go:735`–`800` |
+| Inventory | `writeSSHHost` 用 `fmt.Fprintf` 組 YAML，ControlPath 放 `ansible_ssh_args` | `vmtarget.go` `RenderInventory`、`ControlDir` |
+| Image 準備 | 十多處 `fmt.Print*`、`cmd.Stdout = os.Stdout` 直接寫 stdout | `internal/vmtarget/imagemanager.go:69`–`135` |
+| Fact cache | `dropFacts` 只在 `Up`（`:508`）與 teardown（`:1113`）呼叫；`Rollback`、`Reset` 沒有 | `vmtarget.go` |
+| Domain UUID | `Target` 沒有 UUID 欄位；只有 service consumer 有 UUID 檢查 | `internal/vmtarget/service_consumer.go:44`–`81` |
+| Go SSH allowlist | 允許 `ConnectTimeout`、`ProxyJump`、`ServerAlive*`、`StrictHostKeyChecking`、`UserKnownHostsFile`；沒有 `HostKeyAlias`、`IdentitiesOnly` | `internal/sshdial/sshdial.go:48` |
+| Flag 解析 | `vm-target run`、`verify` 是 `DisableFlagParsing: true`，旗標由 `extractValueFlag` 手動取出 | `vm_target.go:406`、`:1011`、`:435` |
+| Deploy 的 Ansible 環境 | 只設 `ANSIBLE_HOME`，不改 `HOME`，所以 `~/.ssh/config` 的 alias 在 deploy 內仍可解析 | `cmd/pilot/cmd/deploy.go:143` |
+| 設定檔 | `Config` 沒有 `vm_target` 區段 | `internal/config/config.go:14` |
+
+---
+
+## 2. 需要使用者處理的事（不是工作項目）
+
+### 2.1 驗收主機的事實（2026-11-26 以 `ssh <kvm-alias>` 唯讀查得）
+
+| 項目 | 結果 |
+|---|---|
+| OS／架構 | Ubuntu 24.04.5，`Linux x86_64`（與本機相同） |
+| 資源 | 16 vCPU、54 GiB RAM（可用約 53 GiB）、根檔案系統剩 43 GiB |
+| 帳號 | `<worker-user>`，在 `libvirt`、`docker`、`sudo` 群組；`sudo -n` 可用 |
+| KVM／libvirt | `/dev/kvm` 存在；`virsh -c qemu:///system` 可用；`default` 網路 active（`virbr0`，DHCP `192.168.122.2`–`.254`）；目前沒有任何 domain |
+| 工具 | 有 `virsh`、`qemu-img`、`setfacl`、`ssh-keygen`；**沒有 `cloud-localds`、`virt-customize`** |
+| VM 目錄 | `/var/lib/libvirt/images` 是 `root:root 0711`；`/var/lib/libvirt/images/pilot` 不存在 |
+| sshd | `AllowTcpForwarding yes`、`DisableForwarding no`、`PermitOpen any`、`MaxSessions 10`、`MaxStartups 10:30:100` |
+| 本機 SSH 設定 | alias 可用 BatchMode 登入（host key 已在 known_hosts）；`ForwardAgent no` |
+
+### 2.2 開工前需要使用者授權的主機變更
+
+coding agent 不得自行對驗收主機做下列變更；使用者同意後才執行，並把執行結果記進實跑紀錄。
+
+| # | 變更 | 原因 | 建議 |
+|---|---|---|---|
+| H1 | `sudo apt-get install -y cloud-image-utils` | `cloud-localds` 不存在，`Up` 建不出 seed ISO | 同意 agent 執行 |
+| H2 | `sudo apt-get install -y libguestfs-tools` | 沒有 `virt-customize` 時 image 不預裝 python3，每台 VM 開機都用 cloud-init 安裝，較慢 | 同意 agent 執行；不裝也能運作 |
+| H3 | 建立 `/var/lib/libvirt/images/pilot`，擁有者 `<worker-user>` | Worker 以 `<worker-user>` 身分寫 overlay 與 seed | 同意 agent 執行 `sudo install -d -o <worker-user> -g libvirt -m 0755 …`；實際需要的權限以 W5 實跑為準 |
+
+### 2.3 使用者本機設定（不進 Git）
+
+`~/.config/pilot/config.yaml` 加入 §4.1 的 `vm_target.remotes`，`ssh_host` 填自己的 alias。agent 驗收時用 `--config` 指向 `tmp/` 下的設定檔，不改使用者的檔案。
+
+### 2.4 上線後事項（由使用者決定何時做）
+
+- 多人共用同一台主機時，每人使用自己的 SSH 帳號與 `remote_data_dir`。
+- 磁碟只剩 43 GiB：base image 加多台 30 GiB（thin）overlay 可能用完，需要時由使用者擴充。
+
+---
+
+## 3. 範圍
+
+### 3.1 本規格要做
+
+1. 三個與 remote 無關、可獨立合併的修正（W1–W3）。
+2. Phase 1：單一 VM 的 `up/down/list/show-inventory/ssh/shell/exec/wire/snapshot/rollback/reset/resize-disk/run/verify/test` 支援 `--remote`。
+3. Phase 2：`topology up/down/inventory/test/reset` 支援 `--remote`（只支援 `services: none`）。
+4. `--evidence-record` 在 remote 下產生正確的 record。
+5. 對驗收主機的實跑紀錄與 runbook。
+
+### 3.2 明確不做（遇到時報錯，不默默改走別的路徑）
+
+| 組合 | 行為 |
+|---|---|
+| `--remote` 加 `run --sandbox`（container 內跑 Ansible） | 拒絕：container 內沒有跳板機的 SSH 設定與金鑰 |
+| `--remote` 加 `--evidence-controller=pinned` | 拒絕，理由同上 |
+| `--remote` 加 topology `services: local` 或 `--services` | 拒絕：service 位置的判定要在遠端做，本規格不含 |
+| 本機與遠端 OS／架構不同 | 拒絕上傳 Worker，訊息列出兩邊的 `uname -sm` |
+| 一個 topology 跨多台 KVM Host | 不支援：一次指令只有一個 remote |
+| docker-target `--remote` | 沒有這個旗標（D6） |
+
+下列項目已從本規格移除，需要時另寫規格：用真正的 `pilot deploy`／`pilot reconcile` 驅動的 `workflow test`、Go-native reconcile 的 remote 驗收、request 冪等重放與 `sessions` 指令、pinned controller 的 remote 路由、CI 上的 KVM lab。
+
+---
+
+## 4. 介面契約
+
+### 4.1 設定
+
+擴充 `internal/config/config.go`：
+
+```yaml
+vm_target:
+  default_remote: ""            # 空字串：不使用 remote
+  remotes:
+    <remote-id>:
+      ssh_host: <kvm-alias>     # 必填；~/.ssh/config 的 Host alias
+      remote_data_dir: ""       # 選填；預設遠端家目錄下的 .local/share/pilot-remote（見 §4.5）
+      vm_dir: ""                # 選填；預設 /var/lib/libvirt/images/pilot
+      name_prefix: ""           # 選填；預設本機使用者名稱
+      max_parallel: 4           # 選填；同時進行的 SSH request 上限
+      request_timeout: 15m      # 選填；單一 request 的上限
+```
+
+驗證（設定載入時，任何一項不符就報錯並指名欄位）：
+
+- `<remote-id>`、`name_prefix`：`^[a-z0-9][a-z0-9-]{0,30}$`。
+- `ssh_host`：`^[A-Za-z0-9._-]+$`，不以 `-` 開頭。
+- `remote_data_dir`、`vm_dir`：絕對路徑，`^/[A-Za-z0-9._/-]+$`，不含 `..`。
+- `max_parallel`：1–8（上限來自 sshd 的 `MaxSessions 10`、`MaxStartups 10:30:100`）。
+
+### 4.2 `--remote`
+
+- `vm-target` 的 persistent flag `--remote <remote-id>`。解析順序：旗標，其次 `vm_target.default_remote`，都沒有就是本機。
+- `--remote ""` 明確指定本機，蓋過 `default_remote`。
+- `run`、`verify`（`DisableFlagParsing`）用 `extractValueFlag` 取出 `--remote id` 與 `--remote=id`，取出後不得出現在傳給 `ansible-playbook` 的參數裡。`--` 之後的 `--remote` 不處理。
+- remote 模式下 `--vm-dir` 與 `--data-dir` 指的是本機；遠端路徑只來自設定檔。remote 模式下帶 `--vm-dir` 報錯。
+
+### 4.3 名稱
+
+- 使用者給的名稱是邏輯名稱（`--name dev-dns`），也是 inventory 的 host key。
+- 遠端的 domain 名稱是 `<name_prefix>-<邏輯名稱>`。Worker 只看到這個名稱；MAC 由它推導，所以不同前綴不會撞。
+- `list --remote` 只列出前綴相符的 target，顯示時去掉前綴；另印一行「另有 N 個其他前綴的 target」（N>0 時）。
+- 邏輯名稱相同的兩個 session 會操作同一台 VM，這與本機 vm-target 現在的行為相同。
+
+### 4.4 Worker 指令
+
+隱藏子指令 `pilot vm-target worker`，只供 Controller 經 SSH 呼叫：
+
+```text
+ssh -T -o BatchMode=yes <ssh_host> -- \
+  <remote_data_dir>/bin/pilot-<sha256> --data-dir <remote_data_dir> vm-target --vm-dir <vm_dir> worker
+```
+
+- stdin：一份 JSON request，上限 16 MiB，超過就拒絕。
+- stdout：只有一份 JSON response。Worker 內任何其他輸出都寫 stderr（見 W3）。
+- stderr：進度與診斷，Controller 原樣轉到本機 stderr。
+- Worker 的結束碼：寫出了 response 就是 0（操作成功或失敗都記在 response 裡）；寫不出 response 才非 0。
+
+Request：
+
+```json
+{"v": 1, "op": "up", "name": "alice-dev-dns", "args": { }}
+```
+
+| `op` | `args` | Response 的內容 |
+|---|---|---|
+| `up` | `Options` 的欄位（`base_image`、`ssh_user`、`vcpus`、`memory_mb`、`disk_gb`、`network`、`hosts`、`ssh_timeout`、`boot_timeout`、`keep_on_failure`）加 `extra_authorized_keys` | `target` |
+| `get` | 無 | `target` |
+| `list` | 無 | `targets` |
+| `down` | 無 | 無 |
+| `exec` | `argv`、`stdin_b64` | `exec`：`stdout_b64`、`stderr_b64`、`exit_code` |
+| `snapshot`、`rollback` | `tag` | `rollback` 另回 `target` |
+| `reset` | 無 | `target` |
+| `resize_disk` | `new_gb` | 無 |
+
+Response：
+
+```json
+{"v": 1, "ok": true, "target": { }, "error": null}
+```
+
+- `target` 是 `vmtarget.Target` 的 JSON 加上 `domain_uuid`、`host_key`（guest 的 `/etc/ssh/ssh_host_ed25519_key.pub` 內容）、`base_image_sha256`。Controller 不使用其中的 `key_path`、`dir`、`overlay_path`、`seed_path`。
+- `error`：`{"kind": "...", "message": "..."}`。`kind` 至少有 `not_found`、`uuid_mismatch`、`invalid_request`、`failed`。
+- 未知的 `v`、`op` 或 `args` 欄位：`invalid_request`，不執行任何操作。
+- `exec` 的 `stdin_b64` 與輸出不得寫進任何 log 或 error message。
+
+Controller 對結果的分類（每一種都有測試）：
+
+| 觀察到的結果 | 回報 |
+|---|---|
+| ssh 結束碼 255，或沒有收到完整的 JSON | 傳輸失敗。`up`、`down`、`rollback`、`reset`、`resize_disk`、`snapshot` 的訊息要說「結果未知，請用 `list --remote` 確認」；不自動重試 |
+| 收到 JSON，`ok: false` | 操作失敗，顯示 `error.kind` 與 `message` |
+| `exec` 的 `ok: true`、`exit_code` 非 0 | guest 指令失敗；`vm-target exec` 以該結束碼結束 |
+| 超過 `request_timeout` | 逾時；終止 ssh 子行程（含其 process group），訊息同傳輸失敗 |
+
+### 4.5 Worker binary 上傳
+
+每次 remote 指令開始時做一次（同一個行程內只做一次）：
+
+1. 計算 `os.Executable()` 的 SHA-256，遠端路徑是 `<remote_data_dir>/bin/pilot-<sha256>`。
+2. 執行 `ssh <ssh_host> -- uname -sm`，與本機的 OS／架構比對，不同就拒絕。
+3. 執行遠端的 `sha256sum <路徑>`。檔案不存在或雜湊不符時上傳：經 `ssh … 'cat > <暫存檔>'` 以 stdin 傳送，之後 `chmod 0755`、`mv` 到最終路徑，再跑一次 `sha256sum` 確認。
+4. 上傳成功後刪除同目錄下超過 7 天沒被用過的其他 `pilot-*`（每次使用時 `touch` 目前的 binary）。
+
+第 2、3 步的遠端指令字串只由通過 §4.1 字元檢查的路徑與固定文字組成。
+
+`remote_data_dir` 留空時，Controller 先執行一次 `ssh <ssh_host> -- 'printf %s "$HOME"'` 取得遠端家目錄，結果必須通過同一個路徑檢查，之後使用 `<home>/.local/share/pilot-remote`。
+
+---
+
+## 5. 設計
+
+### 5.1 CLI 端的小介面（D5）
+
+在 `cmd/pilot/cmd` 新增（名稱可調整）：
+
+```go
+// vtBackend is what the vm-target commands call on a target backend.
+type vtBackend interface {
+    Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Target, error)
+    Get(ctx context.Context, name string) (*vmtarget.Target, error)
+    List(ctx context.Context) ([]vmtarget.Target, error)
+    Down(ctx context.Context, name string) error
+    ExecStdin(ctx context.Context, name string, argv []string, stdin io.Reader) (*vmtarget.CommandResult, error)
+    Snapshot(ctx context.Context, name, tag string) error
+    Rollback(ctx context.Context, name, tag string) error
+    Reset(ctx context.Context, name string) error
+    ResizeDisk(ctx context.Context, name string, newGB int) error
+}
+```
+
+- 實作時先列出 `vm_target.go`、`vm_target_topology.go`、`vm_target_evidence.go` 實際對 `*vmtarget.Manager` 呼叫的每一個方法；介面要涵蓋全部，上面只是起點。
+- `Exec`／`ExecStdin` 現在回傳未匯出的 `*cmdResult`；匯出成 `CommandResult`（型別別名即可），不改欄位。
+- `*vmtarget.Manager` 直接滿足這個介面（必要時加一層很薄的 adapter）。
+- `vtNewManager()` 改成 `vtNewBackend(cmd)`：沒有 remote 時回傳本機 Manager，有 remote 時回傳 `remoteBackend`。
+- `PrepareBaseImage` 在 remote 模式下不在本機呼叫；`up` 的 `base_image` 原樣交給 Worker，由 Worker 呼叫。
+
+### 5.2 `remoteBackend`
+
+放在新 package `internal/vmremote`（transport、上傳、request/response 型別、結果分類），`cmd` 端只做組裝。
+
+- 每個方法：把邏輯名稱加上前綴 → 送一個 request → 把回來的 `target` 轉成本機用的 `vmtarget.Target`：
+  - `Name` 換回邏輯名稱；`Hosts` 原樣。
+  - `KeyPath` 換成本機的 Controller 金鑰路徑（§5.3）。
+  - `Dir`、`OverlayPath`、`SeedPath` 清空。
+  - `Conn` 填入 §5.4 的連線設定。
+- `Up`：先確保 Controller 金鑰存在，把公鑰放進 `extra_authorized_keys`。成功後把 `host_key` 寫進 known_hosts（§5.3），再清本機 fact cache（§5.5）。
+- `Rollback`、`Reset`：成功後用回傳的 `host_key` 重寫 known_hosts，清本機 fact cache。
+- `Down`：成功後刪除本機的 session 目錄與 ControlPath 目錄，清本機 fact cache。Worker 回 `not_found` 時視為成功（冪等），仍清本機資料。
+- 同時進行的 request 數量用 semaphore 限制在 `max_parallel`。
+
+Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(stateDir, vmDir)`，只做 dispatch，不含業務邏輯。
+
+### 5.3 金鑰與 host key
+
+本機 session 目錄：`<本機 data dir>/vm-target-remote/<remote-id>/<邏輯名稱>/`（`0700`）：
+
+| 檔案 | 內容 |
+|---|---|
+| `id_ed25519`（`0600`）、`id_ed25519.pub` | Controller 對 guest 的金鑰；`up` 時不存在就產生 |
+| `known_hosts`（`0600`） | 一行：`<HostKeyAlias> <host_key>`；每次 `up`、`rollback`、`reset` 重寫 |
+
+- `HostKeyAlias` 是 `pilot-<remote-id>-<遠端 domain 名稱>`，與 IP 無關。
+- `extra_authorized_keys` 的每一項在 Worker 端驗證：單行、`ssh-ed25519`／`ssh-rsa`／`ecdsa-sha2-*` 開頭、第二欄是合法 base64、沒有控制字元、不以 option（`command=`、`from=` 等）開頭、長度上限 8 KiB；去除重複。任何一項不符就 `invalid_request`，不建 VM。
+- `Options` 新增 `ExtraAuthorizedKeys []string`；`buildSeed` 把它們接在既有那把公鑰之後。欄位為空時產生的 user-data 與現在逐 byte 相同（golden test）。
+- Worker 在 `Up`、`Get`、`Rollback`、`Reset` 之後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證格式後放進 `host_key`。讀不到時該操作失敗（不回傳沒有 host key 的 target）。
+- session 目錄的路徑必須符合 `sshdial` 的 `optionValueRe`（`^[A-Za-z0-9._,:@/+=-]+$`）；本機 data dir 路徑含其他字元時 `up` 直接報錯並說明原因。
+
+### 5.4 `Target.Conn` 與 inventory
+
+`vmtarget.Target` 新增不序列化的欄位：
+
+```go
+// Conn, when set, replaces the local connection settings of t: the commands
+// reach the guest through a jump host with a pinned host key.
+Conn *ConnProfile `json:"-"`
+
+type ConnProfile struct {
+    ProxyJump      string // ssh alias of the KVM host
+    KnownHostsFile string
+    HostKeyAlias   string
+    ControlDir     string
+}
+```
+
+`SSHBaseArgs`、`ControlDir`、`RenderInventory`（`writeSSHHost`）在 `Conn != nil` 時改用它；`Conn == nil` 時輸出與現在逐 byte 相同（golden test 鎖住 `show-inventory` 與 topology inventory）。
+
+Remote 的 host 條目：
+
+```yaml
+    dev-dns:
+      ansible_connection: ssh
+      ansible_host: 192.168.122.101
+      ansible_user: root
+      ansible_port: 22
+      ansible_ssh_private_key_file: <session 目錄>/id_ed25519
+      ansible_ssh_args: -o ControlMaster=auto -o ControlPath=<ControlDir>/%C -o ControlPersist=60s
+      ansible_ssh_common_args: -o ProxyJump=<kvm-alias> -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<session 目錄>/known_hosts -o HostKeyAlias=<alias>
+```
+
+- 選項的分配不能改：`ansible_ssh_args` 只放三個 mux 選項（`sshdial` 的 `multiplexOptions`），其餘放 `ansible_ssh_common_args`。
+- `ControlDir` 沿用既有的短路徑規則，但 remote 的目錄名稱要由 `remote-id` 加遠端 domain 名稱推導，不能只用 IP（不同 remote 會配到相同的 `192.168.122.x`）。完整 socket 路徑不得超過 108 bytes（AGENTS §5.11 第 4 點）。
+- `ProxyJump` 那一跳讀的是使用者的 `~/.ssh/config`，指令列上的 `-i`、`UserKnownHostsFile`、`IdentitiesOnly` 不會套用到它。這是預期行為，要有測試用 `ssh -G` 鎖住。
+- `show-inventory`、`ssh`、`shell`、`run`、`verify`、`test`、topology inventory 全部從同一個 `Target`（含 `Conn`）產生連線參數，不得各自組字串。
+
+`exec`、`wire` 走 Worker（Worker 對 guest 的既有 SSH）；`ssh`、`shell`、Ansible、`pilot verify` 走本機 ProxyJump。
+
+### 5.5 Fact cache
+
+- Worker 端 Manager 的 `dropFacts` 清的是遠端的 cache，沒有作用但無害，維持不動。
+- `remoteBackend` 用 `factcache.Dropper(<本機 data dir>)` 清本機 cache，對象是該 target 的 `inventoryNames()`（邏輯名稱加 `Hosts`）。時機：`Up`、`Down`、`Rollback`、`Reset` 成功之後。清理失敗時該指令失敗。
+
+### 5.6 Domain UUID 檢查（D3）
+
+- `Target` 新增 `DomainUUID string`（`json:"domain_uuid,omitempty"`）。`Up` 在 domain 啟動後以 `virsh domuuid` 讀回並存進 state。
+- `Down`、`Exec`/`ExecStdin`、`Snapshot`、`Rollback`、`Reset`、`ResizeDisk` 開始前：state 有 UUID 時讀目前的 `virsh domuuid` 比對，不符就拒絕並回 `uuid_mismatch`，不做任何變更。domain 不存在的處理維持現狀。
+- state 沒有 UUID 的舊 target 不檢查。這個檢查對本機與 remote 都生效。
+- 讀 UUID 的方式比照 `service_consumer.go` 既有的寫法。
+
+### 5.7 Evidence（`--evidence-record` 加 `--remote`）
+
+- record 的 target 區段多記：`remote`（`<remote-id>`，不是主機名稱或 alias）、遠端 domain 名稱、`domain_uuid`、`base_image_sha256`（來自 Worker）、Worker binary 的 SHA-256。
+- 實作時先找出 evidence 程式碼裡所有讀本機檔案取得 target 資訊的地方（base image 雜湊、金鑰路徑）；remote 模式下不得讀本機路徑。
+- inventory 區段照常記錄 rendered inventory；`redaction` 掃描要涵蓋新增的欄位。record 不得含 SSH alias、主機名稱或跳板機 IP。
+
+### 5.8 Topology（Phase 2）
+
+- `topology up/down/inventory/test/reset` 接受 `--remote`；每個 node 的操作經同一個 `remoteBackend`。
+- `runTopologyNodesConcurrently` 的並行度在 remote 模式下受 `max_parallel` 限制。
+- `--fresh`、`--ephemeral` 的「只清這次建立的 node」規則不變；「是否已存在」用 Worker 的 `get` 判斷。
+- wire、clock recovery 用 `ExecStdin` 經 Worker 執行；rollback 之後的 rewire 與 fact cache 清理順序比照本機。
+- `spec.Services` 不是空字串也不是 `none`，或任何 node 有 `service_capabilities` 時，remote 模式報錯（§3.2）。
+
+---
+
+## 6. 測試要求
+
+每個工作項目的 DoD 都包含下列適用的部分：
+
+- `go build ./...`、受影響 package 的 `go test`；懷疑有 race 的 package 加 `-race`。完整 `go test ./...` 交給 CI。
+- gate 與分類要同時有「通過」與「觸發」的案例（AGENTS §5.12）。
+- 解析外部指令輸出的地方，fixture 來自對驗收主機的真實擷取（AGENTS §5.6）：`virsh domuuid`、`uname -sm`、`sha256sum`、guest 的 host key 檔、ssh 在連線失敗時的 stderr 與結束碼。
+- 不需要 KVM 的測試用假的 `ssh`（`PATH` 上的 shim）驅動：shim 在本機直接執行 Worker，或回傳預先準備的結果。
+- 需要真實主機的測試比照 repo 既有 live test 的寫法（例如 `TestLiveGoApplyDriver`）：由環境變數指定 remote 與設定檔，沒有設定時 skip。
+- 至少一個測試從 cobra 指令一路走到假 `ssh` 再讀回結果（AGENTS §5.15）。
+
+---
+
+## 7. 工作項目
+
+W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
+
+### W1：`sshdial` 接受 `HostKeyAlias`、`IdentitiesOnly`
+
+- `allowedOptions` 加這兩個 key，其他不動。`IdentitiesOnly` 的值只接受 `yes`／`no`；`HostKeyAlias` 的值另加檢查 `^[A-Za-z0-9._-]+$`。
+- 測試：`TargetFromHostVars` 接受 §5.4 的 host 條目並產生預期的 ssh 參數；`ProxyCommand`、`LocalForward`、未知選項、`IdentitiesOnly=maybe` 仍被拒絕。
+- 用真實的 `ssh -G` 驗證產生的參數解析出預期的 `hostkeyalias`、`identitiesonly`、`proxyjump`、`userknownhostsfile`。
+
+### W2：`Rollback`、`Reset` 之後清 fact cache（本機既有缺口）
+
+- `Manager.Rollback`、`Manager.Reset` 成功還原之後呼叫 `m.dropFacts(ctx, t.inventoryNames())`；失敗時回傳錯誤。
+- 測試：用可注入的 `dropFacts` 確認兩個方法各呼叫一次、主機清單正確、`dropFacts` 失敗時方法回傳錯誤；把呼叫拿掉時測試會失敗。
+- 合併前先 `git grep` 其他會讓 guest 回到舊狀態的路徑（topology 的 cluster rollback、test chain 的 auto-rollback），確認它們經過這兩個方法或補上，並在 commit message 寫出搜尋範圍與結果。
+
+### W3：`imagemanager` 的輸出改成可注入
+
+- `Manager` 新增進度 writer（預設 `os.Stdout`，維持現有 CLI 輸出）；`imagemanager.go` 的 `fmt.Print*` 與 `cmd.Stdout = os.Stdout` 改寫到它。
+- 掃 `internal/vmtarget` 其餘直接寫 `os.Stdout` 的地方，一併處理。
+- 測試：writer 換成 buffer 時，`PrepareBaseImage` 的各分支不對 `os.Stdout` 寫任何東西；預設 writer 下輸出文字不變。
+
+### W4：設定與 `--remote` 解析
+
+- §4.1 的設定結構與驗證；§4.2 的旗標解析。
+- 測試：每條驗證規則的通過與拒絕案例；`--remote` 在子指令前後、`=` 形式、`--remote ""` 蓋過 `default_remote`；`run`／`verify` 不把 `--remote` 傳給 ansible；沒有任何 remote 設定時所有既有指令的行為不變。
+- 這個項目結束時，帶 `--remote` 的指令回報「尚未支援」並以非 0 結束（之後的項目逐一接上）。
+
+### W5：Worker 與傳輸
+
+- `vm-target worker`（隱藏）、`internal/vmremote` 的 request/response、§4.4 的結果分類、§4.5 的上傳。
+- Worker 的進度輸出用 W3 的 writer 導到 stderr。
+- 測試（假 `ssh`）：每個 `op` 的往返；未知 `v`／`op`／欄位被拒絕且沒有呼叫 Manager；request 超過 16 MiB 被拒絕；§4.4 表中四種結果各一個案例；Worker 在 stdout 多印一行時 Controller 判為傳輸失敗；逾時會終止子行程；`exec` 的 stdin 不出現在任何輸出或錯誤訊息裡；上傳的三個分支（已存在、不存在、雜湊不符）與 OS／架構不同被拒絕。
+- 實跑（需要 §2.2 的 H1、H3）：對驗收主機執行上傳與 `list`，確認回傳空清單；確認遠端 binary 能啟動（若 binary 動態連結而無法啟動，把建置方式的要求寫進 runbook 並讓上傳後的檢查報出明確訊息）。
+
+### W6：Controller 金鑰、host key、UUID
+
+- §5.3、§5.6；`Options.ExtraAuthorizedKeys` 與 `buildSeed`；`Target.DomainUUID`；Worker 的 `host_key`、`base_image_sha256`。
+- 測試：公鑰驗證的每條規則；`ExtraAuthorizedKeys` 為空時 user-data 的 golden；UUID 相符、不符、state 沒有 UUID 三種情況；known_hosts 的內容與權限；路徑含不允許字元時 `up` 報錯。
+
+### W7：`Target.Conn`、inventory、Phase 1 的 CLI 接線
+
+- §5.1、§5.2、§5.4、§5.5；`up/down/list/show-inventory/ssh/shell/exec/wire/snapshot/rollback/reset/resize-disk/run/verify/test` 接上 `vtBackend`；§3.2 中屬於單一 VM 的拒絕規則。
+- 測試：`Conn == nil` 的 inventory 與 ssh 參數 golden 不變；remote inventory 的 golden；`ssh -G` 對 remote 參數的解析；W1 的 `TargetFromHostVars` 接受 `show-inventory --remote` 的真實輸出；fact cache 在四個操作之後被清；`down` 對 `not_found` 冪等；§3.2 的每個拒絕案例。
+- 實跑：§8 的 A1–A12。
+
+### W8：Evidence
+
+- §5.7。
+- 測試：remote 模式的 record 含新欄位、不讀本機的 image 路徑、不含 alias 與主機名稱；本機模式的 record 不變。
+- 實跑：§8 的 A13。
+
+### W9：Phase 1 的文件與實跑紀錄
+
+- `docs/runbooks/vm-target.md` 新增 remote 一節：前置條件（§2.1 的工具、目錄、sshd 設定）、設定檔、每個指令，以及 §3.2 的限制。指令與輸出只寫 A1–A13 實際跑過的，主機資訊用佔位符。
+- `docs/evidence/vm-target/<change>.md`：candidate commit／tree、A1–A13 的結果、失敗路徑、未涵蓋範圍。
+
+### W10：Phase 2 — topology
+
+- §5.8；`topology up/down/inventory/test/reset` 接上 `vtBackend`。
+- 測試：並行度不超過 `max_parallel`；`--fresh` 在任一 node 已存在時不建任何 node；`--ephemeral` 失敗時只清這次建立的 node；`services` 的拒絕案例；本機 topology 的既有測試不變。
+- 實跑：§8 的 B1–B5；runbook 與 evidence 補上 topology。
+
+---
+
+## 8. 實跑驗收（對驗收主機）
+
+每一列的 Expected 是外部可觀察的結果。實作時把這張表轉成測試腳本或 live test，Expected 的確切比對方式以第一次真實輸出為準，不要先猜。
+
+### Phase 1
+
+| # | 步驟 | Expected |
+|---|---|---|
+| A1 | `vm-target up --remote <id> --name t1 --hosts dns --base-image ubuntu-24.04` | 結束碼 0；遠端 `virsh list` 有 `<prefix>-t1`；本機 `virsh list --all` 沒有新增 domain |
+| A2 | `vm-target list --remote <id>` | 列出 `t1`（沒有前綴）與它的 IP |
+| A3 | 從本機直接 `ssh` 到 guest IP（不帶 ProxyJump，逾時 5 秒） | 連不上：證明本機沒有到 NAT 子網的路由 |
+| A4 | `vm-target ssh --remote <id> --name t1 -- hostname` | 結束碼 0，印出 guest 的 hostname |
+| A5 | `vm-target show-inventory --remote <id> --name t1` 的輸出存檔後 `ansible all -i <檔> -m ping` | `pong`，結束碼 0 |
+| A6 | 同一份 inventory 交給 `sshdial.TargetFromHostVars` 再開 tunnel（live test） | 連到同一台 guest（比對 `/etc/machine-id`） |
+| A7 | `vm-target exec --remote <id> --name t1 -- sh -c 'exit 7'` | 結束碼 7 |
+| A8 | `snapshot --tag s1` → 在 guest 建一個檔案 → `rollback --tag s1` → 檢查檔案 | 檔案不存在；之後 A4、A5 仍通過 |
+| A9 | 把 session 目錄的 `known_hosts` 換成另一把合法但不相符的 key 後跑 A4 | 連線被拒絕，結束碼非 0；沒有退回不檢查 host key |
+| A10 | 在遠端 `virsh undefine`＋重新定義一個同名但不同 UUID 的 domain（或直接改 state 檔的 `domain_uuid`）後跑 `vm-target exec` 與 `down` | 兩者都回 `uuid_mismatch`，domain 沒有被動到 |
+| A11 | 預先在本機 fact cache 放入 `t1` 的假 facts → `rollback` | 該 cache 項目被移除 |
+| A12 | `vm-target down --remote <id> --name t1`，再跑一次 | 兩次都結束碼 0；遠端沒有該 domain、overlay、seed、DHCP reservation；本機 session 目錄與 ControlPath 目錄已刪除 |
+| A13 | `vm-target test --remote <id> --name t2 --playbook <playbook> --spec <spec> --evidence-record <record>`（選一組能對空白 Ubuntu 跑完整 L1–L6 的 playbook 與 spec；實作時從 repo 既有的 vm-target 實跑紀錄挑） | L1–L6 全過；record 含 §5.7 的欄位，redaction 掃描 0 筆 |
+
+另外兩個故障案例：
+
+| # | 步驟 | Expected |
+|---|---|---|
+| A14 | 設定檔的 `ssh_host` 指向不存在的 alias，跑 `list --remote` | 回報傳輸失敗，結束碼非 0，沒有改用本機 backend |
+| A15 | `up` 進行中從本機終止 ssh 子行程 | 指令回報「結果未知」；之後 `list --remote` 能看到實際狀態，`down` 能清乾淨 |
+
+### Phase 2
+
+| # | 步驟 | Expected |
+|---|---|---|
+| B1 | 兩個 node、互相 wire 的 topology（`services: none`）：`topology up --remote <id> --fresh` | 兩台都建立；各自能以另一台的名稱解析到對方 |
+| B2 | `topology inventory --remote <id> --out <檔>` 後 `ansible all -m ping` | 兩台都 `pong`；group 與 topology 檔一致 |
+| B3 | `topology test --remote <id> --ephemeral`（挑一支跨兩台的既有 playbook 與 spec） | 完整鏈通過；結束後遠端沒有殘留 |
+| B4 | 先手動建其中一個 node，再跑 `topology up --fresh` | 失敗；沒有建立任何新 node；既有的那台沒被動到 |
+| B5 | `topology test` 的 apply 步驟故意失敗 | 每台都 rollback；rewire 後 B2 仍通過；本機 fact cache 沒有這兩台的項目 |
+
+驗收結束後，遠端的 domain、DHCP reservation、`vm_dir`、`remote_data_dir` 的 state 與驗收前的基準比對，除了上傳的 binary 與 base image 之外沒有殘留。
+
+---
+
+## 9. 已知風險
+
+| 風險 | 處理 |
+|---|---|
+| SSH 中斷時 `up` 可能已成功 | 不重試；訊息指引用 `list` 確認、`down` 清理（A15）。這是 D3 接受的限制 |
+| 同時太多 SSH 連線被 sshd 丟棄 | `max_parallel` 上限 8、預設 4；Ansible 那一側靠 ControlMaster 每台 guest 一條連線 |
+| pilot binary 若為動態連結，遠端 glibc 不同時無法啟動 | W5 實跑時確認；上傳後先執行一次遠端 binary 的檢查並給出明確錯誤 |
+| 驗收主機磁碟只剩 43 GiB | 驗收用最小的磁碟大小；結束後清理；擴充由使用者處理（§2.4） |
+| 重構碰到 evidence 最密集的 CLI 程式碼 | `Conn == nil` 的 golden 測試先寫、先綠，再改呼叫點 |
+
+---
+
+## 10. 變更紀錄
+
+| 日期 | 變更 |
+|---|---|
+| 2026-11-26 | 初版計畫（26–43 人日，PR 0–8）。 |
+| 2026-11-26 | 自 `docs/tmp/` 移入 `docs/superpowers/specs/`。改寫成可實作規格：納入使用者的三項決策（D1–D3）與驗收主機的事實；以一次 SSH 一個 request 取代 framing／handshake；以 CLI 端小介面加 `Target.Conn` 取代 `Backend` 大介面；移除 `workflow test`、Go-native remote 驗收、session registry、pinned controller 路由、KVM CI；新增 W1–W3 三個獨立修正。 |
