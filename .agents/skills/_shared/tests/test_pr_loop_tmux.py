@@ -855,7 +855,9 @@ class RealTmuxGateCase(unittest.TestCase):
         self.assertEqual(0, rc, f"tmux {' '.join(args)}: {err}")
         return out
 
-    def wait_for(self, what, test, timeout=10.0):
+    def wait_for(self, what, test, timeout=60.0):
+        """Poll `test` until it holds, with a deadline far beyond what a healthy run needs: these tests wait for a real process in a
+        real pane, and a loaded CI runner is slow (kjelly/pilot#460); a deadline that is too short is a flake, not a check."""
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             found = test()
@@ -876,6 +878,37 @@ class RealTmuxGateCase(unittest.TestCase):
         self.wait_for("the prompt", lambda: "\u276f" in (pr_loop.capture_pane(agent.pane) or ""))
         return agent.pane
 
+    WORKING = "Working (3s \u2022 esc to interrupt)"
+
+    def working_agent(self):
+        """`claude` as an agent that starts working when told: it prints its prompt and waits for a file; when the file exists it
+        prints `WORKING` and goes on sleeping. The same process throughout (`python3`, one PID), so that the dead flag, copy mode,
+        foreground command and process of its pane are the same before and after, and only its screen tells the two apart. The
+        trigger file."""
+        trigger = self.env.root / "go"
+        self.env.write_agent("claude", "#!/usr/bin/env python3\nimport os, sys, time\nsys.stdout.write('\\u276f\\n')\n"
+                                       f"sys.stdout.flush()\nwhile not os.path.exists({str(trigger)!r}):\n    time.sleep(0.02)\n"
+                                       "sys.stdout.write('Working (3s \\u2022 esc to interrupt)\\n')\nsys.stdout.flush()\n"
+                                       "time.sleep(600)\n")
+        return trigger
+
+    def screen(self, pane):
+        """The pane's screen, read with the real tmux directly (not through the runner's `run`, which a test may be watching)."""
+        done = subprocess.run(["tmux", "capture-pane", "-p", "-J", "-t", pane], capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL)
+        self.assertEqual(0, done.returncode, done.stderr)
+        return done.stdout
+
+    def starts_working(self, pane, trigger, fields):
+        """Tell the agent to start working, wait until its screen shows it, and check that the four fields of the pane
+        (`probe_pane`'s: dead flag, copy mode, foreground command, process) are still the `fields` it was judged idle on."""
+        trigger.touch()
+        self.wait_for("the screen to show the agent working", lambda: "esc to interrupt" in self.screen(pane))
+        self.assertEqual(fields, pr_loop.probe_pane(pane, self.server_of(pane))[1], "the same four fields: only the screen differs")
+
+    def server_of(self, pane):
+        return tuple(self.tmux_ok("display-message", "-p", "-t", pane, "#{pid}|#{start_time}").split("|"))
+
     def die(self, pane):
         os.kill(int(self.field(pane, "pane_pid")), signal.SIGKILL)
         self.wait_for("the pane to be dead", lambda: self.field(pane, "pane_dead") == "1")
@@ -886,12 +919,13 @@ class RealTmuxGateCase(unittest.TestCase):
 
 class RealTmuxCloseGateTests(RealTmuxGateCase):
     """`--clean --yes` closes a pane only when the read that comes with `kill-pane` shows what the decision to close it rested
-    on: the dead flag, copy mode, the foreground command and the pane's own process (kjelly/pilot#443). Real tmux, a private
-    server, `Clean` in-process. The operator's change is made synchronously, with the real tmux command, right BEFORE the first
-    `display-message` of the run (the one `close_pane` sends: for a dead pane, and for an alive one whose screen could be read,
-    it is the only one), and the test waits until the change has landed before that read goes out. The unchanged panes are the
-    controls: the same run closes them. What tmux does between that read and `kill-pane` is not covered (two tmux commands) and
-    is not tested here."""
+    on: the dead flag, copy mode, the foreground command and the pane's own process (kjelly/pilot#443), and, for an idle pane, its
+    screen (kjelly/pilot#459). Real tmux, a private server, `Clean` in-process. The operator's change is made synchronously, with
+    the real tmux command, right BEFORE the first `display-message` of the run (the one `close_pane` sends: for a dead pane, and for
+    an alive one whose screen could be read, it is the only one), or, for the screen, right before the gate's capture, which is the
+    fourth `capture-pane` of the run; the test waits until the change has landed before that read goes out. The unchanged panes are
+    the controls: the same run closes them. What tmux does between the capture and `kill-pane` is not covered (tmux commands only)
+    and is not tested here."""
     CHANGED = "left open: it changed right before it was to be closed"
 
     def clean(self, change=None, wait=None):
@@ -914,6 +948,53 @@ class RealTmuxCloseGateTests(RealTmuxGateCase):
             code = pr_loop.Clean(self.repo, args).run()
         self.assertEqual(0, code)
         return list(self.told), reads, sent
+
+    def clean_at_the_gate_capture(self, change=None, wait=None):
+        """`--clean --yes` in-process. With `change`, it is run, and then `wait` is waited for, right before the fourth `capture-pane` of
+        the run: the two of the listing's strict read, the one that reads the pane again right before it is closed, and then the
+        gate's. `(lines, the tmux subcommands the run sent, whether the change came before the gate's capture)`."""
+        real, sent, captures = pr_loop.run, [], []
+
+        def run(args, **kwargs):
+            if args[0] == "tmux":
+                sent.append(args[1])
+                if args[1] == "capture-pane":
+                    captures.append(len(sent))
+                    if len(captures) == 4 and change is not None:
+                        change()
+                        self.wait_for("the change to have landed", wait)
+            return real(args, **kwargs)
+        args = SimpleNamespace(clean=True, yes=True, include_busy=False, remove_task_dirs=False, dry_run=False, pr=[],
+                               checkout=str(self.top), repo="acme/demo")
+        with patch.object(pr_loop, "run", run):
+            code = pr_loop.Clean(self.repo, args).run()
+        self.assertEqual(0, code)
+        self.assertEqual(4, len(captures), "four reads of the screen: two to judge it idle, one right before, and the gate's")
+        return list(self.told), sent, captures
+
+    def test_an_idle_pane_that_starts_working_before_the_kill_is_left_open_though_all_four_fields_are_the_same(self):
+        # kjelly/pilot#459, the class of #443: the pane was judged idle on its screen (read twice, a second apart), the agent then prints
+        # `esc to interrupt`; its process, foreground command, copy mode and dead flag are what they were
+        trigger = self.working_agent()
+        pane = self.agent(foreground="python3")
+        fields = pr_loop.probe_pane(pane, self.server_of(pane))[1]
+        lines, sent, captures = self.clean_at_the_gate_capture(
+            lambda: self.starts_working(pane, trigger, fields), lambda: "esc to interrupt" in self.screen(pane))
+        self.assertNotIn("kill-pane", sent, "no kill-pane: busy panes are closed only with --include-busy")
+        self.assertEqual("display-message", sent[captures[3]], "the gate probes right after its capture")
+        self.assertIn(f"pane {pane} window 7-draft: alive, idle (at its prompt), python3; {self.CHANGED}", lines)
+        self.assertEqual(f"closed 0 panes and removed 0 task directories; the next run would still be refused ({pane})", lines[-1])
+        self.assertTrue(self.alive(pane), "the pane is still there")
+        self.assertIn("esc to interrupt", self.screen(pane))
+
+    def test_the_same_agent_that_does_not_start_working_is_closed_by_the_same_run(self):
+        self.working_agent()
+        pane = self.agent(foreground="python3")
+        lines, sent, captures = self.clean_at_the_gate_capture(lambda: None, lambda: True)
+        self.assertEqual(1, sent.count("kill-pane"))
+        self.assertTrue(any(line.startswith(f"pane {pane} window 7-draft: alive, idle (at its prompt), python3; closed: it is idle")
+                            for line in lines), lines)
+        self.assertFalse(self.alive(pane))
 
     def left_open(self, pane, what, change, wait):
         lines, reads, sent = self.clean(change, wait)
@@ -1070,7 +1151,9 @@ class RealTmuxReuseGateTests(RealTmuxGateCase):
     `Agent.submit` with what the proof returned. The operator's change is made synchronously, with the real tmux command, right
     BEFORE the first `display-message` of `submit` (the read that gates the `load-buffer`), and the test waits until the change has
     landed before that read goes out. The unchanged pane is the control: the same run pastes. What tmux does between that read and
-    the paste is not covered (two tmux commands, no `if-shell`) and is not tested here."""
+    the paste (the capture, the `display-message`, then tmux commands only; no `if-shell`) is not covered and is not tested here.
+    The first change is the one the old gate could not see: an agent that STARTS WORKING keeps its process, foreground command and
+    mode, and only its screen differs."""
     TEXT = '/pr-ready 7 --pr-loop-task="/x/.pr-loop/task.json"'
 
     def adopted(self, foreground="sleep"):
@@ -1086,8 +1169,9 @@ class RealTmuxReuseGateTests(RealTmuxGateCase):
         agent = batch.adopt(7, "draft")
         self.assertEqual(pane, agent.pane)
         expect = batch.prove_idle(agent)
-        self.assertEqual((False, False, foreground, self.field(pane, "pane_pid")), expect,
+        self.assertEqual((False, False, foreground, self.field(pane, "pane_pid")), expect.fields,
                          "what the strict read decided on is what the real tmux says of the pane")
+        self.assertEqual(self.screen(pane), expect.screen, "and the screen it decided on is the pane's screen, as the gate captures it")
         return agent, expect, pane
 
     def submit(self, agent, expect, change=None, wait=None):
@@ -1116,14 +1200,15 @@ class RealTmuxReuseGateTests(RealTmuxGateCase):
         self.assertRegex(stop or "", rf"^agent pane {pane} \(window 7-draft of tmux session {re.escape(self.session)}\) is not what "
                                      "it was when it was judged idle: it changed right before the task was to be pasted; nothing "
                                      "was sent to it$")
-        self.assertEqual(["display-message"], sent, "the one read, and then nothing: no load-buffer, no paste, no Enter")
+        self.assertEqual(["capture-pane", "display-message"], sent,
+                         "the screen and the fields, and then nothing: no load-buffer, no paste, no Enter")
         self.assertNotIn("pr-ready", pr_loop.capture_pane(pane) or "", "nothing reached the pane")
 
     def test_an_idle_pane_that_stays_as_it_is_gets_the_task(self):
         agent, expect, pane = self.adopted()
         stop, sent = self.submit(agent, expect)
         self.assertIsNone(stop)
-        self.assertEqual(["display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"], sent)
+        self.assertEqual(["capture-pane", "display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"], sent)
         self.wait_for("the task on the screen", lambda: "pr-ready 7" in (pr_loop.capture_pane(pane) or ""))
 
     def test_a_pane_started_again_before_the_paste_gets_nothing_when_only_its_process_is_another(self):
@@ -1159,6 +1244,37 @@ class RealTmuxReuseGateTests(RealTmuxGateCase):
             return self.field(pane, "pane_current_command") == "sleep" and (
                 self.field(pane, "pane_pid"), self.field(pane, "pane_dead"), self.field(pane, "pane_in_mode")) == (before, "0", "0")
         stop, sent = self.submit(agent, expect, trigger.touch, landed)
+        self.nothing_was_sent(pane, stop, sent)
+
+    def test_a_pane_that_starts_working_after_the_proof_gets_nothing_though_all_four_fields_are_the_same(self):
+        # kjelly/pilot#459: `prove_idle` judged the pane idle on its screen; the agent then prints `esc to interrupt`. Its process,
+        # foreground command, copy mode and dead flag are the ones it was judged on (`starts_working` asserts that, and that the screen
+        # shows it), so a gate that compared only those would paste the task into a working agent.
+        trigger = self.working_agent()
+        agent, expect, pane = self.adopted("python3")
+        self.starts_working(pane, trigger, expect.fields)
+        stop, sent = self.submit(agent, expect)
+        self.nothing_was_sent(pane, stop, sent)
+        self.assertIn("esc to interrupt", self.screen(pane), "and the pane is alive and working, untouched")
+        self.assertTrue(self.alive(pane))
+
+    def test_the_same_agent_that_does_not_start_working_gets_the_task(self):
+        # the control of the test above: the same script, the trigger never touched
+        self.working_agent()
+        agent, expect, pane = self.adopted("python3")
+        stop, sent = self.submit(agent, expect)
+        self.assertIsNone(stop)
+        self.assertEqual(["capture-pane", "display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"], sent)
+        self.wait_for("the task on the screen", lambda: "pr-ready 7" in self.screen(pane))
+
+    def test_text_typed_at_the_prompt_is_another_screen_though_it_still_looks_like_a_prompt(self):
+        # a screen that still classifies as `prompt` (`screen_state`) is not the screen that was judged: byte equality, not
+        # re-classification
+        agent, expect, pane = self.adopted()
+        self.tmux_ok("send-keys", "-t", pane, "-l", "typed text")
+        self.wait_for("the typed text on the screen", lambda: "typed text" in self.screen(pane))
+        self.assertEqual("prompt", pr_loop.screen_state(self.screen(pane)))
+        stop, sent = self.submit(agent, expect)
         self.nothing_was_sent(pane, stop, sent)
 
 

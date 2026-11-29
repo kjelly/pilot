@@ -34,7 +34,8 @@ command `exec <absolute path>`), each dead, idle or busy, and the task directori
 runner's (another session, another window, a split of yours) is listed only when the next run would refuse because of
 it, and is left alone. It changes nothing, reads no GitHub and starts no agent. `--clean --yes` takes the checkout's
 lock and closes the dead and idle panes, one at a time with `kill-pane`, each after checking it again on the same tmux
-server (a pane started again, put in copy mode or given another foreground command since it was judged is left open);
+server (a pane started again, put in copy mode or given another foreground command since it was judged is left open, and
+so is an idle pane whose screen is another one than the screen it was judged idle on: it started working);
 it never closes the pane the command itself runs in, and `--include-busy` closes busy ones too (the agent's
 work is lost). `--remove-task-dirs` removes the task directories of finished runs, and only when no pane of the runner
 is left. It never touches the git checkout: uncommitted work is reported, and stays.
@@ -48,7 +49,9 @@ started with exactly the agent this run would start for that phase (`exec <that 
 path); its PR is in the batch; no other live pane has that window name; it is not the pane the command itself runs in; and
 it is idle by the strict read of `--clean` (its screen at the input prompt and unchanged over two reads at least a second
 apart), at startup and again right before the task is pasted, where the dead flag, copy mode, foreground command and
-process that read rested on must still be the pane's. Any other live pane in the checkout (a pane of a PR that is not in
+process that read rested on must still be the pane's, and the screen it rested on must still be the pane's screen, byte
+for byte: the first proof is made before the task directory is written (a refusal leaves nothing behind), and the check
+that comes with the paste is made after it (a refusal there leaves that task directory, which no agent has seen). Any other live pane in the checkout (a pane of a PR that is not in
 the batch, a busy agent, a shell, a split of yours) still refuses the run, before anything is written, and the refusal
 says why it cannot be reused. Every dispatch still writes a new task directory with a new nonce, after the checkout is
 verified. A pane that was adopted is closed like one the run started; one that was kept for a PR the run never reaches
@@ -1161,23 +1164,49 @@ def probe_pane(pane, server):
     return "ours", (parts[0] == "1", parts[1] == "1", parts[2].lstrip("-"), parts[3])
 
 
+class Judged(NamedTuple):
+    """What a caller decided to act on a pane on (`gate_pane`'s `expect`): `fields`, the dead flag, copy mode, foreground command
+    and process of `probe_pane`, and `screen`, the exact text of `capture_pane` the decision rested on, or None when it did not rest
+    on the screen (a dead pane; a busy pane closed because of `--include-busy`)."""
+    fields: tuple
+    screen: str | None = None
+
+
+def gate_pane(pane, server, expect=None):
+    """The read that gates an act on `pane` (`close_pane`'s `kill-pane`, `Agent.submit`'s `load-buffer`): `ours` when the pane is
+    still a pane of `server` and, with `expect` (a `Judged`), is what it says, else why not: `gone`, `no server`, `other server`
+    (`probe_pane`'s answers) or `changed`. THE one place `expect` is compared: a caller that compared in a read of its own would
+    leave a gap between that read and this one, and one that compared only `fields` would act on a pane whose screen shows that
+    it started working (the PID, the foreground command and the copy mode of an agent do not change when it does). With
+    `expect.screen` the pane is captured first, in the form `read_states` read it with, and then probed; the screen must be the
+    same text, byte for byte (not merely a screen that still looks like a prompt: `❯ typed text` is not what was judged). Without
+    `expect` nothing is captured: the tmux call is `display-message` alone. Only tmux commands follow this gate (the caller's
+    `kill-pane`, or `load-buffer` and `paste-buffer`): the milliseconds from the capture to them are not covered."""
+    seen = capture_pane(pane) if expect is not None and expect.screen is not None else None
+    state, fields = probe_pane(pane, server)
+    if state != "ours":
+        return state
+    if expect is not None and (fields != expect.fields or (expect.screen is not None and seen != expect.screen)):
+        return "changed"
+    return "ours"
+
+
 def close_pane(pane, server, expect=None):
     """Close `pane`, and only the pane (`kill-pane` on its ID; never its window or its session, so that a pane you split off
-    in the window survives), and only after `probe_pane` found it is still a pane of `server`. With `expect`, the `fields`
-    a caller decided to close it on (dead flag, copy mode, foreground command, the pane's process), the read that gates
-    the `kill-pane` must show exactly those: this is the only read right before the kill, so it is the one that has to
-    agree with the decision, and a caller that compared in a read of its own would leave a gap between the two reads. Returns
+    in the window survives), and only after `gate_pane` found it is still a pane of `server`. With `expect` (a `Judged`: the
+    `fields`, and for an idle pane the screen, a caller decided to close it on), the read that gates the `kill-pane` must show
+    exactly those: this is the only read right before the kill, so it is the one that has to agree with the decision, and a
+    caller that compared in a read of its own would leave a gap between the two reads. A pane that was judged idle on its screen
+    and shows another one now (it started working) is not closed: busy panes are closed only with `--include-busy`. Returns
     `ours` when it was closed, which is what a pane that vanished meanwhile counts as, else why it was not: `gone` (already
     closed), `no server` (the server is gone, which closes everything), `other server` (a server that did not make this pane:
     the ID may belong to another pane) or `changed` (it is not what `expect` says any more), and `kill-pane` is not sent. Any
     other failure is a Stop. Without `expect` (the agent of a run is closed whatever its state) any pane of `server` is
-    closed. The read and the `kill-pane` are two tmux commands (the runner never sends `if-shell`, which could make them one):
-    the milliseconds between them are not covered."""
-    state, fields = probe_pane(pane, server)
+    closed and its screen is not read. The gate and the `kill-pane` are tmux commands (the runner never sends `if-shell`, which
+    could make them one): the milliseconds from the capture to the kill are not covered."""
+    state = gate_pane(pane, server, expect)
     if state != "ours":
         return state
-    if expect is not None and fields != expect:
-        return "changed"
     done = run(["tmux", "kill-pane", "-t", pane])
     if done.returncode != 0 and (done.returncode, done.stderr.strip()) != (1, f"can't find pane: {pane}") and \
        not (done.returncode == 1 and no_tmux_server(done.stderr)):
@@ -1249,15 +1278,19 @@ class Agent:
         """`(state, fields)` of this agent's pane, as `probe_pane` reads it against the tmux server that made it."""
         return probe_pane(self.pane, self.server)
 
+    def lost(self):
+        """The Stop for a pane that is not the pane this agent was started in: it is gone, or the tmux server it was started on is,
+        or the pane was replaced. Nothing is ever done to the pane that now has the ID."""
+        return Stop(f"agent pane {self.pane} (window {self.window} of tmux session {self.session}) is not the pane "
+                    "this agent was started in: the tmux server it was started on or the pane itself is gone or was "
+                    "replaced; nothing was done to it")
+
     def fields(self):
         """The `fields` of `probe_pane` for this agent's pane: `(dead, in_mode, foreground command, the pane's process)`. A pane
-        that is gone, or a tmux server that is not the one the agent was started on, is a Stop that names the pane: nothing is
-        ever done to the pane that now has the ID."""
+        that is gone, or a tmux server that is not the one the agent was started on, is the Stop of `lost`."""
         state, fields = self.probe()
         if state != "ours":
-            raise Stop(f"agent pane {self.pane} (window {self.window} of tmux session {self.session}) is not the pane "
-                       "this agent was started in: the tmux server it was started on or the pane itself is gone or was "
-                       "replaced; nothing was done to it")
+            raise self.lost()
         return fields
 
     def status(self):
@@ -1280,16 +1313,19 @@ class Agent:
                    f"session {self.session}")
 
     def submit(self, text, expect=None):
-        """Paste `text` into the pane and press Enter. The pane is read first: still this pane on the same tmux server, before
-        anything is loaded or pasted. With `expect`, the `fields` a caller decided to paste on (the first paste into an adopted
-        pane rests on `Batch.prove_idle`'s read of it), that read must show exactly those: it is the only read right before the
-        `load-buffer`, so it is the one that has to agree with the decision (as `close_pane`'s does for the kill), and a pane that
-        changed since (put in copy mode, started again, given another foreground command) gets nothing. The read and the paste
-        are two tmux commands (the runner never sends `if-shell`): the milliseconds between them are not covered."""
-        fields = self.fields()
-        if expect is not None and fields != expect:
+        """Paste `text` into the pane and press Enter. The pane is read first (`gate_pane`): still this pane on the same tmux
+        server, before anything is loaded or pasted. With `expect` (a `Judged`: what the first paste into an adopted pane rests on,
+        `Batch.prove_idle`), that read must show exactly those `fields` and the screen that decision was made on: it is the only
+        read right before the `load-buffer`, so it is the one that has to agree with the decision (as `close_pane`'s does for the
+        kill), and a pane that changed since (put in copy mode, started again, given another foreground command, or started
+        working: its screen is another one) gets nothing. Without `expect` nothing is captured. From the capture to the paste there
+        are tmux commands only (the runner never sends `if-shell`): the milliseconds between them are not covered."""
+        state = gate_pane(self.pane, self.server, expect)
+        if state == "changed":
             raise Stop(f"agent pane {self.pane} (window {self.window} of tmux session {self.session}) is not what it was when "
                        "it was judged idle: it changed right before the task was to be pasted; nothing was sent to it")
+        if state != "ours":
+            raise self.lost()
         buffer = "pilot-pr-" + uuid.uuid4().hex
         command("tmux", "load-buffer", "-b", buffer, "-", data=text)
         try:
@@ -1530,8 +1566,9 @@ def still_listed(now, listed, top, session):
 
 
 def decided(pane):
-    """The `fields` `probe_pane` returns for `pane`, from a row of the listing: what a caller that decided on that row passes as
-    `expect` (`close_pane`, `Agent.submit`), so that the read that comes with the act must show the same."""
+    """The `fields` `probe_pane` returns for `pane`, from a row of the listing: the first part of what a caller that decided on that
+    row passes as `expect` (`Judged(fields, screen)`: `close_pane`, `Agent.submit`), so that the read that comes with the act must
+    show the same. The screen the decision rested on, when it did, is the caller's to add."""
     return pane.dead, pane.in_mode, pane.command.lstrip("-"), pane.pid
 
 
@@ -1774,10 +1811,12 @@ class Clean:
         """Close the pane `listed`, after checking it again right before: the same tmux server, still a pane of the runner's
         with what it was listed with (not renamed, not started again: its process is the same, and a dead pane has not come
         alive), not the pane the command runs in, and read again: it must still be dead, or idle, or busy with
-        `--include-busy`. That second reading is what the decision rests on, and `close_pane` is told it (`expect`): the read
-        that comes with `kill-pane` must show the same dead flag, copy mode, foreground command and process, or the pane is
-        `left open` (a pane started again, put in copy mode or given another foreground command since is not the pane that was
-        judged). `(verdict, why, what closing it ended, the State)`: `closed` or `left open`."""
+        `--include-busy`. That second reading is what the decision rests on, and `close_pane` is told it (`expect`, a `Judged`):
+        the read that comes with `kill-pane` must show the same dead flag, copy mode, foreground command and process, and, for a
+        pane judged idle (not when `--include-busy` was given: that closes a busy pane too, so no screen is part of the decision),
+        the same screen, byte for byte, or the pane is `left open` (a pane started again, put in copy mode or given another
+        foreground command since is not the pane that was judged, and one that started working shows another screen: busy panes
+        are closed only with `--include-busy`). `(verdict, why, what closing it ended, the State)`: `closed` or `left open`."""
         panes, now, gone = reread(listed, self.session)
         if gone == "no server":
             return "closed", "it was already gone: no tmux server runs any more", "", state
@@ -1806,7 +1845,10 @@ class Clean:
         closing, why = self.plan(now, state)
         if not closing:
             return "left open", why, "", state
-        return self.outcome(close_pane(now.pane, listed.server, decided(now)), why, self.ends(now, panes), state)
+        # What the pane was judged on: an idle one on its screen, which the read that comes with `kill-pane` must show again (a pane
+        # that started working meanwhile is busy, and busy panes are closed only with `--include-busy`, which judges on no screen).
+        judged = Judged(decided(now), state.screen if state.kind == "idle" and not self.args.include_busy else None)
+        return self.outcome(close_pane(now.pane, listed.server, judged), why, self.ends(now, panes), state)
 
     @staticmethod
     def outcome(done, why, ends, state):
@@ -2037,10 +2079,12 @@ class Batch:
         return agent
 
     def prove_idle(self, agent):
-        """The `fields` the first task pasted into the adopted `agent` rests on: the pane listed again (`relist`) and read by the
-        strict read of `--clean` (`read_states`), which is not the lenient one `wait_for_prompt` waits with: it must be idle. Run
-        after the confirming read of GitHub and before the task directory is written, so that a refusal leaves nothing behind.
-        `Agent.submit` is given them as `expect`: the read that comes with the paste has to show the same."""
+        """What the first task pasted into the adopted `agent` rests on, a `Judged`: the `fields` of the pane listed again (`relist`) and
+        the screen the strict read of `--clean` (`read_states`: not the lenient one `wait_for_prompt` waits with) found it idle on,
+        the second of its two captures. Run after the confirming read of GitHub and before the task directory is written, so that a
+        refusal here leaves nothing behind. `Agent.submit` is given it as `expect`: the read that comes with the paste, which is after
+        the task directory is written, has to show the same fields and the same screen (a refusal there leaves that task directory:
+        nobody has seen its nonce; `--clean --remove-task-dirs` removes it)."""
         row = self.unproven.pop(agent)
         now = relist(row, self.checkout.path, self.checkout.session, self.reuse)
         where = f"agent pane {agent.pane} (window {agent.window} of tmux session {agent.session})"
@@ -2049,7 +2093,7 @@ class Batch:
         state = read_states([now])[now.pane]
         if state.kind != "idle":
             raise Stop(f"{where} is not idle: it is {state.kind} ({state.reason}); nothing was sent to it")
-        return decided(now)
+        return Judged(decided(now), state.screen)
 
     def dry_run(self):
         """The PR phases, then the same inspection of the checkout the real run starts with, read-only: no lock, no
@@ -2208,7 +2252,8 @@ def main():
                         help="use the idle agents an earlier run left instead of refusing to start because of them: a pane of "
                              "the runner's own (the --clean proof) in a window <PR>-<phase> of a PR in the batch, started with "
                              "exactly this run's agent for that phase and idle (by --clean's strict read, also right before "
-                             "the task is pasted), is given the next task; any other live pane in the checkout still refuses "
+                             "the task is pasted, when its screen must also be the screen it was judged idle on), is given "
+                             "the next task; any other live pane in the checkout still refuses "
                              "the run, and a pane that is not used stays open (--clean closes it); not with --clean, and no "
                              "effect with --dry-run")
     parser.add_argument("--clean", action="store_true",

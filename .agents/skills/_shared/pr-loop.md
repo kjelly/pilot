@@ -308,11 +308,18 @@ listed (a pane started again with `respawn-pane` is not closed), and a pane that
 was dead must not have come alive; it is read again and must still be dead, idle,
 or busy with `--include-busy`. The last read is the one that is sent with
 `kill-pane`: it shows the pane's dead flag, copy mode, foreground command and
-process, and they must be the ones the decision to close it rested on. A pane
-that was started again (a new process), put in copy mode or given another
-foreground command in the meantime is `left open: it changed right before it was
-to be closed`, is not counted as closed, and still keeps the next run from
-starting. `can't find pane` and a server that is gone count as closed; a pane ID
+process, and they must be the ones the decision to close it rested on. For a pane
+judged idle the decision rested on its screen as well: the same read captures the
+screen again first, and it must be the same text, byte for byte, as the screen the
+pane was judged idle on (not merely a screen that still looks like a prompt: text
+typed at the prompt is a different screen). An agent that starts working keeps its
+process, its foreground command and its mode, so only the screen shows it; busy
+panes are closed only with `--include-busy`, and with that flag no screen is part
+of the decision (a busy pane is closed whatever it shows). A pane that was started
+again (a new process), put in copy mode, given another foreground command or, if it
+was idle, shows another screen in the meantime is `left open: it changed right
+before it was to be closed`, is not counted as closed, and still keeps the next run
+from starting. `can't find pane` and a server that is gone count as closed; a pane ID
 that another tmux server answers for is left open. It never closes the pane the
 command runs in (`$TMUX_PANE` on the same server) nor a pane whose process is
 above the command's own (read from `/proc`; where it cannot be read, only dead
@@ -376,10 +383,12 @@ progress only: the next run can still refuse for another reason, such as an
 
 `--clean` was verified on tmux 3.8 and on tmux 3.4. It closes a live pane only
 where it can read `/proc` (Linux); elsewhere it closes dead panes. The read that
-is sent with `kill-pane` and the `kill-pane` itself are two tmux commands (the
-runner never sends `if-shell`, which could make them one): what happens to the
-pane in the milliseconds between them is not covered, so a pane that is started
-again or put in copy mode in that gap is still closed. tmux 3.4
+is sent with `kill-pane` (for an idle pane, its capture of the screen and then its
+`display-message`) and the `kill-pane` itself are tmux commands, one after the
+other (the runner never sends `if-shell`, which could make them one): what happens
+to the pane in the milliseconds from the capture to the `kill-pane` is not covered,
+so a pane that is started again, put in copy mode or started working in that gap
+is still closed. tmux 3.4
 records a `$` in a directory differently from 3.8, so a checkout whose path holds
 one is not recognised there (its panes are listed as not the runner's), and it
 does not quote a newline in a directory name, so a name made to look like a row
@@ -480,11 +489,17 @@ checkout has been verified as before every dispatch:
   has run first), so that the `result.json` of the earlier dispatch cannot answer
   this one;
 - the paste itself is gated by the read that comes with it (the same one a started
-  agent gets before its task): for the first task of an adopted agent that read must
-  show the dead flag, copy mode, foreground command and process the idle decision
-  rested on, or nothing is loaded or pasted and the run stops. A pane that was put
-  in copy mode, started again with `respawn-pane` or given another foreground
-  command between the decision and the paste gets nothing.
+  agent gets before its task, which for an agent the run started captures no
+  screen): for the first task of an adopted agent that read must show the dead flag,
+  copy mode, foreground command and process the idle decision rested on, and the
+  same screen, byte for byte (it captures the screen first and then reads the
+  fields), or nothing is loaded or pasted and the run stops. A pane that was put in
+  copy mode, started again with `respawn-pane`, given another foreground command or
+  started working (its process and foreground command do not change when it does;
+  its screen does) between the decision and the paste gets nothing. This gate comes
+  after the task directory is written, so a pane that fails it leaves that task
+  directory behind (new nonce, no agent has seen it; `--clean --remove-task-dirs`
+  removes it); the proof before it is what leaves nothing behind.
 
 The later dispatches to that agent in the run (the PR going back to the same
 phase) use the ordinary path. An adopted agent that was used goes to the end of its
@@ -511,9 +526,13 @@ run. It stays open, and the next run without the flag refuses because of it, unt
   `SSH_AUTH_SOCK` included: the runner passes its own values only to a window it
   starts (above), so an agent started with an agent socket that is gone still has
   that old path. Close it with `--clean` instead when that matters.
-- The read that comes with the paste and the paste are two tmux commands (the
+- The read that comes with the paste (a capture of the screen and a
+  `display-message`) and the paste are tmux commands, one after the other (the
   runner never sends `if-shell`, which could make them one): what happens to the
-  pane in the milliseconds between them is not covered.
+  pane in the milliseconds from the capture to the paste is not covered.
+- The first paste into an agent the run itself started (not adopted) waits for the
+  prompt with the lenient read and is not gated on a screen; neither is the `Enter`
+  that follows any paste.
 - The screens are told by their text, as for `--clean`; the tests use synthetic
   screens and no real `claude` or `codex` screen. An agent that shows no
   `to interrupt` and prints nothing for a second while it works would be read as

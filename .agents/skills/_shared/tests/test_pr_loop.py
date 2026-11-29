@@ -2092,6 +2092,8 @@ class DocumentationTests(unittest.TestCase):
              "(session `pilot-pr-*`)", "(sessions pilot-pr-*)",
              # the claim of db19ac69, which the runner does not keep: it adds windows to a session an earlier run left
              "reuses a window or a session",
+             # kjelly/pilot#459: the read that comes with the act is no longer one the screen is left out of
+             "are two tmux commands",
              # the checkout before it was fast-forwarded (kjelly/pilot#425): the runner does update it now, in
              # one way, and a checkout behind origin is no longer something to pull by hand
              "the runner never updates the checkout", "run `git pull --ff-only` yourself: the runner never",
@@ -2146,7 +2148,12 @@ class DocumentationTests(unittest.TestCase):
                 "a pane started again with `respawn-pane` is not closed", "It never closes the pane the command runs in",
                 # #443: the read that comes with `kill-pane` must show what the decision rested on, and the gap that stays
                 "is sent with `kill-pane`", "left open: it changed right before it was to be closed",
-                "the runner never sends `if-shell`", "put in copy mode in that gap is still closed",
+                "the runner never sends `if-shell`", "started working in that gap is still closed",
+                # #459: and the same read carries the screen an idle pane was judged on, byte for byte, for the kill and for the paste
+                "must be the same text, byte for byte, as the screen the pane was judged idle on",
+                "with that flag no screen is part of the decision", "milliseconds from the capture to the `kill-pane` is not covered",
+                "so a pane that fails it leaves that task directory behind",
+                "milliseconds from the capture to the paste is not covered",
                 "the lock is held by this run", "never a recursive delete", "do not paste a listing into GitHub or a chat",
                 # `--reuse-idle-agents` (kjelly/pilot#459): off by default and with nothing adopted without it, the conditions of a
                 # pane that is adopted and who decides them, what still refuses, what happens at dispatch, what stays open, and what
@@ -2184,12 +2191,15 @@ class DocumentationTests(unittest.TestCase):
                       "`--clean --yes` takes the checkout's lock and closes the dead and idle panes",
                       "it never closes the pane the command itself runs in", "It never touches the git checkout",
                       "put in copy mode or given another foreground command since it was judged is left open",
+                      "an idle pane whose screen is another one than the screen it was judged idle on",
                       "`--remove-task-dirs` removes the task directories of finished runs",
                       # `--reuse-idle-agents` (kjelly/pilot#459)
                       "a run closes only the panes it started or adopted in this process",
                       "`--reuse-idle-agents` is for the next run after a stop", "adopted from an earlier run",
                       "started with exactly the agent this run would start for that phase",
                       "still refuses the run, before anything is written",
+                      "the screen it rested on must still be the pane's screen, byte for byte",
+                      "a refusal there leaves that task directory, which no agent has seen",
                       "An adopted agent keeps what its earlier run left in it")
 
     @staticmethod
@@ -3111,24 +3121,60 @@ class SubmitTests(TmuxCase):
                 self.assertEqual(1, len(self.calls("paste-buffer")))
 
     def test_with_expect_the_read_before_the_paste_must_show_what_the_caller_decided_on(self):
-        # (kjelly/pilot#459) `expect` is the `fields` of `probe_pane` an adoption judged the pane idle on; the one read right before
-        # the `load-buffer` is the one that has to agree. A pane that differs in any one field gets nothing.
+        # (kjelly/pilot#459) `expect` is what an adoption judged the pane idle on: the `fields` of `probe_pane` and no screen here. The one
+        # read right before the `load-buffer` is the one that has to agree. A pane that differs in any one field gets nothing.
         agent = self.agent()
-        expect = agent.probe()[1]
-        self.assertEqual((False, False, "claude", "1000001010"), expect)
-        for case, other in (("dead", (True, *expect[1:])), ("in copy mode", (expect[0], True, *expect[2:])),
-                            ("another foreground command", (*expect[:2], "node", expect[3])),
-                            ("another process", (*expect[:3], "1000001011"))):
+        fields = agent.probe()[1]
+        self.assertEqual((False, False, "claude", "1000001010"), fields)
+        for case, other in (("dead", (True, *fields[1:])), ("in copy mode", (fields[0], True, *fields[2:])),
+                            ("another foreground command", (*fields[:2], "node", fields[3])),
+                            ("another process", (*fields[:3], "1000001011"))):
             with self.subTest(case=case):
                 self.env.update_tmux(log=[])
                 with self.assertRaisesRegex(pr_loop.Stop, r"agent pane %1 \(window 7-draft of tmux session [^)]*\) is not what it was "
                                                           r"when it was judged idle: it changed right before the task was to be "
                                                           r"pasted; nothing was sent to it$"):
-                    agent.submit(self.TEXT, other)
+                    agent.submit(self.TEXT, pr_loop.Judged(other))
                 self.assertEqual(["display-message"], self.names(), "the one read, and then nothing: no load-buffer, paste or Enter")
         self.env.update_tmux(log=[])
-        agent.submit(self.TEXT, expect)  # the control: the same pane, as it was judged
+        agent.submit(self.TEXT, pr_loop.Judged(fields))  # the control: the same pane, as it was judged
         self.assertEqual(["display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"], self.names())
+
+    GATE = r"agent pane %1 \(window 7-draft of tmux session [^)]*\) is not what it was when it was judged idle: it changed right " \
+           r"before the task was to be pasted; nothing was sent to it$"
+
+    def test_with_expect_the_screen_the_decision_rested_on_must_be_the_screen_at_the_read_before_the_paste(self):
+        # (kjelly/pilot#459) the fields of an agent that started working are the fields of an idle one: the screen is what differs. The
+        # gate captures first and compares the text, byte for byte: a screen that still classifies as a prompt is not the screen that
+        # was judged.
+        agent = self.agent()
+        fields = agent.probe()[1]
+        for case, screen in (("it started working", "❯\nWorking (3s • esc to interrupt)"),
+                             ("text was typed at the prompt, which still classifies as a prompt", "❯ typed text"),
+                             ("a line was added", "❯\nsynthetic: more"),
+                             ("the screen became empty", "")):
+            with self.subTest(case=case):
+                self.env.set_pane("%1", screens=[screen])
+                self.env.update_tmux(log=[])
+                with self.assertRaisesRegex(pr_loop.Stop, self.GATE):
+                    agent.submit(self.TEXT, pr_loop.Judged(fields, "❯\n"))
+                self.assertEqual(["capture-pane", "display-message"], self.names(), "the capture and the probe, and then nothing")
+                self.assertEqual([], self.env.tmux()["panes"]["%1"]["input"], "nothing was pasted")
+        self.env.set_pane("%1", screens=["❯"])
+        self.env.update_tmux(log=[])
+        agent.submit(self.TEXT, pr_loop.Judged(fields, "❯\n"))  # the control: the same screen, the same fields
+        self.assertEqual(["capture-pane", "display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"],
+                         self.names())
+        self.assertEqual([self.TEXT], self.env.tmux()["panes"]["%1"]["input"])
+
+    def test_the_screen_is_read_before_the_probe_and_a_pane_that_is_not_ours_is_not_a_change(self):
+        agent = self.agent()
+        fields = agent.probe()[1]
+        self.env.keeper()
+        self.env.update_tmux(log=[], before={"display-message": [{"call": "kill_pane", "args": ["%1"]}]})
+        with self.assertRaisesRegex(pr_loop.Stop, r"is not the pane this agent was started in: .* nothing was done to it$"):
+            agent.submit(self.TEXT, pr_loop.Judged(fields, "❯\n"))
+        self.assertEqual(["capture-pane", "display-message"], self.names(), "gone: the Stop of `lost`, not `changed`, and nothing after it")
 
     def test_without_expect_the_paste_is_as_it_always_was(self):
         agent = self.agent()
@@ -7381,7 +7427,8 @@ class CleanClosingTests(CleanCase):
         self.env.update_tmux(log=[])
         self.clean(yes=True)
         self.assertEqual(["list-panes", "capture-pane", "capture-pane",           # the listing, and the second read of the screen
-                          "list-panes", "capture-pane", "display-message", "kill-pane",   # right before: listed, read, probed, closed
+                          "list-panes", "capture-pane",                           # right before: listed, read
+                          "capture-pane", "display-message", "kill-pane",         # the gate: the screen again, probed, closed
                           "list-panes"], [call[0] for call in self.env.tmux_calls()], "and one list at the end: what is left")
         self.assertEqual([["kill-pane", "-t", idle.pane]], self.env.tmux_calls("kill-pane"), "kill-pane on the pane ID, nothing else")
         self.setUp()
@@ -7556,15 +7603,17 @@ class CleanClosingTests(CleanCase):
     CHANGED = "left open: it changed right before it was to be closed"
     # The calls of a run up to the read that comes with `kill-pane`: the listing, the (second) read of the screen, the listing
     # right before, the read of the screen, and that read. A dead pane is not read again; a busy one has one read of its screen.
+    # An idle pane (without `--include-busy`) is judged on its screen: the gate captures it once more, before it probes it.
     DEAD_READ = ["list-panes", "capture-pane", "list-panes", "display-message"]
     BUSY_READ = ["list-panes", "capture-pane", "list-panes", "capture-pane", "display-message"]
-    IDLE_READ = ["list-panes", "capture-pane", "capture-pane", "list-panes", "capture-pane", "display-message"]
+    IDLE_READ = ["list-panes", "capture-pane", "capture-pane", "list-panes", "capture-pane", "capture-pane", "display-message"]
+    IDLE_BUSY_READ = ["list-panes", "capture-pane", "capture-pane", "list-panes", "capture-pane", "display-message"]
     DEAD, IDLE, BUSY = {"status": ["1|0|claude"]}, {}, {"screens": [CleanCase.WORKING]}
     # (the pane, the calls up to the read, how its line starts, the flags that make it a pane to close)
     SHAPES = {"dead": (DEAD, DEAD_READ, "dead, claude", {}),
               "dead, busy ones asked for": (DEAD, DEAD_READ, "dead, claude", {"include_busy": True}),
               "idle": (IDLE, IDLE_READ, "alive, idle (at its prompt), claude", {}),
-              "idle, busy ones asked for": (IDLE, IDLE_READ, "alive, idle (at its prompt), claude", {"include_busy": True}),
+              "idle, busy ones asked for": (IDLE, IDLE_BUSY_READ, "alive, idle (at its prompt), claude", {"include_busy": True}),
               "busy, busy ones asked for": (BUSY, BUSY_READ, "alive, busy (working), claude", {"include_busy": True})}
 
     def at_the_last_read(self, shape, change):
@@ -7622,8 +7671,48 @@ class CleanClosingTests(CleanCase):
         self.assertEqual((0, [pane]), (code, self.kills()))
         self.assertIn("closed: it is idle", self.line(lines, pane))
 
+    def test_an_idle_pane_whose_screen_is_another_one_at_the_read_that_comes_with_the_kill_is_left_open(self):
+        # (kjelly/pilot#459, the class of #443) the pane was judged idle on its screen; the fields (dead flag, copy mode, foreground
+        # command, process) of an agent that starts working do not change, so a gate that compared only them would kill it. The reads
+        # of the screen: the listing's two, the one right before, and the gate's, which is the fourth.
+        for case, screen in (("it started working", self.WORKING),
+                             ("text appeared at the prompt, which still looks like one", "❯ typed text"),
+                             ("the same prompt and one more line", "❯\nsynthetic: more")):
+            with self.subTest(case=case):
+                self.setUp()
+                agent = self.agent(7, "draft", screens=["❯", "❯", "❯", screen])
+                self.env.keeper()
+                self.env.update_tmux(log=[])
+                code, lines = self.clean(yes=True)
+                self.assertEqual(0, code)
+                calls = [call[0] for call in self.env.tmux_calls()]
+                self.assertEqual(self.IDLE_READ + ["list-panes"], calls, "the gate read it, saw another screen, and sent no kill-pane")
+                self.assertEqual([], self.kills())
+                self.assertEqual(f"pane {agent.pane} window 7-draft: alive, idle (at its prompt), claude; {self.CHANGED}",
+                                 self.line(lines, agent.pane))
+                self.assertEqual({self.session: ["7-draft"], "operator": ["keeper"]}, self.env.live(), "the pane is alive")
+                self.assertTrue(lines[-1].startswith("closed 0 panes and removed 0 task directories; the next run would still be"))
+
+    def test_the_same_idle_pane_is_closed_when_the_screen_has_not_changed_and_when_busy_ones_are_asked_for(self):
+        self.setUp()
+        agent = self.agent(7, "draft", screens=["❯", "❯", "❯", "❯"])
+        self.env.keeper()
+        code, lines = self.clean(yes=True)
+        self.assertEqual([agent.pane], self.kills(), "control: the same screen at the gate")
+        for screen in (self.WORKING, "❯ typed text"):
+            with self.subTest(screen=screen):
+                self.setUp()
+                agent = self.agent(7, "draft", screens=["❯", "❯", "❯", screen])
+                self.env.keeper()
+                self.env.update_tmux(log=[])
+                code, lines = self.clean(yes=True, include_busy=True)
+                self.assertEqual([agent.pane], self.kills(), "with --include-busy no screen is part of the decision")
+                self.assertEqual(self.IDLE_BUSY_READ + ["kill-pane", "list-panes"], [call[0] for call in self.env.tmux_calls()],
+                                 "and the gate reads no screen")
+                self.assertIn("closed: it is idle", self.line(lines, agent.pane))
+
     def test_a_change_after_the_read_that_comes_with_the_kill_is_not_seen_and_that_is_the_documented_limit(self):
-        # The read and `kill-pane` are two tmux commands, and the runner never sends `if-shell`: the milliseconds between them
+        # The read and `kill-pane` are tmux commands, one after the other, and the runner never sends `if-shell`: the milliseconds between them
         # are not covered (pr-loop.md, Limits). This pins that it is that gap and no wider.
         agent = self.agent(7, "draft")
         self.env.keeper()
@@ -8883,6 +8972,100 @@ class ReuseSharesTheProofTests(ReuseCase):
         self.assertGreaterEqual(self.users("agent_role"), {"runners_own", "unfit"})
         self.assertEqual({"__init__", "run"}, self.users("agent_path"), "the path the runner starts is the one reuse compares")
 
+    # ---- one gate for both acts (kjelly/pilot#459 and #443: the same class, a decision on a screen acted on after a read of fields) ----
+    @staticmethod
+    def functions(source):
+        """`{qualified name: FunctionDef}`, a method as `Class.name`."""
+        found = {}
+        for node in ast.walk(source):
+            if isinstance(node, ast.ClassDef):
+                found.update({f"{node.name}.{item.name}": item for item in node.body if isinstance(item, ast.FunctionDef)})
+        found.update({node.name: node for node in source.body if isinstance(node, ast.FunctionDef)})
+        return found
+
+    def runner(self):
+        return ast.parse((ROOT / "scripts" / "pr_loop.py").read_text())
+
+    @staticmethod
+    def calls_of(function, name):
+        """The Call nodes in `function` of `name` or `<anything>.name`, by line."""
+        return sorted((node for node in ast.walk(function) if isinstance(node, ast.Call) and
+                       (getattr(node.func, "id", None) == name or getattr(node.func, "attr", None) == name)),
+                      key=lambda node: node.lineno)
+
+    @staticmethod
+    def strings_in(function):
+        return [node for node in ast.walk(function) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+
+    def compares_expect(self, source):
+        """The names of the functions that compare `expect` (anything but `expect is None` and `is not None`) or one of its parts."""
+        found = set()
+        for name, function in self.functions(source).items():
+            for node in ast.walk(function):
+                if isinstance(node, ast.Compare) and not all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops) and \
+                   any(isinstance(inner, ast.Name) and inner.id == "expect" for inner in ast.walk(node)):
+                    found.add(name)
+        return found
+
+    def test_expect_is_compared_in_gate_pane_and_nowhere_else(self):
+        self.assertEqual({"gate_pane"}, self.compares_expect(self.runner()))
+        good = "def gate_pane(pane, server, expect=None):\n    return fields != expect.fields\n"
+        self.assertEqual({"gate_pane"}, self.compares_expect(ast.parse(good)), "control: what the runner does is found")
+        for case, extra in (("the old comparison in close_pane", "def close_pane(pane, server, expect=None):\n    return fields != expect\n"),
+                            ("a part of it in submit", "class Agent:\n    def submit(self, expect):\n        return expect.fields == f\n"),
+                            ("the screen in a method", "class C:\n    def go(self, expect):\n        return seen != expect.screen\n")):
+            with self.subTest(case=case):
+                self.assertGreater(len(self.compares_expect(ast.parse(good + extra))), 1, "a second place that compares it is found")
+
+    def test_the_gate_captures_the_screen_before_it_probes_the_pane_and_only_for_a_screen_that_was_judged(self):
+        gate = self.functions(self.runner())["gate_pane"]
+        (capture,), (probe,) = self.calls_of(gate, "capture_pane"), self.calls_of(gate, "probe_pane")
+        self.assertLess(capture.lineno, probe.lineno, "capture, then probe: a change in between is seen by the probe's fields or the next read")
+        (assign,) = [node for node in ast.walk(gate) if isinstance(node, ast.Assign) and capture in ast.walk(node)]
+        self.assertIsInstance(assign.value, ast.IfExp, "the capture is conditional: without a screen to compare nothing is captured")
+        self.assertIn("expect", ast.unparse(assign.value.test))
+        self.assertIn("screen", ast.unparse(assign.value.test))
+        self.assertEqual({"gate_pane"}, {name for name, function in self.functions(self.runner()).items()
+                                          if self.calls_of(function, "probe_pane") and name in ("close_pane", "Agent.submit", "gate_pane")},
+                         "close_pane and submit do not probe the pane themselves: the gate does")
+
+    def test_both_acts_pass_through_the_gate_and_only_tmux_commands_follow_it(self):
+        functions = self.functions(self.runner())
+        self.assertEqual({"close_pane", "Agent.submit"}, {name for name, function in functions.items() if self.calls_of(function, "gate_pane")})
+        for name, act in (("close_pane", "kill-pane"), ("Agent.submit", "load-buffer")):
+            with self.subTest(name=name):
+                function = functions[name]
+                (gate,) = self.calls_of(function, "gate_pane")
+                self.assertIn("expect", [arg.id for arg in gate.args if isinstance(arg, ast.Name)], "the caller's `expect` goes in")
+                at = [node.lineno for node in self.strings_in(function) if node.value == act]
+                self.assertTrue(at and min(at) > gate.lineno, f"{act} is sent after the gate")
+                after = {getattr(node.func, "id", getattr(node.func, "attr", None)) for node in ast.walk(function)
+                         if isinstance(node, ast.Call) and node.lineno > gate.lineno}
+                self.assertFalse(after & {"capture_pane", "probe_pane", "read_states", "look", "relist", "list_panes", "reread"},
+                                 f"nothing that reads the pane again sits between the gate and {act}: {after}")
+        paste = {name for name, function in functions.items() if any(node.value in ("load-buffer", "paste-buffer") for node in self.strings_in(function))}
+        self.assertEqual({"Agent.submit"}, paste, "the one function that pastes")
+
+    def test_the_decisions_that_rest_on_a_screen_hand_it_to_the_gate(self):
+        functions = self.functions(self.runner())
+        for name in ("Batch.prove_idle", "Clean.close"):
+            with self.subTest(name=name):
+                (judged,) = self.calls_of(functions[name], "Judged")
+                self.assertEqual(2, len(judged.args), "fields and screen")
+                self.assertIn("state.screen", ast.unparse(judged.args[1]))
+                self.assertIsInstance(judged.args[0], ast.Call)
+                self.assertEqual("decided", getattr(judged.args[0].func, "id", None))
+        self.assertIn("include_busy", ast.unparse(self.calls_of(functions["Clean.close"], "Judged")[0].args[1]),
+                      "a pane closed because --include-busy was given is closed on no screen")
+        self.assertEqual({"prove_idle", "close"}, self.users("Judged"))
+
+    def test_the_first_task_of_an_adopted_agent_is_proven_idle_before_the_task_directory_and_gated_after_it(self):
+        run_pr = self.functions(self.runner())["Batch.run_pr"]
+        (prove,), (task,), (submit,) = (self.calls_of(run_pr, name) for name in ("prove_idle", "task", "submit"))
+        self.assertLess(prove.lineno, task.lineno, "the early proof: a refusal leaves no task directory")
+        self.assertLess(task.lineno, submit.lineno)
+        self.assertIn("expect", [arg.id for arg in submit.args if isinstance(arg, ast.Name)], "what it proved is what the paste is gated on")
+
     def test_a_strict_screen_is_read_in_one_place_and_the_lenient_one_only_to_wait_for_a_prompt(self):
         source = ast.parse((ROOT / "scripts" / "pr_loop.py").read_text())
         parents = {child: node for node in ast.walk(source) for child in ast.iter_child_nodes(node)}
@@ -9110,6 +9293,52 @@ class ReuseIdleAgentsTests(RunPRCase):
                                 "was sent to it$", ["draft"] * 3)
                 self.assertEqual([], self.sent(), "no load-buffer: the read that gates it is the one that has to agree")
 
+    def after_the_task_directory_is_written(self, pane, **change):
+        """`Checkout.task` as it is, and then the pane is scripted with `change` (its screen, say): what happens in the moments between
+        the proof of idleness and the paste, which is when an agent that was idle starts working."""
+        real = pr_loop.Checkout.task
+
+        def task(this, *args, **kwargs):
+            written = real(this, *args, **kwargs)
+            self.env.set_pane(pane, **change)
+            return written
+        return patch.object(pr_loop.Checkout, "task", task)
+
+    def test_a_pane_that_starts_working_after_it_was_proven_idle_gets_nothing_though_every_field_is_the_same(self):
+        # (kjelly/pilot#459) `prove_idle` judged the pane idle on its screen; the PID, the foreground command and the copy mode of an
+        # agent do not change when it starts working, so the read that comes with the paste has to compare the screen too.
+        pane = self.left()
+        with self.after_the_task_directory_is_written(pane, screens=[self.WORKING]):
+            message = self.refused_to(rf"^PR #7: agent pane {pane} \(window 7-draft of tmux session {re.escape(self.session)}\) is not "
+                                      "what it was when it was judged idle: it changed right before the task was to be pasted; "
+                                      "nothing was sent to it$", ["draft"] * 3)
+        self.assertNotIn("is not idle", message, "it was idle when it was proven: the gate is what stopped it")
+        self.assertEqual([], self.sent(), "no load-buffer, paste-buffer, send-keys, kill-pane or new window")
+        (nonce,) = self.task_dirs()
+        self.assertEqual(["task.json"], sorted(path.name for path in (self.top / pr_loop.TASK_DIR / nonce).iterdir()),
+                         "the refusal comes after the task directory is written, and leaves it: nobody saw its nonce")
+        calls = [call[0] for call in self.env.tmux_calls()]
+        self.assertEqual(["capture-pane", "display-message"], calls[-2:], "the gate: the screen, then the probe, and then nothing")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+        self.assertEqual([(pane, False)], [(found.pane, found.dead) for found in pr_loop.list_panes()[0]], "the pane is alive")
+
+    def test_the_same_run_with_a_pane_that_stays_idle_pastes_after_the_same_gate(self):
+        # the control of the test above: the same hook, and the same screen
+        pane = self.left()
+        with self.after_the_task_directory_is_written(pane, screens=["❯"]):
+            self.reusing(self.DRAFT)
+        ((target, _),) = self.pasted()
+        self.assertEqual(pane, target)
+        names = [call[0] for call in self.env.tmux_calls()]
+        at = names.index("load-buffer")
+        self.assertEqual(["capture-pane", "display-message", "load-buffer", "paste-buffer"], names[at - 2:at + 2])
+
+    def test_a_pane_whose_screen_changed_but_still_shows_a_prompt_gets_nothing_either(self):
+        pane = self.left()
+        with self.after_the_task_directory_is_written(pane, screens=["❯ typed text"]):
+            self.refused_to(r"it changed right before the task was to be pasted; nothing was sent to it$", ["draft"] * 3)
+        self.assertEqual([], self.sent())
+
     def test_the_checkout_is_verified_before_a_pane_is_adopted(self):
         self.left()
 
@@ -9236,5 +9465,6 @@ class ReuseProgramTests(unittest.TestCase):
         self.assertIn("--reuse-idle-agents", text)
         for phrase in ("use the idle agents an earlier run left instead of refusing to start because of them",
                        "any other live pane in the checkout still refuses the run",
+                       "when its screen must also be the screen it was judged idle on",
                        "a pane that is not used stays open (--clean closes it)", "not with --clean, and no effect with --dry-run"):
             self.assertIn(phrase, text)
