@@ -64,7 +64,7 @@ class PRLoopTests(unittest.TestCase):
                         labels=[{"name": pr_loop.QUEUE_LABEL}] if state == "queued" else []), state, ""
 
         class Checkout:
-            def __init__(self, *_):
+            def __init__(self, *_, **__):
                 pass
 
             def verify(self):
@@ -91,7 +91,7 @@ class PRLoopTests(unittest.TestCase):
             def wait_for_prompt(self, *_args, **_kwargs):
                 return True
 
-            def submit(self, text):
+            def submit(self, text, expect=None):
                 number, phase, _, _ = self.identity
                 prefix = "/pr-ready" if phase == "draft" else "$pr-review-merge"
                 if not text.startswith(f"{prefix} {number} --pr-loop-task="):
@@ -109,7 +109,7 @@ class PRLoopTests(unittest.TestCase):
 
         args = SimpleNamespace(pr=[7, 8], dry_run=False, checkout=None, phase_timeout=10, startup_timeout=1,
                                max_actions=5, poll_interval=0.01, ready_agent="codex", draft_agent="claude",
-                               ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}")
+                               ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}", reuse_idle_agents=False)
         with tempfile.TemporaryDirectory() as tmp, patch.object(pr_loop, "observe", side_effect=view), \
              patch.object(pr_loop, "Agent", Agent), patch.object(pr_loop, "Checkout", Checkout), \
              patch.object(pr_loop, "tell"), patch.object(pr_loop.time, "sleep"):
@@ -577,8 +577,9 @@ class Fleet:
     def new_agent(self, executable, _checkout, number, phase):
         return FakeAgent(self, executable, number, phase)
 
-    def new_checkout(self, repo, directory=None, *, dry_run=False):
+    def new_checkout(self, repo, directory=None, *, dry_run=False, reuse=None):
         checkout = FakeCheckout(self, repo, directory, dry_run)
+        checkout.reuse = reuse
         self.checkouts.append(checkout)
         return checkout
 
@@ -609,7 +610,7 @@ class FakeAgent:
             self.fleet.on_handoff[self.role]()  # what the agent publishes before it returns to its prompt
         return True
 
-    def submit(self, text):
+    def submit(self, text, expect=None):
         self.fleet.submits.append((self.role, text))
         self.fleet.submit_times.append(self.fleet.clock.now)
         self.busy = self.fleet.busy.get(self.role, 0)
@@ -671,7 +672,7 @@ class RunPRCase(unittest.TestCase):
     def args(self, **overrides):
         values = dict(pr=[7], dry_run=False, checkout=str(self.env.checkout) if self.env else None, phase_timeout=100, startup_timeout=60, max_actions=20,
                       poll_interval=10, ready_agent="codex", draft_agent="claude",
-                      ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}")
+                      ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}", reuse_idle_agents=False)
         values.update(overrides)
         return SimpleNamespace(**values)
 
@@ -2106,7 +2107,10 @@ class DocumentationTests(unittest.TestCase):
              "must be clean, on the default branch of origin, at origin's tip",
              # what the runner promised before `--clean` (kjelly/pilot#442): it deletes a task directory when asked, and closes
              # panes it did not start in this run, so these sentences are no longer true
-             "and it never deletes the task files", "and it closes only panes it started in this run")
+             "and it never deletes the task files", "and it closes only panes it started in this run",
+             # what the runner said of the panes it closes before `--reuse-idle-agents` (kjelly/pilot#459): it closes the panes it
+             # adopted and used too
+             "a run closes only the panes it started in this process", "a run closes only panes it started in this run")
     # What DOC must say: the option and its default (the runner's own words), the way to update a stale
     # checkout, where the ignore lines go, and what the runner does in a directory the agents do not trust.
     DOC_SAYS = ("--checkout DIR", pr_loop.CHECKOUT_DEFAULT, "git pull --ff-only", EXCLUDE_FILE,
@@ -2143,7 +2147,29 @@ class DocumentationTests(unittest.TestCase):
                 # #443: the read that comes with `kill-pane` must show what the decision rested on, and the gap that stays
                 "is sent with `kill-pane`", "left open: it changed right before it was to be closed",
                 "the runner never sends `if-shell`", "put in copy mode in that gap is still closed",
-                "the lock is held by this run", "never a recursive delete", "do not paste a listing into GitHub or a chat")
+                "the lock is held by this run", "never a recursive delete", "do not paste a listing into GitHub or a chat",
+                # `--reuse-idle-agents` (kjelly/pilot#459): off by default and with nothing adopted without it, the conditions of a
+                # pane that is adopted and who decides them, what still refuses, what happens at dispatch, what stays open, and what
+                # is not covered
+                "use the idle agents an earlier run left", "It is off by default, and without it nothing in this section happens",
+                "`--clean --reuse-idle-agents` is an error (status 2)",
+                "decided by the same function (`runners_own`) that decides what `--clean` lists as the runner's",
+                "`--clean` accepts any absolute path; reuse does not", "its PR is one of the PR numbers of this batch",
+                "it is the only live pane with that window name that passes 1 and 2",
+                "it is idle by the strict read of `--clean`", "is a prompt to that wait and `working` to this",
+                "Any other live pane in the checkout still refuses the run, before anything is written",
+                "Nothing is sent to any pane at this step",
+                "a pane left for a PR late in the list does not refuse an earlier one",
+                "a pane that was idle at startup and is working now stops the run, with no task directory left behind",
+                "every dispatch writes a new task directory with a new nonce",
+                "or nothing is loaded or pasted and the run stops",
+                "is closed like one: with `kill-pane` on its ID", "A reserved pane the run never asks for",
+                "is never closed by the run", "What an adopted agent keeps cannot be read from a pane",
+                "keeps the environment of the process an earlier run started",
+                "the strict read takes any text after the prompt for a placeholder",
+                "the tests use synthetic screens and no real `claude` or `codex` screen",
+                "Panes of PRs that are not in the batch still refuse the run",
+                "tmux 3.4 shows a `$` in the agent's path differently")
     # What DOC says about --phase-timeout: the default the runner has (read from the code and spelled out) and why
     PHASE_TIMEOUT_SAYS = (f"defaults to {pr_loop.PHASE_TIMEOUT} seconds (4 hours)", "defaults to 14400 seconds (4 hours)",
                           "can take more than two hours", f"({pr_loop.PHASE_TIMEOUT} seconds by default)",
@@ -2158,7 +2184,13 @@ class DocumentationTests(unittest.TestCase):
                       "`--clean --yes` takes the checkout's lock and closes the dead and idle panes",
                       "it never closes the pane the command itself runs in", "It never touches the git checkout",
                       "put in copy mode or given another foreground command since it was judged is left open",
-                      "`--remove-task-dirs` removes the task directories of finished runs")
+                      "`--remove-task-dirs` removes the task directories of finished runs",
+                      # `--reuse-idle-agents` (kjelly/pilot#459)
+                      "a run closes only the panes it started or adopted in this process",
+                      "`--reuse-idle-agents` is for the next run after a stop", "adopted from an earlier run",
+                      "started with exactly the agent this run would start for that phase",
+                      "still refuses the run, before anything is written",
+                      "An adopted agent keeps what its earlier run left in it")
 
     @staticmethod
     def flat(text):
@@ -2259,12 +2291,16 @@ class DocumentationTests(unittest.TestCase):
             wait = subprocess.CompletedProcess([], 0, "%12|4207|1700000091\n", "")
             with patch.object(pr_loop, "run", return_value=wait), patch.object(pr_loop, "command", return_value=""), \
                  patch.object(pr_loop.shutil, "which", return_value="/x/bin/claude"):
-                pr_loop.Agent("claude", SimpleNamespace(path=Path("/x/checkout"), session="<session>"), 7, "draft")
+                where = SimpleNamespace(path=Path("/x/checkout"), session="<session>")
+                pr_loop.Agent("claude", where, 7, "draft")
+                pr_loop.Agent("claude", where, 7, "draft", adopt=pr_loop.Pane("%12", "@1", False, False, "4242", ("1", "2"), "<socket>",
+                                                                              "<session>", "7-draft", "/x/checkout", "", "/x/checkout",
+                                                                              "claude"))
         by_word = {word: [line for line in told if word in line]
                    for word in ("Agents run as", "would start", "agent: %", "Fast-forwarded", "would fetch", "would switch",
                                 "Switched")}
-        agent = by_word["agent: %"][0].replace("PR #7 draft agent: %12 in window 7-draft", "PR #N <phase> agent: %<id> in window "
-                                                                                           "<PR>-<phase>")
+        agent, adopted = (line.replace("PR #7 draft agent: %12 in window 7-draft", "PR #N <phase> agent: %<id> in window "
+                                                                                    "<PR>-<phase>") for line in by_word["agent: %"])
         with tempfile.TemporaryDirectory() as top:
             row = pr_loop.Pane("%3", "@1", False, False, "4242", ("1", "2"), "<socket>", "pilot-pr-x-0123abcd", "7-draft", top, "",
                                top, "claude")
@@ -2274,8 +2310,10 @@ class DocumentationTests(unittest.TestCase):
                 except pr_loop.Stop as exc:
                     refusal = f"pr-loop: {exc}".replace(top, "<checkout>").replace("pilot-pr-x-0123abcd", "<session>")
                     refusal = refusal.replace("%3", "%N")
+                reason = f"pr-loop: {pr_loop.pane_refusal(row, top, '<reason>')}".replace(top, "<checkout>")
+                reason = reason.replace("pilot-pr-x-0123abcd", "<session>").replace("%3", "%N")
         placed = lambda line: line.replace("1" * 12, "<L12>").replace("2" * 12, "<T12>").replace("3" * 12, "<X12>")
-        return [by_word["Agents run as"][0], by_word["would start"][0], agent, refusal,
+        return [by_word["Agents run as"][0], by_word["would start"][0], agent, adopted, refusal, reason,
                 placed(by_word["Fast-forwarded"][0]), placed(by_word["would fetch"][0]),
                 placed(by_word["would switch"][0]).replace("/x/checkout", "<path>"),
                 placed(by_word["Switched"][0]).replace("/x/checkout", "<path>").replace("'<x>'", "<x>"),
@@ -2373,12 +2411,17 @@ class DocumentationTests(unittest.TestCase):
     def test_the_runner_document_quotes_the_lines_the_runner_prints(self):
         section = self.doc_section()
         lines = self.printed_by_the_runner()
-        self.assertEqual(19, len(lines))
+        self.assertEqual(21, len(lines))
         self.assertEqual(["Agents run as windows of tmux session <session>; watch them read-only with: tmux attach -r -t "
                           "<session>", "would start the agents in tmux session <session>",
                           "PR #N <phase> agent: %<id> in window <PR>-<phase> of tmux session <session>",
+                          # `--reuse-idle-agents` (kjelly/pilot#459): the line of an adopted agent, and the refusal that says why
+                          "PR #N <phase> agent: %<id> in window <PR>-<phase> of tmux session <session> (adopted from an earlier run)",
                           "pr-loop: agent pane %N (session <session>) is still running in <checkout>; inspect and close it "
                           "before starting the runner again (python3 scripts/pr_loop.py --clean lists what an earlier run left)",
+                          "pr-loop: agent pane %N (session <session>) is still running in <checkout> and cannot be reused: "
+                          "<reason>; inspect and close it before starting the runner again (python3 scripts/pr_loop.py --clean "
+                          "lists what an earlier run left)",
                           "Fast-forwarded <branch> from <L12> to <T12>, origin's tip",
                           "would fetch origin's <branch> at <T12> and fast-forward <branch> from <L12> to it",
                           "would switch <path> from <x> (at <X12>) to <b>",
@@ -2403,13 +2446,48 @@ class DocumentationTests(unittest.TestCase):
                          lines, "what the code prints, with placeholders")
         self.assertEqual([], self.missing(section, lines), self.DOC)
 
+    def test_the_runner_document_gives_every_reason_the_code_gives_for_a_pane_it_cannot_reuse(self):
+        # (kjelly/pilot#459) the reasons are read from the code that gives them, with a placeholder for what varies, and each
+        # must be in the document between backticks; a pane that can be reused has none
+        section = self.doc_section()
+        with tempfile.TemporaryDirectory() as directory:
+            top = os.path.realpath(directory)
+            session = pr_loop.session_name(top)
+            row = pr_loop.Pane("%3", "@1", False, False, "4242", ("1", "2"), "<socket>", session, "7-draft", top, "exec /x/bin/claude",
+                               top, "claude")
+            reuse = pr_loop.Reuse((7,), {"draft": "/x/bin/claude", "ready": None})
+            twin = row._replace(pane="%4")
+            self.assertIsNone(pr_loop.unfit(row, [row], top, session, reuse), "control: a pane that can be reused has no reason")
+            reasons = [pr_loop.unfit(row._replace(session="other"), [row], top, session, reuse),
+                       pr_loop.unfit(row._replace(start_command="exec /y/bin/claude"), [row], top, session, reuse),
+                       pr_loop.unfit(row._replace(window="7-ready"), [row], top, session, reuse),
+                       pr_loop.unfit(row._replace(window="9-draft"), [row], top, session, reuse),
+                       pr_loop.unfit(row, [row, twin], top, session, reuse)]
+            with patch.object(pr_loop, "tmux_client", return_value=("%3", None)):
+                reasons.append(pr_loop.holds_the_command(row, pr_loop.Ancestry()))
+            with patch.object(pr_loop, "tmux_client", return_value=None), patch.object(pr_loop, "ancestors", return_value={4242}):
+                reasons.append(pr_loop.holds_the_command(row, pr_loop.Ancestry()))
+            busy = {"%3": pr_loop.State("busy", "<reason>", "")}
+            with patch.object(pr_loop, "list_panes", return_value=([row], "")), patch.object(pr_loop, "read_states", return_value=busy), \
+                 patch.object(pr_loop, "tmux_client", return_value=None), patch.object(pr_loop, "ancestors", return_value={1}):
+                with self.assertRaises(pr_loop.Stop) as caught:
+                    pr_loop.reserve_panes(top, session, reuse._replace(paths={"draft": "/x/bin/claude", "ready": None}))
+            reasons.append(str(caught.exception).split("cannot be reused: ")[1].split("; inspect")[0])
+        placed = lambda text: (text.replace("/y/bin/claude", "<path>").replace("/x/bin/claude", "<path>").replace("PR #9", "PR #N")
+                               .replace("the ready agent", "the <phase> agent").replace("the draft agent", "the <phase> agent")
+                               .replace("2 live panes (%3, %4) are named 7-draft", "N live panes (...) are named <window>"))
+        self.assertEqual(8, len([reason for reason in reasons if reason]), reasons)
+        self.assertEqual([], [f"does not say `{placed(reason)}`" for reason in reasons if f"`{placed(reason)}`" not in section])
+
     def test_the_check_fails_when_the_runner_document_quotes_something_the_runner_does_not_print(self):
         lines = self.printed_by_the_runner()
         section = "The runner prints " + "; ".join(f"`{line}`" for line in lines) + "."
         self.assertEqual([], self.missing(section, lines), "control: a section that quotes every line is accepted")
         for line in lines:
             with self.subTest(line=line):
-                self.assertEqual([f"does not say {line!r}"], self.missing(section.replace(line, "..."), lines))
+                # (the line of an adopted agent is the line of a started one, and more: both go when the shorter one does)
+                self.assertEqual([f"does not say {other!r}" for other in lines if line in other],
+                                 self.missing(section.replace(line, "..."), lines))
         reworded = section.replace("watch them read-only with", "watch them with")
         self.assertEqual(1, len(self.missing(reworded, lines)), "a line the code no longer prints that way is caught")
 
@@ -2468,6 +2546,10 @@ class DocumentationTests(unittest.TestCase):
                  "updates the checkout)", "still says 'the runner never updates the checkout'"),
                 ("the claim, wrapped", "the runner never\nupdates the checkout", "still says 'the runner never updates the "
                  "checkout'"),
+                ("the old docstring promise about the panes it closes", "and a run closes only the panes it started in this "
+                 "process, one pane at a time", "still says 'a run closes only the panes it started in this process'"),
+                ("the old document promise about the panes it closes", "and a run closes only panes it started in this run, one "
+                 "pane at a time", "still says 'a run closes only panes it started in this run'"),
                 ("the old promise of the runner", "The runner never deletes, resets, cleans or stashes anything in it.",
                  "still says 'The runner never deletes, resets, cleans or stashes anything'"),
                 ("the old docstring of Checkout", "Everything here READS it, except two things: the lock",
@@ -3027,6 +3109,32 @@ class SubmitTests(TmuxCase):
                     self.submit(**pane)
                 self.assertEqual([], self.calls("send-keys"), "nothing may be sent to a pane that changed")
                 self.assertEqual(1, len(self.calls("paste-buffer")))
+
+    def test_with_expect_the_read_before_the_paste_must_show_what_the_caller_decided_on(self):
+        # (kjelly/pilot#459) `expect` is the `fields` of `probe_pane` an adoption judged the pane idle on; the one read right before
+        # the `load-buffer` is the one that has to agree. A pane that differs in any one field gets nothing.
+        agent = self.agent()
+        expect = agent.probe()[1]
+        self.assertEqual((False, False, "claude", "1000001010"), expect)
+        for case, other in (("dead", (True, *expect[1:])), ("in copy mode", (expect[0], True, *expect[2:])),
+                            ("another foreground command", (*expect[:2], "node", expect[3])),
+                            ("another process", (*expect[:3], "1000001011"))):
+            with self.subTest(case=case):
+                self.env.update_tmux(log=[])
+                with self.assertRaisesRegex(pr_loop.Stop, r"agent pane %1 \(window 7-draft of tmux session [^)]*\) is not what it was "
+                                                          r"when it was judged idle: it changed right before the task was to be "
+                                                          r"pasted; nothing was sent to it$"):
+                    agent.submit(self.TEXT, other)
+                self.assertEqual(["display-message"], self.names(), "the one read, and then nothing: no load-buffer, paste or Enter")
+        self.env.update_tmux(log=[])
+        agent.submit(self.TEXT, expect)  # the control: the same pane, as it was judged
+        self.assertEqual(["display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"], self.names())
+
+    def test_without_expect_the_paste_is_as_it_always_was(self):
+        agent = self.agent()
+        self.env.update_tmux(log=[])
+        agent.submit(self.TEXT, None)
+        self.assertEqual(["display-message", "load-buffer", "paste-buffer", "display-message", "send-keys"], self.names())
 
     def test_a_paste_that_fails_removes_its_buffer_and_stops(self):
         self.env.update_tmux(fail={"paste-buffer": 1})
@@ -7285,6 +7393,12 @@ class CleanClosingTests(CleanCase):
                          [call[0] for call in self.env.tmux_calls()], "a dead pane is not read again, only shown")
         self.assertEqual([dead.pane], self.kills())
 
+    def test_a_foreground_command_with_a_leading_dash_is_the_same_command_in_the_listing_and_in_the_read_that_comes_with_the_kill(self):
+        agent = self.agent(7, "draft", status=["0|0|-claude"])
+        code, lines = self.clean(yes=True)
+        self.assertEqual([agent.pane], self.kills(), "it is the pane that was judged: `-claude` is `claude` to both reads")
+        self.assertIn("closed: it is idle", self.line(lines, agent.pane))
+
     def test_include_busy_closes_the_busy_panes_too_and_never_a_window_or_a_session(self):
         panes = [self.agent(7, "draft", screens=[self.WORKING]), self.agent(7, "ready", status=["0|0|bash"]),
                  self.agent(8, "draft", status=["0|1|claude"]), self.agent(8, "ready", screens=["synthetic: loading"]),
@@ -8266,3 +8380,861 @@ class CleanAgreesWithTheRefusalTests(CleanCase):
                    and any(isinstance(node, ast.Name) and node.id == "PANE_SESSION_PREFIX" for node in ast.walk(function))}
         self.assertEqual({"blocking_panes", "session_name"}, spelled,
                          "the prefix is read to decide it in one place, and to build the name of the session in another")
+
+
+# ---- `--reuse-idle-agents` (kjelly/pilot#459): the idle agents an earlier run left ---------------------------------------------
+
+class ReuseCase(CleanCase):
+    """`--reuse-idle-agents` over the fake tmux and a real checkout of a real scratch remote. The agents are started by the real
+    `Agent`, the way a run starts them, so that the panes are the ones a stopped run leaves; their screens and states are
+    scripted and SYNTHETIC. A pane is made by somebody else with `env.session` or `env.window` (a window of yours, another
+    session, another command). Nothing here can reach the developer's tmux server (FakeEnv refuses to go on unless `which` finds
+    the fake)."""
+    # What a refused run must not have sent to tmux: nothing is pasted, typed, closed or started.
+    FORBIDDEN = ("load-buffer", "paste-buffer", "send-keys", "kill-pane", "new-window", "new-session", "delete-buffer")
+    MID_LINE = "synthetic\n❯\nWorking (12s • esc to interrupt) · 3 background tasks"  # `to interrupt` not at the end of a line
+
+    def setUp(self):
+        super().setUp()
+        self.lock = self.top / ".git" / pr_loop.LOCK_NAME
+        self.claude = str(self.env.bin / "claude")
+
+    def paths(self, **change):
+        """The absolute path each phase starts, as `agent_path` says it for the fakes `FakeEnv` puts first on PATH."""
+        return {"draft": self.claude, "ready": str(self.env.bin / "codex"), **change}
+
+    def reuse(self, prs=(7,), **paths):
+        return pr_loop.Reuse(tuple(prs), self.paths(**paths))
+
+    def checkout(self, reuse=None):
+        """The real `Checkout` (the lock is given back at the end of the test)."""
+        found = pr_loop.Checkout(self.repo, str(self.top), reuse=reuse)
+        self.addCleanup(found.release)
+        return found
+
+    def refusal_of(self, reuse=None):
+        """The Stop the checkout is refused with (it holds no lock afterwards: a refusal gives it back)."""
+        with self.assertRaises(pr_loop.Stop) as caught:
+            self.checkout(reuse)
+        return str(caught.exception)
+
+    def refusal(self, pane, why="", session=None):
+        """What a refused run says, spelled out: the text of every run that is refused because of a live pane, and with
+        `--reuse-idle-agents` also why that pane cannot be reused."""
+        return (f"agent pane {pane} (session {session or self.session}) is still running in {self.top}"
+                + (f" and cannot be reused: {why}" if why else "")
+                + f"; inspect and close it before starting the runner again {CLEAN_POINTER}")
+
+    def sent(self):
+        """What of FORBIDDEN tmux was sent since the log was cleared."""
+        return [call[0] for call in self.env.tmux_calls() if call[0] in self.FORBIDDEN]
+
+    def lock_is_free(self):
+        os.close(pr_loop.lock_checkout(self.top, self.lock))
+
+    def operator_agent(self, session=None, number=7, phase="draft", executable=None, **where):
+        """A pane somebody else made in `session` (default: the runner's) that looks like an agent's: window `<PR>-<phase>`, started
+        in the checkout with `exec <executable>`; `where` is `cwd` and `path` of it. Its pane ID."""
+        command = ["exec " + shlex.quote(executable or self.claude)]
+        pane = self.env.session(session or self.session, window=f"{number}-{phase}", cwd=where.get("cwd", self.top), command=command)
+        if "path" in where:
+            self.env.set_pane(pane, path=str(where["path"]))
+        return pane
+
+
+class CheckoutReuseTests(ReuseCase):
+    """`Checkout` with and without `--reuse-idle-agents` (AC1, AC3, AC4 of kjelly/pilot#459): the case that must stop beside the case
+    that must pass, on the first step of a run, before anything of the checkout is read, written or fast-forwarded."""
+
+    def test_without_the_flag_a_live_agent_pane_refuses_the_run_with_the_text_it_always_had_and_nothing_is_adopted(self):
+        agent = self.agent()
+        self.env.update_tmux(log=[])
+        self.assertEqual(self.refusal(agent.pane), self.refusal_of(None))
+        self.assertEqual(["list-panes"], [call[0] for call in self.env.tmux_calls()], "one look at the server, nothing read or written")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+        self.lock_is_free()
+        # and the same pane, with the flag, is reserved: the control
+        found = self.checkout(self.reuse())
+        self.assertEqual(["7-draft"], list(found.reserved))
+        self.assertEqual(agent.pane, found.reserved["7-draft"].pane)
+        self.assertEqual([], self.sent(), "reserving writes nothing to tmux")
+
+    def test_a_pane_that_can_be_reused_is_reserved_by_its_window_with_nothing_asked_but_its_listing_and_its_screen(self):
+        draft, ready = self.agent(7, "draft"), pr_loop.Agent("codex", self.where, 8, "ready")
+        self.env.update_tmux(log=[])
+        found = self.checkout(self.reuse(prs=(7, 8)))
+        self.assertEqual({"7-draft": draft.pane, "8-ready": ready.pane}, {name: row.pane for name, row in found.reserved.items()})
+        self.assertEqual(["list-panes", "capture-pane", "capture-pane", "capture-pane", "capture-pane"],
+                         [call[0] for call in self.env.tmux_calls()], "one listing, then each screen twice")
+        self.assertEqual([pr_loop.SETTLE], self.clock.sleeps, "one wait for both, not one each")
+        self.assertEqual([], self.sent())
+
+    def test_no_pane_left_is_no_pane_reserved_and_the_same_one_listing_as_without_the_flag(self):
+        for reuse in (None, self.reuse()):
+            self.setUp()
+            self.env.update_tmux(log=[])
+            self.assertEqual({}, self.checkout(reuse).reserved)
+            self.assertEqual(["list-panes"], [call[0] for call in self.env.tmux_calls()])
+
+    def test_a_dry_run_reads_no_tmux_with_or_without_the_flag(self):
+        self.agent()
+        self.env.update_tmux(log=[])
+        found = pr_loop.Checkout(self.repo, str(self.top), dry_run=True, reuse=self.reuse())
+        self.assertEqual(({}, []), (found.reserved, self.env.tmux_calls()))
+
+    # ---- AC3: each is refused, naming why and the pointer to --clean, with nothing sent, nothing killed, nothing started ----------
+    def busy(self, why, **pane):
+        def trigger():
+            return self.agent(7, "draft", **pane).pane, why, self.reuse()
+        return trigger
+
+    def idle(self):
+        """The control of every row that is about a pane's state: the plain idle agent of PR 7 is reserved."""
+        self.agent()
+        return self.reuse(), ["7-draft"]
+
+    def a_window_of_yours(self):
+        return self.env.session(self.session, window="7-draft", cwd=self.top), "it is not provably the runner's", self.reuse()
+
+    def another_path(self):
+        pane = self.operator_agent(executable="/other/abs/claude")
+        return pane, f"it was started with /other/abs/claude, not with {self.claude}, the draft agent of this run", self.reuse()
+
+    def another_path_that_is_the_agent(self):
+        self.operator_agent(executable="/other/abs/claude")
+        return self.reuse(draft="/other/abs/claude"), ["7-draft"]
+
+    def an_executable_that_is_not_found(self):
+        return self.agent().pane, "the draft agent of this run cannot be found, so it cannot be told whether the pane runs it", \
+            self.reuse(draft=None)
+
+    def a_pr_outside_the_batch(self):
+        return self.agent(9, "draft").pane, "PR #9 is not in this batch", self.reuse(prs=(7,))
+
+    def a_pr_inside_the_batch(self):
+        self.agent(9, "draft")
+        return self.reuse(prs=(7, 9)), ["9-draft"]
+
+    def two_panes_one_window(self):
+        first, second = self.agent(7, "draft").pane, self.agent(7, "draft").pane
+        return first, f"2 live panes ({first}, {second}) are named 7-draft and started with that agent, and it cannot be told " \
+                      "which one is the agent", self.reuse()
+
+    def a_dead_twin_of_the_window(self):
+        self.agent(7, "draft", status=["1|0|claude"])
+        self.agent(7, "draft")
+        return self.reuse(), ["7-draft"]
+
+    def a_split_in_the_checkout(self):
+        agent = self.agent()
+        return self.env.add_split(agent.pane), "it is not provably the runner's", self.reuse()
+
+    def a_split_elsewhere(self):
+        agent = self.agent()
+        self.env.add_split(agent.pane, path=self.env.root)
+        return self.reuse(), ["7-draft"]
+
+    def twin_alone(self):
+        agent = self.agent()
+        twin = self.session + "-eink"
+        self.env.add_twin(self.session, twin)
+        self.env.kill_session(self.session)
+        return agent.pane, "it is not provably the runner's", self.reuse(), twin
+
+    def twin_and_session(self):
+        agent = self.agent()
+        self.env.add_twin(self.session, self.session + "-eink")
+        return self.reuse(), ["7-draft"]
+
+    def the_older_names(self):
+        pane = self.operator_agent(session="pilot-pr-7-draft-0123456789")
+        return pane, "it is not provably the runner's", self.reuse(), "pilot-pr-7-draft-0123456789"
+
+    def another_checkouts_session(self):
+        other = pr_loop.session_name(self.env.root / "other")
+        return self.operator_agent(session=other), "it is not provably the runner's", self.reuse(), other
+
+    def a_runner_shaped_window(self):
+        self.operator_agent()
+        return self.reuse(), ["7-draft"]
+
+    def a_window_named_for_no_agent(self):
+        pane = self.env.session(self.session, window="7-merge", cwd=self.top, command=["exec " + shlex.quote(self.claude)])
+        return pane, "it is not provably the runner's", self.reuse()
+
+    def started_in_a_sibling(self):
+        pane = self.operator_agent(cwd=f"{self.top}-other", path=self.top)
+        return pane, "it is not provably the runner's", self.reuse()
+
+    def started_below(self):
+        return self.operator_agent(cwd=self.top / "sub"), "it is not provably the runner's", self.reuse()
+
+    def the_pane_the_command_runs_in(self):
+        agent = self.agent()
+        patcher = patch.dict(os.environ, {"TMUX_PANE": agent.pane, "TMUX": f"{SOCKET},{self.env.server().split('|')[0]},0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return agent.pane, "the command runs in this pane", self.reuse()
+
+    def another_pane_of_the_server(self):
+        self.agent()
+        patcher = patch.dict(os.environ, {"TMUX_PANE": "%999", "TMUX": f"{SOCKET},{self.env.server().split('|')[0]},0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return self.reuse(), ["7-draft"]
+
+    def a_process_above_the_command(self):
+        return self.agent(pid=os.getpid()).pane, "the command runs below this pane's process", self.reuse()
+
+    def cases(self):
+        """`(name, what must stop, what must pass beside it)`: a trigger returns `(the pane the refusal names, why, the reuse, and
+        the session the refusal names unless it is the runner's)`; a control returns `(the reuse, the windows reserved)`."""
+        mid = self.MID_LINE
+        return (
+            ("a busy agent, the words at the end of a line", self.busy("it is busy (working)", screens=[self.WORKING]), self.idle),
+            ("a busy agent, the words in the middle of a line", self.busy("it is busy (working)", screens=[mid]), self.idle),
+            ("a screen that is still changing", self.busy("it is busy (the screen is still changing)", screens=["❯ a", "❯ b"]),
+             self.idle),
+            ("copy mode", self.busy("it is busy (copy-mode)", status=["0|1|claude"]), self.idle),
+            ("a shell in the foreground", self.busy("it is busy (unknown: no agent in the foreground)", status=["0|0|bash"]),
+             self.idle),
+            ("a numbered choice", self.busy("it is busy (asking)", screens=["Do you trust this folder?\n❯ 1. Yes\n  2. No"]),
+             self.idle),
+            ("no input prompt", self.busy("it is busy (unknown: no input prompt on the screen)", screens=["synthetic: loading"]),
+             self.idle),
+            ("a window you opened with a shell", self.a_window_of_yours, self.a_runner_shaped_window),
+            ("another absolute path", self.another_path, self.another_path_that_is_the_agent),
+            ("an agent executable that is not found", self.an_executable_that_is_not_found, self.idle),
+            ("a PR outside the batch", self.a_pr_outside_the_batch, self.a_pr_inside_the_batch),
+            ("two live panes with one window name", self.two_panes_one_window, self.a_dead_twin_of_the_window),
+            ("a split of yours in the checkout", self.a_split_in_the_checkout, self.a_split_elsewhere),
+            ("the twin of the session, alone", self.twin_alone, self.twin_and_session),
+            ("a session of the older names", self.the_older_names, self.a_runner_shaped_window),
+            ("another checkout's session", self.another_checkouts_session, self.a_runner_shaped_window),
+            ("a window named for no agent", self.a_window_named_for_no_agent, self.a_runner_shaped_window),
+            ("started in a sibling directory, now in the checkout", self.started_in_a_sibling, self.a_runner_shaped_window),
+            ("started below the checkout", self.started_below, self.a_runner_shaped_window),
+            ("the pane the command runs in", self.the_pane_the_command_runs_in, self.another_pane_of_the_server),
+            ("a process above the command", self.a_process_above_the_command, self.idle))
+
+    def test_every_pane_that_cannot_be_reused_refuses_the_run_and_the_pane_beside_it_that_can_be_does_not(self):
+        for number, (name, trigger, control) in enumerate(self.cases()):
+            with self.subTest(case=name):
+                if number:
+                    self.setUp()
+                pane, why, reuse, *session = trigger()
+                before = self.env.live()
+                self.env.update_tmux(log=[])
+                message = self.refusal_of(reuse)
+                self.assertEqual(self.refusal(pane, why, *session), message)
+                self.assertIn(CLEAN_POINTER, message, "and the refusal says where to look")
+                self.assertEqual([], self.sent(), "nothing was pasted, typed, closed or started")
+                self.assertEqual(before, self.env.live(), "no pane of the server was touched")
+                self.lock_is_free()
+                self.setUp()
+                reuse, windows = control()
+                self.env.update_tmux(log=[])
+                found = self.checkout(reuse)
+                if windows is not None:
+                    self.assertEqual(windows, sorted(found.reserved), "the control: the same run is not refused")
+                self.assertEqual([], self.sent())
+
+    def test_a_dead_pane_does_not_block_and_is_not_reserved(self):
+        self.agent(7, "draft", status=["1|0|claude"])
+        self.assertEqual({}, self.checkout(self.reuse()).reserved)
+        self.setUp()
+        dead, live = self.agent(7, "draft", status=["1|0|claude"]), self.agent(7, "draft")
+        found = self.checkout(self.reuse())
+        self.assertEqual(live.pane, found.reserved["7-draft"].pane, "the live one, whatever else is in the window's name")
+
+    def test_a_pane_of_another_directory_or_session_is_not_in_the_way_with_the_flag_either(self):
+        self.env.session("work", window="7-draft", cwd=self.top, command=["exec " + shlex.quote(self.claude)])
+        self.env.session(self.session, window="7-draft", cwd=self.env.root, command=["exec " + shlex.quote(self.claude)])
+        self.assertEqual({}, self.checkout(self.reuse()).reserved)
+
+    def test_the_order_of_the_batch_does_not_matter_a_pane_left_for_a_later_pr_does_not_refuse_the_run(self):
+        later = self.agent(9, "draft")
+        found = self.checkout(self.reuse(prs=(7, 8, 9)))
+        self.assertEqual(later.pane, found.reserved["9-draft"].pane)
+
+    def test_the_panes_are_looked_at_before_the_origin_and_the_fast_forward(self):
+        self.agent(7, "draft", screens=[self.WORKING])
+        self.env.advance_remote()  # the checkout is behind origin's tip: a run would fast-forward it
+        head = self.env.git("rev-parse", "HEAD", cwd=self.top)
+        self.assertIn("is busy", self.refusal_of(self.reuse()) or "")
+        self.assertEqual(head, self.env.git("rev-parse", "HEAD", cwd=self.top), "refused before the fast-forward")
+        self.assertEqual([], [line for line in self.told if line.startswith("Fast-forwarded")])
+
+
+class AdoptedAgentTests(ReuseCase):
+    """`Agent(..., adopt=row)`: the agent an earlier run left, taken as it is (kjelly/pilot#459)."""
+
+    def row(self, agent):
+        (found,) = [pane for pane in pr_loop.list_panes()[0] if pane.pane == agent.pane]
+        return found
+
+    def test_an_adopted_agent_starts_nothing_and_is_the_pane_it_was_given_on_the_server_that_listed_it(self):
+        left = self.agent()
+        row = self.row(left)
+        self.env.update_tmux(log=[])
+        adopted = pr_loop.Agent("claude", self.where, 7, "draft", adopt=row)
+        self.assertEqual([["set-option", "-w", "-t", row.pane, "remain-on-exit", "on"]], self.env.tmux_calls(),
+                         "nothing is started: the one write is remain-on-exit, set again as for a pane the runner started")
+        self.assertEqual((row.pane, row.server), (adopted.pane, adopted.server))
+        self.assertEqual([f"PR #7 draft agent: {row.pane} in window 7-draft of tmux session {self.session} (adopted from an "
+                          "earlier run)"], self.told)
+        self.assertEqual((False, False, "claude"), adopted.status())
+        adopted.close()
+        self.assertEqual([["kill-pane", "-t", row.pane]], self.env.tmux_calls("kill-pane"), "closed like a pane the runner started")
+        self.assertEqual({}, self.env.live())
+
+    def test_an_adopted_agent_does_not_look_for_an_executable(self):
+        row = self.row(self.agent())
+        adopted = pr_loop.Agent("no-such-agent", self.where, 7, "draft", adopt=row)
+        self.assertEqual(row.pane, adopted.pane)
+        with self.assertRaisesRegex(pr_loop.Stop, "agent executable not found: no-such-agent"):
+            pr_loop.Agent("no-such-agent", self.where, 7, "draft")  # the control: a new agent does
+
+    def test_an_adopted_agent_is_not_the_pane_that_has_its_id_on_another_server(self):
+        left = self.agent()
+        row = self.row(left)
+        adopted = pr_loop.Agent("claude", self.where, 7, "draft", adopt=row._replace(server=("1", "2")))
+        with self.assertRaisesRegex(pr_loop.Stop, "is not the pane this agent was started in"):
+            adopted.status()
+        self.env.update_tmux(log=[])
+        adopted.close()
+        self.assertEqual([], self.env.tmux_calls("kill-pane"), "the ID names another pane on this server: nothing is closed")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+
+
+class RelistTests(ReuseCase):
+    """`relist`: the pane `reserve_panes` reserved, as the server lists it now, for the dispatch that is about to use it (kjelly/pilot#459):
+    the pane that comes back is the pane it was; gone or dead is None (a new agent is started); alive but changed, or no longer
+    fit, is a Stop with nothing sent to it."""
+
+    def setUp(self):
+        super().setUp()
+        left = self.agent()
+        (self.row,) = [pane for pane in pr_loop.list_panes()[0] if pane.pane == left.pane]
+
+    def relist(self, *rows, said=""):
+        with patch.object(pr_loop, "list_panes", return_value=(list(rows), said)):
+            return pr_loop.relist(self.row, self.top, self.session, self.reuse())
+
+    def test_the_pane_that_was_reserved_comes_back_as_it_is(self):
+        self.assertEqual(self.row, pr_loop.relist(self.row, self.top, self.session, self.reuse()), "listed for real")
+        self.assertEqual(self.row, self.relist(self.row))
+
+    def test_a_pane_that_is_gone_or_dead_is_none_and_not_a_stop(self):
+        for case, rows, said in (("another tmux server answers: the ID may be another pane's there",
+                                  [self.row._replace(server=("1", "2"))], ""),
+                                 ("no tmux server runs", [], "no server running on /x"), ("no such pane", [], ""),
+                                 ("only another pane", [self.row._replace(pane="%99", window_id="@9", window="8-draft")], ""),
+                                 ("dead", [self.row._replace(dead=True, pid="", path="")], "")):
+            with self.subTest(case=case):
+                self.assertIsNone(self.relist(*rows, said=said))
+
+    def test_a_pane_that_is_alive_and_changed_is_a_stop(self):
+        for case, change in (("renamed", dict(window="mine")), ("another window", dict(window_id="@9")),
+                             ("another session", dict(session="mine")), ("another start directory", dict(start_path="/")),
+                             ("another start command", dict(start_command="")), ("started again", dict(pid="4242"))):
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(pr_loop.Stop, rf"^agent pane {self.row.pane} \(window 7-draft of tmux session "
+                                                          rf"{re.escape(self.session)}\) is not the pane that was reserved for this "
+                                                          "run any more: its window, start directory, start command or process "
+                                                          "changed; nothing was sent to it$"):
+                    self.relist(self.row._replace(**change))
+
+    def test_a_pane_that_is_no_longer_fit_is_a_stop(self):
+        twin = self.row._replace(pane="%99", window_id="@9")
+        with self.assertRaisesRegex(pr_loop.Stop, rf"cannot be reused any more: 2 live panes \({self.row.pane}, %99\) are named "
+                                                  r"7-draft and started with that agent, and it cannot be told which one is the "
+                                                  r"agent; nothing was sent to it$"):
+            self.relist(self.row, twin)
+        self.assertEqual(self.row, self.relist(self.row, twin._replace(dead=True, pid="", path="")),
+                         "the control: a dead pane of that name is not another candidate")
+        with patch.object(pr_loop, "list_panes", return_value=([self.row], "")):
+            with self.assertRaisesRegex(pr_loop.Stop, "PR #7 is not in this batch"):
+                pr_loop.relist(self.row, self.top, self.session, self.reuse(prs=(8,)))
+            with self.assertRaisesRegex(pr_loop.Stop, "it was started with"):
+                pr_loop.relist(self.row, self.top, self.session, self.reuse(draft="/other/abs/claude"))
+
+
+class ReuseSharesTheProofTests(ReuseCase):
+    """`--reuse-idle-agents` stands on the proof `--clean` closes on, not on a copy of it (AC5 of kjelly/pilot#459): the two cannot
+    disagree about which panes are the runner's, nor about what idle is (AGENTS.md section 5.7)."""
+
+    def rows(self):
+        session, twin, row = self.session, self.session + "-eink", self.env.row
+        other = pr_loop.session_name(self.env.root / "other")
+        return (("a pane of the runner's", [row(session, "%3")]),
+                ("the twin alone", [row(twin, "%3")]),
+                ("the pane and its twin", [row(session, "%3"), row(twin, "%3")]),
+                ("the older names", [row("pilot-pr-7-draft-0123456789", "%3")]),
+                ("another checkout's session", [row(other, "%3")]),
+                ("a window of another phase", [row(session, "%3", window="7-merge")]),
+                ("a window named for no PR", [row(session, "%3", window="draft")]),
+                ("a window with a leading zero", [row(session, "%3", window="07-draft")]),
+                ("started in a sibling, now in the checkout", [row(session, "%3", start_path=f"{self.top}-other", path=self.top)]),
+                ("started below the checkout", [row(session, "%3", start_path=self.top / "sub")]),
+                ("started with a shell", [row(session, "%3", start_command="")]),
+                ("started with another command", [row(session, "%3", start_command=model("start_shown", ["tail", "-f", "x"]))]),
+                ("started with exec and an argument", [row(session, "%3", start_command=model("start_shown",
+                                                                                              ["exec /bin/claude --resume"]))]),
+                ("started with exec and a relative path", [row(session, "%3", start_command=model("start_shown", ["exec claude"]))]),
+                ("started in the checkout spelled differently", [row(session, "%3", start_path=f"{self.top}/.")]),
+                ("a split of yours in the window", [row(session, "%3"), row(session, "%4", start_command="")]),
+                ("a pane of your own session", [row("work", "%3")]),
+                ("a pane whose directory is elsewhere", [row(session, "%3", path=self.env.root)]))
+
+    def test_clean_lists_a_pane_as_the_runners_exactly_when_reuse_does_not_call_it_unprovable(self):
+        unprovable = "it is not provably the runner's"
+        for case, rows in self.rows():
+            with self.subTest(case=case):
+                self.env.update_tmux(listing=rows)
+                lines = self.clean()[1]
+                listed = [pane.pane for pane in pr_loop.blocking_panes(self.top, pr_loop.list_panes()[0])]
+                runners = sorted({line.split()[1] for line in lines if line.startswith("pane %")})
+                try:
+                    self.checkout(self.reuse()).release()
+                    refusal = ""
+                except pr_loop.Stop as exc:
+                    refusal = str(exc)
+                if not listed:
+                    self.assertEqual("", refusal, "nothing in the way: nothing refuses")
+                    continue
+                named = refusal.split("agent pane ")[1].split(" ")[0]
+                self.assertEqual(named in runners, unprovable not in refusal, f"{named}: {runners} {refusal}")
+
+    def judge(self, pane):
+        """`(clean says the pane is idle, reuse accepts it)` for a pane with this script, each on a pane of its own (a screen the
+        fake serves is used up as it is read)."""
+        self.setUp()
+        self.agent(**pane)
+        clean = " ".join(self.clean()[1])
+        self.setUp()
+        self.agent(**pane)
+        try:
+            self.checkout(self.reuse())
+            accepted = True
+        except pr_loop.Stop:
+            accepted = False
+        return "alive, idle (at its prompt)" in clean, accepted
+
+    def test_idle_means_the_same_to_clean_and_to_reuse(self):
+        for case, pane, idle in (
+                ("at its prompt", dict(screens=["❯"]), True),
+                ("text typed at the prompt", dict(screens=["❯ typed"]), True),
+                ("working, the words at the end of a line", dict(screens=[self.WORKING]), False),
+                ("working, the words in the middle of a line", dict(screens=[self.MID_LINE]), False),
+                ("a numbered choice", dict(screens=["Do you trust this folder?\n❯ 1. Yes\n  2. No"]), False),
+                ("a loading screen", dict(screens=["synthetic: loading"]), False),
+                ("a screen that changes", dict(screens=["❯ a", "❯ b"]), False),
+                ("copy mode", dict(status=["0|1|claude"]), False),
+                ("a shell", dict(status=["0|0|bash"]), False)):
+            with self.subTest(case=case):
+                self.assertEqual((idle, idle), self.judge(pane))
+
+    def test_what_the_listing_decides_on_is_what_the_read_that_comes_with_the_act_returns(self):
+        # `close_pane(expect)` and `Agent.submit(expect)` compare the `fields` of `probe_pane` with `decided` of a row of the listing:
+        # a login shell's `-` in front of a command is the same command to both
+        for command in ("claude", "-claude", "--claude"):
+            with self.subTest(command=command):
+                self.setUp()
+                agent = self.agent(status=[f"0|0|{command}"])
+                (row,) = [pane for pane in pr_loop.list_panes()[0] if pane.pane == agent.pane]
+                self.assertEqual(command, row.command, "the listing shows it as it is")
+                self.assertEqual((False, False, "claude", row.pid), pr_loop.decided(row))
+                self.assertEqual(agent.probe()[1], pr_loop.decided(row))
+
+    def test_the_lenient_wait_for_a_prompt_would_have_taken_the_busy_screen_for_idle(self):
+        # why reuse reads the strict way: the words in the middle of a line are `prompt` to `wait_for_prompt`, `working` to `--clean`
+        self.assertEqual("prompt", pr_loop.screen_state(self.MID_LINE))
+        self.assertEqual("working", pr_loop.screen_state(self.MID_LINE, strict=True))
+        self.assertEqual((False, False), self.judge(dict(screens=[self.MID_LINE])))
+
+    def users(self, name):
+        """The names of the functions of the runner that read `name`."""
+        source = ast.parse((ROOT / "scripts" / "pr_loop.py").read_text())
+        return {function.name for function in ast.walk(source) if isinstance(function, ast.FunctionDef)
+                and any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(function))}
+
+    def definitions(self, name):
+        source = ast.parse((ROOT / "scripts" / "pr_loop.py").read_text())
+        return [function for function in ast.walk(source) if isinstance(function, ast.FunctionDef) and function.name == name]
+
+    def test_the_one_proof_and_the_one_idle_read_are_each_defined_once_and_read_by_both(self):
+        source = ast.parse((ROOT / "scripts" / "pr_loop.py").read_text())
+        at_the_top = {function.name for function in source.body if isinstance(function, ast.FunctionDef)}
+        for name in ("runners_own", "blocking_panes", "read_states", "look", "holds_the_command", "still_listed", "listed_identity",
+                     "decided", "reread", "agent_role", "agent_path", "unfit"):
+            self.assertEqual(1, len(self.definitions(name)), f"{name} is defined once")
+            self.assertIn(name, at_the_top, f"{name} is a function of the module, not a method of a class")
+        self.assertGreaterEqual(self.users("runners_own"), {"unfit", "still_listed", "report", "left"})
+        self.assertGreaterEqual(self.users("blocking_panes"), {"check_panes", "reserve_panes", "left"})
+        self.assertEqual({"reserve_panes", "prove_idle", "report"}, self.users("read_states"))
+        self.assertEqual({"read_states", "close"}, self.users("look"))
+        self.assertEqual({"reserve_panes", "plan"}, self.users("holds_the_command"))
+        self.assertEqual({"close", "relist"}, self.users("still_listed"))
+        self.assertEqual({"close", "prove_idle"}, self.users("decided"))
+        self.assertEqual({"close", "relist"}, self.users("reread"))
+        self.assertEqual({"reserve_panes", "relist"}, self.users("unfit"))
+        self.assertEqual({"agent_role"}, self.users("AGENT_WINDOW"), "the window name is read in one place")
+        self.assertGreaterEqual(self.users("agent_role"), {"runners_own", "unfit"})
+        self.assertEqual({"__init__", "run"}, self.users("agent_path"), "the path the runner starts is the one reuse compares")
+
+    def test_a_strict_screen_is_read_in_one_place_and_the_lenient_one_only_to_wait_for_a_prompt(self):
+        source = ast.parse((ROOT / "scripts" / "pr_loop.py").read_text())
+        parents = {child: node for node in ast.walk(source) for child in ast.iter_child_nodes(node)}
+
+        def inside(node):
+            while node in parents:
+                node = parents[node]
+                if isinstance(node, ast.FunctionDef):
+                    return node.name
+        calls = [(inside(node), any(keyword.arg == "strict" for keyword in node.keywords)) for node in ast.walk(source)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "screen_state"]
+        self.assertEqual([("look", True), ("wait_for_prompt", False)], sorted(calls, key=lambda call: call[0]),
+                         "the strict read is called from `look`, the one reader that `--clean` and reuse share")
+
+
+class ReuseIdleAgentsTests(RunPRCase):
+    """`--reuse-idle-agents` in a run (AC2, AC3 at dispatch and AC4 of kjelly/pilot#459): the real Batch, Checkout and Agent over the
+    fake tmux and its model of sessions, windows and servers, on a real checkout of a real scratch remote. The agent an earlier run
+    left is made by the real `Agent`, so that it is the pane a stopped run leaves; the screens and states are SYNTHETIC."""
+    real_checkout = True
+    real_agent = True
+    FORBIDDEN, WORKING = ReuseCase.FORBIDDEN, CleanCase.WORKING
+    DRAFT = ["draft"] * 3 + ["merged"] * 3   # two reads to believe `draft`, the confirming one, and the merge of the PR
+    READY = ["ready"] * 3 + ["merged"] * 3
+
+    def setUp(self):
+        super().setUp()
+        self.top = self.env.checkout
+        self.session = pr_loop.session_name(self.top)
+        self.where = SimpleNamespace(path=self.top, session=self.session)
+        self.repo = pr_loop.Repo.parse("acme/demo")
+        with (self.top / ".git/info/exclude").open("a") as stream:  # what an earlier run did, so that its task files are not work
+            stream.write(f"/.pr-ready/\n/{pr_loop.TASK_DIR}/\n")
+
+    def left(self, number=7, phase="draft", **pane):
+        """The agent a run that stopped left in its window `<PR>-<phase>` (the real `Agent`, over the fake tmux), scripted by `pane`;
+        its pane ID. The log of the fake tmux is cleared: what follows is what the run under test did."""
+        agent = pr_loop.Agent("claude" if phase == "draft" else "codex", self.where, number, phase)
+        if pane:
+            self.env.set_pane(agent.pane, **pane)
+        self.told.clear()
+        self.env.update_tmux(log=[])
+        return agent.pane
+
+    def reusing(self, items=(), **overrides):
+        self.run_batch(items, reuse_idle_agents=True, **overrides)
+
+    def refused_to(self, pattern, items=(), **overrides):
+        return self.stops(pattern, items, reuse_idle_agents=True, **overrides)
+
+    def sent(self):
+        return [call[0] for call in self.env.tmux_calls() if call[0] in self.FORBIDDEN]
+
+    def task_dirs(self):
+        base = self.top / pr_loop.TASK_DIR
+        return sorted(path.name for path in base.iterdir()) if base.exists() else []
+
+    def pasted(self):
+        """`(pane, task path)` of every text pasted into a pane, in order."""
+        texts = [call["stdin"] for call in self.env.tmux()["log"] if call["argv"][0] == "load-buffer"]
+        panes = [call[-1] for call in self.env.tmux_calls("paste-buffer")]
+        found = []
+        for pane, text in zip(panes, texts):
+            rest = text.partition(" --pr-loop-task=")[2]
+            found.append((pane, Path(json.JSONDecoder().raw_decode(rest)[0])))
+        return found
+
+    def earlier_dispatch(self):
+        """The task directory of the earlier run's dispatch, with the blocker it published; its nonce."""
+        path, task = pr_loop.Checkout.task(SimpleNamespace(path=self.top), self.repo, 7, "draft", HEAD)
+        write_result(path, task, outcome="DRAFT-BLOCKED", head=HEAD, reason="the earlier dispatch")
+        return path.parent.name
+
+    # ---- AC2: the second run adopts the pane and pastes a NEW task into it -----------------------------------------------------
+    def test_a_run_adopts_the_idle_pane_an_earlier_run_left_and_pastes_a_task_with_a_new_nonce_into_it(self):
+        earlier = self.earlier_dispatch()
+        pane = self.left()
+        self.reusing(self.DRAFT)
+        self.assertEqual([], self.env.tmux_calls("new-window") + self.env.tmux_calls("new-session"), "no window is made for the role")
+        ((target, path),) = self.pasted()
+        self.assertEqual(pane, target, "the task went into the pane the earlier run left")
+        self.assertRegex(path.parent.name, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(earlier, path.parent.name, "the task path belongs to a new nonce")
+        self.assertEqual(sorted([earlier, path.parent.name]), self.task_dirs(), "the earlier directory is still there, untouched")
+        self.assertEqual(path.parent.name, json.loads(path.read_text())["nonce"])
+        self.assertEqual("DRAFT-BLOCKED", json.loads((self.top / pr_loop.TASK_DIR / earlier / "result.json").read_text())["outcome"],
+                         "and its result was not read for this dispatch: the run went on")
+        self.assertEqual([f"PR #7 draft agent: {pane} in window 7-draft of tmux session {self.session} (adopted from an earlier "
+                          "run)"], [line for line in self.told if "agent: %" in line], "told once, as adopted, not as started")
+        self.assertEqual([["set-option", "-w", "-t", pane, "remain-on-exit", "on"]], self.env.tmux_calls("set-option"),
+                         "remain-on-exit is set again on the pane, as for a pane the run started: the operator may have turned it off")
+        self.assertEqual([["kill-pane", "-t", pane]], self.env.tmux_calls("kill-pane"), "closed like any agent, once, at the merge")
+        self.assertEqual({}, self.env.live())
+
+    def test_without_the_flag_the_same_pane_refuses_the_run_and_nothing_is_adopted(self):
+        pane = self.left()
+        message = self.stops(rf"^agent pane {pane} \(session {re.escape(self.session)}\) is still running in "
+                             rf"{re.escape(str(self.top))}; inspect and close it before starting the runner again "
+                             rf"{re.escape(CLEAN_POINTER)}$", self.DRAFT)
+        self.assertNotIn("reused", message)
+        self.assertEqual(["list-panes"], [call[0] for call in self.env.tmux_calls()], "one look at the server, nothing written")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+
+    def test_an_adopted_agent_is_the_agent_of_its_role_for_the_rest_of_the_pr_and_the_other_role_is_started(self):
+        pane = self.left(7, "draft")
+        self.reusing(["draft"] * 3 + ["ready"] * 4 + ["draft"] * 4 + ["merged"] * 3)
+        self.assertEqual([pane, "%2", pane], [target for target, _ in self.pasted()], "the Draft agent twice, the Ready agent once")
+        self.assertEqual(1, len([line for line in self.told if "adopted" in line]))
+        self.assertEqual(["new-window"], [call[0] for call in self.env.tmux_calls() if call[0] == "new-window"],
+                         "only the role nobody left a pane for is started")
+        self.assertEqual(sorted([pane, "%2"]), sorted(call[-1] for call in self.env.tmux_calls("kill-pane")))
+
+    # ---- AC4: what the run did not adopt and use is not closed -----------------------------------------------------------------
+    def test_a_pane_you_split_off_outside_the_checkout_survives_the_close_of_the_adopted_pane(self):
+        pane = self.left()
+        split = self.env.add_split(pane, path=self.env.root)
+        self.reusing(self.DRAFT)
+        self.assertEqual([["kill-pane", "-t", pane]], self.env.tmux_calls("kill-pane"), "the agent's pane, and nothing else")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live(), "the window stays: the split is in it")
+        self.assertEqual([split], [found.pane for found in pr_loop.list_panes()[0]])
+
+    def test_a_reserved_pane_the_run_never_reaches_stays_open_and_is_never_closed(self):
+        kept = self.left(7, "draft")
+        self.reusing(self.READY)  # the PR goes straight from Ready to merged: nobody asks for its Draft agent
+        self.assertEqual([["kill-pane", "-t", "%2"]], self.env.tmux_calls("kill-pane"), "only the agent the run started")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+        self.assertEqual([kept], [found.pane for found in pr_loop.list_panes()[0]], "the reserved pane is alive after the run")
+        self.assertEqual([], [line for line in self.told if "adopted" in line])
+
+    # ---- AC3 at dispatch: idle at startup is not idle now ------------------------------------------------------------------------
+    def nothing_was_sent_and_no_task_exists(self, pane):
+        self.assertEqual([], self.sent())
+        self.assertEqual([], self.task_dirs(), "refused before the task directory is written")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+        self.assertEqual([pane], [found.pane for found in pr_loop.list_panes()[0]])
+
+    def stops_for(self, pane, what):
+        return rf"^PR #7: agent pane {pane} \(window 7-draft of tmux session {re.escape(self.session)}\) {what}; nothing was sent to it$"
+
+    def test_a_pane_that_was_idle_at_startup_and_is_working_at_dispatch_gets_nothing(self):
+        # reads: the startup (two), the runner's own wait for a prompt (the lenient one), then the proof right before the task
+        pane = self.left(screens=["❯", "❯", "❯", self.WORKING])
+        self.refused_to(self.stops_for(pane, r"is not idle: it is busy \(working\)"), ["draft"] * 3)
+        self.nothing_was_sent_and_no_task_exists(pane)
+
+    def test_a_pane_that_was_idle_at_startup_and_shows_working_words_mid_line_at_dispatch_gets_nothing(self):
+        # the runner's own wait takes this screen for a prompt: only the strict read stops it (what the lenient one cannot)
+        pane = self.left(screens=["❯", "❯", ReuseCase.MID_LINE])
+        self.refused_to(self.stops_for(pane, r"is not idle: it is busy \(working\)"), ["draft"] * 3)
+        self.nothing_was_sent_and_no_task_exists(pane)
+
+    def test_a_pane_that_went_into_copy_mode_after_it_was_adopted_gets_nothing(self):
+        pane = self.left()
+        self.env.update_tmux(before={"list-panes": [None, None, {"call": "set_status", "args": [pane, "0|1|claude"]}]})
+        self.refused_to(self.stops_for(pane, r"is not idle: it is busy \(copy-mode\)"), ["draft"] * 3)
+        self.nothing_was_sent_and_no_task_exists(pane)
+
+    def test_a_pane_that_changed_between_startup_and_dispatch_is_not_the_pane_that_was_reserved(self):
+        for case, hook in (("its window was renamed", {"call": "rename_window", "args": ["%1", "mine"]}),
+                           ("it was started again", {"call": "respawn", "args": ["%1"]})):
+            with self.subTest(case=case):
+                self.setUp()
+                pane = self.left()
+                self.env.update_tmux(before={"list-panes": [None, hook]})
+                self.refused_to(rf"^PR #7: agent pane {pane} \(window 7-draft of tmux session {re.escape(self.session)}\) is not "
+                                "the pane that was reserved for this run any more: its window, start directory, start command or "
+                                "process changed; nothing was sent to it$", ["draft"] * 3)
+                self.assertEqual([], self.sent())
+                self.assertEqual([], self.env.tmux_calls("set-option"), "not even adopted: nothing was written to the pane")
+                self.assertEqual([], [line for line in self.told if "adopted" in line])
+                self.assertEqual([], self.task_dirs())
+
+    def test_a_pane_that_is_no_longer_the_only_one_of_its_name_at_dispatch_gets_nothing(self):
+        # between startup and dispatch a second live pane appears in a window of the same name, started with the same agent
+        pane = self.left()
+        shown = model("start_shown", ["exec " + shlex.quote(str(self.env.bin / "claude"))])
+        self.env.update_tmux(before={"list-panes": [None, {"call": "add_window", "args": [
+            self.session, "7-draft", str(self.top), "%901", shown]}]})
+        self.refused_to(rf"^PR #7: agent pane {pane} \(window 7-draft of tmux session {re.escape(self.session)}\) cannot be reused "
+                        rf"any more: 2 live panes \({pane}, %901\) are named 7-draft and started with that agent, and it cannot "
+                        "be told which one is the agent; nothing was sent to it$", ["draft"] * 3)
+        self.assertEqual([], self.sent())
+        self.assertEqual([], self.env.tmux_calls("set-option"))
+        self.assertEqual([], self.task_dirs())
+
+    def test_a_pane_that_died_between_startup_and_dispatch_is_not_adopted_and_a_new_agent_is_started_beside_it(self):
+        pane = self.left()
+        self.env.update_tmux(pane_ids=["%2"], before={"list-panes": [None, {"call": "set_status", "args": [pane, "1|0|claude"]}]})
+        self.reusing(self.DRAFT)
+        self.assertEqual(["%2"], [target for target, _ in self.pasted()], "the task went into the agent the run started")
+        self.assertEqual([], [line for line in self.told if "adopted" in line])
+        self.assertEqual([["kill-pane", "-t", "%2"]], self.env.tmux_calls("kill-pane"), "the dead pane is not the run's to close")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live(), "the dead window stays where it was")
+        ((found,),) = [[found for found in pr_loop.list_panes()[0] if found.pane == pane]]
+        self.assertEqual(True, found.dead)
+
+    def test_a_server_that_started_again_between_startup_and_dispatch_is_not_adopted_from_and_gets_nothing_at_that_pane_id(self):
+        # the new server's first pane has the ID the reserved one had, and the same window, directory, command and screen
+        pane = self.left()
+        shown = model("start_shown", ["exec " + shlex.quote(str(self.env.bin / "claude"))])
+        self.env.update_tmux(pane_ids=["%2"], before={"list-panes": [None, {"call": "reborn", "args": [
+            self.session, "7-draft", str(self.top), pane, shown]}]})
+        old = self.env.server()
+        self.reusing(self.DRAFT)
+        self.assertNotEqual(old, self.env.server(), "the setup: another server")
+        self.assertEqual(["%2"], [target for target, _ in self.pasted()], "nothing was pasted into the pane that has the old ID")
+        self.assertEqual([["kill-pane", "-t", "%2"]], self.env.tmux_calls("kill-pane"),
+                         "only the agent this run started; the pane with the old ID is not the run's to close")
+        self.assertEqual([], [line for line in self.told if "adopted" in line])
+        self.assertEqual([pane], [found.pane for found in pr_loop.list_panes()[0]], "and it is alive")
+
+    # ---- the read right before the paste agrees with the decision ------------------------------------------------------------------
+    def test_a_pane_that_changes_right_before_the_paste_gets_nothing_although_it_was_idle_a_moment_before(self):
+        # display-message #1 is the runner's wait for a prompt, #2 the read that comes with the `load-buffer`: the change comes there
+        for case, hook in (("it was started again: another process, the same everything else", {"call": "respawn"}),
+                           ("it went into copy mode", {"call": "set_status", "extra": "0|1|claude"}),
+                           ("its foreground command is another one", {"call": "set_status", "extra": "0|0|node"})):
+            with self.subTest(case=case):
+                self.setUp()
+                pane = self.left()
+                call = {"call": hook["call"], "args": [pane, *([hook["extra"]] if "extra" in hook else [])]}
+                self.env.update_tmux(before={"display-message": [None, call]})
+                self.refused_to(rf"^PR #7: agent pane {pane} \(window 7-draft of tmux session {re.escape(self.session)}\) is not "
+                                "what it was when it was judged idle: it changed right before the task was to be pasted; nothing "
+                                "was sent to it$", ["draft"] * 3)
+                self.assertEqual([], self.sent(), "no load-buffer: the read that gates it is the one that has to agree")
+
+    def test_the_checkout_is_verified_before_a_pane_is_adopted(self):
+        self.left()
+
+        def a_skill_leaves_a_pr_branch():
+            self.env.git("switch", "-q", "-c", "pr-branch", cwd=self.top)
+        self.refused_to(rf"^PR #7: checkout {re.escape(str(self.top))} is no longer on main at ", ["draft", a_skill_leaves_a_pr_branch,
+                                                                                                    "draft", "draft"])
+        self.assertEqual([], self.env.tmux_calls("set-option"), "nothing was written to the pane")
+        self.assertEqual([], [line for line in self.told if "adopted" in line])
+        self.assertEqual([], self.sent())
+
+
+class ReuseProgramTests(unittest.TestCase):
+    """`python3 scripts/pr_loop.py 7 --reuse-idle-agents` as a real process (AC1 and AC2 of kjelly/pilot#459): the command line, the
+    exit status and what is printed, from the entry point to the last line, over two runs of the same checkout. The first run is
+    stopped by a blocker its Draft agent publishes (the scenario of the Issue); the second goes on from where it stopped. Time is
+    real (the strict read of a screen waits a second); tmux, gh and the agents are the fakes."""
+    SCRIPT = ROOT / "scripts" / "pr_loop.py"
+
+    def setUp(self):
+        self.env = FakeEnv(self)
+        self.top = self.env.checkout
+        self.session = pr_loop.session_name(self.top)
+        with (self.top / ".git/info/exclude").open("a") as stream:
+            stream.write(f"/.pr-ready/\n/{pr_loop.TASK_DIR}/\n")
+
+    def runner(self, *extra, pr="7"):
+        argv = [sys.executable, "-B", str(self.SCRIPT), pr, "--repo", "acme/demo", "--poll-interval", "0.01", "--startup-timeout", "2",
+                *extra]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=self.top)
+
+    def blocked(self, reason):
+        """The agent in `%1` publishes a blocker with this reason when it is given its next task."""
+        self.env.set_pane("%1", enter=[{"result": {"outcome": "DRAFT-BLOCKED", "reason": reason}}])
+
+    def first_run(self):
+        """The run that stops: its agent is left in window `7-draft`, alive, at its prompt."""
+        self.blocked("first")
+        proc = self.runner()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stderr, "DRAFT-BLOCKED.*first")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+        self.env.update_tmux(log=[])
+
+    def refusal(self):
+        return (f"pr-loop: agent pane %1 (session {self.session}) is still running in {self.top}; inspect and close it before "
+                f"starting the runner again {CLEAN_POINTER}\n")
+
+    def names(self):
+        return [call[0] for call in self.env.tmux_calls()]
+
+    def task_dirs(self):
+        return sorted(path.name for path in (self.top / pr_loop.TASK_DIR).iterdir())
+
+    def test_without_the_flag_the_second_run_is_refused_byte_for_byte_and_nothing_is_written_to_tmux(self):
+        self.first_run()
+        again = self.runner()
+        self.assertEqual((1, "", self.refusal()), (again.returncode, again.stdout, again.stderr))
+        self.assertEqual(["list-panes"], self.names(), "one look at the server: nothing pasted, typed, started, closed or set")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live())
+        self.assertEqual(1, len(self.task_dirs()), "and no task directory was written")
+
+    def test_with_the_flag_the_second_run_adopts_the_pane_and_stops_on_the_answer_to_its_own_task(self):
+        self.first_run()
+        (first,) = self.task_dirs()
+        self.blocked("second")
+        proc = self.runner("--reuse-idle-agents")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stderr, "DRAFT-BLOCKED.*second")
+        self.assertNotIn("first", proc.stderr, "the blocker of the earlier dispatch is not the answer to this one")
+        self.assertIn(f"PR #7 draft agent: %1 in window 7-draft of tmux session {self.session} (adopted from an earlier run)",
+                      proc.stdout.splitlines())
+        self.assertEqual([], [name for name in self.names() if name in ("new-session", "new-window", "kill-pane")],
+                         "no window is made for the role, and nothing is closed: the run stopped with its agent open")
+        (paste,) = self.env.tmux_calls("paste-buffer")
+        self.assertEqual("%1", paste[-1])
+        (second,) = [name for name in self.task_dirs() if name != first]
+        loaded = [call["stdin"] for call in self.env.tmux()["log"] if call["argv"][0] == "load-buffer"]
+        self.assertEqual(1, len(loaded))
+        self.assertIn(f"/{second}/task.json", loaded[0], "the task path of the new nonce")
+        self.assertNotIn(first, loaded[0])
+        read = lambda nonce: json.loads((self.top / pr_loop.TASK_DIR / nonce / "result.json").read_text())["reason"]
+        self.assertEqual(("first", "second"), (read(first), read(second)), "each directory holds the answer to its own task")
+        self.assertEqual({self.session: ["7-draft"]}, self.env.live(), "the same pane, in the same window, still alive")
+
+    def test_with_the_flag_a_pane_that_is_busy_refuses_the_run_with_the_reason_and_sends_nothing(self):
+        self.first_run()
+        self.env.set_pane("%1", screens=[CleanCase.WORKING])
+        proc = self.runner("--reuse-idle-agents")
+        self.assertEqual((1, ""), (proc.returncode, proc.stdout))
+        self.assertEqual(f"pr-loop: agent pane %1 (session {self.session}) is still running in {self.top} and cannot be reused: "
+                         f"it is busy (working); inspect and close it before starting the runner again {CLEAN_POINTER}\n",
+                         proc.stderr)
+        self.assertEqual({"list-panes", "capture-pane"}, set(self.names()), "the listing and the screen, nothing written")
+        self.assertEqual(1, len(self.task_dirs()))
+
+    def test_with_the_flag_and_no_pane_left_the_run_starts_an_agent_as_it_always_did(self):
+        self.blocked("only")
+        proc = self.runner("--reuse-idle-agents")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stderr, "DRAFT-BLOCKED.*only")
+        self.assertIn(f"PR #7 draft agent: %1 in window 7-draft of tmux session {self.session}", proc.stdout.splitlines())
+        self.assertEqual(["new-session"], [name for name in self.names() if name.startswith("new-")])
+
+    def test_a_dry_run_with_the_flag_reads_no_tmux_and_changes_nothing(self):
+        proc = self.runner("--dry-run", "--reuse-idle-agents")
+        self.assertEqual((0, ""), (proc.returncode, proc.stderr), proc.stdout)
+        self.assertIn("PR #7: draft", proc.stdout.splitlines())
+        self.assertEqual([], self.env.tmux_calls(), "a dry run asks tmux nothing, with the flag too")
+        self.assertFalse((self.top / pr_loop.TASK_DIR).exists())
+
+    def test_the_flag_is_a_wrong_command_line_with_clean_and_asks_nothing_of_tmux_or_github(self):
+        proc = subprocess.run([sys.executable, "-B", str(self.SCRIPT), "--clean", "--reuse-idle-agents"], capture_output=True,
+                              text=True, timeout=60, cwd=self.top)
+        self.assertEqual((2, ""), (proc.returncode, proc.stdout))
+        self.assertTrue(proc.stderr.rstrip().endswith("pr_loop.py: error: --reuse-idle-agents goes with a run, not with --clean: "
+                                                      "--clean closes what an earlier run left, --reuse-idle-agents uses it"),
+                        proc.stderr)
+        self.assertEqual(([], []), (self.env.tmux_calls(), self.env.gh_calls()))
+
+    def test_the_help_names_the_flag_and_says_what_it_adopts_and_what_it_does_not(self):
+        done = subprocess.run([sys.executable, "-B", str(self.SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
+        text = " ".join(done.stdout.split())
+        self.assertIn("--reuse-idle-agents", text)
+        for phrase in ("use the idle agents an earlier run left instead of refusing to start because of them",
+                       "any other live pane in the checkout still refuses the run",
+                       "a pane that is not used stays open (--clean closes it)", "not with --clean, and no effect with --dry-run"):
+            self.assertIn(phrase, text)
