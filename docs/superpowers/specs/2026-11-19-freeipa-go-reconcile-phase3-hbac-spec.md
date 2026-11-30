@@ -2,7 +2,7 @@
 
 日期：2026-11-19。前一階段：`docs/superpowers/specs/2026-11-06-freeipa-go-reconcile-phase2-spec.md`（下稱 P2）、Phase 1：`2026-10-30-freeipa-go-reconcile-phase1-spec.md`（下稱 P1）。
 
-狀態：**P3-0 到 P3-6 已完成：K1–K11 的擷取與 `--scope full` 的接線，並在拋棄式 lab（FreeIPA server + 一台 enrolled client）以 `TestLiveHBACDriver` 的 13 個 arm 實跑通過，紀錄在 `docs/evidence/freeipa-go-reconcile/pr-418.md`；正式環境沒有跑過**。本文件是 acceptance contract：它定義完成後外部可觀察到什麼，不是實作的逐行翻譯。文中的指令、旗標、變數是要實作的介面，不是已實跑的步驟。凡是寫成「K-」開頭的項目都是**要擷取的事實**，不可由本文件推測（AGENTS.md §5.6）；已擷取的列在 §1.3，K10 已在 lab 量測（§1.3 末），K9 仍未做。
+狀態：**P3-0 到 P3-6 的程式碼、假 server 測試與 live driver 已完成（K1–K11 的擷取、`--scope full` 的接線、`TestLiveHBACDriver` 的 arm H0–H13）；對整合 main（PR #396 的最終 writer、#394、憑證 no_log 拆分）之後的 candidate 的 live 重跑尚未做，所以目前沒有對現行程式碼有效的 live 結果**。先前 candidate `7c6561ae` 的 13 個 arm 實跑紀錄在 `docs/evidence/freeipa-go-reconcile/pr-418.md`，已因整合 main 而失效，僅供歷史參照（AGENTS.md §1.5）；正式環境沒有跑過。本文件是 acceptance contract：它定義完成後外部可觀察到什麼，不是實作的逐行翻譯。文中的指令、旗標、變數是要實作的介面，不是已實跑的步驟。凡是寫成「K-」開頭的項目都是**要擷取的事實**，不可由本文件推測（AGENTS.md §5.6）；已擷取的列在 §1.3，K10 已在 lab 量測（§1.3 末），K9 仍未做。
 
 ## 0 範圍
 
@@ -91,7 +91,7 @@ K11（P3-5 實跑發現）：`hbactest` 的答案沒有內層 `result`（只有 
 | D4 | playbook 新增 `pilot_identity_hbac_engine`（`ansible` 預設或 `go`），`go` 時跳過**roster** 來源的 HBAC task，仍處理 grant 編譯的 rule（§3.3）。 | 與 P2 的 `pilot_identity_users_groups_engine` 同一種 guard，且同樣由 gate 拒絕沒有 Go 階段的 `go`。 |
 | D5 | 第二個階段**重用** P2 的 Gate、Journal、批次、Outcome、結果與驗證的型別，但有自己的 plan 與 stage；不改 users/groups 的 plan 結構。 | 避免把 HBAC 塞進一個以 users/groups 為核心的 `Plan`；§5.7 一致性。 |
 | D6 | 授權快取 settle 由 **run 2**（`--tags client-cache` 的同一支 identity playbook）完成，不另寫刷新邏輯。run 1 以變數跳過刷新與確認。 | 刷新邏輯（客戶端清單、deferred、timeout、gate）已在 playbook；複製一份會 drift（AGENTS.md §5.7）。 |
-| D7 | playbook 失敗（run 1 非 0）時，HBAC 階段與 run 2 都不執行；義務仍欠著，結束碼沿用 P2 §6（4）。 | R2。 |
+| D7 | playbook 失敗（run 1 非 0）時，HBAC 階段與 run 2 都不執行；義務仍欠著；apply 步驟失敗，結束碼 1（Go 階段已寫入就是 `partial_failed`；4 只留給 run 2 成功而觀察沒有 ack）。 | R2。 |
 | D8 | preview：HBAC 的唯讀 plan 把「roster 宣告了、但 live 還沒有」的 host／hostgroup 視為將由 playbook 建立（不 blocked），兩邊都沒有才 blocked。apply 時第二階段在 playbook 之後重讀，不存在就 blocked。 | preview 看不到 playbook 的結果；apply 以真實狀態為準。 |
 | D9 | 不新增旗標。`--scope full` 自動帶 HBAC；`--scope users-groups` 不碰。 | 範圍不放進旗標（P1 D1）。 |
 
@@ -126,6 +126,10 @@ K11（P3-5 實跑發現）：`hbactest` 的答案沒有內層 `result`（只有 
 - grant 編譯的 rule 照舊進（附加／移除／enabled 的 task 照舊）；`pilot_compiled_grant_hbac_prune` 照舊；
 - lockdown block 整段不執行（`ipa_hbac_disable_allow_all` 在 `go` 時視為 `false`）。
 
+這個切換是 `set_fact`，而 `-e`／vault 檔的值優先於 `set_fact`：operator 若對一次 go 模式的 run 另外給 `ipa_hbac_disable_allow_all`、`ipa_hbac_services`、`ipa_hbac_rules` 或 `ipa_hbac_rules_absent`，切換會被靜默蓋掉，playbook 與 Go 在同一輪寫同一批 rule（F4）。所以 playbook 有一道 `always` 的 pre_task gate（「with the HBAC engine go the roster's HBAC belongs to the Go stage」，在 stage gate 與引擎 gate 之後、任何變更之前）：go 模式下這四個值只要不是切換留下的樣子（lockdown 開、有 service、有 absent rule、或 rule 清單不等於 `pilot_compiled_grant_hbac_rules`）就 fail closed，訊息指名變數並說 roster 的 HBAC 屬於 Go 階段。另一道相關的 gate「roster supplies at least one data list」在 go 模式下也算 roster 自己的 `hbac.rules`／`hbac.services`／`hbac.disable_allow_all`（F6）：否則只有 admin break-glass rule 加 `disable_allow_all` 的 roster 會因為 `ipa_hbac_rules` 在 go 模式下只剩 grant rule 而被當成空的，`--scope full` 的 check run 以誤導的「wrong -e file」訊息失敗；真的空的 roster 仍被拒絕。
+
+目前的可到達性：`pilot reconcile` **從不**傳 `pilot_compiled_grant_hbac_rules`（也不傳 `pilot_compiled_grant_hbac_prune`）：它們只由 `pilot access reconcile` 寫進它自己的 `-e` 檔；`pilot_identity_hbac_engine=go` 只由混合 run（`--scope full`）設定。所以在現行入口下，go 模式的 playbook 沒有任何 grant 編譯的 rule，「grant 的 rule 引用了 roster 宣告而 FreeIPA 沒有的 service」（F3）**今天走不到**，是 P3-5 之後、grant 與混合 run 同跑時要處理的問題（該路徑的 grant rule 由 playbook 在 HBAC 階段之前建立，與 Go 的 service 建立順序無關）。
+
 兩邊的集合互斥：Go 只管 roster 的名稱，playbook 只管 grant 的名稱。名稱同時出現在兩邊是 roster 與 grant 的碰撞，Go 的 preflight 以 blocked（`name_collision_with_grant`）拒絕。K11：Go 要怎麼知道 grant 編譯的名稱？它們由 `pilot access` 寫進 `-e` 檔；Phase 3a 的做法是名稱空間前綴（`CompiledLoginRuleName` 的前綴）——roster 的 rule 名稱若在該前綴下就 blocked。
 
 ## 4 live 讀取與 plan
@@ -139,7 +143,9 @@ K11（P3-5 實跑發現）：`hbactest` 的答案沒有內層 `result`（只有 
 | 原因 | 條件 |
 |---|---|
 | `allow_all_delete` | roster 有 `allow_all` 且 `state: absent`（validator 已擋，Go 再擋） |
-| `reference_unresolved` | rule 引用的 host／hostgroup 在 live 與 roster 宣告兩邊都沒有；user／group 在 live 與 users／groups 的 desired 兩邊都沒有（D8） |
+| `reference_unresolved` | rule 引用的 host／hostgroup／service 在 live 與 roster 宣告兩邊都沒有（D8：預覽時 roster 宣告的視為 playbook 會建立；apply 時 playbook 之後重讀，宣告了而 live 仍沒有也擋）；user／group **只**對 roster 的宣告檢查（`present` 或 `state: absent` 都算宣告；`admin` 例外），**不看 live**——同一輪的 Go users／groups 階段會先建立宣告的 user／group，所以 HBAC 階段不需要、也沒有讀 live 的 user／group。訊息據此寫「not declared in the roster …」，不說 FreeIPA |
+| `duplicate_rule` | roster 的兩個 rule（含 `state: absent` 的項目）名稱完全相同（拼法也相同） |
+| `user_category_all` | live 上的 rule 有 user category `all`，而 roster 給這條 rule 具名的 user 或 group（`all` 排除具名成員；playbook 也清不掉它） |
 | `reference_to_absent` | 引用的 user／group 是 `state: absent`（與 P1 同名原因；E49：Go **不**因此擋 preflight，維持 P2 的決定——是否改變是 Q1） |
 | `lockdown_no_break_glass` | `disable_allow_all: true` 而沒有 enabled、subjects 含 `admin`、`hostcat: all` 的 rule |
 | `name_collision_with_grant` | §3.3：rule 名稱（roster 的 `present` 或 `absent` 項目，大小寫不分）以 `inventory.CompiledLoginRulePrefix`（`pilot-grant-login-`，`CompiledLoginRuleName` 使用的同一個常數）開頭。**已實作**（`hbac_plan.go` 的 `collisions`）：只有名稱**開頭**符合才擋，名稱中間含有前綴的不擋；被擋的 rule 不產生任何 operation（也不會刪除 `state: absent` 的項目），其他 rule 照常規劃；live 上、roster 沒有列出的前綴 rule 不會被動到（只出現在 `reports.unmanaged_rules`） |
@@ -184,6 +190,8 @@ kind 與順序。大方向照 playbook（約 2368–2650 行），但**收窄存
 | H7 | `rule.delete` | H6 | 與 netgroup 的刪除排在最後同理 |
 | H8 | lockdown | H7 | R1：所有 rule 收斂之後 |
 
+兩個 Go 階段各有自己的 Gate，各帶自己的寫入方法集合（`NewUsersGroupsGate` 11 個、`NewHBACGate` 12 個，含 lockdown 與它的回滾）：傳輸層的 allowlist 是兩者的聯集（23 個），Gate 另外拒絕不在自己集合裡的寫入，所以一個階段的 client 送不出另一個階段的指令（F5；讀取共用）。
+
 每個 stage 用 P2 的批次（`MaxBatch` 25）。member 指令的部分成功（`failed` 結構）逐成員分類，沿用 P2 K13。unknown outcome 的解析沿用 P2 §7.5（寫入後讀回判斷 converged／not-applied）。
 
 ### 5.3 失敗政策
@@ -222,7 +230,7 @@ apply:    [lock] Go(users/groups) → playbook run 1 (hbac=go, settle=defer)
 idempotency: Go(users/groups) plan 與 Go(HBAC) plan 都必須沒有操作
 ```
 
-結果檔 `pilot.identity-apply/v1` 的 `scope` 仍是 `full`；新增選用物件 `hbac`（`ran`、`writes`、`stages`、`lockdown`、`error`）。義務判定由 **run 2** 的觀察決定；沒有 run 2 或 run 2 失敗就欠著（結束碼 4）。
+結果檔 `pilot.identity-apply/v1` 的 `scope` 仍是 `full`；新增選用物件 `hbac`（`HBACReport`：`ran`、`skipped`、`error`、`result`、`stats`；`result` 是 `ExecuteHBAC` 的結果，含逐 operation 的結局、驗證與 `lockdown`；階段沒有執行時 `skipped` 說原因）。義務判定由 **run 2** 的觀察決定：沒有 run 2 就欠著；run 2 失敗是整輪失敗，結束碼 **1**（義務欠著）；只有 run 2 成功、觀察卻沒有說 ack 才是結束碼 4。
 
 ### 7.3 失敗路徑
 
@@ -259,8 +267,9 @@ Q2 的預設需要維護者確認（見 §10）。
 - 撤銷路徑：從 roster 移除 rule／成員 → 被清掉（AGENTS.md §5.14）；`state: absent` 刪除；刪不存在的 rule 冪等。
 - lockdown：成功、break-glass 缺失被擋、`hbactest` 後驗失敗時回滾（以破壞 break-glass 的 live 狀態製造）。
 - 混合 run：新建 hostgroup + 引用它的 rule，同一輪收斂（D1 的核心理由）。
-- 失敗路徑：run 1 失敗時 HBAC 階段不執行；HBAC 階段 blocked；run 2 失敗結束碼 4。
+- 失敗路徑：run 1 失敗時 HBAC 階段不執行；HBAC 階段 blocked；run 2 失敗結束碼 1。
 - 每個新 gate 對 live 狀態真的觸發一次。
+- 整合 main 之後新增的 live arm（`TestLiveHBACDriver` 的 H6 的 `name_collision_with_grant` 兩個案例、H9 與 H11 收緊、H12、H13）：H12 是 F1 的失敗路徑——roster 宣告 `enabled: false` 的 rule 加上會讓這輪在 rule 建立之後失敗的成員，要求 server 上該 rule 已停用、`hbactest` 對它的成員被拒、server log 中 `hbacrule_disable` 早於該 rule 的任何 `add_*`；H11 加 F4 的兩個 `-e` 案例；H13 是只有 HBAC 的 roster（F6）的完整 run。這些 arm 只有程式碼，尚未實跑。
 
 ### 8.3 evidence
 
@@ -268,7 +277,7 @@ Q2 的預設需要維護者確認（見 §10）。
 
 ## 9 與 playbook 的已知差異
 
-已知的：(1) host 比對：Go 用小寫 FQDN，playbook 去掉網域後比（§3.2，K4）；(2) `reference_to_absent`（§4.2，K8：刪使用者已自動移出 rule）；(3) rule 名稱 `case_collision`：playbook 沒有這個檢查，同名只差大小寫時 playbook 會在 `hbacrule-add` 之後把第二個當成「已存在」而靜默合併，Go 擋下。每一項的理由與 live 證據（PR #418 的 H0–H11，candidate `7c6561ae`）：
+已知的：(1) host 比對：Go 用小寫 FQDN，playbook 去掉網域後比（§3.2，K4）；(2) `reference_to_absent`（§4.2，K8：刪使用者已自動移出 rule）；(3) rule 名稱 `case_collision`：playbook 沒有這個檢查，同名只差大小寫時 playbook 會在 `hbacrule-add` 之後把第二個當成「已存在」而靜默合併，Go 擋下。每一項的理由與 live 證據（PR #418 的 H0–H11，先前的 candidate `7c6561ae`；整合 main 之後尚未重跑，只作為歷史參照）：
 
 1. **host 比對**：Go 把 roster 的 host 與 server 的成員都轉小寫 FQDN（短名稱以 server 的 domain 補全），playbook 去掉網域後比。理由：FreeIPA 把短名稱補成 FQDN 存成小寫（K4），兩邊用同一個身分才不會來回變動（AGENTS.md §5.13）。live：H3 把 rule 的 host 寫成大寫 FQDN 與短名稱，對已經是成員的 host 都是 0 個操作、server 沒有任何 HBAC 指令。
 2. **`reference_to_absent`**：實作**沒有**把它當成 blocked 原因（Q1，沿用 P2 E49(1) 與 Ansible）。刪除使用者會自動把他從 rule 移掉（K8），roster 卻仍列他時，HBAC 階段的附加是逐成員的 `no such entry`。live：H10 的 rule 名字列了同一份 roster 刪除的使用者，`hbac.rule.member_user.add` 是 `conflict-failed`，整輪結束碼 1（部分套用），第 2 次 playbook run 照跑；所以 §4.2 表中這一列是「分類為失敗」而不是「blocked」，plan 不擋。
@@ -295,14 +304,15 @@ Q2 的預設需要維護者確認（見 §10）。
 | P3-2 | writer：stage、批次、分類、驗證、journal、fake IPA 矩陣（**已完成**：`hbac_execute.go`、`hbac_stage.go`、`hbac_execute_test.go`、`hbac_classify_test.go`、`hbac_fakeipa_test.go`；`ExecuteHBAC`，H8 在 P3-3 之前一律拒絕） | 否 |
 | P3-3 | lockdown（**已完成**：`hbac_lockdown.go`、`hbac_lockdown_test.go`；proof、disable、rollback、`LockdownReport`；fake 只依 K5／K6 的擷取；live 驗證留給 P3-6） | 是（K5、K6，live 端留給 P3-6） |
 | P3-4 | playbook：`pilot_identity_hbac_engine`、`pilot_identity_cache_settle=defer`、gate、regression test（**已完成靜態與 Ansible runtime 部分**：`internal/spec/freeipa_identity_hbac_engine_regression_test.go`；run 2 的 `--tags client-cache` 路徑與 K10（run 2 固定成本）要等 P3-5 在 lab 實跑） | 是（K10） |
-| P3-5 | transaction 整合：第二階段、run 2、結果檔、結束碼、idempotency（**程式碼與假 server 測試已完成**：`cmd/pilot/cmd/reconcile_golang_mixed.go` 的 `applyMixedPlaybook`、`mixedHBACStage`、`mixedHBACPlanDoc`；`identityreconcile` 的 `Document.HBAC`、`ApplyDocument.HBAC`、`HBACReport`、環境變數常數；**已在 lab 實跑**：preview、apply、已收斂的重跑、成員增減與移除、分類更新與清除、停用與啟用、規則刪除（名稱大小寫不同）、`allow_all` lockdown；K10 已量） | 是 |
-| P3-6 | live driver、evidence、文件（**已完成**：`live_hbac_test.go` 的 `TestLiveHBACDriver`，12 個 arm H0–H11 加共用的基線 A1，13 個全部 PASS；`live_hbac_unit_test.go` 與兩個真實擷取的 fixture；`docs/evidence/freeipa-go-reconcile/pr-418.md`、`LATEST.md`；operator 文件 `docs/runbooks/freeipa-identity.md` §4.3.1） | 是 |
+| P3-5 | transaction 整合：第二階段、run 2、結果檔、結束碼、idempotency（**程式碼與假 server 測試已完成；以下的 lab 實跑是整合 main 之前的 candidate，已失效，待重跑**：`cmd/pilot/cmd/reconcile_golang_mixed.go` 的 `applyMixedPlaybook`、`mixedHBACStage`、`mixedHBACPlanDoc`；`identityreconcile` 的 `Document.HBAC`、`ApplyDocument.HBAC`、`HBACReport`、環境變數常數；**已在 lab 實跑**：preview、apply、已收斂的重跑、成員增減與移除、分類更新與清除、停用與啟用、規則刪除（名稱大小寫不同）、`allow_all` lockdown；K10 已量） | 是 |
+| P3-6 | live driver、evidence、文件（**程式碼已完成，live 重跑待做**：`live_hbac_test.go` 的 `TestLiveHBACDriver`，14 個 arm H0–H13 加共用的基線 A1（先前的 candidate 只有 H0–H11，13 個 arm 通過，已失效）；`live_hbac_unit_test.go` 與兩個真實擷取的 fixture；`docs/evidence/freeipa-go-reconcile/pr-418.md`、`LATEST.md`；operator 文件 `docs/runbooks/freeipa-identity.md` §4.3.1） | 是 |
 
 ## 12 變更紀錄
 
 | 日期 | 變更 |
 |---|---|
 | 2026-11-19 | 初版草案。維護者決定：D1（playbook 之後的第二個 Go 階段）、D2（lockdown 一起搬）。 |
+| 2026-11-30 | 整合 main（PR #396 的最終 writer、#394、憑證 no_log 拆分）之後的對齊（PR #418）：(1) F6：go 模式的「at least one data list」gate 也算 roster 自己的 `hbac.rules`／`services`／`disable_allow_all`（§3.3）；(2) F4：go 模式下 `ipa_hbac_disable_allow_all`、`ipa_hbac_services`、`ipa_hbac_rules`、`ipa_hbac_rules_absent` 的 `-e`／vault 值優先於 `set_fact` 切換，新增 `always` 的 pre_task gate 拒絕（§3.3）；(3) F5：兩個 Go 階段各有自己的 Gate 與寫入方法集合（§5.2）；(4) F7／N1：`accessgrants` 使用 `inventory.CompiledLoginRulePrefix`；`reference_unresolved` 對 user／group 只看 roster 宣告，訊息與 §4.2 改成這樣說，並補上 `duplicate_rule`、`user_category_all`；(5) 文字更正：run 2 失敗與 run 1 失敗的結束碼是 1（D7、§7.2、§8.2；4 只留給 run 2 成功而觀察沒有 ack），§7.2 的 `hbac` 物件欄位改成實際的 `HBACReport`，header 與 §9、§11 不再宣稱對現行程式碼的 live 結果（先前 candidate `7c6561ae` 已失效）；(6) §3.3 說明 `pilot reconcile` 從不傳 `pilot_compiled_grant_hbac_rules`，所以 F3 今天走不到。Phase 2 的 live arm H6（`live_apply_mixed_test.go`）改寫成接線後的流程。live 驗收與新 arm（H12、H13）待重跑，結果之後由 evidence-only commit 寫入。 |
 | 2026-11-20 | P3-6：live driver 與 evidence。`TestLiveHBACDriver` 在拋棄式 lab（FreeIPA 4.13.4 server + 一台 enrolled Ubuntu 24.04 client）跑 13 個 arm，candidate `7c6561ae`，全部 PASS（3159 秒）；driver 讀 server 自己的話（`ipa hbacrule-find`、httpd log、`ipa hbactest`、真的 ssh 登入）。覆蓋 §8.2 的每一項：反向（Ansible 先收斂，Go 0 個寫入）、正向（Go 之後 Ansible 的 64 個 HBAC task `changed=0`）、登入 oracle（移出、停用、啟用、刪除，client 立即跟著）、撤銷與分類雙向、drift、lockdown 成功與回滾、每個可到達的 blocked 原因（H6）、playbook 第 1 次與第 2 次失敗、逐成員失敗、playbook gate 的通過與觸發；也補上 §9 的 live 證據。與規格的差異：(1) `allow_all` 標 absent 是 roster validator 先拒絕（結束碼 1、無 plan 文件），plan 的 `allow_all_delete` 這份 roster 走不到；(2) pilot 的套用前可用性檢查在 client 失聯時以結束碼 1 中止，所以「第 2 次 run 失敗」要在 HBAC 階段結束之後才讓 client 失聯；(3) apply 時才被阻擋的 HBAC 階段沒有在 live 做出來（只有假 server 測試）。K9（正式規模的讀取成本）仍未量。 |
 | 2026-11-20 | Review 修正（PR #396）：**disable 提前**。原本 `hbacrule.disable` 與 enable 一起在 H6，roster 宣告 `enabled: false` 的 rule（含剛建立的）會先在 H5 附加成員、H6 才停用，H5 的任何失敗都讓它停在 enabled 且有成員。現在 disable 在 H3（H2 建立之後、removal 之前，自成一批），enable 留在 H6（stage 編號與數量不變，H3 與 H6 的內容變了）；plan 的 kind 順序、`depends_on`、§4.3、§5.2 同步；`TestExecuteHBACFailureStopsTheStagesAfterIt` 改為證明失敗之後的 stage 不送、且停用的 rule 仍是停用；新增在每一次寫入失敗（拒絕與結果未知）處停下、以 server 狀態為準的測試（宣告 disabled 的 rule 不會在 enabled 時被附加成員或改分類、宣告 enabled 的 rule 在成員到齊前不會被 enable）。H3 的 disable 與 removal 共用一次 `hbacrule_find`（原本 H3、H6 各讀一次）。 |
 | 2026-11-20 | Review 修正（PR #396）：`name_collision_with_grant` 實作（§4.2、§3.3），前綴取自 `inventory.CompiledLoginRulePrefix`（`CompiledLoginRuleName` 改用同一個常數；`internal/accessgrants/drift.go` 另有一份舊的字面值，未在本變更處理）。 |
