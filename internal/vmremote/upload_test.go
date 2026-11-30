@@ -1,8 +1,12 @@
 package vmremote
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -204,5 +208,141 @@ func TestPlatformMatches(t *testing.T) {
 		if got := platformMatches(tc.uname, tc.goos, tc.goarch); got != tc.want {
 			t.Errorf("platformMatches(%q, %s/%s) = %v", tc.uname, tc.goos, tc.goarch, got)
 		}
+	}
+}
+
+// runUploadScript runs uploadScript under /bin/sh in a fresh remote dir with
+// the first n bytes of data on stdin (n < 0: all of it): what the remote shell
+// sees when sshd closes the session's stdin after the client was killed or the
+// connection dropped. A real shell and the script as the client builds it.
+func runUploadScript(t *testing.T, data []byte, n int, sum string) (dir, final, tmp, stderr string, err error) {
+	t.Helper()
+	dir = t.TempDir()
+	final = filepath.Join(dir, "bin", "pilot-"+sum)
+	tmp = filepath.Join(dir, "bin", ".pilot-upload-"+sum[:12]+"-0011223344556677")
+	if n < 0 || n > len(data) {
+		n = len(data)
+	}
+	script := uploadScript(dir, tmp, final, sum)
+	if strings.Contains(script, "'") {
+		t.Fatalf("the upload script has a single quote: %s", script)
+	}
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Stdin = bytes.NewReader(data[:n])
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err = cmd.Run()
+	return dir, final, tmp, errb.String(), err
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// TestUploadScriptPublishesOnlyAWholeFile: a complete stream is published
+// (mode 0755, right digest); a cut stream, or one with another digest, leaves
+// nothing at the final name and no temporary file, and the script fails with
+// a message. cat exits 0 on the cut stream: only the digest check tells.
+func TestUploadScriptPublishesOnlyAWholeFile(t *testing.T) {
+	data := bytes.Repeat([]byte("pilot-worker-binary-0123456789"), 40000) // ~1.2 MB
+	sum := sha256Hex(data)
+
+	t.Run("complete", func(t *testing.T) {
+		_, final, tmp, stderr, err := runUploadScript(t, data, -1, sum)
+		if err != nil {
+			t.Fatalf("a complete upload failed: %v %s", err, stderr)
+		}
+		got, rerr := os.ReadFile(final)
+		if rerr != nil || sha256Hex(got) != sum {
+			t.Fatalf("the published file: %v (%d bytes)", rerr, len(got))
+		}
+		if fi, _ := os.Stat(final); fi.Mode().Perm() != 0o755 {
+			t.Errorf("mode = %v, want 0755", fi.Mode().Perm())
+		}
+		if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+			t.Errorf("the temporary file is still there: %v", err)
+		}
+	})
+	for name, n := range map[string]int{"cut mid-stream": 100000, "cut at once": 0, "one byte short": len(data) - 1} {
+		t.Run(name, func(t *testing.T) {
+			dir, final, tmp, stderr, err := runUploadScript(t, data, n, sum)
+			if err == nil {
+				t.Errorf("a stream cut after %d of %d bytes was reported as uploaded", n, len(data))
+			}
+			if fi, serr := os.Stat(final); serr == nil {
+				t.Errorf("the final name holds a file of %d bytes (want nothing; the stream had %d of %d)", fi.Size(), n, len(data))
+			}
+			if _, serr := os.Stat(tmp); !os.IsNotExist(serr) {
+				t.Errorf("the temporary file is still there: %v", serr)
+			}
+			if !strings.Contains(stderr, "the upload was not published") {
+				t.Errorf("no message says why: %q", stderr)
+			}
+			if entries, _ := os.ReadDir(filepath.Join(dir, "bin")); len(entries) != 0 {
+				t.Errorf("bin holds %v, want it empty", entries)
+			}
+		})
+	}
+	t.Run("another digest", func(t *testing.T) {
+		_, final, tmp, _, err := runUploadScript(t, data, -1, sha256Hex([]byte("something else")))
+		if err == nil {
+			t.Error("a file with the wrong digest was reported as uploaded")
+		}
+		if _, serr := os.Stat(final); serr == nil {
+			t.Error("a file with the wrong digest was published")
+		}
+		if _, serr := os.Stat(tmp); !os.IsNotExist(serr) {
+			t.Errorf("the temporary file is still there: %v", serr)
+		}
+	})
+}
+
+// cuttingSSH is a fake ssh that gives the remote command only the first
+// FAKE_CUT bytes of stdin when it is an upload (`cat >`): what sshd does when
+// the client is killed mid-stream.
+const cuttingSSH = `#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+case "$*" in
+*"cat > "*) head -c "$FAKE_CUT" | /bin/sh -c "$*" ;;
+*) exec /bin/sh -c "$*" ;;
+esac
+`
+
+// TestEnsureWorkerUploadCutShortPublishesNothing: through the client, a
+// stream cut after a few bytes fails the preparation, and the remote has no
+// worker at the final path and no partial file; the next run, with the stream
+// whole, uploads and completes.
+func TestEnsureWorkerUploadCutShortPublishesNothing(t *testing.T) {
+	e := newRemoteEnv(t, "serve")
+	sum := testBinaryDigest(t)
+	final := filepath.Join(e.dir, "bin", "pilot-"+sum)
+	whole := e.client.SSH
+	cut := filepath.Join(filepath.Dir(whole), "ssh-cut")
+	if err := os.WriteFile(cut, []byte(cuttingSSH), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_CUT", "4096")
+	e.client.SSH = cut
+	err := e.client.EnsureWorker(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "upload this pilot binary") {
+		t.Fatalf("a cut upload: %v", err)
+	}
+	if fi, serr := os.Stat(final); serr == nil {
+		t.Fatalf("the final worker path holds %d bytes after a cut upload", fi.Size())
+	}
+	if entries, _ := os.ReadDir(filepath.Join(e.dir, "bin")); len(entries) != 0 {
+		t.Fatalf("bin holds %v after a cut upload", entries)
+	}
+	if e.client.worker != "" {
+		t.Fatal("a failed upload was kept as a ready worker")
+	}
+	e.client.SSH = whole
+	if err := e.client.EnsureWorker(context.Background()); err != nil {
+		t.Fatalf("the next run: %v", err)
+	}
+	if got, err := fileSHA256(final); err != nil || got != sum {
+		t.Fatalf("the worker after the next run: %q %v", got, err)
 	}
 }

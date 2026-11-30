@@ -152,9 +152,12 @@ func (c *Client) remoteDigest(ctx context.Context, path string, touch bool) (str
 	return digest, nil
 }
 
-// upload copies exe to final through a temporary file in the same
-// directory, so a run cut short never leaves a partial binary under the
-// final name.
+// upload copies exe to final through a temporary file in the same directory.
+// The final name only ever receives a file whose sha256 is sum: the script
+// checks the digest of what arrived before it renames, so a stream that was
+// cut (the ssh was killed, the connection dropped: sshd closes stdin and cat
+// sees a clean EOF) leaves nothing at the final name, and the temporary file
+// is removed.
 func (c *Client) upload(ctx context.Context, exe, dir, final, sum string) error {
 	f, err := os.Open(exe)
 	if err != nil {
@@ -166,7 +169,7 @@ func (c *Client) upload(ctx context.Context, exe, dir, final, sum string) error 
 		return err
 	}
 	tmp := dir + "/bin/.pilot-upload-" + sum[:12] + "-" + hex.EncodeToString(nonce)
-	script := "umask 077 && mkdir -p " + dir + "/bin && cat > " + tmp + " && chmod 0755 " + tmp + " && mv -f " + tmp + " " + final
+	script := uploadScript(dir, tmp, final, sum)
 	if _, err := c.setup(ctx, f, script); err != nil {
 		if _, rmErr := c.setup(context.WithoutCancel(ctx), nil, "rm -f "+tmp); rmErr != nil {
 			slog.Warn("remote worker upload: could not remove the partial upload", "remote", c.Remote.ID, "path", tmp, "err", rmErr)
@@ -174,6 +177,18 @@ func (c *Client) upload(ctx context.Context, exe, dir, final, sum string) error 
 		return fmt.Errorf("upload this pilot binary to %s: %w", final, err)
 	}
 	return nil
+}
+
+// uploadScript is the remote command that stores stdin at final: it writes
+// tmp, publishes it (mode 0755, rename) only when its sha256 is sum, and
+// otherwise removes tmp and exits 1 with a message. It holds only fixed text,
+// validated paths and the hex digest, and no single quote (see sshArgs).
+// sha256sum is the tool EnsureWorker's digest check already needs.
+func uploadScript(dir, tmp, final, sum string) string {
+	return "umask 077 && mkdir -p " + dir + "/bin && { cat > " + tmp +
+		` && [ "$(sha256sum ` + tmp + ` | cut -d" " -f1)" = ` + sum + ` ]` +
+		" && chmod 0755 " + tmp + " && mv -f " + tmp + " " + final + "; } || " +
+		"{ rm -f " + tmp + "; echo the upload was not published: it is incomplete or its sha256 differs >&2; exit 1; }"
 }
 
 // prune removes worker binaries that are no longer the current one and have
