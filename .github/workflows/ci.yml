@@ -215,16 +215,25 @@ jobs:
       # failure this lists the run's artifacts and names the shards that only have an
       # older attempt's artifact. It cannot change the verdict: it never reads or
       # writes the downloaded evidence, never calls verify-run, and always ends with
-      # exit 0 (a listing it cannot read is a notice, not a second failure).
+      # exit 0 (a listing it cannot read is a notice, not a second failure). The one
+      # network call is bounded by coreutils timeout (AGENTS.md 5.8): a hang takes the
+      # else branch like any other listing failure. There is deliberately no step-level
+      # timeout-minutes, which would add a failed or cancelled step of its own.
       - name: Explain a rejected Go shard set (diagnosis only)
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" > "${RUNNER_TEMP}/run-artifacts.json"; then
-            python3 scripts/ci-go-test-shards.py explain-rerun --artifacts "${RUNNER_TEMP}/run-artifacts.json" || echo "::notice::could not explain the rejection: the artifact listing was unusable (see the Verify actual Go execution step)"
+          if timeout 60 gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" > "${RUNNER_TEMP}/run-artifacts.json"; then
+            code=0
+            python3 scripts/ci-go-test-shards.py explain-rerun --artifacts "${RUNNER_TEMP}/run-artifacts.json" || code=$?
+            case "$code" in
+              0) ;;
+              2) echo "::notice::could not explain the rejection: explain-rerun could not use its input, the artifact listing or the run attempt (see its message above and the Verify actual Go execution step)" ;;
+              *) echo "::notice::could not explain the rejection: the explanation step itself failed with exit code ${code} (see the Verify actual Go execution step)" ;;
+            esac
           else
-            echo "::notice::could not list this run's artifacts, so a partial rerun can be neither claimed nor ruled out (see the Verify actual Go execution step)"
+            echo "::notice::could not list this run's artifacts (gh failed or did not answer in time), so a partial rerun can be neither claimed nor ruled out (see the Verify actual Go execution step)"
           fi
       - uses: actions/upload-artifact@v4
         with:

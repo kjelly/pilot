@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -236,7 +239,10 @@ spec = importlib.util.spec_from_file_location("go_shards", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 print(module.ARTIFACT_BASE)`
-	out, err := exec.Command("python3", "-c", load, filepath.Join(repoRootForTest(t), "scripts", "ci-go-test-shards.py")).Output()
+	// -B and PYTHONDONTWRITEBYTECODE: importing the script must not leave a __pycache__ in the checkout.
+	reader := exec.Command("python3", "-B", "-c", load, filepath.Join(repoRootForTest(t), "scripts", "ci-go-test-shards.py"))
+	reader.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	out, err := reader.Output()
 	if err != nil {
 		t.Fatalf("reading ARTIFACT_BASE: %v", err)
 	}
@@ -254,7 +260,27 @@ const (
 	// temp dir and prints a diagnosis. It never touches the downloaded evidence.
 	goShardExplainList = `gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" > "${RUNNER_TEMP}/run-artifacts.json"`
 	goShardExplainRun  = `python3 scripts/ci-go-test-shards.py explain-rerun --artifacts "${RUNNER_TEMP}/run-artifacts.json"`
+	// The listing is the only network call of the step (AGENTS.md 5.8): coreutils timeout, so a
+	// hang ends in the else branch's notice. A step-level timeout-minutes would instead add a
+	// failed or cancelled step of its own.
+	goShardExplainMaxBoundSeconds = 120
 )
+
+// goShardExplainBound captures the seconds in `if timeout <N> gh api ...; then`.
+var goShardExplainBound = regexp.MustCompile(`(?m)^\s*if timeout ([0-9]+) ` + regexp.QuoteMeta(goShardExplainList) + `; then$`)
+
+// goShardExplainBoundSeconds returns the pinned time bound of the explain step's listing.
+func goShardExplainBoundSeconds(run string) (int, error) {
+	found := goShardExplainBound.FindStringSubmatch(run)
+	if found == nil {
+		return 0, fmt.Errorf("the explain step must bound its artifact listing: `if timeout <N> %s; then` (a hung gh must end in the else notice, AGENTS.md 5.8)", goShardExplainList)
+	}
+	seconds, err := strconv.Atoi(found[1])
+	if err != nil || seconds < 1 || seconds > goShardExplainMaxBoundSeconds {
+		return 0, fmt.Errorf("the explain step's time bound must be 1..%d seconds, got %q", goShardExplainMaxBoundSeconds, found[1])
+	}
+	return seconds, nil
+}
 
 func checkCIGoShardEvidence(ci, artifactBase string) error {
 	var wf struct {
@@ -311,7 +337,7 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 	verifyAt, explainAt, downloads := -1, -1, 0
 	for i, step := range gate.Steps {
 		switch {
-		case strings.Contains(step.Run, "explain-rerun"):
+		case strings.Contains(step.Run, "ci-go-test-shards.py explain-rerun"):
 			if explainAt >= 0 {
 				return fmt.Errorf("shard result gate has more than one explain-rerun step")
 			}
@@ -327,6 +353,9 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 			}
 			if !strings.Contains(step.Run, goShardExplainList) || !strings.Contains(step.Run, goShardExplainRun) {
 				return fmt.Errorf("the explain step must list this run's artifacts into RUNNER_TEMP with gh api --paginate --slurp and pass that file to explain-rerun")
+			}
+			if _, err := goShardExplainBoundSeconds(step.Run); err != nil {
+				return err
 			}
 		case strings.Contains(step.Run, "verify-run"):
 			if step.Run != wantVerify || step.If != "" || (step.ContinueOnError != nil && fmt.Sprint(step.ContinueOnError) != "false") {
@@ -411,14 +440,14 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 	for _, mutation := range []struct {
 		name   string
 		mutate func(string) string
-		want   string // part of the rejection, so a drift is not rejected by an unrelated check
+		want   string // part of the rejection (required), so a drift is not rejected by an unrelated check
 	}{
-		{"test json off", replace("GO_TEST_JSON: '1'", "GO_TEST_JSON: '0'"), ""},
+		{"test json off", replace("GO_TEST_JSON: '1'", "GO_TEST_JSON: '0'"), "test=false upload=true runtime=true"},
 		{"shared evidence name", replace("go-shard-${{ github.run_attempt }}-${{ matrix.shard }}", "shared-evidence"), "upload=false"},
 		{"upload name without the attempt", replace(base+"${{ github.run_attempt }}-${{ matrix.shard }}", base+"${{ matrix.shard }}"), "upload=false"},
-		{"missing files only warn", replace("if-no-files-found: error", "if-no-files-found: warn"), ""},
-		{"runtime tests not run", replace("run: make ci-go-runtime-test", "run: true"), ""},
-		{"shard index fixed", replace("CI_SHARD_INDEX: ${{ matrix.index }}", "CI_SHARD_INDEX: '0'"), ""},
+		{"missing files only warn", replace("if-no-files-found: error", "if-no-files-found: warn"), "test=true upload=false runtime=true"},
+		{"runtime tests not run", replace("run: make ci-go-runtime-test", "run: true"), "test=true upload=true runtime=false"},
+		{"shard index fixed", replace("CI_SHARD_INDEX: ${{ matrix.index }}", "CI_SHARD_INDEX: '0'"), "test=false upload=true runtime=true"},
 		{"result gate misses the matrix", replace("needs: [changes, test]", "needs: changes"), "entire test matrix"},
 		{"verify-run replaced", replace("scripts/ci-go-test-shards.py verify-run", "scripts/ci-go-test-shards.py summarize"), "verify step missing"},
 		{"verify-run only echoed", replace("run: python3 scripts/ci-go-test-shards.py verify-run", "run: echo python3 scripts/ci-go-test-shards.py verify-run"), "verify step must run exactly"},
@@ -439,8 +468,11 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 			return strings.ReplaceAll(b, `${RUNNER_TEMP}/run-artifacts.json`, `.verification/go-shards/run-artifacts.json`)
 		}), "must not call verify-run or read or write .verification"},
 		{"explain calls verify-run", inStep(goShardExplainStepName, func(b string) string {
-			return strings.Replace(b, "          if gh api", "          python3 scripts/ci-go-test-shards.py verify-run .verification/go-shards --output /dev/null || true\n          if gh api", 1)
+			return strings.Replace(b, "          if timeout 60 gh api", "          python3 scripts/ci-go-test-shards.py verify-run .verification/go-shards --output /dev/null || true\n          if timeout 60 gh api", 1)
 		}), "must not call verify-run"},
+		{"explain listing loses its time bound", inStep(goShardExplainStepName, func(b string) string { return strings.Replace(b, "if timeout 60 gh api", "if gh api", 1) }), "must bound its artifact listing"},
+		{"explain time bound is minutes long", inStep(goShardExplainStepName, func(b string) string { return strings.Replace(b, "if timeout 60 gh api", "if timeout 900 gh api", 1) }), "time bound must be 1..120 seconds"},
+		{"explain time bound is zero", inStep(goShardExplainStepName, func(b string) string { return strings.Replace(b, "if timeout 60 gh api", "if timeout 0 gh api", 1) }), "time bound must be 1..120 seconds"},
 		{"explain step removed", func(ci string) string {
 			start, end, ok := ciStepBlock(ci, goShardExplainStepName)
 			if !ok {
@@ -459,6 +491,9 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 		{"explain subcommand renamed away", replace("scripts/ci-go-test-shards.py explain-rerun --artifacts", "scripts/ci-go-test-shards.py matrix --artifacts"), "diagnostic step is missing"},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
+			if mutation.want == "" {
+				t.Fatal("every drift row must name the reason it is rejected for")
+			}
 			mutated := mutation.mutate(ci)
 			if mutated == ci {
 				t.Fatal("the mutation changed nothing")
@@ -480,6 +515,11 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 
 // The diagnostic step must never fail by itself or add a second "exit code"
 // annotation: run its real script text with a fake gh and the real explain-rerun.
+// The 60 s time bound of the real text is too slow for a unit test, so every
+// scenario runs a COPY of the step text in which only that number is replaced by 1;
+// the real text, with its bound, is pinned by TestCIGoShardEvidence. If the text has
+// no bound at all the copy is the text unchanged, and the hung-gh scenario then ends
+// at this test's own deadline instead of at the notice.
 func TestCIGoShardExplainStepNeverFailsByItself(t *testing.T) {
 	root := repoRootForTest(t)
 	var wf struct {
@@ -496,7 +536,7 @@ func TestCIGoShardExplainStepNeverFailsByItself(t *testing.T) {
 	var run string
 	var stepEnv map[string]string
 	for _, step := range wf.Jobs["go-test-results"].Steps {
-		if strings.Contains(step.Run, "explain-rerun") {
+		if strings.Contains(step.Run, "ci-go-test-shards.py explain-rerun") {
 			run, stepEnv = step.Run, step.Env
 		}
 	}
@@ -535,32 +575,48 @@ func TestCIGoShardExplainStepNeverFailsByItself(t *testing.T) {
 		}
 		complete = append(complete, "go-shard-2-"+shard)
 	}
+	stepRun := run
+	if loc := goShardExplainBound.FindStringSubmatchIndex(run); loc != nil {
+		stepRun = run[:loc[2]] + "1" + run[loc[3]:]
+	}
 	fakeBin := t.TempDir()
+	// `exec sleep`: the timeout's TERM must reach the sleeper, not a bash that leaves it holding the pipes.
 	if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(`#!/bin/bash
 printf '%s\n' "$@" > "$GH_ARGS_FILE"
 [ "$GH_TOKEN" = "token-sentinel" ] || { echo "gh: no token" >&2; exit 4; }
 case "$GH_MODE" in
   fail) echo "gh: HTTP 502" >&2; exit 1 ;;
+  hang) exec sleep 30 ;;
   garbage) echo "not json" ;;
   listing) printf '%s' "$GH_LISTING" ;;
 esac
 `), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A python3 that dies for a reason other than unusable input.
+	brokenPython := t.TempDir()
+	if err := os.WriteFile(filepath.Join(brokenPython, "python3"), []byte("#!/bin/bash\necho 'python3: out of memory' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, scenario := range []struct {
 		name, mode, listing string
 		unsetAttempt        bool
+		brokenPython        bool
 		wantOut             string // substring of stdout
 		wantError           bool
+		minElapsed          time.Duration // the hung gh must have been waited for, not skipped
 	}{
 		{name: "partial rerun", mode: "listing", listing: listingOf(partial...), wantError: true,
 			wantOut: `::error title=Partial rerun::partial rerun: shards ` + strings.Join(shards[1:], ",") +
 				` only have attempt 1 artifacts; use "Re-run all jobs" (gh run rerun 4242 without --failed) or push a new commit`},
 		{name: "full rerun", mode: "listing", listing: listingOf(complete...), wantOut: "::notice::no partial rerun: every shard has an attempt 2 artifact"},
-		{name: "listing fails", mode: "fail", wantOut: "::notice::could not list this run's artifacts"},
-		{name: "listing is not JSON", mode: "garbage", wantOut: "::notice::could not explain the rejection"},
-		{name: "empty listing", mode: "listing", listing: "", wantOut: "::notice::could not explain the rejection"},
-		{name: "attempt unknown", mode: "listing", listing: listingOf(partial...), unsetAttempt: true, wantOut: "::notice::could not explain the rejection"},
+		{name: "listing fails", mode: "fail", wantOut: "::notice::could not list this run's artifacts (gh failed or did not answer in time)"},
+		{name: "listing hangs", mode: "hang", wantOut: "::notice::could not list this run's artifacts (gh failed or did not answer in time)", minElapsed: 900 * time.Millisecond},
+		{name: "listing is not JSON", mode: "garbage", wantOut: "::notice::could not explain the rejection: explain-rerun could not use its input"},
+		{name: "empty listing", mode: "listing", listing: "", wantOut: "::notice::could not explain the rejection: explain-rerun could not use its input"},
+		{name: "attempt unknown", mode: "listing", listing: listingOf(partial...), unsetAttempt: true, wantOut: "::notice::could not explain the rejection: explain-rerun could not use its input"},
+		{name: "explanation itself fails", mode: "listing", listing: listingOf(partial...), brokenPython: true,
+			wantOut: "::notice::could not explain the rejection: the explanation step itself failed with exit code 1"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			work, temp, argsFile := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "gh-args")
@@ -573,10 +629,14 @@ esac
 				t.Fatal(err)
 			}
 			script := filepath.Join(t.TempDir(), "step.sh")
-			if err := os.WriteFile(script, []byte(run), 0o600); err != nil {
+			if err := os.WriteFile(script, []byte(stepRun), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			env := []string{"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + t.TempDir(),
+			path := fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")
+			if scenario.brokenPython {
+				path = brokenPython + string(os.PathListSeparator) + path
+			}
+			env := []string{"PATH=" + path, "HOME=" + t.TempDir(),
 				"GITHUB_REPOSITORY=owner/repo", "GITHUB_RUN_ID=4242", "RUNNER_TEMP=" + temp,
 				"GH_MODE=" + scenario.mode, "GH_LISTING=" + scenario.listing, "GH_ARGS_FILE=" + argsFile}
 			if !scenario.unsetAttempt {
@@ -588,12 +648,23 @@ esac
 				}
 				env = append(env, key+"=token-sentinel")
 			}
-			cmd := exec.Command("bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script)
-			cmd.Dir, cmd.Env = work, env
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script)
+			cmd.Dir, cmd.Env, cmd.WaitDelay = work, env, 2*time.Second
 			var stdout, stderr strings.Builder
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			if err := cmd.Run(); err != nil {
+			started := time.Now()
+			err := cmd.Run()
+			elapsed := time.Since(started)
+			if ctx.Err() != nil {
+				t.Fatalf("the diagnostic step did not end within 15s: its artifact listing has no effective time bound\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+			}
+			if err != nil {
 				t.Fatalf("the diagnostic step failed by itself: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+			}
+			if elapsed < scenario.minElapsed {
+				t.Fatalf("the step ended after %v, before the %v the hung gh should have been given", elapsed, scenario.minElapsed)
 			}
 			if !strings.Contains(stdout.String(), scenario.wantOut) {
 				t.Fatalf("stdout %q lacks %q", stdout.String(), scenario.wantOut)

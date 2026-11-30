@@ -139,7 +139,10 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
 分片都只有較舊 attempt 的 artifact，會用 annotation
 `partial rerun: shards … only have attempt N artifacts` 點名這些分片與 attempt，
 並指出上述重跑方式。清單不完整、舊 artifact 已過期或從未上傳、或這是 attempt 1
-時，只印不下結論的 notice，不會有 error annotation。
+時，只印不下結論的 notice，不會有 error annotation。列出 artifact 清單的 `gh api`
+有 60 秒的時間上限（coreutils `timeout`）；取不到清單、逾時，或 `explain-rerun`
+自己失敗時，同樣只印說明原因的 notice，這個步驟仍以 exit 0 結束，不會多出第二個
+失敗。
 
 權重更新由 coding agent 取回成功完整 package 報告，交給工具的 `weights` 操作；
 可使用 baseline 或 shard 數為 1 的完整模式，不能將局部 shard 報告當成完整權重

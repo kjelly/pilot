@@ -515,6 +515,16 @@ def compare(directory, control_paths, config_path=CONFIG, weight_path=WEIGHTS, e
     return {"schema_version": SCHEMA, "identity": expected_identity, "comparisons": comparisons, "shards": summary}
 
 
+# Why "this shard has no artifact of this attempt but an earlier attempt has one"
+# means "this shard was not re-run in this attempt", the premise rerun_diagnosis rests
+# on. ci.yml pins each link (cmd/pilot/cmd/ci_shards_test.go::TestCIGoShardEvidence):
+#   - go-test-results has `needs: [changes, test]` and an `if:` with no status
+#     function, so success() is implied: it only runs once every shard job succeeded;
+#   - the shard upload is `if: always()` with `if-no-files-found: error`, so a shard
+#     job that ran in attempt N always has an attempt-N artifact;
+#   - so when go-test-results runs in attempt N, a shard without an attempt-N artifact
+#     did not run in attempt N: GitHub's "Re-run failed jobs" carried its earlier
+#     success over, and its evidence is only in the earlier attempt's artifact.
 def rerun_diagnosis(entries, attempt, pages):
     """Say why this attempt's shard artifacts are not the whole matrix. Pure, diagnosis only.
 

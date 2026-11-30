@@ -442,8 +442,9 @@ class RunGateTests(unittest.TestCase):
 
 
 # Real captures of GET /repos/<repo>/actions/runs/<id>/artifacts (`gh api --paginate
-# --slurp`), reduced to the two fields rerun_diagnosis reads. Only the buildx artifact
-# name was neutralised (it carries the repository and a build id); the shape is kept.
+# --slurp`), reduced to the two fields rerun_diagnosis reads: a complete attempt 1, a
+# full rerun (attempt 3) and a partial rerun (attempt 2). Only the buildx artifact name
+# was neutralised (it carries the repository and a build id); the shape is kept.
 REAL_COMPLETE_ATTEMPT_1 = [{"total_count": 8, "artifacts": [
     {"name": "owner~repo~ABCDEF.dockerbuild", "expired": False},
     {"name": "go-shards-summary-1", "expired": False},
@@ -462,13 +463,28 @@ REAL_FULL_RERUN_ATTEMPT_3 = [{"total_count": 8, "artifacts": [
     {"name": "go-shard-3-spec-1-of-2", "expired": False},
     {"name": "go-shard-3-cmd-2-of-2", "expired": False},
     {"name": "go-shard-3-rest", "expired": False}]}]
-# Not REST captures (a run's artifacts are listed only while they exist, and these were
-# gone before they could be taken): the names of the partial rerun in the issue, taken
-# from the issue text and from the run's job logs. Attempt 1 failed in shard
-# spec-2-of-2, "Re-run failed jobs" made attempt 2 re-run only that shard.
+# A real partial rerun, read at attempt 2: all five shards were carried over from
+# attempt 1 (the shard jobs were not re-run), only the later jobs ran again (the
+# ci-validation-2 and buildx artifacts). It is the listing a re-run of go-test-results
+# alone would face.
+REAL_PARTIAL_RERUN_ATTEMPT_2 = [{"total_count": 8, "artifacts": [
+    {"name": "ci-validation-2", "expired": False},
+    {"name": "owner~repo~MNOPQR.dockerbuild", "expired": False},
+    {"name": "go-shards-summary-1", "expired": False},
+    {"name": "go-shard-1-cmd-2-of-2", "expired": False},
+    {"name": "go-shard-1-spec-1-of-2", "expired": False},
+    {"name": "go-shard-1-spec-2-of-2", "expired": False},
+    {"name": "go-shard-1-rest", "expired": False},
+    {"name": "go-shard-1-cmd-1-of-2", "expired": False}]}]
+# DERIVED, not a capture (that run's artifacts expired before they could be listed): the
+# mixed case of the issue, taken from the issue text and the run's job logs. Attempt 1
+# failed in shard spec-2-of-2, "Re-run failed jobs" re-ran only that shard, so four
+# shards are stale at attempt 1 and spec-2-of-2 has its attempt-2 artifact.
 ISSUE_PARTIAL_RERUN = ("go-shard-1-cmd-1-of-2", "go-shard-1-cmd-2-of-2", "go-shard-1-rest",
                        "go-shard-1-spec-1-of-2", "go-shard-2-spec-2-of-2")
 EVERY_SHARD = ("spec-1-of-2", "spec-2-of-2", "cmd-1-of-2", "cmd-2-of-2", "rest")
+ALL_STALE_ANNOTATION = ('::error title=Partial rerun::partial rerun: shards spec-1-of-2,spec-2-of-2,cmd-1-of-2,cmd-2-of-2,rest '
+                        'only have attempt 1 artifacts; use "Re-run all jobs" (gh run rerun 4242 without --failed) or push a new commit')
 PARTIAL_ANNOTATION = ('::error title=Partial rerun::partial rerun: shards spec-1-of-2,cmd-1-of-2,cmd-2-of-2,rest '
                       'only have attempt 1 artifacts; use "Re-run all jobs" (gh run rerun 4242 without --failed) or push a new commit')
 
@@ -498,6 +514,13 @@ class RerunDiagnosisTests(RerunDiagnosisBase):
 
     def test_matrix_under_test(self):
         self.assertEqual([e["shard"] for e in self.entries], list(EVERY_SHARD))
+
+    def test_real_partial_rerun_capture_names_all_five_stale_shards(self):
+        names = [a["name"] for page in REAL_PARTIAL_RERUN_ATTEMPT_2 for a in page["artifacts"]]
+        self.assertFalse([n for n in names if n.startswith("go-shard-2-")], "the capture must be a run whose shards were carried over")
+        diagnosis = self.diagnose(REAL_PARTIAL_RERUN_ATTEMPT_2, 2)
+        self.assertEqual(diagnosis, {"reason": "partial-rerun", "stale": {1: list(EVERY_SHARD)}})
+        self.assertEqual(shards.rerun_annotation(diagnosis, 2, "4242"), ALL_STALE_ANNOTATION)
 
     def test_the_issues_partial_rerun_is_named(self):
         diagnosis = self.diagnose(listing(*ISSUE_PARTIAL_RERUN), 2)
@@ -586,6 +609,15 @@ class RerunDiagnosisTests(RerunDiagnosisBase):
         self.assertEqual(self.diagnose(listing(*noise, *current, "go-shard-1-spec-1-of-2"), 2),
                          {"reason": "partial-rerun", "stale": {1: ["spec-1-of-2"]}})
 
+    def test_a_name_with_a_line_break_after_a_shard_name_is_not_that_shards_artifact(self):
+        # The only go-shard-looking name for `rest` has a line break after it: `match`
+        # (or an anchor that tolerates a trailing newline) would count it as attempt 1.
+        current = [f"go-shard-2-{shard}" for shard in EVERY_SHARD[:-1]]
+        for hostile in ("go-shard-1-rest\nx", "go-shard-1-rest\n", "go-shard-1-rest\n::error::injected"):
+            with self.subTest(hostile=hostile):
+                self.assertEqual(self.diagnose(listing(*current, hostile), 2), {"reason": "no-earlier-artifacts", "shards": ["rest"]})
+        self.assertEqual(self.diagnose(listing(*current, "go-shard-1-rest"), 2), {"reason": "partial-rerun", "stale": {1: ["rest"]}})
+
     def test_a_crafted_artifact_name_is_never_printed(self):
         hostile = ("go-shard-1-spec-1-of-2\n::error::injected", "::error title=x::injected", "go-shard-1-rest%0A::error::injected",
                    "go-shard-1-spec-1-of-2::warning::injected")
@@ -646,6 +678,9 @@ class ExplainRerunCliTests(RerunDiagnosisBase):
     def test_partial_rerun_prints_one_error_annotation_and_exits_zero(self):
         self.assertEqual(self.explain(listing(*ISSUE_PARTIAL_RERUN), "--attempt", "2"), (0, PARTIAL_ANNOTATION + "\n", ""))
 
+    def test_real_partial_rerun_capture_through_the_cli(self):
+        self.assertEqual(self.explain(REAL_PARTIAL_RERUN_ATTEMPT_2, "--attempt", "2"), (0, ALL_STALE_ANNOTATION + "\n", ""))
+
     def test_attempt_defaults_to_the_runs_environment_and_the_flag_wins(self):
         env = {"GITHUB_RUN_ID": "4242", "GITHUB_RUN_ATTEMPT": "2"}
         self.assertEqual(self.explain(listing(*ISSUE_PARTIAL_RERUN), env=env), (0, PARTIAL_ANNOTATION + "\n", ""))
@@ -691,6 +726,15 @@ class ExplainRerunCliTests(RerunDiagnosisBase):
         self.assertEqual(out.getvalue(), "")
         self.assertTrue(err.getvalue().startswith("explain-rerun: "))
 
+    def test_a_hostile_key_reaches_the_log_only_as_one_sanitized_line(self):
+        # The duplicate-key message carries the key itself, so it is echoed: sanitised to one
+        # line that cannot start a workflow command. (The loop above asserts nothing is echoed.)
+        content = '{"a\\n::error::hostile": 1, "a\\n::error::hostile": 2}'
+        code, out, err = self.explain(content, "--attempt", "2")
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "explain-rerun: duplicate JSON key: a?::error::hostile\n")
+        self.assertFalse([line for line in err.splitlines() if line.startswith("::")])
+
     def test_it_never_runs_the_verification_and_takes_no_artifact_directory(self):
         with patch.object(shards, "verify_run", side_effect=AssertionError("explain-rerun must not verify")), \
                 patch.object(shards, "verified_reports", side_effect=AssertionError("explain-rerun reads no reports")), \
@@ -712,12 +756,15 @@ class ExplainRerunCliTests(RerunDiagnosisBase):
 
     def test_as_a_script(self):
         path = self.root / "artifacts.json"
-        path.write_text(json.dumps(listing(*ISSUE_PARTIAL_RERUN)))
         environ = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
         environ.update(GITHUB_RUN_ID="4242", GITHUB_RUN_ATTEMPT="2")
-        done = subprocess.run([sys.executable, str(SCRIPT), "explain-rerun", "--artifacts", str(path), "--config", str(self.config)],
-                              env=environ, capture_output=True, text=True, cwd=self.root)
-        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, PARTIAL_ANNOTATION + "\n", ""))
+        for label, pages, annotation in (("derived from the issue", listing(*ISSUE_PARTIAL_RERUN), PARTIAL_ANNOTATION),
+                                         ("real capture", REAL_PARTIAL_RERUN_ATTEMPT_2, ALL_STALE_ANNOTATION)):
+            with self.subTest(label):
+                path.write_text(json.dumps(pages))
+                done = subprocess.run([sys.executable, str(SCRIPT), "explain-rerun", "--artifacts", str(path), "--config", str(self.config)],
+                                      env=environ, capture_output=True, text=True, cwd=self.root)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, annotation + "\n", ""))
 
 
 class MakeSelectorTests(unittest.TestCase):
