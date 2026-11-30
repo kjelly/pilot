@@ -120,6 +120,7 @@ func TestBackendListShowsOnlyItsPrefix(t *testing.T) {
 // cached facts; a target the remote host no longer has is already down.
 func TestBackendDown(t *testing.T) {
 	e := newRemoteEnv(t, "serve")
+	t.Setenv("VMREMOTE_TEST_LIST_EXTRA", "tester-dev-dns")
 	b, facts := newBackend(t, e)
 	if _, err := b.Up(context.Background(), vmtarget.Options{Name: "dev-dns", BaseImage: "u", Hosts: []string{"dns"}}); err != nil {
 		t.Fatal(err)
@@ -217,8 +218,7 @@ func TestBackendUpFailureLeavesNoSession(t *testing.T) {
 // TestBackendUpFailureKeepsAnExistingSession: an up the worker refuses
 // because the target already exists must not touch what reaches it: the
 // controller key and pinned known_hosts of the live target stay, and its
-// cached facts are not dropped (nothing was created). A session this call
-// created is still removed (TestBackendUpFailureLeavesNoSession).
+// cached facts are not dropped (nothing was created).
 func TestBackendUpFailureKeepsAnExistingSession(t *testing.T) {
 	e := newRemoteEnv(t, "serve")
 	b, facts := newBackend(t, e)
@@ -246,13 +246,16 @@ func TestBackendUpFailureKeepsAnExistingSession(t *testing.T) {
 	if len(facts.calls) != 0 {
 		t.Fatalf("cached facts were dropped by an up that created nothing: %v", facts.calls)
 	}
-	// The same refusal for a name with no session yet leaves none behind.
+	// The same refusal for a name with no session yet: the worker's get says
+	// the target exists, so the session this call created is kept (it is
+	// not removed on an inference), and the error says how to clean up.
 	s2, _ := NewSession(b.DataDir, "lab", "other-up-exists")
-	if _, err := b.Up(context.Background(), vmtarget.Options{Name: "other-up-exists", BaseImage: "u"}); !errors.As(err, &re) {
-		t.Fatalf("err = %v", err)
+	_, err = b.Up(context.Background(), vmtarget.Options{Name: "other-up-exists", BaseImage: "u"})
+	if !errors.As(err, &re) || !strings.Contains(err.Error(), "pilot vm-target down --remote lab --name other-up-exists") {
+		t.Fatalf("err = %v, want the worker's refusal and the down hint", err)
 	}
-	if _, err := os.Stat(s2.Dir); !os.IsNotExist(err) {
-		t.Fatalf("a session this call created survived the failed up: %v", err)
+	if _, err := os.Stat(s2.KeyPath()); err != nil {
+		t.Fatalf("the session was removed although the worker still holds the target: %v", err)
 	}
 }
 

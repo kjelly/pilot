@@ -57,7 +57,7 @@ func TestServeRoundTripsEveryOp(t *testing.T) {
 		check    func(t *testing.T, r Response)
 	}{
 		{op: OpUp, name: "tester-dns", args: UpArgs{BaseImage: "ubuntu-24.04", VCPUs: 2, MemoryMB: 2048, DiskGB: 20, Network: "default", Hosts: []string{"dns"}, SSHTimeout: time.Minute, KeepOnFailure: true, ExtraAuthorizedKeys: []string{"ssh-ed25519 AAAA ctl"}},
-			call: `up tester-dns {"Name":"tester-dns","BaseImage":"ubuntu-24.04","SSHUser":"","VCPUs":2,"MemoryMB":2048,"DiskGB":20,"Network":"default","Hosts":["dns"],"SSHTimeout":60000000000,"BootTimeout":0,"KeepOnFailure":true,"ExtraAuthorizedKeys":["ssh-ed25519 AAAA ctl"],"Services":null}`,
+			call: `up tester-dns {"Name":"tester-dns","BaseImage":"ubuntu-24.04","SSHUser":"","VCPUs":2,"MemoryMB":2048,"DiskGB":20,"Network":"default","Hosts":["dns"],"SSHTimeout":60000000000,"BootTimeout":0,"KeepOnFailure":true,"ExtraAuthorizedKeys":["ssh-ed25519 AAAA ctl"],"RequireHostKey":true,"Services":null}`,
 			check: func(t *testing.T, r Response) {
 				if r.Target == nil || r.Target.Name != "tester-dns" || r.Target.IP != "192.168.122.101" ||
 					r.Target.HostKey != guestHostKey || r.Target.DomainUUID != "0aea78d3-778e-4a60-b2d8-35e41947dfbd" {
@@ -124,6 +124,7 @@ func TestServeRefusesInvalidRequests(t *testing.T) {
 		"unknown op":               `{"v":1,"op":"shell","name":"x","args":{"cmd":"id"}}`,
 		"unknown request field":    `{"v":1,"op":"list","cmd":"id"}`,
 		"unknown args field":       `{"v":1,"op":"up","name":"x","args":{"base_image":"u","vm_dir":"/etc"}}`,
+		"host key policy on up":    `{"v":1,"op":"up","name":"x","args":{"base_image":"u","require_host_key":false}}`,
 		"services on up":           `{"v":1,"op":"up","name":"x","args":{"base_image":"u","services":{}}}`,
 		"args on an op without":    `{"v":1,"op":"down","name":"x","args":{"force":true}}`,
 		"no name":                  `{"v":1,"op":"down"}`,

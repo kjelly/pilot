@@ -103,6 +103,12 @@ func (b *Backend) dropFacts(ctx context.Context, names []string) error {
 
 // Up creates the target on the remote host with the controller's key
 // authorized, and pins the guest host key the worker read.
+//
+// The session (the controller key and the pinned known_hosts) is the only way
+// to reach or clean a remote target, so Up never infers from an error that
+// nothing exists remotely: it removes a session it created only after the
+// worker itself says the target is absent (a get that answers not_found) and
+// the caller did not ask to keep a failed target (spec §5.2).
 func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Target, error) {
 	if opt.Services != nil {
 		return nil, errors.New("vmremote: a remote target cannot use host services (services: none only)")
@@ -118,9 +124,6 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 	createdSession := !s.Exists()
 	pub, err := s.EnsureKey(ctx, "pilot-remote-"+b.remoteID())
 	if err != nil {
-		if createdSession {
-			s.removeOrWarn(opt.Name)
-		}
 		return nil, err
 	}
 	resp, err := b.Client.Do(ctx, OpUp, b.Domain(opt.Name), UpArgs{
@@ -130,16 +133,14 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 		ExtraAuthorizedKeys: append([]string{pub}, opt.ExtraAuthorizedKeys...),
 	})
 	if err != nil {
-		// The worker answered: its Up failed and tore down what it built
-		// (unless asked to keep it), so a session this call created has
-		// nothing to reach. A session that was already there belongs to a
-		// target that may exist (a duplicate up fails the same way) and
-		// stays. A transport failure leaves the result unknown; the
-		// session stays for the down that cleans up. The cached facts are
-		// not touched: nothing was created.
+		// The worker answered that its Up failed. That does not say nothing
+		// exists remotely: its teardown is best-effort, --keep-on-failure
+		// keeps the VM on purpose, and a step after the VM started can fail.
+		// A transport failure leaves the result unknown too. The cached facts
+		// are not touched: this call did not learn that a target was created.
 		var re *RemoteError
-		if errors.As(err, &re) && !opt.KeepOnFailure && createdSession {
-			s.removeOrWarn(opt.Name)
+		if errors.As(err, &re) && createdSession {
+			return nil, b.afterFailedUp(ctx, s, opt, err)
 		}
 		return nil, err
 	}
@@ -152,6 +153,28 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 		return nil, fmt.Errorf("vmremote: the remote host created %s without a host key to pin; remove it with `pilot vm-target down --remote %s --name %s`", b.Domain(opt.Name), b.remoteID(), opt.Name)
 	}
 	return b.local(resp.Target, opt.Name)
+}
+
+// afterFailedUp settles the session this Up created after the worker
+// reported its up as failed, and returns the error to give the caller. The
+// session is removed only when the caller did not ask to keep the target and
+// the worker confirms the target is absent; every other answer (the target
+// is there, the get failed, the transport broke) keeps it, and the error
+// says how to clean up.
+func (b *Backend) afterFailedUp(ctx context.Context, s *Session, opt vmtarget.Options, upErr error) error {
+	if !opt.KeepOnFailure && b.confirmedAbsent(ctx, opt.Name) {
+		s.removeOrWarn(opt.Name)
+		return upErr
+	}
+	return fmt.Errorf("%w (the remote host may still hold %s; this host kept its session for it: `pilot vm-target down --remote %s --name %s` removes both)", upErr, b.Domain(opt.Name), b.remoteID(), opt.Name)
+}
+
+// confirmedAbsent asks the worker whether the target exists and reports true
+// only for its explicit not_found. Any other answer, including a failure to
+// ask, is not an absence.
+func (b *Backend) confirmedAbsent(ctx context.Context, name string) bool {
+	_, err := b.Client.Do(ctx, OpGet, b.Domain(name), nil)
+	return errors.Is(err, vmtarget.ErrNotFound)
 }
 
 func (s *Session) removeOrWarn(name string) {
@@ -212,17 +235,28 @@ func (b *Backend) ListWithOthers(ctx context.Context) ([]vmtarget.Target, int, e
 
 // Down removes the target from the remote host, then this host's session,
 // SSH control directory and cached facts. A target the remote host no
-// longer has is already down.
+// longer has is already down. The session goes only after the worker's
+// down succeeded or answered not_found.
+//
+// Down never reads the guest (no get: that re-reads the host key, which a
+// running target whose guest ssh is broken cannot answer, and such a target
+// must still be removable). The target's inventory names and control
+// directory come from the worker's list, which is state only.
 func (b *Backend) Down(ctx context.Context, name string) error {
 	if err := ValidName(name); err != nil {
 		return err
 	}
-	hosts := []string(nil)
-	var controlDir string
-	if t, err := b.Get(ctx, name); err == nil {
-		hosts, controlDir = t.Hosts, t.ControlDir()
-	} else if !errors.Is(err, vmtarget.ErrNotFound) {
+	own, _, err := b.ListWithOthers(ctx)
+	if err != nil {
 		return err
+	}
+	var hosts []string
+	var controlDir string
+	for i := range own {
+		if own[i].Name == name {
+			hosts, controlDir = own[i].Hosts, own[i].ControlDir()
+			break
+		}
 	}
 	if _, err := b.Client.Do(ctx, OpDown, b.Domain(name), nil); err != nil && !errors.Is(err, vmtarget.ErrNotFound) {
 		return err

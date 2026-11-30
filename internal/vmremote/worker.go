@@ -120,6 +120,12 @@ func handle(ctx context.Context, in io.Reader, m Manager) Response {
 			VCPUs: a.VCPUs, MemoryMB: a.MemoryMB, DiskGB: a.DiskGB, Network: a.Network,
 			Hosts: a.Hosts, SSHTimeout: a.SSHTimeout, BootTimeout: a.BootTimeout,
 			KeepOnFailure: a.KeepOnFailure, ExtraAuthorizedKeys: a.ExtraAuthorizedKeys,
+			// The controller reaches the guest only through the host key
+			// pinned from this answer, so an Up that cannot read it is a
+			// failed Up (torn down, or kept), not a running target the
+			// controller cannot use. The worker decides this: it is not an
+			// argument of the request.
+			RequireHostKey: true,
 		}))
 	case OpGet:
 		if err := noArgs(); err != nil {

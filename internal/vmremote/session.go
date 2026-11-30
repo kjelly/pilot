@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,7 +84,18 @@ func HostKeyAlias(remoteID, domain string) string {
 
 // EnsureKey creates the session directory (0700) and the controller's
 // ed25519 key (0600) unless they exist, and returns the public key line.
-func (s *Session) EnsureKey(ctx context.Context, comment string) (string, error) {
+// When it fails it removes a directory it created in this call and nothing
+// else: no request has reached the remote host yet, so there is no target
+// the session could be the way to.
+func (s *Session) EnsureKey(ctx context.Context, comment string) (pub string, err error) {
+	created := !s.Exists()
+	defer func() {
+		if err != nil && created {
+			if rerr := s.Remove(); rerr != nil {
+				slog.Warn("could not remove the session directory this call created", "dir", s.Dir, "err", rerr)
+			}
+		}
+	}()
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return "", fmt.Errorf("vmremote: create %s: %w", s.Dir, err)
 	}
@@ -107,11 +119,11 @@ func (s *Session) EnsureKey(ctx context.Context, comment string) (string, error)
 	if err := os.Chmod(s.KeyPath(), 0o600); err != nil {
 		return "", err
 	}
-	pub, err := os.ReadFile(s.KeyPath() + ".pub")
+	data, err := os.ReadFile(s.KeyPath() + ".pub")
 	if err != nil {
 		return "", fmt.Errorf("vmremote: read the controller public key: %w", err)
 	}
-	return strings.TrimSpace(string(pub)), nil
+	return strings.TrimSpace(string(data)), nil
 }
 
 // PinHostKey writes known_hosts with the guest's host key under alias, and

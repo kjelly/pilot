@@ -162,18 +162,21 @@ func (m *Manager) checkDomainUUID(ctx context.Context, t *Target) error {
 // recordIdentity reads what Up records about a started domain: its UUID
 // and the guest's host key. Neither stops a local Up when unreadable (a
 // local target is reached with the manager's own key and no pinned host
-// key); a remote worker requires the host key itself.
-func (m *Manager) recordIdentity(ctx context.Context, t *Target) {
+// key); a remote worker sets Options.RequireHostKey and Up fails on the
+// error this returns. The error is the host key read's, nil when it was read.
+func (m *Manager) recordIdentity(ctx context.Context, t *Target) error {
 	if u := m.domainUUID(ctx, t.Name); u != "" {
 		t.DomainUUID = u
 	} else {
 		slog.Warn("could not read the libvirt domain UUID; later operations will not check it", "target", t.Name)
 	}
-	if k, err := m.readHostKey(ctx, t); err == nil {
-		t.HostKey = k
-	} else {
+	k, err := m.readHostKey(ctx, t)
+	if err != nil {
 		slog.Debug("could not read the guest host key", "target", t.Name, "err", err)
+		return err
 	}
+	t.HostKey = k
+	return nil
 }
 
 // baseImageSHA256 is the digest of a base image. libvirt hands a backing

@@ -101,7 +101,12 @@ func gateWorker(dir string) func() {
 }
 
 // fakeManager records each call (one line per call to log, when set) and
-// answers with canned targets. A name ending in "missing" has no target.
+// answers with canned targets. A name ending in "missing" has no target, and
+// so has one ending in "up-fails" (its failed up was torn down). A name ending
+// in "hostkey-unreadable" is a running target whose guest host key file
+// cannot be read: it comes back without a host key and every read of the key
+// exits 1, so get, up and the worker's host-key enrichment all fail for it,
+// while list (state only) and down still work.
 type fakeManager struct {
 	log       string
 	stdinFile string
@@ -134,6 +139,9 @@ func fakeTarget(name string) *vmtarget.Target {
 	t := &vmtarget.Target{Name: name, Status: vmtarget.StatusRunning, IP: "192.168.122.101", SSHUser: "root", SSHPort: 22,
 		Network: "default", KeyPath: "/remote/vms/" + name + "/id_ed25519", Hosts: []string{name, "dns"},
 		DomainUUID: "0aea78d3-778e-4a60-b2d8-35e41947dfbd", HostKey: guestHostKey}
+	if strings.HasSuffix(name, "hostkey-unreadable") {
+		t.HostKey = ""
+	}
 	switch name {
 	case "nokey":
 		t.HostKey = "" // recorded without a host key; the guest has one
@@ -166,7 +174,7 @@ func (f *fakeManager) Up(_ context.Context, o vmtarget.Options) (*vmtarget.Targe
 
 func (f *fakeManager) Get(_ context.Context, name string) (*vmtarget.Target, error) {
 	f.record("get %s", name)
-	if strings.HasSuffix(name, "missing") {
+	if strings.HasSuffix(name, "missing") || strings.HasSuffix(name, "up-fails") {
 		return nil, notFound(name)
 	}
 	return fakeTarget(name), nil
@@ -174,7 +182,15 @@ func (f *fakeManager) Get(_ context.Context, name string) (*vmtarget.Target, err
 
 func (f *fakeManager) List(context.Context) ([]vmtarget.Target, error) {
 	f.record("list")
-	return []vmtarget.Target{*fakeTarget("alice-a"), *fakeTarget("bob-b")}, nil
+	out := []vmtarget.Target{*fakeTarget("alice-a"), *fakeTarget("bob-b")}
+	// VMREMOTE_TEST_LIST_EXTRA names more (remote domain) targets, comma
+	// separated: the ones a test of down needs the worker's state to hold.
+	for _, n := range strings.Split(os.Getenv("VMREMOTE_TEST_LIST_EXTRA"), ",") {
+		if n != "" {
+			out = append(out, *fakeTarget(n))
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeManager) Down(_ context.Context, name string) error {
@@ -192,7 +208,7 @@ func (f *fakeManager) ExecStdin(_ context.Context, name string, argv []string, s
 		return nil, notFound(name)
 	}
 	if strings.Join(argv, " ") == strings.Join(vmtarget.HostKeyCommand, " ") {
-		if name == "nokey-unreadable" {
+		if name == "nokey-unreadable" || strings.HasSuffix(name, "hostkey-unreadable") {
 			return &vmtarget.CommandResult{Stderr: "cat: /etc/ssh/ssh_host_ed25519_key.pub: No such file or directory", ExitCode: 1}, nil
 		}
 		return &vmtarget.CommandResult{Stdout: guestHostKeyFile}, nil

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -281,8 +283,15 @@ func runVtDown(cmd *cobra.Command, args []string) error {
 	}
 	// Down itself is idempotent (retried teardown loops must not fail on an
 	// already-gone target), so a typo'd --name has to be caught here instead.
-	if _, err := m.Get(context.Background(), vtName); err != nil {
+	// Only a target the backend says does not exist is a typo: any other
+	// failure to read it (a running guest whose host key cannot be read is
+	// the case that matters: a remote get re-reads it) must not keep the
+	// target from being removed, and a state error Get hits is one Down hits
+	// again and reports.
+	if _, err := m.Get(context.Background(), vtName); errors.Is(err, vmtarget.ErrNotFound) {
 		return err
+	} else if err != nil {
+		slog.Debug("could not read the target before down; going on to remove it", "target", vtName, "err", err)
 	}
 	if err := m.Down(cmd.Context(), vtName); err != nil {
 		return err

@@ -205,6 +205,13 @@ type Options struct {
 	// besides the target's own (a remote controller's key); they must pass
 	// ValidateAuthorizedKeys.
 	ExtraAuthorizedKeys []string
+	// RequireHostKey makes Up fail (and tear down, or keep under
+	// KeepOnFailure, like any other failed Up) when the started guest's host
+	// key cannot be read: a remote worker sets it, because the controller can
+	// reach the target only through a host key pinned from the worker's
+	// answer. It is not a wire field. Local Up leaves it false: it warns only,
+	// since a local target is reached with the manager's own key.
+	RequireHostKey bool
 	// Services optionally bootstraps the guest from host-local package/image
 	// services. A nil value preserves the legacy SSH-only cloud-init.
 	Services *ServiceBootstrap
@@ -799,7 +806,16 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	if err = m.waitForSSH(ctx, tg, sshTimeout); err != nil {
 		return nil, err
 	}
-	m.recordIdentity(ctx, tg)
+	hostKeyErr := m.recordIdentity(ctx, tg)
+	if opt.RequireHostKey && tg.HostKey == "" {
+		// err is the variable the teardown defer above reads (do not shadow
+		// it): the target is torn down, or kept under KeepOnFailure.
+		if hostKeyErr == nil {
+			hostKeyErr = errors.New("no host key")
+		}
+		err = fmt.Errorf("vmtarget: read the guest host key of %q (required by a remote controller to reach it): %w", tg.Name, hostKeyErr)
+		return nil, err
+	}
 	tg.Status = StatusRunning
 
 	// Promote the reservation to the final record — again under the
