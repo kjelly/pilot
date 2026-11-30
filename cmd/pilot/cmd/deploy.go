@@ -2889,14 +2889,14 @@ func loadDeployInventorySnapshotWithArgs(ctx context.Context, inventory string, 
 func parseDeployInventorySnapshot(rawOutput string) (deployInventorySnapshot, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(rawOutput), &raw); err != nil {
-		return deployInventorySnapshot{}, fmt.Errorf("parse ansible-inventory output: %w", err)
+		return deployInventorySnapshot{}, listingParseError("parse ansible-inventory output", rawOutput, err)
 	}
 	var meta struct {
 		HostVars map[string]map[string]any `json:"hostvars"`
 	}
 	if metaRaw, ok := raw["_meta"]; ok {
 		if err := json.Unmarshal(metaRaw, &meta); err != nil {
-			return deployInventorySnapshot{}, fmt.Errorf("parse ansible-inventory hostvars: %w", err)
+			return deployInventorySnapshot{}, listingParseError("parse ansible-inventory hostvars", rawOutput, err)
 		}
 	}
 	if meta.HostVars == nil {
@@ -2914,7 +2914,7 @@ func parseDeployInventorySnapshot(rawOutput string) (deployInventorySnapshot, er
 		}
 		var entry group
 		if err := json.Unmarshal(value, &entry); err != nil {
-			return deployInventorySnapshot{}, fmt.Errorf("parse inventory group %q: %w", name, err)
+			return deployInventorySnapshot{}, listingParseError(fmt.Sprintf("parse inventory group %q", name), rawOutput, err)
 		}
 		groupsRaw[name] = entry
 	}

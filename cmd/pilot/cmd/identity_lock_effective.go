@@ -268,10 +268,14 @@ func loadEffectiveTargetGroup(ctx context.Context, extraArgs []string) (string, 
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil {
-		return "", fmt.Errorf("parse ansible-inventory output (extra vars only): %w", err)
+		return "", listingParseError("parse ansible-inventory output (extra vars only)", stdout.String(), err)
 	}
 	for host := range doc.Meta.HostVars {
 		if host != extraVarsHost {
+			if ansible.Masked(host) {
+				// A vault value that is a part of "localhost" masked the name of the one host.
+				return "", fmt.Errorf("ansible-inventory (extra vars only) listed a host whose name holds the placeholder, so it is not the %q this reads: %w (%s)", extraVarsHost, errAnsibleMasked, ansible.MaskedCause)
+			}
 			return "", fmt.Errorf("ansible-inventory (extra vars only) listed host %q; only %q is expected, so it is not the document this reads", host, extraVarsHost)
 		}
 	}
@@ -288,6 +292,12 @@ func targetGroupFromExtraVars(extraVars map[string]any) (string, error) {
 		return identityDefaultTargetGroup, nil
 	}
 	group, isString := value.(string)
+	if isString && ansible.Masked(group) {
+		// ansible-core 2.22 and later print the placeholder for a target_group that a vault
+		// file supplies: it is not a host pattern, and ignoring it would run the play on the
+		// default group while the lock thinks the run is somewhere else.
+		return "", fmt.Errorf("extra vars 的 target_group 含 %s：%w (%s)；不猜測 playbook 會對哪些主機執行", ansible.MaskPlaceholder, errAnsibleMasked, ansible.MaskedCause)
+	}
 	if !isString || strings.TrimSpace(group) == "" {
 		return "", fmt.Errorf("extra vars 的 target_group 是 %v(%T)；它必須是非空的字串 pattern，否則無法確定 playbook 會對哪些主機執行", value, value)
 	}

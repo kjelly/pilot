@@ -401,6 +401,12 @@ func TestTargetGroupFromExtraVars(t *testing.T) {
 		{"a list", map[string]any{"target_group": []any{"g"}}, "", "非空的字串"},
 		{"blank", map[string]any{"target_group": "  "}, "", "非空的字串"},
 		{"an option", map[string]any{"target_group": "-m"}, "", "以 - 開頭"},
+		// ansible-core 2.22 and later print a placeholder for a target_group a vault file supplies
+		// (issue #456, the capture of cmd's testdata/ansible-inventory-masked/target-group-list.stdout):
+		// it is not a host pattern, and the playbook's play is not on the default group either.
+		{"masked by Ansible", map[string]any{"target_group": "$REDACTED$"}, "", "2.22"},
+		{"partly masked by Ansible", map[string]any{"target_group": "web-$REDACTED$"}, "", "2.22"},
+		{"the word without its dollars is a pattern", map[string]any{"target_group": "REDACTED"}, "REDACTED", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := targetGroupFromExtraVars(tc.vars)
