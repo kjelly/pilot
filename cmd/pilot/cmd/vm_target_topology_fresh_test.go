@@ -146,18 +146,36 @@ func (h *freshHost) racerMarker(name string) string { return filepath.Join(h.dir
 
 func (h *freshHost) installShims(wiringFails bool) {
 	h.t.Helper()
-	// No domain exists before pilot defines it; every defined one is running
-	// and has an address. For the racer, `dominfo` blocks until the test has
-	// put another session's record for that name into pilot's state.
+	// No domain exists before pilot defines it (the shim keeps the defined ones
+	// in <shim>.d, as libvirt would: `define` adds, `undefine` removes by name or
+	// UUID, `domuuid` and `list --all --name` read them); every defined one is running
+	// and has an address. For the racer, `domuuid` blocks until the test has
+	// put another session's record for that name into pilot's state. (Up's
+	// check that the name is free is `virsh domuuid`, then `list --all --name`:
+	// a domuuid that fails and a list without the name confirm the absence.)
 	h.shim("virsh", "PILOT_VIRSH_BIN", fmt.Sprintf(`echo "$@" >> '%s'
 case "$1" in
-  dominfo)
+  domuuid)
     if [ "$2" = %q ] && [ -e '%s' ]; then
       : > '%s'
       i=0
       while [ ! -e '%s' ] && [ "$i" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done
     fi
-    exit 1 ;;
+    if [ ! -f "$0.d/$2" ]; then echo "error: failed to get domain '$2'" >&2; exit 1; fi
+    printf '%%s\n\n' "$(cat "$0.d/$2")"; exit 0 ;;
+  define)
+    n=$(sed -n 's/.*<name>\(.*\)<\/name>.*/\1/p' "$2" | head -n 1)
+    h=$(printf '%%s' "$n" | cksum | cut -d' ' -f1)
+    mkdir -p "$0.d"; printf '%%08x-0000-4000-8000-%%012x\n' "$h" "$h" > "$0.d/$n"; echo "$n $(cat "$0.d/$n")" >> "$0.defined"; exit 0 ;;
+  list)
+    for f in "$0.d"/*; do [ -e "$f" ] && echo "$(basename "$f")"; done
+    echo; exit 0 ;;
+  undefine)
+    for f in "$0.d"/*; do
+      [ -e "$f" ] || continue
+      if [ "$(basename "$f")" = "$2" ] || [ "$(cat "$f")" = "$2" ]; then rm -f "$f"; fi
+    done
+    exit 0 ;;
   domstate)        echo running ;;
   domifaddr)       echo " vnet0      52:54:00:aa:bb:cc    ipv4         192.168.122.42/24" ;;
   net-dumpxml)     echo "<network><ip><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>" ;;
@@ -183,7 +201,7 @@ exit 0`)
 exit 0`, h.sshLog, refuse))
 }
 
-// enableRacer arms the race: the first `virsh dominfo racer-node` blocks until
+// enableRacer arms the race: the first `virsh domuuid racer-node` blocks until
 // the returned function-owned goroutine has recorded another session's VM
 // named racer-node in pilot's state. That is the window between the absent
 // check and Manager.Up's reservation, in which a second pilot can claim a name.
@@ -213,7 +231,7 @@ func (h *freshHost) enableRacer() {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		h.t.Errorf("provisioning never reached `virsh dominfo %s`", freshRacer)
+		h.t.Errorf("provisioning never reached `virsh domuuid %s`", freshRacer)
 	}()
 }
 
@@ -268,10 +286,24 @@ func (h *freshHost) virshCalls() [][]string {
 	return calls
 }
 
-// virshDid reports whether `virsh <verb> <name> ...` ran.
+// domainUUID is the UUID the virsh shim gave the domain it defined as name ("" if
+// it never defined one): teardown acts on a domain by UUID, not by name.
+func (h *freshHost) domainUUID(name string) string {
+	data, _ := os.ReadFile(filepath.Join(h.dir, "virsh.defined"))
+	for _, line := range strings.Split(string(data), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[0] == name {
+			return f[1]
+		}
+	}
+	return ""
+}
+
+// virshDid reports whether `virsh <verb> <name> ...` ran, naming the domain
+// by its name or by the UUID the shim gave it.
 func (h *freshHost) virshDid(verb, name string) bool {
+	uuid := h.domainUUID(name)
 	for _, c := range h.virshCalls() {
-		if len(c) >= 2 && c[0] == verb && c[1] == name {
+		if len(c) >= 2 && c[0] == verb && (c[1] == name || uuid != "" && c[1] == uuid) {
 			return true
 		}
 	}

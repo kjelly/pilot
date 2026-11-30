@@ -1,7 +1,6 @@
 name: Detection engine rollback provenance
 on:
-  push:
-    branches: [fix/detection-engine-current-run-backups]
+  workflow_dispatch:
   pull_request:
     branches: [main]
     paths:

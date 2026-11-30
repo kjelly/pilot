@@ -202,6 +202,119 @@ pre_tasks(見該 playbook 檔頭與 site.yml 註解)。
 > 沒有 `services:` 欄位。之後重跑同一份 topology 想吃本地快取，先 `pilot
 > services up`，再在檔案根層加一行 `services: local`（不必改 `nodes:` 任何欄位）。
 
+### 3.8 VM 建在遠端 KVM host：`--remote`（2026-11-26 實跑過）
+
+VM 建在另一台 KVM host 上；Ansible、`pilot verify`、evidence 仍在本機跑，經 SSH
+ProxyJump 連進遠端 libvirt NAT 內的 guest，不開 DNAT、本機不需要到 NAT 子網的路由。
+設計與完整驗收表見 `docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md`。
+
+**目前有效的事實快照**（2026-11-26：單機 candidate `55359bd`，topology candidate `c119018`）
+
+| 項目 | 事實 |
+|------|------|
+| 目標環境 | 一台遠端 KVM host：Ubuntu 24.04.5、x86_64、glibc 2.39；登入帳號在 `libvirt` 群組；本機經 `~/.ssh/config` 的 alias（下文 `<kvm-alias>`）登入，alias 的 host key 已在本機 known_hosts |
+| 遠端前置 | `cloud-image-utils`（必要）、`libguestfs-tools`（選用）、`/var/lib/libvirt/images/pilot` 屬於登入帳號、群組 `libvirt`、`0755`；sshd `AllowTcpForwarding yes` |
+| inventory | `pilot vm-target show-inventory --remote <id> --name <n>` 產生；host 是邏輯名稱，`--hosts` 的 alias 是只含這台的 group |
+| vault / 外部 state | 無 |
+| spec ↔ inventory 對齊 | §8 驗收用 `core-infra-provider.md` 的 NTP 列，VM 以 `--hosts ntp` 建立並帶 `-e target_group=ntp`，對齊在 `-e target_group=` override |
+| 證據 | `docs/evidence/vm-target/LATEST.md`。單機：`docs/evidence/vm-target/remote-vm-target.md`（`vm-target test --remote`：L4 `changed=3 failed=0`、L5 PASS 3/3、L6 `changed=0`，A1–A15）。topology：`docs/evidence/vm-target/remote-vm-target-topology.md`（`topology test --remote --ephemeral` 兩台：L5 PASS 6/6、L6 `changed=0`，B1–B5） |
+
+本機設定（不進 Git，`ssh_host` 填自己的 alias）：
+
+```yaml
+# ~/.config/pilot/config.yaml
+vm_target:
+  default_remote: ""          # 空字串：不指定 --remote 時用本機
+  remotes:
+    lab:
+      ssh_host: <kvm-alias>   # ~/.ssh/config 的 Host
+      name_prefix: pilotacc   # 遠端 domain 名稱前綴；預設是本機使用者名稱
+      request_timeout: 45m    # 第一次 up 要在遠端下載 cloud image
+```
+
+實際跑過的指令（輸出節錄；`--config`/`--data-dir` 省略）：
+
+```bash
+pilot vm-target up --remote lab --name t3 --hosts ntp --base-image ubuntu-24.04
+# ✓ target t3 up
+#   ip        : 192.168.122.6
+#   inventory : `pilot vm-target show-inventory --remote lab --name t3`
+pilot vm-target list --remote lab
+pilot vm-target ssh  --remote lab --name t3 -- hostname     # pilotacc-t3
+pilot vm-target show-inventory --remote lab --name t3 > inv.yml
+ansible all -i inv.yml -m ping                               # "ping": "pong"
+pilot vm-target exec --remote lab --name t3 -- sh -c 'echo out; echo err >&2; exit 7' </dev/null
+# out / err，結束碼 0（與本機 exec 一致）
+pilot vm-target snapshot --remote lab --name t3 --tag acc
+pilot vm-target rollback --remote lab --name t3 --tag acc
+pilot vm-target test --remote lab --name t3 \
+    --playbook playbooks/apply/core-infra-provider-apply.yml \
+    --spec docs/verification/core-infra-provider.md --verify-timeout 40 \
+    --evidence-record docs/evidence/vm-target/remote-vm-target.md \
+    -- -e infra_role=ntp -e target_group=ntp
+# 🎉 ALL TESTS PASSED SUCCESSFULLY!
+pilot vm-target down --remote lab --name t3
+
+# topology（兩台互相 wire；檔案格式與 §3.7 相同，services 只能是 none）
+pilot vm-target topology up --remote lab --topology topo-b.yaml --fresh
+# ✓ wired r2 -> r1 (192.168.122.10)
+# ✓ wired r1 -> r2 (192.168.122.9)
+pilot vm-target topology inventory --remote lab --topology topo-b.yaml --out inv-b.yml
+pilot vm-target topology down --remote lab --topology topo-b.yaml
+pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
+    --playbook playbooks/apply/core-infra-provider-apply.yml \
+    --verify docs/verification/core-infra-provider.md=ntp --verify-timeout 40 \
+    -- -e infra_role=ntp -e target_group=ntp
+# 🎉 ALL TESTS PASSED SUCCESSFULLY!  （結束後兩台都拆掉）
+```
+
+產生的 inventory 走跳板機並 pin guest host key（`sshdial` 也接受同一份，Go engine 連得到）：
+
+```yaml
+      ansible_ssh_private_key_file: <data dir>/vm-target-remote/lab/t3/id_ed25519
+      ansible_ssh_common_args: -o ProxyJump=<kvm-alias> -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<data dir>/vm-target-remote/lab/t3/known_hosts -o HostKeyAlias=pilot-lab-pilotacc-t3
+```
+
+行為（除了「libvirt 回答不了時」那一點，其餘在先前的 remote 實跑確認過，見 [`docs/evidence/vm-target/LATEST.md`](../evidence/vm-target/LATEST.md)；「libvirt 回答不了時」是 MG3 的修正，對應的實跑 G1–G4 在規格 §8，結果只記在 evidence record，這裡不宣稱已跑）：
+
+- 遠端 worker 就是本機這支 `pilot`：每次指令先比對遠端
+  `<遠端 $HOME>/.local/share/pilot-remote/bin/pilot-<sha256>`，沒有就上傳。本機與遠端的
+  OS／架構必須相同。目前建出的 binary 動態連結 glibc，需要 `GLIBC_2.34`，遠端 glibc 不能更舊。
+- 遠端 domain 名稱是 `<name_prefix>-<name>`；`list --remote` 只列自己前綴的 target。
+- guest host key 在 `up` 時記下，每次 `get` 依 worker 的紀錄重寫本機 known_hosts；
+  guest 換了 host key 時 ssh／Ansible 一律拒絕（`REMOTE HOST IDENTIFICATION HAS CHANGED`）。
+- 同名但 UUID 不同的 domain：`exec`、`down` 等一律拒絕並保持原狀。
+- libvirt 回答不了時（連不上、權限、逾時）：`down`、`exec`、`snapshot`、`rollback`、`reset`、`resize-disk` 一律拒絕、不改任何東西（state 記錄、VM 目錄、DHCP reservation、本機 session 都留著），`up` 的失敗清理在 domain 沒有被確認移除時也保留 state 記錄並說明；只有 libvirt **正面確認** domain 已經不存在（`virsh list --all --name` 成功而且沒有該名稱）時，`down` 才冪等地成功並清除一切。不依 `virsh` 的錯誤文字判斷。
+- `down`、`rollback`、`reset` 會清本機 data dir 的 fact cache（`<data dir>/ansible/fact-cache`）。
+- 連線在 `up` 中途斷掉：指令回報 `the result is unknown: run pilot vm-target list --remote lab`，
+  但遠端 worker 不會因此停下（`ssh -T` 沒有 tty，sshd 不會送 SIGHUP），`up` 會在遠端自己做完；
+  `list` 看得到它，`down` 會等它（同一個 domain lock）再拆掉。
+- Ctrl-C（或 SIGTERM、SIGHUP）：pilot 先終止進行中請求的 ssh，印出復原指令，再以同一個信號結束
+  （結束碼 130／143／129，與本機 Ctrl-C 相同）；不做任何清理（不 rollback、不拆 `--ephemeral` 的 target）。
+  被中斷的 `up` 保留本機 session，並印出 `pilot vm-target down --remote <id> --name <name>`（同時移除
+  遠端 target 與 session）；其他寫入類操作指引 `pilot vm-target list --remote <id>` 確認結果。
+  遠端 worker 與 `exec` 的 guest 指令**不保證**停止（與上一點相同的原因），可能繼續跑到結束。
+  啟動時就被忽略的信號（`nohup` 的 SIGHUP）維持被忽略。
+- 一個 target 只能從建立它的 controller data dir 操作（金鑰在那裡）；換 data dir 會被拒絕。
+- topology：所有 node 共用一個 remote backend，同時進行的請求不超過 `max_parallel`；`--fresh`、`--ephemeral` 只看自己前綴的 target；套用失敗時每台 rollback 後重新 wire。
+- pilot 印出的 `pilot vm-target …` 提示（`up`／`list`／`topology` 結尾的下一步、`--keep-on-failure` 留下的 status／inventory／teardown 指令、node 沒在跑的錯誤）都會重複你選的主機：遠端（含 `default_remote`）加 `--remote <id>`，`default_remote` 存在而以 `--remote ""` 選本機時加 `--remote ""`，照這些提示執行不會落到另一台主機。已知缺口：遠端 worker 的訊息（例如重複 `up` 時的 ``run `pilot vm-target down --name <domain>` first``）原樣轉到 stderr，不帶 `--remote`；請自行加上 `--remote <id>`，照原樣對本機執行只會回 `no target named …`。
+- 中斷只處理 SIGINT、SIGTERM、SIGHUP：SIGQUIT（Ctrl-\）與 stdout／stderr 的 SIGPIPE 會結束 pilot 但不結束隔離的 ssh（臨時檢查中觀察到，沒有測試涵蓋）；SIGKILL 無法處理。上傳 worker 時被中斷：遠端腳本在雜湊相符之後才發佈 binary，被截斷的上傳不會留在最終路徑。
+
+踩過的坑：
+
+- **`vm-target exec` 的 stdin**：stdin 不是 terminal 時會整個讀進來再送出；在 stdin 永遠不結束的環境
+  （例如被其他程式以 pipe／socket 啟動）會一直等。這類呼叫一律加 `</dev/null`。
+- **libvirt 把 base image 拿走**：domain 執行時 libvirt 把整條 backing chain 改成
+  `libvirt-qemu:kvm 0600`，domain 拆掉後在這台 host 上沒有改回來。pilot 因此在無法讀取 base image 時以
+  `qemu-img create -u`（給定大小）建 overlay、改用 raw image，digest 取自建立時存下的
+  `<image>.sha256`。舊的、在這之前就被拿走的 image 沒有 digest，刪掉讓下次 `up` 重新下載即可。
+- **`virt-customize` 在這台 host 失敗**：登入帳號不在 `kvm` 群組，`supermin` 也失敗，`up` 退回未客製的
+  cloud image（python3 由 cloud-init 安裝，比較慢，但能用）。要 golden image 就把帳號加進 `kvm` 群組並裝
+  `isc-dhcp-client`。
+
+不支援（遇到會報錯，不會改走本機）：`run --sandbox`、`test --evidence-controller`、`--services`
+非 `none`（topology 的 `services:`／`service_capabilities` 亦同）、`--vm-dir`。
+
 ---
 
 ## 4. correct-by-construction 設計（為什麼這條路寫得出正確的程式）
@@ -235,7 +348,7 @@ pre_tasks(見該 playbook 檔頭與 site.yml 註解)。
 
 ### 5.2 `undefine` 一定要帶 `--snapshots-metadata` ⚠️
 
-`teardown` 用 `virsh undefine <name> --snapshots-metadata --managed-save --nvram`。
+`teardown` 用 `virsh undefine <uuid> --snapshots-metadata --managed-save --nvram`（2026-12-01 起以 UUID 而不是名稱；舊文件寫名稱）。
 
 > **症狀**：只要 domain 被 snapshot 過，`virsh undefine`（不帶 flag）會拒絕，
 > 而 teardown 又把錯誤吞掉 → `down` 之後留下一個**指向已刪 disk 的 dangling
@@ -243,10 +356,32 @@ pre_tasks(見該 playbook 檔頭與 site.yml 註解)。
 >
 > 回歸測試：`TestDown_UndefineClearsSnapshotMetadata`。
 
+### 5.2.1 libvirt 回答不了時 `down` 會失敗（2026-12-01 起，本機與 `--remote` 相同）
+
+`down`、`topology down`、`--ephemeral` 的清理，以及對有記錄 UUID 的 target 的 `exec`／`snapshot`／
+`rollback`／`reset`／`resize-disk`，在 libvirt 回答不了（daemon 沒開、socket 權限、逾時）時**失敗並保留 state**；
+以前它們靜默丟掉 state 與 VM 目錄，留下可能還活著的 domain。看到
+`vmtarget: libvirt could not tell whether the domain exists` 時，先讓 `virsh -c qemu:///system list --all --name`
+能回答，再重跑同一個指令。`down` 的 teardown 以 domain 的 UUID 動作，結束後再問一次 libvirt，仍在就失敗並保留一切。
+
+libvirt 列得出該 domain（`virsh list --all --name` 有它），但 `virsh domuuid <name>` 讀不到 UUID 時，pilot 兩邊都不知道：
+`down` 與 `up` 的失敗路徑都拒絕動作，所以不會自己移除它。操作者要用 virsh 以名稱手動移除：
+`virsh -c qemu:///system destroy <name>`，再 `virsh -c qemu:///system undefine <name> --snapshots-metadata --managed-save --nvram`
+（`destroy` 回「not running」可忽略）。移除後 libvirt 正面確認該 domain 已不存在，重跑 `vm-target down`
+就會成功（確認過的不存在），並清掉 state 與 VM 目錄。
+
+libvirt 回答不了時被信號中斷的 `up`（`--remote` 時 controller 端的中斷防護只結束 pilot、不做任何清理，見規格 §4.4）
+會留下它的 state 記錄與 VM 目錄，由 `vm-target down` 移除。
+
+libvirt 永久不存在（例如重灌主機、已不可能復原）時的復原：本 PR 沒有 `--force`；手動從 state 目錄（預設是 data dir）的
+`vm-targets.json` 的 `targets` 刪除該筆記錄，並刪掉它的 VM 目錄（`<vm_dir>/<name>`）。
+`--remote` 時 `vm-targets.json` 與 VM 目錄在遠端主機上，本機另外要刪
+`<data dir>/vm-target-remote/<remote-id>/<name>/`。
+
 ### 5.3 `up` 失敗一定要清乾淨
 
 `Up` 在拿到 IP / SSH 前的任何一步失敗，deferred teardown 會
-destroy+undefine+刪 dir。注意 cleanup 綁的是 local build target，不是 named
+destroy+undefine（以 domain UUID）、再向 libvirt 確認 domain 已不存在，才刪 dir 與 state（確認不了就保留 state，錯誤訊息說明用 `down` 移除）。注意 cleanup 綁的是 local build target，不是 named
 return——`return nil, err` 不能把 teardown 的對象 null 掉（這個 nil-deref 也被
 測試抓到了：`TestUp_CleansUpOnBootTimeout`）。
 
@@ -330,6 +465,9 @@ return——`return nil, err` 不能把 teardown 的對象 null 掉（這個 nil
 
 | 日期 | 版本 | 變更 |
 |------|------|------|
+| 2026-12-01 | v1.6 | §3.8、§5.2.1、§5.3：libvirt 回答不了時 `down`／`topology down`／`--ephemeral` 清理與有 UUID 的 target 的操作失敗並保留 state（本機行為有意改變），teardown 以 UUID 動作並再確認；手動復原步驟；§3.8 對「都已實跑」的說法收斂到實際跑過的範圍（規格 §5.6、§8 G1–G4） |
+| 2026-11-26 | v1.5 | §3.8 補上 topology（`topology up/inventory/test --remote`），證據 `docs/evidence/vm-target/remote-vm-target-topology.md` |
+| 2026-11-26 | v1.4 | 新增 §3.8：`--remote` 把 VM 建在遠端 KVM host（SSH worker + ProxyJump），實跑證據見 `docs/evidence/vm-target/LATEST.md`；同一輪實跑修了 libvirt 接管 base image 後 `up` 失敗的兩個問題 |
 | 2026-10-01 | v1.3 | §5.4：`--hosts` alias 改成 group、每台 VM 自己的 SSH ControlPath、`up`/`down` 刪除 fact cache 舊紀錄（`docs/evidence/vm-target/2026-10-01-198fb03.md`） |
 | 2026-06-30 | v1.0 | 初版：QEMU/KVM vm-target（up/down/list/show-inventory/run/verify/exec/snapshot/rollback），cloud-init NoCloud + qcow2 overlay + 權威 IP；修 virtio-seed / undefine-snapshots-metadata / up-cleanup 三個坑 |
 | 2026-09-25 | v1.2 | §6：data dir 與其他命令一致（`--data-dir` → `PILOT_DATA_DIR` → `data_dir` → `~/.local/share/pilot`），`run`/`verify` 的 `--data-dir` 生效並傳給子行程；network lock 改成每個 libvirt network 一個、放在 `/tmp`（與 data dir、`--vm-dir` 無關）；舊位置 state 的遷移提示。證據見 `docs/evidence/data-dir/2026-10-01-077cf3c.md`（data dir 部分另見 `docs/evidence/data-dir/2026-09-25-92e6063.md`） |
