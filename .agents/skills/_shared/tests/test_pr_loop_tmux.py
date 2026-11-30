@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "scripts"))
 import pr_loop
 import pr_loop_fakes
-from pr_loop_fakes import LIST_FORMAT, UPDATE_ENVIRONMENT, FakeEnv
+from pr_loop_fakes import LIST_FORMAT, UPDATE_ENVIRONMENT, FakeEnv, require_proc_images, settle_pane
 
 SOCKET_LIMIT = 100  # a Unix socket path is limited to 107 bytes; stay well inside
 
@@ -51,6 +51,7 @@ class RealTmuxCase(unittest.TestCase):
             if os.environ.get("PR_LOOP_REQUIRE_TMUX") == "1":
                 self.fail("tmux is not installed and PR_LOOP_REQUIRE_TMUX=1: the real-tmux tests are required here")
             self.skipTest("tmux is not installed")
+        require_proc_images(self)
         temp = tempfile.TemporaryDirectory(prefix="prl-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -142,7 +143,9 @@ class RealTmuxCase(unittest.TestCase):
     def agent(self, checkout, number=7, phase="draft", executable="agent"):
         if not (self.bin / executable).exists():
             self.script(executable)
-        return pr_loop.Agent(executable, checkout, number, phase)
+        agent = pr_loop.Agent(executable, checkout, number, phase)
+        settle_pane(agent.pane)  # its process has exec'd the script: the pane is where it was started (kjelly/pilot#460)
+        return agent
 
 
 class RealTmuxSessionTests(RealTmuxCase):
@@ -494,6 +497,8 @@ class RealTmuxListingTests(RealTmuxCase):
                                "tail -f /dev/null")
         words = self.tmux_ok("split-window", "-d", "-t", agent.pane, "-c", str(checkout.path), "-P", "-F", "#{pane_id}",
                              "tail", "-f", "/dev/null")
+        for found in (shell, command, words):
+            settle_pane(found)
         panes = self.panes()
         for found in (shell, command, words):
             pane = panes[found]
@@ -572,7 +577,8 @@ class RealTmuxListingTests(RealTmuxCase):
             where = self.root / f"dirs{number}" / name
             where.mkdir(parents=True)
             session = f"hostile-{number}"
-            self.tmux_ok("new-session", "-d", "-s", session, "-n", "w", "-c", str(where), "exec sleep 600")
+            settle_pane(self.tmux_ok("new-session", "-d", "-s", session, "-n", "w", "-c", str(where), "-P", "-F", "#{pane_id}",
+                                     "exec sleep 600"))
             made[session] = where
         found = {pane.session: pane for pane in self.panes().values() if pane.session in made}
         self.assertEqual(set(made), set(found), "every row was read: none ended its row or its field early")
@@ -810,6 +816,7 @@ class RealTmuxScenarioTests(RealTmuxRunnerCase):
         (agent,) = self.panes()
         split = subprocess.run(["tmux", "split-window", "-d", "-t", agent, "-c", str(self.top), "-P", "-F", "#{pane_id}"],
                                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL).stdout.strip()
+        settle_pane(split)
         listing = self.program("--clean")
         self.assertIn(f"not the runner's: pane {split} (session {self.session}, window 7-draft) in {self.top}: left alone; the next "
                       "run refuses because of it", listing.stdout.splitlines())
@@ -1017,7 +1024,7 @@ class RealTmuxCloseGateTests(RealTmuxGateCase):
         pane = self.agent()
         self.die(pane)
         self.left_open(pane, "dead, claude", lambda: self.tmux_ok("respawn-pane", "-t", pane),
-                       lambda: self.field(pane, "pane_dead") == "0")
+                       lambda: self.field(pane, "pane_dead") == "0" and settle_pane(pane))
 
     def test_a_dead_pane_that_stays_dead_is_closed(self):
         pane = self.agent()
