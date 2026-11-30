@@ -16,6 +16,15 @@ permissions:
   contents: read
   actions: read
 
+# Pull requests share a group per PR number so a new push cancels the superseded
+# run. Every other event gets a group of its own (github.run_id): a push to main
+# must never queue behind, or cancel, another main run, because each main commit
+# needs its CI result and its :sha- image (the promote job's `queue: max` is the
+# one place main runs are deliberately serialised; TestCIWorkflowConcurrencyIsPerRunOutsidePullRequests).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Check candidate CI validation
@@ -68,7 +77,7 @@ jobs:
       - name: Install Python (for ansible_callback tests)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       # Every Go test group runs against the Ansible the delivery image ships, never
       # the one the runner image carries: cmd and rest used to take the image's pipx
@@ -111,9 +120,11 @@ jobs:
         run: go mod download
 
       - name: go vet
+        if: matrix.group == 'rest'
         run: go vet ./...
 
       - name: go build
+        if: matrix.group == 'rest'
         run: go build ./...
 
       # The live driver of the Go identity reconcile builds pilot with this tag
@@ -125,6 +136,7 @@ jobs:
       # driver's arms rely on, and it is a test of the tagged build only, so
       # nothing else runs it (TestCITaggedStepRunsThePlacementTests).
       - name: go build, vet and test with the live-driver hooks
+        if: matrix.group == 'rest'
         run: |
           go build -tags identity_live_hooks ./...
           go vet -tags identity_live_hooks ./internal/livehooks/ ./internal/identityreconcile/ ./internal/freeiparpc/ ./cmd/...
@@ -170,12 +182,7 @@ jobs:
 
       - name: ansible_callback unit tests
         if: matrix.group == 'rest'
-        working-directory: ansible_callback
-        run: python3 -m unittest test_pilot_diagnose.py -v
-
-      - name: Duplicate YAML key check (repo-wide)
-        if: matrix.group == 'rest'
-        run: python3 scripts/check-yaml-duplicate-keys.py
+        run: make test-callback
 
       - name: Go CI evidence runtime tests
         if: matrix.group == 'rest'
@@ -195,7 +202,7 @@ jobs:
           cache: true
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           pattern: go-shard-${{ github.run_attempt }}-*
@@ -375,7 +382,7 @@ jobs:
       - name: Set up Python (for the pinned Ansible)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install Ansible toolchain and PyYAML (pinned like the delivery image)
         run: |
@@ -411,7 +418,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
