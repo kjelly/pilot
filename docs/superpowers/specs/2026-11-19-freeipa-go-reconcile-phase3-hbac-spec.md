@@ -142,23 +142,26 @@ K11（P3-5 實跑發現）：`hbactest` 的答案沒有內層 `result`（只有 
 | `reference_unresolved` | rule 引用的 host／hostgroup 在 live 與 roster 宣告兩邊都沒有；user／group 在 live 與 users／groups 的 desired 兩邊都沒有（D8） |
 | `reference_to_absent` | 引用的 user／group 是 `state: absent`（與 P1 同名原因；E49：Go **不**因此擋 preflight，維持 P2 的決定——是否改變是 Q1） |
 | `lockdown_no_break_glass` | `disable_allow_all: true` 而沒有 enabled、subjects 含 `admin`、`hostcat: all` 的 rule |
-| `name_collision_with_grant` | §3.3 |
+| `name_collision_with_grant` | §3.3：rule 名稱（roster 的 `present` 或 `absent` 項目，大小寫不分）以 `inventory.CompiledLoginRulePrefix`（`pilot-grant-login-`，`CompiledLoginRuleName` 使用的同一個常數）開頭。**已實作**（`hbac_plan.go` 的 `collisions`）：只有名稱**開頭**符合才擋，名稱中間含有前綴的不擋；被擋的 rule 不產生任何 operation（也不會刪除 `state: absent` 的項目），其他 rule 照常規劃；live 上、roster 沒有列出的前綴 rule 不會被動到（只出現在 `reports.unmanaged_rules`） |
 | `case_collision` | 兩個 rule 名稱只差大小寫（K7：FreeIPA 的 rule 名稱不分大小寫，第二個會是 `DuplicateEntry`） |
 
 `reference_to_absent` 的處理要與 P2 E49(1) 一致；**Q1 未決**：沿用「不擋」（playbook 會 `partial_failed`，E47(10)(a)）或改成擋。預設沿用，因為兩個 engine 同形。
 
 ### 4.3 operation 與順序
 
-kind，順序照 playbook（約 2368–2650 行）：
+kind 與順序。大方向照 playbook（約 2368–2650 行），但**收窄存取的動作一律排在可能放寬存取的動作之前**（見下方「為什麼 disable 提前」）：
 
 1. `hbacsvc.create`
 2. `hbacrule.create`（新 rule：只帶 `hostcategory`／`servicecategory`，與 playbook 的 "Ensure HBAC rules exist" 同）
-3. `hbacrule.member.remove`（host、hostgroup、service、user、group 五種；**逐 rule 限定**：只移除這條 rule 目前有、而它自己的 desired 沒有的成員）
-4. `hbacrule.category.update`（`hostcategory`／`servicecategory`，一律明確送值，空字串是清除）
-5. `hbacrule.member.add`（hostgroup、host、service、user、group）
-6. `hbacrule.enable`／`hbacrule.disable`
-7. `hbacrule.delete`（`state: absent`；刪不存在的是 converged，不是錯誤）
-8. `hbac.allow_all.disable`（lockdown，§6）
+3. `hbacrule.disable`（roster 宣告 `enabled: false`、而 rule 目前是 enabled 的——包含剛在步驟 2 建立的 rule，FreeIPA 建立的 rule 一律是 enabled）
+4. `hbacrule.member.remove`（host、hostgroup、service、user、group 五種；**逐 rule 限定**：只移除這條 rule 目前有、而它自己的 desired 沒有的成員）
+5. `hbacrule.category.update`（`hostcategory`／`servicecategory`，一律明確送值，空字串是清除）
+6. `hbacrule.member.add`（hostgroup、host、service、user、group）
+7. `hbacrule.enable`（roster 宣告 `enabled: true`、而 rule 目前是 disabled 的；排在最後，等成員與分類都收斂之後）
+8. `hbacrule.delete`（`state: absent`；刪不存在的是 converged，不是錯誤）
+9. `hbac.allow_all.disable`（lockdown，§6）
+
+**為什麼 disable 提前**：playbook 把 enable／disable 放在成員附加之後（約 2650 行），因為 playbook 的單一 task 序列沒有「中途停下」的情形要顧；Go writer 有：任何 stage 的失敗都會讓之後的 stage 不送（§5.3，包括預期中的 Q1 `no such entry`、或同一批裡別條 rule 的失敗）。若 disable 排在附加之後，roster 宣告停用的 rule 會停在「enabled、已有 roster 的成員」——存取被放寬、而 roster 說它該是停用的。所以：(a) 宣告 disabled 的 rule 先 disable（H3），之後它的分類變更與成員附加都發生在 disabled 的 rule 上；(b) 宣告 enabled 的 rule 的 enable 留在最後（H6），在它的成員與分類操作全部成功之後才生效。新建的 rule 在 H2 與 H3 之間是 enabled，但沒有任何 subject 與 service，不會符合任何存取；H3 之後才有成員。operation 的 `depends_on` 照這個順序：一條 rule 的移除、分類、附加依賴它的 disable，它的 enable 依賴它自己所有的成員與分類操作。
 
 不刪 roster 沒列出的 rule、不移除 service。這與 playbook 一致（playbook 沒有這類 task），列在 `reports.unmanaged_hbac`。
 
@@ -174,10 +177,10 @@ kind，順序照 playbook（約 2368–2650 行）：
 |---|---|---|---|
 | H1 | `hbacsvc.create` | 無 | 後續附加 service 需要它存在 |
 | H2 | `hbacrule.create` | H1 | 同上 |
-| H3 | `member.remove` | H2 | R3：先清成員，才能把分類設成 `all` |
+| H3 | `hbacrule.disable`（宣告 disabled 的 rule）、`member.remove` | H2 | 收窄存取先於任何放寬：disable 先送、自成一批，removal 之後；R3：先清成員，才能把分類設成 `all` |
 | H4 | `category.update` | H3 | R3、K3 |
-| H5 | `member.add` | H4 | 分類清掉之後才能附加成員（K3） |
-| H6 | `enable`／`disable` | H5 | 收斂完才啟用，避免半成品 rule 生效 |
+| H5 | `member.add` | H4 | 分類清掉之後才能附加成員（K3）；此時宣告 disabled 的 rule 已是 disabled |
+| H6 | `enable`（宣告 enabled 的 rule） | H5 | 收斂完才啟用，避免半成品 rule 生效 |
 | H7 | `rule.delete` | H6 | 與 netgroup 的刪除排在最後同理 |
 | H8 | lockdown | H7 | R1：所有 rule 收斂之後 |
 
@@ -300,11 +303,14 @@ Q2 的預設需要維護者確認（見 §10）。
 | 日期 | 變更 |
 |---|---|
 | 2026-11-19 | 初版草案。維護者決定：D1（playbook 之後的第二個 Go 階段）、D2（lockdown 一起搬）。 |
-| 2026-11-19 | P3-5：`--scope full` 接線。流程 Go(users/groups) → playbook 第 1 次 apply（`-e pilot_identity_hbac_engine=go`、`-e pilot_identity_cache_settle=defer`）→ Go(HBAC)（同一把鎖、自己的連線與入口、journal `hbac:` 前綴）→ playbook 第 2 次 apply（`--tags client-cache`，沒有 defer）；每次 playbook 執行（preview、兩次 apply、idempotency）都帶兩個 engine 變數，只有第 1 次 apply 帶 defer。預覽在同一個唯讀連線上讀並規劃 HBAC（`BuildHBAC` Preview=true；blocked 也是結束碼 3，在任何 playbook task 之前），`--plan-out` 在 full 時多一個 `hbac` 欄位且 scope 是 full（users-groups 的文件不變）；冪等性檢查要求 users/groups 與 HBAC 兩個 plan 都沒有操作，訊息指出是哪一個；結果檔多一個選用的 `hbac` 物件（ran、skipped、error、HBACResult、stats），義務由最後一次 apply run 的觀察或 HBAC 階段的入口決定；`Desired.NotInScope` 在 full 不再列 `hbac`；run 的 metadata 加 `hbac_engine=go`。與 §7.3 原文的差異：HBAC 階段在 apply 時被阻擋是結束碼 1、仍跑 run 2（見 §7.3 表）。`--scope users-groups` 與預設 engine 不讀 HBAC、不帶任何新變數（測試鎖住）。實跑：只有假 server 與假 ansible-playbook 的 CLI 測試（真 cobra、真 transaction、真 store），沒有 lab。 |
 | 2026-11-20 | P3-6：live driver 與 evidence。`TestLiveHBACDriver` 在拋棄式 lab（FreeIPA 4.13.4 server + 一台 enrolled Ubuntu 24.04 client）跑 13 個 arm，candidate `7c6561ae`，全部 PASS（3159 秒）；driver 讀 server 自己的話（`ipa hbacrule-find`、httpd log、`ipa hbactest`、真的 ssh 登入）。覆蓋 §8.2 的每一項：反向（Ansible 先收斂，Go 0 個寫入）、正向（Go 之後 Ansible 的 64 個 HBAC task `changed=0`）、登入 oracle（移出、停用、啟用、刪除，client 立即跟著）、撤銷與分類雙向、drift、lockdown 成功與回滾、每個可到達的 blocked 原因（H6）、playbook 第 1 次與第 2 次失敗、逐成員失敗、playbook gate 的通過與觸發；也補上 §9 的 live 證據。與規格的差異：(1) `allow_all` 標 absent 是 roster validator 先拒絕（結束碼 1、無 plan 文件），plan 的 `allow_all_delete` 這份 roster 走不到；(2) pilot 的套用前可用性檢查在 client 失聯時以結束碼 1 中止，所以「第 2 次 run 失敗」要在 HBAC 階段結束之後才讓 client 失聯；(3) apply 時才被阻擋的 HBAC 階段沒有在 live 做出來（只有假 server 測試）。K9（正式規模的讀取成本）仍未量。 |
+| 2026-11-20 | Review 修正（PR #396）：**disable 提前**。原本 `hbacrule.disable` 與 enable 一起在 H6，roster 宣告 `enabled: false` 的 rule（含剛建立的）會先在 H5 附加成員、H6 才停用，H5 的任何失敗都讓它停在 enabled 且有成員。現在 disable 在 H3（H2 建立之後、removal 之前，自成一批），enable 留在 H6（stage 編號與數量不變，H3 與 H6 的內容變了）；plan 的 kind 順序、`depends_on`、§4.3、§5.2 同步；`TestExecuteHBACFailureStopsTheStagesAfterIt` 改為證明失敗之後的 stage 不送、且停用的 rule 仍是停用；新增在每一次寫入失敗（拒絕與結果未知）處停下、以 server 狀態為準的測試（宣告 disabled 的 rule 不會在 enabled 時被附加成員或改分類、宣告 enabled 的 rule 在成員到齊前不會被 enable）。H3 的 disable 與 removal 共用一次 `hbacrule_find`（原本 H3、H6 各讀一次）。 |
+| 2026-11-20 | Review 修正（PR #396）：`name_collision_with_grant` 實作（§4.2、§3.3），前綴取自 `inventory.CompiledLoginRulePrefix`（`CompiledLoginRuleName` 改用同一個常數；`internal/accessgrants/drift.go` 另有一份舊的字面值，未在本變更處理）。 |
+| 2026-11-19 | P3-5：`--scope full` 接線。流程 Go(users/groups) → playbook 第 1 次 apply（`-e pilot_identity_hbac_engine=go`、`-e pilot_identity_cache_settle=defer`）→ Go(HBAC)（同一把鎖、自己的連線與入口、journal `hbac:` 前綴）→ playbook 第 2 次 apply（`--tags client-cache`，沒有 defer）；每次 playbook 執行（preview、兩次 apply、idempotency）都帶兩個 engine 變數，只有第 1 次 apply 帶 defer。預覽在同一個唯讀連線上讀並規劃 HBAC（`BuildHBAC` Preview=true；blocked 也是結束碼 3，在任何 playbook task 之前），`--plan-out` 在 full 時多一個 `hbac` 欄位且 scope 是 full（users-groups 的文件不變）；冪等性檢查要求 users/groups 與 HBAC 兩個 plan 都沒有操作，訊息指出是哪一個；結果檔多一個選用的 `hbac` 物件（ran、skipped、error、HBACResult、stats），義務由最後一次 apply run 的觀察或 HBAC 階段的入口決定；`Desired.NotInScope` 在 full 不再列 `hbac`；run 的 metadata 加 `hbac_engine=go`。與 §7.3 原文的差異：HBAC 階段在 apply 時被阻擋是結束碼 1、仍跑 run 2（見 §7.3 表）。`--scope users-groups` 與預設 engine 不讀 HBAC、不帶任何新變數（測試鎖住）。實跑：只有假 server 與假 ansible-playbook 的 CLI 測試（真 cobra、真 transaction、真 store），沒有 lab。 |
 | 2026-11-19 | P3-5 lab 實跑（FreeIPA 4.13.4，拋棄式 lab，sandbox）：`--scope full --preview-only` 都結束碼 0；`--force` 六輪（建立、已收斂重跑、成員移除與新增＋服務＋停用＋lockdown、lockdown 重跑、刪除＋分類＋啟用、還原）只有第三輪結束碼 1（K11，部分套用：H1–H7 的 7 個寫入已生效，lockdown 沒送），其餘 0；每輪之後以 `ipa hbacrule-find` 讀回與 roster 相符，lockdown 後 `ipa hbactest` 顯示 admin 仍由 break-glass 規則放行。實跑抓到兩個問題，都已修並有測試：(1) K11：`hbactest` 被 client 的成功契約拒絕（見 §1.3），第一輪的 lockdown 因此 `conflict-failed`、allow_all 沒被動，修正後重跑 lockdown 成功；(2) 計畫沒有操作時，HBAC 階段的輸出印「讀回與 roster 不一致」（實際是沒有寫入所以沒有讀回），改為「計畫沒有操作，沒有寫入，不需要讀回」，並區分沒讀回與讀回不一致。實跑時沒有觸發的：HBAC 階段 apply 時被 blocked、部分失敗、第 2 次 run 失敗（只有假 server 測試）。 |
 | 2026-11-19 | P3-3：lockdown（H8）完成。流程：`hbactest`（`value` 布林，不比對文字）→ 讀 `allow_all`（已停用算 noop）→ 送 `hbacrule_disable allow_all` → `hbactest` → 任一步在 disable 送出後失敗就 `hbacrule_enable allow_all` 回滾。與 §6 的差異：(1) 前置 proof 失敗、讀不到 `allow_all` 時**不送任何寫入**，op 是 `conflict-failed`（而不是 `failed`）；(2) 回滾只在「disable 可能已生效」時送（成功後 proof 失敗、結果未知、答案不是 true）；server 明確拒絕 disable（`RPCError`）時 allow_all 沒被碰，不送回滾；(3) disable 之後的 proof 與回滾走 `context.WithoutCancel` 加 `VerifyTimeout` 的 context（run 在 disable 之後被取消，仍要證明與回滾），回滾仍過 Gate 與鎖；(4) lockdown 失敗的 op 一律 `failed`，**不**是 `unknown`：回滾失敗時 allow_all 停用而 proof 不過，若記成 unknown，寫入後的重讀會把它解成 converged；(5) 訊息只在 `hbacrule_enable` 回 true 時才寫「allow_all was re-enabled」，否則寫「re-enabling allow_all FAILED (<原因>); check HBAC access now」；(6) `LockdownReport`（before/after/disabled/rollback）在 `HBACResult.Lockdown` 與 H8 的 journal result 事件；`DisableAllowAll` 而沒有 `TestHost` 的選項在讀取前就拒絕。 |
 | 2026-11-19 | P3-2：`ExecuteHBAC` 完成（H1–H7；H8 在 P3-3 之前一律拒絕）。與 §5.2 的差異：(1) HBAC 階段的 journal 事件 id 一律帶 `hbac:` 前綴（同一個 delivery run 的 users/groups 階段已用 `auth_cache`、`S*-b*`、`verify`，id 在一個 run 內不可重複）；(2) `DuplicateEntry`（`hbacsvc_add`、`hbacrule_add`）與 users/groups 的 `group_add` 同形，一律是 `conflict-failed`（不視為已收斂，run 在該 stage 停止），不是「重讀看到就算 converged」；(3) 破壞性 stage 的前置重讀：H3（移除）、H6 的 disable、H7（刪除）在送出前以 `hbacrule_find` 重讀，已離開的成員／已停用／已不存在算 noop，規則被刪除重建（`ipauniqueid` 不同）、roster 不再宣告、或有計畫沒列出的待移除成員算 `conflict-failed`；(4) `hbac.rule.disable` 與 `hbac.allow_all.disable` 在 Plan₁／Plan₂ 的比較中視為破壞性（收窄存取），與 users/groups 的 `user.disable` 同。 |
 | 2026-11-19 | P3-1：desired、live 讀取、plan 完成；`freeiparpc` 的 allowlist 加入 HBAC 方法（security boundary 的測試計數 11→23）。 |
 | 2026-11-19 | P3-0：K1–K8 擷取完成（§1.3），Q3、Q4 定案，§3.2、§4.2、§9 對應更新。 |
 | 2026-11-19 | P3-4：playbook 新增 `pilot_identity_hbac_engine`（go 時 roster 的 HBAC services、rules、absent rules、lockdown 不交給寫入的 task，grant 編譯的 rule 照舊）、`pilot_identity_cache_settle=defer`（跳過四個刷新／確認 task）與對應 gate；靜態 lint、gate 與正規化的真 Ansible 測試、拿掉一個 guard 三個測試都失敗的 mutation 檢查。gate 不提 `pilot_identity_auth_cache_output`（`TestRegression_IdentityObservationStructure` 要求只有觀察 task 提它；users/groups 的 gate 已經要求檔案）。 |
+| 2026-11-26 | Review 修正（PR #396）：H3 的規則身分與 H8 的預算。(1) H3 的成員移除原本沒有檢查 `ipauniqueid`：規則被刪除重建（同名、不同 `ipauniqueid`）而成員相同時，移除會送到不是計畫觀察過的規則上，與上面 P3-2 (3) 寫的「規則被刪除重建算 `conflict-failed`」不符。現在 `prepareRemovals` 在「roster 不再宣告」之後、檢查多出的成員與 noop 之前檢查身分，不符是 `conflict-failed`、不送寫入、run 停在 H3。(2) 身分檢查排在 noop 之前：H3 的 disable 原本先判斷「已停用」才檢查身分，重建後已停用的規則被當成 noop；移除的「成員已離開」同理。順序與 Phase 2 的 `disableVerdict` 相同（身分、再 noop）。(3) `sameRule` 改成 fail closed，與 Phase 2 的 `sameUser`／`sameGroup` 一致：這個 run 自己建立的規則仍只要存在（先判斷）；規則不在 Plan₂ 的觀察裡、或觀察與重讀任一邊沒有 `ipauniqueid`，都不通過，原因寫在 op 的 detail。這影響 H3 的 disable 與五種移除，以及 H7 的刪除。(4) H8 的 disable 之後，proof 與每一次回滾各有自己的預算（`lockdownProofTimeout`、`lockdownRollbackTimeout`，預設都是 `VerifyTimeout`，都建立在 `WithoutCancel` 的 run context 上，回滾的 context 在它要執行時才建立，不從 proof 的 context 衍生）。原本 proof 與回滾共用一個 `VerifyTimeout`：proof 用完時間時，`hbacrule_enable allow_all` 根本沒有送出，違反 §6 第 5 步。disable 之後最壞情況因此約是 `2 × VerifyTimeout`（proof 用完它的預算、回滾再用一份）。 |

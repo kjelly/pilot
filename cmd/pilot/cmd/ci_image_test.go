@@ -408,3 +408,89 @@ func TestCIImageReleaseTagTriggerCheckCatchesDrift(t *testing.T) {
 		})
 	}
 }
+
+// checkCIWorkflowConcurrency reports why ci.yml's workflow-level concurrency
+// can drop or serialise runs of events other than pull_request, or "" when it
+// cannot. A group that falls back to github.ref puts every push to main into
+// one group: runs queue behind each other, and the single pending one is
+// cancelled when a newer run queues, so a main commit ends up with no CI result
+// and no :sha- image. That contradicts the promote job's queue: max, which
+// exists so no waiting main run is cancelled.
+func checkCIWorkflowConcurrency(ciYAML string) string {
+	var wf struct {
+		Concurrency any
+	}
+	if err := yaml.Unmarshal([]byte(ciYAML), &wf); err != nil {
+		return "parse ci.yml: " + err.Error()
+	}
+	var group, cancel string
+	switch c := wf.Concurrency.(type) {
+	case nil:
+		return ""
+	case string:
+		group = c
+	case map[string]any:
+		group, _ = c["group"].(string)
+		cancel = strings.TrimSpace(fmt.Sprint(c["cancel-in-progress"]))
+	default:
+		return fmt.Sprintf("workflow concurrency is a %T, want a string or a mapping", c)
+	}
+	if strings.Contains(group, "github.ref") {
+		return "workflow concurrency group " + strconv.Quote(group) +
+			" falls back to github.ref, which is shared by every push to main; fall back to github.run_id"
+	}
+	if !strings.Contains(group, "github.run_id") {
+		return "workflow concurrency group " + strconv.Quote(group) +
+			" is not unique per run outside pull_request events (want a fallback to github.run_id)"
+	}
+	if cancel == "true" || (cancel != "false" && !strings.Contains(cancel, "github.event_name == 'pull_request'")) {
+		return "workflow concurrency cancel-in-progress " + strconv.Quote(cancel) +
+			" can cancel runs of events other than pull_request (want false or a pull_request-only condition)"
+	}
+	return ""
+}
+
+func TestCIWorkflowConcurrencyIsPerRunOutsidePullRequests(t *testing.T) {
+	if msg := checkCIWorkflowConcurrency(readCIYAML(t)); msg != "" {
+		t.Fatal(msg)
+	}
+}
+
+func TestCIWorkflowConcurrencyCheckCatchesDrift(t *testing.T) {
+	const perRun = "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}"
+	const cancelPR = "${{ github.event_name == 'pull_request' }}"
+	wf := func(group, cancel string) string {
+		return "name: CI\nconcurrency:\n  group: " + group + "\n  cancel-in-progress: " + cancel + "\njobs: {}\n"
+	}
+	cases := []struct{ name, ci, want string }{
+		{"per run, cancel only PRs", wf(perRun, cancelPR), ""},
+		{"no workflow concurrency", "name: CI\njobs: {}\n", ""},
+		// The text this PR's first version shipped.
+		{"fallback to github.ref", wf("ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}", cancelPR), "falls back to github.ref"},
+		{"ref only", wf("ci-${{ github.workflow }}-${{ github.ref }}", cancelPR), "falls back to github.ref"},
+		{"constant group", wf("ci", cancelPR), "not unique per run"},
+		{"cancel everything", wf(perRun, "true"), "can cancel runs of events other than pull_request"},
+		{"cancel on another condition", wf(perRun, "${{ github.ref != 'refs/heads/main' }}"), "can cancel runs of events other than pull_request"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkCIWorkflowConcurrency(tc.ci)
+			if tc.want == "" && got != "" {
+				t.Fatalf("want no error, got %q", got)
+			}
+			if tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Fatalf("want error containing %q, got %q", tc.want, got)
+			}
+		})
+	}
+	// Rewrite the real ci.yml back to the group the PR first shipped: the check
+	// must reject it, so it reads the file it guards and not only the literals above.
+	ci := readCIYAML(t)
+	broken := strings.Replace(ci, "format('pr-{0}', github.event.pull_request.number) || github.run_id", "github.event.pull_request.number || github.ref", 1)
+	if broken == ci {
+		t.Fatal("ci.yml no longer carries the per-run concurrency group the drift case rewrites")
+	}
+	if got := checkCIWorkflowConcurrency(broken); !strings.Contains(got, "falls back to github.ref") {
+		t.Fatalf("old github.ref group in ci.yml accepted: %q", got)
+	}
+}
