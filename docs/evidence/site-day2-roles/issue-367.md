@@ -1,11 +1,12 @@
-# Site-wide deploy lists the host roles site.yml does not run — issue #367 (2026-11-20)
+# Site-wide deploy lists the host roles site.yml does not run — issue #367 (2026-11-30)
 
 ## Tested revision
 
 | Item | Value |
 |---|---|
-| Candidate | **commit `3607792f6f2d`, tree `1816608331ad42bd63e5c8621336b753186bbdab`**. It is the #367 change (`2f714811`, `0534a893`) merged with `main` `f9cbd198cc31`. |
-| Base | `main` `f9cbd198cc31`, the commit merged into the candidate (its second parent). |
+| Candidate | **commit `acac5505a190`, tree `ed4a3f4ffa4c94b1ceff7fcfda3c01a51d6e4186`**. It is the #367 change (`2f714811`, `0534a893`) merged with `main` `2ee0c8f2f435`. |
+| Base | `main` `2ee0c8f2f435`, the commit merged into the candidate (its second parent). |
+| Earlier candidate | `3607792f` (base `main` `f9cbd198`) gave the same results in every row below on two fresh VMs of the same topology. The merge of `2ee0c8f2` brought in compiled Go that the deploy path does not use, so the run was repeated for this candidate. The earlier record is in this file's Git history. |
 | Checkout | The candidate and the base were each exported with `git archive` into a scratch directory outside the repository. `pilot` was built inside each copy, and every command ran from the copy it was built in, so each binary read its own `playbooks/site.yml` and `contracts/`. |
 | Target | Two disposable libvirt VMs from the Ubuntu 24.04 golden image (2 vCPU, 2048 MiB), created by `pilot vm-target topology up --fresh` immediately before the runs. The topology was a per-run file with `services: none`: <br>• `i367-a` in groups `ntp` and `pilot-access-target-policy` <br>• `i367-b` in groups `ntp` and `agent-controller` |
 | Inventory | Rendered by `pilot vm-target topology inventory`. `ansible-inventory --graph` gave `ntp: i367-a, i367-b`, `pilot-access-target-policy: i367-a`, `agent-controller: i367-b`. |
@@ -43,7 +44,8 @@ In all four rows the full `ansible-playbook --check --diff playbooks/site.yml �
   - `components: ntp`, `hosts: i367-a,i367-b`;
   - `metadata.site_roles_not_run` = `["i367-a:pilot-access-target-policy:pilot-access-target-policy", "i367-b:agent-controller:agent-controller"]`;
   - no `site_roles_not_run_error`.
-- `pilot runs affected --component pilot-access-target-policy` and `--component agent-controller` returned no run; `--component ntp` returned both `--force` runs, plus the earlier cancelled `--preview-only` runs.
+- `pilot runs affected --component pilot-access-target-policy` and `--component agent-controller` returned no run; `--component ntp` returned both `--force` runs, plus the four earlier cancelled `--preview-only` runs.
+- `runs show` and `runs affected` were captured in full for both runs, without truncation. The base `--data-dir` holds only its four cancelled preview runs.
 
 ## Failure paths and arms
 
