@@ -268,6 +268,10 @@ class PlanCoverageTests(unittest.TestCase):
         self.assertEqual(("PLANNED", []), (result["status"], result["uncovered_readers"]))
         self.assertEqual([walker], result["reader_scan"]["possible_walkers"])
         self.assertEqual([X], result["packages"])
+        # and a match that is not a definite one never counts, wherever the scan put it
+        advice = self.reader(CMD, ["TestWalks"], match="possible_walker")
+        self.assertEqual("PLANNED", planner.plan(["internal/x/y.go"], self.PACKAGES, {CMD: "^TestOther$"}, None,
+                                                  self.scan(advice))["status"])
 
     def test_a_narrowed_small_package_must_run_its_readers_too(self):
         scan = self.scan(self.reader("small", ["TestReads"]))
@@ -323,6 +327,10 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         r.branch_from_main("pr")
         return r, base
 
+    def scan_of(self, result):
+        self.assertIn("reader_scan", result, "the plan prints no reader_scan")
+        return result["reader_scan"]
+
     def run_plan(self, r, base, *extra):
         out = io.StringIO()
         with patch.object(sys, "argv", ["local_test_plan.py", "--repo", str(r.path), "--base", base, *extra]), \
@@ -339,7 +347,7 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         r, base = self.repo()
         self.change(r, "internal/x/y.go", "internal/x/comp.go", "internal/x/unique_name.go", "internal/x/dup.go")
         code, result = self.run_plan(r, base, "--regression", f"{CMD}=.")
-        found = {(x["path"], x["file"]): x for x in result["reader_scan"]["readers"]}
+        found = {(x["path"], x["file"]): x for x in self.scan_of(result)["readers"]}
         self.assertEqual({("internal/x/y.go", "cmd/pilot/cmd/table_test.go"), ("internal/x/y.go", "internal/x/ext_test.go"),
                           ("internal/x/comp.go", "cmd/pilot/cmd/precise_test.go"),
                           ("internal/x/unique_name.go", "cmd/pilot/cmd/precise_test.go")}, set(found))
@@ -354,7 +362,7 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         unique = found[("internal/x/unique_name.go", "cmd/pilot/cmd/precise_test.go")]
         self.assertEqual((["TestMentionsBasename"], "basename"), (unique["tests"], unique["match"]))
         # dup.go has a namesake in internal/z: a basename mention proves nothing; the comment line is not a read
-        self.assertIn("internal/x/dup.go", result["reader_scan"]["unmatched"])
+        self.assertIn("internal/x/dup.go", self.scan_of(result)["unmatched"])
 
     def test_a_large_package_regex_that_misses_a_reader_is_needs_selection_naming_it(self):
         r, base = self.repo()
@@ -371,7 +379,7 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         self.change(r, "internal/x/y.go", "internal/x/comp.go", "internal/x/unique_name.go")
         code, result = self.run_plan(r, base, "--regression",
                                      f"{CMD}=^(TestPrecise|TestMentionsBasename|TestTableOne|TestTableTwo)$")
-        self.assertEqual((0, "PLANNED", []), (code, result["status"], result["uncovered_readers"]))
+        self.assertEqual((0, "PLANNED", []), (code, result["status"], result.get("uncovered_readers")))
         self.assertIn(X, result["packages"])           # the external test of internal/x is in its own package's run
         self.assertTrue(any(c[-1] == CMD and "-run" in c for c in result["commands"]))
 
@@ -379,7 +387,7 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         r, base = self.repo()
         self.change(r, "internal/x/y.go")
         code, result = self.run_plan(r, base, "--regression", f"{CMD}=^(TestTableOne|TestTableTwo)$")
-        scan = result["reader_scan"]
+        scan = self.scan_of(result)
         self.assertEqual((0, "PLANNED"), (code, result["status"]))
         self.assertFalse(scan["complete"])
         self.assertTrue(any("Glob" in limit and "not seen" in limit for limit in scan["limits"]))
@@ -393,7 +401,7 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         r, base = self.repo()
         self.change(r, "internal/x/dup.go")
         code, result = self.run_plan(r, base)
-        scan = result["reader_scan"]
+        scan = self.scan_of(result)
         self.assertEqual((0, False, ["internal/x/dup.go"], []), (code, scan["complete"], scan["unmatched"], scan["readers"]))
         self.assertGreaterEqual(len(scan["limits"]), 5)
         self.assertTrue(any("CI" in limit for limit in scan["limits"]))
@@ -404,14 +412,14 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         r.git("rm", "-q", "internal/x/y.go")
         r.commit("delete y.go")
         code, result = self.run_plan(r, base, "--regression", f"{CMD}=.")
-        self.assertIn("internal/x/y.go", {x["path"] for x in result["reader_scan"]["readers"]})
+        self.assertIn("internal/x/y.go", {x["path"] for x in self.scan_of(result)["readers"]})
 
     def test_a_changed_testdata_file_selects_the_package_that_owns_it(self):
         r, base = self.repo()
         self.change(r, "internal/x/testdata/golden.txt")
         code, result = self.run_plan(r, base)
         self.assertEqual([X], result["packages"])
-        self.assertEqual([X], result["reader_packages"])
+        self.assertEqual([X], result.get("reader_packages"))
         self.assertIn(["go", "test", "-count=1", "-timeout", "10m", X], result["commands"])
 
     def test_live_base_lists_the_readers_the_branch_does_not_have_yet(self):
@@ -425,10 +433,10 @@ class ReaderScanEntryPointTests(unittest.TestCase):
         r.git("switch", "-q", "pr")
         flags = ("--regression", f"{CMD}=^(TestTableOne|TestTableTwo)$")
         _, plain = self.run_plan(r, base, *flags)
-        self.assertNotIn("base_readers_not_in_head", plain["reader_scan"])
-        self.assertNotIn("cmd/pilot/cmd/lint_test.go", [x["file"] for x in plain["reader_scan"]["readers"]])
+        self.assertNotIn("base_readers_not_in_head", self.scan_of(plain))
+        self.assertNotIn("cmd/pilot/cmd/lint_test.go", [x["file"] for x in self.scan_of(plain)["readers"]])
         code, result = self.run_plan(r, base, *flags, "--live-base", "main")
-        scan = result["reader_scan"]
+        scan = self.scan_of(result)
         self.assertEqual(plain["status"], result["status"])        # advice about a base HEAD does not contain: it never decides
         self.assertEqual(r.out("rev-parse", "main"), scan["live_base_sha"])
         later = {(x["file"], t, x["file_in_head"]) for x in scan["base_readers_not_in_head"] for t in x["tests"]}
