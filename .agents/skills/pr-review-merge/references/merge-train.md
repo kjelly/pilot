@@ -54,6 +54,10 @@ Notes on the table:
 - The reviewed Base must be on the live base branch: the PR's Base, or an ancestor of the live tip.
 - Target evidence imports from the base HEAD actually contains (the merge base of HEAD and the live
   tip), and the manifest is read at the live tip. See `.agents/skills/_shared/target-evidence-reuse.md`.
+  A reviewed `target_reuse` names the HEAD it was reviewed at: it survives the train's integration
+  commit when every change since is evidence-only or a pure import of declared non-execution files
+  the recorded closure cannot reach (chained reuse; kjelly/pilot#348 B), and `train_import_invalidates_record`
+  predicts the same verdict before the queue.
 
 ## Queue
 
