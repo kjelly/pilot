@@ -288,6 +288,12 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
 - 連線在 `up` 中途斷掉：指令回報 `the result is unknown: run pilot vm-target list --remote lab`，
   但遠端 worker 不會因此停下（`ssh -T` 沒有 tty，sshd 不會送 SIGHUP），`up` 會在遠端自己做完；
   `list` 看得到它，`down` 會等它（同一個 domain lock）再拆掉。
+- Ctrl-C（或 SIGTERM、SIGHUP）：pilot 先終止進行中請求的 ssh，印出復原指令，再以同一個信號結束
+  （結束碼 130／143／129，與本機 Ctrl-C 相同）；不做任何清理（不 rollback、不拆 `--ephemeral` 的 target）。
+  被中斷的 `up` 保留本機 session，並印出 `pilot vm-target down --remote <id> --name <name>`（同時移除
+  遠端 target 與 session）；其他寫入類操作指引 `pilot vm-target list --remote <id>` 確認結果。
+  遠端 worker 與 `exec` 的 guest 指令**不保證**停止（與上一點相同的原因），可能繼續跑到結束。
+  啟動時就被忽略的信號（`nohup` 的 SIGHUP）維持被忽略。
 - 一個 target 只能從建立它的 controller data dir 操作（金鑰在那裡）；換 data dir 會被拒絕。
 - topology：所有 node 共用一個 remote backend，同時進行的請求不超過 `max_parallel`；`--fresh`、`--ephemeral` 只看自己前綴的 target；套用失敗時每台 rollback 後重新 wire。
 - 已知小缺陷：`topology up --remote` 結尾印的 inventory 提示少了 `--remote <id>`，請自行加上。
