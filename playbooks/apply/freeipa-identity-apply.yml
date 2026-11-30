@@ -848,6 +848,11 @@
           example -e @.vault/main.yaml), or retain the legacy roster field.
       tags: [always]
 
+    # With pilot_identity_hbac_engine=go the roster's HBAC rules, services and lockdown are
+    # not in ipa_hbac_rules (Go's stage writes them), so a roster that is only HBAC (an
+    # admin break-glass rule and disable_allow_all) would look empty here although the run
+    # has work. Its own hbac section counts then, the way ipa_hbac_rules counts it in an
+    # Ansible-engine run. The Ansible engine's run reads the lists as before.
     - name: "Gate: roster supplies at least one data list (catches the wrong -e file)"
       ansible.builtin.assert:
         that:
@@ -857,9 +862,14 @@
             or (ipa_hbac_rules | length > 0)
             or (ipa_sudo_rules | length > 0)
             or (pilot_compiled_auth_policy_hosts | default([]) | length > 0)
+            or ((pilot_identity_hbac_engine | default('ansible')) == 'go'
+                and (((freeipa_roster.hbac | default({}, true)).get('rules', []) | default([], true) | length > 0)
+                     or ((freeipa_roster.hbac | default({}, true)).get('services', []) | default([], true) | length > 0)
+                     or ((freeipa_roster.hbac | default({}, true)).get('disable_allow_all', false) | bool)))
         fail_msg: >-
           ipa_users/ipa_groups/ipa_hostgroups/ipa_hbac_rules/ipa_sudo_rules/
-          pilot_compiled_auth_policy_hosts are all empty, so this apply
+          pilot_compiled_auth_policy_hosts (and, with pilot_identity_hbac_engine=go,
+          the roster's hbac.rules/hbac.services/hbac.disable_allow_all) are all empty, so this apply
           would do nothing but still report success (every loop below
           simply skips). This is virtually always a sign the wrong -e file
           was passed — e.g. a group_vars file that only sets
