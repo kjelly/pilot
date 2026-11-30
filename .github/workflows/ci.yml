@@ -16,8 +16,13 @@ permissions:
   contents: read
   actions: read
 
+# Pull requests share a group per PR number so a new push cancels the superseded
+# run. Every other event gets a group of its own (github.run_id): a push to main
+# must never queue behind, or cancel, another main run, because each main commit
+# needs its CI result and its :sha- image (the promote job's `queue: max` is the
+# one place main runs are deliberately serialised; TestCIWorkflowConcurrencyIsPerRunOutsidePullRequests).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -231,16 +236,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Cache Ansible toolchain and pip
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.ansible/collections
-          key: ansible-py312-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'images/Dockerfile.pilot-cli') }}
-          restore-keys: |
-            ansible-py312-${{ runner.os }}-
-
       - name: Install ansible toolchain
         run: |
           python3 -m pip install "ansible-core==2.19.*" ansible-lint pyyaml requests
@@ -264,15 +259,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Cache Ansible toolchain and pip
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.ansible/collections
-          key: ansible-py312-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'images/Dockerfile.pilot-cli') }}
-          restore-keys: |
-            ansible-py312-${{ runner.os }}-
       - name: Install ansible toolchain
         run: |
           python3 -m pip install "ansible-core==2.19.*" ansible-lint pyyaml requests
@@ -396,7 +382,7 @@ jobs:
       - name: Set up Python (for the pinned Ansible)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install Ansible toolchain and PyYAML (pinned like the delivery image)
         run: |
