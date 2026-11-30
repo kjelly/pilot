@@ -27,6 +27,25 @@ import (
 //
 // The roster is the Phase 2 base roster (applyDriver.baseRoster): users with the oracle key, the hostgroup of the
 // client, a rule that grants them ssh to it, a break-glass rule of admin, and the lockdown of allow_all.
+//
+// The arms (PILOT_IDENTITY_ENGINE_LIVE_ARMS selects by prefix of the name: "H12,H13" runs those two and A1; "H1" is a prefix
+// of H10 to H13 too, so it selects them as well):
+//
+//	A1   the baseline (always)
+//	H0   Ansible converged first: the Go plan has nothing to write
+//	H1   from nothing: hostgroup and rule in one run, lockdown, Ansible agrees
+//	H2   the client's login follows the rule: removed, disabled, enabled, deleted
+//	H3   removals, category both ways, unlisted rule kept, case, absent that never was
+//	H4   drift is repaired, the second run writes nothing
+//	H5   lockdown of an allow_all that is enabled again
+//	H6   each blocked plan: exit 3, no write (including name_collision_with_grant, exact and upper-case prefix)
+//	H7   lockdown rollback
+//	H8   the playbook's first run fails: the HBAC stage does not run
+//	H9   the second playbook run fails: exit 1, the obligation owed
+//	H10  a rule names a user the roster deletes: the member fails, the settlement runs
+//	H11  the playbook's own gates: the engine and settle variables, and the roster-style extra vars of go mode (F4)
+//	H12  a rule the roster declares disabled is disabled before anything is added to it, in a run that then fails (F1)
+//	H13  a roster that is only HBAC (F6): the full run, then nothing to write
 func TestLiveHBACDriver(t *testing.T) {
 	base := os.Getenv("PILOT_IDENTITY_ENGINE_LIVE_HBAC")
 	if base == "" {
@@ -308,31 +327,96 @@ func (a *armCtx) waitLogin(user string, want bool, within time.Duration) (time.D
 
 // ---- what the server logged ----
 
-var hbacWriteMethod = regexp.MustCompile(`\b(hbacsvc_add|hbacrule_add|hbacrule_mod|hbacrule_del|hbacrule_add_host|hbacrule_remove_host|hbacrule_add_user|hbacrule_remove_user|hbacrule_add_service|hbacrule_remove_service|hbacrule_enable|hbacrule_disable)(?:/\d+)?\(`)
+// hbacWriteCall is one HBAC write command of the server's log: its method and the object it names (the rule, or the
+// service of hbacsvc_add), as the first argument of the logged call spells it.
+type hbacWriteCall struct{ Method, Object string }
+
+// hbacWriteMethod finds an HBAC write in a log line and takes the first positional argument: `hbacrule_add_host('p3a-login', ...`
+// and, for a delete, `hbacrule_del(('p3a-gone',), ...` (testdata/server-log-hbac-commands.txt).
+var hbacWriteMethod = regexp.MustCompile(`\b(hbacsvc_add|hbacrule_add|hbacrule_mod|hbacrule_del|hbacrule_add_host|hbacrule_remove_host|hbacrule_add_user|hbacrule_remove_user|hbacrule_add_service|hbacrule_remove_service|hbacrule_enable|hbacrule_disable)(?:/\d+)?\(\(?(?:'([^']*)')?`)
 
 // hbacWritesSince is the HBAC write commands the server logged since offset, in order, by method. A batched write
 // is logged as "batch: <method>(...)" and again as "batch(<method>(...))" for the session; the first counts.
 func (a *armCtx) hbacWritesSince(offset int64) []string {
+	return methodsOf(a.hbacWriteCallsSince(offset))
+}
+
+// hbacWriteCallsSince is hbacWritesSince with the object each write names.
+func (a *armCtx) hbacWriteCallsSince(offset int64) []hbacWriteCall {
 	out, err := sshRun(a.lv.srv, fmt.Sprintf("tail -c +%d %s", offset+1, serverLog))
 	if err != nil {
 		a.fail("read the server log: %v", err)
 		return nil
 	}
-	return countHBACWrites(out)
+	return parseHBACWrites(out)
 }
 
 // countHBACWrites is the HBAC write methods of server log text, in order.
-func countHBACWrites(log string) []string {
+func countHBACWrites(log string) []string { return methodsOf(parseHBACWrites(log)) }
+
+func methodsOf(calls []hbacWriteCall) []string {
 	var methods []string
+	for _, c := range calls {
+		methods = append(methods, c.Method)
+	}
+	return methods
+}
+
+// parseHBACWrites is the HBAC write commands of server log text, in order, each with the object it names.
+func parseHBACWrites(log string) []hbacWriteCall {
+	var calls []hbacWriteCall
 	for _, line := range strings.Split(log, "\n") {
 		if strings.Contains(line, "batch(") {
 			continue
 		}
 		if m := hbacWriteMethod.FindStringSubmatch(line); m != nil {
-			methods = append(methods, m[1])
+			calls = append(calls, hbacWriteCall{Method: m[1], Object: m[2]})
 		}
 	}
-	return methods
+	return calls
+}
+
+// ruleWrites is the methods the log shows for one rule, in order (the name compares without case, as FreeIPA's does).
+func ruleWrites(calls []hbacWriteCall, rule string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.EqualFold(c.Object, rule) {
+			out = append(out, c.Method)
+		}
+	}
+	return out
+}
+
+// disabledBeforeAnyAdd says whether the log shows the rule disabled before any command that adds a member or a
+// service to it (F1: a rule the roster declares disabled is narrowed before anything widens it). It is false when
+// the rule was never disabled, and the reason says which.
+func disabledBeforeAnyAdd(calls []hbacWriteCall, rule string) (bool, string) {
+	writes := ruleWrites(calls, rule)
+	disabled := slices.Index(writes, "hbacrule_disable")
+	if disabled < 0 {
+		return false, fmt.Sprintf("the log has no hbacrule_disable of %s: %v", rule, writes)
+	}
+	for i, m := range writes {
+		if strings.HasPrefix(m, "hbacrule_add_") && i < disabled {
+			return false, fmt.Sprintf("%s came before the disable of %s: %v", m, rule, writes)
+		}
+	}
+	return true, ""
+}
+
+// enabledAfterEveryAdd is the other half of the order: the rule's enable comes after every add to it.
+func enabledAfterEveryAdd(calls []hbacWriteCall, rule string) (bool, string) {
+	writes := ruleWrites(calls, rule)
+	enabled := slices.Index(writes, "hbacrule_enable")
+	if enabled < 0 {
+		return false, fmt.Sprintf("the log has no hbacrule_enable of %s: %v", rule, writes)
+	}
+	for i, m := range writes {
+		if strings.HasPrefix(m, "hbacrule_add_") && i > enabled {
+			return false, fmt.Sprintf("%s came after the enable of %s: %v", m, rule, writes)
+		}
+	}
+	return true, ""
 }
 
 // hRun is a mixed run with the HBAC writes the server logged during it.
@@ -496,6 +580,8 @@ func (d *applyDriver) runHBAC() {
 	d.runH9()
 	d.runH10()
 	d.runH11()
+	d.runH12()
+	d.runH13()
 }
 
 // H0: Ansible converged first, and the Go stage finds nothing to do (spec §8.2, "反向"); what the full run costs
@@ -808,6 +894,48 @@ func (d *applyDriver) runH6() {
 			a.ok(len(a.hbacWritesSince(logAt)) == 0, "%s: the server logged an HBAC write during the preview", c.name)
 			a.fact(c.name, map[string]any{"exit": pr.ExitCode, "blocked": reasons})
 		}
+		// The grant name-space: a roster rule named in the grants' prefix is blocked whatever its state and spelling, and the
+		// rule of that name that is on the server is not touched (the playbook owns it).
+		for _, c := range []struct {
+			name, live, rule, state string
+		}{
+			{"a rule in the grant prefix, marked absent, that exists on the server", "pilot-grant-login-p26x", "pilot-grant-login-p26x", "absent"},
+			{"a rule in the grant prefix in upper case, present, that exists on the server", "pilot-grant-login-p26y", "PILOT-GRANT-LOGIN-P26Y", "present"},
+		} {
+			if !a.fresh() {
+				return
+			}
+			if out, err := a.lv.ipaCLI("ipa hbacrule-add " + c.live + " >/dev/null"); err != nil {
+				a.fail("%s: the live set-up: %v\n%s", c.name, err, tail(out, 400))
+				continue
+			}
+			before, ok := a.liveHBAC()
+			if !ok {
+				continue
+			}
+			roster := d.hbacBase()
+			addRule(roster, map[string]any{"name": c.rule, "state": c.state, "subjects": map[string]any{"users": []string{"p26-ann"}}, "targets": map[string]any{"hostgroups": []string{"p26-targets"}}, "services": []string{"sshd"}})
+			ws := a.lv.copyWorkspace(roster, "", nil)
+			logAt, _ := serverLogSize(a.lv.srv)
+			pr, doc, planned := a.previewFull(ws)
+			if !a.ok(pr.ExitCode == 3 && planned && doc.HBAC != nil, "%s: the preview exited %d (want 3), plan %v\n%s", c.name, pr.ExitCode, planned, tail(pr.Out, 1000)) {
+				continue
+			}
+			var reasons []string
+			for _, b := range doc.HBAC.Blocked {
+				reasons = append(reasons, b.Reason)
+			}
+			a.ok(slices.Contains(reasons, BlockedNameCollisionGrant), "%s: the plan blocks %v, want %s", c.name, reasons, BlockedNameCollisionGrant)
+			a.ok(len(a.hbacWritesSince(logAt)) == 0, "%s: the server logged an HBAC write during the preview", c.name)
+			// The same roster in an apply: exit 3, no playbook, no write, and the rule on the server as it was.
+			h := a.mixedH(ws)
+			a.ok(h.ExitCode == 3 && len(h.HBACWrites) == 0 && h.WriteN == 0, "%s: the apply exited %d with HBAC writes %v and users/groups writes %v\n%s", c.name, h.ExitCode, h.HBACWrites, h.Writes, tail(h.Out, 800))
+			a.ok(!strings.Contains(h.Out, "▶ 套用：ansible-playbook playbooks/apply/freeipa-identity-apply.yml"), "%s: the identity playbook was started although the plan is blocked", c.name)
+			if after, ok := a.liveHBAC(); ok {
+				a.ok(fmt.Sprint(after[c.live]) == fmt.Sprint(before[c.live]) && len(after) == len(before), "%s: the rule of the grant name-space is %+v on the server after the run, it was %+v", c.name, after[c.live], before[c.live])
+			}
+			a.fact(c.name, map[string]any{"preview_exit": pr.ExitCode, "blocked": reasons, "apply_exit": h.ExitCode})
+		}
 		// The same plan in an apply: exit 3, before the playbook, and nothing written.
 		if !a.fresh() {
 			return
@@ -938,8 +1066,11 @@ func (d *applyDriver) runH9() {
 		a.fact("output_tail", tail(h.Out, 2500))
 		a.ok(h.HasDoc && h.Doc.HBAC != nil && h.Doc.HBAC.Ran && h.Doc.HBAC.Result != nil, "the stage did not run before the settlement")
 		a.ok(slices.Contains(h.HBACWrites, "hbacrule_disable"), "the stage's disable was not logged: %v", h.HBACWrites)
-		a.ok(h.ExitCode != 0, "the run exited 0 although the settlement could not reach the client:\n%s", tail(h.Out, 1500))
+		// The second playbook run failing is a failed apply (spec 2026-11-19 phase 3a §7.3): exit 1, not the 4 of a settlement that
+		// ran and did not acknowledge, and the obligation stays owed.
+		a.ok(h.ExitCode == 1, "the run exited %d, want 1: the settlement could not reach the client:\n%s", h.ExitCode, tail(h.Out, 1500))
 		if h.HasDoc {
+			a.ok(h.Doc.Authorization.Owed, "the obligation is not owed after a settlement that did not happen: %+v", h.Doc.Authorization)
 			a.fact("authorization", h.Doc.Authorization)
 			a.fact("verdict", h.Doc.Verdict+" "+h.Doc.Outcome+" at "+h.Doc.FailedStep)
 		}
@@ -1007,8 +1138,158 @@ func (d *applyDriver) runH11() {
 			a.ok(code != 0 && strings.Contains(out, "pilot_identity_hbac_engine must be ansible"), "%s: exit %d, the gate did not refuse it:\n%s", c.name, code, tail(out, 800))
 			a.fact(c.name, code)
 		}
+		goVars := []string{"-e", "pilot_identity_users_groups_engine=go", "-e", "pilot_identity_hbac_engine=go", "-e", "pilot_identity_auth_cache_output=" + obs}
+		// F4: in go mode the roster's HBAC is the Go stage's, and an -e value for one of the lists the switch empties would outrank
+		// that switch (an extra var outranks set_fact): the gate refuses it before the play's first task, and names the variable.
+		rosterStyle := []struct {
+			name, variable string
+			extra          []string
+		}{
+			{"the lockdown given as an -e value", "ipa_hbac_disable_allow_all", []string{"-e", "ipa_hbac_disable_allow_all=true"}},
+			{"a roster-style rule given as an -e value", "ipa_hbac_rules", []string{"-e", `{"ipa_hbac_rules":[{"name":"p26-extra","users":["admin"],"services":["sshd"],"hostcat":"all","enabled":true}]}`}},
+		}
+		for _, c := range rosterStyle {
+			code, out := try(append(append([]string{}, goVars...), c.extra...)...)
+			a.ok(code != 0 && strings.Contains(out, "belongs to the Go stage") && strings.Contains(out, c.variable), "%s: exit %d, the gate did not refuse it by name:\n%s", c.name, code, tail(out, 800))
+			a.ok(!strings.Contains(out, "TASK [Kinit admin]"), "%s: the play went on to its tasks after the gate:\n%s", c.name, tail(out, 800))
+			a.fact(c.name, code)
+			// The same -e value in a run that is not in go mode is the operator's business, as before.
+			plain, plainOut := try(c.extra...)
+			a.ok(!strings.Contains(plainOut, "belongs to the Go stage"), "%s: the go-mode gate refused a run that is not in go mode (exit %d)", c.name, plain)
+		}
 		code, out := try("-e", "pilot_identity_users_groups_engine=go", "-e", "pilot_identity_hbac_engine=go", "-e", "pilot_identity_cache_settle=defer", "-e", "pilot_identity_auth_cache_output="+obs)
 		a.ok(code == 0, "the right combination exited %d:\n%s", code, tail(out, 1000))
 		a.fact("the right combination", code)
+	})
+}
+
+// H12 is the live arm of F1 (spec 2026-11-19 phase 3a §4.3, §5.2): a rule the roster declares `enabled: false` is disabled in
+// stage H3, before any member or service is added to it (H5), so a run that fails between them leaves it narrowed. The roster
+// adds p26-off (disabled; members p26-ann and p26-dan; service ftp, which only allow_all and this rule could grant) and deletes
+// p26-dan in the same run, so the Go users phase removes him first and the stage's own member_user.add of him fails after the
+// rule exists (the situation of H10). Read from the server: the rule is disabled, hbactest refuses ann for ftp, and the
+// server's log shows the rule's hbacrule_disable earlier than any hbacrule_add_* for it. Then the same roster without dan
+// converges and stays disabled, a second run writes nothing, and enabling the rule is the last write of the run that
+// also adds a member.
+func (d *applyDriver) runH12() {
+	d.arm("H12 a rule declared disabled is disabled before anything is added to it, in a run that fails after it", func(a *armCtx) {
+		if !a.fresh() {
+			return
+		}
+		a.ok(!a.allowAllEnabled(), "allow_all is enabled in the baseline: ftp would be granted by it, and the oracle shows nothing")
+		a.ok(a.hbactest("p26-ann", "sshd"), "p26-ann is not granted sshd by the baseline's rules: the denial below would mean nothing")
+		roster := d.hbacBase()
+		addRule(roster, map[string]any{"name": "p26-off", "enabled": false, "subjects": map[string]any{"users": []string{"p26-ann", "p26-dan"}},
+			"targets": map[string]any{"hostgroups": []string{"p26-targets"}}, "services": []string{"ftp"}})
+		find(roster, "users", "p26-dan")["state"] = "absent"
+		// The users and groups plan refuses a group that lists a user the roster deletes: dan leaves the group in the same roster.
+		setMembers(roster, "team-p26", "p26-ann", "p26-ben", "p26-cat")
+		ruleOf(roster, "p26-ssh")["subjects"].(map[string]any)["users"] = withoutName(rosterStrs(subjectsOf(ruleOf(roster, "p26-ssh"))["users"]), "p26-dan")
+		ws := a.lv.copyWorkspace(roster, "", nil)
+		logAt, _ := serverLogSize(a.lv.srv)
+		h := a.mixedH(ws)
+		calls := a.hbacWriteCallsSince(logAt)
+		a.ok(h.ExitCode == 1, "the run exited %d (want 1: the stage failed after the rule was made)\n%s", h.ExitCode, tail(h.Out, 1500))
+		if a.ok(h.HasDoc && h.Doc.HBAC != nil && h.Doc.HBAC.Ran && h.Doc.HBAC.Result != nil, "the result file has no HBAC stage that ran: %+v", h.Doc.HBAC) {
+			bad := failedHBACOps(h.Doc.HBAC.Result)
+			a.ok(len(bad) > 0, "no operation of the stage failed: the run did not stop after the rule was made")
+			a.fact("failed_operations", bad)
+			a.ok(h.Doc.Playbook != nil && h.Doc.Playbook.Ran, "the playbook did not run: %+v", h.Doc.Playbook)
+		}
+		a.ok(strings.Contains(h.Out, "第 2 次：--tags client-cache"), "the second playbook run did not start after the stage failed")
+		// The server's own words.
+		live, ok := a.liveHBAC()
+		if ok {
+			rule, made := live["p26-off"]
+			a.ok(made, "the rule p26-off is not on the server: the run did not reach the stage's creation")
+			a.ok(made && !rule.Enabled, "p26-off is enabled on the server after the failed run: %+v", rule)
+			a.fact("p26-off", rule)
+		}
+		a.ok(!a.hbactest("p26-ann", "ftp"), "p26-ann is granted ftp after the failed run: the rule was enabled with its members and its service (F1)")
+		a.ok(a.hbactest("p26-ann", "sshd"), "p26-ann lost sshd: the oracle denies everything")
+		ordered, why := disabledBeforeAnyAdd(calls, "p26-off")
+		a.ok(ordered, "%s", why)
+		a.fact("p26-off_writes", ruleWrites(calls, "p26-off"))
+
+		// The same roster without the deleted user converges; the rule stays disabled; the run after writes nothing.
+		fixed := d.mutate(roster, func(r rosterDoc) {
+			subjectsOf(ruleOf(r, "p26-off"))["users"] = []string{"p26-ann"}
+		})
+		a.lv.setRoster(ws, fixed)
+		h2 := a.mixedH(ws)
+		a.stageOK(h2)
+		a.hbacConverged(fixed, "after the corrected roster")
+		a.ok(!a.hbactest("p26-ann", "ftp"), "p26-ann is granted ftp although p26-off is declared disabled")
+		again := a.mixedH(ws)
+		a.noHBACWork(again, "the run after the corrected roster")
+
+		// Enabling is the last write of its run: the rule gets another member in the same run, then it is enabled.
+		enable := d.mutate(fixed, func(r rosterDoc) {
+			rule := ruleOf(r, "p26-off")
+			rule["enabled"] = true
+			subjectsOf(rule)["users"] = []string{"p26-ann", "p26-eve"}
+		})
+		a.lv.setRoster(ws, enable)
+		h3 := a.mixedH(ws)
+		a.stageOK(h3)
+		a.hbacConverged(enable, "after the rule is enabled")
+		enableCalls := a.hbacWriteCallsSince(h3.LogFrom)
+		okOrder, why := enabledAfterEveryAdd(enableCalls, "p26-off")
+		a.ok(okOrder, "%s", why)
+		a.fact("p26-off_enable_writes", ruleWrites(enableCalls, "p26-off"))
+		a.ok(a.hbactest("p26-ann", "ftp"), "p26-ann is not granted ftp after the rule is enabled")
+	})
+}
+
+// withoutName is list without the entries equal to name.
+func withoutName(list []string, name string) []string {
+	out := []string{}
+	for _, v := range list {
+		if v != name {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// H13 is the live arm of F6: a roster that is only HBAC (the admin break-glass rule and the lockdown, no user, group, host,
+// hostgroup or sudo section) is a real roster to `pilot reconcile --engine golang --scope full`. In go mode the playbook's own
+// list of rules holds only grant rules, which the "at least one data list" gate used to read as an empty roster; the check
+// run failed with the wrong -e file message and the Ansible engine accepted the same roster. It starts from the enrolled
+// snapshot (allow_all enabled, none of the roster's rules there), and reads the server: the rule is made, allow_all is
+// disabled and admin may still log in over sshd; the run after writes nothing, and the Ansible engine agrees.
+func (d *applyDriver) runH13() {
+	d.arm("H13 a roster that is only HBAC: the full run converges, then writes nothing", func(a *armCtx) {
+		if err := a.lv.rollback(a.lv.baseTag); err != nil {
+			a.fail("rollback to the enrolled snapshot: %v", err)
+			return
+		}
+		a.ok(a.allowAllEnabled(), "allow_all is not enabled on the enrolled server")
+		full := d.hbacBase()
+		roster := rosterDoc{
+			"schema_version": full["schema_version"],
+			"freeipa":        full["freeipa"],
+			"hbac": map[string]any{"disable_allow_all": true,
+				"rules": []map[string]any{{"name": "p26-admin", "state": "present", "enabled": true, "subjects": map[string]any{"users": []string{"admin"}, "groups": []string{}},
+					"targets": map[string]any{"hostcat": "all", "hosts": []string{}, "hostgroups": []string{}}, "services": []string{"sshd"}}}},
+		}
+		ws := a.lv.copyWorkspace(roster, "", nil)
+		pr, doc, planned := a.previewFull(ws)
+		if a.ok(pr.ExitCode == 0 && planned && doc.HBAC != nil, "the full preview of an HBAC-only roster: exit %d\n%s", pr.ExitCode, tail(pr.Out, 1000)) {
+			a.ok(!strings.Contains(pr.Out, "wrong -e file"), "the preview says the roster is the wrong -e file:\n%s", tail(pr.Out, 800))
+		}
+		h := a.mixedH(ws)
+		a.stageOK(h)
+		a.ok(!strings.Contains(h.Out, "wrong -e file"), "the run says the roster is the wrong -e file:\n%s", tail(h.Out, 800))
+		a.hasOps(h, "hbac.rule.create p26-admin", "hbac.allow_all.disable allow_all")
+		a.hbacConverged(roster, "after the first run of an HBAC-only roster")
+		a.ok(!a.allowAllEnabled(), "allow_all is still enabled after the lockdown")
+		a.ok(a.hbactest("admin", "sshd"), "admin is not granted sshd after the lockdown (the break-glass rule)")
+		again := a.mixedH(ws)
+		a.noHBACWork(again, "the run after the first run of an HBAC-only roster")
+		a.goPhaseQuiet(again, "the run after the first run of an HBAC-only roster")
+		legacy := a.legacyRun(ws)
+		a.ok(legacy.ExitCode == 0, "the Ansible engine's run of the same roster exited %d:\n%s", legacy.ExitCode, tail(legacy.Out, 1200))
+		a.hbacConverged(roster, "after the Ansible engine ran on the Go state")
 	})
 }

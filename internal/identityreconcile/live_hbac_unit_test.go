@@ -22,6 +22,71 @@ func TestCountHBACWritesCountsEachWriteOnce(t *testing.T) {
 	}
 }
 
+// The object each write names, as the real log spells it: the first argument, and for a delete the one inside the tuple.
+func TestParseHBACWritesNamesTheObjectOfEachWrite(t *testing.T) {
+	want := []hbacWriteCall{
+		{"hbacrule_disable", "allow_all"}, {"hbacrule_remove_host", "p3a-login"}, {"hbacrule_mod", "p3a-login"}, {"hbacrule_add_user", "p3a-login"},
+		{"hbacrule_enable", "p3a-login"}, {"hbacrule_del", "p3a-gone"}, {"hbacrule_mod", "p3a-login"}, {"hbacrule_add_host", "p3a-login"},
+	}
+	if got := parseHBACWrites(mustRead(t, "testdata/server-log-hbac-commands.txt")); !slices.Equal(got, want) {
+		t.Errorf("writes %v, want %v", got, want)
+	}
+	got := parseHBACWrites(mustRead(t, "testdata/server-log-hbac-commands.txt"))
+	if w := ruleWrites(got, "P3A-Login"); !slices.Equal(w, []string{"hbacrule_remove_host", "hbacrule_mod", "hbacrule_add_user", "hbacrule_enable", "hbacrule_mod", "hbacrule_add_host"}) {
+		t.Errorf("the writes of the rule (asked for in another case): %v", w)
+	}
+}
+
+// logLines is the lines of the real log that hold the given text, in the log's order.
+func logLines(t *testing.T, contains ...string) []string {
+	t.Helper()
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(mustRead(t, "testdata/server-log-hbac-commands.txt")), "\n") {
+		for _, c := range contains {
+			if strings.Contains(line, c) {
+				out = append(out, line)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// F1's two orders, on the lines of the real log: they hold when the log is in the order the writer sends, and they fire when the
+// same lines are in the other order. The disable of a rule is the real log's disable line with the rule's name.
+func TestRuleWriteOrderChecksFireBothWays(t *testing.T) {
+	addThenEnable := logLines(t, "batch: hbacrule_add_user('p3a-login'", "batch: hbacrule_enable('p3a-login'")
+	if len(addThenEnable) != 2 {
+		t.Fatalf("fixture lines: %v", addThenEnable)
+	}
+	if ok, why := enabledAfterEveryAdd(parseHBACWrites(strings.Join(addThenEnable, "\n")), "p3a-login"); !ok {
+		t.Errorf("an add then the enable is refused: %s", why)
+	}
+	reversed := []string{addThenEnable[1], addThenEnable[0]}
+	if ok, _ := enabledAfterEveryAdd(parseHBACWrites(strings.Join(reversed, "\n")), "p3a-login"); ok {
+		t.Error("an enable before an add passes")
+	}
+	if ok, why := enabledAfterEveryAdd(parseHBACWrites(addThenEnable[0]), "p3a-login"); ok || !strings.Contains(why, "no hbacrule_enable") {
+		t.Errorf("a rule that is never enabled: %v %q", ok, why)
+	}
+
+	disable := strings.Replace(logLines(t, "hbacrule_disable('allow_all'")[0], "allow_all", "p3a-login", 1)
+	add := addThenEnable[0]
+	if ok, why := disabledBeforeAnyAdd(parseHBACWrites(disable+"\n"+add), "p3a-login"); !ok {
+		t.Errorf("the disable then an add is refused: %s", why)
+	}
+	if ok, why := disabledBeforeAnyAdd(parseHBACWrites(add+"\n"+disable), "p3a-login"); ok || !strings.Contains(why, "came before the disable") {
+		t.Errorf("an add before the disable passes: %v %q", ok, why)
+	}
+	if ok, why := disabledBeforeAnyAdd(parseHBACWrites(add), "p3a-login"); ok || !strings.Contains(why, "no hbacrule_disable") {
+		t.Errorf("a rule that is never disabled: %v %q", ok, why)
+	}
+	// Another rule's disable is not this rule's.
+	if ok, _ := disabledBeforeAnyAdd(parseHBACWrites(logLines(t, "hbacrule_disable('allow_all'")[0]+"\n"+add), "p3a-login"); ok {
+		t.Error("the disable of allow_all counts as the disable of p3a-login")
+	}
+}
+
 // The case that fires: a log of reads only has no write, and the finds and shows are not mistaken for one.
 func TestCountHBACWritesIgnoresReads(t *testing.T) {
 	var reads []string
@@ -95,5 +160,31 @@ func TestExpectedRulesAgainstTheServersRules(t *testing.T) {
 	want2, _ := expectedRules(roster)
 	if slices.Equal(want2["p26-admin"].Services, live["p26-admin"].Services) {
 		t.Error("a rule with another service reads as the server's")
+	}
+}
+
+// failedHBACOps lists what did not end as a success or a no-op, with the final outcome (an unknown one that the read
+// after the writes resolved as converged is a success), and nothing for a stage that has none.
+func TestFailedHBACOpsListsOnlyWhatFailed(t *testing.T) {
+	op := func(kind, object string, outcome Outcome, resolution string) OpResult {
+		return OpResult{Operation: Operation{Kind: kind, Object: object}, Outcome: outcome, Resolution: resolution}
+	}
+	res := &HBACResult{Ops: []OpResult{
+		op(KindHBACRuleCreate, "p26-off", OutcomeSuccess, ""),
+		op(KindHBACUserAdd, "p26-off", OutcomeConflictFailed, ""),
+		op(KindHBACServiceAdd, "p26-off", OutcomeNoop, ""),
+		op(KindHBACRuleEnable, "p26-a", OutcomeUnknown, resolutionConverged),
+		op(KindHBACRuleDisable, "p26-b", OutcomeUnknown, resolutionNotApplied),
+		op(KindHBACRuleDelete, "p26-c", OutcomeNotExecuted, ""),
+	}}
+	want := []string{"hbac.rule.member_user.add p26-off: " + string(OutcomeConflictFailed), "hbac.rule.disable p26-b: " + string(OutcomeFailed), "hbac.rule.delete p26-c: " + string(OutcomeNotExecuted)}
+	if got := failedHBACOps(res); !slices.Equal(got, want) {
+		t.Errorf("failed %v, want %v", got, want)
+	}
+	if got := failedHBACOps(nil); len(got) != 0 {
+		t.Errorf("a missing result has failures: %v", got)
+	}
+	if got := withoutName([]string{"a", "b", "a"}, "a"); !slices.Equal(got, []string{"b"}) {
+		t.Errorf("withoutName = %v", got)
 	}
 }
