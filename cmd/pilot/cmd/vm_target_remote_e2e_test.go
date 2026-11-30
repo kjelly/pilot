@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -213,6 +214,91 @@ func TestVMTargetRemoteEndToEnd(t *testing.T) {
 	}
 }
 
+// TestVMTargetRemoteDuplicateUpKeepsTheLiveTargetsSession: an `up` of a name
+// that already exists is refused by the worker, and must leave the live
+// target reachable: its controller key and pinned host key are the only way
+// in, so a failed second up may not remove them (nor drop its cached facts).
+func TestVMTargetRemoteDuplicateUpKeepsTheLiveTargetsSession(t *testing.T) {
+	e := newE2ERemote(t)
+	base := filepath.Join(t.TempDir(), "base.qcow2")
+	if err := os.WriteFile(base, []byte("fake-qcow2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.run(t, "vm-target", "up", "--remote", "lab", "--name", "dev-dns", "--base-image", base)
+	session := filepath.Join(e.localData, "vm-target-remote", "lab", "dev-dns")
+	before := map[string]string{}
+	for _, f := range []string{"id_ed25519", "id_ed25519.pub", "known_hosts"} {
+		before[f] = mustRead(t, filepath.Join(session, f))
+	}
+	invBefore := e.run(t, "vm-target", "show-inventory", "--remote", "lab", "--name", "dev-dns")
+
+	out, err := executeVT(t, "vm-target", "up", "--remote", "lab", "--name", "dev-dns", "--base-image", base)
+	if err == nil || !strings.Contains(err.Error(), "already in state") {
+		t.Fatalf("the duplicate up must be refused by the worker: err = %v\n%s", err, out)
+	}
+	if st := e.state(t); len(st) != 1 {
+		t.Fatalf("remote state = %v", st)
+	}
+	for f, want := range before {
+		got, rerr := os.ReadFile(filepath.Join(session, f))
+		if rerr != nil || string(got) != want {
+			t.Errorf("after the failed duplicate up the live target's %s is %q (%v), want it unchanged", f, got, rerr)
+		}
+	}
+	if inv := e.run(t, "vm-target", "show-inventory", "--remote", "lab", "--name", "dev-dns"); inv != invBefore {
+		t.Fatalf("show-inventory changed:\n%s\nwas:\n%s", inv, invBefore)
+	}
+	e.run(t, "vm-target", "ssh", "--remote", "lab", "--name", "dev-dns", "--", "true")
+	e.run(t, "vm-target", "exec", "--remote", "lab", "--name", "dev-dns", "--", "true")
+	// A fresh name that fails still leaves nothing (TestBackendUpFailureLeavesNoSession).
+}
+
+// TestVMTargetRemoteRefusesATargetNameThatIsNotADirectoryName: the logical
+// name is a directory under the session tree that down and a failed up
+// delete recursively, so a name with a path in it is refused before any
+// ssh or filesystem change.
+func TestVMTargetRemoteRefusesATargetNameThatIsNotADirectoryName(t *testing.T) {
+	e := newE2ERemote(t)
+	base := filepath.Join(t.TempDir(), "base.qcow2")
+	if err := os.WriteFile(base, []byte("fake-qcow2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Something outside the session tree that a traversal would delete.
+	victim := filepath.Join(e.localData, "victim")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(victim, "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(e.localData, "vm-target-remote")
+	if err := os.MkdirAll(filepath.Join(sessions, "lab", "other"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"..", ".", "../../victim", "a/b"} {
+		for _, args := range [][]string{
+			{"vm-target", "up", "--remote", "lab", "--name", name, "--base-image", base},
+			{"vm-target", "down", "--remote", "lab", "--name", name},
+			{"vm-target", "show-inventory", "--remote", "lab", "--name", name},
+		} {
+			out, err := executeVT(t, args...)
+			if err == nil || !strings.Contains(err.Error(), "invalid target name") {
+				t.Errorf("%s: err = %v, want an invalid target name refusal\n%s", strings.Join(args[1:], " "), err, out)
+			}
+		}
+	}
+	if data, _ := os.ReadFile(e.sshLog); len(data) != 0 {
+		t.Fatalf("ssh ran for a refused name: %s", data)
+	}
+	if got := mustRead(t, keep); got != "x" {
+		t.Fatalf("a file outside the session tree changed: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(sessions, "lab", "other")); err != nil {
+		t.Fatalf("another target's session was removed: %v", err)
+	}
+}
+
 // TestVMTargetRemoteRefusesWhatItCannotDo: the combinations spec §3.2 rules
 // out are refused before anything runs on either host.
 func TestVMTargetRemoteRefusesWhatItCannotDo(t *testing.T) {
@@ -224,6 +310,7 @@ func TestVMTargetRemoteRefusesWhatItCannotDo(t *testing.T) {
 		{[]string{"vm-target", "up", "--remote", "lab", "--name", "x", "--vm-dir", "/srv/vms"}, "--vm-dir is a directory on this host"},
 		{[]string{"vm-target", "run", "--remote", "lab", "--name", "x", "--sandbox", "playbooks/test/hello-localhost.yml"}, "--sandbox does not support remote"},
 		{[]string{"vm-target", "test", "--remote", "lab", "--name", "x", "--playbook", "p.yml", "--spec", "s.md", "--evidence-controller", "pinned", "--evidence-record", "r.md"}, "--evidence-controller does not support remote"},
+		{[]string{"vm-target", "topology", "test", "--remote", "lab", "--topology", "x.yaml", "--playbook", "p.yml", "--verify", "s.md", "--evidence-controller", "pinned", "--evidence-record", "r.md"}, "topology test: --evidence-controller does not support remote"},
 		{[]string{"vm-target", "topology", "up", "--remote", "lab", "--topology", "x.yaml"}, ""},
 	} {
 		t.Run(strings.Join(tc.args[1:3], " "), func(t *testing.T) {
@@ -233,9 +320,11 @@ func TestVMTargetRemoteRefusesWhatItCannotDo(t *testing.T) {
 			// topology test's evidence flags) read too: restore them.
 			savedVMDir, savedServices, savedName := vtVMDir, vtServices, vtName
 			savedRecord, savedController := vtEvidenceRecord, vtEvidenceController
+			savedTopo, savedPlaybook, savedVerify := vtTopoSpecPath, vtTopoTestPlaybook, slices.Clone(vtTopoTestVerify)
 			t.Cleanup(func() {
 				vtVMDir, vtServices, vtName = savedVMDir, savedServices, savedName
 				vtEvidenceRecord, vtEvidenceController = savedRecord, savedController
+				vtTopoSpecPath, vtTopoTestPlaybook, vtTopoTestVerify = savedTopo, savedPlaybook, savedVerify
 			})
 			vtVMDir, vtServices, vtName = "", "none", ""
 			log := unreachableRemote(t)
@@ -262,6 +351,64 @@ func mustRead(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// TestVMTargetRemoteTopologyUpStopsWhenANodesExistenceIsUnknown: in a
+// non-fresh `topology up` only "no such target" means a node is absent. A
+// transport failure of the existence check leaves the node's state unknown,
+// so no node is created (an up of a node that is live would be refused by
+// the worker, and a request that did arrive must not be followed by
+// another).
+func TestVMTargetRemoteTopologyUpStopsWhenANodesExistenceIsUnknown(t *testing.T) {
+	e := newE2ERemote(t)
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.qcow2")
+	if err := os.WriteFile(base, []byte("fake-qcow2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	topo := filepath.Join(dir, "remote-lab.yaml")
+	if err := os.WriteFile(topo, []byte("services: none\nnodes:\n"+
+		"  - name: dev-dns\n    base_image: "+base+"\n    groups: [dns]\n"+
+		"  - name: dev-client\n    base_image: "+base+"\n    groups: [client]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedTopo, savedFresh := vtTopoSpecPath, vtTopoUpFresh
+	t.Cleanup(func() { vtTopoSpecPath, vtTopoUpFresh = savedTopo, savedFresh })
+	// dev-dns exists; dev-client does not.
+	e.run(t, "vm-target", "up", "--remote", "lab", "--name", "dev-dns", "--base-image", base)
+
+	// An ssh that records each worker request and cuts the connection of
+	// the existence check of dev-client (ssh's own failure, exit 255).
+	reqLog := filepath.Join(t.TempDir(), "requests.log")
+	realSSH := vtRemoteSSH
+	wrapper := filepath.Join(t.TempDir(), "ssh")
+	script := "#!/bin/sh\ntmp=$(mktemp)\ncat > \"$tmp\"\n" +
+		"grep -o '\"op\":\"[a-z_]*\",\"name\":\"[A-Za-z0-9_.-]*\"' \"$tmp\" >> " + reqLog + "\n" +
+		"if grep -q '\"op\":\"get\",\"name\":\"tester-dev-client\"' \"$tmp\"; then\n" +
+		"  rm -f \"$tmp\"; echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255\nfi\n" +
+		"exec " + realSSH + " \"$@\" < \"$tmp\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vtRemoteSSH = wrapper
+
+	out, err := executeVT(t, "vm-target", "topology", "up", "--remote", "lab", "--topology", topo)
+	if err == nil || !strings.Contains(err.Error(), `node "dev-client": cannot tell whether it exists`) || !strings.Contains(err.Error(), "ssh failed (exit 255)") {
+		t.Fatalf("err = %v, want the unknown existence to stop the run\n%s", err, out)
+	}
+	if strings.Contains(out, "provisioning") {
+		t.Fatalf("a node was provisioned:\n%s", out)
+	}
+	got := mustRead(t, reqLog)
+	if !strings.Contains(got, `"op":"get","name":"tester-dev-dns"`) || !strings.Contains(got, `"op":"get","name":"tester-dev-client"`) {
+		t.Fatalf("the existence checks did not reach the worker (the test proves nothing):\n%s", got)
+	}
+	if strings.Contains(got, `"op":"up"`) {
+		t.Fatalf("an up was issued after the existence check failed:\n%s", got)
+	}
+	if st := e.state(t); len(st) != 1 {
+		t.Fatalf("remote state = %v", st)
+	}
 }
 
 // TestVMTargetRemoteTopologyEndToEnd drives `topology up --fresh`,

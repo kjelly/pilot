@@ -111,11 +111,16 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 	if err != nil {
 		return nil, err
 	}
+	// Only a session this call creates may be removed by it: a name that
+	// already has one belongs to a target that may be live (the worker
+	// refuses a duplicate up with a RemoteError), and its key and pinned
+	// host key are the only way in.
+	createdSession := !s.Exists()
 	pub, err := s.EnsureKey(ctx, "pilot-remote-"+b.remoteID())
 	if err != nil {
-		return nil, err
-	}
-	if err := b.dropFacts(ctx, inventoryNames(opt.Name, opt.Hosts)); err != nil {
+		if createdSession {
+			s.removeOrWarn(opt.Name)
+		}
 		return nil, err
 	}
 	resp, err := b.Client.Do(ctx, OpUp, b.Domain(opt.Name), UpArgs{
@@ -126,15 +131,21 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 	})
 	if err != nil {
 		// The worker answered: its Up failed and tore down what it built
-		// (unless asked to keep it), so this host's session has nothing to
-		// reach. A transport failure leaves the result unknown; the session
-		// stays for the down that cleans up.
+		// (unless asked to keep it), so a session this call created has
+		// nothing to reach. A session that was already there belongs to a
+		// target that may exist (a duplicate up fails the same way) and
+		// stays. A transport failure leaves the result unknown; the
+		// session stays for the down that cleans up. The cached facts are
+		// not touched: nothing was created.
 		var re *RemoteError
-		if errors.As(err, &re) && !opt.KeepOnFailure {
-			if rmErr := s.Remove(); rmErr != nil {
-				slog.Warn("could not remove the session of a failed up", "target", opt.Name, "err", rmErr)
-			}
+		if errors.As(err, &re) && !opt.KeepOnFailure && createdSession {
+			s.removeOrWarn(opt.Name)
 		}
+		return nil, err
+	}
+	// The target exists now: facts cached under its names are another
+	// machine's.
+	if err := b.dropFacts(ctx, inventoryNames(opt.Name, opt.Hosts)); err != nil {
 		return nil, err
 	}
 	if resp.Target == nil || resp.Target.HostKey == "" {
@@ -143,9 +154,18 @@ func (b *Backend) Up(ctx context.Context, opt vmtarget.Options) (*vmtarget.Targe
 	return b.local(resp.Target, opt.Name)
 }
 
+func (s *Session) removeOrWarn(name string) {
+	if err := s.Remove(); err != nil {
+		slog.Warn("could not remove the session of a failed up", "target", name, "err", err)
+	}
+}
+
 // Get returns the local view of the target and re-pins a running target's
 // host key from the worker's record.
 func (b *Backend) Get(ctx context.Context, name string) (*vmtarget.Target, error) {
+	if err := ValidName(name); err != nil {
+		return nil, err
+	}
 	resp, err := b.Client.Do(ctx, OpGet, b.Domain(name), nil)
 	if errors.Is(err, vmtarget.ErrNotFound) {
 		return nil, fmt.Errorf("no target named %q on remote %s (domain %s): %w", name, b.remoteID(), b.Domain(name), err)
@@ -174,7 +194,7 @@ func (b *Backend) ListWithOthers(ctx context.Context) ([]vmtarget.Target, int, e
 	others := 0
 	for i := range resp.Targets {
 		name, ok := strings.CutPrefix(resp.Targets[i].Name, prefix)
-		if !ok || name == "" {
+		if !ok || ValidName(name) != nil {
 			others++
 			continue
 		}
@@ -194,6 +214,9 @@ func (b *Backend) ListWithOthers(ctx context.Context) ([]vmtarget.Target, int, e
 // SSH control directory and cached facts. A target the remote host no
 // longer has is already down.
 func (b *Backend) Down(ctx context.Context, name string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	hosts := []string(nil)
 	var controlDir string
 	if t, err := b.Get(ctx, name); err == nil {
@@ -222,6 +245,9 @@ func (b *Backend) Down(ctx context.Context, name string) error {
 // ExecStdin runs argv in the guest through the worker; the guest
 // command's exit code is in the result, not an error.
 func (b *Backend) ExecStdin(ctx context.Context, name string, argv []string, stdin io.Reader) (*vmtarget.CommandResult, error) {
+	if err := ValidName(name); err != nil {
+		return nil, err
+	}
 	args := ExecArgs{Argv: argv}
 	if stdin != nil {
 		data, err := io.ReadAll(io.LimitReader(stdin, MaxRequestBytes+1))
@@ -239,6 +265,9 @@ func (b *Backend) ExecStdin(ctx context.Context, name string, argv []string, std
 
 // Snapshot captures the target under tag on the remote host.
 func (b *Backend) Snapshot(ctx context.Context, name, tag string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	_, err := b.Client.Do(ctx, OpSnapshot, b.Domain(name), TagArgs{Tag: tag})
 	return err
 }
@@ -247,6 +276,9 @@ func (b *Backend) Snapshot(ctx context.Context, name, tag string) error {
 // host's cached facts of it (the guest is the machine the snapshot
 // captured).
 func (b *Backend) Rollback(ctx context.Context, name, tag string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	resp, err := b.Client.Do(ctx, OpRollback, b.Domain(name), TagArgs{Tag: tag})
 	if err != nil {
 		return err
@@ -256,6 +288,9 @@ func (b *Backend) Rollback(ctx context.Context, name, tag string) error {
 
 // Reset reverts the target to its clean snapshot, like Rollback.
 func (b *Backend) Reset(ctx context.Context, name string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	resp, err := b.Client.Do(ctx, OpReset, b.Domain(name), nil)
 	if err != nil {
 		return err
@@ -276,6 +311,9 @@ func (b *Backend) afterRevert(ctx context.Context, resp *Response, name string) 
 
 // ResizeDisk grows the target's root disk on the remote host.
 func (b *Backend) ResizeDisk(ctx context.Context, name string, newGB int) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	_, err := b.Client.Do(ctx, OpResizeDisk, b.Domain(name), ResizeArgs{NewGB: newGB})
 	return err
 }

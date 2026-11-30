@@ -103,3 +103,44 @@ func TestPinHostKey(t *testing.T) {
 		t.Fatalf("Remove left the session: %v", err)
 	}
 }
+
+// TestNewSessionRefusesANameThatIsNotADirectoryName: the logical name is the
+// last element of a path that Remove deletes recursively, so a name with a
+// path in it is refused and the refusal touches nothing.
+func TestNewSessionRefusesANameThatIsNotADirectoryName(t *testing.T) {
+	data := t.TempDir()
+	victim := filepath.Join(data, "victim")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"..", ".", "../../x", "../victim", "a/b", "/abs", "", "a b", "a\nb", strings.Repeat("a", 129)} {
+		s, err := NewSession(data, "lab", name)
+		if err == nil || s != nil || !strings.Contains(err.Error(), "invalid target name") {
+			t.Errorf("%q: session %v, err %v", name, s, err)
+		}
+	}
+	for _, name := range []string{"dev-dns", "a.b_c-1", "..x", "x..", ".hidden", "-", strings.Repeat("a", 128)} {
+		if s, err := NewSession(data, "lab", name); err != nil || filepath.Base(s.Dir) != name {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionExists(t *testing.T) {
+	s, err := NewSession(t.TempDir(), "lab", "dev-dns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Exists() {
+		t.Fatal("a session that was never created exists")
+	}
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Exists() {
+		t.Fatal("a created session does not exist")
+	}
+}

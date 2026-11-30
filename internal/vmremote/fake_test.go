@@ -128,6 +128,10 @@ func (f *fakeManager) Up(_ context.Context, o vmtarget.Options) (*vmtarget.Targe
 	if strings.HasSuffix(o.Name, "up-fails") {
 		return nil, fmt.Errorf("vmtarget: prepare base image: permission denied")
 	}
+	if strings.HasSuffix(o.Name, "up-exists") {
+		// What vmtarget answers for a name it already holds.
+		return nil, fmt.Errorf("vmtarget: target %q already in state (status=running); `pilot vm-target down` it first", o.Name)
+	}
 	return fakeTarget(o.Name), nil
 }
 

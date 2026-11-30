@@ -31,9 +31,32 @@ var sessionPathRe = regexp.MustCompile(`^/[A-Za-z0-9._/@+=-]+$`)
 // hostKeyAliasRe is the shape sshdial accepts for HostKeyAlias.
 var hostKeyAliasRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+// ValidName reports whether name can be a target's logical name: the rule
+// vmtarget applies to a local name ([A-Za-z0-9_.-], at most 128 bytes),
+// minus "." and "..", because the name becomes a directory under the
+// session tree that Remove deletes recursively.
+func ValidName(name string) error {
+	bad := fmt.Errorf("vmremote: invalid target name %q (want [a-zA-Z0-9_.-]+, at most 128 bytes, not . or ..)", name)
+	if name == "" || len(name) > 128 || name == "." || name == ".." {
+		return bad
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '.', r == '-':
+		default:
+			return bad
+		}
+	}
+	return nil
+}
+
 // NewSession returns the session of the target name on remote remoteID,
-// refusing a data dir that cannot be written into an inventory.
+// refusing a name that is not a plain directory name and a data dir that
+// cannot be written into an inventory.
 func NewSession(dataDir, remoteID, name string) (*Session, error) {
+	if err := ValidName(name); err != nil {
+		return nil, err
+	}
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
 		return nil, err
@@ -122,6 +145,14 @@ func (s *Session) PinHostKey(alias, hostKey string) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), s.KnownHostsPath())
+}
+
+// Exists reports whether the session directory is already there (or cannot
+// be told not to be): a caller about to create the session uses it to know
+// whether it may remove the session again if its operation fails.
+func (s *Session) Exists() bool {
+	_, err := os.Lstat(s.Dir)
+	return !os.IsNotExist(err)
 }
 
 // Remove deletes the session directory (the target is gone).

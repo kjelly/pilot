@@ -257,6 +257,7 @@ type vtBackend interface {
   - `Dir`、`OverlayPath`、`SeedPath` 清空。
   - `Conn` 填入 §5.4 的連線設定。
 - `Up`：先確保 Controller 金鑰存在，把公鑰放進 `extra_authorized_keys`。成功後把 `host_key` 寫進 known_hosts（§5.3），再清本機 fact cache（§5.5）。
+  - `up` 失敗時，Controller 只刪除「這次呼叫建立的」session 目錄（呼叫前不存在的）；呼叫前已存在的 session 屬於可能還活著的 target（Worker 對已存在的名稱回 `failed`），其金鑰與 known_hosts 是唯一的入口，不刪，本機 fact cache 也不動（沒有建立任何東西）。傳輸失敗（結果未知）與 `--keep-on-failure` 都保留 session。
 - `Rollback`、`Reset`：成功後用回傳的 `host_key` 重寫 known_hosts，清本機 fact cache。
 - `Down`：成功後刪除本機的 session 目錄與 ControlPath 目錄，清本機 fact cache。Worker 回 `not_found` 時視為成功（冪等），仍清本機資料。
 - 同時進行的 request 數量用 semaphore 限制在 `max_parallel`。
@@ -277,6 +278,7 @@ Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(
 - `Options` 新增 `ExtraAuthorizedKeys []string`；`buildSeed` 把它們接在既有那把公鑰之後。欄位為空時產生的 user-data 與現在逐 byte 相同（golden test）。
 - `Manager.Up` 在 SSH 可用後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證為 ed25519 後存進 state 的 `Target.HostKey`（本機 target 讀不到只記 warning，`Up` 照常成功）。所有 snapshot 都在第一次開機之後建立，所以 rollback／reset 不會改變 host key。
 - Worker 回應 `up`、`get`、`rollback`、`reset` 時，running 且已有 IP 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時該操作失敗，不回傳連得到卻沒有 host key 的 target。停止的、或還沒有 IP 的 target（連線中斷而仍在遠端進行的 `up`）不讀，照原樣回傳，`down` 才找得到它。
+- 邏輯名稱是 session 路徑的最後一層，`down` 與失敗的 `up` 會遞迴刪除它：名稱必須符合 `[A-Za-z0-9_.-]{1,128}` 且不是 `.` 或 `..`（本機 target 的名稱規則加上這兩個），不符時在任何 ssh 或檔案系統動作之前拒絕。
 - session 目錄的路徑必須符合 `sshdial` 的 `optionValueRe`（`^[A-Za-z0-9._,:@/+=-]+$`）；本機 data dir 路徑含其他字元時 `up` 直接報錯並說明原因。
 
 ### 5.4 `Target.Conn` 與 inventory
@@ -341,6 +343,8 @@ Remote 的 host 條目：
 - `topology up/down/inventory/test/reset` 接受 `--remote`；每個 node 的操作經同一個 `remoteBackend`。
 - `runTopologyNodesConcurrently` 的並行度在 remote 模式下受 `max_parallel` 限制。
 - `--fresh`、`--ephemeral` 的「只清這次建立的 node」規則不變；「是否已存在」用 Worker 的 `get` 判斷。
+- 不帶 `--fresh` 的 `topology up` 只在 `get` 回 `not_found` 時才建立該 node；其他錯誤（傳輸失敗、Worker 失敗）表示存在與否不明，整個指令停止，不對可能還活著的 node 發 `up`。
+- `--remote` 加 `topology test --evidence-controller` 與 `vm-target test` 一樣在任何 ssh 之前拒絕（§3.2）。
 - wire、clock recovery 用 `ExecStdin` 經 Worker 執行；rollback 之後的 rewire 與 fact cache 清理順序比照本機。
 - `spec.Services` 不是空字串也不是 `none`，或任何 node 有 `service_capabilities` 時，remote 模式報錯（§3.2）。
 

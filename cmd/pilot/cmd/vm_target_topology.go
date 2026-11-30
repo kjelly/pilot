@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -221,13 +222,20 @@ func runVtTopologyUp(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, format, a...)
 	}
 
+	// Only "no such target" means a node is absent. Any other Get error
+	// (a transport failure, a worker failure) leaves its state unknown, and
+	// an Up of a node that may be live must not be issued.
 	var toProvision []vmtarget.TopologyNode
 	for _, n := range spec.Nodes {
-		if existing, gerr := m.Get(ctx, n.Name); gerr == nil {
+		existing, gerr := m.Get(ctx, n.Name)
+		switch {
+		case gerr == nil:
 			printf("= %s already up (status=%s, ip=%s) — skipping\n", n.Name, existing.Status, existing.IP)
-			continue
+		case errors.Is(gerr, vmtarget.ErrNotFound):
+			toProvision = append(toProvision, n)
+		default:
+			return fmt.Errorf("node %q: cannot tell whether it exists, so it is not created: %w", n.Name, gerr)
 		}
-		toProvision = append(toProvision, n)
 	}
 
 	// Provision concurrently: each node gets its own backend (a remote
@@ -980,6 +988,14 @@ func validateTopologyTestMode(ephemeral, keepOnFailure bool) error {
 func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 	if err := validateTopologyTestMode(vtTopoTestEphemeral, vtTopoTestKeepOnFailure); err != nil {
 		return err
+	}
+	// The pinned controller runs Ansible in a container that has no route to
+	// the jump host (spec §3.2). Refused before any ssh and before the
+	// evidence session builds the controller.
+	if r, err := vtSelectedRemote(); err != nil {
+		return err
+	} else if r != nil && vtEvidenceController != "" {
+		return fmt.Errorf("vm-target topology test: --evidence-controller does not support remote %q", r.ID)
 	}
 	spec, err := vmtarget.LoadTopologySpec(vtTopoSpecPath)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -197,5 +198,96 @@ func TestBackendUpFailureLeavesNoSession(t *testing.T) {
 	// A missing target is named as the user typed it.
 	if _, err := b.Get(context.Background(), "gone-missing"); !errors.Is(err, vmtarget.ErrNotFound) || !strings.Contains(err.Error(), `no target named "gone-missing" on remote lab (domain tester-gone-missing)`) {
 		t.Fatalf("get of a missing target: %v", err)
+	}
+}
+
+// TestBackendUpFailureKeepsAnExistingSession: an up the worker refuses
+// because the target already exists must not touch what reaches it: the
+// controller key and pinned known_hosts of the live target stay, and its
+// cached facts are not dropped (nothing was created). A session this call
+// created is still removed (TestBackendUpFailureLeavesNoSession).
+func TestBackendUpFailureKeepsAnExistingSession(t *testing.T) {
+	e := newRemoteEnv(t, "serve")
+	b, facts := newBackend(t, e)
+	s, _ := NewSession(b.DataDir, "lab", "dev-up-exists")
+	if _, err := s.EnsureKey(context.Background(), "pilot-remote-lab"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PinHostKey("pilot-lab-tester-dev-up-exists", guestHostKey); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := os.ReadFile(s.KeyPath())
+	known, _ := os.ReadFile(s.KnownHostsPath())
+
+	_, err := b.Up(context.Background(), vmtarget.Options{Name: "dev-up-exists", BaseImage: "u", Hosts: []string{"dns"}})
+	var re *RemoteError
+	if !errors.As(err, &re) || !strings.Contains(err.Error(), "already in state") {
+		t.Fatalf("err = %v, want the worker's refusal", err)
+	}
+	if got, err := os.ReadFile(s.KeyPath()); err != nil || string(got) != string(key) {
+		t.Fatalf("the live target's key after the failed up: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(s.KnownHostsPath()); err != nil || string(got) != string(known) {
+		t.Fatalf("the live target's known_hosts after the failed up: %q, %v", got, err)
+	}
+	if len(facts.calls) != 0 {
+		t.Fatalf("cached facts were dropped by an up that created nothing: %v", facts.calls)
+	}
+	// The same refusal for a name with no session yet leaves none behind.
+	s2, _ := NewSession(b.DataDir, "lab", "other-up-exists")
+	if _, err := b.Up(context.Background(), vmtarget.Options{Name: "other-up-exists", BaseImage: "u"}); !errors.As(err, &re) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(s2.Dir); !os.IsNotExist(err) {
+		t.Fatalf("a session this call created survived the failed up: %v", err)
+	}
+}
+
+// TestBackendRefusesANameThatIsNotADirectoryName: every operation refuses a
+// name that would put the session outside the session tree before it runs
+// anything remotely, and nothing outside is touched.
+func TestBackendRefusesANameThatIsNotADirectoryName(t *testing.T) {
+	e := newRemoteEnv(t, "serve")
+	b, facts := newBackend(t, e)
+	ctx := context.Background()
+	victim := filepath.Join(b.DataDir, "victim")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(b.DataDir, "vm-target-remote")
+	other := filepath.Join(sessions, "lab", "other")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"..", ".", "../../victim", "a/b", "", "a b", strings.Repeat("a", 129)} {
+		ops := map[string]func() error{
+			"up":     func() error { _, err := b.Up(ctx, vmtarget.Options{Name: name, BaseImage: "u"}); return err },
+			"get":    func() error { _, err := b.Get(ctx, name); return err },
+			"down":   func() error { return b.Down(ctx, name) },
+			"exec":   func() error { _, err := b.ExecStdin(ctx, name, []string{"id"}, nil); return err },
+			"snap":   func() error { return b.Snapshot(ctx, name, "t") },
+			"roll":   func() error { return b.Rollback(ctx, name, "t") },
+			"reset":  func() error { return b.Reset(ctx, name) },
+			"resize": func() error { return b.ResizeDisk(ctx, name, 20) },
+		}
+		for op, run := range ops {
+			if err := run(); err == nil || !strings.Contains(err.Error(), "invalid target name") {
+				t.Errorf("%s %q: err = %v", op, name, err)
+			}
+		}
+	}
+	if got := lines(t, e.sshLog); len(got) != 0 {
+		t.Fatalf("ssh ran for a refused name: %q", got)
+	}
+	if len(facts.calls) != 0 {
+		t.Fatalf("facts dropped for a refused name: %v", facts.calls)
+	}
+	for _, p := range []string{victim, sessions, other} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed: %v", p, err)
+		}
+	}
+	if _, err := NewSession(b.DataDir, "lab", "dev-dns_1.x"); err != nil {
+		t.Fatalf("a plain name is refused: %v", err)
 	}
 }
