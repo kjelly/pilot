@@ -101,17 +101,6 @@ func gone(pid int) bool {
 	return i >= 0 && len(raw) > i+2 && raw[i+2] == 'Z'
 }
 
-func waitGone(t *testing.T, what string, pid int, within time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(within)
-	for !gone(pid) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s (pid %d) is still alive %s after the interrupt", what, pid, within)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 func activePids(t *testing.T, gate string) []int {
 	t.Helper()
 	entries, _ := os.ReadDir(filepath.Join(gate, "active"))
