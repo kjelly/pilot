@@ -5,7 +5,7 @@
 | Item | Value |
 |---|---|
 | Candidate | **commit `3607792f6f2d`, tree `1816608331ad42bd63e5c8621336b753186bbdab`**. It is the #367 change (`2f714811`, `0534a893`) merged with `main` `f9cbd198cc31`. |
-| Base | `main` `f9cbd198cc31`, the candidate's first-parent base. |
+| Base | `main` `f9cbd198cc31`, the commit merged into the candidate (its second parent). |
 | Checkout | The candidate and the base were each exported with `git archive` into a scratch directory outside the repository. `pilot` was built inside each copy, and every command ran from the copy it was built in, so each binary read its own `playbooks/site.yml` and `contracts/`. |
 | Target | Two disposable libvirt VMs from the Ubuntu 24.04 golden image (2 vCPU, 2048 MiB), created by `pilot vm-target topology up --fresh` immediately before the runs. The topology was a per-run file with `services: none`: <br>• `i367-a` in groups `ntp` and `pilot-access-target-policy` <br>• `i367-b` in groups `ntp` and `agent-controller` |
 | Inventory | Rendered by `pilot vm-target topology inventory`. `ansible-inventory --graph` gave `ntp: i367-a, i367-b`, `pilot-access-target-policy: i367-a`, `agent-controller: i367-b`. |
@@ -43,12 +43,12 @@ In all four rows the full `ansible-playbook --check --diff playbooks/site.yml �
   - `components: ntp`, `hosts: i367-a,i367-b`;
   - `metadata.site_roles_not_run` = `["i367-a:pilot-access-target-policy:pilot-access-target-policy", "i367-b:agent-controller:agent-controller"]`;
   - no `site_roles_not_run_error`.
-- `pilot runs affected --component pilot-access-target-policy` and `--component agent-controller` returned no run; `--component ntp` returned both.
+- `pilot runs affected --component pilot-access-target-policy` and `--component agent-controller` returned no run; `--component ntp` returned both `--force` runs, plus the earlier cancelled `--preview-only` runs.
 
 ## Failure paths and arms
 
 - **Not run on VMs.** Two cases are covered only by the CLI tests:
-  - a failure to compute the list (the run continues; one warning line at each print point; same exit code) — `TestDeploySiteWideReportFailureDoesNotStopTheRun_CLI`;
+  - a failure to compute the list — `TestDeploySiteWideReportFailureDoesNotStopTheRun_CLI`. The warning does not replace or abort the run's own path: the run goes on to its own selection and returns that result. The test's failing fake `ansible` also breaks that selection, so no test shows a run that completes despite a failed list;
   - a host that carries only roles site.yml does not run — `TestDeploySiteWideListsRolesSiteYMLDoesNotRun_CLI`, `TestDeploySiteWideRecordsRolesSiteYMLDoesNotRun_CLI`.
 
   For the second case, the existing "selected deployment resolves no active component hosts" error is unchanged.
