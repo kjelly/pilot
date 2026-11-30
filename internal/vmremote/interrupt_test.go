@@ -144,6 +144,13 @@ func TestInterruptEndsEveryRequestInFlight(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.WriteFile(filepath.Join(gate, "release"), nil, 0o600) })
 	s := armGuard(t, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	// Initialise the semaphore here: Do does it (semOnce) on its own
+	// goroutine, and reading the field before that is a data race.
+	if rel, err := e.client.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	} else {
+		rel()
+	}
 
 	const argvSentinel, stdinSentinel = "ARGV-SENTINEL-4412", "STDIN-SENTINEL-9071"
 	type outcome struct {
