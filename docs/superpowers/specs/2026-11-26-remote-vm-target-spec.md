@@ -266,6 +266,7 @@ type vtBackend interface {
   - 呼叫前尚不存在的 session 目錄若在送出 request 之前就建立失敗（`EnsureKey` 失敗），由 `EnsureKey` 自己移除它在這次呼叫建立的目錄；那時還沒有任何 request 到達遠端，沒有 target 需要入口。除此之外 `Up` 本身沒有任何移除 session 的呼叫（`internal/vmremote` 的 lint 鎖住：只有 `Down`、確認 `not_found` 後的路徑與 `EnsureKey` 可以移除）。
 - `Rollback`、`Reset`：成功後用回傳的 `host_key` 重寫 known_hosts，清本機 fact cache。
 - `Down`：成功後刪除本機的 session 目錄與 ControlPath 目錄，清本機 fact cache。Worker 回 `not_found` 時視為成功（冪等），仍清本機資料。`Down` 不重讀 guest host key（不呼叫 `get`）：host key 讀不到的 running target（例如 `--keep-on-failure` 保留、guest ssh 一直沒有通的 VM）仍必須能被 `down`。target 的 inventory 名稱與 ControlPath 目錄所需的資料（`Hosts`、`created_at`）取自 Worker 的 `list`（只讀 state），不是 `get`。Worker 已經沒有這個 target 時（`not_found`），建立時間未知，ControlPath 目錄無法推算而留著，這是既有限制（它只放 ssh master socket）。CLI 的 `down` 只在 `get` 回 `not_found` 時當成打錯名字而中止；其他的讀取失敗不阻擋 `down`，繼續交給 `Down`。
+- 「Worker 明確表示這個名稱不存在」的前提（§5.6）：Worker 的 `down` 回 `ok`、`get` 回 `not_found`，只出現在 libvirt **正面確認**該 domain 已不存在之後。libvirt 回答不了（連不上、權限、逾時）、或確認不了 teardown 的結果時，Worker 的 `down` 回 `failed`、state 記錄保留、`get` 仍回該 target，所以 Controller 保留 session 與金鑰（`Backend.Down` 回傳該錯誤，不動 session）。`ErrDomainUnknown` 絕不對應到 `not_found`；Controller 的規則（只在 `not_found` 或 `down` 成功之後才刪 session）因此不需要改，它的輸入才是被修正的部分。
 - 同時進行的 request 數量用 semaphore 限制在 `max_parallel`。
 - 中斷（§4.4 的信號列）：
   - ssh 以 `childproc.Isolate` 在自己的 session 啟動，終端機的 Ctrl-C 到不了它，所以 `internal/vmremote` 在**有請求進行中時**自己接信號（`vmremote.HandleInterrupts`，只在 remote 分支的 `vtNewBackend` 呼叫；本機分支不接信號，本機 Ctrl-C 的行為不變）。沒有請求進行中時不接任何信號，`ansible-playbook` 執行期間的 SIGTERM 仍直接結束 pilot。
@@ -290,7 +291,7 @@ Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(
 - `extra_authorized_keys` 的每一項在 Worker 端驗證：單行、`ssh-ed25519`／`ssh-rsa`／`ecdsa-sha2-*` 開頭、第二欄是合法 base64、沒有控制字元、不以 option（`command=`、`from=` 等）開頭、長度上限 8 KiB；去除重複。任何一項不符就 `invalid_request`，不建 VM。
 - `Options` 新增 `ExtraAuthorizedKeys []string`；`buildSeed` 把它們接在既有那把公鑰之後。欄位為空時產生的 user-data 與現在逐 byte 相同（golden test）。
 - `Manager.Up` 在 SSH 可用後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證為 ed25519 後存進 state 的 `Target.HostKey`（本機 target 讀不到只記 warning，`Up` 照常成功）。所有 snapshot 都在第一次開機之後建立，所以 rollback／reset 不會改變 host key。
-- Worker 的 `up` 要求讀得到 host key：Worker 以 `Options.RequireHostKey`（不在 wire 上，`UpArgs` 沒有這個欄位，Controller 無法關掉它）呼叫 `Manager.Up`，讀不到就在 `Up` 內以外層 `err` 失敗，走一般失敗路徑（沒有 `--keep-on-failure` 時 teardown 並清 state，有則保留），錯誤訊息帶讀取失敗的原因。本機的 `Up` 不設這個旗標：讀不到只記 warning（行為不變）。因此成功的 `up` 回應一定帶 `HostKey`。
+- Worker 的 `up` 要求讀得到 host key **與 domain UUID**：Worker 以 `Options.RequireIdentity`（不在 wire 上，`UpArgs` 沒有這個欄位，Controller 無法關掉它）呼叫 `Manager.Up`，任一個讀不到就在 `Up` 內以外層 `err` 失敗，走一般失敗路徑（沒有 `--keep-on-failure` 時 teardown，teardown 的結果沒有被 libvirt 確認時保留 state，有則保留），錯誤訊息帶讀取失敗的原因（§5.6）。原因：UUID 是之後每個操作辨識「這是 pilot 建的 domain」的唯一依據，記不下來的 remote target 之後的 `exec`／`down` 就沒有這道保護。本機的 `Up` 不設這個旗標：讀不到只記 warning（行為不變）。因此成功的 `up` 回應一定帶 `HostKey` 與 `DomainUUID`。
 - Worker 回應 `get`、`rollback`、`reset` 時，running 且已有 IP 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時**只有該操作失敗**，不回傳連得到卻沒有 host key 的 target，也不阻擋 `down`（`down` 不走這條路，見 §5.2）。停止的、或還沒有 IP 的 target（連線中斷而仍在遠端進行的 `up`）不讀，照原樣回傳，`down` 才找得到它。
 - 邏輯名稱是 session 路徑的最後一層，`down` 與失敗的 `up` 會遞迴刪除它：名稱必須符合 `[A-Za-z0-9_.-]{1,128}` 且不是 `.` 或 `..`（本機 target 的名稱規則加上這兩個），不符時在任何 ssh 或檔案系統動作之前拒絕。
 - session 目錄的路徑必須符合 `sshdial` 的 `optionValueRe`（`^[A-Za-z0-9._,:@/+=-]+$`）；本機 data dir 路徑含其他字元時 `up` 直接報錯並說明原因。
@@ -341,10 +342,22 @@ Remote 的 host 條目：
 
 ### 5.6 Domain UUID 檢查（D3）
 
-- `Target` 新增 `DomainUUID string`（`json:"domain_uuid,omitempty"`）。`Up` 在 SSH 可用後以 `virsh domuuid` 讀回並存進 state；讀不到（virsh 失敗或輸出不是 UUID）時記 warning、不存，之後不檢查。
-- `Down`、`Exec`/`ExecStdin`、`Snapshot`、`Rollback`、`Reset`、`ResizeDisk` 開始前：state 有 UUID 時讀目前的 `virsh domuuid` 比對，不符就拒絕並回 `uuid_mismatch`，不做任何變更。domain 不存在的處理維持現狀。
-- state 沒有 UUID 的舊 target 不檢查。這個檢查對本機與 remote 都生效。
-- 讀 UUID 的方式比照 `service_consumer.go` 既有的寫法。
+libvirt 對「這個名稱的 domain」只有三種結果，所有操作都要分開處理，**「不知道」絕不當成「不存在」或「成功」**（同一類問題在這個 PR 出現過四次：R1、MG1、`down` 重讀 host key、MG3）：
+
+| 結果 | 判定（`Manager.lookupDomain`） |
+|---|---|
+| 存在，UUID 是 `U` | `virsh domuuid <name>` 啟動成功、結束碼 0，且 stdout 去掉空白後恰好是一個 UUID |
+| 確認不存在 | 上一條不成立，而 `virsh list --all --name` 啟動成功、結束碼 0，且逐行去掉空白後沒有任何一行等於該名稱 |
+| 不知道（`ErrDomainUnknown`） | 其他一切：virsh 啟動失敗、結束碼非 0（連不上 libvirt、權限、逾時被殺）、輸出不是 UUID 而 list 失敗、list 顯示有這個名稱卻讀不到 UUID |
+
+- 不以 stderr 文字判斷「不存在」：真實擷取（libvirt 12.0.0）的「domain 不存在」與「連不上 libvirt」都是結束碼 1，12.0.0 只印 `error: failed to get domain '<name>'`，較舊版本多一行 `Domain not found`。判定只看結束碼與 `list` 的內容；錯誤訊息帶兩個指令的結束碼與 stderr 供人閱讀。`ErrDomainUnknown` 與 `ErrNotFound` 無關，不互相包含。
+- virsh 的連線 URI 固定為 `qemu:///system`：除了設 `LIBVIRT_DEFAULT_URI`，子行程環境也移除 `VIRSH_DEFAULT_CONNECT_URI`（virsh 以它為先，真實擷取確認），否則 virsh 可能問另一個連線而回報「failed to get domain」。
+- `Target` 新增 `DomainUUID string`（`json:"domain_uuid,omitempty"`）。`Up` 在 SSH 可用後讀回並存進 state。本機 `Up` 讀不到時記 warning、不存、之後不檢查；Worker 的 `Up`（`Options.RequireIdentity`，§5.3）讀不到就失敗。
+- `Exec`/`ExecStdin`、`Snapshot`、`Rollback`、`Reset`、`ResizeDisk` 開始前：state 有 UUID 時查 libvirt：UUID 不符就拒絕並回 `uuid_mismatch`；**不知道就拒絕**（回 `failed`，錯誤是 `ErrDomainUnknown`），兩者都不做任何變更；確認不存在時處理維持現狀。state 沒有 UUID 的舊 target 不檢查。這個檢查對本機與 remote 都生效。
+- `Down` 無論 state 有沒有 UUID 都先查：不知道就拒絕（state 記錄、VM 目錄、DHCP reservation 都不動）；有 UUID 而 libvirt 回另一個 UUID 就 `uuid_mismatch`。接著 teardown：domain 存在時以 **UUID**（不是名稱，避免查詢與動作之間被同名 domain 取代）`destroy`／`undefine`（結束碼不判斷），然後**再查一次**：不知道，或 domain 仍存在（例如 `undefine` 在執行中的 domain 上只會讓它變成 transient），就失敗並留下全部東西；只有第二次查詢也確認不存在，才移除 target 目錄、DHCP reservation，最後才刪 state 記錄。因此「已被別人用 virsh 移除的 domain」仍能 `down`（冪等），「libvirt 暫時回答不了」不行。
+- `Up` 的失敗路徑用同一組規則：先查再 teardown；teardown 沒有被確認（不知道、或 domain 仍在）時保留 state 記錄與 VM 目錄、記 warning，`Up` 回傳的錯誤改為說明 target 仍留在 state、以 `down` 移除；之後 Worker 的 `get` 因此回 target（不是 `not_found`），Controller 不刪 session（§5.2）。`Up` 開頭「同名 domain 已存在」的檢查也用 `lookupDomain`：不知道就拒絕（尚未保留任何東西），存在就沿用原本的拒絕訊息。
+- 本機行為的改變（有意）：本機 `vm-target down`、`topology down`、`--ephemeral` 的清理，以及對有 UUID 的 target 的本機 `exec`／`snapshot`／…，在 libvirt 回答不了時改為失敗並保留 state（以前靜默丟棄 state，並留下可能還活著的 domain）。libvirt 永久消失時（例如重灌主機）的復原：手動從 `vm-targets.json` 刪除該筆記錄與 VM 目錄；本 PR 沒有 `--force`。
+- service consumer 路徑（`service_consumer.go`）早已 fail-closed（以 UUID 與名稱兩個清單交叉證明身分、清理後再證明一次），不屬於 `lookupDomain`；兩者都是 `internal/vmtarget` 裡僅有的、可以直接呼叫 `virsh domuuid`／`dominfo`／`list` 的地方（`internal/vmtarget` 的 lint 鎖住，非測試檔裡只有這兩處）。
 
 ### 5.7 Evidence（`--evidence-record` 加 `--remote`）
 
@@ -496,6 +509,17 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | H1 | `topology test --remote <id> --ephemeral --keep-on-failure`，apply 步驟故意失敗；依序照印出的 status、inventory、teardown 三個指令原樣執行 | 三個指令都帶 `--remote <id>`；teardown 之後遠端沒有這些 VM（用舊版 binary 的提示原樣執行會落在本機） |
 | IB1 | 基準比對（與上面 Phase 2 的 B1 不同列）：同樣的 I1 步驟在**沒有這個修正的前一版 binary** | ssh 與 proxy 在 pilot 結束後仍然存在（證明 I1 會偵測到問題，不是恆真） |
 
+### 「不知道」不等於「不存在」（MG3）
+
+以下四列是對 `<kvm-alias>` 的實跑計畫，尚未執行；結果只記在 evidence record。每一列用唯一命名的 target，讀實際輸出。
+
+| # | 步驟 | Expected |
+|---|---|---|
+| G1 | `vm-target down --remote <id> --name <n>`（target 存在） | 結束碼 0；之後在驗收主機上 `virsh -c qemu:///system list --all --name` 沒有該 domain；本機 session 目錄已刪；DHCP reservation 已移除；遠端 state 沒有該 target |
+| G2 | 先在驗收主機上用 `virsh` 直接 `destroy`＋`undefine` 該 domain（繞過 pilot），再 `vm-target down --remote <id> --name <n>` | 結束碼 0（libvirt 正面確認 domain 不存在，冪等）；session 已清；target 目錄與 DHCP reservation 已移除 |
+| G3 | （A10 重跑）把 worker state 裡該 target 的 `domain_uuid` 改成另一個值，`vm-target exec`、`down` | 兩者都回 `uuid_mismatch`，session 與 domain 都在 |
+| G4 | 只對 worker 行程注入探測失敗：以一個 `PILOT_VIRSH_BIN` wrapper（它的 virsh 指向不存在的 socket URI），經 worker 的 ssh 呼叫（其他行程不受影響）；`vm-target down --remote <id> --name <n>`，然後 `get` | `down` 回 `ok: false`、`kind: failed`，結束碼非 0；`get` 回該 target（不是 `not_found`）；遠端 state 記錄、VM 目錄、DHCP reservation 與 libvirt 的 domain 都還在；本機 session 目錄（金鑰、known_hosts、ControlPath）都還在。拿掉注入後 `down` 成功並清乾淨 |
+
 驗收結束後，遠端的 domain、DHCP reservation、`vm_dir`、`remote_data_dir` 的 state 與驗收前的基準比對，除了上傳的 binary 與 base image 之外沒有殘留。
 
 ---
@@ -510,7 +534,7 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | 驗收主機磁碟只剩 43 GiB | 驗收用最小的磁碟大小；結束後清理；擴充由使用者處理（§2.4） |
 | 重構碰到 evidence 最密集的 CLI 程式碼 | `Conn == nil` 的 golden 測試先寫、先綠，再改呼叫點 |
 | libvirt 把 base image（整條 backing chain）改成 `libvirt-qemu 0600`，domain 拆掉後沒有改回（驗收主機實測） | 無法讀取時：golden image 改用 raw image、overlay 以 `qemu-img create -u` 建立、digest 取自 `<image>.sha256`（已實作並實跑） |
-| `Manager.Up` 失敗後的 teardown 與 `Manager.Down` 是 best-effort（`m.teardown` 不回傳錯誤；service consumer 清理未驗證時保留 target） | Worker 的 `ok: false` 不保證遠端乾淨：Controller 因此不由 `up` 的錯誤推論遠端狀態，只在 Worker 對該名稱回 `not_found` 之後刪 session（§5.2）；其他情況保留 session 並指引 `down` |
+| `Manager.Up` 失敗後的 teardown 與 `Manager.Down` 原本是 best-effort（libvirt 回答不了時照樣丟掉 state 與 target 目錄，MG3） | 已改為「不知道＝拒絕」：teardown 以 UUID 動作並再查一次，沒有被 libvirt 正面確認 domain 已不存在就不移除任何東西（§5.6）；Worker 的 `ok`／`not_found` 因此只在確認之後出現，Controller 仍只在那之後刪 session（§5.2） |
 | 連線中斷後遠端 worker 仍繼續（`ssh -T` 沒有 tty，sshd 不送 SIGHUP） | 回報「結果未知」；`list` 看得到、`down` 經同一個 domain lock 等它做完再拆（A15 實跑） |
 
 ---
@@ -519,6 +543,7 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 
 | 日期 | 變更 |
 |---|---|
+| 2026-12-01 | 審查修正（merge gate P2 MG3，同一類第四次：「不知道」被當成「不存在」或「成功」）：`domainUUID` 把 virsh 無法啟動、結束碼非 0、被逾時殺掉、domain 不存在、輸出不是 UUID 全部回成同一個空字串，`checkDomainUUID` 視為「不檢查」，`Down` 與 `Up` 失敗路徑的 teardown 吞掉所有 virsh 錯誤後刪掉 state 與目標目錄，Worker 回 `ok`／`not_found`，Controller 因此刪掉 session，留下 Controller 再也到不了的 guest。改成三種結果（UUID／正面確認不存在／不知道），不知道一律拒絕；teardown 以 UUID 動作並再查一次；`Up` 失敗路徑在未確認時保留 state；Worker 的 `up` 也要求讀到 UUID（`RequireHostKey` 改名 `RequireIdentity`）；virsh 子行程移除 `VIRSH_DEFAULT_CONNECT_URI`（§5.2、§5.3、§5.6、§8 G1–G4、§9）。本機行為有意改變：libvirt 回答不了時本機 `down`／`topology down`／`--ephemeral` 清理會失敗並保留 state。 |
 | 2026-12-01 | 審查修正（R-F2）：上傳腳本原本在串流被截斷時（`cat` 見到 EOF 回 0）仍把截斷的檔案 `mv` 到最終路徑，與「中斷不留下不完整 binary」的說法不符；改為雜湊相符才發佈、不符就刪暫存檔並失敗（§4.5），I6 的 Expected 對應更正，SIGQUIT／SIGPIPE 的說明改為臨時檢查、無測試涵蓋。 |
 | 2026-12-01 | 審查修正：提示規則的範圍縮為 pilot CLI 印出的提示，worker 端訊息列為已知缺口；§5.2 補上中斷的限制（SIGQUIT、SIGPIPE、SIGKILL）；§8 新增 I6（上傳中被中斷）與 H1（`--keep-on-failure` 提示原樣執行）。 |
 | 2026-11-30 | 審查修正（merge gate P2、SA P2）：(1) 隔離的 ssh 子行程在終端機信號下比 pilot 活得久（`childproc.Isolate` 的前提是呼叫端自己接信號，`vmremote.Client.run` 沒有）；新增 §4.4 的信號列、§5.2 的中斷規則與 §8 的 I1–I5／IB1。(2) `pilot vm-target …` 提示沒有重複 `--remote`，照印出的指令執行會落在本機；新增 §5.2 的提示規則（已知小缺陷「`topology up --remote` 的 inventory 提示少了 `--remote`」同時是這一類的一個案例）。 |

@@ -275,7 +275,7 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
       ansible_ssh_common_args: -o ProxyJump=<kvm-alias> -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<data dir>/vm-target-remote/lab/t3/known_hosts -o HostKeyAlias=pilot-lab-pilotacc-t3
 ```
 
-行為（都已實跑確認）：
+行為（除了「libvirt 回答不了時」那一點，其餘在先前的 remote 實跑確認過，見 [`docs/evidence/vm-target/LATEST.md`](../evidence/vm-target/LATEST.md)；「libvirt 回答不了時」是 MG3 的修正，對應的實跑 G1–G4 在規格 §8，結果只記在 evidence record，這裡不宣稱已跑）：
 
 - 遠端 worker 就是本機這支 `pilot`：每次指令先比對遠端
   `<遠端 $HOME>/.local/share/pilot-remote/bin/pilot-<sha256>`，沒有就上傳。本機與遠端的
@@ -284,6 +284,7 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
 - guest host key 在 `up` 時記下，每次 `get` 依 worker 的紀錄重寫本機 known_hosts；
   guest 換了 host key 時 ssh／Ansible 一律拒絕（`REMOTE HOST IDENTIFICATION HAS CHANGED`）。
 - 同名但 UUID 不同的 domain：`exec`、`down` 等一律拒絕並保持原狀。
+- libvirt 回答不了時（連不上、權限、逾時）：`down`、`exec`、`snapshot`、`rollback`、`reset`、`resize-disk` 一律拒絕、不改任何東西（state 記錄、VM 目錄、DHCP reservation、本機 session 都留著），`up` 的失敗清理在 domain 沒有被確認移除時也保留 state 記錄並說明；只有 libvirt **正面確認** domain 已經不存在（`virsh list --all --name` 成功而且沒有該名稱）時，`down` 才冪等地成功並清除一切。不依 `virsh` 的錯誤文字判斷。
 - `down`、`rollback`、`reset` 會清本機 data dir 的 fact cache（`<data dir>/ansible/fact-cache`）。
 - 連線在 `up` 中途斷掉：指令回報 `the result is unknown: run pilot vm-target list --remote lab`，
   但遠端 worker 不會因此停下（`ssh -T` 沒有 tty，sshd 不會送 SIGHUP），`up` 會在遠端自己做完；
@@ -347,7 +348,7 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
 
 ### 5.2 `undefine` 一定要帶 `--snapshots-metadata` ⚠️
 
-`teardown` 用 `virsh undefine <name> --snapshots-metadata --managed-save --nvram`。
+`teardown` 用 `virsh undefine <uuid> --snapshots-metadata --managed-save --nvram`（2026-12-01 起以 UUID 而不是名稱；舊文件寫名稱）。
 
 > **症狀**：只要 domain 被 snapshot 過，`virsh undefine`（不帶 flag）會拒絕，
 > 而 teardown 又把錯誤吞掉 → `down` 之後留下一個**指向已刪 disk 的 dangling
@@ -355,10 +356,23 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
 >
 > 回歸測試：`TestDown_UndefineClearsSnapshotMetadata`。
 
+### 5.2.1 libvirt 回答不了時 `down` 會失敗（2026-12-01 起，本機與 `--remote` 相同）
+
+`down`、`topology down`、`--ephemeral` 的清理，以及對有記錄 UUID 的 target 的 `exec`／`snapshot`／
+`rollback`／`reset`／`resize-disk`，在 libvirt 回答不了（daemon 沒開、socket 權限、逾時）時**失敗並保留 state**；
+以前它們靜默丟掉 state 與 VM 目錄，留下可能還活著的 domain。看到
+`vmtarget: libvirt could not tell whether the domain exists` 時，先讓 `virsh -c qemu:///system list --all --name`
+能回答，再重跑同一個指令。`down` 的 teardown 以 domain 的 UUID 動作，結束後再問一次 libvirt，仍在就失敗並保留一切。
+
+libvirt 永久不存在（例如重灌主機、已不可能復原）時的復原：本 PR 沒有 `--force`；手動從 state 目錄（預設是 data dir）的
+`vm-targets.json` 的 `targets` 刪除該筆記錄，並刪掉它的 VM 目錄（`<vm_dir>/<name>`）。
+`--remote` 時 `vm-targets.json` 與 VM 目錄在遠端主機上，本機另外要刪
+`<data dir>/vm-target-remote/<remote-id>/<name>/`。
+
 ### 5.3 `up` 失敗一定要清乾淨
 
 `Up` 在拿到 IP / SSH 前的任何一步失敗，deferred teardown 會
-destroy+undefine+刪 dir。注意 cleanup 綁的是 local build target，不是 named
+destroy+undefine（以 domain UUID）、再向 libvirt 確認 domain 已不存在，才刪 dir 與 state（確認不了就保留 state，錯誤訊息說明用 `down` 移除）。注意 cleanup 綁的是 local build target，不是 named
 return——`return nil, err` 不能把 teardown 的對象 null 掉（這個 nil-deref 也被
 測試抓到了：`TestUp_CleansUpOnBootTimeout`）。
 
@@ -442,6 +456,7 @@ return——`return nil, err` 不能把 teardown 的對象 null 掉（這個 nil
 
 | 日期 | 版本 | 變更 |
 |------|------|------|
+| 2026-12-01 | v1.6 | §3.8、§5.2.1、§5.3：libvirt 回答不了時 `down`／`topology down`／`--ephemeral` 清理與有 UUID 的 target 的操作失敗並保留 state（本機行為有意改變），teardown 以 UUID 動作並再確認；手動復原步驟；§3.8 對「都已實跑」的說法收斂到實際跑過的範圍（規格 §5.6、§8 G1–G4） |
 | 2026-11-26 | v1.5 | §3.8 補上 topology（`topology up/inventory/test --remote`），證據 `docs/evidence/vm-target/remote-vm-target-topology.md` |
 | 2026-11-26 | v1.4 | 新增 §3.8：`--remote` 把 VM 建在遠端 KVM host（SSH worker + ProxyJump），實跑證據見 `docs/evidence/vm-target/LATEST.md`；同一輪實跑修了 libvirt 接管 base image 後 `up` 失敗的兩個問題 |
 | 2026-10-01 | v1.3 | §5.4：`--hosts` alias 改成 group、每台 VM 自己的 SSH ControlPath、`up`/`down` 刪除 fact cache 舊紀錄（`docs/evidence/vm-target/2026-10-01-198fb03.md`） |
