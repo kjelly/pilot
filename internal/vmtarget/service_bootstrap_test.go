@@ -61,7 +61,7 @@ func TestServiceBootstrapRenderCloudInit(t *testing.T) {
 
 func TestRenderUserDataKeepsLegacyWithoutServices(t *testing.T) {
 	target := &Target{Name: "test-vm", SSHUser: "root"}
-	got, err := renderUserData(target, "ssh-ed25519 AAAA test", nil)
+	got, err := renderUserData(target, "ssh-ed25519 AAAA test", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestRenderUserDataKeepsLegacyWithoutServices(t *testing.T) {
 
 func TestRenderUserDataWithServicesHasOneWriteFilesBlock(t *testing.T) {
 	target := &Target{Name: "test-vm", SSHUser: "root"}
-	got, err := renderUserData(target, "ssh-ed25519 AAAA test", func() *ServiceBootstrap {
+	got, err := renderUserData(target, "ssh-ed25519 AAAA test", nil, func() *ServiceBootstrap {
 		v := testServiceBootstrap(t)
 		return &v
 	}())
