@@ -16,6 +16,10 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Check candidate CI validation
@@ -68,14 +72,25 @@ jobs:
       - name: Install Python (for ansible_callback tests)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       # internal/spec runs the Wazuh Python harnesses (real Ansible tasks, PyYAML);
       # TestWazuhHarnessPrerequisitesFailLoudly and TestCIProvisionsWazuhHarnessPrerequisites
       # fail a shard that lacks them. The pin and collections follow the delivery image
       # (cmd/pilot/cmd/ansible_core_pin_consistency_test.go).
+      - name: Cache Ansible toolchain and pip
+        if: matrix.group == 'spec' || matrix.group == 'cmd'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.ansible/collections
+          key: ansible-py312-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'images/Dockerfile.pilot-cli') }}
+          restore-keys: |
+            ansible-py312-${{ runner.os }}-
+
       - name: Install Ansible toolchain and PyYAML (Wazuh harnesses)
-        if: matrix.group == 'spec'
+        if: matrix.group == 'spec' || matrix.group == 'cmd'
         run: |
           python3 -m pip install "ansible-core==2.19.*" pyyaml
           ansible-galaxy collection install ansible.posix community.docker community.postgresql community.general
@@ -84,9 +99,11 @@ jobs:
         run: go mod download
 
       - name: go vet
+        if: matrix.group == 'rest'
         run: go vet ./...
 
       - name: go build
+        if: matrix.group == 'rest'
         run: go build ./...
 
       # The live driver of the Go identity reconcile builds pilot with this tag
@@ -98,6 +115,7 @@ jobs:
       # driver's arms rely on, and it is a test of the tagged build only, so
       # nothing else runs it (TestCITaggedStepRunsThePlacementTests).
       - name: go build, vet and test with the live-driver hooks
+        if: matrix.group == 'rest'
         run: |
           go build -tags identity_live_hooks ./...
           go vet -tags identity_live_hooks ./internal/livehooks/ ./internal/identityreconcile/ ./internal/freeiparpc/ ./cmd/...
@@ -143,12 +161,7 @@ jobs:
 
       - name: ansible_callback unit tests
         if: matrix.group == 'rest'
-        working-directory: ansible_callback
-        run: python3 -m unittest test_pilot_diagnose.py -v
-
-      - name: Duplicate YAML key check (repo-wide)
-        if: matrix.group == 'rest'
-        run: python3 scripts/check-yaml-duplicate-keys.py
+        run: make test-callback
 
       - name: Go CI evidence runtime tests
         if: matrix.group == 'rest'
@@ -168,7 +181,7 @@ jobs:
           cache: true
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           pattern: go-shard-${{ github.run_attempt }}-*
@@ -202,6 +215,16 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Cache Ansible toolchain and pip
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.ansible/collections
+          key: ansible-py312-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'images/Dockerfile.pilot-cli') }}
+          restore-keys: |
+            ansible-py312-${{ runner.os }}-
+
       - name: Install ansible toolchain
         run: |
           python3 -m pip install "ansible-core==2.19.*" ansible-lint pyyaml requests
@@ -225,6 +248,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Cache Ansible toolchain and pip
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.ansible/collections
+          key: ansible-py312-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'images/Dockerfile.pilot-cli') }}
+          restore-keys: |
+            ansible-py312-${{ runner.os }}-
       - name: Install ansible toolchain
         run: |
           python3 -m pip install "ansible-core==2.19.*" ansible-lint pyyaml requests
@@ -353,7 +385,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
