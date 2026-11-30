@@ -2,13 +2,18 @@
 
 ## Phase 3a：HBAC 的 Go 階段（PR #396 積木，PR #418 接線與 live，P3-5 與 P3-6）
 
-目前狀態：**待重跑（沒有對目前 HEAD 有效的 live 結果）**。先前的 candidate `7c6561ae392d9f4138c4b20d81bc8b425a37c78f`（tree `80281cfaaa36bd95d38ce0a20cf91dd26caedbb0`，2026-11-20）已因整合 main 而**失效**：main 帶來的是 PR #396 的最終 writer（停用提前到 stage H3、`name_collision_with_grant`、規則身分檢查）、#394 的密碼參照與憑證 no_log 拆分，這些都不在那次 live 測的程式碼裡（AGENTS.md §1.5：candidate 之後影響執行結果的變更使舊 evidence 失效）。對整合後的 candidate 重跑之後，會由後續的 evidence-only commit 改寫這一段與 [PR #418 驗收紀錄](pr-418.md)。
+目前狀態：**PASS**。驗收日期 2026-11-30，candidate `c86614f383c5ecf6edc276d469b72a762ad6b0fa`，tree `12be28556dc6119a74fdc6eebbcd2017aa8a3608`（branch `feat/freeipa-go-reconcile-hbac-wire`，已合併 main，含 #396 的最終 writer、#394 的密碼參照與憑證 no_log 拆分，以及這個 PR 的 F4／F5／F6 變更）。機器產生的 record 由 pilot 寫出，指標如下：
+
+| Record | Tested commit | Outcome | Finished (UTC) | Verify |
+|---|---|---|---|---|
+| [pr-418.md](pr-418.md) | `c86614f383c5ecf6edc276d469b72a762ad6b0fa` | success | 2026-11-30 12:50 | PASS 24/0/0 |
 
 - **範圍**：`pilot reconcile --component freeipa-identity --engine golang --scope full --force`：Go(users/groups) → playbook 第 1 次 apply（延後授權快取的結算）→ Go(HBAC)（services、rules、成員、分類、enabled、刪除、`allow_all` lockdown）→ playbook 第 2 次 apply（`--tags client-cache`，結算）。
 - **Target**：拋棄式 `vm-target` VM：一台 FreeIPA 4.13.4 server（AlmaLinux 9.8）與一台 enrolled client（Ubuntu 24.04）；只在這裡實跑，沒有任何正式環境。
-- **先前 candidate 的結果（已失效，只作為歷史，不是目前的驗收）**：`7c6561ae` 上 13 個 arm（基線 A1 加 H0 到 H11）曾通過；細節在 [PR #418 驗收紀錄](pr-418.md)。整合 main 之後尚未重跑，也沒有任何 Phase 2 arm 對接線後的流程重跑過。
-- **實跑抓到並修掉的**：`hbactest` 的答案沒有內層 `result`，client 的成功契約原本拒絕它，lockdown 的 proof 因此一律失敗（allow_all 沒被動）；計畫為空時 HBAC 階段誤印「讀回不一致」。
-- **未達**：正式規模的 rule 數與讀取成本（K9）、多台 client 的結算成本、apply 時才被阻擋的 HBAC 階段（只有假 server 測試）。
+- **結果（全部在這個 candidate 上實跑）**：預設模式的正式鏈 L1–L6 通過（L3 `changed=0`、`freeipa-identity.md` 24/0/0、L6 `changed=0`）；`TestLiveHBACDriver` 15／15 arm（A1 加 H0 到 H13）PASS、0 skip，3814.7 秒；`TestLiveGoApplyDriver` 的 12 個混合 arm（A1 baseline、A16、H1–H6、A17(iii)×2、A17(iv)、A23(d)）PASS、0 skip，1586.9 秒；三個 negative control（F1 的 H12、F4 的 H11、F6 的 H13）各在被變更的 arm 以該 invariant 失敗；手動 run：go 模式不帶 tag 的 playbook `changed=0`（帶與不帶 `defer`），以及兩台主機在 `staging` 環境 group 的混合 run 結束碼 0、冪等性檢查真的執行。
+- **前一個 candidate**：`f18e9c7c` 先跑過（正式鏈 PASS、Phase 2 12/12、HBAC driver 13/15）；H11 與 H13 失敗在 arm 的斷言比對到 gate 的 TASK 名稱，product 是對的；`c86614f3` 只改了那個測試檔（test-only），全部重跑。細節在 [PR #418 驗收紀錄](pr-418.md)。
+- **實跑抓到並修掉的（先前 candidate 的記錄）**：`hbactest` 的答案沒有內層 `result`，client 的成功契約原本拒絕它，lockdown 的 proof 因此一律失敗；計畫為空時 HBAC 階段誤印「讀回不一致」。
+- **未達**：正式規模的 rule 數與讀取成本（K9）、多台 client 的結算成本、apply 時才被阻擋的 HBAC 階段（只有假 server 測試）、F3（grant 與 Go HBAC 階段並存）、`duplicate_rule` 的 live 案例、自然故障、N8（第二次 Ctrl-C）、replica 與非 Ubuntu client、正式環境的 staging／prod 路徑。
 
 ## Phase 3a：HBAC 組件的 playbook 變更（PR #396）
 
@@ -18,7 +23,7 @@
 |---|---|---|---|---|
 | [pr-396.md](pr-396.md) | `e66bf74ef4abfcf43705ea7d2f6fdba05ac04993` | success | 2026-11-26 10:07 | PASS 24/0/0 |
 
-- **範圍**：`freeipa-identity-apply.yml` 新增選用的 `-e pilot_identity_hbac_engine=go`、`-e pilot_identity_cache_settle=defer` 與對應 gate，並與 main 的憑證拆分（#142／#216）合併。Go 的 HBAC writer、lockdown 與 `ExecuteHBAC`（含這一輪的 H3 規則身分檢查與 H8 回滾預算修正）**沒有接到任何入口**，不能在 VM 上證明，只有假 server 的回歸測試。
+- **範圍**：`freeipa-identity-apply.yml` 新增選用的 `-e pilot_identity_hbac_engine=go`、`-e pilot_identity_cache_settle=defer` 與對應 gate，並與 main 的憑證拆分（#142／#216）合併。Go 的 HBAC writer、lockdown 與 `ExecuteHBAC`（含這一輪的 H3 規則身分檢查與 H8 回滾預算修正）**沒有接到任何入口**，不能在 VM 上證明，只有假 server 的回歸測試。（這是 `e66bf74e` 當時的事實：writer 還沒有接到任何入口；在 PR #418 的 branch 上它已接到 `pilot reconcile --engine golang --scope full`，live 結果見上一節。）
 - **Target**：兩台拋棄式 `vm-target` VM：FreeIPA 4.13.4 server（AlmaLinux 9）與一台 enrolled client（Ubuntu 24.04）；沒有任何正式環境。
 - **結果**：預設模式的正式鏈 L1–L6 全部通過（L3 `changed=0`、L4 `changed=70`、`freeipa-identity.md` 24/0/0、L6 `changed=0`），並在 `-v` 下建立帶 `password.initial` 的使用者、輸出 0 筆秘密；同一 candidate 前兩次執行因 lab 名冊的錯誤在 L3（變更前）與 L4（自動 rollback 成功）失敗，寫在 record 的失敗路徑。go 模式的手動執行、gate 與 tag 的負向案例是在上一個 candidate `5882eaba` 做的，沒有重跑（playbook 與它讀的檔案逐位元組相同）。
 - **已知限制**：Go 的 HBAC 階段、H1–H8 stage、lockdown 證明與回滾、K9／K10、混合 run 的 transaction 與結束碼、登入 oracle 都不在這份 record（P3-5、P3-6）；手動執行不是正式鏈；只驗證 ansible-core 2.19.2 與單一 server。
