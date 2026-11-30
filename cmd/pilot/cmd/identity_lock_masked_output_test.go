@@ -65,6 +65,11 @@ func TestIdentityLockTargetRefusesWhatAnsibleMasked(t *testing.T) {
 		// runs on, and the base takes the placeholder for a host pattern.
 		{name: "H3: target_group is masked", inventory: effectiveInventory, replay: maskedReplay{extraVars: "target-group-list.stdout"},
 			want: []string{"target_group", "2.22"}},
+		// A variable NAME of the extra vars that holds a vault value is masked (a vault value "group"
+		// prints target_group as target_<placeholder>): the key is not found, which is not "unset".
+		// The base reads the group as the default one and derives the lock for the wrong target.
+		{name: "H3b: the name target_group is masked in the extra vars", inventory: effectiveInventory, replay: maskedReplay{extraVars: "extra-vars-name-masked-list.stdout"},
+			want: []string{"2.22", "target_group"}},
 		// (iv): a masked number makes a listing that is not JSON; the failure names the masking
 		// instead of an "invalid character".
 		{name: "the run's listing does not parse: a masked number", inventory: effectiveInventory, replay: maskedReplay{runVars: "number-masked-list.stdout"},
@@ -136,6 +141,16 @@ func TestIdentityLockTargetStillReadsWhatAnsibleDidNotMask(t *testing.T) {
 		}
 		if host != "ipa-1" || target.Host != "ipa-1" {
 			t.Fatalf("host %q, target %+v", host, target)
+		}
+	})
+
+	t.Run("a listing with no placeholder: target_group is read as before and moves the lock", func(t *testing.T) {
+		// Real tools only: no placeholder in the extra vars, and `-e target_group=other` points the
+		// playbook, and so the lock, at the other group's host.
+		inv := writeEffectiveInventory(t, effectiveInventory)
+		host, target, err := lockTargetFor(t, inv, nil, "-e", "target_group=other")
+		if err != nil || host != "ipa-2" || target.Host != "192.0.2.30" {
+			t.Fatalf("host %q, target %+v, err %v: want ipa-2 at 192.0.2.30", host, target, err)
 		}
 	})
 

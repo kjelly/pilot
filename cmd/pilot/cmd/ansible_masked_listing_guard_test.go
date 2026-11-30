@@ -21,7 +21,7 @@ import (
 // reads a value, a host name or a variable name out of such a listing and acts on it (a password it
 // sends, an address it connects to, a host it locks) acts on the placeholder. Issues #322, #397 and
 // #398 will read more values out of the run's listing, so the next reader is a matter of time. This
-// guard sees two things in the Go code of cmd/ and internal/ and refuses an unclassified one:
+// guard sees three things in the Go code of cmd/ and internal/ and refuses an unclassified one:
 //
 //  1. every place that starts `ansible-inventory` (a string literal "ansible-inventory", and the
 //     evidence controller's containerized alias): it must be in ansibleInventoryStarts with a class
@@ -29,7 +29,10 @@ import (
 //  2. every function of cmd/pilot/cmd that reads a host's variables straight off a listing (a
 //     `.HostVars` or `.Hostvars` field): it must be in rawHostVarsReaders with a class and a reason,
 //     and the functions that decide a credential, a connection or a lock target
-//     (mustReadHostVarsThroughTheAccessor) must call hostVarsOf instead and read no field.
+//     (mustReadHostVarsThroughTheAccessor) must call hostVarsOf instead and read no field;
+//  3. the two places that decide from variable NAMES (hostVarsOf for a host entry,
+//     targetGroupFromExtraVars for the extra vars) must both ask maskedVariableName, the one
+//     predicate (mustAskTheMaskedNamePredicate).
 //
 // What it does not see: a reader that decodes the listing's JSON itself into another type and never
 // names `HostVars`; a tool started through a name built at run time; `ansible --list-hosts` (not
@@ -70,10 +73,10 @@ var ansibleInventoryStarts = map[string]listingSite{
 		reason: "the one loader of a snapshot (the preflight, the lock and the run's variables all come through it): a listing that does not parse is read by parseDeployInventorySnapshot, whose failures name the masking (listingParseError)",
 		calls:  []string{"parseDeployInventorySnapshot"}},
 	"cmd/pilot/cmd/identity_lock_effective.go::loadEffectiveTargetGroup": {class: listingChecked,
-		reason: "the extra-vars-only listing that decides which group the playbook runs on: a document that does not parse names the masking, and a target_group that holds the placeholder is refused (targetGroupFromExtraVars)",
+		reason: "the extra-vars-only listing that decides which group the playbook runs on: a document that does not parse names the masking, and a target_group value or a variable name that holds the placeholder is refused (targetGroupFromExtraVars, which asks maskedVariableName)",
 		calls:  []string{"listingParseError", "targetGroupFromExtraVars"}},
 	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingSeparate,
-		reason: "the deploy preflight reads contract input values from the listing under the run's -e and vault, and a masked value is checked as if it were the input (#455 to-do 3: whether ansible-core 2.22 is supported at all needs a person)"},
+		reason: "the deploy preflight reads contract input values and host variables from the listing under the run's -e and vault, and checks a masked value as if it were the input. It is more than display: completeDependencyBindingVars (deploy_dependency_plan.go, reached from deploy.go through this function) picks the dependency provider host's ansible_host out of the listing and passes it as `-e <binding input>=<address>` to the apply playbook, so a masked address goes into a playbook run, and it falls back to the inventory NAME when that host's hostvars key is masked, so a wrong address does too. NOT fixed here: Issue #456 scopes itself to the Go engine's password and the identity lock, and whether ansible-core 2.22 is supported at all is a person's decision (#455 to-do 3)"},
 	"cmd/pilot/cmd/network_check.go::resolveNetworkCheckInventory": {class: listingSeparate,
 		reason: "`pilot network-check` plans probes from the addresses and groups of a listing made without the run's -e; a masked address makes a probe fail, never a write (#455)"},
 	"internal/tools/per_host_verify.go::(*VerifySpecTool).runAnsibleInventoryHost": {class: listingSeparate,
@@ -101,9 +104,9 @@ var rawHostVarsReaders = map[string]listingSite{
 	"cmd/pilot/cmd/deploy_roster_references.go::precheckRosterReferences": {class: listingSeparate,
 		reason: "the deploy preflight judges which roster references the run would render from the run's variables; under 2.22 it judges against masked values (#455 to-do 3)"},
 	"cmd/pilot/cmd/gateway_scope.go::resolveGatewayScopeHosts": {class: listingSeparate,
-		reason: "pilot gateway-scope maps inventory aliases to ipa_client_fqdn read from a listing made without the run's -e (#455)"},
+		reason: "pilot gateway-scope maps inventory aliases to ipa_client_fqdn read from a listing made without the run's -e, and publishes the result as a FreeIPA hostgroup; a mapping whose hostvars key is masked is ignored, so an alias is judged by its own name (traced, not executed). Not fixed here, it is not the Go engine's password or the identity lock (#455)"},
 	"cmd/pilot/cmd/identity_lock_effective.go::loadEffectiveTargetGroup": {class: listingChecked,
-		reason: "reads the one host `localhost` of the extra-vars-only listing; the target group goes through targetGroupFromExtraVars", calls: []string{"targetGroupFromExtraVars"}},
+		reason: "reads the one host `localhost` of the extra-vars-only listing; the target group goes through targetGroupFromExtraVars, which refuses a masked value and a masked variable name", calls: []string{"targetGroupFromExtraVars"}},
 	"cmd/pilot/cmd/mcp_diagnose_evidence.go::collectDiagnoseIdentities": {class: listingSeparate,
 		reason: "the diagnose tools read ansible_become from a network-check listing to describe a run, not to act (#455)"},
 	"cmd/pilot/cmd/mcp_diagnose_tools.go::diagnoseLoginHandler": {class: listingSeparate,
@@ -121,6 +124,14 @@ var mustReadHostVarsThroughTheAccessor = map[string]string{
 	"cmd/pilot/cmd/identity_lock.go::identityLockTarget":    "the host the identity lock goes to and the settings it connects with",
 	"cmd/pilot/cmd/reconcile_golang.go::golangPreflightFor": "the Go engine's roster path and ssh target for the host",
 	"cmd/pilot/cmd/reconcile_golang.go::golangRunVars":      "the variables a password reference is resolved against",
+}
+
+// mustAskTheMaskedNamePredicate are the functions that decide from variable NAMES that a listing
+// can be read: the host entry of a snapshot and the extra vars of the target-group listing. Both
+// call maskedVariableName, the one predicate (a second copy of the loop is how they drift).
+var mustAskTheMaskedNamePredicate = map[string]string{
+	"cmd/pilot/cmd/ansible_masked_listing.go::(deployInventorySnapshot).hostVarsOf": "the variables of a host entry",
+	"cmd/pilot/cmd/identity_lock_effective.go::targetGroupFromExtraVars":            "the extra vars that say which group the play runs on",
 }
 
 type listingScan struct {
@@ -201,7 +212,7 @@ func scanListingReaders(t *testing.T, sources map[string]string) listingScan {
 }
 
 // listingProblems is what the guard reports for a scan against the tables.
-func listingProblems(scan listingScan, starts, raw map[string]listingSite, accessor map[string]string) []string {
+func listingProblems(scan listingScan, starts, raw map[string]listingSite, accessor, nameChecked map[string]string) []string {
 	var problems []string
 	check := func(what string, found map[string]bool, table map[string]listingSite) {
 		for key := range found {
@@ -238,6 +249,13 @@ func listingProblems(scan listingScan, starts, raw map[string]listingSite, acces
 		}
 		if scan.raw[key] {
 			problems = append(problems, fmt.Sprintf("%s (%s) reads a HostVars field itself: that is a way around hostVarsOf", key, why))
+		}
+	}
+	for key, why := range nameChecked {
+		if _, ok := scan.calls[key]; !ok {
+			problems = append(problems, fmt.Sprintf("%s (%s) is not found: the masked-name table is stale", key, why))
+		} else if !scan.calls[key]["maskedVariableName"] {
+			problems = append(problems, fmt.Sprintf("%s (%s) must ask maskedVariableName, the one predicate for a masked variable name, and it does not", key, why))
 		}
 	}
 	sort.Strings(problems)
@@ -300,7 +318,7 @@ func TestRegression_ListingReadersAreClassifiedAgainstMasking(t *testing.T) {
 	if len(scan.starts) < 4 || len(scan.raw) < 5 {
 		t.Fatalf("the scan found %d starts and %d raw readers: it is not finding them (found %v and %v)", len(scan.starts), len(scan.raw), scan.starts, scan.raw)
 	}
-	for _, p := range listingProblems(scan, ansibleInventoryStarts, rawHostVarsReaders, mustReadHostVarsThroughTheAccessor) {
+	for _, p := range listingProblems(scan, ansibleInventoryStarts, rawHostVarsReaders, mustReadHostVarsThroughTheAccessor, mustAskTheMaskedNamePredicate) {
 		t.Error(p)
 	}
 }
@@ -316,7 +334,7 @@ func known() { deployAnsibleCommand(ctx, "ansible-inventory", "-i", inv, "--list
 `,
 	}
 	problems := func(sources map[string]string, starts, raw map[string]listingSite, accessor map[string]string) []string {
-		return listingProblems(scanListingReaders(t, sources), starts, raw, accessor)
+		return listingProblems(scanListingReaders(t, sources), starts, raw, accessor, nil)
 	}
 	has := func(ps []string, want string) bool {
 		for _, p := range ps {
@@ -397,6 +415,17 @@ func decide(snapshot deployInventorySnapshot, host string) { _ = snapshot.HostVa
 func decide(snapshot deployInventorySnapshot, host string) { vars, _, _ := snapshot.hostVarsOf(host); _ = vars }
 `}
 		if ps := problems(src, none, none, map[string]string{"cmd/pilot/cmd/b.go::decide": "decides a target"}); len(ps) != 0 {
+			t.Fatalf("problems = %v", ps)
+		}
+	})
+	t.Run("a function that decides from variable names and does not ask the one predicate", func(t *testing.T) {
+		src := map[string]string{"cmd/pilot/cmd/c.go": `package cmd
+func group(vars map[string]any) { for name := range vars { _ = strings.Contains(name, "x") } }
+func fine(vars map[string]any) bool { return maskedVariableName(vars) }
+`}
+		table := map[string]string{"cmd/pilot/cmd/c.go::group": "the extra vars", "cmd/pilot/cmd/c.go::fine": "a host entry", "cmd/pilot/cmd/c.go::gone": "removed"}
+		ps := listingProblems(scanListingReaders(t, src), none, none, nil, table)
+		if !has(ps, "c.go::group (the extra vars) must ask maskedVariableName") || !has(ps, "c.go::gone (removed) is not found") || has(ps, "c.go::fine") {
 			t.Fatalf("problems = %v", ps)
 		}
 	})

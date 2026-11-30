@@ -34,22 +34,7 @@ func TestMasked(t *testing.T) {
 			if got := Masked(tc.in); got != tc.want {
 				t.Fatalf("Masked(%q) = %v, want %v", tc.in, got, tc.want)
 			}
-			if got := MaskedBytes([]byte(tc.in)); got != tc.want {
-				t.Fatalf("MaskedBytes(%q) = %v, want %v", tc.in, got, tc.want)
-			}
 		})
-	}
-}
-
-// MaskedBytes is for a listing that does not parse yet: a masked number is printed unquoted, which
-// is not JSON, so the check has to work on the text.
-func TestMaskedBytesSeesAListingThatIsNotJSON(t *testing.T) {
-	notJSON := []byte("{\n    \"port\": " + MaskPlaceholder + "\n}\n")
-	if !MaskedBytes(notJSON) {
-		t.Fatal("a masked number in a document that is not JSON was not seen")
-	}
-	if MaskedBytes([]byte("{\n    \"port\": 389\n}\n")) {
-		t.Fatal("a document with no placeholder was reported masked")
 	}
 }
 

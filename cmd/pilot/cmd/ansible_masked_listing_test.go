@@ -33,15 +33,15 @@ func TestTheMaskedCapturesAreMaskedOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 9 {
-		t.Fatalf("%d captures in %s, want the 9 the tests list", len(entries), maskedFixtureDir)
+	if len(entries) != 10 {
+		t.Fatalf("%d captures in %s, want the 10 the tests list", len(entries), maskedFixtureDir)
 	}
 	for _, e := range entries {
 		data, err := os.ReadFile(filepath.Join(maskedFixtureRoot, e.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !ansible.MaskedBytes(data) {
+		if !ansible.Masked(string(data)) {
 			t.Errorf("%s holds no placeholder as ansible.MaskPlaceholder spells it: the constant is not what ansible-core 2.22.0 prints, or the file is not a capture of masked output", e.Name())
 		}
 		if strings.Contains(string(data), "sentinel") {
@@ -207,5 +207,36 @@ func TestGolangRunVarsOfMaskedOutput(t *testing.T) {
 				t.Fatalf("UserInitialPassword = (value kept %v, %s), want the masked reason", got != "", reason)
 			}
 		})
+	}
+}
+
+// maskedVariableName is the one predicate for "a variable read by name may be the one that is
+// missing": the names of a map, not its values.
+func TestMaskedVariableName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vars map[string]any
+		want bool
+	}{
+		{"nil", nil, false},
+		{"no names masked", map[string]any{"target_group": "web", "ipa_note": "x"}, false},
+		{"a masked name", map[string]any{"target_" + ansible.MaskPlaceholder: "web"}, true},
+		{"a name that is the placeholder", map[string]any{ansible.MaskPlaceholder: "web"}, true},
+		{"a masked value is not a masked name", map[string]any{"ipa_note": ansible.MaskPlaceholder}, false},
+		{"a masked key below the top level is not a variable name here", map[string]any{"a": map[string]any{"b_" + ansible.MaskPlaceholder: 1}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskedVariableName(tc.vars); got != tc.want {
+				t.Fatalf("maskedVariableName(%v) = %v, want %v", tc.vars, got, tc.want)
+			}
+		})
+	}
+	// The real capture: the one host of the extra-vars listing has the name target_<mask>.
+	snapshot, err := parseDeployInventorySnapshot(readMaskedFixture(t, "extra-vars-name-masked-list.stdout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maskedVariableName(snapshot.HostVars["localhost"]) {
+		t.Fatal("the capture's masked variable name was not seen")
 	}
 }

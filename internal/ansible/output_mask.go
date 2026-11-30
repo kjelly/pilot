@@ -1,9 +1,6 @@
 package ansible
 
-import (
-	"bytes"
-	"strings"
-)
+import "strings"
 
 // MaskPlaceholder is the text ansible-core 2.22 and later print in place of a secret in
 // everything Ansible displays, `ansible-inventory --list` and `--host` included (the fixed
@@ -28,10 +25,6 @@ const MaskedCause = "ansible-core 2.22 and later print " + MaskPlaceholder +
 
 // Masked reports whether s holds MaskPlaceholder: whether Ansible masked all of it or a part.
 func Masked(s string) bool { return strings.Contains(s, MaskPlaceholder) }
-
-// MaskedBytes is Masked for output that is not parsed yet, such as a listing before its JSON is
-// decoded (a masked number makes that decoding fail, and the failure must name the cause).
-func MaskedBytes(b []byte) bool { return bytes.Contains(b, []byte(MaskPlaceholder)) }
 
 // MaskedValue reports whether a value decoded from Ansible's JSON output (string, bool, float64,
 // nil, []any or map[string]any) holds MaskPlaceholder in a string or in a mapping key at any depth.

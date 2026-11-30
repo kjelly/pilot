@@ -37,6 +37,8 @@ import (
 //	target-group-list.stdout             -i localhost, --list   target_group comes from the vault file: masked
 //	extra-vars-list.stdout               -i localhost, --list   extra vars only, no target_group
 //	extra-vars-number-masked-list.stdout -i localhost, --list   extra vars only, a masked number
+//	extra-vars-name-masked-list.stdout   -i localhost, --list   `-e target_group=web -e @vault.yml` where the vault holds a value "group":
+//	                                                            the NAME target_group prints as target_<mask> (and the group "ungrouped" as un<mask>ed)
 //
 // The last three are made with ANSIBLE_VARS_ENABLED= and ANSIBLE_INVENTORY_ENABLED=host_list, as
 // loadEffectiveTargetGroup runs it.

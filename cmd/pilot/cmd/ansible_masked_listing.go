@@ -39,6 +39,20 @@ func listingParseError(what, raw string, cause error) error {
 	return fmt.Errorf("%s: %w (%s): %w", what, errAnsibleMasked, ansible.MaskedCause, cause)
 }
 
+// maskedVariableName reports whether any variable name of vars holds the placeholder. It is the
+// one predicate for "a variable that is read by name may be the one that is missing": the host
+// entry of a listing (hostVarsOf) and the extra vars of the target-group listing
+// (targetGroupFromExtraVars) both ask it, so the two cannot drift
+// (TestRegression_ListingReadersAreClassifiedAgainstMasking keeps both calling it).
+func maskedVariableName(vars map[string]any) bool {
+	for name := range vars {
+		if ansible.Masked(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // namesHost reports whether the listing names host in a group (the hosts of a group are listed
 // even when the host has no variables of its own).
 func (s deployInventorySnapshot) namesHost(host string) bool {
@@ -71,10 +85,8 @@ func (s deployInventorySnapshot) hostVarsOf(host string) (vars map[string]any, o
 	}
 	vars, ok = s.HostVars[host]
 	if ok {
-		for name := range vars {
-			if ansible.Masked(name) {
-				return nil, false, fmt.Errorf("%w (%s): a variable name of %s holds the placeholder, so a variable that is read by name may be the one that is missing", errAnsibleMasked, ansible.MaskedCause, host)
-			}
+		if maskedVariableName(vars) {
+			return nil, false, fmt.Errorf("%w (%s): a variable name of %s holds the placeholder, so a variable that is read by name may be the one that is missing", errAnsibleMasked, ansible.MaskedCause, host)
 		}
 		return vars, true, nil
 	}
