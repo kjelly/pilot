@@ -144,6 +144,9 @@ vm_target:
 - `vm-target` 的 persistent flag `--remote <remote-id>`。解析順序：旗標，其次 `vm_target.default_remote`，都沒有就是本機。
 - `--remote ""` 明確指定本機，蓋過 `default_remote`。
 - 設定檔讀不到或不是合法 YAML 時，除了 `--remote ""` 之外一律報錯：此時無法判斷 `default_remote` 是否指定了遠端，猜成本機會把 VM 建錯主機（其他指令維持既有的「警告後用預設值」）。
+  - 明確以 `--config <path>` 指定的檔案不存在，也是「讀不到」：報錯並點名該檔案（`config.LoadFile`，錯誤原樣回傳，含 not-exist），不當成空設定。`--remote ""`（或 `--remote=`）先短路，不讀檔，仍是本機。
+  - 沒有給 `--config` 時讀預設位置（`$XDG_CONFIG_HOME/pilot/config.yaml`），該檔不存在就是「沒有設定」，等同本機（`config.Load` 的既有語意，其他指令仰賴它，不改）。
+  - `run`、`verify`、`topology` 等入口一視同仁：它們各自把 `--config` 取出（不傳給 `ansible-playbook` 或 `pilot verify`），讀不到時在任何對主機的動作之前報錯。
 - `run`、`verify`（`DisableFlagParsing`）用 `extractValueFlag` 取出 `--remote id` 與 `--remote=id`，取出後不得出現在傳給 `ansible-playbook` 的參數裡。`--` 之後的 `--remote` 不處理。
 - remote 模式下 `--vm-dir` 與 `--data-dir` 指的是本機；遠端路徑只來自設定檔。remote 模式下帶 `--vm-dir` 報錯。
 
@@ -201,7 +204,7 @@ Controller 對結果的分類（每一種都有測試）：
 | 觀察到的結果 | 回報 |
 |---|---|
 | ssh 結束碼 255，或沒有收到完整的 JSON | 傳輸失敗。`up`、`down`、`rollback`、`reset`、`resize_disk`、`snapshot` 的訊息要說「結果未知，請用 `list --remote` 確認」；不自動重試 |
-| 收到 JSON，`ok: false` | 操作失敗，顯示 `error.kind` 與 `message` |
+| 收到 JSON，`ok: false` | 操作失敗，顯示 `error.kind` 與 `message`。`up` 的 `ok: false` **不代表遠端沒有東西**：Worker 的 teardown 是 best-effort、`--keep-on-failure` 會刻意保留 VM、VM 起來之後的步驟也可能失敗。Controller 不從錯誤類別推論遠端狀態，見 §5.2 |
 | `exec` 的 `ok: true`、`exit_code` 非 0 | 這是 guest 指令的結果，不是錯誤：結束碼原樣交給呼叫者（wire、clock recovery 讀它）。`vm-target exec` 與本機一致，不因 guest 指令的非 0 結束碼而失敗 |
 | 超過 `request_timeout` | 逾時；終止 ssh 子行程（含其 process group），訊息同傳輸失敗 |
 
@@ -257,9 +260,11 @@ type vtBackend interface {
   - `Dir`、`OverlayPath`、`SeedPath` 清空。
   - `Conn` 填入 §5.4 的連線設定。
 - `Up`：先確保 Controller 金鑰存在，把公鑰放進 `extra_authorized_keys`。成功後把 `host_key` 寫進 known_hosts（§5.3），再清本機 fact cache（§5.5）。
-  - `up` 失敗時，Controller 只刪除「這次呼叫建立的」session 目錄（呼叫前不存在的）；呼叫前已存在的 session 屬於可能還活著的 target（Worker 對已存在的名稱回 `failed`），其金鑰與 known_hosts 是唯一的入口，不刪，本機 fact cache 也不動（沒有建立任何東西）。傳輸失敗（結果未知）與 `--keep-on-failure` 都保留 session。
+  - session（金鑰、known_hosts）是到達或清理遠端 target 的唯一入口，所以只有在 Worker 明確表示「這個名稱不存在」之後才刪：`down` 成功，或 `not_found`。永遠不由 `up` 的錯誤類別推論。
+  - `up` 收到 Worker 的 `ok: false` 時，Controller 只在「這次呼叫建立了 session、沒有 `--keep-on-failure`、且緊接著對同一名稱送 `get` 得到 `not_found`」三者同時成立時才刪除該 session。`get` 回其他結果（target 存在、host key 讀不到而失敗、傳輸失敗）一律保留 session，錯誤訊息指引 `pilot vm-target down --remote <id> --name <name>`。呼叫前已存在的 session 屬於可能還活著的 target（Worker 對已存在的名稱回 `failed`），不刪；本機 fact cache 也不動（這次呼叫沒有得知任何 target 被建立）。傳輸失敗（結果未知）與 `--keep-on-failure` 都保留 session。
+  - 呼叫前尚不存在的 session 目錄若在送出 request 之前就建立失敗（`EnsureKey` 失敗），由 `EnsureKey` 自己移除它在這次呼叫建立的目錄；那時還沒有任何 request 到達遠端，沒有 target 需要入口。除此之外 `Up` 本身沒有任何移除 session 的呼叫（`internal/vmremote` 的 lint 鎖住：只有 `Down`、確認 `not_found` 後的路徑與 `EnsureKey` 可以移除）。
 - `Rollback`、`Reset`：成功後用回傳的 `host_key` 重寫 known_hosts，清本機 fact cache。
-- `Down`：成功後刪除本機的 session 目錄與 ControlPath 目錄，清本機 fact cache。Worker 回 `not_found` 時視為成功（冪等），仍清本機資料。
+- `Down`：成功後刪除本機的 session 目錄與 ControlPath 目錄，清本機 fact cache。Worker 回 `not_found` 時視為成功（冪等），仍清本機資料。`Down` 不重讀 guest host key（不呼叫 `get`）：host key 讀不到的 running target（例如 `--keep-on-failure` 保留、guest ssh 一直沒有通的 VM）仍必須能被 `down`。target 的 inventory 名稱與 ControlPath 目錄所需的資料（`Hosts`、`created_at`）取自 Worker 的 `list`（只讀 state），不是 `get`。Worker 已經沒有這個 target 時（`not_found`），建立時間未知，ControlPath 目錄無法推算而留著，這是既有限制（它只放 ssh master socket）。CLI 的 `down` 只在 `get` 回 `not_found` 時當成打錯名字而中止；其他的讀取失敗不阻擋 `down`，繼續交給 `Down`。
 - 同時進行的 request 數量用 semaphore 限制在 `max_parallel`。
 
 Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(stateDir, vmDir)`，只做 dispatch，不含業務邏輯。
@@ -277,7 +282,8 @@ Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(
 - `extra_authorized_keys` 的每一項在 Worker 端驗證：單行、`ssh-ed25519`／`ssh-rsa`／`ecdsa-sha2-*` 開頭、第二欄是合法 base64、沒有控制字元、不以 option（`command=`、`from=` 等）開頭、長度上限 8 KiB；去除重複。任何一項不符就 `invalid_request`，不建 VM。
 - `Options` 新增 `ExtraAuthorizedKeys []string`；`buildSeed` 把它們接在既有那把公鑰之後。欄位為空時產生的 user-data 與現在逐 byte 相同（golden test）。
 - `Manager.Up` 在 SSH 可用後用自己的 guest SSH 讀 `/etc/ssh/ssh_host_ed25519_key.pub`，驗證為 ed25519 後存進 state 的 `Target.HostKey`（本機 target 讀不到只記 warning，`Up` 照常成功）。所有 snapshot 都在第一次開機之後建立，所以 rollback／reset 不會改變 host key。
-- Worker 回應 `up`、`get`、`rollback`、`reset` 時，running 且已有 IP 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時該操作失敗，不回傳連得到卻沒有 host key 的 target。停止的、或還沒有 IP 的 target（連線中斷而仍在遠端進行的 `up`）不讀，照原樣回傳，`down` 才找得到它。
+- Worker 的 `up` 要求讀得到 host key：Worker 以 `Options.RequireHostKey`（不在 wire 上，`UpArgs` 沒有這個欄位，Controller 無法關掉它）呼叫 `Manager.Up`，讀不到就在 `Up` 內以外層 `err` 失敗，走一般失敗路徑（沒有 `--keep-on-failure` 時 teardown 並清 state，有則保留），錯誤訊息帶讀取失敗的原因。本機的 `Up` 不設這個旗標：讀不到只記 warning（行為不變）。因此成功的 `up` 回應一定帶 `HostKey`。
+- Worker 回應 `get`、`rollback`、`reset` 時，running 且已有 IP 的 target 若沒有 `HostKey`（讀取失敗或舊 target），先經 guest SSH 補讀；讀不到時**只有該操作失敗**，不回傳連得到卻沒有 host key 的 target，也不阻擋 `down`（`down` 不走這條路，見 §5.2）。停止的、或還沒有 IP 的 target（連線中斷而仍在遠端進行的 `up`）不讀，照原樣回傳，`down` 才找得到它。
 - 邏輯名稱是 session 路徑的最後一層，`down` 與失敗的 `up` 會遞迴刪除它：名稱必須符合 `[A-Za-z0-9_.-]{1,128}` 且不是 `.` 或 `..`（本機 target 的名稱規則加上這兩個），不符時在任何 ssh 或檔案系統動作之前拒絕。
 - session 目錄的路徑必須符合 `sshdial` 的 `optionValueRe`（`^[A-Za-z0-9._,:@/+=-]+$`）；本機 data dir 路徑含其他字元時 `up` 直接報錯並說明原因。
 
@@ -481,6 +487,7 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | 驗收主機磁碟只剩 43 GiB | 驗收用最小的磁碟大小；結束後清理；擴充由使用者處理（§2.4） |
 | 重構碰到 evidence 最密集的 CLI 程式碼 | `Conn == nil` 的 golden 測試先寫、先綠，再改呼叫點 |
 | libvirt 把 base image（整條 backing chain）改成 `libvirt-qemu 0600`，domain 拆掉後沒有改回（驗收主機實測） | 無法讀取時：golden image 改用 raw image、overlay 以 `qemu-img create -u` 建立、digest 取自 `<image>.sha256`（已實作並實跑） |
+| `Manager.Up` 失敗後的 teardown 與 `Manager.Down` 是 best-effort（`m.teardown` 不回傳錯誤；service consumer 清理未驗證時保留 target） | Worker 的 `ok: false` 不保證遠端乾淨：Controller 因此不由 `up` 的錯誤推論遠端狀態，只在 Worker 對該名稱回 `not_found` 之後刪 session（§5.2）；其他情況保留 session 並指引 `down` |
 | 連線中斷後遠端 worker 仍繼續（`ssh -T` 沒有 tty，sshd 不送 SIGHUP） | 回報「結果未知」；`list` 看得到、`down` 經同一個 domain lock 等它做完再拆（A15 實跑） |
 
 ---
@@ -489,6 +496,7 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 
 | 日期 | 變更 |
 |---|---|
+| 2026-11-30 | 審查修正（同一類：Controller 不得由 mutating op 的錯誤類別推論遠端狀態，第三次出現）。MR-1：Worker 的 `up` 以 `RequireHostKey` 要求 host key（讀不到走一般失敗路徑，不留下 Controller 到不了的 VM）；Controller 只在 `get` 回 `not_found` 且沒有 `--keep-on-failure` 時才刪它建立的 session。SA-1：`Backend.Down` 不再先 `get`（改用 `list`），host key 讀不到的 target 仍可 `down`；CLI 的 `down` 只在 `ErrNotFound` 時中止。MR-2：明確的 `--config` 指向不存在的檔案是錯誤（`config.LoadFile`），不當成空設定。 |
 | 2026-11-26 | 初版計畫（26–43 人日，PR 0–8）。 |
 | 2026-11-26 | Phase 2（W10）完成：實跑紀錄 `docs/evidence/vm-target/remote-vm-target-topology.md`（candidate `c119018`，B1–B5 全過）；已知小缺陷：`topology up --remote` 的 inventory 提示少了 `--remote`。 |
 | 2026-11-26 | Phase 1（W1–W9）完成：實跑紀錄 `docs/evidence/vm-target/remote-vm-target.md`（candidate `55359bd`，A1–A15 全過）；驗收中發現並修正的問題記在該紀錄。 |
