@@ -821,12 +821,16 @@ U1 and U2 are arms for the fixes of the PR #463 reviews.
 | A14 | `55359bd` | config whose `ssh_host` is an alias that does not resolve, `list` | rc 1, `ssh failed (exit 255): ... Could not resolve hostname`; nothing ran on this host |
 | A12 | `e6391c7` | `down` twice | first rc 0; second rc 1, `no target named "t3" on remote lab`; the local session tree is empty |
 | A15 | `55359bd` | `up --name t4`, the local ssh carrying the request killed once the domain existed | rc 1, `the result is unknown: run pilot vm-target list --remote lab`; `list` shows `t4`; the remote worker carried on (ssh -T, no SIGHUP); `down` rc 0 and nothing is left |
-| U1 | `e6391c7` | `up --remote lab --name f1 --ssh-timeout 1ms` (no `--keep-on-failure`) | rc 1, `timed out waiting for "pilotacc-f1" to answer SSH`, without the "may still hold" hint; afterwards `list --remote` does not name `f1`, and the remote host has no `pilotacc-f1` domain, VM directory, DHCP reservation or state entry; the local session `f1` is gone (the worker tore the VM down, its `get` answered not found, then the session was removed). A first try with `--ssh-timeout 1s` did not trigger the failure (the guest answered in time, `up` rc 0) and was removed with `down` |
-| U2 | `e6391c7` | `up --remote lab --name f2 --ssh-timeout 1s --keep-on-failure`; once `f2` had an address, its link set down with `virsh domif-setlink` on the remote host; `show-inventory`; `down` | `up` rc 1 with the kept-session hint, the session key present; `show-inventory` rc 1 (`read the guest host key of pilotacc-f2: exit 255 ... Connection timed out`); `down` rc 0; afterwards no `pilotacc-f2` domain, VM directory, DHCP reservation or state entry, and no local session |
+| U1 | `e6391c7` | `up --remote lab --name f1 --ssh-timeout 1ms` (no `--keep-on-failure`) | rc 1, `timed out waiting for "pilotacc-f1" to answer SSH`, without the "may still hold" hint; afterwards `list --remote` does not name `f1`, and the remote host has no `pilotacc-f1` domain, VM directory or state entry; the local session `f1` is gone (the worker tore the VM down, its `get` answered not found, then the session was removed). A first try with `--ssh-timeout 1s` did not trigger the failure (the guest answered in time, `up` rc 0) and was removed with `down` |
+| U2 | `e6391c7` | `up --remote lab --name f2 --ssh-timeout 1s --keep-on-failure`; once `f2` had an address, its link set down with `virsh domif-setlink` on the remote host; `show-inventory`; `down` | `up` rc 1 with the kept-session hint, the session key present; `show-inventory` rc 1 (`read the guest host key of pilotacc-f2: exit 255 ... Connection timed out`); `down` rc 0; afterwards no `pilotacc-f2` domain, VM directory or state entry, and no local session |
+
+The per-arm DHCP probe of U1 and U2 matched reservations by domain name and
+found none even while a domain existed, so it proves nothing; the reservations
+are checked at the end instead, by counting every `host` entry of the network.
 
 After the rows and the topology rows of `remote-vm-target-topology.md`: no
-domain, no DHCP reservation, no VM directory and an empty state on the remote
-host. No session and no ControlMaster directory of a target of this run is
+domain, no DHCP reservation (0 `host` entries in the network), no VM directory
+and an empty state on the remote host. No session and no ControlMaster directory of a target of this run is
 left here (one empty `pilot-vmr` directory created before the run started
 was there before and after).
 

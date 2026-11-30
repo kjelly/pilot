@@ -861,8 +861,8 @@ for the existence check of the PR #463 review.
 | B5 | `e6391c7` | `topology test --remote lab --skip-checkmode` with `-e infra_role=bogus` (apply fails), stale cache entries for both nodes and an unrelated host | rc 2; `Rolling back every node`, both nodes re-wired, `Rollback successful`; each node still resolves the other, Ansible reaches both; only the unrelated host's cache entry is left; `topology down` rc 0 |
 | B3 | `e6391c7` | the chain above (`--ephemeral`) | PASS; both nodes removed after the run |
 
-After the rows: no domain, no DHCP reservation, no VM directory and an empty
-state on the remote host; no session or ControlMaster directory of a node of
+After the rows: no domain, no DHCP reservation (0 `host` entries in the
+network), no VM directory and an empty state on the remote host; no session or ControlMaster directory of a node of
 this run is left here.
 
 ## Not covered / limits (fill in)
