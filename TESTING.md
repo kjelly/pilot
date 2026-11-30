@@ -126,6 +126,21 @@ selector 與 `CI_SHARD_INDEX` 或報告目錄會拒絕。
 混用 run、漏測或重複分派都會阻擋 image/receipt。原有強制 Ansible/root 入口仍
 依各自契約驗證，合法的 opt-in skip 保留名稱與原因。
 
+任何一個分片失敗（包括只是 runner 環境問題，例如安裝套件、網路或下載失敗），
+重跑要用 GitHub 的「Re-run all jobs」（CLI：`gh run rerun <run-id>`，**不要**加
+`--failed`），或推新 commit。只重跑失敗的 job、單一分片，或只重跑
+`Verify Go shard execution`，會被這個核對依設計拒絕：artifact 名稱是
+`go-shard-<attempt>-<shard>`，`go-test-results` 只下載本次 attempt 的，並要求
+下載到的資料夾剛好是完整矩陣、每份 report 的 identity（含 `run_attempt`）一致，
+所以舊 attempt 通過的分片不會被拿來湊成結果。這個嚴格度是刻意的，它擋的是
+image 發佈。被拒絕時，`Verify actual Go execution` 的錯誤會列出缺少的 artifact
+資料夾；它之後的診斷步驟（`ci-go-test-shards.py explain-rerun`，只列出本次 run 的
+artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果）若確認每個缺少的
+分片都只有較舊 attempt 的 artifact，會用 annotation
+`partial rerun: shards … only have attempt N artifacts` 點名這些分片與 attempt，
+並指出上述重跑方式。清單不完整、舊 artifact 已過期或從未上傳、或這是 attempt 1
+時，只印不下結論的 notice，不會有 error annotation。
+
 權重更新由 coding agent 取回成功完整 package 報告，交給工具的 `weights` 操作；
 可使用 baseline 或 shard 數為 1 的完整模式，不能將局部 shard 報告當成完整權重
 來源。工具會先重新核對 raw events，再產生權重檔，更新後提交新 candidate 並跑

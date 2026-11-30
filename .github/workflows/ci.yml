@@ -209,6 +209,23 @@ jobs:
           path: .verification/go-shards
       - name: Verify actual Go execution
         run: python3 scripts/ci-go-test-shards.py verify-run .verification/go-shards --artifact-prefix "go-shard-${GITHUB_RUN_ATTEMPT}-" --output .verification/go-shards-summary.json
+      # Diagnosis only (TESTING.md section 1.1). The check above is deliberately
+      # exact (one attempt, the whole matrix), so re-running only the failed jobs can
+      # never satisfy it, and its "exit code 2" says nothing about why. After a
+      # failure this lists the run's artifacts and names the shards that only have an
+      # older attempt's artifact. It cannot change the verdict: it never reads or
+      # writes the downloaded evidence, never calls verify-run, and always ends with
+      # exit 0 (a listing it cannot read is a notice, not a second failure).
+      - name: Explain a rejected Go shard set (diagnosis only)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" > "${RUNNER_TEMP}/run-artifacts.json"; then
+            python3 scripts/ci-go-test-shards.py explain-rerun --artifacts "${RUNNER_TEMP}/run-artifacts.json" || echo "::notice::could not explain the rejection: the artifact listing was unusable (see the Verify actual Go execution step)"
+          else
+            echo "::notice::could not list this run's artifacts, so a partial rerun can be neither claimed nor ruled out (see the Verify actual Go execution step)"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: go-shards-summary-${{ github.run_attempt }}
