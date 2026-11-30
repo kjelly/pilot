@@ -1129,6 +1129,7 @@ class RealTmuxReuseTests(RealTmuxRunnerCase):
         agent = self.stopped_run().pane
         shell = subprocess.run(["tmux", "split-window", "-d", "-t", agent, "-c", str(self.top), "-P", "-F", "#{pane_id}"],
                                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL).stdout.strip()
+        settle_pane(shell)  # its shell has exec'd: the pane is in the checkout where the runner reads it (kjelly/pilot#460)
         second = self.runner("--reuse-idle-agents")
         self.assertEqual((1, ""), (second.returncode, second.stdout))
         self.assertEqual(f"pr-loop: agent pane {shell} (session {self.session}) is still running in {self.top} and cannot be reused: "
