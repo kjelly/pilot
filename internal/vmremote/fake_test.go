@@ -63,12 +63,41 @@ func fakeWorkerMain(mode string, args []string) int {
 		time.Sleep(time.Hour)
 		return 0
 	}
+	if mode == "gate" {
+		// Hold the request open until the test releases the gate, and
+		// record how many requests were open at once (see gateWorker).
+		defer gateWorker(os.Getenv("VMREMOTE_TEST_GATE"))()
+	}
 	fmt.Fprintln(os.Stderr, "fake worker: serving")
 	if err := Serve(context.Background(), os.Stdin, os.Stdout, &fakeManager{log: os.Getenv("VMREMOTE_TEST_LOG"), stdinFile: os.Getenv("VMREMOTE_TEST_STDIN")}); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
+}
+
+// gateWorker registers this worker process as an open request under dir/active,
+// appends the number of open requests it saw to dir/peak.log, and waits for
+// dir/release (at most 30 s, so a broken test cannot hang). The returned
+// function deregisters the request; the worker runs it after it has answered,
+// and before it exits, i.e. before the client's slot is released.
+func gateWorker(dir string) func() {
+	active := filepath.Join(dir, "active")
+	me := filepath.Join(active, strconv.Itoa(os.Getpid()))
+	_ = os.WriteFile(me, nil, 0o600)
+	entries, _ := os.ReadDir(active)
+	if f, err := os.OpenFile(filepath.Join(dir, "peak.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		fmt.Fprintln(f, len(entries))
+		_ = f.Close()
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(dir, "release")); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return func() { _ = os.Remove(me) }
 }
 
 // fakeManager records each call (one line per call to log, when set) and

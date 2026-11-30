@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -223,6 +224,76 @@ func TestAcquireBoundsParallelRequests(t *testing.T) {
 		t.Fatal(err)
 	} else {
 		r2()
+	}
+}
+
+// TestDoNeverExceedsMaxParallel: through the request path, Do runs at most
+// MaxParallel worker requests at once however many callers there are (the
+// bound protects the KVM host's sshd MaxSessions/MaxStartups, spec §9), and
+// every caller still completes. Each worker process holds its request open
+// until the gate is released and records how many requests were open when
+// it started; the test waits (polling, with a timeout) until the bound is
+// reached, checks that no further request starts, then releases the gate.
+func TestDoNeverExceedsMaxParallel(t *testing.T) {
+	const callers = 6
+	e := newRemoteEnv(t, "gate")
+	gate := t.TempDir()
+	if err := os.Mkdir(filepath.Join(gate, "active"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VMREMOTE_TEST_GATE", gate)
+	bound := e.client.Remote.MaxParallel
+	if bound < 1 || bound >= callers {
+		t.Fatalf("test setup: MaxParallel = %d, want 1 <= MaxParallel < %d", bound, callers)
+	}
+	// Prepare the worker first: the upload is not what is under test.
+	if err := e.client.EnsureWorker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	open := func() int {
+		entries, _ := os.ReadDir(filepath.Join(gate, "active"))
+		return len(entries)
+	}
+	var release sync.Once
+	releaseGate := func() { release.Do(func() { _ = os.WriteFile(filepath.Join(gate, "release"), nil, 0o600) }) }
+	t.Cleanup(releaseGate)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func(i int) {
+			_, err := e.client.Do(ctx, OpGet, "n"+strconv.Itoa(i), nil)
+			errs <- err
+		}(i)
+	}
+	// The slots fill up...
+	deadline := time.Now().Add(30 * time.Second)
+	for open() < bound && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// ...and the callers beyond them have nothing to start: give a request
+	// that is wrongly let through time to start before looking.
+	time.Sleep(300 * time.Millisecond)
+	if got := open(); got != bound {
+		t.Fatalf("%d requests open at once with %d callers, want exactly MaxParallel = %d", got, callers, bound)
+	}
+	releaseGate()
+	for i := 0; i < callers; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("a caller failed: %v", err)
+		}
+	}
+	peak, started := 0, 0
+	for _, l := range lines(t, filepath.Join(gate, "peak.log")) {
+		n, err := strconv.Atoi(l)
+		if err != nil {
+			t.Fatalf("peak.log line %q", l)
+		}
+		peak, started = max(peak, n), started+1
+	}
+	if started != callers || peak != bound {
+		t.Fatalf("workers started = %d (want %d), peak concurrency seen by a worker = %d (want MaxParallel = %d)", started, callers, peak, bound)
 	}
 }
 
