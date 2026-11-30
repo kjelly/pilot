@@ -17,20 +17,25 @@ const (
 )
 
 // e2eRemote is a remote KVM host simulated on this machine: an ssh that
-// runs the remote command here (/bin/sh -c, as a login shell would), a real
-// pilot binary uploaded as the worker, and shims for the tools the worker's
-// vmtarget runs (virsh, qemu-img, cloud-localds, setfacl, the guest ssh).
+// runs the remote command here (/bin/sh -c, as a login shell would), this
+// test binary uploaded as the worker and acting as pilot (it has no libvirt
+// QEMU account to grant, so only that step is replaced), and shims for the
+// tools the worker's vmtarget runs (virsh, qemu-img, cloud-localds, setfacl,
+// the guest ssh).
 type e2eRemote struct {
 	dataDir, vmDir, localData, virshLog, sshLog string
 }
 
 func newE2ERemote(t *testing.T) *e2eRemote {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("builds pilot")
-	}
 	resetVtRemote(t)
-	bin := buildPilotBinary(t)
+	// The uploaded worker is this test binary acting as pilot (see
+	// runAsPilotIfRequested); the fake ssh passes the variable on.
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(testAsPilotEnv, "1")
 	root := t.TempDir()
 	e := &e2eRemote{
 		dataDir:   filepath.Join(root, "remote-data"),
