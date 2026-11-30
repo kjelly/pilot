@@ -188,6 +188,13 @@ func TestRegression_IdentityHBACEngineIsNotAnInventoryInput(t *testing.T) {
 // task called report.
 func runMini(t *testing.T, vars map[string]any, tasks []any, report string) (rc int, out map[string]any, failed map[string]string) {
 	t.Helper()
+	return runMiniExtra(t, vars, nil, tasks, report)
+}
+
+// runMiniExtra is runMini with extra vars (`-e`, which outrank every other kind of variable, set_fact included),
+// the way pilot's own runs and an operator hand the playbook a value that the play's vars cannot override.
+func runMiniExtra(t *testing.T, vars, extra map[string]any, tasks []any, report string) (rc int, out map[string]any, failed map[string]string) {
+	t.Helper()
 	if _, err := exec.LookPath("ansible-playbook"); err != nil {
 		if os.Getenv("PILOT_REQUIRE_CONTAINER_TESTS") == "1" {
 			t.Fatalf("required ansible-playbook not installed: %v", err)
@@ -205,7 +212,15 @@ func runMini(t *testing.T, vars map[string]any, tasks []any, report string) (rc 
 	if err := os.WriteFile(pb, body, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("ansible-playbook", "-i", "localhost,", pb)
+	args := []string{"-i", "localhost,", pb}
+	if len(extra) > 0 {
+		doc, merr := json.Marshal(extra)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		args = append(args, "-e", string(doc))
+	}
+	cmd := exec.Command("ansible-playbook", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "ANSIBLE_STDOUT_CALLBACK=json", "ANSIBLE_NOCOLOR=1", "ANSIBLE_LOCALHOST_WARNING=False",
 		"ANSIBLE_INVENTORY_UNPARSED_WARNING=False", "ANSIBLE_PYTHON_INTERPRETER=/usr/bin/python3")

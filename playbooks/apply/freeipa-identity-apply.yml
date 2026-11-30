@@ -975,6 +975,36 @@
           nothing after it leaves the authorization cache obligation unsettled.
       tags: [always]
 
+    # In go mode the roster's HBAC is switched off by set_fact above (ipa_hbac_services,
+    # ipa_hbac_disable_allow_all, ipa_hbac_rules and ipa_hbac_rules_absent are emptied), and
+    # an extra var outranks set_fact: an `-e` or a vault-file value for one of them would
+    # survive the switch, and the playbook and the Go HBAC stage would write the same
+    # rules in one run. A value is roster-style when it is not what the switch leaves: the
+    # lockdown on, a service, an absent rule, or a rule list that is not exactly the rules
+    # `pilot access` compiles (pilot_compiled_grant_hbac_rules, which stay with this play).
+    # The engine is read inside `that`, not in `when`: the condition is on the variable the
+    # offending values are about, not on whether to look.
+    - name: "Gate: with the HBAC engine go the roster's HBAC belongs to the Go stage, not to an -e or vault value"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (pilot_identity_hbac_engine | default('ansible')) != 'go'
+            or (hbac_go_roster_style_vars | length == 0)
+        fail_msg: >-
+          pilot_identity_hbac_engine=go makes the roster's HBAC (hbac.rules, hbac.services,
+          hbac.disable_allow_all) the Go stage's, which runs after this playbook, but this run was
+          also handed a value for {{ hbac_go_roster_style_vars | join(', ') }} (an -e or a vault-file
+          variable, which outranks the switch): the playbook and the Go stage would both write
+          the roster's HBAC. Declare the HBAC in the roster, where the Go stage reads it, and do
+          not pass these variables to a run of `pilot reconcile --engine golang --scope full`.
+      vars:
+        hbac_go_roster_style_vars: >-
+          {{ (['ipa_hbac_disable_allow_all'] if (ipa_hbac_disable_allow_all | default(false) | bool) else [])
+             + (['ipa_hbac_services'] if (ipa_hbac_services | default([]) | length > 0) else [])
+             + (['ipa_hbac_rules'] if ((ipa_hbac_rules | default([])) != (pilot_compiled_grant_hbac_rules | default([]))) else [])
+             + (['ipa_hbac_rules_absent'] if (ipa_hbac_rules_absent | default([]) | length > 0) else []) }}
+      tags: [always]
+
   tasks:
     # Every task below runs with the admin ticket in a private cache, destroyed
     # in always: on success, failure and any --tags (issue #69). Before, it went
