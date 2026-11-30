@@ -2,7 +2,7 @@
 
 日期：2026-11-19。前一階段：`docs/superpowers/specs/2026-11-06-freeipa-go-reconcile-phase2-spec.md`（下稱 P2）、Phase 1：`2026-10-30-freeipa-go-reconcile-phase1-spec.md`（下稱 P1）。
 
-狀態：**P3-0 到 P3-6 的程式碼、假 server 測試與 live driver 已完成（K1–K11 的擷取、`--scope full` 的接線、`TestLiveHBACDriver` 的 arm H0–H13）；對整合 main（PR #396 的最終 writer、#394、憑證 no_log 拆分）之後的 candidate 的 live 重跑尚未做，所以目前沒有對現行程式碼有效的 live 結果**。先前 candidate `7c6561ae` 的 13 個 arm 實跑紀錄在 `docs/evidence/freeipa-go-reconcile/pr-418.md`，已因整合 main 而失效，僅供歷史參照（AGENTS.md §1.5）；正式環境沒有跑過。本文件是 acceptance contract：它定義完成後外部可觀察到什麼，不是實作的逐行翻譯。文中的指令、旗標、變數是要實作的介面，不是已實跑的步驟。凡是寫成「K-」開頭的項目都是**要擷取的事實**，不可由本文件推測（AGENTS.md §5.6）；已擷取的列在 §1.3，K10 已在 lab 量測（§1.3 末），K9 仍未做。
+狀態：**P3-0 到 P3-6 的程式碼、假 server 測試與 live driver 已完成（K1–K11 的擷取、`--scope full` 的接線、`TestLiveHBACDriver` 的 arm H0–H13）；整合 main（PR #396 的最終 writer、#394、憑證 no_log 拆分）之後的 candidate `c86614f3` 已在拋棄式 lab 實跑通過**，結果與未涵蓋的範圍見 `docs/evidence/freeipa-go-reconcile/LATEST.md`；正式環境沒有跑過。本文件是 acceptance contract：它定義完成後外部可觀察到什麼，不是實作的逐行翻譯。文中的指令、旗標、變數是要實作的介面，不是已實跑的步驟。凡是寫成「K-」開頭的項目都是**要擷取的事實**，不可由本文件推測（AGENTS.md §5.6）；已擷取的列在 §1.3，K10 已在 lab 量測（§1.3 末），K9 仍未做。
 
 ## 0 範圍
 
@@ -269,7 +269,7 @@ Q2 的預設需要維護者確認（見 §10）。
 - 混合 run：新建 hostgroup + 引用它的 rule，同一輪收斂（D1 的核心理由）。
 - 失敗路徑：run 1 失敗時 HBAC 階段不執行；HBAC 階段 blocked；run 2 失敗結束碼 1。
 - 每個新 gate 對 live 狀態真的觸發一次。
-- 整合 main 之後新增的 live arm（`TestLiveHBACDriver` 的 H6 的 `name_collision_with_grant` 兩個案例、H9 與 H11 收緊、H12、H13）：H12 是 F1 的失敗路徑——roster 宣告 `enabled: false` 的 rule 加上會讓這輪在 rule 建立之後失敗的成員，要求 server 上該 rule 已停用、`hbactest` 對它的成員被拒、server log 中 `hbacrule_disable` 早於該 rule 的任何 `add_*`；H11 加 F4 的兩個 `-e` 案例；H13 是只有 HBAC 的 roster（F6）的完整 run。這些 arm 只有程式碼，尚未實跑。
+- 整合 main 之後新增的 live arm（`TestLiveHBACDriver` 的 H6 的 `name_collision_with_grant` 兩個案例、H9 與 H11 收緊、H12、H13）：H12 是 F1 的失敗路徑——roster 宣告 `enabled: false` 的 rule 加上會讓這輪在 rule 建立之後失敗的成員，要求 server 上該 rule 已停用、`hbactest` 對它的成員被拒、server log 中 `hbacrule_disable` 早於該 rule 的任何 `add_*`；H11 加 F4 的兩個 `-e` 案例；H13 是只有 HBAC 的 roster（F6）的完整 run。這些 arm 已在 candidate `c86614f3` 實跑通過，結果見 `docs/evidence/freeipa-go-reconcile/LATEST.md`。
 
 ### 8.3 evidence
 
@@ -304,8 +304,8 @@ Q2 的預設需要維護者確認（見 §10）。
 | P3-2 | writer：stage、批次、分類、驗證、journal、fake IPA 矩陣（**已完成**：`hbac_execute.go`、`hbac_stage.go`、`hbac_execute_test.go`、`hbac_classify_test.go`、`hbac_fakeipa_test.go`；`ExecuteHBAC`，H8 在 P3-3 之前一律拒絕） | 否 |
 | P3-3 | lockdown（**已完成**：`hbac_lockdown.go`、`hbac_lockdown_test.go`；proof、disable、rollback、`LockdownReport`；fake 只依 K5／K6 的擷取；live 驗證留給 P3-6） | 是（K5、K6，live 端留給 P3-6） |
 | P3-4 | playbook：`pilot_identity_hbac_engine`、`pilot_identity_cache_settle=defer`、gate、regression test（**已完成靜態與 Ansible runtime 部分**：`internal/spec/freeipa_identity_hbac_engine_regression_test.go`；run 2 的 `--tags client-cache` 路徑與 K10（run 2 固定成本）要等 P3-5 在 lab 實跑） | 是（K10） |
-| P3-5 | transaction 整合：第二階段、run 2、結果檔、結束碼、idempotency（**程式碼與假 server 測試已完成；以下的 lab 實跑是整合 main 之前的 candidate，已失效，待重跑**：`cmd/pilot/cmd/reconcile_golang_mixed.go` 的 `applyMixedPlaybook`、`mixedHBACStage`、`mixedHBACPlanDoc`；`identityreconcile` 的 `Document.HBAC`、`ApplyDocument.HBAC`、`HBACReport`、環境變數常數；**已在 lab 實跑**：preview、apply、已收斂的重跑、成員增減與移除、分類更新與清除、停用與啟用、規則刪除（名稱大小寫不同）、`allow_all` lockdown；K10 已量） | 是 |
-| P3-6 | live driver、evidence、文件（**程式碼已完成，live 重跑待做**：`live_hbac_test.go` 的 `TestLiveHBACDriver`，14 個 arm H0–H13 加共用的基線 A1（先前的 candidate 只有 H0–H11，13 個 arm 通過，已失效）；`live_hbac_unit_test.go` 與兩個真實擷取的 fixture；`docs/evidence/freeipa-go-reconcile/pr-418.md`、`LATEST.md`；operator 文件 `docs/runbooks/freeipa-identity.md` §4.3.1） | 是 |
+| P3-5 | transaction 整合：第二階段、run 2、結果檔、結束碼、idempotency（**程式碼與假 server 測試已完成；以下列的 lab 項目由 candidate `c86614f3` 實跑（結果見 `docs/evidence/freeipa-go-reconcile/LATEST.md`）**：`cmd/pilot/cmd/reconcile_golang_mixed.go` 的 `applyMixedPlaybook`、`mixedHBACStage`、`mixedHBACPlanDoc`；`identityreconcile` 的 `Document.HBAC`、`ApplyDocument.HBAC`、`HBACReport`、環境變數常數；**已在 lab 實跑**：preview、apply、已收斂的重跑、成員增減與移除、分類更新與清除、停用與啟用、規則刪除（名稱大小寫不同）、`allow_all` lockdown；K10 已量） | 是 |
+| P3-6 | live driver、evidence、文件（**程式碼已完成，已在 candidate `c86614f3` 實跑**：`live_hbac_test.go` 的 `TestLiveHBACDriver`，14 個 arm H0–H13 加共用的基線 A1；`live_hbac_unit_test.go` 與兩個真實擷取的 fixture；`docs/evidence/freeipa-go-reconcile/pr-418.md`、`LATEST.md`；operator 文件 `docs/runbooks/freeipa-identity.md` §4.3.1） | 是 |
 
 ## 12 變更紀錄
 
