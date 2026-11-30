@@ -336,7 +336,11 @@ cross-row invariant）與 `freeipa_client_regression_test.go`（單一 host + `t
   - **機器強制（2026-07-18 起）**：`cmd/pilot/cmd/tag_coverage_test.go::TestSpecPlaybookTagAlignment`
     鎖兩個方向——playbook 有 spec 沒有的 row-shaped tag（孤兒 tag）、spec row 沒有
     對應 tag 的 task 又不在豁免表。新增 spec/playbook 必須進該測試的 `specTagMap`
-    （或豁免表附理由）；刻意不用 row tag 的 playbook 用 `noRowTags` 寫明原因。
+    （或豁免表附理由）：每個 spec 一個檔案 `cmd/pilot/cmd/tag_coverage_spec_<spec 名>_test.go`
+    （spec 檔名的 `-` 寫成 `_`），在 `init()` 呼叫 `registerSpecTag`（沒有 apply playbook 的
+    spec 用 `tag_coverage_exempt_<spec 名>_test.go` 與 `registerTagExemptSpec`），不要改
+    `tag_coverage_test.go` 本身（`TestSpecTagMappingRegistryIsOneFilePerSpec` 鎖住）；
+    刻意不用 row tag 的 playbook 用 `noRowTags` 寫明原因。
   - `pilot spec --generate` 的診斷產物即使自動帶 tag，也**不算**正式 apply
     traceability；`playbooks/apply/*.yml` 的 tag 必須由 coding agent 對照 spec
     實際補齊並由 regression test 鎖住。
