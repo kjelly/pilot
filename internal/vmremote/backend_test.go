@@ -184,16 +184,29 @@ func TestBackendExecAndRevert(t *testing.T) {
 func TestBackendUpFailureLeavesNoSession(t *testing.T) {
 	e := newRemoteEnv(t, "serve")
 	b, _ := newBackend(t, e)
-	for keep, wantSession := range map[bool]bool{false: false, true: true} {
-		_, err := b.Up(context.Background(), vmtarget.Options{Name: "up-fails", BaseImage: "u", KeepOnFailure: keep})
-		var re *RemoteError
-		if !errors.As(err, &re) {
-			t.Fatalf("keep=%v: err = %v", keep, err)
-		}
-		s, _ := NewSession(b.DataDir, "lab", "up-fails")
-		if _, statErr := os.Stat(s.Dir); (statErr == nil) != wantSession {
-			t.Fatalf("keep=%v: session present = %v", keep, statErr == nil)
-		}
+	// Each case has its own target name (and so its own session directory):
+	// a failed up removes only a session it created, so cases sharing one
+	// name would depend on their order. The fake worker fails an up by the
+	// "up-fails" name suffix.
+	for _, c := range []struct {
+		name        string
+		keep        bool
+		wantSession bool
+	}{
+		{"dev-drop-up-fails", false, false},
+		{"dev-keep-up-fails", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := b.Up(context.Background(), vmtarget.Options{Name: c.name, BaseImage: "u", KeepOnFailure: c.keep})
+			var re *RemoteError
+			if !errors.As(err, &re) {
+				t.Fatalf("keep=%v: err = %v", c.keep, err)
+			}
+			s, _ := NewSession(b.DataDir, "lab", c.name)
+			if _, statErr := os.Stat(s.Dir); (statErr == nil) != c.wantSession {
+				t.Fatalf("keep=%v: session present = %v", c.keep, statErr == nil)
+			}
+		})
 	}
 	// A missing target is named as the user typed it.
 	if _, err := b.Get(context.Background(), "gone-missing"); !errors.Is(err, vmtarget.ErrNotFound) || !strings.Contains(err.Error(), `no target named "gone-missing" on remote lab (domain tester-gone-missing)`) {

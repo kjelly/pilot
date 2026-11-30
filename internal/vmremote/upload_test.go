@@ -64,7 +64,13 @@ func TestEnsureWorkerUploads(t *testing.T) {
 	}
 
 	// Present with another digest: replaced.
-	if err := os.WriteFile(final, []byte("truncated"), 0o755); err != nil {
+	// The binary was just executed by the version probe, so it cannot be
+	// opened for writing (ETXTBSY); replace it by renaming a new file over it.
+	corrupt := filepath.Join(filepath.Dir(final), ".corrupt-replacement")
+	if err := os.WriteFile(corrupt, []byte("truncated"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(corrupt, final); err != nil {
 		t.Fatal(err)
 	}
 	third := &Client{Remote: e.client.Remote, SSH: e.client.SSH, Stderr: e.stderr}
