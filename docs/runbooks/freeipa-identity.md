@@ -517,7 +517,7 @@ Go(users/groups) → identity playbook 第 1 次 → Go(HBAC) → identity playb
 - **不要手動帶 `-e ipa_hbac_*`**：go 模式下 roster 的 HBAC 屬於 Go 階段，playbook 在任何變更之前會拒絕 `-e`／vault 檔裡的 `ipa_hbac_disable_allow_all`、`ipa_hbac_services`、`ipa_hbac_rules`、`ipa_hbac_rules_absent`（訊息指名變數）；只有 HBAC（admin break-glass rule 加 `disable_allow_all`）的 roster 照常通過「至少一個資料清單」的檢查。
 - **已知限制（第二次 Ctrl-C）**：第一次 Ctrl-C 讓 pilot 走完回滾與記錄；第二次 Ctrl-C 立刻結束行程（`golangSignalContext` 的 `AfterFunc(stop)`）。若第二次剛好落在 `allow_all` 停用之後、停用後的 `hbactest` 證明之前，回滾不會執行：最後的狀態是 roster 想要的（`allow_all` 已停用），但缺少「admin 仍能登入」的證明——請用 `ipa hbactest --user=admin --host=<server FQDN> --service=sshd` 自己確認，必要時 `ipa hbacrule-enable allow_all`。
 - **結束碼**：0 全部完成、驗證，義務已結清；1 失敗（含部分套用：Go 已寫入的不回滾）；3 plan 被阻擋（零寫入）；4 只剩授權快取義務未結清。第 1 次 playbook 失敗：HBAC 階段與第 2 次都不執行（結果檔 `hbac.skipped`）；HBAC 階段失敗（例如 rule 名單列了同一份 roster 刪除的使用者，該成員是 `conflict-failed`）：第 2 次仍會執行，整輪是結束碼 1；第 2 次失敗（例如 client 失聯）：結束碼 1，義務維持未結清，下一次選到 identity 或 client-cache 的 apply 會重做刷新。client 在這一輪開始前就失聯，pilot 的套用前可用性檢查會以結束碼 1 中止，什麼都沒套用。
-- **讀回對不對**：用 server 自己的話，不要用 pilot 的輸出：`ipa hbacrule-find --all`、`ipa hbactest --user=<使用者> --host=<client FQDN> --service=sshd`；結果檔（`--result-out`）的 `hbac` 物件有每個操作的結果、讀回驗證與 lockdown 報告。client 的登入跟著 rule 變（以 ssh 登入探測，不清 SSSD 快取）；整合 main 之後的登入量測待重跑。
+- **讀回對不對**：用 server 自己的話，不要用 pilot 的輸出：`ipa hbacrule-find --all`、`ipa hbactest --user=<使用者> --host=<client FQDN> --service=sshd`；結果檔（`--result-out`）的 `hbac` 物件有每個操作的結果、讀回驗證與 lockdown 報告。client 的登入跟著 rule 變（以 ssh 登入探測，不清 SSSD 快取）。
 - **還沒有的**：`--scope users-groups` 與預設的 Ansible engine 不讀 HBAC、不帶上面的變數；正式規模的 rule 數與多台 client 的結算成本沒有量過。實跑紀錄與未涵蓋項目見 [驗收紀錄](../evidence/freeipa-go-reconcile/LATEST.md)。
 
 ### 4.4 只跑一部分（tags）
