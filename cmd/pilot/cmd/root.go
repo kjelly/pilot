@@ -96,9 +96,15 @@ var versionCmd = &cobra.Command{
 // loadConfigStrict reads the config file and returns its error instead of
 // falling back to the defaults: a caller whose decision the file changes
 // (vm-target's remote host) must not guess what an unreadable file said.
+// A file named with --config must exist: a missing one is an error, not an
+// empty config (config.LoadFile). Without --config the default location is
+// read, and a missing default file is no config at all (config.Load).
 // The data dir is not resolved here; use loadConfig for that.
 func loadConfigStrict() (*config.Config, error) {
-	return config.Load(cfgFile)
+	if cfgFile != "" {
+		return config.LoadFile(cfgFile)
+	}
+	return config.Load("")
 }
 
 // loadConfig reads the config file and sets cfg.DataDir by the one

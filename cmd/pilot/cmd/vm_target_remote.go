@@ -89,7 +89,7 @@ func vtSelectedRemote() (*config.ResolvedRemote, error) {
 	}
 	cfg, err := loadConfigStrict()
 	if err != nil {
-		return nil, fmt.Errorf("vm-target: read the config file to resolve vm_target remotes: %w", err)
+		return nil, fmt.Errorf("vm-target: read the config file to resolve vm_target remotes: %w (pass --remote \"\" to use this host without it)", err)
 	}
 	return cfg.VMTarget.Resolve(vtRemote.value, vtRemote.set)
 }

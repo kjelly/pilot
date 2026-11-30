@@ -54,6 +54,10 @@ func Default() *Config {
 	}
 }
 
+// Load reads the config file at path, or the default location when path is
+// empty. A missing file is not an error: it means no config, and the
+// defaults apply. A caller whose decision the file changes and that was
+// pointed at a file by the user uses LoadFile instead.
 func Load(path string) (*Config, error) {
 	cfg := Default()
 	if path == "" {
@@ -70,6 +74,22 @@ func Load(path string) (*Config, error) {
 		}
 		return nil, err
 	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// LoadFile reads the config file the user named: the file must exist, and
+// any read error (including fs.ErrNotExist) is returned unchanged. The
+// defaults are not applied to a file that is not there, so a mistyped path
+// is not mistaken for an empty config.
+func LoadFile(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg := Default()
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, err
 	}
