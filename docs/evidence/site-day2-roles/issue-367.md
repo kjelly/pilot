@@ -45,7 +45,7 @@ In all four rows the full `ansible-playbook --check --diff playbooks/site.yml â€
   - `metadata.site_roles_not_run` = `["i367-a:pilot-access-target-policy:pilot-access-target-policy", "i367-b:agent-controller:agent-controller"]`;
   - no `site_roles_not_run_error`.
 - `pilot runs affected --component pilot-access-target-policy` and `--component agent-controller` returned no run; `--component ntp` returned both `--force` runs, plus the four earlier cancelled `--preview-only` runs.
-- `runs show` and `runs affected` were captured in full for both runs, without truncation. The base `--data-dir` holds only its four cancelled preview runs.
+- The `site_roles_not_run` value of both runs and the whole `runs affected` output were captured without truncation. The base `--data-dir` holds only its four cancelled preview runs.
 
 ## Failure paths and arms
 
