@@ -57,6 +57,9 @@ type TransportError struct {
 	Reason string
 	// Stderr is the end of what ssh and the worker wrote to stderr.
 	Stderr string
+	// NotSent: no ssh was started for the request, so nothing reached the
+	// remote host (a signal had already ended pilot's requests).
+	NotSent bool
 }
 
 func (e *TransportError) Error() string {
@@ -71,7 +74,7 @@ func (e *TransportError) Error() string {
 }
 
 // Unknown reports whether the operation may have changed the remote host.
-func (e *TransportError) Unknown() bool { return mutatingOps[e.Op] }
+func (e *TransportError) Unknown() bool { return !e.NotSent && mutatingOps[e.Op] }
 
 // RemoteError is a request the worker ran and reported as failed.
 type RemoteError struct {
@@ -124,7 +127,14 @@ func (c *Client) Do(ctx context.Context, op, name string, args any) (*Response, 
 	worker, dataDir := c.worker, c.dataDir
 	c.mu.Unlock()
 	script := "exec " + worker + " vm-target worker --state-dir " + dataDir + "/state --vm-dir " + c.Remote.VMDir
-	res := c.run(ctx, bytes.NewReader(body), MaxResponseBytes, script)
+	info := runInfo{op: op, name: name}
+	switch a := args.(type) {
+	case TagArgs:
+		info.tag = a.Tag
+	case *TagArgs:
+		info.tag = a.Tag
+	}
+	res := c.run(ctx, info, bytes.NewReader(body), MaxResponseBytes, script)
 	return c.classify(op, res)
 }
 
@@ -134,6 +144,12 @@ func (c *Client) classify(op string, res runResult) (*Response, error) {
 		return &TransportError{Remote: c.Remote.ID, Op: op, Reason: reason, Stderr: res.stderrTail}
 	}
 	switch {
+	case res.notSent != nil:
+		err := transport(res.notSent.Error()).(*TransportError)
+		err.NotSent = true
+		return nil, err
+	case res.interrupted != nil:
+		return nil, transport("interrupted by " + signalName(res.interrupted))
 	case res.timedOut:
 		return nil, transport(fmt.Sprintf("no response within %s", c.requestTimeout()))
 	case res.startErr != nil:
@@ -184,6 +200,10 @@ type runResult struct {
 	exitCode   int
 	timedOut   bool
 	startErr   error
+	// interrupted is the signal that ended this ssh; notSent the reason no
+	// ssh was started (a signal had ended pilot's requests): see interrupt.go.
+	interrupted os.Signal
+	notSent     error
 }
 
 // sshArgs is the ssh argv that runs script under `sh -c` on the remote host:
@@ -208,7 +228,8 @@ func (c *Client) sshArgs(script string) []string {
 
 // run runs script on the remote host with stdin, bounded by the remote's
 // request timeout; ssh and everything it started are killed when it ends.
-func (c *Client) run(ctx context.Context, stdin io.Reader, maxStdout int, script string) runResult {
+// info names the request for the line printed when a signal interrupts it.
+func (c *Client) run(ctx context.Context, info runInfo, stdin io.Reader, maxStdout int, script string) runResult {
 	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout())
 	defer cancel()
 	ssh := c.SSH
@@ -220,14 +241,27 @@ func (c *Client) run(ctx context.Context, stdin io.Reader, maxStdout int, script
 	cmd.Stdin = stdin
 	stdout := &limitedBuffer{max: maxStdout}
 	tail := &tailBuffer{max: 2048}
-	errOut := c.Stderr
-	if errOut == nil {
-		errOut = os.Stderr
-	}
 	cmd.Stdout = stdout
-	cmd.Stderr = io.MultiWriter(errOut, tail)
-	err := cmd.Run()
+	cmd.Stderr = io.MultiWriter(c.errOut(), tail)
+	in, err := guard.start(c, info, cmd)
+	if err != nil {
+		var ns *errNotSent
+		if errors.As(err, &ns) {
+			<-ns.handled
+			return runResult{notSent: ns}
+		}
+		return runResult{startErr: childproc.Cause(ctx, err)}
+	}
+	err = cmd.Wait()
+	sig, handled := guard.end(in)
 	res := runResult{stdout: stdout.buf.Bytes(), overflow: stdout.overflow, stderrTail: tail.String()}
+	if sig != nil {
+		// pilot is about to be ended with sig: do not let anything that
+		// depends on this result (an exit status) get there first.
+		<-handled
+		res.interrupted = sig
+		return res
+	}
 	if ctx.Err() != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		res.timedOut = true
 		return res

@@ -109,8 +109,12 @@ func (c *Client) executable() (string, error) {
 // setup runs one preparation script and returns its stdout; any failure,
 // including a non-zero exit, is an error carrying the stderr tail.
 func (c *Client) setup(ctx context.Context, stdin io.Reader, script string) (string, error) {
-	res := c.run(ctx, stdin, 1<<20, script)
+	res := c.run(ctx, runInfo{}, stdin, 1<<20, script)
 	switch {
+	case res.notSent != nil:
+		return "", res.notSent
+	case res.interrupted != nil:
+		return "", fmt.Errorf("interrupted by %s", signalName(res.interrupted))
 	case res.timedOut:
 		return "", fmt.Errorf("no answer within %s", c.requestTimeout())
 	case res.startErr != nil:

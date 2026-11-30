@@ -168,6 +168,10 @@ func vtNewBackend() (vtBackend, error) {
 	if vtVMDir != "" {
 		return nil, fmt.Errorf("vm-target: --vm-dir is a directory on this host; remote %q keeps its VMs in its configured vm_dir", r.ID)
 	}
+	// Every ssh of a remote request runs in a session of its own, out of reach
+	// of the terminal's signals: the guard ends them when a signal ends pilot
+	// (spec §4.4). This host's backend never catches a signal (services.go).
+	vmremote.HandleInterrupts(vmremote.StartupSignals())
 	client := vmremote.NewClient(*r)
 	client.SSH, client.Executable = vtRemoteSSH, vtRemoteExecutable
 	dir := resolvePilotDataDir()
