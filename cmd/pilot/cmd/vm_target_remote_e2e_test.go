@@ -200,6 +200,14 @@ func TestVMTargetRemoteEndToEnd(t *testing.T) {
 	if len(e.state(t)) != 1 {
 		t.Fatal("a refused down removed the remote record")
 	}
+	// The refused down must not take the local way in with it: the session
+	// (controller key, public key, pinned known_hosts) is removed only after
+	// the worker's down succeeded or answered not_found.
+	for _, f := range []string{"id_ed25519", "id_ed25519.pub", "known_hosts"} {
+		if _, err := os.Stat(filepath.Join(session, f)); err != nil {
+			t.Fatalf("a refused down removed the local session file %s: %v", f, err)
+		}
+	}
 	t.Setenv("E2E_UUID", e2eUUID)
 
 	e.run(t, "vm-target", "down", "--remote", "lab", "--name", "dev-dns")

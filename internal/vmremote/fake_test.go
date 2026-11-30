@@ -106,7 +106,10 @@ func gateWorker(dir string) func() {
 // in "hostkey-unreadable" is a running target whose guest host key file
 // cannot be read: it comes back without a host key and every read of the key
 // exits 1, so get, up and the worker's host-key enrichment all fail for it,
-// while list (state only) and down still work.
+// while list (state only) and down still work. A name ending in "down-fails"
+// has a down that fails; one ending in "down-crashes" has a down whose worker
+// dies without a response (list the name in VMREMOTE_TEST_LIST_EXTRA, with
+// the name prefix, so that the controller finds it).
 type fakeManager struct {
 	log       string
 	stdinFile string
@@ -195,6 +198,17 @@ func (f *fakeManager) List(context.Context) ([]vmtarget.Target, error) {
 
 func (f *fakeManager) Down(_ context.Context, name string) error {
 	f.record("down %s", name)
+	if strings.HasSuffix(name, "down-fails") {
+		// A down that ran and failed (the worker answers kind failed).
+		return fmt.Errorf("vmtarget: destroy %s: virsh: permission denied", name)
+	}
+	if strings.HasSuffix(name, "down-crashes") {
+		// The worker process dies in the middle of the request: no
+		// response reaches the controller (a transport failure), and the
+		// result of the down is unknown.
+		fmt.Fprintln(os.Stderr, "fake worker: killed during down")
+		os.Exit(3)
+	}
 	return nil
 }
 

@@ -148,6 +148,62 @@ func TestBackendDownOfATargetTheRemoteLacksStillCleans(t *testing.T) {
 	}
 }
 
+// TestBackendDownKeepsTheSessionWhenTheWorkersDownDoesNotSucceed (N-1): the
+// session is the only way to reach or clean the target, and it goes only
+// after the worker's down succeeded or answered not_found. A down that the
+// worker ran and reported as failed, and one whose worker died without a
+// response (the result is unknown), both return the error, leave the whole
+// session (controller key, public key, pinned known_hosts) and drop no cached
+// facts (spec 5.2: facts are cleared after a successful down).
+func TestBackendDownKeepsTheSessionWhenTheWorkersDownDoesNotSucceed(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		check func(t *testing.T, err error)
+	}{
+		{"dev-down-fails", func(t *testing.T, err error) {
+			var re *RemoteError
+			if !errors.As(err, &re) || re.Kind != KindFailed || re.Op != OpDown || errors.Is(err, vmtarget.ErrNotFound) {
+				t.Fatalf("err = %v, want the worker's failed answer to down", err)
+			}
+		}},
+		{"dev-down-crashes", func(t *testing.T, err error) {
+			var te *TransportError
+			if !errors.As(err, &te) || te.Op != OpDown {
+				t.Fatalf("err = %v, want a transport failure of down", err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newRemoteEnv(t, "serve")
+			t.Setenv("VMREMOTE_TEST_LIST_EXTRA", "tester-"+c.name)
+			b, facts := newBackend(t, e)
+			s, _ := NewSession(b.DataDir, "lab", c.name)
+			if _, err := s.EnsureKey(context.Background(), "pilot-remote-lab"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(s.KnownHostsPath(), []byte("pilot-lab-tester-"+c.name+" "+guestHostKey+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := b.Down(context.Background(), c.name)
+			if err == nil {
+				t.Fatal("Down returned nil although the worker's down did not succeed")
+			}
+			c.check(t, err)
+			if want := []string{"list", "down tester-" + c.name}; !slices.Equal(lines(t, e.workerLog), want) {
+				t.Fatalf("worker calls = %q, want %q", lines(t, e.workerLog), want)
+			}
+			for _, f := range []string{s.KeyPath(), s.KeyPath() + ".pub", s.KnownHostsPath()} {
+				if _, statErr := os.Stat(f); statErr != nil {
+					t.Fatalf("a failed down removed %s of a target that may still exist: %v", f, statErr)
+				}
+			}
+			if len(facts.calls) != 0 {
+				t.Fatalf("cached facts were dropped by a down that did not succeed: %v", facts.calls)
+			}
+		})
+	}
+}
+
 // TestSessionEnsureKeyRemovesOnlyWhatItCreated: a failed EnsureKey leaves no
 // directory it created, and never removes a session that was already there.
 func TestSessionEnsureKeyRemovesOnlyWhatItCreated(t *testing.T) {
@@ -202,6 +258,12 @@ func removeSites(t *testing.T, filename string, src any) []string {
 		if !ok || fn.Body == nil {
 			continue
 		}
+		// Down removes the session only after the worker's down and the
+		// error check of its answer: the end of the if that holds both.
+		downEnd := token.NoPos
+		if fn.Name.Name == "Down" {
+			downEnd = checkedDownEnd(fn.Body)
+		}
 		// Every enclosing if-condition of a call, innermost last.
 		var walk func(n ast.Node, conds []ast.Expr)
 		walk = func(n ast.Node, conds []ast.Expr) {
@@ -231,6 +293,9 @@ func removeSites(t *testing.T, filename string, src any) []string {
 					if !mentions(conds, "KeepOnFailure") && fn.Name.Name == "afterFailedUp" {
 						site += ": not guarded by KeepOnFailure"
 					}
+					if fn.Name.Name == "Down" && (downEnd == token.NoPos || x.Pos() < downEnd) {
+						site += ": not after the worker's down and its error check"
+					}
 					out = append(out, site)
 				}
 				return true
@@ -239,6 +304,45 @@ func removeSites(t *testing.T, filename string, src any) []string {
 		walk(fn.Body, nil)
 	}
 	return out
+}
+
+// checkedDownEnd returns the end of the statement in body that sends OpDown
+// and returns unless the answer is not_found (an if whose init calls Do with
+// OpDown, whose condition names ErrNotFound and whose body returns), or
+// token.NoPos when there is none: a down whose result is ignored or checked
+// in another way does not license a removal.
+func checkedDownEnd(body *ast.BlockStmt) token.Pos {
+	end := token.NoPos
+	ast.Inspect(body, func(n ast.Node) bool {
+		ifs, ok := n.(*ast.IfStmt)
+		if !ok || ifs.Init == nil || end != token.NoPos {
+			return true
+		}
+		sendsDown, returns := false, false
+		ast.Inspect(ifs.Init, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Do" {
+					for _, a := range call.Args {
+						if id, ok := a.(*ast.Ident); ok && id.Name == "OpDown" {
+							sendsDown = true
+						}
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(ifs.Body, func(n ast.Node) bool {
+			if _, ok := n.(*ast.ReturnStmt); ok {
+				returns = true
+			}
+			return true
+		})
+		if sendsDown && returns && mentions([]ast.Expr{ifs.Cond}, "ErrNotFound") {
+			end = ifs.End()
+		}
+		return true
+	})
+	return end
 }
 
 // mentions reports whether any of the conditions names ident.
@@ -305,8 +409,12 @@ func TestSessionRemoveLintCatchesAnInferredRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(data)
+	const downCall = "\tif _, err := b.Client.Do(ctx, OpDown, b.Domain(name), nil); err != nil && !errors.Is(err, vmtarget.ErrNotFound) {\n\t\treturn err\n\t}\n"
+	const downOrder = "not after the worker's down and its error check"
 	for _, tc := range []struct {
 		name, from, to, want string
+		// also is a second edit: the mutation that moves a statement is two.
+		also [2]string
 	}{
 		{
 			name: "remove in Up's RemoteError branch",
@@ -332,12 +440,33 @@ func TestSessionRemoveLintCatchesAnInferredRemoval(t *testing.T) {
 			to:   "resp, err := b.Client.Do(ctx, OpGet, b.Domain(name), nil)\n\tif errors.Is(err, vmtarget.ErrNotFound) {\n\t\tif s, serr := b.session(name); serr == nil {\n\t\t\t_ = s.Remove()\n\t\t}",
 			want: "Get",
 		},
+		{
+			// N-1: the session removed first, the worker's down sent after.
+			name: "Down removes the session before sending the worker's down",
+			from: downCall,
+			to:   "",
+			also: [2]string{"\tif controlDir != \"\" {\n\t\tif err := sshcontrol.Remove(controlDir)", downCall + "\tif controlDir != \"\" {\n\t\tif err := sshcontrol.Remove(controlDir)"},
+			want: "Down: " + downOrder,
+		},
+		{
+			// N-1: the worker's down sent first but its failure ignored.
+			name: "Down removes the session although the worker's down failed",
+			from: downCall,
+			to:   "\t_, _ = b.Client.Do(ctx, OpDown, b.Domain(name), nil)\n",
+			want: "Down: " + downOrder,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(src, tc.from) != 1 {
 				t.Fatalf("the mutation anchor %q is not in backend.go once; update the control", tc.from)
 			}
 			mutated := strings.Replace(src, tc.from, tc.to, 1)
+			if tc.also[0] != "" {
+				if strings.Count(mutated, tc.also[0]) != 1 {
+					t.Fatalf("the second mutation anchor %q is not in backend.go once; update the control", tc.also[0])
+				}
+				mutated = strings.Replace(mutated, tc.also[0], tc.also[1], 1)
+			}
 			got := removeSites(t, "backend.go", mutated)
 			if !slices.Contains(got, tc.want) {
 				t.Fatalf("removal sites after the mutation = %q, want %q reported", got, tc.want)
