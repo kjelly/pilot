@@ -1141,21 +1141,27 @@ func (d *applyDriver) runH11() {
 		goVars := []string{"-e", "pilot_identity_users_groups_engine=go", "-e", "pilot_identity_hbac_engine=go", "-e", "pilot_identity_auth_cache_output=" + obs}
 		// F4: in go mode the roster's HBAC is the Go stage's, and an -e value for one of the lists the switch empties would outrank
 		// that switch (an extra var outranks set_fact): the gate refuses it before the play's first task, and names the variable.
+		// The gate is recognised by its fail_msg, never by its task name: the name is printed in the TASK header of every run that
+		// reaches the gate, passing or not. The rule list (ipa_hbac_rules) is not an -e case: the canonical-roster gate ("Canonical
+		// roster version and legacy fields are mutually exclusive", which asserts ipa_hbac_rules | length == 0) refuses it first,
+		// in go mode and outside it, so F4's message never appears for it.
+		const f4Msg = "but this run was also handed a value for "
 		rosterStyle := []struct {
 			name, variable string
 			extra          []string
 		}{
 			{"the lockdown given as an -e value", "ipa_hbac_disable_allow_all", []string{"-e", "ipa_hbac_disable_allow_all=true"}},
-			{"a roster-style rule given as an -e value", "ipa_hbac_rules", []string{"-e", `{"ipa_hbac_rules":[{"name":"p26-extra","users":["admin"],"services":["sshd"],"hostcat":"all","enabled":true}]}`}},
+			{"a service given as an -e value", "ipa_hbac_services", []string{"-e", `{"ipa_hbac_services":[{"name":"p26-extra-svc","state":"present"}]}`}},
+			{"an absent rule given as an -e value", "ipa_hbac_rules_absent", []string{"-e", `{"ipa_hbac_rules_absent":["p26-extra"]}`}},
 		}
 		for _, c := range rosterStyle {
 			code, out := try(append(append([]string{}, goVars...), c.extra...)...)
-			a.ok(code != 0 && strings.Contains(out, "belongs to the Go stage") && strings.Contains(out, c.variable), "%s: exit %d, the gate did not refuse it by name:\n%s", c.name, code, tail(out, 800))
+			a.ok(code != 0 && strings.Contains(out, f4Msg+c.variable), "%s: exit %d, the gate did not refuse it by name:\n%s", c.name, code, tail(out, 800))
 			a.ok(!strings.Contains(out, "TASK [Kinit admin]"), "%s: the play went on to its tasks after the gate:\n%s", c.name, tail(out, 800))
 			a.fact(c.name, code)
 			// The same -e value in a run that is not in go mode is the operator's business, as before.
 			plain, plainOut := try(c.extra...)
-			a.ok(!strings.Contains(plainOut, "belongs to the Go stage"), "%s: the go-mode gate refused a run that is not in go mode (exit %d)", c.name, plain)
+			a.ok(!strings.Contains(plainOut, f4Msg), "%s: the go-mode gate refused a run that is not in go mode (exit %d)", c.name, plain)
 		}
 		code, out := try("-e", "pilot_identity_users_groups_engine=go", "-e", "pilot_identity_hbac_engine=go", "-e", "pilot_identity_cache_settle=defer", "-e", "pilot_identity_auth_cache_output="+obs)
 		a.ok(code == 0, "the right combination exited %d:\n%s", code, tail(out, 1000))
@@ -1259,6 +1265,8 @@ func withoutName(list []string, name string) []string {
 // snapshot (allow_all enabled, none of the roster's rules there), and reads the server: the rule is made, allow_all is
 // disabled and admin may still log in over sshd; the run after writes nothing, and the Ansible engine agrees.
 func (d *applyDriver) runH13() {
+	// The gate's fail_msg, not its task name ("... (catches the wrong -e file)"), which every run prints in its TASK header.
+	const dataListMsg = "are all empty, so this apply"
 	d.arm("H13 a roster that is only HBAC: the full run converges, then writes nothing", func(a *armCtx) {
 		if err := a.lv.rollback(a.lv.baseTag); err != nil {
 			a.fail("rollback to the enrolled snapshot: %v", err)
@@ -1276,11 +1284,11 @@ func (d *applyDriver) runH13() {
 		ws := a.lv.copyWorkspace(roster, "", nil)
 		pr, doc, planned := a.previewFull(ws)
 		if a.ok(pr.ExitCode == 0 && planned && doc.HBAC != nil, "the full preview of an HBAC-only roster: exit %d\n%s", pr.ExitCode, tail(pr.Out, 1000)) {
-			a.ok(!strings.Contains(pr.Out, "wrong -e file"), "the preview says the roster is the wrong -e file:\n%s", tail(pr.Out, 800))
+			a.ok(!strings.Contains(pr.Out, dataListMsg), "the preview says the roster is the wrong -e file:\n%s", tail(pr.Out, 800))
 		}
 		h := a.mixedH(ws)
 		a.stageOK(h)
-		a.ok(!strings.Contains(h.Out, "wrong -e file"), "the run says the roster is the wrong -e file:\n%s", tail(h.Out, 800))
+		a.ok(!strings.Contains(h.Out, dataListMsg), "the run says the roster is the wrong -e file:\n%s", tail(h.Out, 800))
 		a.hasOps(h, "hbac.rule.create p26-admin", "hbac.allow_all.disable allow_all")
 		a.hbacConverged(roster, "after the first run of an HBAC-only roster")
 		a.ok(!a.allowAllEnabled(), "allow_all is still enabled after the lockdown")
