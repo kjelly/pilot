@@ -245,7 +245,7 @@ func TestGateNeedsTheLockTheEntryAndTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := held.Attach(context.Background())
-	g := NewGate()
+	g := NewUsersGroupsGate()
 	if err := g.Check(context.Background(), "user_add"); !errors.Is(err, identitylock.ErrNoLock) {
 		t.Fatalf("no lock in the context: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestGateNeedsTheLockTheEntryAndTheHost(t *testing.T) {
 	// Released: Lost stays open, the gate does not (the reason the gate asks Active).
 	lock2 := &identitylocktest.Fake{Host: "ipa-1"}
 	held2, _ := lock2.Acquirer()(context.Background())
-	g2 := NewGate()
+	g2 := NewUsersGroupsGate()
 	g2.open(held2)
 	ctx2 := held2.Attach(context.Background())
 	if err := g2.Check(ctx2, "user_add"); err != nil {

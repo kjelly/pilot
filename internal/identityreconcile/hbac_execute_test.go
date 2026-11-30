@@ -48,7 +48,7 @@ type hbacEnv struct {
 // (a roster's objects only, by default).
 func newHBACEnv(t *testing.T, doc string, setup func(*fakeHBAC)) *hbacEnv {
 	t.Helper()
-	e := &hbacEnv{t: t, f: newFakeHBAC(t).withRoster(), gate: NewGate(), journal: &fakeJournal{}}
+	e := &hbacEnv{t: t, f: newFakeHBAC(t).withRoster(), gate: NewHBACGate(), journal: &fakeJournal{}}
 	if setup != nil {
 		setup(e.f)
 	}

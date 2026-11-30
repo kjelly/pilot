@@ -199,10 +199,11 @@ type mixedLink struct {
 	session *golangSession
 }
 
-// newMixedLink connects with a client whose writes the gate decides. On a failure nothing it started is left.
-func newMixedLink(ctx context.Context, prep *golangPrep) (*mixedLink, error) {
+// newMixedLink connects with a client whose writes the gate decides: the gate is the writer's own
+// (NewUsersGroupsGate for the users and groups phase, NewHBACGate for the HBAC stage), so a client
+// of one writer cannot send the other's commands. On a failure nothing it started is left.
+func newMixedLink(ctx context.Context, prep *golangPrep, gate *identityreconcile.Gate) (*mixedLink, error) {
 	dialer := newGolangDialer(prep.target)
-	gate := identityreconcile.NewGate()
 	session, err := golangConnect(ctx, prep, dialer, freeiparpc.Config{WriteGate: gate.Check})
 	if err != nil {
 		dialer.Close()
@@ -281,7 +282,7 @@ func runMixedGoPhase(ctx context.Context, held *identitylock.Held, s *mixedStep)
 		return mixedApplyError(nil, fmt.Errorf("mixed run：Go engine 要寫的 FreeIPA server 是 %s，但這一輪的鎖在 %s：不寫入", prep.host, held.Host))
 	}
 	s.prep, s.host = prep, prep.host
-	link, err := newMixedLink(runCtx, prep)
+	link, err := newMixedLink(runCtx, prep, identityreconcile.NewUsersGroupsGate())
 	if err != nil {
 		return mixedApplyError(nil, err)
 	}
@@ -554,7 +555,7 @@ func mixedHBACStage(ctx context.Context, held *identitylock.Held, s *mixedStep) 
 	fmt.Fprintf(out, "▶ HBAC 階段（--scope %s）：identity playbook 的第 1 次執行完成，Go engine 寫入 roster 的 HBAC，成功並驗證之後才執行第二次 playbook（--tags %s）\n", reconcileScopeFull, identityreconcile.ClientCacheTag)
 	runCtx, cancel := context.WithTimeout(ctx, s.run.timeout)
 	defer cancel()
-	link, err := newMixedLink(runCtx, prep)
+	link, err := newMixedLink(runCtx, prep, identityreconcile.NewHBACGate())
 	if err != nil {
 		return s.hbacSkip("連不上 FreeIPA", err) // gate: mixed-hbac-connect
 	}
