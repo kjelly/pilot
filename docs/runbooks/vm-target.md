@@ -296,7 +296,7 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
   啟動時就被忽略的信號（`nohup` 的 SIGHUP）維持被忽略。
 - 一個 target 只能從建立它的 controller data dir 操作（金鑰在那裡）；換 data dir 會被拒絕。
 - topology：所有 node 共用一個 remote backend，同時進行的請求不超過 `max_parallel`；`--fresh`、`--ephemeral` 只看自己前綴的 target；套用失敗時每台 rollback 後重新 wire。
-- 已知小缺陷：`topology up --remote` 結尾印的 inventory 提示少了 `--remote <id>`，請自行加上。
+- 所有 `pilot vm-target …` 提示（`up`／`list`／`topology` 結尾的下一步、`--keep-on-failure` 留下的 status／inventory／teardown 指令、node 沒在跑的錯誤）都會重複你選的主機：遠端（含 `default_remote`）加 `--remote <id>`，`default_remote` 存在而以 `--remote ""` 選本機時加 `--remote ""`，照印出的指令執行不會落到另一台主機。
 
 踩過的坑：
 

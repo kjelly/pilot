@@ -334,7 +334,7 @@ func runVtList(cmd *cobra.Command, args []string) error {
 		return enc.Encode(all)
 	}
 	if len(all) == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "(no targets — `pilot vm-target up` to start one)")
+		fmt.Fprintf(cmd.OutOrStdout(), "(no targets — `pilot vm-target up%s` to start one)\n", vtRemoteFlagFor(m))
 		return nil
 	}
 	tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)

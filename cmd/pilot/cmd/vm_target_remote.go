@@ -196,10 +196,30 @@ func vtEvidenceTarget(b vtBackend, t *vmtarget.Target) evidence.Target {
 	return et
 }
 
-// vtRemoteFlagFor is the `--remote <id>` to repeat in a hint for b, or "".
+// vtRemoteFlagFor is the ` --remote ...` to put after the subcommand in every
+// `pilot vm-target ...` hint for a command that ran on b, so that the hint,
+// run as printed, lands on the same host (spec §5.2). Every such hint is
+// built with it (a lint of the vm_target*.go files holds them to that):
+//
+//   - a remote host, whether picked by --remote or by default_remote:
+//     ` --remote <id>`;
+//   - this host picked explicitly with `--remote ""` while a default_remote
+//     would otherwise decide (or the config cannot be read to tell): the
+//     explicit ` --remote ""`;
+//   - this host with no default_remote to mistake it for: "".
+//
+// Without this, a hint printed after a remote run silently acts on this
+// host's VMs (a teardown hint deletes a local VM of the same name), and one
+// printed after `--remote ""` acts on the default remote.
 func vtRemoteFlagFor(b vtBackend) string {
 	if rb := vtRemoteBackend(b); rb != nil {
 		return " --remote " + rb.Client.Remote.ID
+	}
+	if vtRemote.set && vtRemote.value == "" {
+		if cfg, err := loadConfigStrict(); err == nil && cfg.VMTarget.DefaultRemote == "" {
+			return ""
+		}
+		return ` --remote ""`
 	}
 	return ""
 }

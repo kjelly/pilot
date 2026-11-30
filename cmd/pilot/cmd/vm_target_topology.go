@@ -289,7 +289,7 @@ func runVtTopologyUp(cmd *cobra.Command, args []string) error {
 	}
 
 	if order, _ := spec.Groups(); len(order) > 0 {
-		fmt.Fprintf(out, "\ninventory : `pilot vm-target topology inventory --topology %s`\n", vtTopoSpecPath)
+		fmt.Fprintf(out, "\ninventory : `pilot vm-target topology inventory%s --topology %s`\n", vtRemoteFlagFor(m), vtTopoSpecPath)
 	}
 	return nil
 }
@@ -326,7 +326,7 @@ func runFreshTopologyUp(ctx context.Context, cmd *cobra.Command, m vtBackend, sp
 		return err
 	}
 	if order, _ := spec.Groups(); len(order) > 0 {
-		fmt.Fprintf(out, "\ninventory : `pilot vm-target topology inventory --topology %s`\n", vtTopoSpecPath)
+		fmt.Fprintf(out, "\ninventory : `pilot vm-target topology inventory%s --topology %s`\n", vtRemoteFlagFor(m), vtTopoSpecPath)
 	}
 	return nil
 }
@@ -427,7 +427,7 @@ func renderTopologyInventory(ctx context.Context, m vtBackend, spec *vmtarget.To
 			return "", fmt.Errorf("resolve node %q: %w", n.Name, gerr)
 		}
 		if t.Status != vmtarget.StatusRunning {
-			return "", fmt.Errorf("node %q is not running (status=%s); run `pilot vm-target topology up --topology %s` first", n.Name, t.Status, specPath)
+			return "", fmt.Errorf("node %q is not running (status=%s); run `pilot vm-target topology up%s --topology %s` first", n.Name, t.Status, vtRemoteFlagFor(m), specPath)
 		}
 		targetsByName[n.Name] = t
 	}
@@ -803,11 +803,14 @@ func teardownEphemeralTopology(ctx context.Context, m vtBackend, out, errOut io.
 	return firstErr
 }
 
-func printEphemeralDebugHints(errOut io.Writer, topologyPath string) {
+// printEphemeralDebugHints lists what to run on a topology that
+// --keep-on-failure left behind. remoteFlag is vtRemoteFlagFor of the backend
+// the test ran on: the teardown has to reach the same host.
+func printEphemeralDebugHints(errOut io.Writer, topologyPath, remoteFlag string) {
 	fmt.Fprintln(errOut, "⚠️ --keep-on-failure preserved the unrolled-back topology for debugging.")
-	fmt.Fprintf(errOut, "  status    : pilot vm-target topology status --topology %s\n", topologyPath)
-	fmt.Fprintf(errOut, "  inventory : pilot vm-target topology inventory --topology %s\n", topologyPath)
-	fmt.Fprintf(errOut, "  teardown  : pilot vm-target topology down --topology %s\n", topologyPath)
+	fmt.Fprintf(errOut, "  status    : pilot vm-target topology status%s --topology %s\n", remoteFlag, topologyPath)
+	fmt.Fprintf(errOut, "  inventory : pilot vm-target topology inventory%s --topology %s\n", remoteFlag, topologyPath)
+	fmt.Fprintf(errOut, "  teardown  : pilot vm-target topology down%s --topology %s\n", remoteFlag, topologyPath)
 }
 
 // topologyInventoryInputEnv supplies the Spec v2 input pilot_inventory_path,
@@ -1065,7 +1068,7 @@ func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 	owned, err := provisionEphemeralTopology(ctx, spec, out, vtTopoTestKeepOnFailure, serviceBootstrap)
 	if err != nil {
 		if vtTopoTestKeepOnFailure {
-			printEphemeralDebugHints(errOut, vtTopoSpecPath)
+			printEphemeralDebugHints(errOut, vtTopoSpecPath, vtRemoteFlagFor(m))
 			return fmt.Errorf("ephemeral topology provisioning failed: %w", err)
 		}
 		fmt.Fprintf(errOut, "❌ Ephemeral provisioning failed: %v. Tearing down %d created node(s)...\n", err, len(owned))
@@ -1081,7 +1084,7 @@ func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 		}
 		if err := wireTargetToPeers(ctx, m, out, n.Name, n.Wire); err != nil {
 			if vtTopoTestKeepOnFailure {
-				printEphemeralDebugHints(errOut, vtTopoSpecPath)
+				printEphemeralDebugHints(errOut, vtTopoSpecPath, vtRemoteFlagFor(m))
 				return fmt.Errorf("wire %q: %w", n.Name, err)
 			}
 			fmt.Fprintf(errOut, "❌ Ephemeral wiring failed: %v. Tearing down created node(s)...\n", err)
@@ -1095,7 +1098,7 @@ func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 	inv, err := renderTopologyInventory(ctx, m, spec, vtTopoSpecPath)
 	if err != nil {
 		if vtTopoTestKeepOnFailure {
-			printEphemeralDebugHints(errOut, vtTopoSpecPath)
+			printEphemeralDebugHints(errOut, vtTopoSpecPath, vtRemoteFlagFor(m))
 			return err
 		}
 		if cerr := teardownEphemeralTopology(ctx, m, out, errOut, owned); cerr != nil {
@@ -1106,7 +1109,7 @@ func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 	invPath, cleanup, err := writeTempInventory(inv)
 	if err != nil {
 		if vtTopoTestKeepOnFailure {
-			printEphemeralDebugHints(errOut, vtTopoSpecPath)
+			printEphemeralDebugHints(errOut, vtTopoSpecPath, vtRemoteFlagFor(m))
 			return err
 		}
 		if cerr := teardownEphemeralTopology(ctx, m, out, errOut, owned); cerr != nil {
@@ -1119,7 +1122,7 @@ func runVtTopologyTest(cmd *cobra.Command, args []string) (retErr error) {
 	err = runTopologyTestPipeline(cmd, spec, verifies, invPath, args, false, sess, &outcome)
 	if err != nil {
 		if vtTopoTestKeepOnFailure {
-			printEphemeralDebugHints(errOut, vtTopoSpecPath)
+			printEphemeralDebugHints(errOut, vtTopoSpecPath, vtRemoteFlagFor(m))
 			return err
 		}
 		fmt.Fprintf(errOut, "❌ Ephemeral test failed: %v. Tearing down created node(s)...\n", err)
