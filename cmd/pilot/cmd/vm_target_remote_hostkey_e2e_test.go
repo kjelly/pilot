@@ -46,11 +46,19 @@ exit 0`)
 	if st := e.state(t); len(st) != 0 {
 		t.Fatalf("remote state after the failed up = %v", st)
 	}
+	// Teardown acts on the domain's UUID (not its name) and libvirt confirms
+	// it is gone before anything else is removed.
 	virsh := mustRead(t, e.virshLog)
-	for _, want := range []string{"destroy tester-dev-dns", "undefine tester-dev-dns"} {
+	for _, want := range []string{"destroy ", "undefine "} {
 		if !strings.Contains(virsh, want) {
 			t.Errorf("the worker did not run virsh %q:\n%s", want, virsh)
 		}
+	}
+	if strings.Contains(virsh, "destroy tester-dev-dns") || strings.Contains(virsh, "undefine tester-dev-dns") {
+		t.Errorf("the worker tore the domain down by name:\n%s", virsh)
+	}
+	if left := e.domains(t); len(left) != 0 {
+		t.Errorf("libvirt still holds %v after the failed up", left)
 	}
 	session := filepath.Join(e.localData, "vm-target-remote", "lab", "dev-dns")
 	if _, err := os.Stat(session); !os.IsNotExist(err) {
@@ -98,7 +106,10 @@ exit 255`)
 	if _, err := os.Stat(session); !os.IsNotExist(err) {
 		t.Fatalf("the session survived down: %v", err)
 	}
-	if virsh := mustRead(t, e.virshLog); !strings.Contains(virsh, "destroy tester-dev-keep") {
-		t.Fatalf("down did not destroy the domain:\n%s", virsh)
+	if virsh := mustRead(t, e.virshLog); !strings.Contains(virsh, "destroy ") || strings.Contains(virsh, "destroy tester-dev-keep") {
+		t.Fatalf("down did not destroy the domain by its UUID:\n%s", virsh)
+	}
+	if left := e.domains(t); len(left) != 0 {
+		t.Fatalf("libvirt still holds %v after down", left)
 	}
 }

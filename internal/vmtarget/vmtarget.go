@@ -205,13 +205,15 @@ type Options struct {
 	// besides the target's own (a remote controller's key); they must pass
 	// ValidateAuthorizedKeys.
 	ExtraAuthorizedKeys []string
-	// RequireHostKey makes Up fail (and tear down, or keep under
+	// RequireIdentity makes Up fail (and tear down, or keep under
 	// KeepOnFailure, like any other failed Up) when the started guest's host
-	// key cannot be read: a remote worker sets it, because the controller can
-	// reach the target only through a host key pinned from the worker's
-	// answer. It is not a wire field. Local Up leaves it false: it warns only,
-	// since a local target is reached with the manager's own key.
-	RequireHostKey bool
+	// key or its libvirt domain UUID cannot be read: a remote worker sets it,
+	// because the controller can reach the target only through a host key
+	// pinned from the worker's answer, and the UUID is the only thing that
+	// later tells an operation the domain is the one pilot created. It is not
+	// a wire field. Local Up leaves it false: it warns only, since a local
+	// target is reached with the manager's own key.
+	RequireIdentity bool
 	// Services optionally bootstraps the guest from host-local package/image
 	// services. A nil value preserves the legacy SSH-only cloud-init.
 	Services *ServiceBootstrap
@@ -395,7 +397,10 @@ func runIO(ctx context.Context, envKey, dflt string, timeout time.Duration, stdi
 		// Never let an ambient virsh default URI silently switch it to a
 		// per-user session connection, where the same network/domain names may
 		// not exist.
-		cmd.Env = append(os.Environ(), "LIBVIRT_DEFAULT_URI=qemu:///system")
+		//
+		// virsh reads VIRSH_DEFAULT_CONNECT_URI before LIBVIRT_DEFAULT_URI
+		// (real capture), so an inherited one would still win: drop it.
+		cmd.Env = virshEnv(os.Environ())
 	}
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -413,6 +418,19 @@ func runIO(ctx context.Context, envKey, dflt string, timeout time.Duration, stdi
 		return res, fmt.Errorf("%s %s: %w", bin, strings.Join(args, " "), err)
 	}
 	return res, nil
+}
+
+// virshEnv is env as vm-target's virsh runs in it: no inherited
+// VIRSH_DEFAULT_CONNECT_URI, and the system connection.
+func virshEnv(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "VIRSH_DEFAULT_CONNECT_URI=") || strings.HasPrefix(kv, "LIBVIRT_DEFAULT_URI=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LIBVIRT_DEFAULT_URI=qemu:///system")
 }
 
 func (m *Manager) virsh(ctx context.Context, args ...string) (*cmdResult, error) {
@@ -581,7 +599,7 @@ const DefaultVCPUs = 2
 // DefaultMemoryMB is the memory size used when Options.MemoryMB is 0.
 const DefaultMemoryMB = 2048
 
-func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
+func (m *Manager) Up(ctx context.Context, opt Options) (_ *Target, upErr error) {
 	if opt.Services != nil {
 		if err := opt.Services.Validate(); err != nil {
 			return nil, err
@@ -629,7 +647,13 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	// Refuse to hijack an unrelated libvirt domain with the same name.
 	// Must stay BEFORE the reservation: this failure path must not run
 	// any cleanup (a teardown here would destroy the foreign domain).
-	if info, derr := m.virsh(ctx, "dominfo", opt.Name); derr == nil && info.ExitCode == 0 {
+	// A probe that fails is not "no such domain": refuse (nothing is reserved
+	// yet, so there is nothing to clean up).
+	existing, lerr := m.lookupDomain(ctx, opt.Name)
+	if lerr != nil {
+		return nil, fmt.Errorf("vmtarget: cannot tell whether a domain named %q exists: %w", opt.Name, lerr)
+	}
+	if !existing.Absent {
 		return nil, fmt.Errorf("vmtarget: a libvirt domain named %q already exists outside pilot state; pick a different --name or remove it first", opt.Name)
 	}
 	hosts := dedupeHosts(opt.Name, opt.Hosts)
@@ -739,8 +763,14 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 					slog.Warn("service consumer cleanup unverified; retaining target and registration", "target", tg.Name, "err", cleanupErr)
 					return
 				}
-			} else {
-				m.teardown(ctx, tg)
+			} else if cleanupErr := m.teardownAfterFailedUp(ctx, tg); cleanupErr != nil {
+				// libvirt did not confirm the domain is gone: dropping the record
+				// would orphan a domain (and, for a remote worker, make `get`
+				// answer not_found so the controller deletes its only way to
+				// reach it). Keep the record, like the service consumer branch.
+				slog.Warn("target cleanup unconfirmed; retaining target in state", "target", tg.Name, "err", cleanupErr)
+				upErr = fmt.Errorf("%w; the target %q was kept in state because its cleanup was not confirmed (%w); `vm-target down` removes it", upErr, tg.Name, cleanupErr)
+				return
 			}
 			_ = m.store.Mutate(func(targets []Target) ([]Target, error) {
 				out := targets[:0]
@@ -806,14 +836,14 @@ func (m *Manager) Up(ctx context.Context, opt Options) (*Target, error) {
 	if err = m.waitForSSH(ctx, tg, sshTimeout); err != nil {
 		return nil, err
 	}
-	hostKeyErr := m.recordIdentity(ctx, tg)
-	if opt.RequireHostKey && tg.HostKey == "" {
+	identityErr := m.recordIdentity(ctx, tg)
+	if opt.RequireIdentity && (tg.HostKey == "" || tg.DomainUUID == "") {
 		// err is the variable the teardown defer above reads (do not shadow
 		// it): the target is torn down, or kept under KeepOnFailure.
-		if hostKeyErr == nil {
-			hostKeyErr = errors.New("no host key")
+		if identityErr == nil {
+			identityErr = errors.New("no host key or domain UUID")
 		}
-		err = fmt.Errorf("vmtarget: read the guest host key of %q (required by a remote controller to reach it): %w", tg.Name, hostKeyErr)
+		err = fmt.Errorf("vmtarget: read the guest host key and the libvirt domain UUID of %q (a remote controller needs both to reach and recognise it): %w", tg.Name, identityErr)
 		return nil, err
 	}
 	tg.Status = StatusRunning
@@ -1259,18 +1289,44 @@ func (m *Manager) waitForSSH(ctx context.Context, t *Target, sshTimeout time.Dur
 	}
 }
 
-// teardown best-effort removes a domain and its on-disk artifacts. Used
-// both by Down and by Up's failure path.
-func (m *Manager) teardown(ctx context.Context, t *Target) {
-	_, _ = m.virsh(ctx, "destroy", t.Name) // ignore "not running"
-	// undefine MUST clear snapshot (and managed-save / nvram) metadata,
-	// or libvirt refuses to undefine any domain that has ever been
-	// snapshotted — leaving a dangling defined domain pointing at a disk
-	// we are about to delete. The internal qcow2 snapshots live inside
-	// the overlay, which RemoveAll below discards anyway.
-	_, _ = m.virsh(ctx, "undefine", t.Name,
-		"--snapshots-metadata", "--managed-save", "--nvram") // ignore "not found"
+// teardownAfterFailedUp is teardown for Up's failure path: it asks libvirt
+// about the domain first.
+func (m *Manager) teardownAfterFailedUp(ctx context.Context, t *Target) error {
+	l, err := m.lookupDomain(ctx, t.Name)
+	if err != nil {
+		return err
+	}
+	return m.teardown(ctx, t, l)
+}
+
+// teardown removes the domain l describes and then t's on-disk artifacts. It
+// returns an error, and removes nothing else, unless libvirt confirms the
+// domain is gone: destroy and undefine act on the domain's UUID (a domain
+// recreated under the name in between is not touched), their own exit codes are
+// not trusted (undefine of a running domain succeeds and leaves it transient),
+// and libvirt is asked again afterwards. Used both by Down and by Up's failure
+// path; l is the lookup the caller made before acting.
+func (m *Manager) teardown(ctx context.Context, t *Target, l domainLookup) error {
+	if !l.Absent {
+		destroy, derr := m.virsh(ctx, "destroy", l.UUID) // "not running" is fine
+		// undefine MUST clear snapshot (and managed-save / nvram) metadata,
+		// or libvirt refuses to undefine any domain that has ever been
+		// snapshotted — leaving a dangling defined domain pointing at a disk
+		// we are about to delete. The internal qcow2 snapshots live inside
+		// the overlay, which RemoveAll below discards anyway.
+		undefine, uerr := m.virsh(ctx, "undefine", l.UUID,
+			"--snapshots-metadata", "--managed-save", "--nvram")
+		after, err := m.lookupDomain(ctx, t.Name)
+		if err != nil {
+			return fmt.Errorf("vmtarget: could not confirm the domain %q is gone; nothing else was removed: %w", t.Name, err)
+		}
+		if !after.Absent {
+			return fmt.Errorf("vmtarget: the domain %q still exists after destroy and undefine; nothing else was removed (%s; %s)",
+				t.Name, virshOutcome("destroy", destroy, derr), virshOutcome("undefine", undefine, uerr))
+		}
+	}
 	m.cleanupTargetArtifacts(ctx, t)
+	return nil
 }
 
 func (m *Manager) cleanupTargetArtifacts(ctx context.Context, t *Target) {
@@ -1293,14 +1349,16 @@ func (m *Manager) cleanupTargetArtifacts(ctx context.Context, t *Target) {
 // ---- Down -----------------------------------------------------------------
 
 // Down destroys the VM, undefines the domain, removes the per-target
-// artifacts, and drops the state record. Fully idempotent: a target
-// whose domain is already gone still has its state cleaned and
-// returns nil, and an unknown name is treated as already torn down
-// rather than an error — retried teardown loops (topology down,
-// ephemeral cleanup) must not fail just because a prior pass already
-// removed the record. Callers that need to surface a typo'd name
-// (the single-target `vm-target down` CLI command) check existence
-// themselves before calling Down.
+// artifacts, and drops the state record. It is idempotent for a CONFIRMED
+// absence: a target whose domain libvirt positively reports gone still has
+// its state cleaned and returns nil, and an unknown name is treated as
+// already torn down rather than an error — retried teardown loops
+// (topology down, ephemeral cleanup) must not fail just because a prior pass
+// already removed the record. It is not idempotent for "libvirt could not
+// answer": that is ErrDomainUnknown and nothing is removed, because the domain
+// may still exist. Callers that need to surface a typo'd name (the
+// single-target `vm-target down` CLI command) check existence themselves
+// before calling Down.
 func (m *Manager) Down(ctx context.Context, name string) error {
 	if name == "" {
 		return errors.New("vmtarget: name is required")
@@ -1328,19 +1386,31 @@ func (m *Manager) Down(ctx context.Context, name string) error {
 		// Idempotent: a target that was already removed is already gone.
 		return nil
 	}
-	if err := m.checkDomainUUID(ctx, found); err != nil {
-		return err
-	}
 	// Teardown happens OUTSIDE the state lock (it can take minutes for a
 	// running domain); the record is then dropped under the lock via
 	// Mutate so a concurrent writer's entries are never clobbered. If the
 	// record vanished in between (a racing Down), removal is a no-op.
+	// The record goes only after libvirt confirmed the domain is gone: a
+	// lookup that fails (ErrDomainUnknown) or a domain that survives teardown
+	// leaves the record, the target dir and the DHCP reservation in place.
 	if found.ServiceConsumer != nil {
+		if err := m.checkDomainUUID(ctx, found); err != nil {
+			return err
+		}
 		if err := m.teardownServiceConsumer(ctx, found); err != nil {
 			return err
 		}
 	} else {
-		m.teardown(ctx, found)
+		l, err := m.lookupDomain(ctx, found.Name)
+		if err != nil {
+			return err
+		}
+		if err := uuidMismatchFor(found, l); err != nil {
+			return err
+		}
+		if err := m.teardown(ctx, found, l); err != nil {
+			return err
+		}
 	}
 	return m.store.Mutate(func(targets []Target) ([]Target, error) {
 		out := targets[:0]

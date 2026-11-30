@@ -107,7 +107,8 @@ func gateWorker(dir string) func() {
 // cannot be read: it comes back without a host key and every read of the key
 // exits 1, so get, up and the worker's host-key enrichment all fail for it,
 // while list (state only) and down still work. A name ending in "down-fails"
-// has a down that fails; one ending in "down-crashes" has a down whose worker
+// has a down that fails; one ending in "down-unknown" has a down that refuses
+// because libvirt could not be asked (vmtarget.ErrDomainUnknown); one ending in "down-crashes" has a down whose worker
 // dies without a response (list the name in VMREMOTE_TEST_LIST_EXTRA, with
 // the name prefix, so that the controller finds it).
 type fakeManager struct {
@@ -201,6 +202,10 @@ func (f *fakeManager) Down(_ context.Context, name string) error {
 	if strings.HasSuffix(name, "down-fails") {
 		// A down that ran and failed (the worker answers kind failed).
 		return fmt.Errorf("vmtarget: destroy %s: virsh: permission denied", name)
+	}
+	if strings.HasSuffix(name, "down-unknown") {
+		// libvirt could not be asked: the Manager refuses and keeps everything.
+		return fmt.Errorf("vmtarget: could not confirm the domain %q is gone; nothing else was removed: %w", name, vmtarget.ErrDomainUnknown)
 	}
 	if strings.HasSuffix(name, "down-crashes") {
 		// The worker process dies in the middle of the request: no

@@ -13,7 +13,8 @@ import (
 const (
 	e2eControllerPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJU7Z6Wpb7hgx8yHhWmeEAw9/nLRShdIeII6ycI1Vtzn pilot-remote-lab"
 	e2eGuestHostKey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKBbxX4yOrVeK5yC4wJBvbJqLSnJhwn6n0O+XJgzUMs1"
-	e2eUUID          = "0aea78d3-778e-4a60-b2d8-35e41947dfbd"
+	// A placeholder UUID for a domain pilot did not create.
+	e2eForeignUUID = "bbbbbbbb-2222-4222-8222-222222222222"
 )
 
 // e2eRemote is a remote KVM host simulated on this machine: an ssh that
@@ -24,6 +25,8 @@ const (
 // the guest ssh).
 type e2eRemote struct {
 	dataDir, vmDir, localData, virshLog, sshLog string
+	// virsh is the shim path; its state lives next to it (see the shim).
+	virsh string
 }
 
 func newE2ERemote(t *testing.T) *e2eRemote {
@@ -61,23 +64,50 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
 printf '%s\n' "$*" >> "$log"
 exec /bin/sh -c "$*"`)
-	t.Setenv("PILOT_VIRSH_BIN", write("virsh", `echo "$@" >> "`+e.virshLog+`"
+	// libvirt as far as the worker's vmtarget asks it: defined domains are files
+	// in <shim>.d (name -> UUID; `define` adds one with a UUID made from the
+	// name, `undefine` removes it by name or UUID), `domuuid` and
+	// `list --all --name` read them in the shapes captured from libvirt 12.0.0.
+	// <shim>.outage, when it exists, makes every call print its content on
+	// stderr and exit 1, as virsh does when libvirt cannot be reached.
+	e.virsh = write("virsh", `echo "$@" >> "`+e.virshLog+`"
+if [ -f "$0.outage" ]; then cat "$0.outage" >&2; exit 1; fi
 case "$1" in
-  dominfo) exit 1 ;;
+  define)
+    n=$(sed -n 's/.*<name>\(.*\)<\/name>.*/\1/p' "$2" | head -n 1)
+    h=$(printf '%s' "$n" | cksum | cut -d' ' -f1)
+    mkdir -p "$0.d"; printf '%08x-0000-4000-8000-%012x\n' "$h" "$h" > "$0.d/$n"; exit 0 ;;
+  domuuid)
+    if [ ! -f "$0.d/$2" ]; then echo "error: failed to get domain '$2'" >&2; exit 1; fi
+    printf '%s\n\n' "$(cat "$0.d/$2")"; exit 0 ;;
+  list)
+    for f in "$0.d"/*; do [ -e "$f" ] && echo "$(basename "$f")"; done
+    echo; exit 0 ;;
+  undefine)
+    for f in "$0.d"/*; do
+      [ -e "$f" ] || continue
+      if [ "$(basename "$f")" = "$2" ] || [ "$(cat "$f")" = "$2" ]; then rm -f "$f"; fi
+    done
+    exit 0 ;;
   domifaddr) echo " vnet0      52:54:00:aa:bb:cc    ipv4         192.168.122.42/24" ;;
   net-dhcp-leases) echo " Expiry Time           MAC address         Protocol   IP address           Hostname" ;;
   net-dumpxml) echo "<network><ip><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>" ;;
-  domuuid) printf '%s\n\n' "${E2E_UUID:-`+e2eUUID+`}" ;;
   domstate) echo running ;;
 esac
-exit 0`))
+exit 0`)
+	t.Setenv("PILOT_VIRSH_BIN", e.virsh)
 	t.Setenv("PILOT_QEMU_IMG_BIN", write("qemu-img", "exit 0"))
 	t.Setenv("PILOT_CLOUD_LOCALDS_BIN", write("cloud-localds", `: > "$1"`))
 	t.Setenv("PILOT_SETFACL_BIN", write("setfacl", "exit 0"))
 	// The guest: its host key file, the clock recovery after a revert,
 	// and success for anything else.
+	// <virsh shim>.outage-at-hostkey (a file holding virsh's stderr) makes the
+	// host key read fail and take libvirt away with it: the moment a remote Up
+	// fails with a libvirt that cannot confirm its own cleanup.
 	t.Setenv("PILOT_SSH_BIN", write("guest-ssh", `case "$*" in
-  *ssh_host_ed25519_key.pub*) echo "`+e2eGuestHostKey+` root@dev-guest" ;;
+  *ssh_host_ed25519_key.pub*)
+    if [ -f "`+e.virsh+`.outage-at-hostkey" ]; then cp "`+e.virsh+`.outage-at-hostkey" "`+e.virsh+`.outage"; echo "cat: /etc/ssh/ssh_host_ed25519_key.pub: No such file or directory" >&2; exit 1; fi
+    echo "`+e2eGuestHostKey+` root@dev-guest" ;;
   *pilot-restore-clock*) date -u +%s ;;
 esac
 exit 0`))
@@ -118,6 +148,44 @@ func (e *e2eRemote) state(t *testing.T) []map[string]any {
 	return doc.Targets
 }
 
+// domains lists the libvirt domains of the simulated host, name to UUID.
+func (e *e2eRemote) domains(t *testing.T) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	entries, err := os.ReadDir(e.virsh + ".d")
+	if os.IsNotExist(err) {
+		return out
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, de := range entries {
+		out[de.Name()] = strings.TrimSpace(mustRead(t, filepath.Join(e.virsh+".d", de.Name())))
+	}
+	return out
+}
+
+// libvirtDown makes every virsh call of the simulated host fail the way virsh
+// does when its daemon socket does not exist (the real capture in
+// internal/vmtarget/testdata/virsh-capture); up lifts it.
+func (e *e2eRemote) libvirtDown(t *testing.T, down bool) {
+	t.Helper()
+	p := e.virsh + ".outage"
+	if !down {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.WriteFile(p, []byte(e2eLibvirtOutage), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// e2eLibvirtOutage is virsh's stderr when its daemon socket is missing, from
+// internal/vmtarget/testdata/virsh-capture/domuuid-nosocket.stderr (libvirt 12.0.0).
+const e2eLibvirtOutage = "error: failed to connect to the hypervisor\nerror: Failed to connect socket to '/run/pilot-test/missing.sock': No such file or directory\n\n"
+
 func (e *e2eRemote) run(t *testing.T, args ...string) string {
 	t.Helper()
 	out, err := executeVT(t, args...)
@@ -146,7 +214,7 @@ func TestVMTargetRemoteEndToEnd(t *testing.T) {
 		}
 	}
 	st := e.state(t)
-	if len(st) != 1 || st[0]["name"] != "tester-dev-dns" || st[0]["domain_uuid"] != e2eUUID || st[0]["host_key"] != e2eGuestHostKey {
+	if len(st) != 1 || st[0]["name"] != "tester-dev-dns" || st[0]["domain_uuid"] == "" || st[0]["domain_uuid"] != e.domains(t)["tester-dev-dns"] || st[0]["host_key"] != e2eGuestHostKey {
 		t.Fatalf("remote state = %v", st)
 	}
 	userData, err := os.ReadFile(filepath.Join(e.vmDir, "tester-dev-dns", "user-data"))
@@ -193,7 +261,10 @@ func TestVMTargetRemoteEndToEnd(t *testing.T) {
 	}
 
 	// A domain with the target's name that pilot did not create.
-	t.Setenv("E2E_UUID", "7a36c49b-25ff-4f05-aeb4-45b135dcaf2e")
+	recordedUUID := e.domains(t)["tester-dev-dns"]
+	if err := os.WriteFile(e.virsh+".d/tester-dev-dns", []byte(e2eForeignUUID+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := executeVT(t, "vm-target", "down", "--remote", "lab", "--name", "dev-dns"); err == nil || !strings.Contains(err.Error(), "refusing to touch a domain pilot did not create") {
 		t.Fatalf("down of a foreign domain: %v\n%s", err, out)
 	}
@@ -208,9 +279,14 @@ func TestVMTargetRemoteEndToEnd(t *testing.T) {
 			t.Fatalf("a refused down removed the local session file %s: %v", f, err)
 		}
 	}
-	t.Setenv("E2E_UUID", e2eUUID)
+	if err := os.WriteFile(e.virsh+".d/tester-dev-dns", []byte(recordedUUID+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	e.run(t, "vm-target", "down", "--remote", "lab", "--name", "dev-dns")
+	if left := e.domains(t); len(left) != 0 {
+		t.Fatalf("libvirt still holds %v after down", left)
+	}
 	if st := e.state(t); len(st) != 0 {
 		t.Fatalf("remote state after down = %v", st)
 	}

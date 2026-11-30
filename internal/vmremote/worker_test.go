@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kjelly/pilot/internal/vmtarget"
 )
 
 // serve runs one raw request through Serve against m and decodes the one
@@ -57,7 +60,7 @@ func TestServeRoundTripsEveryOp(t *testing.T) {
 		check    func(t *testing.T, r Response)
 	}{
 		{op: OpUp, name: "tester-dns", args: UpArgs{BaseImage: "ubuntu-24.04", VCPUs: 2, MemoryMB: 2048, DiskGB: 20, Network: "default", Hosts: []string{"dns"}, SSHTimeout: time.Minute, KeepOnFailure: true, ExtraAuthorizedKeys: []string{"ssh-ed25519 AAAA ctl"}},
-			call: `up tester-dns {"Name":"tester-dns","BaseImage":"ubuntu-24.04","SSHUser":"","VCPUs":2,"MemoryMB":2048,"DiskGB":20,"Network":"default","Hosts":["dns"],"SSHTimeout":60000000000,"BootTimeout":0,"KeepOnFailure":true,"ExtraAuthorizedKeys":["ssh-ed25519 AAAA ctl"],"RequireHostKey":true,"Services":null}`,
+			call: `up tester-dns {"Name":"tester-dns","BaseImage":"ubuntu-24.04","SSHUser":"","VCPUs":2,"MemoryMB":2048,"DiskGB":20,"Network":"default","Hosts":["dns"],"SSHTimeout":60000000000,"BootTimeout":0,"KeepOnFailure":true,"ExtraAuthorizedKeys":["ssh-ed25519 AAAA ctl"],"RequireIdentity":true,"Services":null}`,
 			check: func(t *testing.T, r Response) {
 				if r.Target == nil || r.Target.Name != "tester-dns" || r.Target.IP != "192.168.122.101" ||
 					r.Target.HostKey != guestHostKey || r.Target.DomainUUID != "0aea78d3-778e-4a60-b2d8-35e41947dfbd" {
@@ -165,6 +168,25 @@ func TestServeReportsManagerFailures(t *testing.T) {
 		if strings.Contains(r.Error.Message, "secret") {
 			t.Errorf("the exec stdin leaked into the error: %q", r.Error.Message)
 		}
+	}
+}
+
+// TestServeDoesNotReadAnUnknownDomainAsAbsent (W1, MG3): a Manager that could
+// not ask libvirt (ErrDomainUnknown) answers kind failed, never not_found. The
+// controller deletes its session on not_found (spec §5.2), so this is what keeps
+// it from losing its only way into a guest that may still exist.
+func TestServeDoesNotReadAnUnknownDomainAsAbsent(t *testing.T) {
+	for _, raw := range []string{
+		`{"v":1,"op":"down","name":"x-down-unknown"}`,
+	} {
+		r := serve(t, &fakeManager{}, raw)
+		if r.OK || r.Error == nil || r.Error.Kind != KindFailed || !strings.Contains(r.Error.Message, "could not confirm") {
+			t.Errorf("%s: response = %+v (error %+v), want %s", raw, r, r.Error, KindFailed)
+		}
+	}
+	// The same error from any op is a failure, not a missing target.
+	if resp := failure(fmt.Errorf("lookup: %w", vmtarget.ErrDomainUnknown)); resp.Error == nil || resp.Error.Kind != KindFailed {
+		t.Fatalf("failure(ErrDomainUnknown) = %+v", resp.Error)
 	}
 }
 

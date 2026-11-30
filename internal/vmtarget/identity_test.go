@@ -17,10 +17,11 @@ const (
 	guestHostKey     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKBbxX4yOrVeK5yC4wJBvbJqLSnJhwn6n0O+XJgzUMs1"
 	controllerKey    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJU7Z6Wpb7hgx8yHhWmeEAw9/nLRShdIeII6ycI1Vtzn pilot-remote-lab"
 	rsaKey           = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDVfk4hizcPO87lykIv32wgiRrRU6K2mfCWKvP4rySzYrHLJIucccnbxqFBPQHCUUPraqMRNP4Uk1/n6KKmi5f/2EH47DDveX+GB5VObcebnaftA6I9pskBP8VTLzRgNUuUFOpiGHXbhTx9H/Dcy5cofjpIC/z0Njsg2uWy10dKhQ== root@dev-guest"
-	// virsh domuuid prints the UUID and a blank line (captured from
-	// `virsh net-uuid`, which prints the same way).
-	uuidA = "0aea78d3-778e-4a60-b2d8-35e41947dfbd"
-	uuidB = "7a36c49b-25ff-4f05-aeb4-45b135dcaf2e"
+	// Placeholder UUIDs. `virsh domuuid` prints the UUID and a blank line
+	// (testdata/virsh-capture/domuuid-present.stdout, captured from libvirt
+	// 12.0.0).
+	uuidA = "aaaaaaaa-1111-4111-8111-111111111111"
+	uuidB = "bbbbbbbb-2222-4222-8222-222222222222"
 )
 
 func TestValidateAuthorizedKeys(t *testing.T) {
@@ -123,14 +124,13 @@ func TestRenderUserDataAuthorizesExtraKeys(t *testing.T) {
 	}
 }
 
-// identityManager is a test manager whose virsh answers domuuid with
-// $FAKE_DOMUUID and whose guest ssh prints guestHostKeyFile for the host
-// key command.
+// identityManager is a test manager whose virsh keeps domains the way libvirt
+// does (statefulDomains) and whose guest ssh prints guestHostKeyFile for the
+// host key command. The second result is the base image, the third the virsh
+// call log.
 func identityManager(t *testing.T) (*Manager, string, string) {
 	t.Helper()
-	t.Setenv("FAKE_DOMUUID", uuidA)
-	m, base := newTestManager(t, `  domuuid)            if [ -n "$FAKE_DOMUUID" ]; then printf '%s\n\n' "$FAKE_DOMUUID"; else echo "error: failed to get domain" >&2; exit 1; fi ;;
-`+happyVirsh)
+	m, base := newTestManager(t, happyVirsh)
 	writeShim(t, t.TempDir(), "ssh", "PILOT_SSH_BIN", `case "$*" in *ssh_host_ed25519_key.pub*) printf '%s' '`+guestHostKeyFile+`' ;; esac
 exit 0`)
 	log := filepath.Join(t.TempDir(), "virsh.log")
@@ -151,8 +151,9 @@ func TestUp_RecordsDomainUUIDAndHostKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tg.DomainUUID != uuidA || got.DomainUUID != uuidA || got.HostKey != guestHostKey {
-		t.Fatalf("recorded uuid=%q host key=%q (returned uuid %q)", got.DomainUUID, got.HostKey, tg.DomainUUID)
+	want := definedDomains(t)["id1"]
+	if want == "" || tg.DomainUUID != want || got.DomainUUID != want || got.HostKey != guestHostKey {
+		t.Fatalf("recorded uuid=%q host key=%q (returned uuid %q), libvirt holds %q", got.DomainUUID, got.HostKey, tg.DomainUUID, want)
 	}
 	ud, err := os.ReadFile(filepath.Join(filepath.Dir(tg.KeyPath), "user-data"))
 	if err != nil || !strings.Contains(string(ud), controllerKey) {
@@ -171,10 +172,12 @@ func TestUp_RecordsDomainUUIDAndHostKey(t *testing.T) {
 	}
 }
 
-// TestUp_WithoutIdentityStillSucceeds: a domain whose UUID or host key
-// cannot be read is still a working local target, recorded without them.
+// TestUp_WithoutIdentityStillSucceeds: a local Up whose domain UUID cannot be
+// read (libvirt lists the domain but domuuid fails) is still a working local
+// target, recorded without it; a remote worker's Up is not (TestUp_RequireIdentity).
 func TestUp_WithoutIdentityStillSucceeds(t *testing.T) {
-	m, base := newTestManager(t, happyVirsh)
+	m, base := newTestManager(t, `  domuuid) echo "error: failed to get domain" >&2; exit 1 ;;
+`+happyVirsh)
 	tg, err := m.Up(context.Background(), Options{Name: "noid", BaseImage: base})
 	if err != nil {
 		t.Fatal(err)
@@ -197,10 +200,11 @@ func TestOperationsRefuseAnotherDomainUnderTheName(t *testing.T) {
 	if _, err := m.Up(ctx, Options{Name: "u1", BaseImage: base}); err != nil {
 		t.Fatal(err)
 	}
+	recorded := definedDomains(t)["u1"]
 	if err := m.Snapshot(ctx, "u1", "s1"); err != nil {
 		t.Fatalf("the recorded domain: %v", err)
 	}
-	t.Setenv("FAKE_DOMUUID", uuidB)
+	defineDomain(t, "u1", uuidB)
 	_ = os.Remove(log)
 	for name, err := range map[string]error{
 		"exec":        func() error { _, err := m.Exec(ctx, "u1", []string{"true"}); return err }(),
@@ -210,7 +214,7 @@ func TestOperationsRefuseAnotherDomainUnderTheName(t *testing.T) {
 		"resize-disk": m.ResizeDisk(ctx, "u1", 80),
 		"down":        m.Down(ctx, "u1"),
 	} {
-		if !errors.Is(err, ErrUUIDMismatch) || !strings.Contains(err.Error(), uuidB) || !strings.Contains(err.Error(), uuidA) {
+		if !errors.Is(err, ErrUUIDMismatch) || !strings.Contains(err.Error(), uuidB) || !strings.Contains(err.Error(), recorded) {
 			t.Errorf("%s: %v, want ErrUUIDMismatch naming both UUIDs", name, err)
 		}
 	}
@@ -224,9 +228,9 @@ func TestOperationsRefuseAnotherDomainUnderTheName(t *testing.T) {
 		t.Fatalf("a refused Down removed the record: %+v", all)
 	}
 
-	// The domain is gone (virsh cannot report a UUID): Down tears down
-	// what is left, as before.
-	t.Setenv("FAKE_DOMUUID", "")
+	// The domain is gone (libvirt confirms it): Down tears down what is
+	// left, as before.
+	removeDomain(t, "u1")
 	if err := m.Down(ctx, "u1"); err != nil {
 		t.Fatalf("Down of a vanished domain: %v", err)
 	}

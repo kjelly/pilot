@@ -49,7 +49,11 @@ func newTestManager(t *testing.T, virshBody string) (*Manager, string) {
 	dir := t.TempDir()
 	// The virsh shim logs argv to PILOT_VIRSH_LOG (when set) so tests can
 	// assert exactly how teardown/undefine was invoked.
-	virshScript := "[ -n \"$PILOT_VIRSH_LOG\" ] && echo \"$@\" >> \"$PILOT_VIRSH_LOG\"\ncase \"$1\" in\n" + virshBody + "\nesac"
+	// A <shim>.outage file (setOutage) makes every call fail the way virsh does
+	// when libvirt cannot be reached; the call is logged first.
+	virshScript := "[ -n \"$PILOT_VIRSH_LOG\" ] && echo \"$@\" >> \"$PILOT_VIRSH_LOG\"\n" +
+		"if [ -f \"$0.outage\" ]; then cat \"$0.outage\" >&2; exit 1; fi\n" +
+		"case \"$1\" in\n" + virshBody + "\nesac"
 	writeShim(t, dir, "virsh", "PILOT_VIRSH_BIN", virshScript)
 	writeShim(t, dir, "qemu-img", "PILOT_QEMU_IMG_BIN", `exit 0`)
 	writeShim(t, dir, "cloud-localds", "PILOT_CLOUD_LOCALDS_BIN", `: > "$1" 2>/dev/null; exit 0`)
@@ -79,12 +83,12 @@ func newTestManager(t *testing.T, virshBody string) (*Manager, string) {
 }
 
 // happyVirsh is the virsh body for a target that comes up cleanly: no
-// pre-existing domain, gets an IP, reports running.
+// pre-existing domain (statefulDomains keeps what is defined), gets an IP, reports running.
 // domifaddr is the authoritative primary source in real libvirt: it
 // reports the domain's own interface address. The happy shim returns it
 // directly so Up succeeds via the primary path (mirroring production),
 // without relying on the net-dhcp-leases fallback.
-const happyVirsh = `  dominfo)            exit 1 ;;
+const happyVirsh = statefulDomains + `  dominfo)            exit 1 ;;
   domifaddr)          echo " vnet0      52:54:00:aa:bb:cc    ipv4         192.168.122.42/24" ; exit 0 ;;
   net-dhcp-leases)    cf="/tmp/virsh-nl-count.$(echo "$0" | tr / _)" ; c=$(cat "$cf" 2>/dev/null || echo 0) ; echo $((c+1)) > "$cf" ; if [ "$c" -eq 0 ] ; then echo " Expiry Time           MAC address         Protocol   IP address           Hostname" ; echo " 2000-01-01 00:00:00   52:54:00:aa:bb:cc   ipv4       192.168.122.99/24     stale" ; else echo " Expiry Time           MAC address         Protocol   IP address           Hostname" ; echo " 2999-01-01 00:00:00   52:54:00:aa:bb:cc   ipv4       192.168.122.42/24     myvm" ; fi ; exit 0 ;;
   net-dumpxml)        echo "<network><ip><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>" ; exit 0 ;;
@@ -181,12 +185,15 @@ func TestUp_RefusesDuplicate(t *testing.T) {
 }
 
 func TestUp_RefusesHijack(t *testing.T) {
-	// dominfo exits 0 → a domain with this name exists outside state.
-	body := strings.Replace(happyVirsh, "dominfo)            exit 1 ;;", "dominfo)            exit 0 ;;", 1)
-	m, base := newTestManager(t, body)
+	// A domain with this name exists in libvirt outside pilot's state.
+	m, base := newTestManager(t, happyVirsh)
+	defineDomain(t, "owned", uuidB)
 	_, err := m.Up(context.Background(), Options{Name: "owned", BaseImage: base})
 	if err == nil || !strings.Contains(err.Error(), "already exists outside pilot state") {
 		t.Fatalf("want hijack-refuse, got %v", err)
+	}
+	if got := definedDomains(t); len(got) != 1 || got["owned"] != uuidB {
+		t.Fatalf("the foreign domain was touched: %v", got)
 	}
 }
 

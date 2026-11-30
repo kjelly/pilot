@@ -14,6 +14,15 @@ import (
 	"github.com/kjelly/pilot/internal/vmtarget"
 )
 
+// The controller's premise (a down that succeeded or a not_found means libvirt
+// positively confirmed the domain is gone) is guaranteed by the worker's
+// Manager, not here: internal/vmtarget TestDownRefusesWithoutConfirmedAbsence,
+// TestDownOfAConfirmedAbsentDomainIsIdempotent and
+// TestFailedUpKeepsTheRecordWhenTeardownIsUnconfirmed, the worker mapping
+// (TestServeDoesNotReadAnUnknownDomainAsAbsent) and the cmd end to end
+// TestRemoteDownDoesNotDropTheSessionWhenLibvirtCannotBeAsked. This rule did
+// not change in MG3; its input did.
+//
 // The class these tests lock (INV-R, third occurrence after F1 of 3e86d686
 // and C1 of 55359bd5): the controller must not infer the remote state from
 // the error class of a mutating operation. The session of a target (its
@@ -163,6 +172,14 @@ func TestBackendDownKeepsTheSessionWhenTheWorkersDownDoesNotSucceed(t *testing.T
 		{"dev-down-fails", func(t *testing.T, err error) {
 			var re *RemoteError
 			if !errors.As(err, &re) || re.Kind != KindFailed || re.Op != OpDown || errors.Is(err, vmtarget.ErrNotFound) {
+				t.Fatalf("err = %v, want the worker's failed answer to down", err)
+			}
+		}},
+		{"dev-down-unknown", func(t *testing.T, err error) {
+			// MG3: libvirt could not be asked, so the Manager did not remove the
+			// target. That is a failed down (never not_found): the session stays.
+			var re *RemoteError
+			if !errors.As(err, &re) || re.Kind != KindFailed || re.Op != OpDown || errors.Is(err, vmtarget.ErrNotFound) || !strings.Contains(err.Error(), "could not confirm") {
 				t.Fatalf("err = %v, want the worker's failed answer to down", err)
 			}
 		}},

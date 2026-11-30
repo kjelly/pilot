@@ -129,54 +129,127 @@ func (e *uuidMismatchError) Error() string {
 
 func (e *uuidMismatchError) Is(target error) bool { return target == ErrUUIDMismatch }
 
-// domainUUID reads the UUID of the domain named name; "" when virsh cannot
-// tell (no such domain, or output that is not a UUID).
-func (m *Manager) domainUUID(ctx context.Context, name string) string {
+// ErrDomainUnknown matches (errors.Is) a refusal because libvirt could not
+// say whether the domain exists: virsh could not run or reach libvirt, was
+// killed, or answered something that is neither a UUID nor a domain list
+// without the name. It is never a confirmed absence and never ErrNotFound:
+// every caller that would act on "the domain is gone" (drop state, delete the
+// target dir, tell a controller to forget its session) must refuse instead
+// (docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md §5.6).
+var ErrDomainUnknown = errors.New("vmtarget: libvirt could not tell whether the domain exists")
+
+// domainLookup is what libvirt said about a domain name: a UUID (the domain
+// exists) or Absent (libvirt positively confirmed it does not). The third
+// outcome, "cannot tell", is the error ErrDomainUnknown, not a value of this
+// type, so it cannot be mistaken for either.
+type domainLookup struct {
+	UUID   string
+	Absent bool
+}
+
+// maxLookupDetail bounds the virsh stderr kept in an ErrDomainUnknown message.
+const maxLookupDetail = 300
+
+// virshOutcome describes one virsh call for an error message: its exit code
+// and stderr, or why it could not run.
+func virshOutcome(args string, res *cmdResult, err error) string {
+	if err != nil {
+		return fmt.Sprintf("virsh %s: %v", args, err)
+	}
+	detail := strings.TrimSpace(res.Stderr)
+	if len(detail) > maxLookupDetail {
+		detail = detail[:maxLookupDetail] + "..."
+	}
+	return fmt.Sprintf("virsh %s: exit %d: %s", args, res.ExitCode, detail)
+}
+
+// lookupDomain asks libvirt about the domain named name. The domain is present
+// only when `virsh domuuid` exits 0 and prints exactly one UUID. Otherwise
+// `virsh list --all --name` decides: it must run, exit 0 and list no line equal
+// to name for the domain to be confirmed absent; any other outcome (including
+// a list that shows the name while domuuid had no UUID) is ErrDomainUnknown.
+// Absence is never read from the text of an error: the real captures show a
+// missing domain and an unreachable libvirt both exit 1, and the wording of
+// the former differs between libvirt versions.
+func (m *Manager) lookupDomain(ctx context.Context, name string) (domainLookup, error) {
 	res, err := m.virsh(ctx, "domuuid", name)
-	if err != nil || res.ExitCode != 0 {
-		return ""
+	if err == nil && res.ExitCode == 0 {
+		if u := strings.ToLower(strings.TrimSpace(res.Stdout)); uuidRe.MatchString(u) {
+			return domainLookup{UUID: u}, nil
+		}
 	}
-	u := strings.ToLower(strings.TrimSpace(res.Stdout))
-	if !uuidRe.MatchString(u) {
-		return ""
+	first := virshOutcome("domuuid", res, err)
+	list, lerr := m.virsh(ctx, "list", "--all", "--name")
+	if lerr != nil || list.ExitCode != 0 {
+		return domainLookup{}, fmt.Errorf("%w: %q: %s; %s", ErrDomainUnknown, name, first, virshOutcome("list --all --name", list, lerr))
 	}
-	return u
+	for _, line := range strings.Split(list.Stdout, "\n") {
+		if strings.TrimSpace(line) == name {
+			return domainLookup{}, fmt.Errorf("%w: %q is listed but its UUID could not be read: %s", ErrDomainUnknown, name, first)
+		}
+	}
+	return domainLookup{Absent: true}, nil
+}
+
+// uuidMismatchFor is the refusal for a domain whose UUID is not the one t
+// recorded; nil when t has no recorded UUID or the domain is not present.
+func uuidMismatchFor(t *Target, l domainLookup) error {
+	if t.DomainUUID == "" || l.UUID == "" || l.UUID == t.DomainUUID {
+		return nil
+	}
+	return &uuidMismatchError{name: t.Name, want: t.DomainUUID, got: l.UUID}
 }
 
 // checkDomainUUID refuses t when a domain with its name exists under
-// another UUID than the one recorded at Up. A target recorded without a
-// UUID (created before UUIDs were kept, or whose UUID could not be read)
-// and a domain virsh does not report are not checked: what each operation
-// does for a missing domain stays as it was.
+// another UUID than the one recorded at Up, and when libvirt cannot say
+// whether it does (ErrDomainUnknown: the ownership guarantee must not be
+// silently off). A target recorded without a UUID (created before UUIDs were
+// kept, or a local Up that could not read it) is not checked, and neither is
+// a domain libvirt confirms is absent: what each operation does for a
+// missing domain stays as it was.
 func (m *Manager) checkDomainUUID(ctx context.Context, t *Target) error {
 	if t.DomainUUID == "" {
 		return nil
 	}
-	got := m.domainUUID(ctx, t.Name)
-	if got == "" || got == t.DomainUUID {
-		return nil
+	l, err := m.lookupDomain(ctx, t.Name)
+	if err != nil {
+		return err
 	}
-	return &uuidMismatchError{name: t.Name, want: t.DomainUUID, got: got}
+	return uuidMismatchFor(t, l)
 }
 
 // recordIdentity reads what Up records about a started domain: its UUID
 // and the guest's host key. Neither stops a local Up when unreadable (a
 // local target is reached with the manager's own key and no pinned host
-// key); a remote worker sets Options.RequireHostKey and Up fails on the
-// error this returns. The error is the host key read's, nil when it was read.
+// key); a remote worker sets Options.RequireIdentity and Up fails on the
+// error this returns, which names every part that could not be read (nil
+// when both were read).
 func (m *Manager) recordIdentity(ctx context.Context, t *Target) error {
-	if u := m.domainUUID(ctx, t.Name); u != "" {
-		t.DomainUUID = u
+	var uuidErr error
+	if l, err := m.lookupDomain(ctx, t.Name); err != nil {
+		uuidErr = err
+	} else if l.UUID == "" {
+		uuidErr = fmt.Errorf("libvirt reports no domain named %q", t.Name)
 	} else {
-		slog.Warn("could not read the libvirt domain UUID; later operations will not check it", "target", t.Name)
+		t.DomainUUID = l.UUID
 	}
-	k, err := m.readHostKey(ctx, t)
-	if err != nil {
-		slog.Debug("could not read the guest host key", "target", t.Name, "err", err)
-		return err
+	if uuidErr != nil {
+		slog.Warn("could not read the libvirt domain UUID; later operations will not check it", "target", t.Name, "err", uuidErr)
 	}
-	t.HostKey = k
-	return nil
+	k, hostKeyErr := m.readHostKey(ctx, t)
+	if hostKeyErr != nil {
+		slog.Debug("could not read the guest host key", "target", t.Name, "err", hostKeyErr)
+	} else {
+		t.HostKey = k
+	}
+	switch {
+	case uuidErr != nil && hostKeyErr != nil:
+		return fmt.Errorf("%w; %w", uuidErr, hostKeyErr)
+	case uuidErr != nil:
+		return uuidErr
+	default:
+		return hostKeyErr
+	}
 }
 
 // baseImageSHA256 is the digest of a base image. libvirt hands a backing
