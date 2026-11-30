@@ -271,7 +271,9 @@ type vtBackend interface {
   - ssh 以 `childproc.Isolate` 在自己的 session 啟動，終端機的 Ctrl-C 到不了它，所以 `internal/vmremote` 在**有請求進行中時**自己接信號（`vmremote.HandleInterrupts`，只在 remote 分支的 `vtNewBackend` 呼叫；本機分支不接信號，本機 Ctrl-C 的行為不變）。沒有請求進行中時不接任何信號，`ansible-playbook` 執行期間的 SIGTERM 仍直接結束 pilot。
   - 順序固定：先同步終止所有進行中請求的 ssh process group（`childproc.KillGroup`，不用 context 取消：它是非同步的，結束 pilot 的動作可能先到），再停止接信號、印出復原指令，最後對自己送出同一個信號。第一個信號之後沒有第二階段，也沒有任何清理（不 rollback、不拆 ephemeral target、不為 `up` 送 `get`）：session 只在 Worker 明確回報該名稱不存在之後才刪，中斷不是這樣的回報。
   - 被中斷的 `up` 一律保留 session，並印出 `pilot vm-target down --remote <id> --name <name>`（同時移除遠端 target 與 session）；其他 mutating op 指引 `pilot vm-target list --remote <id>`，`down` 指引重跑同一個指令，`exec` 說明 guest 指令可能仍在執行。復原指令不含 exec 的 argv、stdin 或輸出。
-- 提示規則：每一個 `pilot vm-target …` 提示（錯誤訊息的指引、`up`／`topology` 結尾的下一步、ephemeral 保留時的除錯與清理指令）都重複使用者實際的選擇：選到遠端（含經 `default_remote`）時加 ` --remote <id>`；`default_remote` 存在而以 `--remote ""` 明確選本機時加 ` --remote ""`；其餘不加。照印出的指令執行永遠落在同一台主機上。由單一 helper 產生，`cmd/pilot/cmd` 的 lint 禁止繞過它。
+- 中斷的限制（不在本 PR）：只處理 SIGINT、SIGTERM、SIGHUP。SIGQUIT（Ctrl-\）與 pilot 的 stdout／stderr 的 SIGPIPE 會結束 pilot 但不結束隔離的 ssh（用忽略 SIGPIPE 的假 ssh 重現，與 OpenSSH 相同）；SIGKILL 與 panic 無法處理。
+- 提示規則：pilot CLI（controller 端）印出的每一個 `pilot vm-target …` 提示（錯誤訊息的指引、`up`／`topology` 結尾的下一步、ephemeral 保留時的除錯與清理指令）都重複使用者實際的選擇：選到遠端（含經 `default_remote`）時加 ` --remote <id>`；`default_remote` 存在而以 `--remote ""` 明確選本機時加 ` --remote ""`；其餘不加。照這些提示執行會落在同一台主機上。由單一 helper 產生，`cmd/pilot/cmd` 的 lint 禁止繞過它。
+  - 已知缺口（不在本 PR）：worker 的 Manager 訊息原樣經 RemoteError／stderr 到達 controller，不帶 `--remote`（`internal/vmtarget/vmtarget.go` 的 `run `pilot vm-target down --name <domain>` first`、`To tear down later, run: pilot vm-target down --name …`）。照印出的指令對本機執行會回 `no target named …`（結束碼 1），除非本機剛好有同名（含前綴）的 target 才會誤動它；helper 與 lint 管不到 worker 端的文字。
 
 Worker 端（`vm-target worker` 的 handler）用既有的 `vmtarget.NewManager(stateDir, vmDir)`，只做 dispatch，不含業務邏輯。
 
@@ -490,6 +492,8 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 | I3 | 同 I1，SIGHUP 送給 pilot 的 process group | 結束碼 129；5 秒內沒有 ssh／proxy 殘留 |
 | I4 | 以 `nohup` 啟動（SIGHUP 被忽略）的 `vm-target exec … -- sleep 20`，對 process group 送 SIGHUP | pilot 繼續執行，指令正常結束，結束碼 0；沒有任何 ssh 被終止 |
 | I5 | `vm-target up --remote <id> --name <n> …` 在 worker 的 ssh 出現約 10 秒後送 SIGINT 給 process group | 結束碼 130；stderr 有確切的 `pilot vm-target down --remote <id> --name <n>`；本機 session 目錄仍在；之後該 `down` 結束碼 0，遠端沒有該 domain，本機 session 目錄已刪除 |
+| I6 | `vm-target list --remote <id>` 對全新（空的）`remote_data_dir`，在 EnsureWorker 的上傳進行中送 SIGINT 給 pilot 的 process group | 結束碼 130；最終的 worker 路徑沒有不完整的 binary（遠端只有 `bin/.pilot-upload-*` 暫存檔）；再跑一次同一個指令會完成上傳並結束碼 0 |
+| H1 | `topology test --remote <id> --ephemeral --keep-on-failure`，apply 步驟故意失敗；依序照印出的 status、inventory、teardown 三個指令原樣執行 | 三個指令都帶 `--remote <id>`；teardown 之後遠端沒有這些 VM（用舊版 binary 的提示原樣執行會落在本機） |
 | IB1 | 基準比對（與上面 Phase 2 的 B1 不同列）：同樣的 I1 步驟在**沒有這個修正的前一版 binary** | ssh 與 proxy 在 pilot 結束後仍然存在（證明 I1 會偵測到問題，不是恆真） |
 
 驗收結束後，遠端的 domain、DHCP reservation、`vm_dir`、`remote_data_dir` 的 state 與驗收前的基準比對，除了上傳的 binary 與 base image 之外沒有殘留。
@@ -515,6 +519,7 @@ W1–W3 互不相依，可各自一個 PR。W4 之後依序進行。
 
 | 日期 | 變更 |
 |---|---|
+| 2026-12-01 | 審查修正：提示規則的範圍縮為 pilot CLI 印出的提示，worker 端訊息列為已知缺口；§5.2 補上中斷的限制（SIGQUIT、SIGPIPE、SIGKILL）；§8 新增 I6（上傳中被中斷）與 H1（`--keep-on-failure` 提示原樣執行）。 |
 | 2026-11-30 | 審查修正（merge gate P2、SA P2）：(1) 隔離的 ssh 子行程在終端機信號下比 pilot 活得久（`childproc.Isolate` 的前提是呼叫端自己接信號，`vmremote.Client.run` 沒有）；新增 §4.4 的信號列、§5.2 的中斷規則與 §8 的 I1–I5／IB1。(2) `pilot vm-target …` 提示沒有重複 `--remote`，照印出的指令執行會落在本機；新增 §5.2 的提示規則（已知小缺陷「`topology up --remote` 的 inventory 提示少了 `--remote`」同時是這一類的一個案例）。 |
 | 2026-11-30 | 審查修正（同一類：Controller 不得由 mutating op 的錯誤類別推論遠端狀態，第三次出現）。MR-1：Worker 的 `up` 以 `RequireHostKey` 要求 host key（讀不到走一般失敗路徑，不留下 Controller 到不了的 VM）；Controller 只在 `get` 回 `not_found` 且沒有 `--keep-on-failure` 時才刪它建立的 session。SA-1：`Backend.Down` 不再先 `get`（改用 `list`），host key 讀不到的 target 仍可 `down`；CLI 的 `down` 只在 `ErrNotFound` 時中止。MR-2：明確的 `--config` 指向不存在的檔案是錯誤（`config.LoadFile`），不當成空設定。 |
 | 2026-11-26 | 初版計畫（26–43 人日，PR 0–8）。 |
