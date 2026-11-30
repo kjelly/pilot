@@ -204,7 +204,7 @@ Controller 對結果的分類（每一種都有測試）：
 | 觀察到的結果 | 回報 |
 |---|---|
 | ssh 結束碼 255，或沒有收到完整的 JSON | 傳輸失敗。`up`、`down`、`rollback`、`reset`、`resize_disk`、`snapshot` 的訊息要說「結果未知，請用 `list --remote` 確認」；不自動重試 |
-| 收到 JSON，`ok: false` | 操作失敗，顯示 `error.kind` 與 `message`。`up` 的 `ok: false` **不代表遠端沒有東西**：Worker 的 teardown 是 best-effort、`--keep-on-failure` 會刻意保留 VM、VM 起來之後的步驟也可能失敗。Controller 不從錯誤類別推論遠端狀態，見 §5.2 |
+| 收到 JSON，`ok: false` | 操作失敗，顯示 `error.kind` 與 `message`。`up` 的 `ok: false` **不代表遠端沒有東西**：`--keep-on-failure` 會刻意保留 VM；VM 已經啟動之後的步驟失敗，沒有 `--keep-on-failure` 時 Worker 才會 teardown，而 teardown 不是 best-effort：它以 UUID destroy／undefine 並再問一次 libvirt，沒有被正面確認 domain 已不存在時 target 會被保留在 state（錯誤訊息說明，以 `down` 移除）。Controller 不從錯誤類別推論遠端狀態，見 §5.2 |
 | `exec` 的 `ok: true`、`exit_code` 非 0 | 這是 guest 指令的結果，不是錯誤：結束碼原樣交給呼叫者（wire、clock recovery 讀它）。`vm-target exec` 與本機一致，不因 guest 指令的非 0 結束碼而失敗 |
 | 超過 `request_timeout` | 逾時；終止 ssh 子行程（含其 process group），訊息同傳輸失敗 |
 | pilot 收到 SIGINT、SIGTERM 或 SIGHUP（啟動時未被忽略的才算） | 先同步終止每一個進行中請求的 ssh process group，之後不再啟動任何新請求（等待 `max_parallel` 的請求回報「未送出」），對每個進行中的請求印出復原指令，最後以**同一個信號**結束 pilot（結束狀態與本機 Ctrl-C 相同：被信號終止，130／143／129）。進行中的請求是傳輸失敗，原因 `interrupted by <信號>`，mutating op 的結果未知；絕不歸類成 `ok: false` 或 `not_found`，所以不刪 session（§5.2）。啟動時已被忽略的信號（例如 `nohup` 的 SIGHUP）維持被忽略。遠端 worker 與 guest 指令**不保證**停止，與逾時相同（`ssh -T` 沒有 tty，sshd 不送 SIGHUP），`list`、`down` 能看到與清理它們 |
@@ -266,7 +266,7 @@ type vtBackend interface {
   - 呼叫前尚不存在的 session 目錄若在送出 request 之前就建立失敗（`EnsureKey` 失敗），由 `EnsureKey` 自己移除它在這次呼叫建立的目錄；那時還沒有任何 request 到達遠端，沒有 target 需要入口。除此之外 `Up` 本身沒有任何移除 session 的呼叫（`internal/vmremote` 的 lint 鎖住：只有 `Down`、確認 `not_found` 後的路徑與 `EnsureKey` 可以移除）。
 - `Rollback`、`Reset`：成功後用回傳的 `host_key` 重寫 known_hosts，清本機 fact cache。
 - `Down`：成功後刪除本機的 session 目錄與 ControlPath 目錄，清本機 fact cache。Worker 回 `not_found` 時視為成功（冪等），仍清本機資料。`Down` 不重讀 guest host key（不呼叫 `get`）：host key 讀不到的 running target（例如 `--keep-on-failure` 保留、guest ssh 一直沒有通的 VM）仍必須能被 `down`。target 的 inventory 名稱與 ControlPath 目錄所需的資料（`Hosts`、`created_at`）取自 Worker 的 `list`（只讀 state），不是 `get`。Worker 已經沒有這個 target 時（`not_found`），建立時間未知，ControlPath 目錄無法推算而留著，這是既有限制（它只放 ssh master socket）。CLI 的 `down` 只在 `get` 回 `not_found` 時當成打錯名字而中止；其他的讀取失敗不阻擋 `down`，繼續交給 `Down`。
-- 「Worker 明確表示這個名稱不存在」的前提（§5.6）：Worker 的 `down` 回 `ok`、`get` 回 `not_found`，只出現在 libvirt **正面確認**該 domain 已不存在之後。libvirt 回答不了（連不上、權限、逾時）、或確認不了 teardown 的結果時，Worker 的 `down` 回 `failed`、state 記錄保留、`get` 仍回該 target，所以 Controller 保留 session 與金鑰（`Backend.Down` 回傳該錯誤，不動 session）。`ErrDomainUnknown` 絕不對應到 `not_found`；Controller 的規則（只在 `not_found` 或 `down` 成功之後才刪 session）因此不需要改，它的輸入才是被修正的部分。
+- 「Worker 明確表示這個名稱不存在」的前提（§5.6）：對 Worker 的 state **有記錄**的 target，Worker 的 `down` 回 `ok`、`get` 回 `not_found`，只出現在 libvirt **正面確認**該 domain 已不存在之後。Worker 的 state 沒有該名稱的記錄時，`Manager.Down` 刻意冪等地回 nil（`ok`），不問 libvirt、也不移除任何東西（沒有記錄時 pilot 本來就拒絕對該 domain 動作）；此時的 `ok`／`not_found` 只表示「Worker 沒有這個名稱的記錄」，不表示 libvirt 上沒有同名 domain。libvirt 回答不了（連不上、權限、逾時）、或確認不了 teardown 的結果時，Worker 的 `down` 回 `failed`、state 記錄保留、`get` 仍回該 target，所以 Controller 保留 session 與金鑰（`Backend.Down` 回傳該錯誤，不動 session）。`ErrDomainUnknown` 絕不對應到 `not_found`；Controller 的規則（只在 `not_found` 或 `down` 成功之後才刪 session）因此不需要改，它的輸入才是被修正的部分。
 - 同時進行的 request 數量用 semaphore 限制在 `max_parallel`。
 - 中斷（§4.4 的信號列）：
   - ssh 以 `childproc.Isolate` 在自己的 session 啟動，終端機的 Ctrl-C 到不了它，所以 `internal/vmremote` 在**有請求進行中時**自己接信號（`vmremote.HandleInterrupts`，只在 remote 分支的 `vtNewBackend` 呼叫；本機分支不接信號，本機 Ctrl-C 的行為不變）。沒有請求進行中時不接任何信號，`ansible-playbook` 執行期間的 SIGTERM 仍直接結束 pilot。

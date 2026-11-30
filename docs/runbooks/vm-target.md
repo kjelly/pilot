@@ -364,6 +364,15 @@ pilot vm-target topology test --remote lab --ephemeral --topology topo-b3.yaml \
 `vmtarget: libvirt could not tell whether the domain exists` 時，先讓 `virsh -c qemu:///system list --all --name`
 能回答，再重跑同一個指令。`down` 的 teardown 以 domain 的 UUID 動作，結束後再問一次 libvirt，仍在就失敗並保留一切。
 
+libvirt 列得出該 domain（`virsh list --all --name` 有它），但 `virsh domuuid <name>` 讀不到 UUID 時，pilot 兩邊都不知道：
+`down` 與 `up` 的失敗路徑都拒絕動作，所以不會自己移除它。操作者要用 virsh 以名稱手動移除：
+`virsh -c qemu:///system destroy <name>`，再 `virsh -c qemu:///system undefine <name> --snapshots-metadata --managed-save --nvram`
+（`destroy` 回「not running」可忽略）。移除後 libvirt 正面確認該 domain 已不存在，重跑 `vm-target down`
+就會成功（確認過的不存在），並清掉 state 與 VM 目錄。
+
+libvirt 回答不了時被信號中斷的 `up`（`--remote` 時 controller 端的中斷防護只結束 pilot、不做任何清理，見規格 §4.4）
+會留下它的 state 記錄與 VM 目錄，由 `vm-target down` 移除。
+
 libvirt 永久不存在（例如重灌主機、已不可能復原）時的復原：本 PR 沒有 `--force`；手動從 state 目錄（預設是 data dir）的
 `vm-targets.json` 的 `targets` 刪除該筆記錄，並刪掉它的 VM 目錄（`<vm_dir>/<name>`）。
 `--remote` 時 `vm-targets.json` 與 VM 目錄在遠端主機上，本機另外要刪
