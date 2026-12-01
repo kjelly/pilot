@@ -49,6 +49,13 @@ never `gh` directly) and only when that actor's own live gate says DRAFT: for a 
 with its base, and for a Ready agent that confirmed a Draft and could not run the actor (it publishes `draft_evidence`, the
 path of the evidence it gave the actor, in its WAITING result). It never runs the actor for a merge or an enqueue.
 `--no-auto-draft` turns both off.
+
+A Draft agent's result is written once, so a `DRAFT-BLOCKED` it reports cannot be taken back when the agent then recovers
+(a check that timed out on the CI runner and is re-run, with a gate waiting to mark the PR Ready once it passes). The runner
+reads only GitHub for that: after the report it keeps waiting while a check of the PR's HEAD is running (or was less than
+`--blocked-quiet` seconds ago), up to the phase timeout, and goes on when the PR turns Ready with a valid signal, in the
+merge train or merged; when nothing runs for `--blocked-quiet` seconds, the agent has exited or GitHub cannot be read, it
+stops on the agent's report as before. `--no-blocked-wait` stops at once. It writes nothing to GitHub either way.
 """
 from __future__ import annotations
 
@@ -79,7 +86,7 @@ sys.path[:0] = [str(SKILLS / skill / "scripts") for skill in ("pr-review-merge",
 import bounded_run  # the one way this runner starts a command (tests/test_bounded_run_lint.py)
 from checkout_preflight import (HEX, GitError, check_checked_out_elsewhere, check_dirty, check_ignored_collisions,
                                 check_in_progress)
-from gh_runtime import GitHubError, Repo, issue_comments, pr_view, timeline_events, viewer_login
+from gh_runtime import GitHubError, Repo, issue_comments, pr_checks, pr_view, timeline_events, viewer_login
 from list_ready import QUEUE_LABEL
 from needs_person import LABEL as PERSON_LABEL, latest_marker
 from pr_loop_result import NONCE, OUTCOMES, SHA, TASK_DIR, valid_evidence_path
@@ -95,6 +102,11 @@ READ_ATTEMPTS = 3
 # finding, runs the checks and waits for CI took about two and a half hours in a real run, and 7200 seconds gave up on an agent
 # that was still working.
 PHASE_TIMEOUT = 14400
+# What `--blocked-quiet` defaults to, in seconds: how long a PR may show no sign of recovery (no check of its HEAD running,
+# still a Draft) after its Draft agent reported DRAFT-BLOCKED before the run stops on that report. Fifteen minutes, because
+# between two attempts at a failed check (an agent re-runs it, sees it fail, runs it again) and between the last check
+# going green and the gate marking the PR Ready, nothing is running on GitHub for a few minutes.
+BLOCKED_QUIET = 900
 
 # What `--checkout` defaults to, in the words of its help text and of `.agents/skills/_shared/pr-loop.md`.
 CHECKOUT_DEFAULT = "the root of the git work tree that contains the current directory"
@@ -141,6 +153,16 @@ class DraftPending(Stop):
     def __init__(self, message, evidence, head):
         super().__init__(message)
         self.evidence, self.head = evidence, head
+
+
+class Blocked(Stop):
+    """A Draft-phase `DRAFT-BLOCKED` result at the PR's current HEAD: the agent could not finish and said why (`reason`).
+    A Stop, so that a caller that does not handle it stops with the same words as for any other result; `Batch.run_pr` waits
+    a while for the PR to recover (`Batch.blocked_wait`) unless `--no-blocked-wait` says not to."""
+
+    def __init__(self, message, head, reason):
+        super().__init__(message)
+        self.head, self.reason = head, reason
 
 
 class ForwardInterrupted(KeyboardInterrupt):
@@ -1291,6 +1313,8 @@ def check_result(path, task, head):
         message = f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}"
         if evidence is not None:
             raise DraftPending(message, evidence, head)
+        if outcome == "DRAFT-BLOCKED":
+            raise Blocked(message, head, reason)
         raise Stop(message)
 
 
@@ -1975,6 +1999,48 @@ class Batch:
             raise Stop(f"{pending}; the runner ran the guarded actor on the agent's evidence and it reported {actor_said(report)}")
         tell(f"PR #{number}: converted to Draft by the guarded actor")
 
+    def checks_running(self, number):
+        """True when a check of the PR's HEAD is queued or running (`gh pr checks` bucket `pending`), False when none is, None
+        when GitHub cannot be read (the reads are retried like `read`)."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                return any(check.get("bucket") == "pending" for check in pr_checks(self.repo, number))
+            except GitHubError as exc:
+                if attempt == READ_ATTEMPTS:
+                    tell(f"PR #{number}: cannot read the PR's checks ({exc})")
+                    return None
+                tell(f"PR #{number}: GitHub read of the checks failed ({attempt}/{READ_ATTEMPTS}): {exc}")
+                time.sleep(self.args.poll_interval)
+
+    def blocked_wait(self, number, blocked, idle_since, said):
+        """The Draft agent reported `DRAFT-BLOCKED` at the PR's current HEAD (`Blocked`), and the PR may still recover without
+        it: the agent can be re-running a check that timed out (an infrastructure failure, not the PR's), with a gate waiting
+        to mark the PR Ready once it passes, and a result is written once and cannot say so. A PR whose HEAD has a check
+        running, or that was seen running one less than `--blocked-quiet` seconds ago, is waited for, up to the phase timeout
+        like any Draft; the caller then reads the next state of the PR as always, and a PR that turns Ready with a valid signal
+        is dispatched. When nothing runs for `--blocked-quiet` seconds, or GitHub cannot be read, this raises `blocked` itself:
+        the run stops on the agent's report, as it did before. Returns `(idle_since, said)`, the state the next call takes: the
+        time the checks were first seen idle (None while one runs) and the last thing said, so that a change is told once."""
+        running = self.checks_running(number)
+        if running is None:
+            raise blocked
+        now = time.monotonic()
+        if running:
+            idle_since = None
+        elif idle_since is None:
+            idle_since = now
+        if said != running:
+            said = running
+            tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}); "
+                 + ("a check of this HEAD is still running, so the runner waits for the PR to become Ready with a valid signal"
+                    if running else f"no check of this HEAD is running, so the runner waits up to {self.args.blocked_quiet:g} "
+                                    "seconds for something to change")
+                 + " (--no-blocked-wait stops at once)")
+        if idle_since is not None and now - idle_since >= self.args.blocked_quiet:
+            tell(f"PR #{number}: nothing changed in {self.args.blocked_quiet:g} seconds; stopping on the Draft agent's report")
+            raise blocked
+        return idle_since, said
+
     def read(self, number):
         """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried; a Stop (a PR that
         cannot be driven) is a verdict, never retried."""
@@ -1993,8 +2059,10 @@ class Batch:
         current, task_path, task = None, None, None
         candidate, seen = None, 0
         actions, exited = 0, 0
+        idle_since, said = None, None  # `blocked_wait`'s state: when the checks were first seen idle, and what was last said
         deadline = time.monotonic() + self.args.phase_timeout
         while True:
+            stuck = None  # the DRAFT-BLOCKED report this poll is waiting past, if it is
             view, phase, detail = self.read(number)
             if self.args.dry_run:
                 note = " (conflicts with its base: a run converts it to Draft first)" \
@@ -2014,6 +2082,11 @@ class Batch:
                 if active is not None and phase != "queued":
                     try:
                         check_result(task_path, task, head_of(view))
+                    except Blocked as blocked:
+                        if not self.args.blocked_wait:
+                            raise
+                        stuck = blocked
+                        idle_since, said = self.blocked_wait(number, blocked, idle_since, said)
                     except DraftPending as pending:
                         if not self.args.auto_draft:
                             raise
@@ -2029,6 +2102,8 @@ class Batch:
                     dead, _, foreground = active[1].status()
                     exited = exited + 1 if dead or foreground in SHELLS else 0
                     if exited >= 2:
+                        if stuck is not None:
+                            raise stuck  # nobody is left to mark the PR Ready: stop on what the agent reported
                         raise Stop(f"{phase} agent exited before GitHub confirmed a state change{unsigned}")
             else:
                 seen = seen + 1 if phase == candidate else 1
@@ -2045,7 +2120,17 @@ class Batch:
                     # The agent publishes its result before it returns to its prompt, and GitHub may already show
                     # the next phase (a gate can mark the PR Ready and then report a blocker): read the result
                     # against a fresh HEAD before another role starts or the PR is reported done.
-                    check_result(task_path, task, head_of(self.read(number)[0]))
+                    try:
+                        check_result(task_path, task, head_of(self.read(number)[0]))
+                    except Blocked as blocked:
+                        # The PR recovered after the agent's report: GitHub shows it Ready with a valid signal at this HEAD
+                        # (`observe` read it), in the merge train or merged, and the guarded gate, not the agent's report,
+                        # is what says so.
+                        if not (self.args.blocked_wait and phase in ("ready", "queued", "merged")):
+                            raise
+                        tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}) at {blocked.head[:12]}, "
+                             f"but GitHub now shows the PR {phase}"
+                             + (" with a valid Ready signal" if phase == "ready" else "") + "; the runner goes on")
                     active = None
                 if phase == "unverified":
                     raise Stop(f"PR #{number} is Ready without a valid {ready_signal.LABEL} signal at HEAD "
@@ -2090,6 +2175,8 @@ class Batch:
                     active, exited = (phase, agent), 0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if stuck is not None:
+                    raise Stop(f"timed out in {phase}{unsigned}, waiting past the Draft agent's report: {stuck}")
                 raise Stop(f"timed out in {phase}{unsigned}")
             time.sleep(min(self.args.poll_interval, remaining))
 
@@ -2118,6 +2205,13 @@ def main():
                         help="do not run the Ready skill's guarded actor yourself to convert a Ready PR to Draft: neither one "
                              "GitHub reports as conflicting with its base, nor one whose agent confirmed a Draft and could "
                              "not execute it (the default does both; it never merges or queues)")
+    parser.add_argument("--no-blocked-wait", dest="blocked_wait", action="store_false",
+                        help="stop at once when the Draft agent reports DRAFT-BLOCKED (the default waits while a check of "
+                             "the PR's HEAD is running, or was less than --blocked-quiet seconds ago, for the PR to become "
+                             "Ready with a valid signal: a check that timed out and was re-run, say)")
+    parser.add_argument("--blocked-quiet", type=seconds, default=BLOCKED_QUIET,
+                        help=f"seconds a PR whose Draft agent reported DRAFT-BLOCKED may show no sign of recovery (no check "
+                             f"of its HEAD running, still a Draft) before the run stops on that report (default: {BLOCKED_QUIET})")
     parser.add_argument("--checkout", metavar="DIR",
                         help="the checkout the agents start in: the ROOT of a git work tree that is clean, on origin's "
                              "default branch at or strictly behind origin's tip (the runner fast-forwards it), or on a "

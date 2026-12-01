@@ -717,6 +717,7 @@ class RunPRCase(unittest.TestCase):
     def args(self, **overrides):
         values = dict(pr=[7], dry_run=False, checkout=str(self.env.checkout) if self.env else None, phase_timeout=100, startup_timeout=60, max_actions=20,
                       poll_interval=10, ready_agent="codex", draft_agent="claude", auto_draft=True,
+                      blocked_wait=False, blocked_quiet=60,  # off here: the tests that stop on a blocker mean the plain stop
                       ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}")
         values.update(overrides)
         return SimpleNamespace(**values)
@@ -1732,6 +1733,169 @@ class UnverifiedTests(RunPRCase):
         self.assertEqual(["draft"], self.roles(), "the Ready phase was never dispatched")
 
 
+class BlockedWaitTests(RunPRCase):
+    """A Draft agent's result is written once: a `DRAFT-BLOCKED` it reports cannot be taken back when the agent then recovers
+    (kjelly/pilot#388: a check timed out on the CI runner, the agent re-ran it and a gate waited to mark the PR Ready, and the
+    run had already stopped). The runner keeps waiting while a check of the PR's HEAD is running, or was less than
+    `--blocked-quiet` seconds ago, and goes on when GitHub shows the PR Ready with a valid signal; otherwise it stops on the
+    agent's report as before. Reads: two to believe Draft and the confirming read dispatch the agent (which reports at once),
+    then one read and one `gh pr checks` per poll, until the phase changes (two reads to believe it, a fresh one for the
+    result's HEAD, and the next agent's confirming read)."""
+
+    PENDING = [{"bucket": "pass", "name": "golangci-lint", "state": "SUCCESS", "workflow": "CI"},
+               {"bucket": "pending", "name": "Go test (spec-2-of-2)", "state": "IN_PROGRESS", "workflow": "CI"}]
+    FAILED = [{"bucket": "pass", "name": "golangci-lint", "state": "SUCCESS", "workflow": "CI"},
+              {"bucket": "fail", "name": "Go test (spec-2-of-2)", "state": "FAILURE", "workflow": "CI"}]
+    REPORT = f"PR #7 DRAFT-BLOCKED at {HEAD[:12]}: synthetic reason"
+
+    def setUp(self):
+        super().setUp()
+        self.answers, self.check_calls = [[]], 0   # what `gh pr checks` answers, call by call; the last answer repeats
+        patcher = patch.object(pr_loop, "pr_checks", self.fake_checks)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_checks(self, _repo, _number):
+        self.check_calls += 1
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def agent_reports(self, outcome="DRAFT-BLOCKED", head=HEAD):
+        def publish():
+            record = [t for t in self.fleet.tasks if t.phase == "draft"][-1]
+            write_result(record.path, record.task, outcome=outcome, head=head, reason="synthetic reason")
+        self.fleet.on_submit["draft"] = publish
+
+    def waiting(self):
+        return [line for line in self.told if "the Draft agent reported DRAFT-BLOCKED (synthetic reason)" in line
+                and "but GitHub now shows" not in line]
+
+    # -- a PR that recovers ---------------------------------------------------------------------------------------------
+    def test_a_check_that_is_running_keeps_the_run_waiting_until_the_pr_is_ready(self):
+        self.agent_reports()
+        self.answers = [self.PENDING]
+        self.run_batch(["draft"] * 6 + ["ready"] * 4 + ["merged"] * 2, blocked_wait=True)
+        self.assertEqual(["draft", "ready"], self.roles(), "the Ready agent took over the PR the gate marked Ready")
+        self.assertEqual(3, self.check_calls, "one read of the checks per poll that found the report")
+        (line,) = self.waiting()
+        self.assertIn("a check of this HEAD is still running", line)
+        self.assertIn(f"PR #7: the Draft agent reported DRAFT-BLOCKED (synthetic reason) at {HEAD[:12]}, but GitHub now shows "
+                      "the PR ready with a valid Ready signal; the runner goes on", self.told)
+        self.assertIn("PR #7: merged", self.told)
+
+    def test_a_check_that_is_started_again_resets_the_clock(self):
+        # The agent re-runs a failed check after a few minutes, twice: no stretch of the idle polls reaches 30 seconds.
+        self.agent_reports()
+        self.answers = [[], [], self.PENDING, [], [], self.PENDING, [], [], self.PENDING]
+        self.run_batch(["draft"] * 12 + ["ready"] * 4 + ["merged"] * 2, blocked_wait=True, blocked_quiet=30, phase_timeout=1000)
+        self.assertEqual(["draft", "ready"], self.roles())
+        self.assertEqual(9, self.check_calls)
+        self.assertEqual(["idle", "running"] * 3, ["running" if "still running" in line else "idle" for line in self.waiting()],
+                         "each change between idle and running is told once, and a poll that finds the same is not")
+        self.assertFalse([line for line in self.told if "nothing changed" in line])
+
+    def test_the_recovery_may_be_the_merge_train_or_a_merge(self):
+        for name, items in (("the merge train", ["draft"] * 4 + ["queued"] * 4 + ["merged"] * 2),
+                            ("merged", ["draft"] * 4 + ["merged"] * 3)):
+            with self.subTest(name):
+                self.setUp()
+                self.agent_reports()
+                self.answers = [self.PENDING]
+                self.run_batch(items, blocked_wait=True)
+                self.assertEqual(["draft"], self.roles(), "nothing is left to dispatch")
+                self.assertIn("PR #7: merged", self.told)
+                self.assertTrue([line for line in self.told if line.endswith("; the runner goes on")])
+
+    # -- a PR that does not recover ---------------------------------------------------------------------------------------
+    def test_nothing_running_for_the_quiet_time_stops_on_the_agents_report(self):
+        self.agent_reports()
+        message = self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="draft", blocked_wait=True, blocked_quiet=30)
+        self.assertEqual(f"PR #7: {self.REPORT}", message, "the words of the agent, not new ones")
+        self.assertEqual(4, self.check_calls, "idle at 0, 10 and 20 seconds, and the stop at 30")
+        (line,) = self.waiting()
+        self.assertIn("no check of this HEAD is running, so the runner waits up to 30 seconds", line)
+        self.assertIn("PR #7: nothing changed in 30 seconds; stopping on the Draft agent's report", self.told)
+        self.assertEqual(["draft"], self.roles())
+        self.assertEqual([("draft", 60, False)], self.fleet.waits, "no hand-over: the PR never left the Draft phase")
+        self.assertEqual([], self.fleet.closed, "the pane is retained for inspection")
+        self.assertTrue(self.fleet.checkouts[0].finished, "a stopped run says what it kept")
+
+    def test_a_failed_check_is_not_a_check_that_is_running(self):
+        self.agent_reports()
+        self.answers = [self.FAILED]
+        self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="draft", blocked_wait=True, blocked_quiet=30)
+        self.assertEqual(4, self.check_calls)
+
+    def test_a_pr_that_is_ready_without_a_signal_is_not_a_recovery(self):
+        # The gate marked the PR Ready and then reported a blocker: Ready without a signal, with nothing running.
+        self.agent_reports()
+        message = self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="unverified", blocked_wait=True, blocked_quiet=30)
+        self.assertEqual(f"PR #7: {self.REPORT}", message)
+        self.assertEqual(["draft"], self.roles(), "the Ready phase was never dispatched")
+
+    def test_a_check_that_never_ends_runs_into_the_phase_timeout_with_the_report_in_the_message(self):
+        self.agent_reports()
+        self.answers = [self.PENDING]
+        message = self.stops("timed out in draft", ["draft"] * 3, phase="draft", blocked_wait=True)
+        self.assertEqual(f"PR #7: timed out in draft, waiting past the Draft agent's report: {self.REPORT}", message)
+        self.assertEqual(["draft"], self.roles())
+
+    def test_checks_that_cannot_be_read_stop_on_the_agents_report(self):
+        self.agent_reports()
+        self.answers = [pr_loop.GitHubError("synthetic outage")]
+        message = self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="draft", blocked_wait=True)
+        self.assertEqual(f"PR #7: {self.REPORT}", message)
+        self.assertEqual(pr_loop.READ_ATTEMPTS, self.check_calls)
+        self.assertIn("PR #7: GitHub read of the checks failed (1/3): synthetic outage", self.told)
+        self.assertIn("PR #7: cannot read the PR's checks (synthetic outage)", self.told)
+
+    def test_an_agent_that_is_gone_leaves_nobody_to_mark_the_pr_ready(self):
+        self.agent_reports()
+        self.answers = [self.PENDING]
+        self.fleet.statuses["draft"] = [(True, False, "agent")]
+        message = self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="draft", blocked_wait=True)
+        self.assertEqual(f"PR #7: {self.REPORT}", message, "the report, not the agent's exit, is what the run stops on")
+        self.assertEqual(2, self.check_calls)
+
+    # -- what the wait leaves as it was ---------------------------------------------------------------------------------------
+    def test_no_blocked_wait_stops_at_once_and_reads_no_checks(self):
+        self.agent_reports()
+        self.answers = [self.PENDING]
+        message = self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="draft", blocked_wait=False)
+        self.assertEqual(f"PR #7: {self.REPORT}", message)
+        self.assertEqual(0, self.check_calls)
+        self.assertEqual([], self.waiting())
+
+    def test_only_a_draft_blocker_is_waited_past(self):
+        for outcome in ("ERROR", "WAIT-INTERRUPTED"):
+            with self.subTest(outcome):
+                self.setUp()
+                self.agent_reports(outcome)
+                self.answers = [self.PENDING]
+                self.stops(re.escape(f"PR #7 {outcome} at {HEAD[:12]}: synthetic reason"), ["draft"] * 3, phase="draft",
+                           blocked_wait=True)
+                self.assertEqual(0, self.check_calls)
+
+    def test_a_blocker_of_a_head_that_is_gone_is_not_waited_past_either(self):
+        self.agent_reports(head=HEAD)
+        self.answers = [self.PENDING]
+        self.run_batch(["draft"] * 3 + [("ready", NEW)] * 4 + [("merged", NEW)] * 2, blocked_wait=True)
+        self.assertEqual(0, self.check_calls, "the report judges a HEAD the PR no longer has")
+        self.assertEqual(["draft", "ready"], self.roles())
+
+    def test_the_result_check_raises_blocked_for_a_draft_blocker_only(self):
+        path = Path(self.temp.name) / "task.json"
+        task = dict(version=1, repo="acme/demo", pr=7, phase="draft", nonce="b" * 32, start_head=HEAD)
+        write_result(path, task, outcome="DRAFT-BLOCKED", head=HEAD, reason="fix failed")
+        with self.assertRaises(pr_loop.Blocked) as caught:
+            pr_loop.check_result(path, task, HEAD)
+        self.assertIsInstance(caught.exception, pr_loop.Stop, "whoever does not wait for it stops, in the same words")
+        self.assertEqual((HEAD, "fix failed", f"PR #7 DRAFT-BLOCKED at {HEAD[:12]}: fix failed"),
+                         (caught.exception.head, caught.exception.reason, str(caught.exception)))
+
+
 class AgentLifetimeTests(RunPRCase):
     """When an agent is closed (kjelly/pilot#425, decision D1 = B): not at the merge of its PR but right after the NEXT agent
     exists, or when the run ends however it ends, so that the tmux session of the batch lives from the first dispatch to
@@ -1916,7 +2080,7 @@ class ImportsTests(unittest.TestCase):
     """The runner only reads GitHub: it must not import anything that changes it, and it reads the Ready signal
     without ever writing one."""
     SOURCE = (ROOT / "scripts" / "pr_loop.py").read_text()
-    GH_READS = {"GitHubError", "Repo", "issue_comments", "pr_view", "timeline_events", "viewer_login"}
+    GH_READS = {"GitHubError", "Repo", "issue_comments", "pr_checks", "pr_view", "timeline_events", "viewer_login"}
     SIGNAL_READS = {"LABEL", "assess", "SignalError"}  # not prepare, write, marker_comment or marker_line
 
     @classmethod
@@ -6456,7 +6620,7 @@ class ProgramTests(unittest.TestCase):
     def run_program(self, *extra, cwd=None):
         """The runner, started the way a user starts it: in the operator's checkout unless `cwd` says otherwise."""
         argv = [sys.executable, "-B", str(self.SCRIPT), "7", "--repo", "acme/demo", "--poll-interval", "0.01",
-                "--startup-timeout", "2", *extra]
+                "--startup-timeout", "2", "--blocked-quiet", "0.05", *extra]
         return subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=cwd or self.env.checkout)
 
     def pastes(self):
@@ -6492,6 +6656,8 @@ class ProgramTests(unittest.TestCase):
                 kinds.append("api user")
             elif call[:1] == ["api"] and "--slurp" in call and call[-1].split("?")[0].endswith("/timeline"):
                 kinds.append("api timeline")
+            elif call[:2] == ["pr", "checks"]:
+                kinds.append("pr checks")
             else:
                 kinds.append(" ".join(call))
         return kinds
@@ -6755,7 +6921,59 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(1, len(self.env.created()), "the Ready phase was never dispatched")
         self.assertNotIn("PR #7: merged", proc.stdout)
         self.assertIn("api timeline", self.gh_kinds(), "the label is on the PR: the timeline was read")
-        self.assertEqual({"pr view", "api user", "api timeline"}, set(self.gh_kinds()))
+        self.assertEqual({"pr view", "api user", "api timeline", "pr checks"}, set(self.gh_kinds()),
+                         "only reads: after the blocker the runner asks whether a check of the HEAD is running")
+
+    # ---- a blocker the agent recovers from (kjelly/pilot#388): the runner waits past it unless it is told not to -----------
+    PENDING_CHECKS = [{"bucket": "pending", "name": "Go test (spec-2-of-2)", "state": "IN_PROGRESS", "workflow": "CI"}]
+
+    def test_a_blocker_is_waited_past_while_a_check_runs_and_a_signed_ready_pr_goes_on(self):
+        # The Draft agent reports DRAFT-BLOCKED (a check timed out) and its gate later marks the PR Ready and signs it: the
+        # Ready agent merges it. A runner that stopped on the report would have left the batch at this PR.
+        signed = signal_world()
+        self.env.update_gh(checks=self.PENDING_CHECKS)
+        self.env.set_pane("%1", enter=[{"gh": {"set_view": ready_view(signed), "set_timeline": signed.s["events"]},
+                                        "result": {"outcome": "DRAFT-BLOCKED", "reason": "a check timed out"}}])
+        self.env.set_pane("%2", enter=[{"gh": {"set_seq": [{"view": v} for v in (pr_view_json("queued"), pr_view_json("merged"))]},
+                                        "result": {"outcome": "ENQUEUED", "reason": "queued for the train"}}])
+        proc = self.run_program()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertIn(f"PR #7: the Draft agent reported DRAFT-BLOCKED (a check timed out) at {HEAD[:12]}, but GitHub now shows "
+                      "the PR ready with a valid Ready signal; the runner goes on", lines)
+        self.assertIn("PR #7: merged", lines)
+        self.assertEqual(2, len(self.pastes()), "both agents were dispatched")
+        self.assertLessEqual(set(self.gh_kinds()), {"pr view", "api user", "api timeline", "pr checks"},
+                             "the runner only reads GitHub")
+
+    def test_a_blocker_with_a_check_that_never_ends_stops_at_the_phase_timeout_in_the_agents_words(self):
+        self.env.update_gh(checks=self.PENDING_CHECKS)
+        self.env.set_pane("%1", enter=[{"result": {"outcome": "DRAFT-BLOCKED", "reason": "synthetic blocker"}}])
+        proc = self.run_program("--phase-timeout", "5")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stderr, rf"^pr-loop: PR #7: timed out in draft, waiting past the Draft agent's report: "
+                                      rf"PR #7 DRAFT-BLOCKED at {HEAD[:12]}: synthetic blocker\n$")
+        self.assertIn("a check of this HEAD is still running", proc.stdout)
+        self.assertEqual(1, len(self.env.created()), "the Ready phase was never dispatched")
+        self.assertEqual([], self.env.tmux_calls("kill-pane"), "the pane is retained")
+        self.assertIn("pr checks", self.gh_kinds())
+        self.assertLessEqual(set(self.gh_kinds()), {"pr view", "api user", "api timeline", "pr checks"}, "only reads")
+
+    def test_no_blocked_wait_stops_at_once_and_asks_for_no_checks(self):
+        self.env.update_gh(checks=self.PENDING_CHECKS)
+        self.env.set_pane("%1", enter=[{"result": {"outcome": "DRAFT-BLOCKED", "reason": "synthetic blocker"}}])
+        proc = self.run_program("--no-blocked-wait")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stderr, rf"^pr-loop: PR #7: PR #7 DRAFT-BLOCKED at {HEAD[:12]}: synthetic blocker\n$")
+        self.assertNotIn("pr checks", self.gh_kinds())
+
+    def test_a_blocker_with_nothing_running_stops_after_the_quiet_time_in_the_agents_words(self):
+        # No check is running and the PR stays a Draft: the default only delays the stop by --blocked-quiet.
+        self.env.set_pane("%1", enter=[{"result": {"outcome": "DRAFT-BLOCKED", "reason": "synthetic blocker"}}])
+        proc = self.run_program("--blocked-quiet", "0.2")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stderr, rf"^pr-loop: PR #7: PR #7 DRAFT-BLOCKED at {HEAD[:12]}: synthetic blocker\n$")
+        self.assertIn("PR #7: nothing changed in 0.2 seconds; stopping on the Draft agent's report", proc.stdout)
 
     def test_a_ready_pr_without_a_signal_is_refused_and_nothing_is_started(self):
         self.env.update_gh(view=pr_view_json("ready"))
@@ -8528,7 +8746,7 @@ class CleanProgramTests(unittest.TestCase):
     # ---- the scenario of kjelly/pilot#442: a stopped run, the refusal, the listing, the cleaning, the next run -------------
     def runner(self, *extra):
         argv = [sys.executable, "-B", str(self.SCRIPT), "7", "--repo", "acme/demo", "--poll-interval", "0.01",
-                "--startup-timeout", "2", *extra]
+                "--startup-timeout", "2", "--blocked-quiet", "0.05", *extra]
         return subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=self.top)
 
     def test_a_stopped_run_is_refused_listed_and_cleaned_and_then_the_runner_starts_again(self):
