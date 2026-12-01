@@ -5,7 +5,14 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
+
+// printed is the placeholder as ansible-core 2.22.0 prints it (the real captures are in
+// cmd/pilot/cmd/testdata/ansible-inventory-masked). The tests spell it themselves on purpose and
+// TestThePlaceholderTheseRowsUseIsTheOneThePackageReads keeps the two equal.
+const printed = "$REDACTED$"
 
 // A user's password.initial that is exactly one bare {{ name }} is resolved from
 // the run's variables by one resolver (RosterRunVars.UserInitialPassword). Every
@@ -97,6 +104,21 @@ func TestUserInitialPasswordResolvesOnlyWhatTheRunDecides(t *testing.T) {
 		{"a mapping", `{{ v }}`, `{"v": {"a": "b"}}`, nil, "", PasswordReasonNotString},
 		{"a string that looks like a number", `{{ v }}`, `{"v": "0123"}`, nil, "0123", ok},
 		{"a string that looks like a boolean", `{{ v }}`, `{"v": "True"}`, nil, "True", ok},
+
+		// ---- G8: what ansible-core 2.22 and later print in place of a secret ----
+		// Each row has a twin above or below that passes: the same shape with a value Ansible
+		// did not mask. Partial masking still holds real fragments of the value, so it is refused.
+		{"a masked value", `{{ v }}`, `{"v": "` + printed + `"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a partly masked value", `{{ v }}`, `{"v": "Welcome-` + printed + `-1"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a value that ends in the placeholder", `{{ v }}`, `{"v": "head-` + printed + `"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a masked value at the end of a chain", `{{ a }}`, `{"a": "{{ b }}", "b": "` + printed + `"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a partly masked value at the end of a chain", `{{ a }}`, `{"a": "{{ b }}", "b": "x-` + printed + `-y"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a masked template, checked before the template parsing", `{{ v }}`, `{"v": "{{ ` + printed + ` }}"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a masked template that is not a bare reference", `{{ v }}`, `{"v": "a{{ b }}` + printed + `"}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a masked text inside the __ansible_unsafe marker", `{{ v }}`, `{"v": {"__ansible_unsafe": "` + printed + `"}}`, nil, "", PasswordReasonAnsibleMasked},
+		{"a masked value that is a name the playbook defines is still the playbook's name", `{{ identity_admin_password }}`, `{"identity_admin_password": "` + printed + `"}`, nil, "", PasswordReasonShadowed},
+		{"the placeholder without its closing dollar is a value", `{{ v }}`, `{"v": "$REDACTED"}`, nil, "$REDACTED", ok},
+		{"a value that only holds the word", `{{ v }}`, `{"v": "REDACTED-1"}`, nil, "REDACTED-1", ok},
 
 		// ---- G7: text that did not decode ----
 		{"a value with U+FFFD", `{{ v }}`, "{\"v\": \"ab\\ufffdcd\"}", nil, "", PasswordReasonInvalidText},
@@ -390,5 +412,116 @@ func TestRunVarsAndPasswordsNeverFormatAValue(t *testing.T) {
 	// or a journal, and the tag makes sure it could not be by accident.
 	if data, err := json.Marshal(got); err != nil || strings.Contains(string(data), secret) {
 		t.Fatalf("JSON of the passwords shows the value (err %v): %s", err, data)
+	}
+}
+
+// The listing-level signal (RosterRunVars.Masked): the caller could not read the run's variables,
+// or the host in them, because Ansible masked a name in the listing or made it unparseable. What
+// the run does not hold is then not "undefined" and not "not read": the cause is the masking. The
+// signal never changes the answer for a variable the listing does hold.
+func TestUserInitialPasswordOfAMaskedListing(t *testing.T) {
+	const ok = PasswordValueOK
+	id := RosterConsumerFreeIPAIdentity
+	for _, tc := range []struct {
+		name   string
+		run    RosterRunVars
+		want   string
+		reason PasswordValueReason
+	}{
+		{"a name that is not in a masked listing", RosterRunVars{Masked: true, Consumer: id}, "", PasswordReasonAnsibleMasked},
+		{"a name that is not in the host's variables of a masked listing",
+			RosterRunVars{HostVars: map[string]any{"other": "x"}, Masked: true, Consumer: id}, "", PasswordReasonAnsibleMasked},
+		{"the same listing, not masked: the name is undefined", RosterRunVars{HostVars: map[string]any{"other": "x"}, Consumer: id}, "", PasswordReasonUndefined},
+		{"a variable the masked listing does hold, with a real value", RosterRunVars{HostVars: map[string]any{"v": "pw-1"}, Masked: true, Consumer: id}, "pw-1", ok},
+		{"a variable the masked listing holds as the placeholder", RosterRunVars{HostVars: map[string]any{"v": printed}, Masked: true, Consumer: id}, "", PasswordReasonAnsibleMasked},
+		{"a name the playbook defines is the playbook's, not a masked one", RosterRunVars{Masked: true, Consumer: id, ExtraNames: map[string]bool{"v": true}}, "", PasswordReasonShadowed},
+		{"a run of another consumer renders no user's password, masked or not", RosterRunVars{Masked: true, Consumer: RosterConsumerFreeIPANFSServer}, "", PasswordReasonNoRunVars},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := tc.run.UserInitialPassword(`{{ v }}`)
+			if got != tc.want || reason != tc.reason {
+				t.Fatalf("UserInitialPassword = (value kept: %v, %s), want (value kept: %v, %s)", got != "", reason, tc.want != "", tc.reason)
+			}
+			if reason != ok && got != "" {
+				t.Fatal("a refusal carries a value")
+			}
+		})
+	}
+	// The two facts that read through the same lookup keep saying "unknown" for a masked listing
+	// that does not hold the name, as they do for a run whose variables were not read.
+	masked := RosterRunVars{Masked: true, Consumer: id}
+	if got := masked.AdminPasswordProvided(); got != RosterFactUnknown {
+		t.Errorf("AdminPasswordProvided of a masked listing = %v, want unknown", got)
+	}
+	if got := masked.ServerDeclared("some_server"); got != RosterFactUnknown {
+		t.Errorf("ServerDeclared of a masked listing = %v, want unknown", got)
+	}
+	// Per-value reading is unchanged (pre-existing, #358): a value that holds the placeholder is a
+	// value to these two facts, which only ask whether one is defined and truthy.
+	withValue := RosterRunVars{HostVars: map[string]any{"ipa_admin_password": printed}, Consumer: id}
+	if got := withValue.AdminPasswordProvided(); got != RosterFactYes {
+		t.Errorf("AdminPasswordProvided of a defined, masked value = %v, want yes (unchanged)", got)
+	}
+	notMasked := RosterRunVars{Consumer: id}
+	if got := notMasked.AdminPasswordProvided(); got != RosterFactNo {
+		t.Errorf("AdminPasswordProvided of an unmasked listing without the name = %v, want no (unchanged)", got)
+	}
+}
+
+// What a refusal for masked output says: the field, the variable, the cause and the way out, and
+// never a value; the text is the same for the whole value and for a partly masked one because the
+// message has no value to show.
+func TestDescribePasswordValueForMaskedOutput(t *testing.T) {
+	text := DescribePasswordValue(PasswordTemplate, PasswordReasonAnsibleMasked, "the_var")
+	for _, want := range []string{"password.initial", "the_var", printed, "2.22", "Ansible engine", "2.19", "roster itself"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the text does not say %q: %s", want, text)
+		}
+	}
+	if PasswordSendable(PasswordTemplate, PasswordReasonAnsibleMasked) {
+		t.Fatal("a masked reference is sendable")
+	}
+	if got := PasswordReasonAnsibleMasked.String(); got != "ansible-masked" {
+		t.Fatalf("String() = %q", got)
+	}
+	if PasswordReasonAnsibleMasked != passwordReasonLast {
+		t.Fatalf("the masked reason is not the last one: passwordReasonLast = %s", passwordReasonLast)
+	}
+}
+
+// The tests spell the placeholder themselves: that copy must stay the one the package reads.
+func TestThePlaceholderTheseRowsUseIsTheOneThePackageReads(t *testing.T) {
+	if printed != ansible.MaskPlaceholder {
+		t.Fatalf("the test rows use %q but ansible.MaskPlaceholder is %q", printed, ansible.MaskPlaceholder)
+	}
+}
+
+// RosterUserPasswords reaches the resolver for a masked value and hands out no password and no
+// part of one: the user's form is a template, the reason is the masking, and the value is empty.
+func TestRosterUserPasswordsRefusesAMaskedReference(t *testing.T) {
+	roster := "schema_version: 3\nusers:\n" +
+		"  - {name: whole, password: {initial: \"{{ a }}\"}}\n" +
+		"  - {name: part, password: {initial: \"{{ b }}\"}}\n" +
+		"  - {name: real, password: {initial: \"{{ c }}\"}}\n" +
+		"  - {name: gone, password: {initial: \"{{ d }}\"}}\n"
+	r := userRun(t, `{"a": "`+printed+`", "b": "Welcome-`+printed+`-1", "c": "pw-real"}`)
+	got := initialsOf(t, roster, r)
+	for _, name := range []string{"whole", "part"} {
+		p := got[name]
+		if p.Form != PasswordTemplate || p.Reason != PasswordReasonAnsibleMasked || p.Value != "" || p.Sendable() {
+			t.Errorf("%s = %v: want a refused template whose reason is the masking and that holds no value", name, p)
+		}
+	}
+	if p := got["real"]; !p.Sendable() || p.Value != "pw-real" {
+		t.Errorf("real = %v: a value Ansible did not mask is unchanged", p)
+	}
+	// A masked listing: the name that is not in it is the masked reason, for the user whose variable is not held.
+	r.Masked = true
+	if p := initialsOf(t, roster, r)["gone"]; p.Reason != PasswordReasonAnsibleMasked || p.Value != "" {
+		t.Errorf("gone, in a masked listing = %v: want the masked reason", p)
+	}
+	r.Masked = false
+	if p := initialsOf(t, roster, r)["gone"]; p.Reason != PasswordReasonUndefined {
+		t.Errorf("gone, in a listing that is not masked = %v: want undefined (unchanged)", p)
 	}
 }
