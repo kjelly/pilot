@@ -163,9 +163,19 @@ class Phase1NonExecutionImportTests(NonExecutionBase):
         self.assertAutoRejected("change is neither evidence-only nor a pure base import: .agents/x.md")
 
     def test_symlink_import_is_refused(self):
+        """A link at a declared path is judged by where it points (kjelly/pilot#373): this one resolves to code."""
         self.build(main={".agents/link.md": Link("../src/app.go")})
         self.record()
-        self.assertAutoRejected("non-execution import must be a regular file: .agents/link.md")
+        self.assertAutoRejected("symlink target resolves outside non_execution_paths: .agents/link.md -> src/app.go")
+
+    def test_symlink_import_into_declared_paths_is_kept(self):
+        """The positive twin: the same link shape, pointing into `.agents/**`, is a declared non-execution import."""
+        main = {".agents/skills/x/SKILL.md": "rule\n", ".agents/link.md": Link("skills/x/SKILL.md")}
+        self.build(main=main)
+        self.record()
+        ok, ctx = self.auto()
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        self.assertEqual(sorted(main), ctx.report()["delta_accepted"][-1]["changed"])
 
     def test_closure_reach_refuses_even_a_declared_path(self):
         # A closure file: a run that read docs/runbooks/x.md (a lookup) has it hashed.
