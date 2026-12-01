@@ -32,7 +32,7 @@
 #                         → Keycloak DB → Keycloak → PAM-OIDC
 #                         → log-server → audit-log-forwarding
 #                         → wazuh-manager → wazuh-fim
-#                         → seaweedfs-s3 → restic-backup
+#                         → seaweedfs-s3 → restic-backup → restic-maintenance
 #                         → alertmanager → prometheus → thanos-query → dashboard
 #                         → log-shipping (log-server/Wazuh logs → Loki)
 #                         → OS 補丁
@@ -234,6 +234,15 @@
   tags: [backup, seaweedfs-s3]
 - import_playbook: apply/restic-backup-apply.yml
   tags: [backup, restic-backup]
+#    restic-maintenance(共用 repository 的集中 forget/prune)放在 restic-backup
+#    之後:維護腳本沿用 restic-backup 寫下的 /etc/pilot/restic-env,同一台主機
+#    必須同時在 restic-backup 與 restic-maintainer group。放進 site.yml 的理由
+#    (AGENTS.md §4.3.1 四點):1.由主機角色表達(restic-maintainer group);
+#    2.第二次 apply changed=0;3.第一次套用可自動進行,前置條件(不是 restic-backup
+#    member、restic/env 檔不在)不滿足時明確失敗,check-mode 對全新主機則提早結束
+#    該主機的預覽;4.不需要額外的單次授權。沒有主機被指定時 hosts: 空 group 自動跳過。
+- import_playbook: apply/restic-maintenance-apply.yml
+  tags: [backup, restic-maintenance]
 
 # ── 5c. 觀測(被監控主機 node_exporter → Alertmanager → Prometheus+Thanos
 #         Sidecar → 中央 Thanos Query → Grafana+Loki 儀表板)── 各自

@@ -32,7 +32,7 @@ func TestLoaderLoadsFinalFixtureDirectoryInStableOrder(t *testing.T) {
 		"freeipa-server", "host-monitoring", "internal-endpoint", "keycloak-db", "keycloak", "log-server",
 		"log-shipping", "login-probe", "ntp", "os-patch-sla", "pam-oidc-sshd", "pilot-access-directory", "pilot-access-gateway", "pilot-access-target-policy", "pilot-gateway-scope",
 		"pilot-session-store",
-		"prometheus", "restic-backup", "reverse-proxy", "seaweedfs-s3", "snmp-exporter", "thanos-query",
+		"prometheus", "restic-backup", "restic-maintenance", "reverse-proxy", "seaweedfs-s3", "snmp-exporter", "thanos-query",
 		"wazuh-fim", "wazuh-manager",
 	}
 	if !reflect.DeepEqual(got, want) {

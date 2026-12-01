@@ -116,6 +116,15 @@ jobs:
           done
           ANSIBLE_HOME="$(mktemp -d)" ANSIBLE_LOAD_CALLBACK_PLUGINS=1 ANSIBLE_STDOUT_CALLBACK=ansible.posix.json ansible localhost -c local -m ping >/dev/null
 
+      # internal/spec's restic tests (kjelly/pilot#473) run the real restic against a
+      # throwaway local repository: that is what proves the maintainer never trims
+      # another host's snapshots. They skip where restic is missing, except under CI,
+      # where a missing binary fails them (requireRestic), so this step cannot rot into
+      # a silent skip. No `if:`: the shard that runs internal/spec may move. Ubuntu's
+      # restic is enough; the tests use --retry-lock, --time, --host and --dry-run.
+      - name: Install restic (real-restic behavior tests, kjelly/pilot#473)
+        run: command -v restic || (sudo apt-get update && sudo apt-get install -y --no-install-recommends restic)
+
       - name: Download Go modules
         run: go mod download
 

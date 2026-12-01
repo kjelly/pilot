@@ -282,6 +282,11 @@ var specTagMap = []specTagMapping{
 			"C5": "at-least-one-snapshot probe — same v1.4 deferred-snapshot design as C4; expected to fail until the timer's next scheduled window, not an apply bug",
 			"C6": "restic check integrity probe — verify-only outcome of a snapshot existing (C5), which itself only arrives via the timer's own schedule under the v1.4 deferred-snapshot design",
 		}},
+	{spec: "restic-maintenance.md", playbook: "restic-maintenance-apply.yml",
+		exemptRows: map[string]string{
+			"C9":  "dry-run probe of the maintenance script against the real repository — external-behavior check of the credentials, the --host names and the command syntax, not the outcome of any single apply task",
+			"C10": "the restic-backup env file exists — guaranteed by the apply pre_tasks assert (and by the restic-backup apply that precedes this one), not by a tagged task",
+		}},
 	{spec: "seaweedfs-s3.md", playbook: "seaweedfs-s3-apply.yml", prefixes: []string{"s3"},
 		exemptRows: map[string]string{
 			"C8": "anonymous DELETE + GET-404 probe — verify-only outcome of the gateway config (s3-C1..C7)",

@@ -12,6 +12,9 @@ playbooks:
   decommission: playbooks/decommission/restic-backup-decommission.yml
 regressionTests:
   - internal/spec/restic_backup_regression_test.go
+  - internal/spec/restic_retention_scope_test.go
+  - internal/spec/restic_env_quoting_test.go
+  - internal/spec/restic_apply_rescue_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies:
   - {component: seaweedfs-s3, required: false, relation: providerEndpoint}
@@ -30,6 +33,9 @@ groupVars:
   - {name: restic_backup_randomized_delay, type: string, required: false}
   - {name: restic_lock_retry, type: string, required: false}
   - {name: restic_backup_timer_persistent, type: boolean, required: false}
+  # Opt-in: the backup timer is NOT installed unless this is true. No default is declared on purpose —
+  # "unset" (never install, never touch an existing timer) and an explicit false (remove an existing timer) differ.
+  - {name: restic_backup_timer_enabled, type: boolean, required: false}
   - {name: restic_s3_target_host, type: string, required: false, default: "", secret: false}
   - {name: restic_repository, type: string, required: false, default: "s3:http://s3-backup-server:8333/pilot-restic-backup", secret: false}
   - {name: restic_s3_port, type: integer, required: false, default: 8333, secret: false}

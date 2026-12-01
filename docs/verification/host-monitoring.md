@@ -1,6 +1,6 @@
 # Verification Spec — host-monitoring（被監控主機的監控 agent：node_exporter）
 
-> 版本：v1.3
+> 版本：v1.4
 > 對齊規範：pilot 通用「每台受管主機都裝一份」agent 規範，跟
 > `wazuh-fim.md`/`audit-log-forwarding.md` 同一類 Shape（cross-cutting agent
 > role，可疊加到任何既有主機上，不擁有專屬 role 之外的意義）。
@@ -160,3 +160,4 @@
 | 2026-08-10 | v1.1 | 新增強制 HTTP Basic Auth（`--web.config.file` + bcrypt hash，密碼不落地/不進 log）；C9 從「未認證回 200」改成「未認證回 401」（驗證認證真的生效，不只是設定存在）；C10 從「exposition 含 node_uname_info」改成「web-config.yml 已宣告 basic_auth_users」，含認證的內容驗證改交給 `prometheus.md` 的 `up{job="node"}==1` | sre |
 | 2026-08-10 | v1.2 | 新增 Kubernetes 自動偵測：`node_exporter_port` 已被非本 playbook 管理的程式佔用時（例如 DaemonSet），整段跳過原生安裝，不搶 port、不要求密碼；Prometheus 仍照常把該主機當 scrape target（純靠 inventory group 成員資格）；新增對應 §5 例外列 | sre |
 | 2026-08-28 | v1.3 | Detection Engine Stage A-2 實跑（`docs/superpowers/specs/2026-08-28-detection-engine-spec.md` §5.3/§38）發現真事故：本檔從未真的啟用 textfile collector（`ExecStart` 沒有 `--collector.textfile.directory`，`/var/lib/node_exporter` 根本不存在），但 detection-engine 的 contract dependency 假設它已經存在——新增 `node_exporter_textfile_dir`（預設 `/var/lib/node_exporter/textfile`，mode `1777` sticky bit）+ 對應 `ExecStart` flag + C11 | sre |
+| 2026-12-01 | v1.4 | kjelly/pilot#399：apply 失敗時的 rescue 不再無條件停用並停用 node_exporter（暫時性的 apt／網路失敗、`--tags` 只選某一列，都會讓健康主機的監控中斷）；改成只還原這次 run 改過的東西——二進位檔、unit 檔、`web-config.yml` 與 credential fingerprint 回到執行前的內容（執行前不存在就移除），服務只在這次 run 啟動、啟用或重啟過它時才停下並還原成記錄的 enabled／active 狀態。**checklist C1–C11 與預期值都沒有改**（rescue 是失敗路徑，不是 apply 完成後的外部狀態）；行為由 `internal/spec/host_monitoring_rescue_test.go` 以真實 ansible 與假 `systemctl` 證明，vm-target 實跑證據見 `docs/evidence/host-monitoring/LATEST.md`，該檔不存在代表尚未實跑 | pilot |

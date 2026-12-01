@@ -1,0 +1,122 @@
+---
+# Apply chain for docs/verification/restic-backup.md and
+# docs/verification/restic-maintenance.md against
+# docs/topologies/restic-maintenance-topology.yaml (kjelly/pilot#473, #399).
+#
+# 1. Fixture inputs. A topology node cannot carry variables, so the per-host
+#    values are set here, per group membership: the maintainer opts in to the
+#    backup timer and keeps 7 daily snapshots; the other member leaves the timer
+#    variable unset (the default, no timer on a client) and keeps exactly 2 daily
+#    snapshots (weekly and monthly 0).
+# 2. The real playbooks/site.yml. Only the groups of the topology exist, so only
+#    docker, seaweedfs-s3, restic-backup and restic-maintenance run.
+# 3. Fixtures that need a repository the apply has just created:
+#    - every restic-backup member gets six snapshots of its own (one made by the
+#      installed backup service, five backdated one day apart with --time), plus
+#      a "foreign-host" set the maintainer has no business touching;
+#    - the maintainer runs its installed maintenance service once (a real
+#      `forget --host <member>` per member and one `prune`);
+#    - the result is asserted per host: a member keeps min(6, its own
+#      restic_retention_daily) snapshots, and the foreign host keeps all six.
+#    That last assertion is the #473 symptom turned around: before, the member
+#    with the shorter retention would have trimmed every other host's snapshots.
+#
+# The fixtures are test scaffolding, not part of any component: they are
+# `changed_when: false` and only seed a host that has no snapshots yet, so the
+# chain's second run (the idempotency step) reports changed=0.
+#
+#   pilot vm-target topology test \
+#       --topology docs/topologies/restic-maintenance-topology.yaml \
+#       --playbook playbooks/test/restic-maintenance-chain.yml \
+#       --verify docs/verification/restic-backup.md=restic-backup \
+#       --verify docs/verification/restic-maintenance.md=restic-maintainer \
+#       --verify-timeout 180 \
+#       -- -e stage=sandbox -e @~/.vault/<sandbox>.yaml
+- name: Fixture inputs (per-host values the topology file cannot carry)
+  hosts: restic-backup
+  gather_facts: false
+  tasks:
+    - name: The maintainer opts in to the backup timer and keeps 7 daily snapshots
+      ansible.builtin.set_fact:
+        restic_backup_timer_enabled: true
+        restic_retention_daily: 7
+      when: "'restic-maintainer' in group_names"
+
+    # Weekly and monthly are 0 on purpose: with the defaults (4 and 6) the newest
+    # snapshot of each ISO week and month is kept too, so how many survive
+    # would depend on the weekday the chain runs on.
+    - name: The other member leaves the timer variable unset and keeps exactly 2 daily snapshots
+      ansible.builtin.set_fact:
+        restic_retention_daily: 2
+        restic_retention_weekly: 0
+        restic_retention_monthly: 0
+      when: "'restic-maintainer' not in group_names"
+
+- name: The real site-wide playbook
+  ansible.builtin.import_playbook: ../site.yml
+
+- name: Fixture - seed snapshots (one real backup plus five backdated) for every member
+  hosts: restic-backup
+  become: true
+  gather_facts: false
+  # One host at a time: they share a repository and the fixture takes its locks.
+  serial: 1
+  tasks:
+    - name: Seed this host's snapshots once
+      ansible.builtin.shell: |
+        set -eu
+        . /etc/pilot/restic-env
+        export HOME=/root
+        count() { restic snapshots --retry-lock 120s --host "$1" --json | grep -o '"short_id"' | wc -l; }
+        host="{{ inventory_hostname | lower }}"
+        if [ "$(count "$host")" -eq 0 ]; then
+          # The installed service runs the real client script (backup only).
+          systemctl start restic-backup.service
+          for days in 5 4 3 2 1; do
+            restic backup --retry-lock 120s --host "$host" \
+              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" /etc/hostname
+          done
+        fi
+        if [ "$(count foreign-host)" -eq 0 ]; then
+          for days in 5 4 3 2 1 0; do
+            restic backup --retry-lock 120s --host foreign-host \
+              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" /etc/hostname
+          done
+        fi
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: Fixture - run the installed maintenance service once and assert per-host retention
+  hosts: restic-maintainer
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Start restic-maintenance.service (a real forget per member, then one prune)
+      ansible.builtin.command: systemctl start restic-maintenance.service
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Count the snapshots each host has left
+      ansible.builtin.shell: |
+        . /etc/pilot/restic-env
+        export HOME=/root
+        restic snapshots --retry-lock 120s --host "{{ item | lower }}" --json | grep -o '"short_id"' | wc -l
+      loop: "{{ (groups['restic-backup'] + ['foreign-host']) | unique }}"
+      register: restic_chain_counts
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Assert each member kept min(6, its own restic_retention_daily) and the foreign host kept all six
+      ansible.builtin.assert:
+        that:
+          - >-
+            (item.stdout | trim | int) ==
+            (6 if item.item == 'foreign-host' else ([6, hostvars[item.item].restic_retention_daily | int] | min))
+        fail_msg: >-
+          {{ item.item }} has {{ item.stdout | trim }} snapshots after the maintenance run, expected
+          {{ 6 if item.item == 'foreign-host' else ([6, hostvars[item.item].restic_retention_daily | int] | min) }}
+        quiet: true
+      loop: "{{ restic_chain_counts.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: not ansible_check_mode

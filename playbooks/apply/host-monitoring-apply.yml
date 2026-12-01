@@ -63,6 +63,13 @@
     confirm_prod: false
     staging_attested_within_hours: 168
     node_exporter_webconfig_path: /etc/node_exporter/web-config.yml
+    # Where this play installs the binary and the unit, and where it stages the
+    # release tarball. They are variables only so that the rollback behavior
+    # tests can point the play at a temp dir; nothing else sets them, and the
+    # defaults are the paths docs/verification/host-monitoring.md checks.
+    node_exporter_binary_path: /usr/local/bin/node_exporter
+    node_exporter_unit_path: /etc/systemd/system/node_exporter.service
+    node_exporter_download_dir: /tmp
     # Textfile collector directory (spec C11/C12): lets OTHER services on
     # this same host (e.g. detection-engine's own health metrics — see
     # docs/superpowers/specs/2026-08-28-detection-engine-spec.md §5.3/§38)
@@ -143,7 +150,7 @@
     # with a DaemonSet or another node_exporter.
     - name: "Check currently installed node_exporter version"
       tags: [always]
-      ansible.builtin.command: /usr/local/bin/node_exporter --version
+      ansible.builtin.command: "{{ node_exporter_binary_path }} --version"
       register: node_exporter_current_version
       changed_when: false
       failed_when: false
@@ -298,6 +305,90 @@
         node_exporter_arch: "{{ node_exporter_arch_map[ansible_architecture] }}"
       when: not node_exporter_port_occupied_by_other
 
+    # ── Read-only rollback material (issue #399) ───────────────────────────
+    # What the rescue needs to put back exactly what this run changes: the
+    # service's original enabled/active state and the original content of
+    # every file this apply writes. Read here, outside the block, always-tagged
+    # like the rescue that reads them, never changed (fine under --check), held
+    # in memory only. They sit before the block on purpose: a host whose state
+    # cannot be read is refused before anything is touched, and the rescue
+    # (which would otherwise act on a guess) never runs.
+    #
+    # All of it is skipped on a host whose port is served by something else
+    # (the Kubernetes DaemonSet case above): that host never enters the block,
+    # and it may not even have systemd (Talos, Flatcar), which the skip path
+    # above deliberately supports.
+    - name: "Step 0: query the node_exporter service's original enabled/active state (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.command:
+        argv: [systemctl, show, --property=ActiveState, --property=UnitFileState, node_exporter.service]
+      register: node_exporter_service_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not node_exporter_port_occupied_by_other
+
+    # `systemctl show` exits 0 for a unit that does not exist (UnitFileState=
+    # empty, ActiveState=inactive), so a first install passes this.
+    - name: "Step 0: assert the service's original state was read (fail closed before any change)"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - node_exporter_service_before.rc == 0
+          - node_exporter_service_before.stdout_lines | select('match', '^ActiveState=.+$') | list | length == 1
+          - node_exporter_service_before.stdout_lines | select('match', '^UnitFileState=') | list | length == 1
+        fail_msg: >-
+          cannot read the original state of node_exporter.service
+          (`systemctl show` rc={{ node_exporter_service_before.rc | default('n/a') }},
+          stdout={{ node_exporter_service_before.stdout | default('') | to_json }},
+          stderr={{ node_exporter_service_before.stderr | default(node_exporter_service_before.msg | default('')) | to_json }}).
+          Refusing to change anything: the rollback needs to know whether the
+          service was enabled/active to put it back. Nothing was modified; fix
+          systemd/systemctl on the host and re-run.
+      when: not node_exporter_port_occupied_by_other
+
+    - name: "Step 0: record the service's original state as booleans"
+      tags: [always]
+      ansible.builtin.set_fact:
+        node_exporter_was_enabled: "{{ 'UnitFileState=enabled' in node_exporter_service_before.stdout_lines }}"
+        node_exporter_was_active: "{{ 'ActiveState=active' in node_exporter_service_before.stdout_lines }}"
+      when: not node_exporter_port_occupied_by_other
+
+    - name: "Step 0b: record which of the files this apply writes exist now (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        # Not a checksum/mime/attributes read: nothing consumes them.
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop:
+        - "{{ node_exporter_binary_path }}"
+        - "{{ node_exporter_unit_path }}"
+        - "{{ node_exporter_webconfig_path }}"
+        - "{{ node_exporter_webconfig_path | dirname }}/.basic_auth.fingerprint"
+      register: node_exporter_prev_stat
+      when: not node_exporter_port_occupied_by_other
+
+    # The binary is not read here (it is tens of MB): Step 4 keeps the old one
+    # with `backup: true` when it replaces it.
+    - name: "Step 0c: read the existing small files' contents (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.slurp:
+        src: "{{ item.item }}"
+      loop: "{{ node_exporter_prev_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - not node_exporter_port_occupied_by_other
+        - item.item != node_exporter_binary_path
+        - item.stat.exists
+        - item.stat.isreg
+      register: node_exporter_prev_slurp
+      # web-config.yml and the fingerprint hold the bcrypt hash and the
+      # credential fingerprint.
+      no_log: true
+
   tasks:
     - name: "Node_exporter install + systemd service"
       when: not node_exporter_port_occupied_by_other
@@ -314,7 +405,7 @@
           tags: [C1, C2]
           ansible.builtin.get_url:
             url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}.tar.gz"
-            dest: "/tmp/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}.tar.gz"
+            dest: "{{ node_exporter_download_dir }}/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}.tar.gz"
             checksum: "sha256:{{ node_exporter_checksums[node_exporter_arch] }}"
             mode: "0644"
           when: not node_exporter_version_ok
@@ -330,8 +421,8 @@
         - name: "Step 3: Extract node_exporter tarball (spec C1, C2)"
           tags: [C1, C2]
           ansible.builtin.unarchive:
-            src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}.tar.gz"
-            dest: /tmp
+            src: "{{ node_exporter_download_dir }}/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}.tar.gz"
+            dest: "{{ node_exporter_download_dir }}"
             remote_src: true
           when: node_exporter_download is changed and not ansible_check_mode
 
@@ -340,12 +431,19 @@
         - name: "Step 4: Install node_exporter binary to /usr/local/bin (spec C1, C2)"
           tags: [C1, C2]
           ansible.builtin.copy:
-            src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}/node_exporter"
-            dest: /usr/local/bin/node_exporter
+            src: "{{ node_exporter_download_dir }}/node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}/node_exporter"
+            dest: "{{ node_exporter_binary_path }}"
             mode: "0755"
             owner: root
             group: root
             remote_src: true
+            # Rollback material (issue #399): when this replaces a binary that
+            # already exists, the old one is kept next to it as
+            # `<binary>.<pid>.<timestamp>~` and returned as `backup_file`, so the
+            # rescue can put it back if a later step fails. Only a replacement
+            # that actually changes the file makes a backup (an unchanged run
+            # makes none); Step 14 removes it once the apply has succeeded.
+            backup: true
           when: node_exporter_download is changed and not ansible_check_mode
           register: node_exporter_binary_result
 
@@ -484,7 +582,7 @@
         - name: "Step 10: Render node_exporter.service (spec C4, C5, C6, C11)"
           tags: [C4, C5, C6, C11]
           ansible.builtin.copy:
-            dest: /etc/systemd/system/node_exporter.service
+            dest: "{{ node_exporter_unit_path }}"
             mode: "0644"
             content: |
               [Unit]
@@ -496,7 +594,7 @@
               User={{ node_exporter_user }}
               Group={{ node_exporter_user }}
               Type=simple
-              ExecStart=/usr/local/bin/node_exporter --web.listen-address=:{{ node_exporter_port }} --web.config.file={{ node_exporter_webconfig_path }} --collector.textfile.directory={{ node_exporter_textfile_dir }}
+              ExecStart={{ node_exporter_binary_path }} --web.listen-address=:{{ node_exporter_port }} --web.config.file={{ node_exporter_webconfig_path }} --collector.textfile.directory={{ node_exporter_textfile_dir }}
               Restart=on-failure
               NoNewPrivileges=true
               ProtectSystem=strict
@@ -522,6 +620,7 @@
             state: started
             enabled: true
           when: not ansible_check_mode
+          register: node_exporter_start_result
 
         # `state: restarted` is never idempotent (AGENTS.md / spec-driven
         # workflow §3) — only restart when the binary, unit, or basic-auth
@@ -538,20 +637,191 @@
                 (node_exporter_binary_result | default({})) is changed
                 or (node_exporter_unit_result | default({})) is changed
                 or (node_exporter_webconfig_result | default({})) is changed
+          register: node_exporter_restart_result
+
+        # The apply has succeeded: the previous binary kept by Step 4 is no
+        # longer rollback material. Same tags as Step 4, which creates it, so it
+        # only exists in a run that could have made one. It cannot fail the
+        # apply: a leftover backup is clutter, and failing here would send a
+        # fully successful upgrade into the rescue and roll it back.
+        - name: "Step 14: Remove the previous-binary backup Step 4 kept (spec C1, C2; only after a successful apply)"
+          tags: [C1, C2]
+          ansible.builtin.file:
+            path: "{{ node_exporter_binary_result.backup_file }}"
+            state: absent
+          when:
+            - node_exporter_binary_result is defined
+            - node_exporter_binary_result.backup_file is defined
+          failed_when: false
 
       rescue:
-        - name: "ROLLBACK — stop and disable node_exporter"
+        # Put back what this run changed, nothing more (issue #399). The old
+        # rescue stopped and disabled node_exporter whatever step failed, so a
+        # transient apt/network failure, or a `--tags` run, took the monitoring
+        # of a healthy host down. Every task here is always-tagged: a `--tags`
+        # run that fails must roll back too.
+        #
+        # 1. If this run touched the service process (started, enabled or
+        #    restarted it) stop it first, so the files can be put back safely.
+        #    A run that never got that far leaves a healthy host's service
+        #    running, whatever it already replaced on disk (the running process
+        #    keeps the old binary's inode).
+        #
+        #    "Touched" is `changed` OR `failed`: a systemd task that fails
+        #    reports changed=false (ansible-core 2.19.2), yet a restart that
+        #    failed has already stopped the old process, and `enable` can work
+        #    before the `start` after it fails. A check on `changed` alone
+        #    would leave exactly the case this rescue exists for, a new binary
+        #    that does not start, unhandled.
+        - name: "ROLLBACK — stop the service this run touched"
           tags: [always]
           ansible.builtin.systemd:
             name: node_exporter.service
             state: stopped
             enabled: false
-          failed_when: false
+          when: >-
+            (node_exporter_start_result is defined and (node_exporter_start_result is changed or node_exporter_start_result is failed))
+            or (node_exporter_restart_result is defined and (node_exporter_restart_result is changed or node_exporter_restart_result is failed))
+          register: node_exporter_rescue_stop
+          ignore_errors: true
+
+        # 2. Put every small file this apply writes back to its recorded
+        #    content, mode and owner. Restoring a file this run did not touch
+        #    rewrites it to what it already is, so no per-file "was it
+        #    changed" bookkeeping is needed. web-config.yml holds the bcrypt
+        #    hash: no_log.
+        - name: "ROLLBACK — restore the small files that existed before this run"
+          tags: [always]
+          ansible.builtin.copy:
+            dest: "{{ item.item.item }}"
+            content: "{{ item.content | b64decode }}"
+            mode: "{{ (node_exporter_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.mode }}"
+            owner: "{{ (node_exporter_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.pw_name | default('root') }}"
+            group: "{{ (node_exporter_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.gr_name | default('root') }}"
+          loop: "{{ node_exporter_prev_slurp.results | rejectattr('skipped', 'defined') | list }}"
+          loop_control:
+            label: "{{ item.item.item }}"
+          register: node_exporter_rescue_restore_files
+          ignore_errors: true
+          no_log: true
+
+        # 3. The binary: the copy Step 4 kept, only when Step 4 replaced one.
+        - name: "ROLLBACK — put the previous binary back (only when Step 4 replaced it)"
+          tags: [always]
+          ansible.builtin.copy:
+            src: "{{ node_exporter_binary_result.backup_file }}"
+            dest: "{{ node_exporter_binary_path }}"
+            remote_src: true
+            mode: "{{ (node_exporter_prev_stat.results | selectattr('item', 'equalto', node_exporter_binary_path) | first).stat.mode }}"
+            owner: "{{ (node_exporter_prev_stat.results | selectattr('item', 'equalto', node_exporter_binary_path) | first).stat.pw_name | default('root') }}"
+            group: "{{ (node_exporter_prev_stat.results | selectattr('item', 'equalto', node_exporter_binary_path) | first).stat.gr_name | default('root') }}"
+          when:
+            - node_exporter_binary_result is defined
+            - node_exporter_binary_result.backup_file is defined
+          register: node_exporter_rescue_restore_binary
+          ignore_errors: true
+
+        # 4. Remove what did not exist before this run (so a failed first apply
+        #    leaves no unit, credential or binary behind).
+        - name: "ROLLBACK — remove the files this run created"
+          tags: [always]
+          ansible.builtin.file:
+            path: "{{ item.item }}"
+            state: absent
+          loop: "{{ node_exporter_prev_stat.results | rejectattr('stat.exists') | list }}"
+          loop_control:
+            label: "{{ item.item }}"
+          register: node_exporter_rescue_remove_files
+          ignore_errors: true
+
+        - name: "ROLLBACK — remove the kept binary copy once it was put back"
+          tags: [always]
+          ansible.builtin.file:
+            path: "{{ node_exporter_binary_result.backup_file }}"
+            state: absent
+          when:
+            - node_exporter_binary_result is defined
+            - node_exporter_binary_result.backup_file is defined
+            - node_exporter_rescue_restore_binary is defined
+            - node_exporter_rescue_restore_binary is not skipped
+            - node_exporter_rescue_restore_binary is not failed
+          register: node_exporter_rescue_remove_backup
+          ignore_errors: true
+
+        - name: "ROLLBACK — reload systemd after putting the unit file back"
+          tags: [always]
+          ansible.builtin.systemd:
+            daemon_reload: true
+          when: >-
+            node_exporter_rescue_restore_files is changed
+            or node_exporter_rescue_remove_files is changed
+          register: node_exporter_rescue_reload
+          ignore_errors: true
+
+        # 5. Return the service to the state recorded before this run, only
+        #    when this run touched it (the stop above ran) and only when the
+        #    files could be restored.
+        - name: "ROLLBACK — re-enable the service if it was enabled before this run"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: node_exporter.service
+            enabled: true
+          when:
+            - node_exporter_rescue_stop is defined
+            - node_exporter_rescue_stop is not skipped
+            - node_exporter_was_enabled
+            - node_exporter_rescue_restore_files is not failed
+            - node_exporter_rescue_restore_binary | default({}) is not failed
+            - node_exporter_rescue_remove_files is not failed
+            - node_exporter_rescue_reload | default({}) is not failed
+          register: node_exporter_rescue_reenable
+          ignore_errors: true
+
+        - name: "ROLLBACK — start the service if it was active before this run"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: node_exporter.service
+            state: started
+          when:
+            - node_exporter_rescue_stop is defined
+            - node_exporter_rescue_stop is not skipped
+            - node_exporter_was_active
+            - node_exporter_rescue_restore_files is not failed
+            - node_exporter_rescue_restore_binary | default({}) is not failed
+            - node_exporter_rescue_remove_files is not failed
+            - node_exporter_rescue_reload | default({}) is not failed
+          register: node_exporter_rescue_restart
+          ignore_errors: true
 
         - name: "ROLLBACK — surface the original failure"
           tags: [always]
           ansible.builtin.fail:
             msg: >-
-              host-monitoring apply FAILED (see task output above); the
-              service was stopped/disabled. The binary and unit file are
-              left in place for inspection.
+              host-monitoring apply FAILED (see task output above). Rolled back
+              only what this run changed: the unit file, web-config.yml, the
+              credential fingerprint and the node_exporter binary were put back
+              to their pre-run content (or removed when they did not exist
+              before), and the service was returned to its recorded
+              enabled/active state only if this run had touched it
+              {% if node_exporter_rescue_stop is not defined or node_exporter_rescue_stop is skipped %}
+              (this run did not start, enable or restart it, so it was left
+              exactly as it was).
+              {% else %}
+              (this run had touched it).
+              {% endif %}
+              {% if node_exporter_rescue_restore_files is failed
+              or node_exporter_rescue_restore_binary | default({}) is failed
+              or node_exporter_rescue_remove_files is failed
+              or node_exporter_rescue_reload | default({}) is failed %}
+              WARNING: putting the previous files back FAILED (the output of the
+              restore of web-config.yml is censored: it carries the credential
+              hash). The service was NOT re-enabled or restarted. Check
+              {{ node_exporter_binary_path }}, {{ node_exporter_unit_path }} and
+              {{ node_exporter_webconfig_path }}, then re-run.
+              {% endif %}
+              {% if node_exporter_rescue_reenable is failed %}
+              WARNING: re-enabling the service FAILED; it was enabled before this run.
+              {% endif %}
+              {% if node_exporter_rescue_restart is failed %}
+              WARNING: starting the service FAILED; it was active before this run.
+              {% endif %}
