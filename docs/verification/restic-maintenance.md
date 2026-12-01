@@ -90,7 +90,8 @@
 
 | ID | 例外內容 | 適用環境 | 期限 |
 |----|---------|---------|------|
-| C9 | v0.1 尚未實測 `restic forget --dry-run` 與 `restic prune --dry-run` 的取鎖行為與耗時（需求摘要 U1、U4）；實測後要回頭確認 verify timeout 與 `restic_lock_retry` 的關係 | 所有環境 | 第一次對真實 repository 實跑之前 |
+| C9 | `restic forget --dry-run` 與 `restic prune --dry-run` 的取鎖行為與耗時（需求摘要 U1、U4）只在 vm-target 的小型 repository 量過（結果記在需求摘要的 U1、U4，不在這份 spec）；member 與 repository 變大後要重新確認 verify timeout（180 秒）與 `restic_lock_retry` 的關係 | 所有環境 | 有大型 repository 的實測之前 |
+| — | 保留是依 restic 預設的 `--group-by host,paths` 分組套用：`forget --host <member>` 對該 member 的每一組備份路徑各自套用保留。member 改過 `restic_backup_paths` 之後，舊路徑那一組的快照獨立計算（它最近的快照會一直保留，直到那一組全部過期），這與 v1.5 以前每台 client 自己 `forget` 的行為相同；`--host` 只負責不跨主機（#473），不改變分組 | 改過 `restic_backup_paths` 的 member | 無（restic 的行為，已用真實 restic 確認）|
 | — | `restic-backup` 在 v1.6 以前記錄的快照，host 欄位是 OS hostname，與維護腳本使用的 `--host <inventory 名稱>` 不同時，那些舊快照不會被 `forget --host` 比對到，也就不會被修剪（需求摘要 U3，遷移方式待實測）| 從 `restic-backup` v1.5 以前升級的 repository | 遷移方式確定前 |
 | — | 只處理目前在 `restic-backup` group 的主機；已退役主機的舊快照不再被修剪，由 decommission 的人工處置負責 | 所有環境 | 無（設計如此）|
 | — | 沒有任何 `restic-maintainer` 時 repository 不會有人修剪、會持續成長；`restic-backup` 的 apply 只輸出 `WARN(restic_no_maintainer)`，不失敗（使用者決策 D3）| 所有環境 | 無（設計如此）|

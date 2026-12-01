@@ -13,7 +13,10 @@
 # 3. Fixtures that need a repository the apply has just created:
 #    - every restic-backup member gets six snapshots of its own (one made by the
 #      installed backup service, five backdated one day apart with --time), plus
-#      a "foreign-host" set the maintainer has no business touching;
+#      a "foreign-host" set the maintainer has no business touching. All of them
+#      back up the same paths ($RESTIC_BACKUP_PATHS): `restic forget` groups by
+#      host AND paths by default and applies the retention per group, so
+#      snapshots of different paths would each keep their own daily snapshots;
 #    - the maintainer runs its installed maintenance service once (a real
 #      `forget --host <member>` per member and one `prune`);
 #    - the result is asserted per host: a member keeps min(6, its own
@@ -73,14 +76,15 @@
           # The installed service runs the real client script (backup only).
           systemctl start restic-backup.service
           for days in 5 4 3 2 1; do
+            # shellcheck disable=SC2086  # the paths are a space-separated list
             restic backup --retry-lock 120s --host "$host" \
-              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" /etc/hostname
+              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" $RESTIC_BACKUP_PATHS
           done
         fi
         if [ "$(count foreign-host)" -eq 0 ]; then
           for days in 5 4 3 2 1 0; do
             restic backup --retry-lock 120s --host foreign-host \
-              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" /etc/hostname
+              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" $RESTIC_BACKUP_PATHS
           done
         fi
       changed_when: false
