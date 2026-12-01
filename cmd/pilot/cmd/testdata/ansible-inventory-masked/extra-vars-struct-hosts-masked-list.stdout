@@ -1,0 +1,21 @@
+{
+    "_meta": {
+        "hostvars": {
+            "localhost": {
+                "structural_word": "$REDACTED$",
+                "target_group": "other"
+            }
+        },
+        "profile": "inventory_legacy"
+    },
+    "all": {
+        "children": [
+            "ungrouped"
+        ]
+    },
+    "ungrouped": {
+        "$REDACTED$": [
+            "localhost"
+        ]
+    }
+}

@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // The identity engine reads a roster through a decoded map[string]any, which has
@@ -137,12 +139,19 @@ const (
 	// dict, so the listing cannot prove which password the playbook sends.
 	// Added after PasswordReasonReserved, so no earlier code moves.
 	PasswordReasonUnsafeMarker
+	// PasswordReasonAnsibleMasked: the variable, or the end of its chain, holds the placeholder
+	// ansible-core 2.22 and later print in place of a vault-decrypted value (ansible.Masked), or
+	// the listing the run's variables come from could not be read because Ansible masked a name
+	// or a number in it. What the listing holds is not the value the playbook would send, and a
+	// partly masked one still holds real fragments of it, so it is refused whole and never shown.
+	// Added after PasswordReasonUnsafeMarker, so no earlier code moves.
+	PasswordReasonAnsibleMasked
 )
 
 // passwordReasonLast is the highest defined PasswordValueReason: a test walks
 // every reason up to it, so a reason added without a String case, a description
 // or a row fails there.
-const passwordReasonLast = PasswordReasonUnsafeMarker
+const passwordReasonLast = PasswordReasonAnsibleMasked
 
 func (r PasswordValueReason) String() string {
 	switch r {
@@ -172,6 +181,8 @@ func (r PasswordValueReason) String() string {
 		return "reserved"
 	case PasswordReasonUnsafeMarker:
 		return "unsafe-marker"
+	case PasswordReasonAnsibleMasked:
+		return "ansible-masked"
 	}
 	return fmt.Sprintf("PasswordValueReason(%d)", int(r))
 }
@@ -217,6 +228,8 @@ func DescribePasswordValue(form PasswordForm, reason PasswordValueReason, varNam
 			return ref + ", a name Ansible reserves for its own variables (magic variables, facts, role variables, Jinja globals), which pilot does not resolve: use the Ansible engine for it"
 		case PasswordReasonUnsafeMarker:
 			return ref + ", whose value is (or ends in) the mapping {__ansible_unsafe: ...}: ansible-inventory lists an !unsafe string and a literal single-key mapping of that name the same way, and Ansible sends them differently, so pilot cannot tell which password the playbook would send; write the password in the roster itself (quoted, or !unsafe there), or use the Ansible engine"
+		case PasswordReasonAnsibleMasked:
+			return ref + ", but ansible-inventory did not print its real value: " + ansible.MaskedCause + ". Pilot never sends, shows or guesses it (a partly masked value still holds real fragments of the password): use the Ansible engine for it, run pilot on a controller with ansible-core 2.19 (the pilot-cli image pins 2.19.*), or write the password in the roster itself"
 		case PasswordReasonInlineVault:
 			return ref + ", whose value is an inline !vault value (or reaches one): only Ansible can decrypt it; encrypt the whole vars file instead, or use the Ansible engine"
 		case PasswordReasonNestedTemplate:

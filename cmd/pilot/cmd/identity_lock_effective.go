@@ -262,32 +262,49 @@ func loadEffectiveTargetGroup(ctx context.Context, extraArgs []string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("ansible-inventory --list (extra vars only): %w: %s", childproc.Cause(ctx, err), strings.TrimSpace(stderr.String()))
 	}
-	var doc struct {
-		Meta struct {
-			HostVars map[string]map[string]any `json:"hostvars"`
-		} `json:"_meta"`
+	// The one parser of a listing: it refuses a masked one whose structure is not there, which would
+	// otherwise be read as "no extra vars set target_group" (issue #456).
+	snapshot, err := parseDeployInventorySnapshot(stdout.String())
+	if err != nil {
+		return "", fmt.Errorf("ansible-inventory --list (extra vars only): %w", err)
 	}
-	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil {
-		return "", fmt.Errorf("parse ansible-inventory output (extra vars only): %w", err)
-	}
-	for host := range doc.Meta.HostVars {
+	for host := range snapshot.HostVars {
 		if host != extraVarsHost {
+			if ansible.Masked(host) {
+				// A vault value that is a part of "localhost" masked the name of the one host.
+				return "", fmt.Errorf("ansible-inventory (extra vars only) listed a host whose name holds the placeholder, so it is not the %q this reads: %w (%s)", extraVarsHost, errAnsibleMasked, ansible.MaskedCause)
+			}
 			return "", fmt.Errorf("ansible-inventory (extra vars only) listed host %q; only %q is expected, so it is not the document this reads", host, extraVarsHost)
 		}
 	}
-	return targetGroupFromExtraVars(doc.Meta.HostVars[extraVarsHost])
+	return targetGroupFromExtraVars(snapshot.HostVars[extraVarsHost])
 }
 
 // targetGroupFromExtraVars is the pattern the `hosts:` of the identity
 // playbooks resolves to given the extra vars of the run: their target_group, or
 // the default when none sets it. A value that is not a non-empty string, or that
-// starts with `-` and so is not a host pattern, is an error.
+// starts with `-` and so is not a host pattern, is an error, and so is a masked value
+// or a masked variable name (issue #456).
 func targetGroupFromExtraVars(extraVars map[string]any) (string, error) {
+	if maskedVariableName(extraVars) {
+		// ansible-core 2.22 and later mask a variable NAME that holds a vault value (a vault value
+		// "group" prints target_group as target_<placeholder>), so the key that says which group
+		// the play runs on is not found, and reading that as "unset" would run the lock on the
+		// default group while the playbook runs on the one the extra vars name. The name is not
+		// echoed: it is part of what Ansible masked.
+		return "", fmt.Errorf("extra vars 的變數名稱含 %s：%w (%s)；target_group 可能就是被遮蔽而讀不到的那一個，不猜測 playbook 會對哪些主機執行", ansible.MaskPlaceholder, errAnsibleMasked, ansible.MaskedCause)
+	}
 	value, set := extraVars["target_group"]
 	if !set || value == nil {
 		return identityDefaultTargetGroup, nil
 	}
 	group, isString := value.(string)
+	if isString && ansible.Masked(group) {
+		// ansible-core 2.22 and later print the placeholder for a target_group that a vault
+		// file supplies: it is not a host pattern, and ignoring it would run the play on the
+		// default group while the lock thinks the run is somewhere else.
+		return "", fmt.Errorf("extra vars 的 target_group 含 %s：%w (%s)；不猜測 playbook 會對哪些主機執行", ansible.MaskPlaceholder, errAnsibleMasked, ansible.MaskedCause)
+	}
 	if !isString || strings.TrimSpace(group) == "" {
 		return "", fmt.Errorf("extra vars 的 target_group 是 %v(%T)；它必須是非空的字串 pattern，否則無法確定 playbook 會對哪些主機執行", value, value)
 	}

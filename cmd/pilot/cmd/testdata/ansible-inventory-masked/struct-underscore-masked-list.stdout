@@ -1,0 +1,24 @@
+{
+    "$REDACTED$meta": {
+        "hostvars": {
+            "ipa-1": {
+                "ansible$REDACTED$host": "192.0.2.10",
+                "ansible$REDACTED$user": "root",
+                "freeipa$REDACTED$roster$REDACTED$file": ".vault/ipa-identity.yaml",
+                "structural$REDACTED$word": "$REDACTED$"
+            }
+        },
+        "profile": "inventory$REDACTED$legacy"
+    },
+    "all": {
+        "children": [
+            "ungrouped",
+            "freeipa-server"
+        ]
+    },
+    "freeipa-server": {
+        "hosts": [
+            "ipa-1"
+        ]
+    }
+}
