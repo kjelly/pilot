@@ -1,7 +1,10 @@
 package sshdial
 
 import (
+	"maps"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -58,6 +61,13 @@ func TestTargetFromHostVars(t *testing.T) {
 		{name: "legacy host alias", vars: map[string]any{"ansible_ssh_host": "10.0.0.1"}, gate: "ssh-unsupported-var", want: "設定了 ansible_ssh_host"},
 		{name: "an option sshdial does not allow", vars: map[string]any{"ansible_ssh_common_args": "-o ProxyCommand=nc"}, gate: "ssh-validate", want: "ProxyCommand"},
 		{name: "option value with a space", vars: map[string]any{"ansible_ssh_common_args": `-o "ProxyJump=a b"`}, gate: "ssh-validate", want: "ipa-1："},
+		// A remote vm-target inventory sets HostKeyAlias and IdentitiesOnly;
+		// each takes only its own shape of value, and the options beside them
+		// stay refused.
+		{name: "an IdentitiesOnly that is not yes or no", vars: map[string]any{"ansible_ssh_common_args": "-o IdentitiesOnly=maybe"}, gate: "ssh-validate", want: "invalid value for ssh option IdentitiesOnly"},
+		{name: "a HostKeyAlias list", vars: map[string]any{"ansible_ssh_common_args": "-o HostKeyAlias=a,b"}, gate: "ssh-validate", want: "invalid value for ssh option HostKeyAlias"},
+		{name: "a HostKeyAlias path", vars: map[string]any{"ansible_ssh_common_args": "-o HostKeyAlias=/etc/x"}, gate: "ssh-validate", want: "invalid value for ssh option HostKeyAlias"},
+		{name: "a local forward", vars: map[string]any{"ansible_ssh_common_args": "-o LocalForward=8080:127.0.0.1:80"}, gate: "ssh-validate", want: `"LocalForward" is not supported`},
 		{name: "short jump flag", vars: map[string]any{"ansible_ssh_common_args": "-J bastion"}, gate: "ssh-extra-args,opts-not-dash-o", want: "只接受 -o Key=Value"},
 		{name: "an option without a value", vars: map[string]any{"ansible_ssh_extra_args": "-o StrictHostKeyChecking"}, gate: "ssh-extra-args,opts-not-key-value", want: "不是 Key=Value"},
 		{name: "unbalanced quote", vars: map[string]any{"ansible_ssh_common_args": `-o "UserKnownHostsFile=/x`}, gate: "ssh-extra-args,opts-split,split-quote", want: "引號沒有成對"},
@@ -97,6 +107,20 @@ func TestTargetFromHostVars(t *testing.T) {
 	if err != nil || got.Options["ProxyJump"] != "bastion.example.test" || got.Options["ConnectTimeout"] != "7" || got.Options["ServerAliveInterval"] != "5" {
 		t.Fatalf("allowlisted options: %+v, %v", got, err)
 	}
+	// The host entry a remote vm-target renders (remote vm-target spec §5.4):
+	// a jump host, a pinned host key under an IP-independent alias and the
+	// controller's own key only.
+	got, err = TargetFromHostVars("dev-dns", remoteVMTargetHostVars)
+	if err != nil {
+		t.Fatalf("remote vm-target host entry: %v", err)
+	}
+	if want := (map[string]string{
+		"ProxyJump": "kvm-lab", "IdentitiesOnly": "yes", "StrictHostKeyChecking": "yes",
+		"UserKnownHostsFile": "/home/dev/.local/share/pilot/vm-target-remote/lab/dev-dns/known_hosts",
+		"HostKeyAlias":       "pilot-lab-alice-dev-dns",
+	}); !mapsEqual(got.Options, want) {
+		t.Fatalf("remote vm-target options = %v\nwant %v", got.Options, want)
+	}
 	// What is not a refusal: an unset or null value keeps the default.
 	for name, vars := range map[string]map[string]any{
 		"null ansible_user":      {"ansible_user": nil},
@@ -109,6 +133,76 @@ func TestTargetFromHostVars(t *testing.T) {
 		if got, err := TargetFromHostVars("ipa-1", vars); err != nil || got.Host != "ipa-1" {
 			t.Errorf("%s: %+v, %v", name, got, err)
 		}
+	}
+}
+
+// remoteVMTargetHostVars is the host entry of remote vm-target spec §5.4.
+var remoteVMTargetHostVars = map[string]any{
+	"ansible_connection":           "ssh",
+	"ansible_host":                 "192.168.122.101",
+	"ansible_user":                 "root",
+	"ansible_port":                 22,
+	"ansible_ssh_private_key_file": "/home/dev/.local/share/pilot/vm-target-remote/lab/dev-dns/id_ed25519",
+	"ansible_ssh_args":             "-o ControlMaster=auto -o ControlPath=/tmp/pilot-vmt-1000-0a1b2c3d/%C -o ControlPersist=60s",
+	"ansible_ssh_common_args": "-o ProxyJump=kvm-lab -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" +
+		" -o UserKnownHostsFile=/home/dev/.local/share/pilot/vm-target-remote/lab/dev-dns/known_hosts" +
+		" -o HostKeyAlias=pilot-lab-alice-dev-dns",
+}
+
+// TestRemoteVMTargetOptionsReachOpenSSH gives the Target derived from the
+// remote vm-target host entry to the real OpenSSH (`ssh -G`, which resolves
+// the configuration without connecting): each option arrives as the option
+// OpenSSH applies, so the Go engine's tunnel connects through the same jump
+// host, with the same pinned key, as Ansible does.
+func TestRemoteVMTargetOptionsReachOpenSSH(t *testing.T) {
+	sshBin, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("no ssh on PATH")
+	}
+	// OpenSSH drops an -i file that does not exist (with a warning), so the
+	// key the entry names has to be a real file for -G to report it.
+	key := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(key, []byte("not a key; ssh -G only checks it exists\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vars := maps.Clone(remoteVMTargetHostVars)
+	vars["ansible_ssh_private_key_file"] = key
+	tgt, err := TargetFromHostVars("dev-dns", vars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// -F /dev/null: the user's own ssh_config must not decide the result.
+	argv := append([]string{"-F", "/dev/null", "-G"}, tgt.args()...)
+	cmd := exec.Command(sshBin, argv...)
+	cmd.Stdin = nil
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ssh -G %q: %v\n%s", argv, err, out)
+	}
+	effective := map[string][]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(line, " "); ok {
+			effective[k] = append(effective[k], v)
+		}
+	}
+	for k, want := range map[string]string{
+		"hostname":              "192.168.122.101",
+		"user":                  "root",
+		"port":                  "22",
+		"proxyjump":             "kvm-lab",
+		"identitiesonly":        "yes",
+		"hostkeyalias":          "pilot-lab-alice-dev-dns",
+		"stricthostkeychecking": "true",
+		"userknownhostsfile":    "/home/dev/.local/share/pilot/vm-target-remote/lab/dev-dns/known_hosts",
+	} {
+		if got := effective[k]; len(got) != 1 || got[0] != want {
+			t.Errorf("ssh -G %s = %q, want exactly %q", k, got, want)
+		}
+	}
+	// ssh -G lists its default identities too; IdentitiesOnly=yes keeps the
+	// agent's keys out, and the entry's own key must be among the files.
+	if !slices.Contains(effective["identityfile"], key) {
+		t.Errorf("ssh -G identityfile = %q, want it to include %q", effective["identityfile"], key)
 	}
 }
 

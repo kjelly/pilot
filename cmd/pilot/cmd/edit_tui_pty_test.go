@@ -422,6 +422,10 @@ func TestPilotEditPTY_MinimalWorkspaceRequiresHostsThenReturnsCleanly(t *testing
 }
 
 func TestMain(m *testing.M) {
+	// A worker process the remote end-to-end tests started from this very
+	// binary: act as pilot and exit before any test setup.
+	runAsPilotIfRequested()
+
 	// Keep the SSH control directories that prepareDeployAnsibleRuntime
 	// creates — here and in every pilot subprocess these tests spawn,
 	// which inherit the environment — out of the real /tmp. The
