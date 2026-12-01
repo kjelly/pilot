@@ -22,6 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "scripts/ci-go-test-shards.json"
 WEIGHTS = ROOT / "scripts/ci-go-test-weights.json"
 PACKAGES = {"spec": "github.com/kjelly/pilot/internal/spec", "cmd": "github.com/kjelly/pilot/cmd/pilot/cmd", "rest": None}
+# Artifact name of one shard of attempt N: ARTIFACT_BASE + "<N>-<shard>". The upload
+# name, the download pattern and --artifact-prefix in ci.yml are written from it
+# (cmd/pilot/cmd/ci_shards_test.go checks that); rerun_diagnosis parses with it.
+ARTIFACT_BASE = "go-shard-"
+ARTIFACT_NAME = re.compile(re.escape(ARTIFACT_BASE) + r"([1-9][0-9]{0,8})-(.+)")
 
 
 def digest(value):
@@ -399,6 +404,29 @@ def verified_reports(paths):
     return reports
 
 
+def directory_set_error(root, wanted):
+    """Name what is wrong with the downloaded directory set; the rejection itself is unchanged.
+
+    The text only carries matrix-derived names and counts: a name found in the
+    download is never echoed, because the log would read it as a workflow command.
+    """
+    message = "artifact directory set does not match the expected matrix"
+    if not root.is_dir():
+        return message + ": the artifact directory does not exist"
+    present = {p.name: p for p in root.iterdir()}
+    details = []
+    missing = sorted(wanted - present.keys())
+    if missing:
+        details.append("missing " + ", ".join(missing))
+    unexpected = len(present.keys() - wanted)
+    if unexpected:
+        details.append(f"{unexpected} unexpected")
+    not_directories = sorted(name for name in wanted & present.keys() if not present[name].is_dir())
+    if not_directories:
+        details.append("not a directory: " + ", ".join(not_directories))
+    return message + (": " + "; ".join(details) if details else "")
+
+
 def verify_run(directory, config_path=CONFIG, weight_path=WEIGHTS, expected_identity=None, prefix=""):
     """Gate image on the exact matrix artifacts, independently rechecking all event streams."""
     configuration = load_config(config_path)
@@ -408,7 +436,7 @@ def verify_run(directory, config_path=CONFIG, weight_path=WEIGHTS, expected_iden
         raise ValueError("invalid artifact prefix")
     wanted = {prefix + entry["shard"] for entry in entries}
     if not root.is_dir() or {p.name for p in root.iterdir()} != wanted or any(not p.is_dir() for p in root.iterdir()):
-        raise ValueError("artifact directory set does not match the expected matrix")
+        raise ValueError(directory_set_error(root, wanted))
     reports = verified_reports([root / (prefix + e["shard"]) / "report.json" for e in entries])
     identities = [r["identity"] for r in reports]
     expected_identity = expected_identity or identities[0]
@@ -485,6 +513,107 @@ def compare(directory, control_paths, config_path=CONFIG, weight_path=WEIGHTS, e
         comparisons.append({"group": group, "observations": len(full), "full_seconds": control["wall_seconds"],
                             "max_shard_seconds": longest, "speedup": control["wall_seconds"] / longest if longest else None})
     return {"schema_version": SCHEMA, "identity": expected_identity, "comparisons": comparisons, "shards": summary}
+
+
+# Why "this shard has no artifact of this attempt but an earlier attempt has one"
+# means "this shard was not re-run in this attempt", the premise rerun_diagnosis rests
+# on. ci.yml pins each link (cmd/pilot/cmd/ci_shards_test.go::TestCIGoShardEvidence):
+#   - go-test-results has `needs: [changes, test]` and an `if:` with no status
+#     function, so success() is implied: it only runs once every shard job succeeded;
+#   - the shard upload is `if: always()` with `if-no-files-found: error`, so a shard
+#     job that ran in attempt N always has an attempt-N artifact;
+#   - so when go-test-results runs in attempt N, a shard without an attempt-N artifact
+#     did not run in attempt N: GitHub's "Re-run failed jobs" carried its earlier
+#     success over, and its evidence is only in the earlier attempt's artifact.
+def rerun_diagnosis(entries, attempt, pages):
+    """Say why this attempt's shard artifacts are not the whole matrix. Pure, diagnosis only.
+
+    `pages` is the JSON of `gh api --paginate --slurp .../runs/<id>/artifacts`: a
+    list of {"total_count", "artifacts": [{"name", "expired"}]}. Nothing here
+    reads an artifact or feeds verify_run, and nothing makes a rejected run pass:
+    it only names the cause. A partial rerun is claimed only for attempt > 1, when
+    at least one matrix shard has no unexpired artifact of this attempt and every
+    such shard has one from an earlier attempt. The result is None when attempt > 1
+    and every shard has an artifact of this attempt (nothing to explain), otherwise
+    a dict whose "reason" is "partial-rerun" (the claim: "stale" maps each shard's
+    highest earlier attempt to the matrix shards that stop there), or one of the
+    no-claim reasons "incomplete-listing", "first-attempt", "no-earlier-artifacts".
+    """
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("invalid run attempt")
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("invalid artifact listing: expected a list of pages")
+    totals, listed = set(), []
+    for page in pages:
+        if not isinstance(page, dict) or type(page.get("total_count")) is not int or not isinstance(page.get("artifacts"), list):
+            raise ValueError("invalid artifact listing page")
+        totals.add(page["total_count"])
+        for artifact in page["artifacts"]:
+            if not isinstance(artifact, dict) or not isinstance(artifact.get("name"), str) or type(artifact.get("expired", False)) is not bool:
+                raise ValueError("invalid artifact listing entry")
+            listed.append(artifact)
+    if len(totals) != 1 or len(listed) != next(iter(totals)):
+        # A listing that stops early could hide the very artifact that would
+        # contradict a claim, so it supports none.
+        return {"reason": "incomplete-listing"}
+    shards = [entry["shard"] for entry in entries]
+    attempts = {shard: set() for shard in shards}
+    for artifact in listed:
+        # Expired artifacts are gone; the summary, validation and buildx artifacts,
+        # unknown shards and anything not exactly <base><attempt>-<shard> are noise.
+        found = ARTIFACT_NAME.fullmatch(artifact["name"])
+        if found and not artifact.get("expired", False) and found.group(2) in attempts:
+            attempts[found.group(2)].add(int(found.group(1)))
+    if attempt == 1:
+        return {"reason": "first-attempt"}
+    missing = [shard for shard in shards if attempt not in attempts[shard]]
+    if not missing:
+        return None
+    earlier = {shard: max((n for n in attempts[shard] if n < attempt), default=None) for shard in missing}
+    unexplained = [shard for shard in missing if earlier[shard] is None]
+    if unexplained:
+        return {"reason": "no-earlier-artifacts", "shards": unexplained}
+    stale = {}
+    for shard in missing:
+        stale.setdefault(earlier[shard], []).append(shard)
+    return {"reason": "partial-rerun", "stale": {n: stale[n] for n in sorted(stale)}}
+
+
+def rerun_annotation(diagnosis, attempt, run_id=None):
+    """The one workflow-command line for a diagnosis: an error only for a partial rerun."""
+    reason = diagnosis["reason"] if diagnosis else None
+    if reason == "partial-rerun":
+        stale = "; ".join(f"shards {','.join(shards)} only have attempt {earlier} artifacts"
+                          for earlier, shards in diagnosis["stale"].items())
+        rerun = f"gh run rerun {run_id}" if isinstance(run_id, str) and re.fullmatch(r"[0-9]{1,20}", run_id) else "gh run rerun <run-id>"
+        return (f'::error title=Partial rerun::partial rerun: {stale}; '
+                f'use "Re-run all jobs" ({rerun} without --failed) or push a new commit')
+    if reason == "incomplete-listing":
+        return "::notice::no partial rerun claimed: this run's artifact listing is incomplete, so it cannot be told whether older attempts hold the missing shards"
+    if reason == "first-attempt":
+        return "::notice::no partial rerun: this is attempt 1, so no earlier attempt can hold a shard"
+    if reason == "no-earlier-artifacts":
+        return ("::notice::no partial rerun claimed: shards " + ",".join(diagnosis["shards"]) +
+                f" have no attempt {attempt} artifact and no unexpired artifact of an earlier attempt (expired or never uploaded)")
+    return f"::notice::no partial rerun: every shard has an attempt {attempt} artifact"
+
+
+def explain_rerun(artifacts_path, attempt=None, config_path=CONFIG, environ=None):
+    """Print the diagnosis for a run's artifact listing; exit 2 only when the input is unusable."""
+    environ = os.environ if environ is None else environ
+    try:
+        attempt = attempt if attempt is not None else environ.get("GITHUB_RUN_ATTEMPT")
+        if not isinstance(attempt, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt):
+            raise ValueError("invalid run attempt: pass --attempt or set GITHUB_RUN_ATTEMPT")
+        attempt = int(attempt)
+        entries = matrix(load_config(config_path))["include"]
+        diagnosis = rerun_diagnosis(entries, attempt, read_json(artifacts_path))
+    except (KeyError, ValueError, OSError, RecursionError) as error:
+        # One line, no raw input: the log would read a line that starts with :: as a command.
+        print("explain-rerun: " + re.sub(r"[^\w .,:;()=/'-]", "?", str(error))[:200], file=sys.stderr)
+        return 2
+    print(rerun_annotation(diagnosis, attempt, environ.get("GITHUB_RUN_ID")))
+    return 0
 
 
 def weights(reports):
@@ -577,6 +706,10 @@ def main(argv=None):
     verify.add_argument("--weights", default=str(WEIGHTS))
     verify.add_argument("--output", required=True)
     verify.add_argument("--artifact-prefix", default="")
+    explain = subs.add_parser("explain-rerun", help="name a partial rerun from a run's artifact listing; diagnosis only")
+    explain.add_argument("--artifacts", required=True, help="JSON of `gh api --paginate --slurp` over the run's artifacts")
+    explain.add_argument("--attempt", help="this run's attempt (default: $GITHUB_RUN_ATTEMPT)")
+    explain.add_argument("--config", default=str(CONFIG))
     comparison = subs.add_parser("compare")
     comparison.add_argument("--shards", required=True)
     comparison.add_argument("--controls", nargs="+", required=True)
@@ -603,6 +736,9 @@ def main(argv=None):
             else:
                 print(canonical(value))
             return 0
+        if args.operation == "explain-rerun":
+            # Never calls verify_run and takes no artifact directory: it cannot change what verify-run decides.
+            return explain_rerun(args.artifacts, args.attempt, args.config)
         if args.operation == "verify-run":
             result = verify_run(args.directory, args.config, args.weights, identity(), args.artifact_prefix)
             write_json(args.output, result)

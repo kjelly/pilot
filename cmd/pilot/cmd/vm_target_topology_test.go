@@ -188,7 +188,7 @@ func TestValidateTopologyTestMode(t *testing.T) {
 
 func TestPrintEphemeralDebugHints(t *testing.T) {
 	var got bytes.Buffer
-	printEphemeralDebugHints(&got, "tmp/topology.yaml")
+	printEphemeralDebugHints(&got, "tmp/topology.yaml", "")
 	for _, want := range []string{
 		"--keep-on-failure preserved",
 		"topology status --topology tmp/topology.yaml",
@@ -197,6 +197,16 @@ func TestPrintEphemeralDebugHints(t *testing.T) {
 	} {
 		if !strings.Contains(got.String(), want) {
 			t.Errorf("debug hints missing %q:\n%s", want, got.String())
+		}
+	}
+
+	// A remote's hints repeat --remote: run as printed, the teardown must not
+	// reach this host's VMs of the same names.
+	got.Reset()
+	printEphemeralDebugHints(&got, "tmp/topology.yaml", " --remote lab")
+	for _, sub := range []string{"status", "inventory", "down"} {
+		if want := "topology " + sub + " --remote lab --topology tmp/topology.yaml"; !strings.Contains(got.String(), want) {
+			t.Errorf("remote debug hints missing %q:\n%s", want, got.String())
 		}
 	}
 }

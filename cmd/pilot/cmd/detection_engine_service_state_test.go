@@ -216,6 +216,9 @@ func (h harness) run(t *testing.T) harnessResult {
 	t.Helper()
 	ansible, err := exec.LookPath("ansible-playbook")
 	if err != nil {
+		if os.Getenv("PILOT_REQUIRE_CONTAINER_TESTS") == "1" {
+			t.Fatalf("ansible-playbook not installed: %v (PILOT_REQUIRE_CONTAINER_TESTS=1)", err)
+		}
 		t.Skip("ansible-playbook not installed")
 	}
 	dir := t.TempDir()
@@ -347,12 +350,26 @@ func (h harness) run(t *testing.T) harnessResult {
 			}
 		}
 	}
+	ansibleTmp, err := os.MkdirTemp("", "ans-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(ansibleTmp) })
 	cmd := exec.Command(ansible, append([]string{"-i", "localhost,", pb}, h.args...)...)
-	cmd.Env = append(os.Environ(), "ANSIBLE_NOCOLOR=1", "ANSIBLE_LOCALHOST_WARNING=False", "FAKE_SD="+sd, "PATH="+path)
+	cmd.Env = append(os.Environ(),
+		"ANSIBLE_NOCOLOR=1",
+		"ANSIBLE_LOCALHOST_WARNING=False",
+		"ANSIBLE_LOCAL_TEMP="+filepath.Join(ansibleTmp, "local"),
+		"ANSIBLE_REMOTE_TEMP="+filepath.Join(ansibleTmp, "remote"),
+		"FAKE_SD="+sd,
+		"PATH="+path,
+	)
 	if h.healthMark != "" {
 		cmd.Env = append(cmd.Env, "FAKE_HEALTH_CFG="+paths["config"], "FAKE_HEALTH_MARK="+h.healthMark)
 	}
+	release := acquireAnsibleSlot(t)
 	log, runErr := cmd.CombinedOutput()
+	release()
 	read := func(path string) string { b, _ := os.ReadFile(path); return string(b) }
 	exists := func(n string) bool { _, e := os.Stat(filepath.Join(sd, n)); return e == nil }
 	res := harnessResult{log: string(log), calls: read(filepath.Join(sd, "calls.log")), err: runErr, bin: read(bin), db: read(db)}
@@ -505,6 +522,7 @@ func TestDetectionEngineRescuePutsServiceBack(t *testing.T) {
 			fakeUnit{loaded: true, enabled: true}, "old", []string{"restarting the service FAILED"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			res := harness{probes: probes, steps: steps, inject: tt.inject, rescue: rescue, args: tt.args, unit: tt.before,
 				flags: tt.flags, binary: tt.binary, started: tt.started}.run(t)
 			if res.err == nil {
@@ -558,6 +576,7 @@ func TestDetectionEngineServiceStateQueryFailsClosed(t *testing.T) {
 		{"systemctl is not installed", nil, true, nil, injectedFailure(nil)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			res := harness{probes: probes, steps: steps, inject: tt.inject, rescue: rescue, args: tt.args, unit: plain,
 				flags: tt.flags, binary: "old", noSystemd: tt.noSystemd}.run(t)
 			if res.err == nil {
@@ -648,6 +667,7 @@ func TestDetectionEngineRescueDoesNotRestartIntoNewConfig(t *testing.T) {
 			"putting the previous unit/config.yaml/feature profile/provider.env back FAILED", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			res := harness{probes: probes, steps: tt.steps, inject: tt.inject, rescue: rescue, unit: tt.before, files: tt.files, binary: tt.binary,
 				artifact: tt.artifact, healthMark: "OLD-GOOD-CONFIG", vars: tt.vars}.run(t)
 			if res.err == nil {
