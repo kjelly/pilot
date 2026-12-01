@@ -28,8 +28,6 @@ func TestRegression_LoginProbeTaggedRuntime(t *testing.T) {
 		t.Skip(err)
 	}
 	dir := t.TempDir()
-	t.Setenv("ANSIBLE_LOCAL_TEMP", filepath.Join(dir, "ansible-tmp"))
-	t.Setenv("ANSIBLE_REMOTE_TEMP", filepath.Join(dir, "ansible-remote"))
 	binary := filepath.Join(dir, "probe")
 	artifact := filepath.Join(dir, "artifact")
 	build := exec.Command("go", "build", "-o", artifact, "./cmd/pilot-login-probe")

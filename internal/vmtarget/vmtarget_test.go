@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,7 +49,11 @@ func newTestManager(t *testing.T, virshBody string) (*Manager, string) {
 	dir := t.TempDir()
 	// The virsh shim logs argv to PILOT_VIRSH_LOG (when set) so tests can
 	// assert exactly how teardown/undefine was invoked.
-	virshScript := "[ -n \"$PILOT_VIRSH_LOG\" ] && echo \"$@\" >> \"$PILOT_VIRSH_LOG\"\ncase \"$1\" in\n" + virshBody + "\nesac"
+	// A <shim>.outage file (setOutage) makes every call fail the way virsh does
+	// when libvirt cannot be reached; the call is logged first.
+	virshScript := "[ -n \"$PILOT_VIRSH_LOG\" ] && echo \"$@\" >> \"$PILOT_VIRSH_LOG\"\n" +
+		"if [ -f \"$0.outage\" ]; then cat \"$0.outage\" >&2; exit 1; fi\n" +
+		"case \"$1\" in\n" + virshBody + "\nesac"
 	writeShim(t, dir, "virsh", "PILOT_VIRSH_BIN", virshScript)
 	writeShim(t, dir, "qemu-img", "PILOT_QEMU_IMG_BIN", `exit 0`)
 	writeShim(t, dir, "cloud-localds", "PILOT_CLOUD_LOCALDS_BIN", `: > "$1" 2>/dev/null; exit 0`)
@@ -78,12 +83,12 @@ func newTestManager(t *testing.T, virshBody string) (*Manager, string) {
 }
 
 // happyVirsh is the virsh body for a target that comes up cleanly: no
-// pre-existing domain, gets an IP, reports running.
+// pre-existing domain (statefulDomains keeps what is defined), gets an IP, reports running.
 // domifaddr is the authoritative primary source in real libvirt: it
 // reports the domain's own interface address. The happy shim returns it
 // directly so Up succeeds via the primary path (mirroring production),
 // without relying on the net-dhcp-leases fallback.
-const happyVirsh = `  dominfo)            exit 1 ;;
+const happyVirsh = statefulDomains + `  dominfo)            exit 1 ;;
   domifaddr)          echo " vnet0      52:54:00:aa:bb:cc    ipv4         192.168.122.42/24" ; exit 0 ;;
   net-dhcp-leases)    cf="/tmp/virsh-nl-count.$(echo "$0" | tr / _)" ; c=$(cat "$cf" 2>/dev/null || echo 0) ; echo $((c+1)) > "$cf" ; if [ "$c" -eq 0 ] ; then echo " Expiry Time           MAC address         Protocol   IP address           Hostname" ; echo " 2000-01-01 00:00:00   52:54:00:aa:bb:cc   ipv4       192.168.122.99/24     stale" ; else echo " Expiry Time           MAC address         Protocol   IP address           Hostname" ; echo " 2999-01-01 00:00:00   52:54:00:aa:bb:cc   ipv4       192.168.122.42/24     myvm" ; fi ; exit 0 ;;
   net-dumpxml)        echo "<network><ip><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>" ; exit 0 ;;
@@ -180,12 +185,15 @@ func TestUp_RefusesDuplicate(t *testing.T) {
 }
 
 func TestUp_RefusesHijack(t *testing.T) {
-	// dominfo exits 0 → a domain with this name exists outside state.
-	body := strings.Replace(happyVirsh, "dominfo)            exit 1 ;;", "dominfo)            exit 0 ;;", 1)
-	m, base := newTestManager(t, body)
+	// A domain with this name exists in libvirt outside pilot's state.
+	m, base := newTestManager(t, happyVirsh)
+	defineDomain(t, "owned", uuidB)
 	_, err := m.Up(context.Background(), Options{Name: "owned", BaseImage: base})
 	if err == nil || !strings.Contains(err.Error(), "already exists outside pilot state") {
 		t.Fatalf("want hijack-refuse, got %v", err)
+	}
+	if got := definedDomains(t); len(got) != 1 || got["owned"] != uuidB {
+		t.Fatalf("the foreign domain was touched: %v", got)
 	}
 }
 
@@ -465,6 +473,77 @@ func TestDown_UnknownNameDropsNothing(t *testing.T) {
 	}
 	if len(r.calls) != 0 {
 		t.Fatalf("dropFacts calls = %v, want none", r.calls)
+	}
+}
+
+// TestRollback_DropsCachedFactsAfterRevert: after a snapshot revert the
+// guest is the machine the snapshot captured, so the facts cached since
+// then are dropped for every name of the target, after the revert and
+// before the clock recovery talks to the guest. Reset reverts through
+// Rollback and drops them the same way.
+func TestRollback_DropsCachedFactsAfterRevert(t *testing.T) {
+	for _, op := range []string{"rollback", "reset"} {
+		t.Run(op, func(t *testing.T) {
+			m, base := newTestManager(t, happyVirsh)
+			r := recordFacts(t, m)
+			if _, err := m.Up(context.Background(), Options{Name: "vb-rb", BaseImage: base, Hosts: []string{"dns", "ntp"}}); err != nil {
+				t.Fatalf("Up: %v", err)
+			}
+			m.now = func() time.Time { return time.Unix(1792468486, 0) }
+			writeShim(t, t.TempDir(), "ssh-clock", "PILOT_SSH_BIN", `
+case "$*" in *pilot-restore-clock*) echo 1792468486 ;; esac`)
+			var err error
+			if op == "reset" {
+				err = m.Reset(context.Background(), "vb-rb")
+			} else {
+				err = m.Rollback(context.Background(), "vb-rb", "baseline")
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", op, err)
+			}
+			if len(r.calls) != 2 || strings.Join(r.calls[1], ",") != "vb-rb,dns,ntp" {
+				t.Fatalf("dropFacts calls = %v, want Up then %s for vb-rb,dns,ntp", r.calls, op)
+			}
+			data, _ := os.ReadFile(r.logFile)
+			revertAt := -1
+			for i, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "snapshot-revert ") {
+					revertAt = i
+				}
+			}
+			if revertAt < 0 || r.virshCallsAtDrop[1] <= revertAt {
+				t.Fatalf("facts were not dropped after the revert (revert at line %d, drop after %d virsh calls):\n%s", revertAt, r.virshCallsAtDrop[1], data)
+			}
+		})
+	}
+}
+
+// TestRollback_FailsWhenCachedFactsCannotBeDropped is the should-not side:
+// a rollback whose stale facts stay in the cache is reported as failed (the
+// next deploy would plan against the machine the guest no longer is), and a
+// revert that itself failed drops nothing.
+func TestRollback_FailsWhenCachedFactsCannotBeDropped(t *testing.T) {
+	m, base := newTestManager(t, happyVirsh)
+	r := recordFacts(t, m)
+	if _, err := m.Up(context.Background(), Options{Name: "vb-rbf", BaseImage: base}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	r.err = errors.New("permission denied")
+	err := m.Rollback(context.Background(), "vb-rbf", "baseline")
+	if err == nil || !strings.Contains(err.Error(), "cached Ansible facts could not be dropped") || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("Rollback error = %v, want the fact cache failure", err)
+	}
+
+	m2, base2 := newTestManager(t, strings.Replace(happyVirsh, "snapshot-revert)    exit 0", "snapshot-revert)    echo no such snapshot >&2; exit 1", 1))
+	r2 := recordFacts(t, m2)
+	if _, err := m2.Up(context.Background(), Options{Name: "vb-rbn", BaseImage: base2}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if err := m2.Rollback(context.Background(), "vb-rbn", "missing"); err == nil || !strings.Contains(err.Error(), "snapshot-revert failed") {
+		t.Fatalf("Rollback error = %v, want the revert failure", err)
+	}
+	if len(r2.calls) != 1 {
+		t.Fatalf("dropFacts calls = %v, want only Up's: a failed revert left the guest as it was", r2.calls)
 	}
 }
 
@@ -1186,5 +1265,76 @@ func TestUp_GrantsQEMUOverlayAccessBeforeStart(t *testing.T) {
 	want := filepath.Join(m.vmDir, "acl", "overlay.qcow2")
 	if got != want {
 		t.Errorf("ACL path = %q, want %q", got, want)
+	}
+}
+
+// TestErrNotFound: an operation on a name with no target matches
+// ErrNotFound and keeps its message; other failures do not match it.
+func TestErrNotFound(t *testing.T) {
+	m, _ := newTestManager(t, happyVirsh)
+	ctx := context.Background()
+	for name, err := range map[string]error{
+		"get":         func() error { _, err := m.Get(ctx, "nope"); return err }(),
+		"exec":        func() error { _, err := m.Exec(ctx, "nope", []string{"true"}); return err }(),
+		"snapshot":    m.Snapshot(ctx, "nope", "t"),
+		"rollback":    m.Rollback(ctx, "nope", "t"),
+		"resize-disk": m.ResizeDisk(ctx, "nope", 50),
+	} {
+		if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), `no target named "nope"`) {
+			t.Errorf("%s: %v, want ErrNotFound with the name", name, err)
+		}
+	}
+	if _, err := m.Get(ctx, ""); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("a missing name is not a missing target: %v", err)
+	}
+	if err := m.Down(ctx, "nope"); err != nil {
+		t.Errorf("Down of an unknown name stays idempotent: %v", err)
+	}
+}
+
+// TestUp_BackingFileTakenOverByLibvirt: a base image libvirt owns (0600,
+// libvirt-qemu; seen on the acceptance host after a domain used it) cannot
+// be opened by qemu-img here, so the overlay is created with -u and an
+// explicit size. qemu-img stderr captured on that host:
+//
+//	qemu-img: .../overlay.qcow2: Could not open '.../ubuntu-24.04-raw.qcow2': Permission denied
+//	Could not open backing image.
+func TestUp_BackingFileTakenOverByLibvirt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a 0000 file")
+	}
+	m, base := newTestManager(t, happyVirsh)
+	log := filepath.Join(t.TempDir(), "qemu-img.log")
+	writeShim(t, t.TempDir(), "qemu-img", "PILOT_QEMU_IMG_BIN", `echo "$@" >> `+log+`
+case " $* " in
+  *" -u "*) exit 0 ;;
+esac
+echo "qemu-img: overlay.qcow2: Could not open 'base.qcow2': Permission denied" >&2
+echo "Could not open backing image." >&2
+exit 1`)
+	m.SetProgress(io.Discard)
+	if err := os.Chmod(base, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Up(context.Background(), Options{Name: "owned", BaseImage: base}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	data, _ := os.ReadFile(log)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[1], "create -u -f qcow2 -b "+base) || !strings.HasSuffix(lines[1], " 30G") {
+		t.Fatalf("qemu-img calls:\n%s", data)
+	}
+
+	// A readable base image that qemu-img refuses for another reason is
+	// not retried: that error is the answer.
+	if err := os.Chmod(base, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(log)
+	if _, err := m.Up(context.Background(), Options{Name: "refused", BaseImage: base}); err == nil || !strings.Contains(err.Error(), "qemu-img create overlay failed") {
+		t.Fatalf("Up with a readable base: %v", err)
+	}
+	if data, _ := os.ReadFile(log); strings.Contains(string(data), " -u ") {
+		t.Fatalf("retried with -u although the base image is readable:\n%s", data)
 	}
 }

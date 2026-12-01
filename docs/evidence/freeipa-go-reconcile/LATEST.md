@@ -1,5 +1,31 @@
 # FreeIPA Go reconcile 最新驗收
 
+## Phase 3a：HBAC 組件的 playbook 變更（PR #396）
+
+目前狀態：**PASS（playbook 的部分）**。驗收日期 2026-11-26，candidate `e66bf74ef4abfcf43705ea7d2f6fdba05ac04993`，tree `fc1be9f8902bdfb8aa497fc6754a933da658dd60`（已合併 main `3f898b53`，含 merge review 兩個 P2 的修正）。機器產生的 record 由 pilot 寫出，指標如下：
+
+| Record | Tested commit | Outcome | Finished (UTC) | Verify |
+|---|---|---|---|---|
+| [pr-396.md](pr-396.md) | `e66bf74ef4abfcf43705ea7d2f6fdba05ac04993` | success | 2026-11-26 10:07 | PASS 24/0/0 |
+
+- **範圍**：`freeipa-identity-apply.yml` 新增選用的 `-e pilot_identity_hbac_engine=go`、`-e pilot_identity_cache_settle=defer` 與對應 gate，並與 main 的憑證拆分（#142／#216）合併。Go 的 HBAC writer、lockdown 與 `ExecuteHBAC`（含這一輪的 H3 規則身分檢查與 H8 回滾預算修正）**沒有接到任何入口**，不能在 VM 上證明，只有假 server 的回歸測試。
+- **Target**：兩台拋棄式 `vm-target` VM：FreeIPA 4.13.4 server（AlmaLinux 9）與一台 enrolled client（Ubuntu 24.04）；沒有任何正式環境。
+- **結果**：預設模式的正式鏈 L1–L6 全部通過（L3 `changed=0`、L4 `changed=70`、`freeipa-identity.md` 24/0/0、L6 `changed=0`），並在 `-v` 下建立帶 `password.initial` 的使用者、輸出 0 筆秘密；同一 candidate 前兩次執行因 lab 名冊的錯誤在 L3（變更前）與 L4（自動 rollback 成功）失敗，寫在 record 的失敗路徑。go 模式的手動執行、gate 與 tag 的負向案例是在上一個 candidate `5882eaba` 做的，沒有重跑（playbook 與它讀的檔案逐位元組相同）。
+- **已知限制**：Go 的 HBAC 階段、H1–H8 stage、lockdown 證明與回滾、K9／K10、混合 run 的 transaction 與結束碼、登入 oracle 都不在這份 record（P3-5、P3-6）；手動執行不是正式鏈；只驗證 ansible-core 2.19.2 與單一 server。
+
+候選、逐項結果、失敗路徑與限制見 [PR #396 驗收紀錄](pr-396.md)。
+
+## Issue #394：Go engine 送出單一 `{{ name }}` 形式的 `password.initial`
+
+目前狀態：**PASS**。驗收日期 2026-11-20，candidate `c58edf7e4c027e37ccd363b56b5d80eeafd62bfa`，tree `c2306ed5384e4207cfd707451295c82b3e72b1ce`（已合併 main `f9937741`）。
+
+- **範圍**：`pilot reconcile --component freeipa-identity --engine golang` 對 `password.initial` 恰好是一個 `{{ name }}` 的使用者，以這次執行的變數（帶 `-e @.vault/main.yaml` 的 `ansible-inventory --list`）解析並送出；其他寫法與無法證明的值維持 `password_value_unsupported`。
+- **Target**：拋棄式 `vm-target` VM：一台 FreeIPA 4.13.4 server（AlmaLinux 9.8）與一台 enrolled client（Ubuntu 24.04）；只在這裡實跑，沒有任何正式環境。
+- **結果**：`TestLiveGoApplyDriver` 的 A1、A15、A23 共 19／19 arm 通過、0 skip：Go engine 以加密 vault 的值建立使用者並以 kinit 證明（錯誤的值失敗）；Ansible engine 以 main 的 identity playbook 從同一個範本設出同一個密碼（A23(f)）；之後的 Ansible engine 完整 run 在 users／groups 區段沒有變更；8 個觸發（含 vars 端字面的 `{__ansible_unsafe: ...}` mapping 與 `!unsafe` 字串，原因 `unsafe-marker`）都是 exit 3、0 寫入；混合 run 通過。同一個 candidate 前兩次執行因 harness 環境（另一個 session 的 driver 共用寫死的 `/tmp/p26cp`；`bwrap` 裡 ssh 設定的擁有者）在 A1 失敗，與更早 candidate 的較廣 arm 一起寫在 record 的失敗路徑。
+- **已知限制**：只驗證 ansible-core 2.19.2；driver 在私有 `/tmp` 與 ssh client 設定的複本裡執行；#165 的 `ServerDeclared`、`AdminPasswordProvided` 讀 marker 的行為沒有改（#358）；其他 roster 欄位與 run 輸入見 #397、#398。
+
+候選、各 arm 的事實、失敗路徑與限制見 [Issue #394 驗收紀錄](issue-394.md)。
+
 ## Phase 2：使用者與群組的寫入 MVP（PR #284，P2-2 到 P2-8）
 
 目前狀態：**PASS，附已記錄的未達項**（完整 identity 的 180 秒目標，見下）。驗收日期 2026-11-07。最後一個 code candidate：`7ed9f4a2dc6f9eb0d7fde55cb8e5d2a2fdbfeebd`，tree `f441d624415e4935ce339602cbceeac971da41e6`（P2-8 的測試 candidate；它之後只有一個只動測試的 CI 修正與文件）。Go engine 與 identity playbook 的**執行閉包的正式檔案**與 P2-7 的 candidate `0e364254273b917865cbe2002ac5300e1e5fdb83`（tree `b015f2326f2fcf8381577a3251f424b7b1a7e62f`）逐位元組相同（`git diff` 為空），所以 P2-6、P2-7 的 live arm 沒有重跑；P2-8 在合併 main 之後的 tree 上又跑了 users-groups 的新增、修改、刪除、重跑、預覽與混合 run。
