@@ -24,6 +24,9 @@ sys.path.insert(0, str(HERE.parent / 'scripts'))
 import gh_runtime  # noqa: E402
 import needs_person  # noqa: E402
 from gh_runtime import GitHubError, Repo  # noqa: E402
+from review_gate import repo_evidence  # noqa: E402  (issue-to-pr's, loaded by path: the one blob-id function)
+
+git_blob_oid = repo_evidence.git_blob_oid
 
 REPO = Repo.parse('kjelly/pilot')
 API = json.loads((HERE / 'fixtures' / 'github_api.json').read_text())
@@ -294,6 +297,90 @@ class TimelineReplay(unittest.TestCase):
             gh_runtime.timeline_events(Repo.parse('ghe.example.com/o/r'), 5)
         self.assertEqual(['gh', 'api', '--hostname', 'ghe.example.com', '--paginate', '--slurp',
                           'repos/o/r/issues/5/timeline?per_page=100'], argv_of(run))
+
+
+class BlobReplay(unittest.TestCase):
+    """`blob` and the contents API against the recorded answers for the symlinks of kjelly/pilot at f9479024
+    (kjelly/pilot#373): only the git blobs API returns a link's own bytes, which are its target."""
+    LINK = API['git_blobs']['symlink']
+    OID = LINK['oid']
+
+    def blob(self, capture, oid=None):
+        with replay(capture) as run:
+            return gh_runtime.blob(REPO, oid or self.OID), run
+
+    def test_the_recorded_symlink_blob_is_its_target_and_hashes_to_its_id(self):
+        self.assertEqual((0, ''), (self.LINK['rc'], self.LINK['stderr']))
+        data, run = self.blob(self.LINK)
+        self.assertEqual(b'../../.agents/skills/delivery-test', data)
+        self.assertEqual(self.OID, git_blob_oid(data))
+        self.assertEqual(['gh', *self.LINK['args']], argv_of(run))
+        self.assertEqual(f'repos/kjelly/pilot/git/blobs/{self.OID}', argv_of(run)[-1])
+
+    def test_the_recorded_404_is_a_missing_blob_not_an_error(self):
+        missing = API['git_blobs']['missing']
+        self.assertEqual((1, 'gh: Not Found (HTTP 404)\n'), (missing['rc'], missing['stderr']))
+        self.assertIsNone(self.blob(missing, missing['oid'])[0])
+
+    def test_only_the_exact_recorded_404_is_a_missing_blob(self):
+        missing = API['git_blobs']['missing']
+        cases = {
+            'an extra stderr line': dict(missing, stderr=missing['stderr'] + 'HTTP 502: Bad Gateway\n'),
+            'rc 2': dict(missing, rc=2),
+            'another status in the body': dict(missing, stdout=missing['stdout'].replace('404', '403')),
+            'a body that is no JSON': dict(missing, stdout='Not Found'),
+            'a transport failure': dict(missing, stdout='', stderr='gh: HTTP 502: Bad Gateway\n'),
+            'a rate limit': dict(missing, stderr='gh: API rate limit exceeded (HTTP 403)\n'),
+            'the recorded authentication failure': API['user']['auth_failure'],
+        }
+        for name, capture in cases.items():
+            with self.subTest(name), self.assertRaises(GitHubError):
+                self.blob(capture, missing['oid'])
+
+    def test_an_answer_that_is_not_that_blobs_bytes_is_an_error(self):
+        link = json.loads(self.LINK['stdout'])
+        cases = {
+            'another object': dict(link, sha='2' * 40),
+            'no sha': {k: v for k, v in link.items() if k != 'sha'},
+            'another encoding': dict(link, encoding='utf-8'),
+            'no content (too large)': dict(link, content=None),
+            'a list': [link],
+        }
+        for name, body in cases.items():
+            with self.subTest(name), self.assertRaises(GitHubError):
+                self.blob(dict(self.LINK, stdout=json.dumps(body)))
+        for name, stdout in {'no JSON': 'x', 'null': 'null'}.items():
+            with self.subTest(name), self.assertRaises(GitHubError):
+                self.blob(dict(self.LINK, stdout=stdout))
+
+    def test_a_blob_id_that_is_not_a_full_lowercase_id_is_refused_before_any_call(self):
+        for oid in ('main', 'A' * 40, self.OID[:12], '', self.OID + '/../x'):
+            with self.subTest(oid=oid), no_real_gh(), self.assertRaises(ValueError):
+                gh_runtime.blob(REPO, oid)
+
+    def test_a_host_repository_is_queried_on_its_host(self):
+        with replay(self.LINK) as run:
+            gh_runtime.blob(Repo.parse('ghe.example.com/o/r'), self.OID)
+        self.assertEqual(['gh', 'api', '--hostname', 'ghe.example.com', f'repos/o/r/git/blobs/{self.OID}'], argv_of(run))
+
+    def test_the_contents_api_follows_a_link_to_a_file_so_it_cannot_read_a_links_own_bytes(self):
+        """Why `blob` exists: the recorded answer for a symlink to a file is `type: file`, the LINKED file's bytes and
+        size, under the link's path, with the id of the link's blob. `file_at` returns bytes that are not the link."""
+        capture = API['contents']['symlink_to_file']
+        body = json.loads(capture['stdout'])
+        self.assertEqual(('file', capture['path']), (body['type'], body['path']))
+        with replay(capture):
+            data = gh_runtime.file_at(REPO, capture['path'], capture['ref'])
+        self.assertEqual(body['size'], len(data))
+        self.assertTrue(data.startswith(b'---\nname: issue-sa\n'), 'the answer is the linked file')
+        self.assertNotEqual(body['sha'], git_blob_oid(data), 'it does not hash to the link blob it names')
+
+    def test_the_contents_api_does_not_return_a_links_target_for_a_link_to_a_directory(self):
+        capture = API['contents']['symlink_to_directory']
+        body = json.loads(capture['stdout'])
+        self.assertEqual(('symlink', '../../.agents/skills/delivery-test'), (body['type'], body['target']))
+        with replay(capture), self.assertRaisesRegex(GitHubError, 'not a regular file'):
+            gh_runtime.file_at(REPO, capture['path'], capture['ref'])
 
 
 if __name__ == '__main__':

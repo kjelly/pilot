@@ -20,7 +20,8 @@ leaves for it (the paragraph after the next); the default branch is at the tip o
 `origin`'s or strictly behind it (the next paragraph); and the tip has the two
 helpers named below. It also refuses while another runner holds the checkout's
 lock (the file `git rev-parse --git-path pilot-pr-loop.lock` names) and while a
-live agent pane of an earlier run is still in the checkout (see below).
+live agent pane of an earlier run is still in the checkout (see below), unless
+`--reuse-idle-agents` (the last section) can use that pane.
 
 A checkout that is strictly behind the tip of `origin` is fast-forwarded by the
 runner, at startup only (never again while a batch runs, when the merge train
@@ -73,7 +74,7 @@ be running.
 The runner starts agents automatically in the checkout, which it has verified to
 be on the default branch of `origin` at its tip (fast-forwarded to it, when it was
 behind). An agent process is reused for its role while the same PR moves between
-Draft and Ready. Before every dispatch it checks that the checkout is back on the
+Draft and Ready (and, with `--reuse-idle-agents`, across runs: the last section). Before every dispatch it checks that the checkout is back on the
 branch and commit it started on, clean, with no git operation in progress, and
 otherwise stops without dispatching. A gate that reports a blocker, a current-HEAD
 `needs-person` hand-off, a Ready PR without a valid signal (below), or a timeout
@@ -107,7 +108,9 @@ the runner's own value of each variable that tmux's `update-environment` list
 (`tmux show-options -gv update-environment`) names, as tmux matches it: an entry
 may be a glob pattern such as `FOO_*`, and `SSH_AUTH_SOCK` and `DISPLAY` are in
 the default list. So the agents use the runner's agent socket and not one left by
-an earlier run or by the last client to attach. Those values are socket paths and
+an earlier run or by the last client to attach. An agent that `--reuse-idle-agents`
+adopts is the one exception: it keeps the environment of the process an earlier run
+started, and nothing a later run does changes that (the last section). Those values are socket paths and
 display names, not secrets, and they appear for a moment in the arguments of the
 tmux command: do not add a name that carries a secret, or a pattern that matches
 one, to `update-environment`. The session handling was verified on tmux 3.8 only.
@@ -117,9 +120,9 @@ stashes anything in the checkout, and it deletes no task file (only `--clean
 --remove-task-dirs --yes`, below, removes task directories). It never kills or
 renames a window or a session. It adds a window to the session named for the
 checkout when that exists, also one an earlier run left, and a run closes only
-panes it started in this run, one pane at a time (`kill-pane`, so a pane you
-split off in an agent's window survives), after checking that each is still that
-pane on the same tmux server: pane IDs are only unique within one server, which
+panes it started or adopted in this run (`--reuse-idle-agents`, the last section),
+one pane at a time (`kill-pane`, so a pane you split off in an agent's window
+survives), after checking that each is still that pane on the same tmux server: pane IDs are only unique within one server, which
 exits with its last session, so a later server can give the same ID to another
 pane. The dead windows of an earlier run stay where they are until `--clean
 --yes` closes them. A stop keeps the agent windows open. Close one by hand with
@@ -131,7 +134,9 @@ checkout in any session whose name starts with `pilot-pr-` refuses the next run
 with `pr-loop: agent pane %N (session <session>) is still running in <checkout>;
 inspect and close it before starting the runner again (python3 scripts/pr_loop.py
 --clean lists what an earlier run left)`, and so does a window you open in the
-runner's session with its working directory in the checkout. Dead panes do not:
+runner's session with its working directory in the checkout (with
+`--reuse-idle-agents` the refusal is that line with `and cannot be reused: <reason>`
+after the checkout's path, and only for a pane that cannot be reused). Dead panes do not:
 after a stop that left only dead windows, the next run adds new windows to the
 same session. An agent that was interrupted may leave the checkout with
 uncommitted work, which the next run refuses until you have put it right, or on a
@@ -222,9 +227,11 @@ moves on, and stops on a blocker even when GitHub already shows the next phase.
 
 A run that stops (a blocker, a timeout, a `WAITING` result, Ctrl-C) keeps its
 agent windows and its task directories, and the next run refuses to start while a
-live agent pane of the earlier one is in the checkout. `--clean` lists that
-residue and, when told to, closes the part that is provably this runner's own. It
-is not `git clean`: it never touches the git checkout.
+live agent pane of the earlier one is in the checkout (unless it is started with
+`--reuse-idle-agents`, the last section). `--clean` lists that residue and, when
+told to, closes the part that is provably this runner's own: the agents start
+again with none of the context they had. It is not `git clean`: it never touches
+the git checkout.
 
 ```bash
 python3 scripts/pr_loop.py --clean                         # list, change nothing
@@ -301,11 +308,18 @@ listed (a pane started again with `respawn-pane` is not closed), and a pane that
 was dead must not have come alive; it is read again and must still be dead, idle,
 or busy with `--include-busy`. The last read is the one that is sent with
 `kill-pane`: it shows the pane's dead flag, copy mode, foreground command and
-process, and they must be the ones the decision to close it rested on. A pane
-that was started again (a new process), put in copy mode or given another
-foreground command in the meantime is `left open: it changed right before it was
-to be closed`, is not counted as closed, and still keeps the next run from
-starting. `can't find pane` and a server that is gone count as closed; a pane ID
+process, and they must be the ones the decision to close it rested on. For a pane
+judged idle the decision rested on its screen as well: the same read captures the
+screen again first, and it must be the same text, byte for byte, as the screen the
+pane was judged idle on (not merely a screen that still looks like a prompt: text
+typed at the prompt is a different screen). An agent that starts working keeps its
+process, its foreground command and its mode, so only the screen shows it; busy
+panes are closed only with `--include-busy`, and with that flag no screen is part
+of the decision (a busy pane is closed whatever it shows). A pane that was started
+again (a new process), put in copy mode, given another foreground command or, if it
+was idle, shows another screen in the meantime is `left open: it changed right
+before it was to be closed`, is not counted as closed, and still keeps the next run
+from starting. `can't find pane` and a server that is gone count as closed; a pane ID
 that another tmux server answers for is left open. It never closes the pane the
 command runs in (`$TMUX_PANE` on the same server) nor a pane whose process is
 above the command's own (read from `/proc`; where it cannot be read, only dead
@@ -369,10 +383,12 @@ progress only: the next run can still refuse for another reason, such as an
 
 `--clean` was verified on tmux 3.8 and on tmux 3.4. It closes a live pane only
 where it can read `/proc` (Linux); elsewhere it closes dead panes. The read that
-is sent with `kill-pane` and the `kill-pane` itself are two tmux commands (the
-runner never sends `if-shell`, which could make them one): what happens to the
-pane in the milliseconds between them is not covered, so a pane that is started
-again or put in copy mode in that gap is still closed. tmux 3.4
+is sent with `kill-pane` (for an idle pane, its capture of the screen and then its
+`display-message`) and the `kill-pane` itself are tmux commands, one after the
+other (the runner never sends `if-shell`, which could make them one): what happens
+to the pane in the milliseconds from the capture to the `kill-pane` is not covered,
+so a pane that is started again, put in copy mode or started working in that gap
+is still closed. tmux 3.4
 records a `$` in a directory differently from 3.8, so a checkout whose path holds
 one is not recognised there (its panes are listed as not the runner's), and it
 does not quote a newline in a directory name, so a name made to look like a row
@@ -380,3 +396,153 @@ of the listing is read as one (3.8 quotes it). The start command of a split of
 yours is told from the runner's by its text (`exec <absolute path>`), so a split
 you started with exactly that command is taken for the runner's, and is closed
 unless it is busy.
+
+## `--reuse-idle-agents`: use the idle agents an earlier run left
+
+`--clean` gets the next run going by closing what the stopped one left, and the
+agents then start again with none of the context they had. `--reuse-idle-agents`
+is the other way on: the run pastes its next task into the idle agent that is
+still there.
+
+```bash
+python3 scripts/pr_loop.py 371 372 --repo kjelly/pilot --reuse-idle-agents
+```
+
+It is off by default, and without it nothing in this section happens: a live
+agent pane in the checkout refuses the run, exactly as above, and no pane is
+adopted. It goes with a run: `--clean --reuse-idle-agents` is an error (status 2),
+and with `--dry-run` it has no effect (a dry run reads no tmux).
+
+### What is adopted, and on what conditions
+
+At startup, in the step where a run looks for the panes of an earlier run (before
+it reads the origin, takes the checkout to the tip or starts anything), every live
+pane that would refuse the run is looked at, and each of them must be reusable. A
+pane is reusable only when ALL of these hold:
+
+1. it is provably the runner's: the five conditions of `--clean` above, decided by
+   the same function (`runners_own`) that decides what `--clean` lists as the
+   runner's, so that the two cannot disagree;
+2. it was started with exactly `exec <absolute path>` of the agent this run starts
+   for that phase (`--draft-agent` for `<PR>-draft`, `--ready-agent` for
+   `<PR>-ready`, found on `PATH` the way the run itself would start it). `--clean`
+   accepts any absolute path; reuse does not: a pane started with another agent is
+   not adopted, however much the rest says the runner's;
+3. its PR is one of the PR numbers of this batch;
+4. it is the only live pane with that window name that passes 1 and 2: two windows
+   `7-draft` started with the agent are not reused, because it cannot be told which
+   one is the agent (a dead pane of that name does not count);
+5. it is not the pane the command itself runs in, and no process of it is above the
+   command (read from `/proc`; where that cannot be read, or the pane's process is
+   unknown, it cannot be told and the pane is refused);
+6. it is idle by the strict read of `--clean` (Dead, idle, busy above): its
+   foreground command is not a shell, it is not in copy mode, its screen shows the
+   input prompt with no numbered choice and no `to interrupt` anywhere in the last
+   16 non-blank lines, and two reads of the screen at least a second apart are the same. This
+   is not the runner's own wait for a prompt, which looks for `esc to interrupt`
+   only at the end of a line: a screen with the prompt and `Working (12s • esc to
+   interrupt) · 3 background tasks` is a prompt to that wait and `working` to this.
+
+Any other live pane in the checkout still refuses the run, before anything is
+written, with the line of the refusal above and the reason: a pane of a PR that is
+not in the batch, a busy agent, a shell, a window or a split you opened, a pane of
+another session. The refusal names the first pane that cannot be reused and says
+why, then points at `--clean`:
+
+```text
+pr-loop: agent pane %N (session <session>) is still running in <checkout> and cannot be reused: <reason>; inspect and close it before starting the runner again (python3 scripts/pr_loop.py --clean lists what an earlier run left)
+```
+
+The reasons are `it is not provably the runner's`, `it was started with <path>, not
+with <path>, the <phase> agent of this run`, `the <phase> agent of this run cannot
+be found, so it cannot be told whether the pane runs it`, `PR #N is not in this
+batch`, `N live panes (...) are named <window> and started with that agent, and it
+cannot be told which one is the agent`, `the command runs in this pane` or `the
+command runs below this pane's process`, and `it is busy (<reason>)` with the reason `--clean` gives for a
+busy pane (`working`, `asking`, `copy-mode`, `the screen is still changing`,
+`unknown: ...`). Nothing is sent to any pane at this step: tmux is asked for the
+listing and for the screens, and nothing else.
+
+### At dispatch
+
+The reserved panes are not used until the run reaches their PR and phase, in the
+order of the batch: a pane left for a PR late in the list does not refuse an
+earlier one. When the run needs the agent of a role (`<PR>-<phase>`) and no agent
+of this run has that role, it adopts the reserved pane of that window, after the
+checkout has been verified as before every dispatch:
+
+- the panes are listed again, and the pane must still be that pane on the same tmux
+  server (its ID alone is not enough: a server that exited and started again may
+  give the same ID to another pane), with the same session, window, start
+  directory, start command and process, and still pass 1 to 4 above. If it is gone
+  or dead by now, the run starts a new agent for the role, as it always did (a
+  dead pane stays where it is). If it is alive and changed, or no longer reusable,
+  the run stops with nothing sent to it;
+- it prints `PR #N <phase> agent: %<id> in window <PR>-<phase> of tmux session
+  <session> (adopted from an earlier run)` in place of the line of a started agent,
+  and sets `remain-on-exit` on the pane again, as for a started one;
+- it waits for the prompt as for any agent and reads GitHub again, as before every
+  dispatch, and then, before anything is written for the task, it lists the pane
+  again and reads it by the strict read (6 above) once more: a pane that was idle
+  at startup and is working now stops the run, with no task directory left behind;
+- every dispatch writes a new task directory with a new nonce (`Checkout.verify()`
+  has run first), so that the `result.json` of the earlier dispatch cannot answer
+  this one;
+- the paste itself is gated by the read that comes with it (the same one a started
+  agent gets before its task, which for an agent the run started captures no
+  screen): for the first task of an adopted agent that read must show the dead flag,
+  copy mode, foreground command and process the idle decision rested on, and the
+  same screen, byte for byte (it captures the screen first and then reads the
+  fields), or nothing is loaded or pasted and the run stops. A pane that was put in
+  copy mode, started again with `respawn-pane`, given another foreground command or
+  started working (its process and foreground command do not change when it does;
+  its screen does) between the decision and the paste gets nothing. This gate comes
+  after the task directory is written, so a pane that fails it leaves that task
+  directory behind (new nonce, no agent has seen it; `--clean --remove-task-dirs`
+  removes it); the proof before it is what leaves nothing behind.
+
+The later dispatches to that agent in the run (the PR going back to the same
+phase) use the ordinary path. An adopted agent that was used goes to the end of its
+PR or to its replacement like one the run started, and is closed like one: with
+`kill-pane` on its ID, after the same check of the server, the pane only, so a
+split you made in its window survives.
+
+### What stays open
+
+A reserved pane the run never asks for (its PR merged before it reached that role,
+its role is never needed, or the run stops before its PR) is never closed by the
+run. It stays open, and the next run without the flag refuses because of it, until
+`--clean --yes` closes it or a run with the flag adopts it.
+
+### Limits
+
+- What an adopted agent keeps cannot be read from a pane, and is not covered: its
+  conversation (which may be of an older HEAD of the PR: the Draft and Ready skills
+  read GitHub again on every start, but the model keeps what it concluded), its
+  mode (plan, accept edits), its model, its background tasks, and text you typed in
+  its input without sending it (the strict read takes any text after the prompt
+  for a placeholder).
+- An adopted agent keeps the environment of the process an earlier run started,
+  `SSH_AUTH_SOCK` included: the runner passes its own values only to a window it
+  starts (above), so an agent started with an agent socket that is gone still has
+  that old path. Close it with `--clean` instead when that matters.
+- The read that comes with the paste (a capture of the screen and a
+  `display-message`) and the paste are tmux commands, one after the other (the
+  runner never sends `if-shell`, which could make them one): what happens to the
+  pane in the milliseconds from the capture to the paste is not covered.
+- The first paste into an agent the run itself started (not adopted) waits for the
+  prompt with the lenient read and is not gated on a screen; neither is the `Enter`
+  that follows any paste.
+- The screens are told by their text, as for `--clean`; the tests use synthetic
+  screens and no real `claude` or `codex` screen. An agent that shows no
+  `to interrupt` and prints nothing for a second while it works would be read as
+  idle.
+- A pane that you started by hand with exactly `exec <agent path>` in a window
+  named `<PR>-<phase>` in the checkout cannot be told from the runner's (as for
+  `--clean`), and is adopted when it is idle.
+- Panes of PRs that are not in the batch still refuse the run (it does not know
+  what they were doing), and so does any pane that is not provably the runner's.
+- `--reuse-idle-agents` was verified on tmux 3.8 only. tmux 3.4 shows a `$` in the
+  agent's path differently in a pane's start command (as captured for `--clean`),
+  so on 3.4 a pane started with such a path would not match the path of this run
+  and would be refused, not adopted.

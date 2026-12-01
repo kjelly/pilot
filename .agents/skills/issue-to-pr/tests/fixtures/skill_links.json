@@ -1,0 +1,83 @@
+{
+ "_source": "`git ls-tree -r -z f9479024a0f65808d24760a388844c8c3fc879cb -- .claude/skills` and `git cat-file blob <oid>` of kjelly/pilot: every .claude/skills/* entry of that commit (git mode, blob id, the blob's bytes, which are the link target, without a trailing newline). Nothing is edited.",
+ "links": [
+  {
+   "path": ".claude/skills/delivery-test",
+   "mode": "120000",
+   "oid": "a37fd42f5c795070eefcdf008e44b4907f73352e",
+   "target": "../../.agents/skills/delivery-test"
+  },
+  {
+   "path": ".claude/skills/freeipa-roster-authoring",
+   "mode": "120000",
+   "oid": "dae91c23474333a6bce2b1609619c6548e78c035",
+   "target": "../../.agents/skills/freeipa-roster-authoring"
+  },
+  {
+   "path": ".claude/skills/issue-batch-planner",
+   "mode": "120000",
+   "oid": "bdd05d35998e6dddb0abed4ae4b2e39f9e5ee434",
+   "target": "../../.agents/skills/issue-batch-planner"
+  },
+  {
+   "path": ".claude/skills/issue-filing",
+   "mode": "120000",
+   "oid": "811ac71e05f108b265dbabc19fb8edc0cd36eb52",
+   "target": "../../.agents/skills/issue-filing"
+  },
+  {
+   "path": ".claude/skills/issue-to-pr",
+   "mode": "120000",
+   "oid": "c7a6211e86ba4bd9c27c2bc647f798ce2d644ae8",
+   "target": "../../.agents/skills/issue-to-pr"
+  },
+  {
+   "path": ".claude/skills/minimal-poc-revalidation",
+   "mode": "120000",
+   "oid": "c0c376e9edd045a71af4a23c4d975e73171a45ad",
+   "target": "../../.agents/skills/minimal-poc-revalidation"
+  },
+  {
+   "path": ".claude/skills/minimal-poc-update",
+   "mode": "120000",
+   "oid": "85d1e4438e09cc85b04d39c8c07bff63c35b122e",
+   "target": "../../.agents/skills/minimal-poc-update"
+  },
+  {
+   "path": ".claude/skills/pilot-code-review",
+   "mode": "120000",
+   "oid": "a3fa335396739edcd02642e7e79988a14e6f8e1d",
+   "target": "../../.agents/skills/pilot-code-review"
+  },
+  {
+   "path": ".claude/skills/pilot-trec-verification",
+   "mode": "120000",
+   "oid": "26cd62318a270d42eac45845b69bc7c77a48e5c3",
+   "target": "../../.agents/skills/pilot-trec-verification"
+  },
+  {
+   "path": ".claude/skills/pr-ready",
+   "mode": "120000",
+   "oid": "b6e259aa452692e53f2a3d892e04c464216e7b08",
+   "target": "../../.agents/skills/pr-ready"
+  },
+  {
+   "path": ".claude/skills/pr-review-merge",
+   "mode": "120000",
+   "oid": "66ab18cdd182f20613bcbf738464682a5ab45a53",
+   "target": "../../.agents/skills/pr-review-merge"
+  },
+  {
+   "path": ".claude/skills/spec-driven-feature-workflow",
+   "mode": "120000",
+   "oid": "95a12fd882a23448578f974788d49c882b284b1c",
+   "target": "../../.agents/skills/spec-driven-feature-workflow"
+  },
+  {
+   "path": ".claude/skills/vm-target-spec-testing",
+   "mode": "120000",
+   "oid": "cfd65f312ec8f562e6c040514dc01d9338baf4a2",
+   "target": "../../.agents/skills/vm-target-spec-testing"
+  }
+ ]
+}

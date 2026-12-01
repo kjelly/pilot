@@ -249,12 +249,16 @@ class TargetReuseRemoteTests(unittest.TestCase):
         self.assertIn("tested candidate is not an ancestor of HEAD", self.reasons(gh, e))
 
     def test_candidate_on_base_waits(self):
-        # merge_base == R: the candidate is on main. merge_base == B: main never advanced past it.
-        for merge_base in (R, B):
+        # merge_base == R: the candidate is on main. merge_base == B: main never advanced past it, so the candidate
+        # already contains the base: that topology is judged by its own rule since kjelly/pilot#348 B (every later
+        # change an audited non-execution edit), and HEAD's import of OTHER (an internal/ file, no audit) is refused by it.
+        for merge_base, reason in ((R, "target reuse requires a candidate branch and an advanced base: the candidate is on the base"),
+                                   (B, "the candidate already contains the base; every later change must be an audited "
+                                       "non-execution edit: " + OTHER)):
             with self.subTest(merge_base=merge_base[:7]):
                 gh, e, _ = self.fixture()
                 gh.compares[(R, B)] = {"ancestor": merge_base == R, "merge_base": merge_base, "files": [OTHER]}
-                self.assertIn("target reuse requires a candidate branch and an advanced base", self.reasons(gh, e))
+                self.assertIn(reason, self.reasons(gh, e))
 
     def test_missing_live_base_name_waits(self):
         gh, e, _ = self.fixture()
@@ -429,6 +433,210 @@ class NonExecutionReuseRemoteTests(unittest.TestCase):
         r = evaluate(REPO, 42, e, client=gh)
         self.assertEqual("WAITING", r["decision"], r)
         self.assertIn("always needs a new run (rerun_paths): " + OTHER, " ".join(r["reasons"]))
+
+
+# --- kjelly/pilot#348 B: a candidate that already contains the base, and a reuse that survives the train's import ----
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import review_gate
+
+NEXT_ART = "qa/runs/2026/run.md"
+GIT_MANIFEST = {"schema_version": 1, "evidence_only_paths": ["qa/evidence/**"],
+                "non_execution_paths": [".agents/**", "docs/**/*.md", "**/*_test.go"],
+                "non_execution_exclude": ["docs/verification/**"],
+                "required_evidence": [{"id": "e2e-run", "source": "CONTRIBUTING.md#verification", "kind": "target-run",
+                                       "artifact_glob": "qa/runs/**/*.md", "required_paths": ["playbooks/**"],
+                                       "rerun_paths": ["internal/**", "**/*.go"]}]}
+EDIT = {"pkg/a_test.go": "package pkg // re-anchored\n"}
+EDIT_WHY = "Test-only edit: the pilot binary is built without _test.go and no target input reads it."
+CONTAINS = ("the candidate already contains the base; every later change must be an audited non-execution edit")
+
+
+class GitClient:
+    """The GitHub reads `RemoteContext` and `check_target_validation` make, answered by a real repository."""
+
+    def __init__(self, path):
+        self.path = str(path)
+
+    def git(self, *args):
+        p = subprocess.run(["git", "-C", self.path, *args], capture_output=True, text=True)
+        return p.returncode, p.stdout.strip()
+
+    def out(self, *args):
+        rc, text = self.git(*args)
+        assert rc == 0, args
+        return text
+
+    def branch_head(self, repo, name):
+        return self.out("rev-parse", "refs/heads/" + name)
+
+    def merge_base(self, repo, a, b):
+        return self.out("merge-base", a, b)
+
+    def compare(self, repo, base, head):
+        mb = self.merge_base(repo, base, head)
+        files = [f for f in self.out("diff", "--name-only", "--no-renames", mb, head).split("\n") if f]
+        return {"files": files, "merge_base": mb, "ancestor": mb == base, "status": "ahead"}
+
+    def tree_entries(self, repo, revision):
+        entries = {}
+        for line in self.out("ls-tree", "-r", "--full-tree", revision).split("\n"):
+            if line:
+                meta, path = line.split("\t", 1)
+                mode, _, oid = meta.split()
+                entries[path] = (mode, oid)
+        return entries
+
+    def file_at(self, repo, path, ref):
+        rc, text = self.git("show", f"{ref}:{path}")
+        return text.encode() if rc == 0 else None
+
+    def commit_tree(self, repo, revision):
+        return self.out("rev-parse", revision + "^{tree}")
+
+
+class RealGitRemoteTests(unittest.TestCase):
+    """`check_target_validation` (the merge gate's and pr-ready's verifier) on real topologies."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        self.env = env
+        self.client = GitClient(self.path)
+        self.git("init", "-q", "-b", "main")
+        self.commit({".github/pr-evidence.json": json.dumps(GIT_MANIFEST)}, "manifest")
+        self.root = self.rev("HEAD")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.path), *args], check=True, capture_output=True, text=True, env=self.env)
+
+    def rev(self, name):
+        return self.client.out("rev-parse", name)
+
+    def commit(self, files, message):
+        for name, text in files.items():
+            target = self.path / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            if isinstance(text, tuple):                       # ("link", target)
+                os.symlink(text[1], target)
+            else:
+                target.write_text(text)
+            self.git("add", name)
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.rev("HEAD")
+
+    def contained(self, post=None, *, fork=None, base_files=None):
+        """main reaches B, the PR integrates it, the run is taken on the merge (the candidate contains B); `post` is
+        committed after the run, then the evidence-only record."""
+        self.git("checkout", "-q", "-B", "main", self.root)
+        self.fork = self.commit({"src/dependency.go": "package dependency\n", "pkg/a_test.go": "package pkg\n",
+                                 "docs/runbooks/x.md": "v1\n", **(fork or {})}, "fork")
+        self.git("checkout", "-q", "-B", "fix", self.fork)
+        self.commit({"src/app.go": "package app\n"}, "pr work")
+        self.git("checkout", "-q", "main")
+        self.base = self.commit(base_files or {"docs/runbooks/main1.md": "1\n"}, "advance main")
+        self.git("checkout", "-q", "fix")
+        self.git("merge", "-q", "main", "-m", "integrate main")
+        self.candidate = self.rev("HEAD")
+        if post:
+            self.commit(post, "after the run")
+        self.commit({NEXT_ART: "Tested " + self.candidate + "\n"}, "evidence")
+
+    def reuse(self, *audited, reason=EDIT_WHY, **kw):
+        return dict({"head_sha": self.rev("HEAD"), "base_sha": self.base,
+                     "reviewer_confirmed": True, "execution_paths": ["src/app.go", "src/dependency.go"],
+                     "non_execution_changes": [{"path": p, "reason": reason} for p in audited],
+                     "dependency_review": "Reviewed every execution input and its dependencies; the later edits are test files outside the target invocation."}, **kw)
+
+    def check(self, reuse, *, head=None, base=None):
+        evidence = {"target_validation": {"decision": "required", "tested_revision": self.candidate, "artifact": NEXT_ART,
+                                         "reason": "Native target chain passed on the candidate; its execution content was independently reviewed.",
+                                         "target_reuse": reuse}}
+        return review_gate.check_target_validation(self.client, REPO, head or self.rev("HEAD"), base or self.rev("main"),
+                                                    evidence, base_name="main", integrated_base=True)
+
+    def train(self, files):
+        """main moves on after the review and the train merges it into the PR branch."""
+        self.git("checkout", "-q", "main")
+        self.later = self.commit(files, "main moves on")
+        self.git("checkout", "-q", "fix")
+        self.git("merge", "-q", "main", "-m", "train: integrate main")
+
+    def assertGap(self, gaps, reason):
+        self.assertTrue(gaps, "accepted, expected: " + reason)
+        self.assertIn(reason, " ".join(gaps))
+
+    # a candidate that already contains the base
+    def test_an_audited_test_edit_after_a_candidate_that_contains_the_base_merges(self):
+        self.contained(EDIT)
+        gaps, report = self.check(self.reuse("pkg/a_test.go"))
+        self.assertEqual([], gaps)
+        accepted = report["delta_accepted"][-1]
+        self.assertEqual(("reviewed-non-execution-edit", self.base), (accepted["method"], accepted["base"]))
+
+    def test_refusals_carry_their_own_reason_remotely_too(self):
+        cases = (
+            ("no audit", {"pkg/a_test.go": "package pkg // edited\n"}, [], CONTAINS + ": pkg/a_test.go"),
+            ("a Makefile", {"Makefile": "all:\n"}, ["Makefile"], CONTAINS + ": Makefile is not a declared non-execution path"),
+            ("a spec", {"docs/verification/y.md": "x\n"}, ["docs/verification/y.md"],
+             CONTAINS + ": docs/verification/y.md is not a declared non-execution path"),
+            ("a symlink", {"pkg/link_test.go": ("link", "../src/app.go")}, ["pkg/link_test.go"],
+             "non-execution audit cannot exempt a symlink or submodule: pkg/link_test.go"),
+            ("a scoped blob", {"src/dependency.go": "package dependency // edited\n"}, [],
+             "execution input changed, missing or not a regular file: src/dependency.go"))
+        for name, post, audited, reason in cases:
+            with self.subTest(name):
+                self.contained(post)
+                gaps, _ = self.check(self.reuse(*audited))
+                self.assertGap(gaps, reason)
+
+    # the train's integration
+    def test_a_reuse_survives_a_pure_non_execution_train_import_and_the_train_predicts_it(self):
+        self.contained(EDIT)
+        reuse = self.reuse("pkg/a_test.go")
+        before = self.rev("HEAD")
+        self.train({".agents/skills/x/SKILL.md": "rule\n", "docs/runbooks/later.md": "steps\n"})
+        base_import = self.client.compare(REPO, self.merge_base_before(before), self.later)["files"]
+        gaps, report = self.check(reuse)
+        self.assertEqual([], gaps)
+        accepted = report["delta_accepted"][-1]
+        self.assertEqual((before, "reviewed-non-execution-edit"), (accepted["chained_from"], accepted["method"]))
+        # What the train predicts before integrating is what the gate decides after it: no Draft.
+        manifest = GIT_MANIFEST
+        tv = {"decision": "required", "target_reuse": reuse}
+        self.assertEqual({"files": [], "rerun": []}, review_gate.train_import_invalidates_record(manifest, tv, base_import))
+
+    def merge_base_before(self, head):
+        return self.client.merge_base(REPO, head, self.later)
+
+    def test_a_runtime_train_import_is_refused_and_the_train_predicts_that_too(self):
+        self.contained(EDIT)
+        reuse = self.reuse("pkg/a_test.go")
+        before = self.rev("HEAD")
+        self.train({"src/later.go": "package later\n", "docs/runbooks/later.md": "steps\n"})
+        base_import = self.client.compare(REPO, self.merge_base_before(before), self.later)["files"]
+        gaps, _ = self.check(reuse)
+        self.assertGap(gaps, "base import is not a declared non-execution path: src/later.go")
+        tv = {"decision": "required", "target_reuse": reuse}
+        self.assertEqual({"files": ["src/later.go"], "rerun": ["src/later.go"]},
+                         review_gate.train_import_invalidates_record(GIT_MANIFEST, tv, base_import))
+
+    def test_a_reviewed_head_that_is_not_an_ancestor_is_refused_remotely(self):
+        self.contained(EDIT)
+        self.git("checkout", "-q", "-b", "elsewhere", self.fork)
+        other = self.commit({"pkg/other_test.go": "package pkg\n"}, "elsewhere")
+        self.git("checkout", "-q", "fix")
+        gaps, _ = self.check(self.reuse("pkg/a_test.go", head_sha=other))
+        self.assertGap(gaps, "is not an ancestor of this HEAD")
 
 
 if __name__ == "__main__":

@@ -76,6 +76,7 @@ class FakeGitHub:
         self.listing_stale = {}  # number -> issues-listing reads that still leave the PR out
         self.pull_ref = {}     # number -> commit refs/pull/<n>/head shows (GitHub lags the branch)
         self.manifest = None   # text of .github/pr-evidence.json at every revision, or None (absent)
+        self.serve_files = False   # True: file_at answers every other path from `origin` too (a target record's artifact)
         self.rules = []
         # The Ready signal (the shared ready_signal_world model) of the PRs a test signs: number -> World. The
         # train never reads it; the fake answers the reads anyway so that a train that did read it is seen in `calls`.
@@ -155,7 +156,16 @@ class FakeGitHub:
         self.outage('file_at')
         if path == '.github/pr-evidence.json' and self.manifest is not None:
             return self.manifest.encode()
+        if self.serve_files:
+            done = subprocess.run(['git', '-C', str(self.origin), 'cat-file', 'blob', f'{ref}:{path}'], capture_output=True)
+            return done.stdout if done.returncode == 0 else None   # a regular file, as the contents API answers
         return None  # no .github/pr-evidence.json (the default): no target record is required
+
+    def blob(self, repo, oid):
+        """A Git blob by its id (the git blobs API); a symlink's blob is its target. None: GitHub does not have it."""
+        self.outage('blob')
+        done = subprocess.run(['git', '-C', str(self.origin), 'cat-file', 'blob', oid], capture_output=True)
+        return done.stdout if done.returncode == 0 else None
 
     def commit_tree(self, repo, revision):
         self.outage('commit_tree')
@@ -648,6 +658,40 @@ class DeliveryTests(TrainHarness):
         """Nothing was written to the PR after the enqueue's label and comment."""
         return self.gh.writes[2:] == [] and len(self.gh.comments) == 1
 
+    # kjelly/pilot#373: a PR whose target record the train must keep while main brings skills (and their symlinks) in
+    RECORD = 'docs/evidence/feature/run.md'
+    SKILL_MANIFEST = json.dumps({
+        'schema_version': 1, 'evidence_only_paths': ['docs/evidence/**'],
+        'non_execution_paths': ['.agents/**', '.claude/skills/**'],
+        'required_evidence': [{'id': 'actual-run', 'kind': 'target-run', 'source': 'AGENTS.md section 1.4',
+                               'artifact_glob': 'docs/evidence/**/*.md', 'required_paths': ['playbooks/**']}]})
+
+    def pr_with_a_target_record(self, manifest=None):
+        """The PR touches a playbook and carries the actual-run record (an evidence-only commit on the tested one), so
+        the record is what the train has to keep when main brings files in. Returns the evidence for `queue`."""
+        self.write('playbooks/x.yml', '- hosts: all\n')
+        tested = self.commit('touch a playbook', push='feature')
+        self.write(self.RECORD, f'Tested {tested}\n')
+        self.reviewed = self.commit('evidence record', push='feature')
+        self.gh.manifest = manifest or self.SKILL_MANIFEST
+        self.gh.serve_files = True
+        return {'target_validation': {'decision': 'required', 'tested_revision': tested, 'artifact': self.RECORD,
+                                      'reason': 'Native target chain passed on the candidate; the record is committed.'}}
+
+    def advance_main_with_a_skill(self, name='x', target=None):
+        """Main gains a skill and its `.claude/skills/<name>` symlink in one commit (the shape of every new skill)."""
+        current = git(self.dev, 'branch', '--show-current')
+        git(self.dev, 'fetch', '-q', 'origin')
+        git(self.dev, 'switch', '-q', '--detach', 'origin/main')
+        self.write(f'.agents/skills/{name}/SKILL.md', f'{name}\n')
+        link = self.dev / '.claude' / 'skills' / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target or f'../../.agents/skills/{name}', link)
+        git(self.dev, 'add', f'.claude/skills/{name}')
+        sha = self.commit(f'a skill and its link: {name}', push='main')
+        git(self.dev, 'switch', '-q', current)
+        return sha
+
 
 class BindingTests(DeliveryTests):
     """The train acts only on a HEAD the gate decided on or the train built (kjelly/pilot#307)."""
@@ -1106,6 +1150,65 @@ class OutageTests(DeliveryTests):
         self.gh.manifest = '{not json'
         with self.assertRaises(GitHubError):
             review_gate.review_covers(self.gh, REPO, self.reviewed, later, live, 'main')
+
+
+class SymlinkImportTests(DeliveryTests):
+    """kjelly/pilot#373: a skill and its `.claude/skills/<name>` symlink come in with main. The base manifest declares
+    `.claude/skills/**`, and the train keeps the PR's target record when the link points into declared paths; a link
+    that points at a playbook still sends it to Draft; GitHub failing to serve the link's blob makes it wait."""
+
+    assertStaysEnqueued = OutageTests.assertStaysEnqueued
+
+    def test_a_skill_and_its_symlink_brought_in_by_main_keep_the_target_record(self):
+        evidence = self.pr_with_a_target_record()
+        self.queue(**evidence)
+        self.advance_main_with_a_skill()
+        out = self.train().run()
+        self.assertEqual(['MERGED'], [r['outcome'] for r in out['results']], out)
+        self.assertEqual([], [w for w in self.gh.writes if w[0] == 'draft'])
+        self.assertIn('blob', self.gh.calls, 'the link was read, not assumed')
+        merged = git(self.origin, 'rev-parse', 'refs/heads/feature')
+        self.assertEqual('120000', git(self.origin, 'ls-tree', merged, '.claude/skills/x').split()[0])
+
+    def test_a_link_that_points_at_a_playbook_still_sends_the_pr_to_draft(self):
+        evidence = self.pr_with_a_target_record()
+        self.queue(**evidence)
+        self.advance_main_with_a_skill('evil', target='../../playbooks/x.yml')
+        out = self.train().run()
+        self.assertEqual(['DRAFTED'], [r['outcome'] for r in out['results']], out)
+        self.assertIn('target record no longer covers HEAD', self.gh.comments[-1][1])
+        self.assertIn('symlink target resolves outside non_execution_paths: .claude/skills/evil -> playbooks/x.yml',
+                      self.gh.comments[-1][1])
+        self.assertEqual([], [w for w in self.gh.writes if w[0] == 'merge'])
+
+    def test_until_the_glob_is_declared_the_same_import_still_drafts(self):
+        """The manifest is the base's: a change that declares `.claude/skills/**` takes effect once it is merged."""
+        manifest = json.loads(self.SKILL_MANIFEST)
+        manifest['non_execution_paths'] = ['.agents/**']
+        self.queue(**self.pr_with_a_target_record(json.dumps(manifest)))
+        self.advance_main_with_a_skill()
+        out = self.train().run()
+        self.assertEqual(['DRAFTED'], [r['outcome'] for r in out['results']], out)
+        self.assertIn('base import is not a declared non-execution path: .claude/skills/x', self.gh.comments[-1][1])
+
+    def test_a_blob_github_cannot_serve_waits_and_the_next_run_merges(self):
+        """The tree names the link's blob, so an outage or a blob GitHub lacks says nothing about the PR."""
+        for name, failure in (('an outage', GitHubError('gh api blob failed (1): HTTP 502')), ('a missing blob', None)):
+            with self.subTest(name):
+                self.setUp()
+                self.queue(**self.pr_with_a_target_record())
+                self.advance_main_with_a_skill()
+                if failure is None:
+                    self.gh.blob = lambda repo, oid: None
+                else:
+                    self.gh.failing['blob'] = failure
+                out = self.train().run()
+                self.assertStaysEnqueued(out, why='cannot check the target record right now')
+                self.assertEqual(0, merge_train.load_entry(REPO, 42)['errors'])
+                self.gh.failing.clear()
+                self.gh.__dict__.pop('blob', None)
+                out = self.train().run()
+                self.assertEqual(['MERGED'], [r['outcome'] for r in out['results']], out)
 
 
 class HeadOfLineTests(DeliveryTests):

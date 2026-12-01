@@ -1,0 +1,24 @@
+{
+    "_meta": {
+        "$REDACTED$vars": {
+            "ipa-1": {
+                "ansible_$REDACTED$": "192.0.2.10",
+                "ansible_user": "root",
+                "freeipa_roster_file": ".vault/ipa-identity.yaml",
+                "structural_word": "$REDACTED$"
+            }
+        },
+        "profile": "inventory_legacy"
+    },
+    "all": {
+        "children": [
+            "ungrouped",
+            "freeipa-server"
+        ]
+    },
+    "freeipa-server": {
+        "$REDACTED$s": [
+            "ipa-1"
+        ]
+    }
+}
