@@ -10,7 +10,7 @@
 > 延遲錯峰，repository 寫入以有界 lock 等待完成；v1.5 補完 v1.4 遺漏的
 > traceability exemption bookkeeping；v1.6〔vm-target 實跑證據見 `docs/evidence/restic-maintenance/LATEST.md`，該檔不存在代表尚未實跑〕
 > 改為 client 預設不安裝排程、client 腳本不再執行 forget/prune，保留與修剪改由 `restic-maintenance`
-> 負責，並一併修正 #360（env 檔單引號）與 #399（rescue 無條件停 timer），見 §8 與
+> 負責，並一併處理 #399（rescue 無條件停 timer；#360 的 env 檔引號已由 #392 併入 main），見 §8 與
 > `docs/verification/restic-maintenance.md`。）
 > 對齊規範：pilot 通用 config-only 服務規範；備份目的地預設指向本專案自建的
 > `docs/verification/seaweedfs-s3.md`（SeaweedFS S3 gateway），亦可透過變數

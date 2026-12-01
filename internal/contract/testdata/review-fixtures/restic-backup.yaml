@@ -13,7 +13,7 @@ playbooks:
 regressionTests:
   - internal/spec/restic_backup_regression_test.go
   - internal/spec/restic_retention_scope_test.go
-  - internal/spec/restic_env_quoting_test.go
+  - internal/spec/restic_env_quoting_regression_test.go
   - internal/spec/restic_apply_rescue_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies:

@@ -444,11 +444,14 @@
         # 0600 + no_log so neither the rendered content nor a diff ever hits
         # Ansible's output/logs.
         #
-        # Every value goes through `quote` (issue #360): root sources this file
-        # with a shell (`. /etc/pilot/restic-env`), so a secret holding a quote,
-        # `$`, a backtick or a backslash would otherwise break the file or run
-        # a command as root. `quote` writes a shell-safe literal that sh, dash
-        # and bash all read back byte for byte.
+        # The file is shell: the backup script, Steps 10/10a and spec rows
+        # C4-C6 `.` it. Every value therefore goes through `quote`
+        # (shlex.quote, POSIX single quotes with ' written as '"'"'), so the
+        # shell reads back exactly the configured bytes. Wrapping the raw
+        # value in '...' let a single quote in a password end the string: a
+        # syntax error at best, and with a crafted value a command run by the
+        # root shell that sources the file (#360). no_log and 0600 do not help
+        # with that.
         - name: "Step 4: Render restic env file (spec C2, C3)"
           tags: [C2, C3]
           ansible.builtin.copy:

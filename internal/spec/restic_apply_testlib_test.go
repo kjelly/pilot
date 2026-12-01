@@ -568,6 +568,28 @@ func (h *resticHarness) sourceEnv(rel string, names ...string) map[string]string
 	return h.sourceEnvWith("sh", rel, names...)
 }
 
+// sourceEnvWith is sourceEnv for a chosen shell.
+func (h *resticHarness) sourceEnvWith(shell, rel string, names ...string) map[string]string {
+	h.t.Helper()
+	var script strings.Builder
+	script.WriteString(". " + h.p(rel) + "\n")
+	for _, n := range names {
+		script.WriteString(`printf '%s\0' "$` + n + `"` + "\n")
+	}
+	out, err := exec.Command("env", "-i", "PATH=/usr/bin:/bin", shell, "-c", script.String()).Output()
+	if err != nil {
+		h.t.Fatalf("%s: sourcing %s failed: %v\n%s", shell, rel, err, out)
+	}
+	parts := strings.Split(string(out), "\x00")
+	got := map[string]string{}
+	for i, n := range names {
+		if i < len(parts) {
+			got[n] = parts[i]
+		}
+	}
+	return got
+}
+
 // requireRestic returns the path of the real restic binary. Where it is missing
 // the test is skipped, except under CI (GitHub Actions sets CI): there the
 // workflow installs restic, so a missing binary is a broken job, and a silent
