@@ -108,7 +108,7 @@ class PRLoopTests(unittest.TestCase):
                 closed.append(self.identity)
 
         args = SimpleNamespace(pr=[7, 8], dry_run=False, checkout=None, phase_timeout=10, startup_timeout=1,
-                               max_actions=5, poll_interval=0.01, ready_agent="codex", draft_agent="claude",
+                               max_actions=5, poll_interval=0.01, ready_agent="codex", draft_agent="claude", auto_draft=True,
                                ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}")
         with tempfile.TemporaryDirectory() as tmp, patch.object(pr_loop, "observe", side_effect=view), \
              patch.object(pr_loop, "Agent", Agent), patch.object(pr_loop, "Checkout", Checkout), \
@@ -524,6 +524,47 @@ class CheckResultTests(unittest.TestCase):
         with self.assertRaisesRegex(pr_loop.Stop, "DRAFT-BLOCKED"):
             pr_loop.check_result(self.path, task, HEAD)
 
+    def test_a_waiting_result_with_draft_evidence_is_a_pending_draft_and_still_a_stop(self):
+        task = self.task("ready")
+        self.write(task, outcome="WAITING", wait_kind="person", draft_evidence="/tmp/state/review.json")
+        with self.assertRaises(pr_loop.DraftPending) as caught:
+            pr_loop.check_result(self.path, task, HEAD)
+        self.assertEqual("/tmp/state/review.json", caught.exception.evidence)
+        self.assertEqual(HEAD, caught.exception.head)
+        self.assertIsInstance(caught.exception, pr_loop.Stop, "a caller that does not handle it stops as it always did")
+        self.assertEqual(f"PR #7 WAITING (person) at {HEAD[:12]}: fix failed", str(caught.exception))
+        # Control: the same result without the evidence is a plain Stop, not a pending Draft.
+        self.write(task, outcome="WAITING", wait_kind="person")
+        with self.assertRaises(pr_loop.Stop) as plain:
+            pr_loop.check_result(self.path, task, HEAD)
+        self.assertNotIsInstance(plain.exception, pr_loop.DraftPending)
+
+    def test_draft_evidence_that_cannot_be_what_the_skill_writes_is_an_invalid_result(self):
+        for name, phase, fields in (
+                ("a relative path", "ready", dict(outcome="WAITING", draft_evidence="state/review.json")),
+                ("an empty path", "ready", dict(outcome="WAITING", draft_evidence="")),
+                ("not a string", "ready", dict(outcome="WAITING", draft_evidence=["/tmp/review.json"])),
+                ("a path with a newline", "ready", dict(outcome="WAITING", draft_evidence="/tmp/a\nb")),
+                ("a path of 1025 characters", "ready", dict(outcome="WAITING", draft_evidence="/" + "x" * 1024)),
+                ("another outcome", "ready", dict(outcome="ERROR", draft_evidence="/tmp/review.json")),
+                ("a success", "ready", dict(outcome="DRAFT", draft_evidence="/tmp/review.json")),
+                ("the draft phase", "draft", dict(outcome="DRAFT-BLOCKED", draft_evidence="/tmp/review.json"))):
+            with self.subTest(name):
+                task = self.task(phase)
+                self.write(task, **fields)
+                with self.assertRaisesRegex(pr_loop.Stop, "invalid skill result"):
+                    pr_loop.check_result(self.path, task, HEAD)
+        # Control: the longest path the writer accepts is read.
+        task = self.task("ready")
+        self.write(task, outcome="WAITING", draft_evidence="/" + "x" * 1023)
+        with self.assertRaises(pr_loop.DraftPending):
+            pr_loop.check_result(self.path, task, HEAD)
+
+    def test_draft_evidence_of_an_old_head_is_ignored(self):
+        task = self.task("ready")
+        self.write(task, outcome="WAITING", head_sha=NEW, draft_evidence="/tmp/review.json")
+        self.assertIsNone(pr_loop.check_result(self.path, task, HEAD))
+
     def test_a_success_result_at_the_current_head_does_not_stop(self):
         for phase, outcome in (("draft", "READY"), ("ready", "DRAFT"), ("ready", "ENQUEUED"), ("ready", "MERGED")):
             with self.subTest(phase=phase, outcome=outcome):
@@ -542,8 +583,9 @@ class World:
 
     DETAIL = "synthetic detail"
 
-    def __init__(self, items=(), phase="merged"):
+    def __init__(self, items=(), phase="merged", conflict=False):
         self.items, self.phase, self.reads = list(items), phase, 0
+        self.conflict = conflict  # a Ready PR that GitHub reports as conflicting with its base (flip it between reads)
 
     def observe(self, _repo, number, _account=None):
         self.reads += 1
@@ -556,6 +598,8 @@ class World:
         phase, head, *url = item if isinstance(item, tuple) else (item, HEAD)
         view = pr_view_json("ready" if phase == "unverified" else phase, number=number, head=head,
                             url=url[0] if url else f"https://github.com/acme/demo/pull/{number}")
+        if self.conflict and phase in ("ready", "unverified"):
+            view.update(mergeable="CONFLICTING", mergeStateStatus="DIRTY")
         return view, phase, self.DETAIL if phase == "unverified" else ""
 
 
@@ -626,6 +670,7 @@ class FakeAgent:
 class FakeCheckout:
     def __init__(self, fleet, repo, directory, dry_run):
         self.fleet, self.repo, self.directory, self.dry_run = fleet, repo, directory, dry_run
+        self.path = fleet.directory  # `Checkout.path`: the checkout the agents (and the guarded actor) work in
         self.verified, self.announced, self.finished = 0, 0, False
 
     def announce(self):
@@ -648,6 +693,7 @@ class FakeCheckout:
 
 
 class RunPRCase(unittest.TestCase):
+    conflict = False       # True: the Ready PR is one that GitHub reports as conflicting with its base
     real_checkout = False  # True: the real Checkout, on real git (FakeEnv), instead of the fleet's recording fake
     real_agent = False     # True: the real Agent, driving the fake tmux of FakeEnv, instead of the fleet's recording fake
 
@@ -670,13 +716,13 @@ class RunPRCase(unittest.TestCase):
 
     def args(self, **overrides):
         values = dict(pr=[7], dry_run=False, checkout=str(self.env.checkout) if self.env else None, phase_timeout=100, startup_timeout=60, max_actions=20,
-                      poll_interval=10, ready_agent="codex", draft_agent="claude",
+                      poll_interval=10, ready_agent="codex", draft_agent="claude", auto_draft=True,
                       ready_command="$pr-review-merge {pr}", draft_command="/pr-ready {pr}")
         values.update(overrides)
         return SimpleNamespace(**values)
 
     def run_batch(self, items=(), phase="merged", **overrides):
-        self.world = World(items, phase)
+        self.world = World(items, phase, self.conflict)
         with patch.object(pr_loop, "observe", self.world.observe):
             batch = pr_loop.Batch(pr_loop.Repo.parse("acme/demo"), self.args(**overrides))
             if self.real_checkout:  # the lock of the checkout is given back at the end of the test
@@ -1283,6 +1329,308 @@ class HandoffResultTests(RunPRCase):
         self.assertEqual(["draft"], self.roles())
         self.assertEqual(["draft"], [agent.role for agent in self.fleet.agents],
                          "the failed read came before the next role was started, not at its confirming read")
+
+
+class AutoDraftCase(RunPRCase):
+    """`Batch.run_pr` with the guarded actor faked: every run of it is recorded and answers `self.report` (or raises
+    `self.actor_raises`). The real actor is run by RunActorTests (a stub of it) and by pr-review-merge's own tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.actor_calls = []
+        self.report = {"outcome": "DRAFT-BLOCKED", "gate": {"reasons": ["synthetic reason"]}}
+        self.actor_raises = None
+        patcher = patch.object(pr_loop, "run_actor", self.fake_actor)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_actor(self, repo, number, evidence, directory):
+        self.actor_calls.append(SimpleNamespace(repo=repo, number=number, evidence=evidence, directory=directory))
+        if self.actor_raises is not None:
+            raise self.actor_raises
+        return dict(self.report)
+
+
+class AutoDraftConflictTests(AutoDraftCase):
+    """A Ready PR that GitHub reports as conflicting with its base is sent to Draft by the guarded actor, run by the runner,
+    before any Ready agent is dispatched. Reads: two to believe the phase, one fresh read before the actor, then the Draft
+    phase is believed and dispatched like any other (two reads and the confirming read)."""
+
+    conflict = True
+    CONFLICT_THEN_DRAFT = ["ready"] * 3 + ["draft"] * 3 + ["merged"] * 2
+
+    def test_the_actor_runs_before_a_ready_agent_is_dispatched_and_pr_ready_follows(self):
+        self.run_batch(self.CONFLICT_THEN_DRAFT)
+        self.assertEqual(["draft"], self.roles(), "no Ready agent was dispatched for a conflict")
+        self.assertEqual(["draft"], [agent.role for agent in self.fleet.agents], "none was even started")
+        (call,) = self.actor_calls
+        self.assertEqual((pr_loop.Repo.parse("acme/demo"), 7), (call.repo, call.number))
+        self.assertEqual(self.fleet.checkouts[0].path, call.directory, "the checkout is the actor's worktree")
+        self.assertEqual({"observed_head": HEAD, "observed_base": None}, {k: call.evidence[k] for k in ("observed_head", "observed_base")})
+        self.assertEqual({"observed_head", "observed_base", "summary"}, set(call.evidence),
+                         "no review is invented: the gate decides DRAFT for a conflict before it reads evidence")
+        self.assertIn("PR #7: converted to Draft by the guarded actor", self.told)
+        self.assertIn("PR #7: merged", self.told)
+
+    def test_a_pr_that_is_not_conflicting_gets_the_ready_agent_and_no_actor(self):
+        self.conflict = False
+        self.run_batch(["ready"] * 3 + ["merged"] * 2)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual([], self.actor_calls)
+
+    def test_no_auto_draft_dispatches_the_ready_agent_as_before(self):
+        self.run_batch(["ready"] * 3 + ["merged"] * 2, auto_draft=False)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual([], self.actor_calls)
+
+    def test_a_fresh_read_that_no_longer_conflicts_runs_no_actor(self):
+        # GitHub recomputes mergeability: the first two reads said conflict, the fresh one does not.
+        items = ["ready", "ready", lambda: setattr(self.world, "conflict", False), "ready", "ready"] + ["merged"] * 2
+        self.run_batch(items)
+        self.assertEqual([], self.actor_calls)
+        self.assertEqual(["ready"], self.roles(), "the Ready agent decides, as before")
+
+    def test_an_actor_that_does_not_decide_draft_leaves_the_ready_agent_to_decide(self):
+        self.report = {"outcome": "WAITING", "gate": {"reasons": ["Unable to verify live base branch: boom"]}}
+        self.run_batch(["ready"] * 4 + ["merged"] * 2)
+        self.assertEqual(1, len(self.actor_calls))
+        self.assertEqual(["ready"], self.roles())
+        self.assertIn("PR #7: the guarded actor did not convert it to Draft (WAITING: Unable to verify live base branch: "
+                      "boom); dispatching the Ready agent", self.told)
+
+    def test_an_actor_that_cannot_finish_stops_the_run_before_any_dispatch(self):
+        self.actor_raises = pr_loop.Stop("apply_decision.py timed out after 600 seconds")
+        message = self.stops("apply_decision.py timed out after 600 seconds", ["ready"] * 3)
+        self.assertEqual("PR #7: apply_decision.py timed out after 600 seconds", message)
+        self.assertEqual([], self.roles())
+
+    def test_only_a_ready_pr_is_drafted(self):
+        self.run_batch(["draft"] * 3 + ["merged"] * 2)
+        self.assertEqual([], self.actor_calls)
+        self.assertEqual(["draft"], self.roles())
+
+    def test_a_dry_run_says_what_a_run_would_do_and_writes_nothing(self):
+        self.run_batch(["ready"], dry_run=True)
+        self.assertIn("PR #7: ready (conflicts with its base: a run converts it to Draft first)", self.told)
+        self.assertEqual([], self.actor_calls)
+        self.told.clear()
+        self.run_batch(["ready"], dry_run=True, auto_draft=False)
+        self.assertIn("PR #7: ready", self.told)
+        self.conflict = False
+        self.told.clear()
+        self.run_batch(["ready"], dry_run=True)
+        self.assertIn("PR #7: ready", self.told)
+
+
+class AutoDraftPendingTests(AutoDraftCase):
+    """The Ready agent confirmed a Draft and could not run the actor: it publishes WAITING with `draft_evidence`. The runner
+    waits for the agent's prompt, reads the PR again, and runs the actor on the evidence the agent named. Reads: two to
+    believe Ready and the confirming read, one that polls the result, one fresh read for the actor, then Draft."""
+
+    READY_PENDING_THEN_DRAFT = ["ready"] * 5 + ["draft"] * 3 + ["merged"] * 2
+
+    def setUp(self):
+        super().setUp()
+        self.evidence = {"schema_version": 1, "repo": "acme/demo", "pr": 7, "verdict": "BLOCK"}
+
+    def evidence_path(self, content=None):
+        path = Path(self.temp.name) / "review.json"
+        path.write_text(json.dumps(self.evidence if content is None else content), encoding="utf-8")
+        return str(path)
+
+    def agent_confirms_a_draft(self, evidence, *, when="submit", head=HEAD):
+        record = lambda: [t for t in self.fleet.tasks if t.phase == "ready"][-1]
+        hooks = {"submit": self.fleet.on_submit, "handoff": self.fleet.on_handoff}[when]
+        hooks["ready"] = lambda: write_result(record().path, record().task, outcome="WAITING", head=head,
+                                              reason="synthetic reason", wait_kind="person", draft_evidence=evidence)
+
+    def refusal(self, said):
+        return (f"PR #7: PR #7 WAITING (person) at {HEAD[:12]}: synthetic reason; the runner ran the guarded actor on the "
+                f"agent's evidence and it reported {said}")
+
+    def test_the_runner_runs_the_actor_on_the_evidence_and_pr_ready_follows(self):
+        self.agent_confirms_a_draft(self.evidence_path())
+        self.run_batch(self.READY_PENDING_THEN_DRAFT)
+        self.assertEqual(["ready", "draft"], self.roles())
+        (call,) = self.actor_calls
+        self.assertEqual((7, self.evidence), (call.number, call.evidence), "the content of the file the agent named")
+        self.assertEqual(self.fleet.checkouts[0].path, call.directory)
+        self.assertIn(("ready", 100, True), self.fleet.waits, "the agent is given the phase timeout to return to its prompt")
+        self.assertIn("PR #7: converted to Draft by the guarded actor", self.told)
+        self.assertEqual(2, self.fleet.checkouts[0].verified - 1, "the checkout is verified again before the actor runs")
+
+    def test_no_auto_draft_stops_as_it_always_did(self):
+        self.agent_confirms_a_draft(self.evidence_path())
+        message = self.stops(re.escape(f"PR #7 WAITING (person) at {HEAD[:12]}: synthetic reason"), ["ready"] * 4,
+                             auto_draft=False)
+        self.assertEqual(f"PR #7: PR #7 WAITING (person) at {HEAD[:12]}: synthetic reason", message)
+        self.assertEqual([], self.actor_calls)
+        self.assertEqual(["ready"], self.roles())
+
+    def test_an_actor_that_does_not_draft_stops_in_the_words_of_both(self):
+        self.agent_confirms_a_draft(self.evidence_path())
+        self.report = {"outcome": "WAITING", "gate": {"reasons": ["Stale review evidence: reviewed HEAD/Base does not cover GitHub HEAD"]}}
+        message = self.stops("it reported WAITING", ["ready"] * 5)
+        self.assertEqual(self.refusal("WAITING: Stale review evidence: reviewed HEAD/Base does not cover GitHub HEAD"), message)
+        self.assertEqual(["ready"], self.roles(), "pr-ready was not dispatched for a PR that is still Ready")
+        self.assertEqual([], self.fleet.closed, "the panes are retained for inspection")
+
+    def test_an_actor_error_stops_with_its_error(self):
+        self.agent_confirms_a_draft(self.evidence_path())
+        self.report = {"outcome": "ERROR", "error": "PR state/HEAD/Base changed immediately before action"}
+        message = self.stops("it reported ERROR", ["ready"] * 5)
+        self.assertEqual(self.refusal("ERROR: PR state/HEAD/Base changed immediately before action"), message)
+
+    def test_a_pr_that_changed_since_the_agent_judged_it_is_left_alone(self):
+        self.agent_confirms_a_draft(self.evidence_path())
+        self.run_batch(["ready"] * 4 + [("ready", NEW)] + [("merged", NEW)] * 2)
+        self.assertEqual([], self.actor_calls)
+        self.assertIn("PR #7: merged", self.told)
+        self.assertTrue(any("has a new HEAD since the agent judged it" in line for line in self.told))
+
+    def test_a_pr_that_is_no_longer_ready_is_left_alone(self):
+        self.agent_confirms_a_draft(self.evidence_path())
+        self.run_batch(["ready"] * 4 + ["draft"] + ["merged"] * 2)
+        self.assertEqual([], self.actor_calls)
+
+    def test_evidence_the_runner_cannot_use_stops_without_running_the_actor(self):
+        directory = Path(self.temp.name)
+        (directory / "target.json").write_text("{}")
+        (directory / "link.json").symlink_to(directory / "target.json")
+        (directory / "dir.json").mkdir()
+        (directory / "text.json").write_text("{not json")
+        (directory / "list.json").write_text("[]")
+        for name, path, reason in (("missing", str(directory / "nope.json"), "No such file"),
+                                   ("a symlink", str(directory / "link.json"), "Too many levels of symbolic links"),
+                                   ("a directory", str(directory / "dir.json"), "is not a regular file of yours"),
+                                   ("not JSON", str(directory / "text.json"), "is not JSON"),
+                                   ("not an object", str(directory / "list.json"), "is not a JSON object")):
+            with self.subTest(name):
+                self.setUp()
+                self.agent_confirms_a_draft(path)
+                message = self.stops("the runner cannot use the evidence the agent named", ["ready"] * 5)
+                self.assertIn(reason, message)
+                self.assertEqual([], self.actor_calls)
+                self.assertEqual(["ready"], self.roles())
+
+    def test_a_pending_draft_is_a_plain_stop_when_github_already_shows_another_phase(self):
+        # The result appears only at the handoff, when GitHub shows Draft already: nothing to run the actor for.
+        self.agent_confirms_a_draft(self.evidence_path(), when="handoff")
+        self.stops(re.escape(f"PR #7 WAITING (person) at {HEAD[:12]}: synthetic reason"), ["ready"] * 3 + ["draft"] * 4)
+        self.assertEqual([], self.actor_calls)
+        self.assertEqual(["ready"], self.roles())
+
+
+class ReadEvidenceTests(unittest.TestCase):
+    """The file an agent named is read through one descriptor and judged before the runner hands it to the actor."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+
+    def test_a_regular_json_object_is_read(self):
+        path = self.directory / "review.json"
+        path.write_text(json.dumps({"schema_version": 1, "findings": []}))
+        self.assertEqual({"schema_version": 1, "findings": []}, pr_loop.read_evidence(str(path)))
+
+    def test_what_the_runner_will_not_hand_over(self):
+        target = self.directory / "target.json"
+        target.write_text("{}")
+        (self.directory / "link.json").symlink_to(target)
+        (self.directory / "dir.json").mkdir()
+        os.mkfifo(self.directory / "fifo.json")
+        big = self.directory / "big.json"
+        big.write_text(json.dumps({"x": "y" * 64}))
+        (self.directory / "bad.json").write_text("{nope")
+        (self.directory / "list.json").write_text("[1]")
+        cases = (("missing", "nope.json", "cannot open"), ("a symlink", "link.json", "cannot open"),
+                 ("a directory", "dir.json", "is not a regular file of yours"),
+                 ("a FIFO", "fifo.json", "is not a regular file of yours"),
+                 ("too big", "big.json", "at most 16 bytes"), ("not JSON", "bad.json", "is not JSON"),
+                 ("a list", "list.json", "is not a JSON object"))
+        with patch.object(pr_loop, "EVIDENCE_LIMIT", 16):
+            for name, file, text in cases:
+                with self.subTest(name), self.assertRaisesRegex(pr_loop.Stop, text):
+                    pr_loop.read_evidence(str(self.directory / file))
+
+    def test_a_file_of_another_user_is_refused(self):
+        path = self.directory / "review.json"
+        path.write_text("{}")
+        with patch.object(pr_loop.os, "getuid", return_value=os.getuid() + 1), \
+                self.assertRaisesRegex(pr_loop.Stop, "is not a regular file of yours"):
+            pr_loop.read_evidence(str(path))
+
+
+class RunActorTests(unittest.TestCase):
+    """`run_actor` against a stub of `apply_decision.py`: the command line, the evidence on standard input, the environment
+    and what a run that prints no report is."""
+
+    STUB = (
+        "import json, os, sys\n"
+        "argv = sys.argv[1:]\n"
+        "json.dump({'argv': argv, 'evidence': json.load(open(argv[argv.index('--evidence') + 1])), 'cwd': os.getcwd(),\n"
+        "           'bytecode': sys.dont_write_bytecode, 'pythonpath': os.environ.get('PYTHONPATH'),\n"
+        "           'encoding': os.environ.get('PYTHONIOENCODING')}, open(os.environ['STUB_LOG'], 'w'))\n"
+        "mode = os.environ.get('STUB_MODE', 'report')\n"
+        "if mode == 'report':\n"
+        "    print(json.dumps({'outcome': 'DRAFT-BLOCKED', 'executed': True, 'gate': {'reasons': ['r']}}, indent=2, ensure_ascii=False))\n"
+        "elif mode == 'garbage':\n"
+        "    print('Traceback (most recent call last):'); sys.stderr.write('boom\\n'); sys.exit(3)\n"
+        "elif mode == 'no-outcome':\n"
+        "    print(json.dumps({'executed': False}))\n"
+        "sys.exit(0 if mode == 'report' else 1)\n")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.stub = self.directory / "apply_decision.py"
+        self.stub.write_text(self.STUB)
+        self.log = self.directory / "log.json"
+        self.checkout = self.directory / "checkout"
+        self.checkout.mkdir()
+
+    def run_stub(self, mode="report", evidence=None):
+        env = {"STUB_LOG": str(self.log), "STUB_MODE": mode, "PYTHONPATH": "/nonexistent/injected"}
+        with patch.object(pr_loop, "ACTOR", self.stub), patch.dict(os.environ, env):
+            return pr_loop.run_actor(pr_loop.Repo.parse("acme/demo"), 7, evidence or {"observed_head": HEAD}, self.checkout)
+
+    def test_the_actor_is_given_the_evidence_on_its_standard_input_and_its_report_is_returned(self):
+        evidence = {"observed_head": HEAD, "summary": "非 ASCII 也要原樣送達"}
+        report = self.run_stub(evidence=evidence)
+        self.assertEqual("DRAFT-BLOCKED", report["outcome"])
+        self.assertEqual(["r"], report["gate"]["reasons"])
+        seen = json.loads(self.log.read_text())
+        self.assertEqual(["--repo", "acme/demo", "--pr", "7", "--evidence", "/dev/stdin", "--worktree", str(self.checkout),
+                          "--execute"], seen["argv"],
+                         "--execute is the only mode: this runner never asks for a dry run, never for --pr-loop-task")
+        self.assertEqual(evidence, seen["evidence"])
+        self.assertEqual(str(self.checkout), os.path.realpath(seen["cwd"]))
+        self.assertTrue(seen["bytecode"], "no bytecode is written next to the skill's scripts")
+        self.assertIsNone(seen["pythonpath"], "the user's PYTHONPATH is not handed to the actor")
+        self.assertEqual("utf-8", seen["encoding"])
+        self.assertEqual(["apply_decision.py", "checkout", "log.json"], sorted(p.name for p in self.directory.iterdir()),
+                         "the runner made no file for the evidence")
+        self.assertEqual([], list(self.checkout.iterdir()))
+
+    def test_a_run_without_a_report_is_an_error_report_with_what_it_said(self):
+        for mode, said in (("garbage", "exited 3 without a report: boom"), ("no-outcome", "exited 1 without a report")):
+            with self.subTest(mode):
+                report = self.run_stub(mode)
+                self.assertEqual("ERROR", report["outcome"])
+                self.assertIn(said, report["error"])
+
+    def test_the_actor_is_the_one_in_the_skill(self):
+        self.assertEqual(pr_loop.SKILLS / "pr-review-merge" / "scripts" / "apply_decision.py", pr_loop.ACTOR)
+        self.assertTrue(pr_loop.ACTOR.is_file())
+
+    def test_what_the_actor_said_is_one_printable_line(self):
+        self.assertEqual("WAITING: first", pr_loop.actor_said({"outcome": "WAITING", "gate": {"reasons": ["first", "second"]}}))
+        self.assertEqual("ERROR: boom", pr_loop.actor_said({"outcome": "ERROR", "error": "boom", "gate": {"reasons": ["x"]}}))
+        self.assertEqual("WAITING: ", pr_loop.actor_said({"outcome": "WAITING"}))
+        self.assertEqual("ERROR: a?b", pr_loop.actor_said({"outcome": "ERROR", "error": "a\nb"}))
+        self.assertEqual(300, len(pr_loop.actor_said({"outcome": "ERROR", "error": "x" * 900})) - len("ERROR: "))
 
 
 class UnverifiedTests(RunPRCase):

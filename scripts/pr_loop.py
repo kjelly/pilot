@@ -43,6 +43,12 @@ current HEAD and for its latest Ready transition (`ready_signal.assess`): proof 
 Ready PR without one is `unverified` and is never acted on; the runner carries a signal across nothing (neither a
 base import nor an evidence-only commit; the merge-train integration commit is the train's business) and writes
 nothing to GitHub.
+
+The one thing the runner writes to GitHub is a Draft, through the Ready skill's guarded actor (apply_decision.py --execute,
+never `gh` directly) and only when that actor's own live gate says DRAFT: for a Ready PR that GitHub reports as conflicting
+with its base, and for a Ready agent that confirmed a Draft and could not run the actor (it publishes `draft_evidence`, the
+path of the evidence it gave the actor, in its WAITING result). It never runs the actor for a merge or an enqueue.
+`--no-auto-draft` turns both off.
 """
 from __future__ import annotations
 
@@ -76,7 +82,7 @@ from checkout_preflight import (HEX, GitError, check_checked_out_elsewhere, chec
 from gh_runtime import GitHubError, Repo, issue_comments, pr_view, timeline_events, viewer_login
 from list_ready import QUEUE_LABEL
 from needs_person import LABEL as PERSON_LABEL, latest_marker
-from pr_loop_result import NONCE, OUTCOMES, SHA, TASK_DIR
+from pr_loop_result import NONCE, OUTCOMES, SHA, TASK_DIR, valid_evidence_path
 import ready_signal  # only LABEL, assess and SignalError: this runner reads the signal, it never writes one
 
 
@@ -114,10 +120,27 @@ GIT_CHANGES = {"fetch": 600, "merge": 120, "switch": 120}
 KILL_AFTER = 30
 DRAIN = 5
 POLL = 1
+# The guarded actor of the Ready skill, which the runner runs itself, and only for a Draft (see `Batch.draft_conflict` and
+# `Batch.draft_pending`), and how long one run of it may take (it holds the repository's mutation lock and reads the PR back up
+# to six times, five seconds apart, after each write), in seconds; and the most the runner reads of an evidence file an agent
+# named, in bytes. Module constants.
+ACTOR = SKILLS / "pr-review-merge" / "scripts" / "apply_decision.py"
+ACTOR_TIMEOUT = 600
+EVIDENCE_LIMIT = 1 << 20
 
 
 class Stop(RuntimeError):
     pass
+
+
+class DraftPending(Stop):
+    """A Ready-phase `WAITING` result that carries `draft_evidence`: the agent confirmed a Draft and could not run the guarded
+    actor (the approval of its own sandbox refused it). `evidence` is the path it named and `head` the HEAD it judged. A Stop,
+    so that a caller that does not handle it stops with the same words as for any other `WAITING` result."""
+
+    def __init__(self, message, evidence, head):
+        super().__init__(message)
+        self.evidence, self.head = evidence, head
 
 
 class ForwardInterrupted(KeyboardInterrupt):
@@ -1256,14 +1279,19 @@ def check_result(path, task, head):
     if not isinstance(report, dict) or any(report.get(key) != value for key, value in task.items()):
         raise Stop("skill result does not belong to this dispatch")
     judged, outcome, reason = report.get("head_sha"), report.get("outcome"), report.get("reason")
+    evidence = report.get("draft_evidence")
     if not isinstance(judged, str) or not SHA.fullmatch(judged) or \
        not isinstance(outcome, str) or outcome not in OUTCOMES[task["phase"]] or \
-       not isinstance(reason, str) or (reason and not reason.isprintable()):
+       not isinstance(reason, str) or (reason and not reason.isprintable()) or \
+       (evidence is not None and (outcome != "WAITING" or not valid_evidence_path(evidence))):
         raise Stop("invalid skill result")
     if judged.lower() == head and outcome not in ("READY", "DRAFT", "ENQUEUED", "MERGED"):
         kind = report.get("wait_kind")
         detail = f" ({kind})" if kind in ("person", "transient") else ""
-        raise Stop(f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}")
+        message = f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}"
+        if evidence is not None:
+            raise DraftPending(message, evidence, head)
+        raise Stop(message)
 
 
 # ---- `--clean`: what a stopped or interrupted run left -----------------------------------------------------------------
@@ -1776,6 +1804,65 @@ class Clean:
         return removed
 
 
+def conflicting(view):
+    """GitHub says the PR cannot be merged into its base as it stands."""
+    return view.get("mergeable") == "CONFLICTING" or view.get("mergeStateStatus") == "DIRTY"
+
+
+def read_evidence(path):
+    """The evidence file an agent named, as the JSON object it holds, read once through one descriptor: a regular file that
+    is not a symlink, owned by the user the runner runs as, at most EVIDENCE_LIMIT bytes. A Stop says what is wrong. The
+    guarded actor judges its content again; this only decides whether the runner may hand it over."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Stop(f"cannot open {printable(path)}: {exc.strerror}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > EVIDENCE_LIMIT:
+            raise Stop(f"{printable(path)} is not a regular file of yours of at most {EVIDENCE_LIMIT} bytes")
+        data = os.read(fd, EVIDENCE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    try:
+        evidence = json.loads(data)
+    except ValueError:
+        raise Stop(f"{printable(path)} is not JSON") from None
+    if not isinstance(evidence, dict):
+        raise Stop(f"{printable(path)} is not a JSON object")
+    return evidence
+
+
+def run_actor(repo, number, evidence, directory):
+    """One `apply_decision.py --execute` of the Ready skill on `evidence` (a dict), with the checkout `directory` as its
+    worktree, and the report it prints. The evidence goes in on the actor's standard input (`--evidence /dev/stdin`, which
+    the actor reads once): no file is made and none is left, and what the actor judges is exactly what the runner read. The
+    actor judges the live gate again, writes only what that gate decides (here the caller wants a Draft: a gate that decides
+    anything else writes nothing, or only what the skill's own hand-off says) and reads the PR back before it reports. A run
+    that prints no report is an ERROR report."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    done = run([sys.executable, "-s", "-B", str(ACTOR), "--repo", repo.raw, "--pr", str(number), "--evidence", "/dev/stdin",
+                "--worktree", str(directory), "--execute"], cwd=directory, env=env, data=json.dumps(evidence),
+               timeout=ACTOR_TIMEOUT)
+    try:
+        report = json.loads(done.stdout)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict) or not isinstance(report.get("outcome"), str):
+        return {"outcome": "ERROR", "error": f"the actor exited {done.returncode} without a report: "
+                                             f"{done.stderr.strip()[:300]}"}
+    return report
+
+
+def actor_said(report):
+    """What the actor's report says, in one line: its outcome and its error, or the first reason of its gate."""
+    gate = report.get("gate") if isinstance(report.get("gate"), dict) else {}
+    reasons = gate.get("reasons") if isinstance(gate.get("reasons"), list) else []
+    text = report.get("error") or (reasons[0] if reasons else "")
+    return f"{report['outcome']}: {printable(str(text))[:300]}"
+
+
 class Batch:
     def __init__(self, repo, args):
         self.repo, self.args = repo, args
@@ -1846,6 +1933,48 @@ class Batch:
         except (Stop, GitHubError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise Stop(f"PR #{number}: {exc}") from exc
 
+    def draft_conflict(self, number):
+        """A Ready PR that GitHub reports as conflicting with its base needs no review to be sent back: the Ready skill's gate
+        decides DRAFT before it looks at any evidence (`review_gate.train_alignment`), so dispatching the agent only costs a
+        round, and, where the approval of the agent's sandbox refuses the actor, ends in a stop. The runner runs the guarded
+        actor itself. True when the PR is a Draft now; False (the PR changed, a fresh read says otherwise, the actor does not
+        decide DRAFT) and the Ready agent is dispatched as it always was."""
+        view, phase, _ = self.read(number)
+        if phase != "ready" or not conflicting(view):
+            return False
+        head = head_of(view)
+        tell(f"PR #{number}: Ready, and GitHub reports a merge conflict with {printable(str(view.get('baseRefName', 'its base')))}; "
+             "the runner converts it to Draft with the guarded actor, for pr-ready to integrate the base")
+        report = run_actor(self.repo, number, {
+            "observed_head": head, "observed_base": view.get("baseRefOid"),
+            "summary": "Operational base-alignment gate only: GitHub reports a merge conflict; scripts/pr_loop.py found no "
+                       "review to save and ran none."}, self.checkout.path)
+        if report["outcome"] == "DRAFT-BLOCKED":
+            tell(f"PR #{number}: converted to Draft by the guarded actor")
+            return True
+        tell(f"PR #{number}: the guarded actor did not convert it to Draft ({actor_said(report)}); dispatching the Ready agent")
+        return False
+
+    def draft_pending(self, number, pending):
+        """The Ready agent confirmed a Draft and could not run the guarded actor (`DraftPending`). The runner runs it on a
+        copy of the evidence the agent named: the actor judges the live gate again, so a PR that is no longer the one the agent
+        judged is left as it is. Returns when the PR is a Draft or has moved on; a Stop, in the words of the agent's result and
+        of the actor's report, when the actor does not convert it."""
+        view, phase, _ = self.read(number)
+        if phase != "ready" or head_of(view) != pending.head:
+            tell(f"PR #{number}: the PR is {phase} or has a new HEAD since the agent judged it; the runner does not run the actor")
+            return
+        self.checkout.verify()
+        try:
+            evidence = read_evidence(pending.evidence)
+        except Stop as exc:
+            raise Stop(f"{pending}; the runner cannot use the evidence the agent named: {exc}") from None
+        tell(f"PR #{number}: running the guarded actor on the evidence the agent named, for the Draft it confirmed")
+        report = run_actor(self.repo, number, evidence, self.checkout.path)
+        if report["outcome"] != "DRAFT-BLOCKED":
+            raise Stop(f"{pending}; the runner ran the guarded actor on the agent's evidence and it reported {actor_said(report)}")
+        tell(f"PR #{number}: converted to Draft by the guarded actor")
+
     def read(self, number):
         """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried; a Stop (a PR that
         cannot be driven) is a verdict, never retried."""
@@ -1868,7 +1997,9 @@ class Batch:
         while True:
             view, phase, detail = self.read(number)
             if self.args.dry_run:
-                tell(f"PR #{number}: {phase}" + (f" ({detail})" if phase == "unverified" else ""))
+                note = " (conflicts with its base: a run converts it to Draft first)" \
+                    if phase == "ready" and self.args.auto_draft and conflicting(view) else ""
+                tell(f"PR #{number}: {phase}" + (f" ({detail})" if phase == "unverified" else "") + note)
                 return
             # What a timeout says about a PR that was Ready without a signal when it ran out (the signal's author may be
             # another account than this runner's: the reason is in `detail`).
@@ -1881,7 +2012,20 @@ class Batch:
             if phase == current:
                 candidate, seen = None, 0
                 if active is not None and phase != "queued":
-                    check_result(task_path, task, head_of(view))
+                    try:
+                        check_result(task_path, task, head_of(view))
+                    except DraftPending as pending:
+                        if not self.args.auto_draft:
+                            raise
+                        role, agent = active
+                        tell(f"PR #{number}: the {role} agent confirmed a Draft it could not execute; waiting for it in "
+                             f"{agent.pane} to return to its prompt, then the runner runs the guarded actor")
+                        if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
+                            self.finished.append(agents.pop(role))
+                        active = None
+                        self.draft_pending(number, pending)
+                        deadline = time.monotonic() + self.args.phase_timeout
+                        continue
                     dead, _, foreground = active[1].status()
                     exited = exited + 1 if dead or foreground in SHELLS else 0
                     if exited >= 2:
@@ -1920,6 +2064,9 @@ class Batch:
                         raise Stop("maximum agent dispatches reached")
                     check_pr_url(view, self.repo)
                     self.checkout.verify()
+                    if phase == "ready" and self.args.auto_draft and conflicting(view) and self.draft_conflict(number):
+                        deadline = time.monotonic() + self.args.phase_timeout
+                        continue
                     agent, replaced = agents.get(phase), None
                     if agent is not None and agent.status()[0]:
                         agent, replaced = None, agent
@@ -1967,6 +2114,10 @@ def main():
     parser.add_argument("--startup-timeout", type=seconds, default=60, help="seconds waiting for a newly started agent's prompt (default: 60)")
     parser.add_argument("--poll-interval", type=seconds, default=10, help="seconds between GitHub reads (default: 10)")
     parser.add_argument("--max-actions", type=int, default=20, help="maximum dispatches per PR (default: 20)")
+    parser.add_argument("--no-auto-draft", dest="auto_draft", action="store_false",
+                        help="do not run the Ready skill's guarded actor yourself to convert a Ready PR to Draft: neither one "
+                             "GitHub reports as conflicting with its base, nor one whose agent confirmed a Draft and could "
+                             "not execute it (the default does both; it never merges or queues)")
     parser.add_argument("--checkout", metavar="DIR",
                         help="the checkout the agents start in: the ROOT of a git work tree that is clean, on origin's "
                              "default branch at or strictly behind origin's tip (the runner fast-forwards it), or on a "

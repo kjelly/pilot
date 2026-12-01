@@ -209,6 +209,38 @@ Draft and run pr-ready on it, then start the runner again (a person can also sig
 it by hand, see the "Ready signal" section of
 [`.agents/skills/pr-ready/README.md`](../pr-ready/README.md)).
 
+The one thing the runner writes to GitHub is a Draft, through the Ready skill's
+guarded actor (`.agents/skills/pr-review-merge/scripts/apply_decision.py --execute`,
+never `gh` directly), in two cases, and only when the actor's own live gate says
+`DRAFT`:
+
+- **A Ready PR that GitHub reports as conflicting with its base** (`mergeable:
+  CONFLICTING` or `mergeStateStatus: DIRTY`, read again right before). The gate
+  decides `DRAFT` for a conflict before it reads any review evidence, so the runner
+  runs the actor with an evidence file it writes itself (the observed HEAD and Base
+  and a line saying no review was run) instead of dispatching a Ready agent to find
+  that out. When the actor does not answer `DRAFT-BLOCKED` the Ready agent is
+  dispatched as before.
+- **A Ready agent that confirmed a Draft and could not run the actor**: the approval
+  of the agent's own sandbox refused the call (nothing was commented or converted).
+  The agent then publishes `WAITING` with `draft_evidence`, the absolute path of the
+  evidence file it gave the actor (`pr_loop_result.py --draft-evidence`, only with
+  `--outcome WAITING`). Once the agent is back at its prompt the runner re-reads the PR
+  (it must still be Ready with a valid signal at the HEAD the agent judged),
+  checks the checkout as before a dispatch, reads the file through one descriptor
+  (a regular file, not a symlink, owned by you, at most 1 MiB, a JSON object) and runs
+  the actor with that content on its standard input (`--evidence /dev/stdin`, so no
+  file is made and the actor judges exactly what the runner read), the checkout as
+  `--worktree`. Any other answer than `DRAFT-BLOCKED` stops the run, in
+  the words of the agent's result and of the actor's report.
+
+The actor judges the live gate again, posts the reasons before it converts, reads the
+PR back and takes the Ready signal off, as it does when an agent runs it. The runner
+never runs it for a merge or an enqueue. This moves the Draft conversion of these two
+cases from the agent's approval to your own process: `--no-auto-draft` switches both
+off, and the runner then stops on such a PR as before. `--dry-run` says `a run converts
+it to Draft first` for a conflicting Ready PR.
+
 The runner acts on a state only after reading it twice in a row, and retries a
 failed GitHub read twice before it stops, so one lagging or failing read neither
 dispatches an agent nor ends the run. An agent that is still working when
