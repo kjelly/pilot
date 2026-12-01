@@ -327,7 +327,13 @@ func golangPreflightFor(ctx context.Context, runtime deployAnsibleRuntime, in go
 	if err != nil {
 		return nil, err // gate: stage-gate
 	}
-	hostVars := snapshot.HostVars[host]
+	// A host whose entry Ansible masked (a vault value in its name or in the name of one of its
+	// variables, issue #456) is read as "no variables" by a plain index and then as an unset
+	// freeipa_roster_file, or worse, as an ssh target with no settings.
+	hostVars, _, err := snapshot.hostVarsOf(host)
+	if err != nil {
+		return nil, fmt.Errorf("讀不出 %s 的 inventory 變數：%w", host, err) // gate: masked-host-vars
+	}
 
 	rosterPath, _ := hostVars["freeipa_roster_file"].(string)
 	if strings.TrimSpace(rosterPath) == "" {
@@ -411,7 +417,12 @@ func golangRunVarsArgs(vault vaultInput, root string) []string {
 // reference is then refused by name, and only when a password operation is planned for it), when
 // the workspace has no vault vars file or ansible-inventory cannot list the variables with it.
 // ansible-inventory's own error is dropped on purpose: with a vault argument it can quote the
-// plaintext of the file it failed to parse. The listing is used for nothing else: not for the SSH
+// plaintext of the file it failed to parse. What it does say of a masked listing (ansible-core 2.22
+// and later print a placeholder for a vault value, issue #456) is the cause and nothing else: a
+// listing that did not parse because of the masking, or a host whose name or variable name is
+// masked, is a RosterRunVars with Masked set, so the reference is refused as masked and not as
+// "not read" or "undefined"; a value that holds the placeholder is refused by the resolver. The
+// listing is used for nothing else: not for the SSH
 // target (#322) and not for freeipa_roster_file, which keep the listing without the vault, and
 // its raw text, which holds every decrypted value of every host, is not kept.
 func golangRunVars(ctx context.Context, inv, host string, rosterData []byte) *inventory.RosterRunVars {
@@ -439,9 +450,19 @@ func golangRunVars(ctx context.Context, inv, host string, rosterData []byte) *in
 	}
 	snapshot, err := loadDeployInventorySnapshotWithArgs(ctx, inv, golangRunVarsArgs(vault, root))
 	if err != nil {
+		if errors.Is(err, errAnsibleMasked) {
+			// The listing was not read because Ansible masked a number or a name in it (issue
+			// #456): that is the cause a password reference is refused for, not "not read".
+			return &inventory.RosterRunVars{Masked: true, Consumer: inventory.RosterConsumerFreeIPAIdentity}
+		}
 		return nil
 	}
-	vars, ok := snapshot.HostVars[host]
+	vars, ok, err := snapshot.hostVarsOf(host)
+	if err != nil {
+		// The host's name or one of its variable names is masked: no variable of it can be told
+		// from one Ansible hid, and a name that is not held is not undefined.
+		return &inventory.RosterRunVars{Masked: true, Consumer: inventory.RosterConsumerFreeIPAIdentity}
+	}
 	if !ok {
 		return nil
 	}

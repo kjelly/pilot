@@ -1,0 +1,25 @@
+{
+    "_meta": {
+        "hostvars": {
+            "ipa-1.$REDACTED$": {
+                "ansible_host": "192.0.2.10",
+                "ansible_user": "root",
+                "freeipa_roster_file": ".vault/ipa-identity.yaml",
+                "ipa_admin_password": "$REDACTED$",
+                "ipa_domain": "$REDACTED$"
+            }
+        },
+        "profile": "inventory_legacy"
+    },
+    "all": {
+        "children": [
+            "ungrouped",
+            "freeipa-server"
+        ]
+    },
+    "freeipa-server": {
+        "hosts": [
+            "ipa-1.$REDACTED$"
+        ]
+    }
+}

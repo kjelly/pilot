@@ -614,11 +614,14 @@ class RealTree(unittest.TestCase):
 
     def test_a_change_to_the_shared_bounded_runner_selects_the_suites_that_import_it(self):
         result = self.select(("M", ".agents/skills/_shared/scripts/bounded_run.py"))
-        self.assertEqual(["_shared", "issue-to-pr", "pr-ready", "pr-review-merge"], result["selection"])
-        for suite in ("issue-batch-planner", "issue-filing"):
+        # issue-batch-planner loads issue_gate.py by path, and issue_gate.py (and repo_evidence.py) import bounded_run since #428
+        self.assertEqual(["_shared", "issue-batch-planner", "issue-to-pr", "pr-ready", "pr-review-merge"], result["selection"])
+        for suite in ("issue-filing",):
             self.assertNotEqual("all", result["selection"])         # a substring test on the string "all" proves nothing
             self.assertNotIn(suite, result["selection"])
         self.assertTrue(any("bounded_run.py" in why for why in result["reasons"]["pr-ready"]), result["reasons"]["pr-ready"])
+        self.assertTrue(any("bounded_run.py" in why for why in result["reasons"]["issue-batch-planner"]),
+                        result["reasons"]["issue-batch-planner"])
 
     def test_a_change_to_the_root_readme_selects_the_suite_that_reads_it(self):
         self.assertEqual(["_shared"], self.select(("M", "README.md"))["selection"])
@@ -1282,7 +1285,8 @@ class SuiteReadsModuleTests(Tree):
         # A change that no suite reads through the recorder keeps its precision: skill_suites is run in a child, never
         # imported by a suite other than `_shared`, so the tree walks of its derivation do not become sources of the others
         self.assertEqual(["_shared", "pr-ready"], ss.select([("M", ".agents/skills/pr-ready/SKILL.md")], deps)["selection"])
-        self.assertEqual(["_shared", "issue-to-pr", "pr-ready", "pr-review-merge"],
+        # (issue-batch-planner is in this list since #428: it loads issue_gate.py by path, which imports bounded_run)
+        self.assertEqual(["_shared", "issue-batch-planner", "issue-to-pr", "pr-ready", "pr-review-merge"],
                          ss.select([("M", f"{shared}/scripts/bounded_run.py")], deps)["selection"])
         # the two edges every suite gets from the recorder are those two files and nothing else (no glob, no unbounded read)
         for suite in sorted(deps):
