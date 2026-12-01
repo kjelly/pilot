@@ -51,6 +51,7 @@ func (m *Manager) PrepareBaseImage(ctx context.Context, nameOrPath string) (stri
 	// tmp+rename in downloadFile and the golden-tmp rename below.)
 	m.imgMu.Lock()
 	defer m.imgMu.Unlock()
+	out := m.progressWriter()
 
 	// Prepare directories
 	imageDir := filepath.Join(m.vmDir, "images")
@@ -66,11 +67,11 @@ func (m *Manager) PrepareBaseImage(ctx context.Context, nameOrPath string) (stri
 
 	// Step 1: Download raw image if missing
 	if _, err := os.Stat(rawPath); os.IsNotExist(err) {
-		fmt.Printf("▶ downloading official cloud image for %s...\n", nameOrPath)
+		fmt.Fprintf(out, "▶ downloading official cloud image for %s...\n", nameOrPath)
 		if err := downloadFile(ctx, url, rawPath); err != nil {
 			return "", fmt.Errorf("vmtarget: failed to download cloud image: %w", err)
 		}
-		fmt.Println("✓ Download complete.")
+		fmt.Fprintln(out, "✓ Download complete.")
 	}
 
 	// Step 2: Create/Customize golden image if missing.
@@ -80,63 +81,63 @@ func (m *Manager) PrepareBaseImage(ctx context.Context, nameOrPath string) (stri
 	// leaves a half-baked golden image that the next run would Stat and
 	// trust. Same reasoning as the atomic download above.
 	if _, err := os.Stat(goldenPath); os.IsNotExist(err) {
-		fmt.Printf("▶ customizing %s cloud image to create golden image...\n", nameOrPath)
+		if _, err := exec.LookPath("virt-customize"); err != nil {
+			fmt.Fprintln(out, "warning: 'virt-customize' not found in PATH. Install 'libguestfs-tools' to pre-bake python3 into the image.")
+			fmt.Fprintln(out, "warning: falling back to uncustomized cloud image (python3 will be installed via cloud-init which is slower).")
+			return rawPath, nil
+		}
+		fmt.Fprintf(out, "▶ customizing %s cloud image to create golden image...\n", nameOrPath)
 		goldenTmp := goldenPath + ".tmp"
 		_ = os.Remove(goldenTmp)
-		// Copy raw to the temp golden path first.
+		// Copy raw to the temp golden path first. A raw image that is the
+		// backing file of a running domain has been taken over by libvirt
+		// (dynamic_ownership: libvirt-qemu, 0600) and cannot be read by
+		// this user: that is no reason to fail, the raw image still works.
 		if err := copyFile(rawPath, goldenTmp); err != nil {
 			_ = os.Remove(goldenTmp)
-			return "", fmt.Errorf("vmtarget: failed to copy raw image to golden image path: %w", err)
+			fmt.Fprintf(out, "warning: cannot copy %s to build the golden image (%v); falling back to the uncustomized image.\n", rawPath, err)
+			return rawPath, nil
 		}
 
-		// Try to run virt-customize if available
-		if _, err := exec.LookPath("virt-customize"); err == nil {
-			// Preflight: virt-customize (libguestfs) runs as the invoking user
-			// and needs /dev/kvm for hardware acceleration. Without it, it
-			// silently falls back to software emulation (TCG) and crawls. Print
-			// an actionable fix before libguestfs buries it under its own noisy
-			// warning.
-			if hint := KVMAccessHint(); hint != "" {
-				fmt.Printf("warning: %s\n", hint)
-			}
-			if hint := ApplianceDHCPHint(); hint != "" {
-				fmt.Printf("warning: %s\n", hint)
-			}
-			// Cloud images ship /etc/resolv.conf as a symlink into
-			// /run/systemd/..., which dangles inside the libguestfs
-			// appliance chroot — --install then fails DNS resolution
-			// even though the appliance network is up. Swap in a real
-			// resolver for the duration and restore the original
-			// (file, symlink, or absence) exactly afterwards.
-			cmd := exec.CommandContext(ctx, "virt-customize",
-				"-a", goldenTmp,
-				"--run-command", `if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then mv /etc/resolv.conf /etc/resolv.conf.pilot-saved; fi; printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf`,
-				"--install", "python3,sudo,curl,net-tools,systemd",
-				"--run-command", "systemctl disable apt-daily.timer apt-daily-upgrade.timer || true",
-				"--run-command", `rm -f /etc/resolv.conf; if [ -e /etc/resolv.conf.pilot-saved ] || [ -L /etc/resolv.conf.pilot-saved ]; then mv /etc/resolv.conf.pilot-saved /etc/resolv.conf; fi`,
-			)
-			env, envErr := virtCustomizeEnv(imageDir)
-			if envErr != nil {
-				fmt.Printf("warning: %v (continuing with default appliance network)\n", envErr)
-			}
-			cmd.Env = env
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			fmt.Println("▶ running virt-customize to pre-install dependencies...")
-			if err := cmd.Run(); err != nil {
-				// If customization fails, warning but fallback to the raw image
-				fmt.Printf("warning: virt-customize failed: %v. Falling back to uncustomized image.\n", err)
-				_ = os.Remove(goldenTmp)
-				return rawPath, nil
-			}
-			fmt.Println("✓ Golden image customized successfully.")
-		} else {
-			fmt.Println("warning: 'virt-customize' not found in PATH. Install 'libguestfs-tools' to pre-bake python3 into the image.")
-			fmt.Println("warning: falling back to uncustomized cloud image (python3 will be installed via cloud-init which is slower).")
-			// Discard the temp copy and use the raw image.
+		// Preflight: virt-customize (libguestfs) runs as the invoking user
+		// and needs /dev/kvm for hardware acceleration. Without it, it
+		// silently falls back to software emulation (TCG) and crawls. Print
+		// an actionable fix before libguestfs buries it under its own noisy
+		// warning.
+		if hint := KVMAccessHint(); hint != "" {
+			fmt.Fprintf(out, "warning: %s\n", hint)
+		}
+		if hint := ApplianceDHCPHint(); hint != "" {
+			fmt.Fprintf(out, "warning: %s\n", hint)
+		}
+		// Cloud images ship /etc/resolv.conf as a symlink into
+		// /run/systemd/..., which dangles inside the libguestfs
+		// appliance chroot — --install then fails DNS resolution
+		// even though the appliance network is up. Swap in a real
+		// resolver for the duration and restore the original
+		// (file, symlink, or absence) exactly afterwards.
+		cmd := exec.CommandContext(ctx, "virt-customize",
+			"-a", goldenTmp,
+			"--run-command", `if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then mv /etc/resolv.conf /etc/resolv.conf.pilot-saved; fi; printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf`,
+			"--install", "python3,sudo,curl,net-tools,systemd",
+			"--run-command", "systemctl disable apt-daily.timer apt-daily-upgrade.timer || true",
+			"--run-command", `rm -f /etc/resolv.conf; if [ -e /etc/resolv.conf.pilot-saved ] || [ -L /etc/resolv.conf.pilot-saved ]; then mv /etc/resolv.conf.pilot-saved /etc/resolv.conf; fi`,
+		)
+		env, envErr := virtCustomizeEnv(imageDir)
+		if envErr != nil {
+			fmt.Fprintf(out, "warning: %v (continuing with default appliance network)\n", envErr)
+		}
+		cmd.Env = env
+		cmd.Stdout = out
+		cmd.Stderr = os.Stderr
+		fmt.Fprintln(out, "▶ running virt-customize to pre-install dependencies...")
+		if err := cmd.Run(); err != nil {
+			// If customization fails, warning but fallback to the raw image
+			fmt.Fprintf(out, "warning: virt-customize failed: %v. Falling back to uncustomized image.\n", err)
 			_ = os.Remove(goldenTmp)
 			return rawPath, nil
 		}
+		fmt.Fprintln(out, "✓ Golden image customized successfully.")
 
 		// Atomically publish the finished golden image.
 		if err := os.Rename(goldenTmp, goldenPath); err != nil {

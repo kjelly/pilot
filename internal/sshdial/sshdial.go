@@ -47,11 +47,23 @@ const DefaultDestination = "127.0.0.1:443"
 // rejected before ssh runs rather than passed through unexamined.
 var allowedOptions = map[string]bool{
 	"ConnectTimeout":        true,
+	"HostKeyAlias":          true,
+	"IdentitiesOnly":        true,
 	"ProxyJump":             true,
 	"ServerAliveCountMax":   true,
 	"ServerAliveInterval":   true,
 	"StrictHostKeyChecking": true,
 	"UserKnownHostsFile":    true,
+}
+
+// optionValueRules narrow the value of an allowed option beyond
+// optionValueRe: HostKeyAlias names one known_hosts entry (a host-name
+// shape, no `,` list and no path), IdentitiesOnly is a yes/no switch. An
+// inventory a remote vm-target renders sets both
+// (docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md §5.4).
+var optionValueRules = map[string]*regexp.Regexp{
+	"HostKeyAlias":   regexp.MustCompile(`^[A-Za-z0-9._-]+$`),
+	"IdentitiesOnly": regexp.MustCompile(`^(yes|no)$`),
 }
 
 // Target is the SSH destination: the FreeIPA server Pilot writes to.
@@ -85,6 +97,9 @@ func (t Target) Validate() error {
 			return fmt.Errorf("sshdial: ssh option %q is not supported", k)
 		}
 		if !optionValueRe.MatchString(v) {
+			return fmt.Errorf("sshdial: invalid value for ssh option %s", k)
+		}
+		if rule := optionValueRules[k]; rule != nil && !rule.MatchString(v) {
 			return fmt.Errorf("sshdial: invalid value for ssh option %s", k)
 		}
 	}

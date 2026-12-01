@@ -52,6 +52,18 @@ type Target struct {
 	BaseImage       string   `json:"base_image"`
 	BaseImageSHA256 string   `json:"base_image_sha256,omitempty"`
 	Note            string   `json:"note,omitempty"`
+	// Remote is set when the target ran on a remote KVM host
+	// (docs/superpowers/specs/2026-11-26-remote-vm-target-spec.md §5.7).
+	Remote *RemoteTarget `json:"remote,omitempty"`
+}
+
+// RemoteTarget is where a remote target ran. It names the remote by its
+// config id only: never the remote host's name, address or ssh alias.
+type RemoteTarget struct {
+	ID           string `json:"id"`
+	Domain       string `json:"domain"`
+	DomainUUID   string `json:"domain_uuid,omitempty"`
+	WorkerSHA256 string `json:"worker_sha256,omitempty"`
 }
 
 // Step is one link of the chain (L1 syntax, L3 check, L4 apply, L5 verify,
@@ -188,6 +200,12 @@ func (r *Record) Markdown(previous []byte) ([]byte, error) {
 	b.WriteString("\n## Target\n\n| Node | Groups | IP | Base image | Base image SHA-256 |\n|---|---|---|---|---|\n")
 	for _, t := range r.Targets {
 		fmt.Fprintf(&b, "| `%s` | %s | %s | `%s` | `%s` |\n", t.Name, strings.Join(t.Groups, ", "), orDash(t.IP), filepath.Base(t.BaseImage), orUnknown(t.BaseImageSHA256))
+	}
+	for _, t := range r.Targets {
+		if t.Remote != nil {
+			fmt.Fprintf(&b, "\n- `%s` ran on remote `%s` as domain `%s` (UUID `%s`), worker SHA-256 `%s`\n",
+				t.Name, t.Remote.ID, t.Remote.Domain, orUnknown(t.Remote.DomainUUID), orUnknown(t.Remote.WorkerSHA256))
+		}
 	}
 	if len(r.Inventory.Groups) > 0 {
 		b.WriteString("\nInventory groups (rendered by pilot for this run):\n\n")
