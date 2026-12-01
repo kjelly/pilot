@@ -1,0 +1,2 @@
+error: failed to connect to the hypervisor
+error: Failed to connect socket to '/run/pilot-test/missing.sock': No such file or directory
