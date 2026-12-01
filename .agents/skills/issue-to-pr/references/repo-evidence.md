@@ -95,6 +95,10 @@ Without `target_reuse`, a target record is also kept when the base brought in on
 the manifest's top-level `non_execution_paths` (minus `non_execution_exclude` and
 every `required_paths`) that a machine record's closure cannot reach. An item's
 `rerun_paths` opts machine records with unresolved or external inputs into the
-reviewed path (`unrelated_runtime_changes`). General check receipts, review
-judgments and disputed claims in this gate continue to use the strict
-`Context.accepts()` rule.
+reviewed path (`unrelated_runtime_changes`). A `target_reuse` also covers a candidate that
+already contains the base (main never advanced past it) plus audited non-execution edits
+(`method: reviewed-non-execution-edit`; each path must be declared non-execution on the base
+manifest, a regular file and out of the closure's reach), and a reuse reviewed at an earlier
+HEAD survives the merge train's pure non-execution import (chained reuse); see the shared
+rule. General check receipts, review judgments and disputed claims in this gate continue to
+use the strict `Context.accepts()` rule.

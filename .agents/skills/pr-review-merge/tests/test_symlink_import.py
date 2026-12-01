@@ -151,6 +151,47 @@ class MatrixTests(unittest.TestCase):
         self.assertIn('symlink target resolves outside non_execution_paths: .claude/skills/evil -> playbooks/apply/x.yml', text)
 
 
+def chained_remote_verdicts(sc):
+    """The remote verifier on a lf.ChainedScenario: {verifier: (accepted, reason text)} of the attestation-free target
+    record and of the reviewed reuse that names H1, over the same GitHub-like client."""
+    out = {}
+    for name, tv in (('remote/free', sc.target_validation()),
+                     ('remote/chained', dict(sc.target_validation(), target_reuse=sc.reuse()))):
+        infra = []
+        gaps, _ = review_gate.check_target_validation(GitHubLikeClient(sc), REPO, sc.head, sc.base, {'target_validation': tv},
+                                                      base_name='main', integrated_base=True, infra=infra)
+        out[name] = (not gaps and not infra, '; '.join(gaps + infra))
+    return out
+
+
+class ChainedSymlinkImportTests(unittest.TestCase):
+    """kjelly/pilot#348 B with #373 through the REMOTE verifier (what the merge gate and the train's step 5 run): a
+    reviewed reuse chains across the train's integration by the same import proof as the attestation-free path, so a
+    symlink import is judged by where it points in both (a chain that checked for a regular file would Draft a good
+    `.claude/skills/<name>` link, or keep a link to a playbook). `GitHubLikeClient` serves the link's own blob as
+    GitHub does."""
+
+    def test_every_case_is_judged_in_the_chain_as_without_the_attestation(self):
+        cases = lf.chainable(lf.MATRIX)
+        self.assertGreater(len(cases), 40)
+        for case in cases:
+            with self.subTest(case=case.name):
+                sc = case.build_chain(self)
+                case.record(sc, 'machine')
+                lf.assert_chain_agrees(self, sc, case, chained_remote_verdicts(sc))
+
+    def test_the_chain_of_a_good_link_never_reads_it_by_path(self):
+        case = lf.MATRIX[0]
+        sc = case.build_chain(self)
+        case.record(sc, 'machine')
+        client = GitHubLikeClient(sc)
+        gaps, _ = review_gate.check_target_validation(client, REPO, sc.head, sc.base, {'target_validation': dict(
+            sc.target_validation(), target_reuse=sc.reuse())}, base_name='main', integrated_base=True, infra=[])
+        self.assertEqual([], gaps)
+        self.assertIn(('blob', sc.repo.tree(sc.head)['.claude/skills/x'][1]), client.calls)
+        self.assertEqual([], [c for c in client.calls if c[0] == 'file_at' and c[1].startswith('.claude/')])
+
+
 class RemoteReadTests(unittest.TestCase):
     """What the remote verifier reads, and what its failures mean."""
 

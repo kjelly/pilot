@@ -370,6 +370,49 @@ class CLIMockTests(unittest.TestCase):
             self.assertIn("files outside evidence_only_paths changed", " ".join(json.loads(blocked.stdout)["errors"]))
             self.assertFalse((t / "ready").exists())
 
+    def contained_api(self, t, head, edit_oid="e" * 40):
+        """GitHub's answers when the candidate already contains the base (main never advanced past it) and HEAD adds one
+        test file edit and the evidence-only record (kjelly/pilot#348 B)."""
+        BASE, TESTF = self.base_sha, "pkg/a_test.go"
+        (t / "manifest.json").write_text(json.dumps({**TARGET_MANIFEST, "non_execution_paths": ["**/*_test.go"]}))
+
+        def with_oids(*paths, **oids):
+            entries = tree(*paths)
+            for entry in entries["tree"]:
+                entry["sha"] = oids.get(entry["path"], entry["sha"])
+            return entries
+        api = {f"contents/{ART}?ref={head}": contents(ART, b"| Tested candidate | `ccccccc` |\n"),
+               "git/ref/heads/main": {"object": {"type": "commit", "sha": BASE}},
+               f"compare/{CANDIDATE}...{head}": compare("ahead", 0, CANDIDATE, [ART, TESTF]),
+               f"compare/{BASE}...{head}": compare("ahead", 0, BASE, [ART, TESTF, APP]),
+               f"compare/{CANDIDATE}...{BASE}": compare("behind", 1, BASE, []),
+               f"git/trees/{BASE}?recursive=1": tree(DEP),
+               f"git/trees/{CANDIDATE}?recursive=1": with_oids(APP, DEP, TESTF, **{TESTF: "d" * 40}),
+               f"git/trees/{head}?recursive=1": with_oids(APP, DEP, TESTF, ART, **{TESTF: edit_oid})}
+        (t / "api.json").write_text(json.dumps(api))
+
+    def test_reviewed_reuse_of_a_candidate_that_contains_the_base_passes_gate_and_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            repo, sha, evidence, env = self.make_pr(t)
+            self.contained_api(t, sha)
+            evidence["target_validation"] = self.reuse_record(sha)
+            evidence["target_validation"]["target_reuse"]["non_execution_changes"] = [
+                {"path": "pkg/a_test.go", "reason": "Test-only edit: the pilot binary is built without _test.go and no target input reads it."}]
+            passed = self.gate(repo, evidence, env)
+            self.assertEqual(0, passed.returncode, passed.stdout)
+            ready = self.gate(repo, evidence, env, "--ready")
+            self.assertEqual(0, ready.returncode, ready.stdout)
+            self.assertEqual("READY", json.loads(ready.stdout)["status"])
+            # Without the audit the same edit is refused, for the contained topology's own reason.
+            evidence["target_validation"]["target_reuse"]["non_execution_changes"] = []
+            (t / "ready").unlink()
+            blocked = self.gate(repo, evidence, env, "--ready")
+            self.assertEqual(2, blocked.returncode, blocked.stdout)
+            self.assertIn("the candidate already contains the base; every later change must be an audited non-execution "
+                          "edit: pkg/a_test.go", " ".join(json.loads(blocked.stdout)["errors"]))
+            self.assertFalse((t / "ready").exists())
+
     def test_a_skill_symlink_brought_in_by_main_keeps_the_target_record_through_the_blob_api(self):
         """kjelly/pilot#373 through pr-ready's own gate, with the real `gh_runtime.blob` and the fake `gh`: main brought a skill and
         its `.claude/skills/x` symlink; the symlink is read by blob id, kept when it points into the declared paths, refused

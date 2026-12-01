@@ -97,8 +97,11 @@ After integrating an advanced base, a base requirement with `kind: target-run`
 may accept `target_validation.target_reuse` (with `unrelated_runtime_changes` for a
 machine record whose closure has unresolved or external inputs) under the
 shared target evidence rule at `$SNAP/.agents/skills/_shared/target-evidence-reuse.md` (the verified snapshot). A base that
-brought in only `non_execution_paths` needs no `target_reuse`. A changed
-execution/dependency input still needs a new target run.
+brought in only `non_execution_paths` needs no `target_reuse`. A candidate that already
+contains the base (main did not advance past it) takes a later `*_test.go` or prose edit as
+an audited `non_execution_changes` entry (`method: reviewed-non-execution-edit`), and a
+`target_reuse` reviewed at an earlier HEAD survives the merge train's pure non-execution
+import. A changed execution/dependency input still needs a new target run.
 
 In wait mode the helper pins the evidence JSON bytes, referenced local reports/logs/artifacts, PR HEAD/base/branch, fetched base policy ref, title/body and complete review/comment content. Existing evidence-only ancestor receipts/review remain accepted at wait start; no top-level HEAD movement or artifact edit is accepted during the wait. A referenced file the PR head commits (such as the `target_validation.artifact` record or a committed log) is pinned by its Git blob at that head, as `git:<path>` with the blob's mode and object id; it must be a regular file, and while the checkout is at the PR head the worktree copy must equal the blob (this also catches edits hidden with `skip-worktree`). Because the pin and the check read Git objects, they give the same answer after `--restore-sha` has switched to a starting branch that lacks the file or holds other bytes of it. The evidence JSON and files the head does not track, such as the ignored `.pr-ready` reports, logs and receipts, are pinned by path and SHA-256 and are compared byte for byte before and after the restore; a changed pin names the paths. A legacy inline review summary remains supported; path-shaped local report references must exist. `wait-status.json` stores progress and hashes under `.pr-ready/N/`, leaving Root's `checkpoint.json` alone. Do not edit evidence while the helper is waiting; stop, revalidate and start a fresh session.
 

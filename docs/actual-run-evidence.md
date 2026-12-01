@@ -223,6 +223,13 @@ Agent 判讀先讀 command result 或 compact summary：candidate/tree、exit co
 - **帶進 closure 外的 runtime 檔**（例如其他元件的 playbook 或 spec）：獨立 reviewer
   對最新 HEAD/base 盤點，以 `target_reuse` 證明；machine record 的 closure 含
   unresolved/external 時，逐檔寫 `unrelated_runtime_changes` 理由。
+- **candidate 已含 base（main 沒有超過它）**：之後只改 `*_test.go` 或文件時沒有 base 可匯入，
+  reviewer 對最新 HEAD 以 `target_reuse` 的 `non_execution_changes` 逐檔作證（`method:
+  reviewed-non-execution-edit`）：每個路徑必須是 base manifest 宣告的 non-execution 路徑（
+  `Makefile`、`docs/verification/**` 不是）、一般檔案，且 machine record 的 closure 觸及不到；
+  執行輸入的 blob/mode 仍須與 candidate 相同。`target_reuse` 也能跨過 merge train 自己的整合
+  commit：它指向的 HEAD 之後只有 evidence-only 或純 non-execution 匯入時沿用（chained reuse），
+  含 runtime 檔、closure 可觸及的檔案或 PR 自己的新提交則重跑。
 - **一律重跑**：closure 內或其搜尋範圍可觸及的檔案、`rerun_paths`（編譯進 pilot 的
   `cmd/**`、`internal/**`、非 test 的 `.go`、`go.mod`/`go.sum`，以及 `images/**`、
   `contracts/**`、`group_vars/**`、`host_vars/**`、`ansible.cfg`、`requirements.yml`、

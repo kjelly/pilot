@@ -152,6 +152,9 @@ def reference_regex(ref: Any) -> re.Pattern[str] | None:
 
 REGULAR = ("100644", "100755")
 INCOMPLETE = "closure has unresolved or external inputs; "
+NEEDS_ADVANCED = "target reuse requires a candidate branch and an advanced base"
+# A candidate that already contains the base has nothing to import: every later change is judged as an edit.
+CONTAINED = ("the candidate already contains the base; every later change must be an audited non-execution edit")
 
 
 def timed_out(args: tuple[str, ...], exc: "bounded_run.Timeout") -> TimeoutError:
@@ -342,6 +345,7 @@ class Context:
         self.accepted: list[dict[str, Any]] = []
         self._cache: dict[str, list[str] | None] = {}
         self._target_errors: dict[str, str] = {}
+        self._topology: dict[str, str] = {}      # tested sha -> "contained" | "advanced", set by the last reuse proof
         manifest = manifest or {}
         self.required = {r["id"]: r for r in manifest.get("required_evidence", [])}
         globs = list(manifest.get("evidence_only_paths", []))
@@ -402,6 +406,19 @@ class Context:
             return None
         rc, out = git(self.worktree, "diff", "--name-only", "--no-renames", "-z", f"{self.base_ref}...{self.head}")
         return None if rc else [p for p in out.split("\0") if p]
+
+    def with_head(self, head: str) -> "Context":
+        """The same gate run at another HEAD: this context's manifest, base and I/O, with caches and accepted proofs of its
+        own. A chained reuse validates what a reviewer attested at an earlier HEAD of the branch (`accepts_target`). A
+        subclass that holds per-HEAD state of its own overrides this."""
+        other = copy.copy(self)
+        other.head = head
+        other.accepted = []
+        other._cache = {}
+        other._target_errors = {}
+        other._topology = {}
+        other._review_errors = {}
+        return other
 
     def accepts(self, sha: Any, label: str) -> bool:
         """True if evidence taken at `sha` still covers HEAD."""
@@ -577,8 +594,13 @@ class Context:
         return (safe_path(path) and any(rx.match(path) for rx in self.non_execution) and
                 not any(rx.match(path) for rx in self.execution_floor))
 
-    def _base_fork(self, sha: str, base: str) -> tuple[str | None, str | None]:
-        """The candidate's single fork from an advanced base that HEAD fully integrates."""
+    def _base_fork(self, sha: str, base: str, *, allow_contained: bool = False) -> tuple[str | None, str | None]:
+        """The candidate's single fork from an advanced base that HEAD fully integrates.
+
+        With `allow_contained` (only the reviewed target reuse, `_verify_target_trees`) a candidate that already
+        contains the base is accepted too: the fork is the base itself, there is nothing to import, and the caller
+        proves that every later change is evidence-only or an audited non-execution edit. Every refusal starts with
+        `NEEDS_ADVANCED` and names its own case."""
         old_to_head = self.comparison(sha, self.head)
         base_to_head = self.comparison(base, self.head)
         fork = self.comparison(sha, base)
@@ -586,8 +608,14 @@ class Context:
             return None, "tested candidate is not an ancestor of HEAD"
         if not base_to_head or not base_to_head["ancestor"]:
             return None, "current base has not been integrated into HEAD"
-        if not fork or fork["merge_base"] in (sha, base):
-            return None, "target reuse requires a candidate branch and an advanced base"
+        if not fork:
+            return None, NEEDS_ADVANCED + ": no single merge base joins the candidate and the base (a criss-cross history)"
+        if fork["merge_base"] == sha:
+            return None, NEEDS_ADVANCED + ": the candidate is on the base, not a branch of its own"
+        if fork["merge_base"] == base:
+            if allow_contained:
+                return base, None
+            return None, NEEDS_ADVANCED + ": the candidate already contains the base"
         return fork["merge_base"], None
 
     def _non_execution_import(self, sha: Any, machine: dict[str, Any] | None, *,
@@ -857,15 +885,79 @@ class Context:
                 reuse["execution_paths"] = machine["execution_paths"]
         errors = self._target_reuse_errors(sha, reuse, machine, item)
         if errors:
+            reviewed_head = reuse.get("head_sha") if isinstance(reuse, dict) else None
+            if reviewed_head != self.head and isinstance(reviewed_head, str) and SHA.fullmatch(reviewed_head):
+                chained, why = self._chained_reuse(sha, label, reuse, artifact, item)
+                if chained:
+                    return True
+                if why:
+                    errors = errors + ["chained reuse: " + why]
             self._target_errors[str(sha)] = "; ".join(errors)
             return False
-        self.accepted.append({"label": label, "from": sha, "head": self.head,
-                              "method": "reviewed-base-integration", "base": reuse["base_sha"],
-                              "execution_paths": reuse["execution_paths"],
-                              "non_execution_changes": reuse["non_execution_changes"],
-                              "unrelated_runtime_changes": reuse.get("unrelated_runtime_changes", []),
-                              "closure_complete": None if machine is None else machine["complete"]})
+        self.accepted.append(self._reuse_record(sha, label, self.head, reuse, machine))
         return True
+
+    def _reuse_record(self, sha: str, label: str, head: str, reuse: dict[str, Any],
+                      machine: dict[str, Any] | None) -> dict[str, Any]:
+        """The `delta_accepted` entry of a reviewed reuse: the candidate already contains the base (an audited
+        non-execution edit) or the base was imported into the candidate's branch."""
+        contained = self._topology.get(sha) == "contained"
+        return {"label": label, "from": sha, "head": head,
+                "method": "reviewed-non-execution-edit" if contained else "reviewed-base-integration",
+                "base": reuse["base_sha"], "execution_paths": reuse["execution_paths"],
+                "non_execution_changes": reuse["non_execution_changes"],
+                "unrelated_runtime_changes": reuse.get("unrelated_runtime_changes", []),
+                "closure_complete": None if machine is None else machine["complete"]}
+
+    def _chained_reuse(self, sha: str, label: str, reuse: dict[str, Any], artifact: Any,
+                       item: dict[str, Any] | None) -> tuple[bool, str]:
+        """A reviewed reuse that names an earlier HEAD of this branch (H1), when HEAD is H1 plus later commits.
+
+        Two proofs, each of which the gates accept on its own: the reuse holds at H1 (its HEAD, with the base H1
+        contains: `with_head`), and every change from H1 to HEAD is evidence-only or a pure import of declared
+        non-execution files no recorded input can reach (`_non_execution_import`, which also demands that HEAD
+        carry the base's changes). The merge train's integration commit is such a change. Neither proof relaxes the
+        other: the candidate's execution inputs are then byte- and mode-identical at HEAD, which is checked once more
+        here. Returns (accepted, why not); `why` is empty when the reuse is not chain-shaped."""
+        reviewed = reuse["head_sha"]
+        order = self.comparison(reviewed, self.head)
+        if not order or not order["ancestor"]:
+            return False, f"the HEAD the reuse was reviewed at ({reviewed[:12]}) is not an ancestor of this HEAD"
+        inner = self.with_head(reviewed)
+        reviewable = item is not None and "rerun_paths" in item
+        inner_machine, scope = None, copy.deepcopy(reuse)
+        if artifact is not None:
+            inner_machine, errors = inner._machine_scope(sha, artifact, allow_incomplete=reviewable)
+            if errors:
+                return False, f"at {reviewed[:12]}: " + "; ".join(errors)
+            if inner_machine is not None:
+                scope["execution_paths"] = inner_machine["execution_paths"]
+        errors = inner._target_reuse_errors(sha, scope, inner_machine, item)
+        if errors:
+            return False, f"the reuse does not hold at {reviewed[:12]}: " + "; ".join(errors)
+        machine = None
+        if artifact is not None:
+            machine, errors = self._machine_scope(sha, artifact, allow_incomplete=True)
+            if errors:
+                return False, "; ".join(errors)
+        delta = self.delta_files(reviewed)
+        if delta is None:
+            return False, f"the changes since {reviewed[:12]} cannot be listed"
+        evidence_only = not delta or (bool(self.patterns) and all(any(rx.match(p) for rx in self.patterns) for p in delta))
+        if not evidence_only:
+            _, errors = self._non_execution_import(reviewed, machine)
+            if errors:
+                return False, f"since {reviewed[:12]}: " + "; ".join(errors)
+        tested, head = self.tree_entries(sha), self.tree_entries(self.head)
+        if tested is None or head is None:
+            return False, "complete Git trees unavailable for chained reuse"
+        for path in scope["execution_paths"]:
+            if tested.get(path) != head.get(path):
+                return False, "execution input changed, missing or not a regular file: " + path
+        record = inner._reuse_record(sha, label, self.head, scope, inner_machine)
+        record.update(chained_from=reviewed, imported_since=sorted(p for p in delta if not any(rx.match(p) for rx in self.patterns)))
+        self.accepted.append(record)
+        return True, ""
 
     def _target_reuse_errors(self, sha: Any, reuse: Any, machine: dict[str, Any] | None = None,
                              item: dict[str, Any] | None = None) -> list[str]:
@@ -888,9 +980,11 @@ class Context:
     def _verify_target_trees(self, sha: str, base: str, reuse: dict[str, Any],
                              machine: dict[str, Any] | None = None,
                              item: dict[str, Any] | None = None) -> list[str]:
-        fork, error = self._base_fork(sha, base)
+        fork, error = self._base_fork(sha, base, allow_contained=True)
         if error:
             return [error]
+        contained = fork == base
+        self._topology[sha] = "contained" if contained else "advanced"
         scope = reuse.get("execution_paths")
         if (not isinstance(scope, list) or not scope or
                 any(not safe_path(p) for p in scope) or len(set(scope)) != len(scope)):
@@ -938,10 +1032,20 @@ class Context:
         for path in changed:
             if any(rx.match(path) for rx in self.patterns):
                 continue
+            if contained and path not in exemptions:
+                return [f"{CONTAINED}: {path}"]
             if path in exemptions:
                 # A symlink/submodule is not a documentation or test text edit.
                 if any(t.get(path) and t[path][0] not in REGULAR for t in (tested, head)):
                     return ["non-execution audit cannot exempt a symlink or submodule: " + path]
+                if contained:
+                    # Nothing is imported here, so an audit is all that keeps the edit away from a new run: the base
+                    # manifest must declare the path non-execution (strictly narrower than `non_runtime_path`: no
+                    # Makefile, no docs/verification unless declared), and no recorded input can reach it.
+                    if not self.non_execution_path(path):
+                        return [f"{CONTAINED}: {path} is not a declared non-execution path"]
+                    if machine is not None and (reach := self._closure_reach(path, machine)):
+                        return [f"{CONTAINED}: {path} is reachable from the recorded closure ({reach})"]
                 continue
             # Pure upstream import: candidate had no local edit, and HEAD kept base
             # byte for byte. This rejects unreviewed blends/conflict resolutions,

@@ -95,7 +95,11 @@ only when its target resolves inside those paths, read by blob id: `target-evide
 "Symlinks"); a machine
 record whose closure has unresolved or external inputs takes the reviewed path only
 when the manifest item declares `rerun_paths`, with `unrelated_runtime_changes`
-for each imported runtime file. These are the only alternatives to the evidence-only
+for each imported runtime file. A reviewed `target_reuse` also covers a candidate that already contains the base
+(main never advanced past it) with audited non-execution edits, each declared non-execution on
+the base manifest, a regular file and out of the closure's reach (`method:
+reviewed-non-execution-edit`), and a reuse reviewed at an earlier HEAD survives the merge
+train's pure non-execution import (chained reuse). These are the only alternatives to the evidence-only
 candidate delta above. The original `tested_revision` is retained. It does not relax reviewed HEAD/base,
 current-HEAD tests or CI; the gate verifies complete trees, scoped modes/blobs
 and pure upstream imports using the shared implementation.

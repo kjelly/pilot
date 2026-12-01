@@ -81,6 +81,34 @@ class MatrixTests(unittest.TestCase):
             self.assertIn(reason, said)
 
 
+class ChainedSymlinkImportTests(unittest.TestCase):
+    """The reviewed reuse CHAINS across the merge train's integration (kjelly/pilot#348 B): it holds at its own HEAD
+    (H1) and every change since is a pure import of declared non-execution files. That import proof is
+    `_non_execution_import`, so a symlink is judged by where it points exactly as on the attestation-free path: a
+    chain that judged it by a regular-file check would Draft a PR (a good link) that the attestation-free path keeps,
+    or keep one (a link to a playbook) that it refuses. Every matrix case a chain can express is run through both."""
+
+    def test_every_case_is_judged_in_the_chain_as_without_the_attestation(self):
+        cases = lf.chainable(lf.MATRIX)
+        self.assertGreater(len(cases), 40)
+        for case in cases:
+            with self.subTest(case=case.name):
+                sc = case.build_chain(self)
+                case.record(sc, "machine")
+                lf.assert_chain_agrees(self, sc, case, lf.chain_verdicts(re_, sc))
+
+    def test_an_accepted_chain_is_reported_with_the_imported_link(self):
+        case = lf.MATRIX[0]
+        sc = case.build_chain(self)
+        case.record(sc, "machine")
+        ctx = re_.Context.load(sc.path, sc.head, lf.REMOTE, integrated_base=True)
+        self.assertTrue(ctx.accepts_target(sc.candidate, "actual-run", sc.reuse(), lf.ART, lf.RID))
+        accepted = ctx.report()["delta_accepted"][-1]
+        self.assertEqual("reviewed-base-integration", accepted["method"])
+        self.assertEqual(sc.reviewed_head, accepted["chained_from"])
+        self.assertEqual(sorted(case.main), accepted["imported_since"])
+
+
 class LinkTargetTests(unittest.TestCase):
     """The link's bytes come from Git, are checked against the id the tree names, and a link that cannot be read is
     refused, never guessed."""

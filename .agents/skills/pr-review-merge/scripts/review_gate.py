@@ -451,10 +451,13 @@ def train_import_invalidates_record(manifest: dict[str, Any] | None, tv: Any,
     `rerun_paths`), empty lists when nothing does.
 
     After the train integrates the live base, the saved evidence keeps the record only through an
-    evidence-only delta or a pure import of `non_execution_paths` (a reviewed `target_reuse` names the
-    old HEAD and base, so it cannot match the train's new HEAD). An imported file that is neither
+    evidence-only delta or a pure import of `non_execution_paths`. That holds for a reviewed
+    `target_reuse` as well (kjelly/pilot#348 B): it names the HEAD it was reviewed at, which is no longer
+    the train's new HEAD, so `Context.accepts_target` chains it: the reuse must hold at its own HEAD and
+    every change since must be evidence-only or such a pure import. An imported file that is neither
     evidence-only nor non-execution therefore always ends in the train's step-5 Draft ("the target
-    record no longer covers HEAD"). Deciding it here is the same verdict, before the PR waits in the
+    record no longer covers HEAD"), with or without a `target_reuse`, and a pure non-execution import
+    ends in none (a symlink: below). Deciding it here is the same verdict, before the PR waits in the
     queue for an integration and a CI run that can only end in Draft. Files that are non-execution but
     reachable from a recorded closure are left to the train, which reads the closure after integrating.
 
