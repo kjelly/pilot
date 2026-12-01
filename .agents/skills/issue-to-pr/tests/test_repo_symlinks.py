@@ -13,6 +13,12 @@ path of the repository (`_shared` is the one suite allowed to, and its tests ass
 `.github/pr-evidence.json` is a named source of the suite (a manifest change selects it), while the tree is read by `git` the
 way the gates read it, which the derivation cannot name, so a link added in a change that touches nothing else this suite
 reads is checked by CI's run of every suite.
+
+What this guard does not cover: it runs under CI's `make skill-test` (the `skills` and `full` profiles). CI's `docs` profile
+(a change of only .md files under docs/superpowers/{plans,specs}/ and docs/evidence/) skips it, so a bad link at such a name
+is not checked by it; the Go `TestAgentSkill*` layout test, which always runs, pins every `.claude/skills/<name>` link
+(it must point at its skill). Locally, `skill_suites.py` derives only `_shared` for a change that adds a skill and its link,
+so CI is the backstop. A bad link that slips through only makes other PRs rerun their target validation (fail-safe).
 """
 import json
 import shutil

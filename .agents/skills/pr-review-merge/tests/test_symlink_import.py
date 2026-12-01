@@ -3,8 +3,10 @@
 The same `link_fixture.MATRIX` that issue-to-pr's `test_symlink_import.py` runs through every local verifier is run
 here through the REMOTE verifier too (`RemoteContext` via `check_target_validation`, which is what the merge gate, the
 train's step 5 and pr-ready's target check run) and the train's prediction (`train_import_invalidates_record`), over
-the same real bare Git repository. The verdicts must agree: a remote verifier that reads a link differently from the
-local one is a gate that passes in one place and Drafts in another.
+the same real bare Git repository. The verifiers' verdicts must agree: a remote verifier that reads a link differently
+from the local one is a gate that passes in one place and Drafts in another. The prediction is only checked one way, and
+only for a symlink import: it may be optimistic about a link but is never stricter than the gate on it (it is not a general
+guarantee: a path changed byte-identically by the PR and by main is flagged by the prediction and accepted by the gate).
 
 The remote client answers GitHub's reads from Git AS GITHUB ANSWERS THEM. In particular its `file_at` FOLLOWS a symlink
 to a file and refuses a link to a directory, as the contents API does (real captures: fixtures/github_api.json,
@@ -102,7 +104,7 @@ def remote_verdicts(sc, client=None):
 class MatrixTests(unittest.TestCase):
     LOCAL = ('target/local', 'target/integrated', 'check_required')
 
-    def test_every_verifier_agrees_on_every_case_and_the_prediction_is_never_stricter(self):
+    def test_every_verifier_agrees_on_every_case_and_the_prediction_is_never_stricter_on_a_link(self):
         for case in lf.MATRIX:
             for kind in case.records:
                 with self.subTest(case=case.name, record=kind):
@@ -119,9 +121,10 @@ class MatrixTests(unittest.TestCase):
                             expected = case.reviewed if verifier in ('target/reviewed', 'remote/reviewed') else case.reason
                             self.assertIn(expected, text, verifier)
                     self.assertEqual(1, len({ok for ok, _ in verdicts.values()}), verdicts)
-                    # `train_import_invalidates_record` is only a prediction: the train re-decides after it integrates,
-                    # so it may be optimistic (a bad link at a declared path passes it and is Drafted at step 5),
-                    # never stricter than the gate.
+                    # `train_import_invalidates_record` is only a prediction, and every case here is a symlink import:
+                    # the train re-decides after it integrates, so the prediction may be optimistic (a bad link at a
+                    # declared path passes it and is Drafted at step 5) but is never stricter than the gate on a link.
+                    # Not a general guarantee: see the module docstring.
                     predicted = review_gate.train_import_invalidates_record(sc.manifest, sc.target_validation(),
                                                                             sc.base_import())
                     if predicted['files']:

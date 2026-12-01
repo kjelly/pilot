@@ -567,8 +567,9 @@ class Context:
                               require_non_execution: bool = True) -> tuple[dict[str, Any], list[str]]:
         """Every change since `sha` is evidence-only or a pure base import (the file is unchanged at
         `sha` since the fork and equals the base at HEAD). With `require_non_execution` each imported
-        file must also be a declared non-execution regular file the recorded closure cannot reach;
-        without it any pure import passes (review reuse across a merge-train base integration).
+        file must also be a declared non-execution path, a regular file or a symlink that `_link_problem`
+        accepts, that the recorded closure cannot reach; without it any pure import passes (review reuse
+        across a merge-train base integration).
         Both modes also require HEAD to carry every base change since the fork (see the last loop)."""
         what = "non-execution reuse" if require_non_execution else "base-import reuse"
         if require_non_execution and not self.non_execution:

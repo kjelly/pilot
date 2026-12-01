@@ -458,10 +458,14 @@ def train_import_invalidates_record(manifest: dict[str, Any] | None, tv: Any,
     queue for an integration and a CI run that can only end in Draft. Files that are non-execution but
     reachable from a recorded closure are left to the train, which reads the closure after integrating.
 
-    It reads NAMES only, so it can be optimistic but never stricter than the train: a symlink at a declared path
-    (`.claude/skills/<name>`, kjelly/pilot#373) is judged by where it points, which only the train can read (the link's
-    blob and the integrated tree), so a link that points outside `non_execution_paths` passes here and is Drafted by
-    the train's step 5 after one integration and CI run. A Draft decided here is always a Draft the train would give.
+    For a symlink import it reads NAMES only. A symlink at a declared path (`.claude/skills/<name>`, kjelly/pilot#373)
+    is judged by where it points, which only the train can read (the link's blob and the integrated tree), so a link
+    that points outside `non_execution_paths` passes here and is Drafted by the train's step 5 after one integration
+    and CI run: the prediction can be optimistic about a link, but on a link it is never stricter than the gate (a link
+    at an undeclared path is flagged here and refused by the gate too; `tests/test_symlink_import.py` checks this on
+    every case of its matrix). That is all it claims. It is not a general guarantee: a path that the PR candidate and
+    main changed byte-identically (both add the same file) is in `base_import`, so it is flagged here while the gate
+    sees no delta for it and accepts it. That exception predates the symlink rule and is outside kjelly/pilot#373.
     """
     empty: dict[str, list[str]] = {"files": [], "rerun": []}
     if manifest is None or not isinstance(tv, dict) or tv.get("decision") != "required" or not base_import:
