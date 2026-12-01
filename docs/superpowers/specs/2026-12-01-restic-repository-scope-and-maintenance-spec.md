@@ -76,10 +76,10 @@
 
 ### 5.2 未知項（動手前先實測，不憑文件假設，AGENTS §5.6）
 
-- **U1** `restic forget`（不帶 `--prune`）取得的是獨占鎖還是非獨占鎖。
+- **U1**（已實測，2026-12-01）`restic forget`（不帶 `--prune`）取得的是**獨占鎖**，連 `--dry-run` 也是：別台的備份持有非獨占鎖（鎖物件 `"exclusive": false`）時，`forget`、`forget --dry-run` 都在 `--retry-lock` 的等待後失敗（restic 0.16.4 在 VM、0.18.0 在本機；結束碼 0.16.4 是 1、0.18.0 是 11）。所以 maintainer 的每個 `forget` 與最後的 `prune` 都要等到沒有任何備份在跑，上限是各自的 `restic_lock_retry`（預設 120 秒）；member 很多時最壞等待是 `(member 數 + 1) × restic_lock_retry`。紀錄見 `docs/evidence/restic-maintenance/LATEST.md`。
 - **U2** SeaweedFS 4.37 的 `Write:<bucket>/<prefix>` 是否真能限縮路徑（PR 2）。
 - **U3** 既有 repository 的舊快照 host 欄位是 OS hostname，與新的 `--host <inventory 名稱>` 不同時的遷移方式；否則舊快照永遠不會被修剪。
-- **U4** `restic prune --dry-run` 在 restic 0.18 是否取鎖與耗時（決定 `restic-maintenance.md` C9 的 verify timeout）。
+- **U4**（已實測，2026-12-01）`restic prune --dry-run` 同樣取獨占鎖（0.16.4 與 0.18.0 都是），有備份在跑時等 `--retry-lock` 後失敗。無競爭時，一個約 15 筆快照、資料很小的 repository 上：`forget --dry-run` 0.7 秒、`prune --dry-run` 0.7 秒、整支維護腳本 dry-run（spec C9）2.2 秒，所以 verify 的 180 秒 timeout 足夠；大型 repository 的 `prune` 耗時沒有量，要再確認。C9 在有備份同時進行時會失敗，這是預期行為，不是維護腳本壞了。
 
 ### 5.3 風險與破壞性邊界
 

@@ -287,8 +287,10 @@ restic 的快照是累加的，不是覆寫的，這也是選它而非單純 `ta
 
 > **狀態**：本節是 `restic-backup-apply.yml` v1.6 與新 component `restic-maintenance` 的**操作契約**。
 > 行為已用真實 ansible（假 `systemctl`）與真實 restic 在本機測過（`internal/spec/restic_*_test.go`），
-> **尚未**依 AGENTS.md §1.4 在 vm-target 實跑；`docs/evidence/restic-maintenance/LATEST.md` 落地之前，
-> 不要把本節當成已在目標環境驗證過。§1–§6 其餘內容描述的是 v1.5 以前的實測，節內凡提到
+> 並依 AGENTS.md §1.4 在 vm-target 的 3 節點拓樸（SeaweedFS、maintainer 兼 member、另一台 member）實跑：
+> L3 check-mode、apply、verify（`restic-backup` 24/24、`restic-maintenance` 10/10）、冪等 `changed=0` 全過，
+> 另做了失敗注入、鎖行為量測與 decommission 實跑，見 [LATEST.md](../evidence/restic-maintenance/LATEST.md)。
+> 該次實跑只涵蓋 Ubuntu 24.04、一台 SeaweedFS、很小的 repository；EL 與大型 repository 沒有測。§1–§6 其餘內容描述的是 v1.5 以前的實測，節內凡提到
 > 「每台自己 `forget --prune`」「apply 後自動排程」之處，以本節為準。
 
 | 項目 | v1.5 以前 | v1.6 | 操作者要做什麼 |
