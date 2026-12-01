@@ -7,7 +7,12 @@ classifier (`Context._link_problem`) on the real tree at HEAD, instead of being 
 manifest drifts: a symlink at a declared path must classify as accepted, and a symlink the manifest does not declare must
 be on the list below with the decision that left it undeclared.
 
-The tree is read through `git` (the tracked tree at HEAD, which is what a gate reads), the manifest from this checkout.
+The tree is read through `git` (the tracked tree at HEAD, which is what a gate reads) run from this directory, the manifest
+from this checkout. Neither hands the repository root to a process, because that would make this suite's derivation claim every
+path of the repository (`_shared` is the one suite allowed to, and its tests assert that nobody else does):
+`.github/pr-evidence.json` is a named source of the suite (a manifest change selects it), while the tree is read by `git` the
+way the gates read it, which the derivation cannot name, so a link added in a change that touches nothing else this suite
+reads is checked by CI's run of every suite.
 """
 import json
 import shutil
@@ -36,7 +41,7 @@ UNDECLARED = {
 def git_available():
     if not shutil.which("git"):
         return False
-    return subprocess.run(["git", "-C", str(REPO), "rev-parse", "--git-dir"], capture_output=True).returncode == 0
+    return subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True, cwd=HERE).returncode == 0
 
 
 @unittest.skipUnless(git_available(), "needs a git checkout of the repository (a git-less export has no tree to read)")
@@ -44,9 +49,9 @@ class RepositorySymlinkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.manifest = json.loads(MANIFEST.read_text())
-        cls.head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True,
-                                  check=True).stdout.strip()
-        cls.ctx = re_.Context(REPO, cls.head, cls.manifest, [], [])
+        cls.head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+                                  cwd=HERE).stdout.strip()
+        cls.ctx = re_.Context(HERE, cls.head, cls.manifest, [], [])
         cls.tree = cls.ctx.tree_entries(cls.head)
         cls.links = sorted(path for path, (mode, _) in cls.tree.items() if mode == re_.LINK)
 

@@ -17,6 +17,7 @@ guards overlap with others, so a refusal for some other reason cannot stand in f
 import hashlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -132,7 +133,8 @@ class BlobIdTests(unittest.TestCase):
         """`git hash-object` is the oracle: the id a tree names is the SHA-1 of `blob <len>\\0<bytes>`."""
         for data in (b"", b"../../.agents/skills/a", b"a\n", b"\0\xff\xfe", b"x" * 5000, "中文".encode()):
             with self.subTest(size=len(data)):
-                git = subprocess.run(["git", "hash-object", "--stdin"], input=data, capture_output=True, check=True)
+                git = subprocess.run(["git", "hash-object", "--stdin"], input=data, capture_output=True, check=True,
+                                     cwd=tempfile.gettempdir())  # it reads no repository: keep it out of this one
                 self.assertEqual(git.stdout.decode().strip(), re_.git_blob_oid(data))
         self.assertEqual(hashlib.sha1(b"blob 3\0abc").hexdigest(), re_.git_blob_oid(b"abc"))
 
