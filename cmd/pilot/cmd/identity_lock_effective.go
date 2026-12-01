@@ -262,15 +262,13 @@ func loadEffectiveTargetGroup(ctx context.Context, extraArgs []string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("ansible-inventory --list (extra vars only): %w: %s", childproc.Cause(ctx, err), strings.TrimSpace(stderr.String()))
 	}
-	var doc struct {
-		Meta struct {
-			HostVars map[string]map[string]any `json:"hostvars"`
-		} `json:"_meta"`
+	// The one parser of a listing: it refuses a masked one whose structure is not there, which would
+	// otherwise be read as "no extra vars set target_group" (issue #456).
+	snapshot, err := parseDeployInventorySnapshot(stdout.String())
+	if err != nil {
+		return "", fmt.Errorf("ansible-inventory --list (extra vars only): %w", err)
 	}
-	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil {
-		return "", listingParseError("parse ansible-inventory output (extra vars only)", stdout.String(), err)
-	}
-	for host := range doc.Meta.HostVars {
+	for host := range snapshot.HostVars {
 		if host != extraVarsHost {
 			if ansible.Masked(host) {
 				// A vault value that is a part of "localhost" masked the name of the one host.
@@ -279,7 +277,7 @@ func loadEffectiveTargetGroup(ctx context.Context, extraArgs []string) (string, 
 			return "", fmt.Errorf("ansible-inventory (extra vars only) listed host %q; only %q is expected, so it is not the document this reads", host, extraVarsHost)
 		}
 	}
-	return targetGroupFromExtraVars(doc.Meta.HostVars[extraVarsHost])
+	return targetGroupFromExtraVars(snapshot.HostVars[extraVarsHost])
 }
 
 // targetGroupFromExtraVars is the pattern the `hosts:` of the identity

@@ -76,6 +76,26 @@ func TestIdentityLockTargetRefusesWhatAnsibleMasked(t *testing.T) {
 			want: []string{"2.22"}},
 		{name: "the extra-vars-only listing does not parse: a masked number", inventory: effectiveInventory, replay: maskedReplay{extraVars: "extra-vars-number-masked-list.stdout"},
 			want: []string{"2.22"}},
+		// The structure of the run's listing is masked (a vault value "meta", "hostvars" or "hosts"): a
+		// host with no entry is not a host with no variables, and a group with no `hosts` is not an
+		// empty one. On the base the lock reads the empty hostvars and derives the inventory name
+		// with the default connection (ipa-1, no user, no error) where the playbook uses 192.0.2.10
+		// as root.
+		{name: "S1: _meta is masked in the run's listing", inventory: effectiveInventory, replay: maskedReplay{runVars: "struct-meta-masked-list.stdout"},
+			want: []string{"2.22", "`_meta`"}},
+		{name: "S2: hostvars is masked in the run's listing", inventory: effectiveInventory, replay: maskedReplay{runVars: "struct-hostvars-masked-list.stdout"},
+			want: []string{"2.22", "`hostvars`"}},
+		{name: "S3: the hosts of a group are masked in the run's listing (conservative: a host list is not read as empty)", inventory: effectiveInventory, replay: maskedReplay{runVars: "struct-hosts-masked-list.stdout"},
+			want: []string{"2.22", "`hosts`"}},
+		// The extra-vars-only listing: with `_meta` or `hostvars` masked, `target_group: other` is
+		// in the capture and does not show, so the lock must not go to the default group (the base
+		// locks ipa-1 while the playbook runs on ipa-2).
+		{name: "S4: _meta is masked in the extra-vars listing that says target_group is other", inventory: effectiveInventory, replay: maskedReplay{extraVars: "extra-vars-struct-meta-masked-list.stdout"},
+			want: []string{"2.22", "`_meta`"}},
+		{name: "S5: hostvars is masked in the extra-vars listing that says target_group is other", inventory: effectiveInventory, replay: maskedReplay{extraVars: "extra-vars-struct-hostvars-masked-list.stdout"},
+			want: []string{"2.22", "`hostvars`"}},
+		{name: "S6: the hosts of a group are masked in the extra-vars listing (conservative)", inventory: effectiveInventory, replay: maskedReplay{extraVars: "extra-vars-struct-hosts-masked-list.stdout"},
+			want: []string{"2.22", "`hosts`"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inv := writeEffectiveInventory(t, tc.inventory)
@@ -130,6 +150,29 @@ func TestIdentityLockTargetStillReadsWhatAnsibleDidNotMask(t *testing.T) {
 		}
 		if host != "ipa-1" || target.Host != "ipa-1" {
 			t.Fatalf("host %q, target %+v: want the inventory name for a host with no ansible_host", host, target)
+		}
+	})
+
+	t.Run("only group names are masked in the run's listing: the structure is whole and is read", func(t *testing.T) {
+		// groupname-masked-list.stdout: the groups all and freeipa-server print as <mask> and
+		// freeipa-<mask>; the host entry and its group list are there.
+		inv := writeEffectiveInventory(t, effectiveInventory)
+		maskedInventoryReplay(t, maskedReplay{runVars: "groupname-masked-list.stdout"})
+		host, target, err := lockTargetFor(t, inv, nil, "-e", "@"+maskedLockVars(t))
+		if err != nil {
+			t.Fatalf("a listing with only masked group names was refused: %v", err)
+		}
+		if host != "ipa-1" || target.Host != "192.0.2.10" || target.User != "root" {
+			t.Fatalf("host %q, target %+v: want ipa-1 at 192.0.2.10 as root", host, target)
+		}
+	})
+
+	t.Run("only the group name of the extra-vars listing is masked and no target_group is set: the default group", func(t *testing.T) {
+		inv := writeEffectiveInventory(t, effectiveInventory)
+		maskedInventoryReplay(t, maskedReplay{extraVars: "extra-vars-groupname-masked-list.stdout"})
+		host, _, err := lockTargetFor(t, inv, nil, "-e", "@"+maskedLockVars(t))
+		if err != nil || host != "ipa-1" {
+			t.Fatalf("host %q, err %v: the default target group was not used", host, err)
 		}
 	})
 

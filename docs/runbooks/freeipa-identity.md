@@ -193,6 +193,16 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   與 Go engine 的 preflight 對遮罩過的連線設定直接拒絕：`ansible_host`、`ansible_user` 等 ssh 連線變數含
   `$REDACTED$`、`target_group` 被遮蔽、要鎖的主機名稱或它的變數名稱被遮蔽（找不到它的 hostvars 就不是
   「沒有變數」）都明確拒絕並指名原因，不再靠 sshdial 擋下 `$` 的偶然，也不再用 inventory 名稱當鎖的目標。
+  **結構被遮蔽**：遮罩是對整份輸出的子字串取代、沒有最短長度或字界，所以 vault 值如果剛好是（或是其中一段）
+  列表本身用的字（`meta`、`_meta`、`_`、`hostvars`、`vars`、`host`、`hosts`、`children`），列表的 `_meta`、
+  `_meta.hostvars`、群組的 `hosts` 或 `children` 這些 key 本身就被遮蔽。找不到 key 不等於容器是空的
+  （沒有 `hostvars` 不是「沒有主機有變數」，沒有 `_meta` 不是「extra vars 沒設 `target_group`」），所以含
+  `$REDACTED$` 的列表，只要 `_meta`（要是 object）、`_meta.hostvars`（每台主機的條目要是 object）、
+  每個群組只有 `hosts` 與 `children` 兩種 key 而且都是名稱的 array 其中之一沒有原樣在，整份列表就以
+  `ansible-masked` 擋下（lock 與 Go engine 都是；訊息只指名是哪個結構，不印被遮蔽的 key 或任何值）。
+  只有群組**名稱**被遮蔽（例如 vault 值是 `ungrouped` 的一部分，印成 `un$REDACTED$ed`）不擋：群組是整個走訪的，
+  名稱是什麼不影響結論。群組的 `hosts` 或 `children` 被遮蔽時一律拒絕，是保守的：被遮蔽的 key 底下
+  原本有什麼無從得知。沒有 `$REDACTED$` 的列表不受影響，照舊讀取。
   只含遮罩值、但鎖不讀的變數（例如 `ipa_admin_password`）不會被拒絕。**不在這個變更**：deploy 的 preflight、
   verify 的 `--one-line` 與 `--host` 解析、gateway-scope、診斷工具等其他讀 Ansible 輸出的地方在 2.22 上
   仍會讀到遮罩字樣，2.22 是否支援是 #455 待人決定的事。沒有密碼操作的使用者（已經有密碼、

@@ -2891,6 +2891,11 @@ func parseDeployInventorySnapshot(rawOutput string) (deployInventorySnapshot, er
 	if err := json.Unmarshal([]byte(rawOutput), &raw); err != nil {
 		return deployInventorySnapshot{}, listingParseError("parse ansible-inventory output", rawOutput, err)
 	}
+	// In a listing that holds the placeholder, a missing container is not an empty one: the
+	// structure decoded below must be there literally (issue #456).
+	if err := listingStructureError(raw, rawOutput); err != nil {
+		return deployInventorySnapshot{}, err
+	}
 	var meta struct {
 		HostVars map[string]map[string]any `json:"hostvars"`
 	}
@@ -2914,7 +2919,12 @@ func parseDeployInventorySnapshot(rawOutput string) (deployInventorySnapshot, er
 		}
 		var entry group
 		if err := json.Unmarshal(value, &entry); err != nil {
-			return deployInventorySnapshot{}, listingParseError(fmt.Sprintf("parse inventory group %q", name), rawOutput, err)
+			what := fmt.Sprintf("parse inventory group %q", name)
+			if ansible.Masked(rawOutput) {
+				// The name may be a masked one: it is not echoed.
+				what = "parse an inventory group"
+			}
+			return deployInventorySnapshot{}, listingParseError(what, rawOutput, err)
 		}
 		groupsRaw[name] = entry
 	}
@@ -2926,6 +2936,11 @@ func parseDeployInventorySnapshot(rawOutput string) (deployInventorySnapshot, er
 			return hosts, nil
 		}
 		if visiting[group] {
+			if ansible.Masked(rawOutput) {
+				// Two groups whose names Ansible masked to the same text look like a cycle; the name
+				// is not echoed.
+				return nil, fmt.Errorf("%w (%s): the groups of the listing form a cycle", errAnsibleMasked, ansible.MaskedCause)
+			}
 			return nil, fmt.Errorf("inventory group cycle at %q", group)
 		}
 		visiting[group] = true

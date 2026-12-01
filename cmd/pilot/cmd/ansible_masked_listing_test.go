@@ -33,8 +33,8 @@ func TestTheMaskedCapturesAreMaskedOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 10 {
-		t.Fatalf("%d captures in %s, want the 10 the tests list", len(entries), maskedFixtureDir)
+	if len(entries) != 23 {
+		t.Fatalf("%d captures in %s, want the 23 the tests list", len(entries), maskedFixtureDir)
 	}
 	for _, e := range entries {
 		data, err := os.ReadFile(filepath.Join(maskedFixtureRoot, e.Name()))

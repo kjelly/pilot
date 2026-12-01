@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,12 +18,13 @@ import (
 // value out of it either refuses by name with the cause, or never reads that value.
 //
 // The generic loader (loadDeployInventorySnapshotWithArgs) is where the listing becomes a
-// snapshot, so the two things that make a read of a masked listing wrong are settled here once:
-// a document that does not parse and holds the placeholder says why (listingParseError), and the
-// variables of one host are read through hostVarsOf, which refuses a host whose entry is not all
-// there because its name, or the name of one of its variables, was masked. The guard
-// TestRegression_ListingReadersAreClassifiedAgainstMasking keeps a new reader of either from
-// landing unclassified.
+// snapshot, so the three things that make a read of a masked listing wrong are settled here once:
+// a document that does not parse and holds the placeholder says why (listingParseError), a document
+// whose own structure (`_meta`, `hostvars`, a group's `hosts` and `children`) Ansible masked is
+// refused (listingStructureError), and the variables of one host are read through hostVarsOf, which
+// refuses a host whose entry is not all there because its name, or the name of one of its
+// variables, was masked. The guard TestRegression_ListingReadersAreClassifiedAgainstMasking keeps a
+// new reader of any of them from landing unclassified.
 
 // errAnsibleMasked is what a read of masked Ansible output wraps: errors.Is finds it, so a caller
 // that can still say something useful about the run (the Go engine's password source) tells a
@@ -37,6 +40,87 @@ func listingParseError(what, raw string, cause error) error {
 		return fmt.Errorf("%s: %w", what, cause)
 	}
 	return fmt.Errorf("%s: %w (%s): %w", what, errAnsibleMasked, ansible.MaskedCause, cause)
+}
+
+// listingStructureError is the one predicate for "this listing may be read for what it does not
+// say": every inference of the kind "no entry for X, so X has no variables" or "no group lists it,
+// so it is in none" holds only if the container X would have lived in survived literally.
+// ansible-core 2.22 masks a vault value wherever it occurs in the printed document, with no minimum
+// length and no word boundary, so a vault value that is, or is a part of, one of the words the
+// document is built of (meta, _meta, _, hostvars, vars, host, hosts, children) masks that word, and
+// a reader that skips a key it does not find reads the container as empty (hostvars as no
+// variables, `_meta` as no run variables, `hosts` as no members).
+//
+// top is the document's top-level object (what the loader decoded) and raw the document. A listing
+// that holds no placeholder is not asked: it is read exactly as before. In one that does, the
+// structure `ansible-inventory --list` prints (ansible-core 2.19.2, 2.20.1, 2.22.0) must be there:
+//   - a literal `_meta` that is an object;
+//   - in it a literal `hostvars` that is an object of host entries that are objects (an empty
+//     `hostvars` is how a listing with no variables is printed; the other keys of `_meta`, which
+//     is `profile`, are not read and not asked for);
+//   - every other top-level entry, a group, is an object with no keys but `hosts` and `children`,
+//     each an array of strings (a group with neither is not printed).
+//
+// A masked group NAME alone is not a refusal: the groups are walked whatever they are called
+// (namesHost), and a name such as `un<placeholder>ed` is what a listing holds when a vault value
+// is a part of "ungrouped". The error names the element that is not there and never a key or a
+// value of the document, which is part of what Ansible masked.
+func listingStructureError(top map[string]json.RawMessage, raw string) error {
+	if !ansible.Masked(raw) {
+		return nil
+	}
+	refuse := func(what string) error {
+		return fmt.Errorf("%w (%s): %s, so the listing cannot be taken to say that something is absent", errAnsibleMasked, ansible.MaskedCause, what)
+	}
+	asObject := func(value json.RawMessage) (map[string]json.RawMessage, bool) {
+		value = bytes.TrimSpace(value)
+		var object map[string]json.RawMessage
+		if len(value) == 0 || value[0] != '{' || json.Unmarshal(value, &object) != nil {
+			return nil, false
+		}
+		return object, true
+	}
+	metaRaw, ok := top["_meta"]
+	if !ok {
+		return refuse("the listing has no `_meta` entry: it is where hostvars lives, and its name may be the one Ansible masked")
+	}
+	meta, ok := asObject(metaRaw)
+	if !ok {
+		return refuse("the `_meta` entry of the listing is not an object")
+	}
+	hostVarsRaw, ok := meta["hostvars"]
+	if !ok {
+		return refuse("`_meta` has no `hostvars` entry: a host with no entry would be read as one with no variables, and the name of the entry may be the one Ansible masked")
+	}
+	hostVars, ok := asObject(hostVarsRaw)
+	if !ok {
+		return refuse("the `hostvars` entry of the listing is not an object")
+	}
+	for _, entry := range hostVars {
+		if _, ok := asObject(entry); !ok {
+			return refuse("an entry of `hostvars` is not an object")
+		}
+	}
+	for name, groupRaw := range top {
+		if name == "_meta" {
+			continue
+		}
+		group, ok := asObject(groupRaw)
+		if !ok {
+			return refuse("a group of the listing is not an object")
+		}
+		for key, listRaw := range group {
+			if key != "hosts" && key != "children" {
+				return refuse("a group of the listing has a key other than `hosts` and `children`, which may be one Ansible masked, so its members cannot be told")
+			}
+			list := bytes.TrimSpace(listRaw)
+			var members []string
+			if len(list) == 0 || list[0] != '[' || json.Unmarshal(list, &members) != nil {
+				return refuse("the `hosts` or `children` of a group of the listing is not a list of names")
+			}
+		}
+	}
+	return nil
 }
 
 // maskedVariableName reports whether any variable name of vars holds the placeholder. It is the

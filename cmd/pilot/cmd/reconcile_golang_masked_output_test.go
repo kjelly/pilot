@@ -42,6 +42,28 @@ import (
 //
 // The last three are made with ANSIBLE_VARS_ENABLED= and ANSIBLE_INVENTORY_ENABLED=host_list, as
 // loadEffectiveTargetGroup runs it.
+//
+// The structure captures (issue #456, the class "a masked structure read as absent") are made the
+// same way, with a one-line vault `structural_word: <word>` whose value is a word the document is
+// built of, which ansible-core 2.22.0 masks wherever it occurs (no minimum length, no word
+// boundary): the printed `_meta`, `hostvars`, `hosts` and `children` keys, and the variable names that
+// hold an underscore. The vault values are those structural words, not secrets, and the vault
+// password was a throw-away one; the captures are what `ansible-inventory -i inventory.yml --list
+// -e @vault.yml --vault-password-file pw` printed (stdout only), with ipa-1 as in run-vars-list.stdout:
+//
+//	struct-meta-masked-list.stdout            --list    value "meta":      `_meta` prints as `_<mask>`
+//	struct-underscore-meta-masked-list.stdout --list    value "_meta":     `_meta` prints as `<mask>`
+//	struct-underscore-masked-list.stdout      --list    value "_":         `_meta` prints as `<mask>meta`, and every name with an underscore is masked
+//	struct-hostvars-masked-list.stdout        --list    value "hostvars":  `hostvars` prints as `<mask>`
+//	struct-vars-masked-list.stdout            --list    value "vars":      `hostvars` prints as `host<mask>`
+//	struct-host-masked-list.stdout            --list    value "host":      `hostvars` as `<mask>vars`, a group's `hosts` as `<mask>s`, `ansible_host` as `ansible_<mask>`
+//	struct-hosts-masked-list.stdout           --list    value "hosts":     the `hosts` of a group prints as `<mask>`
+//	struct-children-masked-list.stdout        --list    value "children":  the `children` of `all` prints as `<mask>`
+//	groupname-masked-list.stdout              --list    values "all" and "server": the group names print as `<mask>` and `freeipa-<mask>`; the structure is whole
+//	extra-vars-struct-meta-masked-list.stdout     -i localhost, --list   `-e target_group=other -e @vault.yml`, value "meta"
+//	extra-vars-struct-hostvars-masked-list.stdout -i localhost, --list   the same, value "hostvars"
+//	extra-vars-struct-hosts-masked-list.stdout    -i localhost, --list   the same, value "hosts"
+//	extra-vars-groupname-masked-list.stdout       -i localhost, --list   `-e @vault.yml` only, value "ungrouped": the group names print as `<mask>`; no target_group
 
 const maskedFixtureDir = "testdata/ansible-inventory-masked"
 
@@ -155,6 +177,11 @@ func TestRosterPasswordReferenceOfMaskedOutputIsRefusedNotSent(t *testing.T) {
 		{name: "the listing does not parse: a masked number is printed unquoted", capture: "number-masked-list.stdout", varName: "ipa_default_initial_password"},
 		{name: "the variable's name is masked: it is not undefined", capture: "name-masked-list.stdout", varName: "ipa_default_initial_password", notWant: []string{"nothing in the run defines"}},
 		{name: "the host's name is masked: its entry is not there", capture: "host-key-masked-list.stdout", varName: "ipa_default_initial_password", host: "ipa-1.lab.example.test"},
+		// A masked structure (issue #456, the second of the class): the run's listing has no `_meta`
+		// where Ansible masked the word, which is not "the run has no variables". On the base the
+		// refusal said the run's variables were not read, or nothing defines the variable.
+		{name: "_meta is masked: the run's variables are not absent", capture: "struct-meta-masked-list.stdout", varName: "ipa_default_initial_password", notWant: []string{"nothing in the run defines"}},
+		{name: "hostvars is masked: the run's variables are not absent", capture: "struct-hostvars-masked-list.stdout", varName: "ipa_default_initial_password", notWant: []string{"nothing in the run defines"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := pwRefApplyEnv(t, pwRefRoster(`"{{ `+tc.varName+` }}"`), "some_other_variable: a-value-nobody-reads\n", false)
@@ -242,6 +269,11 @@ func TestRosterPasswordReferenceHostEntryOfMaskedOutputIsRefusedByThePreflight(t
 	}{
 		{name: "a variable name of the host is masked", capture: "name-masked-list.stdout", gate: "masked-host-vars"},
 		{name: "the name of the host is masked, and no group names it", capture: "host-key-masked-list.stdout", host: "ipa-1.lab.example.test", gate: "masked-host-vars"},
+		// The structure of the listing is masked: the loader refuses it before the host is asked
+		// for. On the base this was "freeipa_roster_file not set" (no hostvars, so no variables).
+		{name: "_meta is masked", capture: "struct-meta-masked-list.stdout", gate: "ansible-inventory"},
+		{name: "hostvars is masked", capture: "struct-hostvars-masked-list.stdout", gate: "ansible-inventory"},
+		{name: "the hosts of a group are masked", capture: "struct-hosts-masked-list.stdout", gate: "ansible-inventory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Logf("gate: %s", tc.gate)
