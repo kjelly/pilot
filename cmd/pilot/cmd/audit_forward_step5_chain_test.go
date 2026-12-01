@@ -364,6 +364,11 @@ func runStep5With(t *testing.T, dir, playbook string, o step5Opts, extra ...stri
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(scratch) })
+	ansibleTmp, err := os.MkdirTemp(base, "s5a-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(ansibleTmp) })
 	args := append([]string{"-i", "localhost,", "-c", "local", playbook}, extra...)
 	var cmd *exec.Cmd
 	if o.umask != "" {
@@ -373,10 +378,14 @@ func runStep5With(t *testing.T, dir, playbook string, o step5Opts, extra ...stri
 	}
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "ANSIBLE_LOCALHOST_WARNING=False", "ANSIBLE_INVENTORY_UNPARSED_WARNING=False",
-		"ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "tmp"), "ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0",
+		"ANSIBLE_LOCAL_TEMP="+filepath.Join(ansibleTmp, "local"),
+		"ANSIBLE_REMOTE_TEMP="+filepath.Join(ansibleTmp, "remote"),
+		"ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0",
 		"TMPDIR="+scratch)
 	cmd.Env = append(cmd.Env, o.env...)
+	release := acquireAnsibleSlot(t)
 	out, err := cmd.CombinedOutput()
+	release()
 	r := step5Run{out: string(out)}
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
@@ -487,6 +496,7 @@ func TestAuditLogForwardingStep5ChainUnderAnsible(t *testing.T) {
 			policy: "/var/log/syslog\n/var/log/mail.log\n{\n\tbogus\n\trotate 4\n}\n", kept: true, fails: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			dir := newStep5Dir(t, c.policy)
 			playbook := step5Playbook(t, dir, true)
 			first := runStep5(t, dir, playbook)
@@ -620,6 +630,7 @@ func TestAuditLogForwardingStep5cKeepsModeOwnerAndGroup(t *testing.T) {
 	for _, umask := range []string{"002", "022", "077"} {
 		for _, mode := range []os.FileMode{0o644, 0o640, 0o600, 0o755, 0o444} {
 			t.Run(umask+"/"+mode.String(), func(t *testing.T) {
+				t.Parallel()
 				dir := newStep5Dir(t, policy)
 				rs := filepath.Join(dir, "rsyslog")
 				if err := os.Chmod(rs, mode); err != nil {

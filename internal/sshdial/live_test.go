@@ -2,9 +2,11 @@ package sshdial
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -111,4 +113,51 @@ func TestLiveLockIsExclusiveAndFreedWhenTheHolderDies(t *testing.T) {
 		t.Fatalf("acquire after release: %v", err)
 	}
 	_ = third.Release()
+}
+
+// TestLiveTunnelFromRenderedInventory checks that the Go engine's ssh
+// reaches a host exactly as Ansible does from the same inventory (remote
+// vm-target spec §8 A6). It runs only when both are set:
+//
+//	PILOT_SSHDIAL_LIVE_INVENTORY  an inventory file (pilot vm-target show-inventory)
+//	PILOT_SSHDIAL_LIVE_HOST       the inventory host to reach
+//
+// The host's effective variables come from ansible-inventory, the target
+// from TargetFromHostVars, and the tunnel goes to the host's own sshd
+// (127.0.0.1:22 on the far side): it opens only if every connection option
+// of the inventory (a jump host, a pinned host key, the identity) works.
+func TestLiveTunnelFromRenderedInventory(t *testing.T) {
+	inv, host := os.Getenv("PILOT_SSHDIAL_LIVE_INVENTORY"), os.Getenv("PILOT_SSHDIAL_LIVE_HOST")
+	if inv == "" || host == "" {
+		t.Skip("PILOT_SSHDIAL_LIVE_INVENTORY and PILOT_SSHDIAL_LIVE_HOST are not set")
+	}
+	out, err := exec.Command("ansible-inventory", "-i", inv, "--host", host).Output()
+	if err != nil {
+		t.Fatalf("ansible-inventory --host %s: %v", host, err)
+	}
+	var vars map[string]any
+	if err := json.Unmarshal(out, &vars); err != nil {
+		t.Fatal(err)
+	}
+	tgt, err := TargetFromHostVars(host, vars)
+	if err != nil {
+		t.Fatalf("TargetFromHostVars: %v", err)
+	}
+	t.Logf("target: host %s user %s options %v", tgt.Host, tgt.User, tgt.Options)
+	d := &Dialer{Target: tgt, Destination: "127.0.0.1:22"}
+	defer d.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	c, err := d.DialContext(ctx, "tcp", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	banner := make([]byte, 64)
+	n, err := c.Read(banner)
+	if err != nil || !strings.HasPrefix(string(banner[:n]), "SSH-2.0-") {
+		t.Fatalf("banner = %q, %v; want the far side's sshd", banner[:n], err)
+	}
+	t.Logf("banner: %s", strings.TrimSpace(string(banner[:n])))
 }
