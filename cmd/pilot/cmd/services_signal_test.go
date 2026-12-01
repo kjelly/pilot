@@ -19,9 +19,18 @@ import (
 // handler installed around the root command, which caused R236-1.
 func TestServicesCLISignalCancellationKeepsUnrelatedTermination(t *testing.T) {
 	binary := buildPilotBinary(t)
-	for _, signal := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
+	// SIGHUP only for the exec of this host: the services handlers cancel on
+	// SIGINT and SIGTERM, not on hangup. The remote backend's interrupt guard
+	// (vmremote.HandleInterrupts) must not have changed what a local command
+	// does with any of the three: the signal still ends it.
+	modesFor := map[os.Signal][]string{
+		syscall.SIGTERM: {"services-wait", "remote-exec"},
+		os.Interrupt:    {"services-wait", "remote-exec"},
+		syscall.SIGHUP:  {"remote-exec"},
+	}
+	for _, signal := range []os.Signal{syscall.SIGTERM, os.Interrupt, syscall.SIGHUP} {
 		t.Run(signal.String(), func(t *testing.T) {
-			for _, mode := range []string{"services-wait", "remote-exec"} {
+			for _, mode := range modesFor[signal] {
 				t.Run(mode, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancel()

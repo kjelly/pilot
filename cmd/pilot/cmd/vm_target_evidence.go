@@ -304,15 +304,7 @@ func (s *evidenceSession) finish(out, errOut io.Writer, outcome string, chainErr
 	} else {
 		r.Tooling["controller"] = "pinned OCI (native origins in controller.native_probe)"
 	}
-	for i := range r.Targets {
-		if r.Targets[i].BaseImage != "" && r.Targets[i].BaseImageSHA256 == "" {
-			if sum, err := evidence.SHA256File(r.Targets[i].BaseImage); err == nil {
-				r.Targets[i].BaseImageSHA256 = sum
-			} else {
-				r.Targets[i].Note = "base image not hashed: " + err.Error()
-			}
-		}
-	}
+	hashTargetImages(r.Targets)
 	closure, err := evidence.ComputeClosure(evidence.ClosureInput{Root: s.root, Playbooks: s.playbooks, Specs: s.specs, ExtraArgs: s.extraArgs, Inputs: s.inputs, Controller: s.controller})
 	if err != nil || !reflect.DeepEqual(closure, r.Closure) {
 		// Retain the pre-run hashes: post-run bytes are not what was tested.
@@ -413,4 +405,26 @@ func (s *evidenceSession) runVerify(stdout, stderr io.Writer, args ...string) er
 		return execPilotStreams(stdout, stderr, args...)
 	}
 	return s.controller.Run("L5 verify", "pilot", args, stdout, stderr)
+}
+
+// hashTargetImages fills in the base image digest of the targets that have
+// none, from this host's file. A remote target's path is on the remote
+// host, so it is never hashed here (a file of the same name would be
+// another image).
+func hashTargetImages(targets []evidence.Target) {
+	for i := range targets {
+		if targets[i].Remote != nil && targets[i].BaseImageSHA256 == "" {
+			// The path is on the remote host: hashing a file of the same
+			// name here would record the wrong image.
+			targets[i].Note = "base image not hashed: the remote host did not report its digest"
+			continue
+		}
+		if targets[i].BaseImage != "" && targets[i].BaseImageSHA256 == "" {
+			if sum, err := evidence.SHA256File(targets[i].BaseImage); err == nil {
+				targets[i].BaseImageSHA256 = sum
+			} else {
+				targets[i].Note = "base image not hashed: " + err.Error()
+			}
+		}
+	}
 }
