@@ -214,6 +214,80 @@ class Scenario:
                 "non_execution_changes": [], "unrelated_runtime_changes": []}
 
 
+class ChainedScenario(Scenario):
+    """The same import, reached through a CHAINED reuse (kjelly/pilot#348 B, `Context._chained_reuse`): root -> F -> C,
+    B1 = F + DEFAULT_MAIN, H1 = C with B1 merged in plus the machine record (the HEAD the reviewer attested), then main
+    moves on to B2 = B1 + the case's `main`, and HEAD = H1 with B2 merged in (the merge train's integration). The
+    reviewed `target_reuse` names H1 and B1, so it holds at H1 and every change since is a pure base import of the
+    case's files. Refs: `refs/remotes/origin/main` and `refs/heads/main` = B2, `refs/heads/fix` = HEAD."""
+
+    def __init__(self, case, manifest, *, fork=None, candidate=None, main=None):
+        self.repo = repo = LinkRepo(case)
+        self.path, self.manifest = repo.path, manifest
+        self.root = repo.commit(None, {MANIFEST_PATH: json.dumps(manifest), "README.md": "readme\n"}, "manifest")
+        self.fork = repo.commit(self.root, {**DEFAULT_FORK, **(fork or {})}, "fork")
+        self.candidate = repo.commit(self.fork, {**DEFAULT_CANDIDATE, **(candidate or {})}, "candidate")
+        self.first_base = repo.commit(self.fork, DEFAULT_MAIN, "first advance of main")
+        self.head = repo.merge(self.candidate, self.first_base)
+        self.base, self.main_changes, self.reviewed_head, self.machine = self.first_base, main, None, False
+        self.advance_refs()
+
+    def advance_refs(self):
+        self.repo.ref(REMOTE, self.base)
+        self.repo.ref("refs/heads/main", self.base)
+        self.publish()
+
+    def machine_record(self, **kw):
+        """The record at H1 (what the reviewer attested), then main advances and the train integrates it."""
+        super().machine_record(**kw)
+        self.reviewed_head = self.head
+        self.base = self.repo.commit(self.first_base, self.main_changes or {}, "second advance of main")
+        self.head = self.repo.merge(self.reviewed_head, self.base)
+        self.advance_refs()
+        return self.head
+
+    def reuse(self):
+        return {**super().reuse(), "head_sha": self.reviewed_head, "base_sha": self.first_base}
+
+    def chained_prefix(self):
+        return f"chained reuse: since {self.reviewed_head[:12]}: "
+
+
+def chain_verdicts(re_, sc):
+    """{verifier: (accepted, reason text)} on a ChainedScenario: the attestation-free path and the chained reviewed
+    reuse, both with `integrated_base` (the merge train's and the remote gate's mode: the chain re-checks the reuse's
+    base at H1 as the newest base commit H1 contains, which only an integrated-base context computes)."""
+    out = {}
+    for kind, reuse in (("free", None), ("chained", sc.reuse())):
+        c = re_.Context.load(sc.path, sc.head, REMOTE, integrated_base=True)
+        ok = c.accepts_target(sc.candidate, "actual-run", reuse, ART, RID)
+        out[f"{kind}/integrated"] = (ok, "" if ok else c.target_stale_reason(sc.candidate))
+    return out
+
+
+def assert_chain_agrees(test, sc, case, verdicts):
+    """The invariant of the chain: a pure import of declared non-execution files is judged by the SAME rule whether
+    it is the first integration (attestation-free) or comes after a reviewed reuse's own HEAD (chained): a good symlink
+    keeps the record in both, and each refusal says the attestation-free reason, behind the chain's own prefix."""
+    test.assertTrue(any("free" in k for k in verdicts) and any("chained" in k for k in verdicts), verdicts)
+    for verifier, (ok, text) in verdicts.items():
+        if case.accept:
+            test.assertTrue(ok, f"{verifier} refused a good import: {text}")
+            continue
+        test.assertFalse(ok, f"{verifier} accepted: expected {case.reason!r}")
+        test.assertIn(case.reason, text, verifier)
+        if "chained" in verifier:
+            prefix = sc.chained_prefix()
+            test.assertIn(prefix, text, verifier)
+            test.assertGreater(text.index(case.reason), text.index(prefix), verifier)
+    test.assertEqual(1, len({ok for ok, _ in verdicts.values()}), verdicts)
+
+
+def chainable(matrix):
+    """The matrix cases a chain can express: a pure import on main (no edit on the PR side), judged on a machine record."""
+    return [c for c in matrix if c.post is None and "machine" in c.records]
+
+
 def local_verdicts(re_, sc):
     """{verifier: (accepted, reason text)} of every LOCAL verifier path on the scenario (`re_` is repo_evidence)."""
     out = {}
@@ -254,6 +328,9 @@ class Case:
 
     def build(self, case):
         return Scenario(case, self.manifest, fork=self.fork, candidate=self.candidate, main=self.main, post=self.post)
+
+    def build_chain(self, case):
+        return ChainedScenario(case, self.manifest, fork=self.fork, candidate=self.candidate, main=self.main)
 
     def record(self, sc, kind):
         return sc.hand_record() if kind == "hand" else sc.machine_record(patterns=self.patterns,

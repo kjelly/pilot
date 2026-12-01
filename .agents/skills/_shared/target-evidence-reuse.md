@@ -144,8 +144,9 @@ When `target_reuse.head_sha` is an earlier HEAD H1 of the branch (a strict ances
 current HEAD) the gate chains two proofs it accepts on their own: (1) the reuse holds at H1,
 that is with H1 as HEAD and the base H1 contains (`Context.with_head`; `base_sha` names that
 base), and (2) every change from H1 to HEAD is evidence-only or a pure import from the base of
-declared non-execution files no recorded input can reach, with HEAD carrying every change the
-base made (`Context._non_execution_import`, including "Base changes HEAD must carry" below).
+declared non-execution files no recorded input can reach (a symlink is judged by where it points, as
+under "Symlinks" below), with HEAD carrying every change the base made
+(`Context._non_execution_import`, including "Base changes HEAD must carry" below).
 A PR-side commit after H1 needs its own audit and attestation; a runtime file imported since
 H1 needs a new run. The candidate's execution inputs are checked once more, byte- and
 mode-identical at HEAD. A reviewed HEAD that is not an ancestor of HEAD is refused. When the
@@ -157,7 +158,9 @@ files since H1). The evidence schema is unchanged and existing records stay vali
 `pr-review-merge`'s prediction before the queue (`train_import_invalidates_record`) is the
 same verdict: a saved record, with or without `target_reuse`, plus a base import of a file
 that is neither evidence-only nor declared non-execution is a Draft decided now, and a pure
-non-execution import is none.
+non-execution import is none. The prediction reads names only, so a symlink at a declared path whose
+target is outside the declared paths passes it and is Drafted by the train after the integration
+("Symlinks" below).
 
 ## Declared non-execution imports
 
