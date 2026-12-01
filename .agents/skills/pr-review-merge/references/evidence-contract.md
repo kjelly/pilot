@@ -90,7 +90,9 @@ For a base requirement with `kind: target-run`, `target_validation.target_reuse`
 may provide the separately reviewed proof described in the
 shared target evidence rule at `$SNAP/.agents/skills/_shared/target-evidence-reuse.md` (the verified snapshot). Without
 `target_reuse`, the gate also keeps the record when main brought in only the base
-manifest's `non_execution_paths` that the record's closure cannot reach; a machine
+manifest's `non_execution_paths` that the record's closure cannot reach (a symlink among them
+only when its target resolves inside those paths, read by blob id: `target-evidence-reuse.md`,
+"Symlinks"); a machine
 record whose closure has unresolved or external inputs takes the reviewed path only
 when the manifest item declares `rerun_paths`, with `unrelated_runtime_changes`
 for each imported runtime file. A reviewed `target_reuse` also covers a candidate that already contains the base

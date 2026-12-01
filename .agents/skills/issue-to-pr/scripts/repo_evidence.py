@@ -30,6 +30,11 @@ The evidence JSON then carries `repo_required_evidence`: one entry per required 
 
 Run `python3 repo_evidence.py --worktree WT --base-ref origin/main` to print the manifest as the
 gate sees it.
+
+Every git call has a time limit (GIT_TIMEOUT) and runs in a process group of its own through
+`_shared/scripts/bounded_run.py`. One that does not finish raises `TimeoutError` (an `OSError`), naming the command and
+the limit; it is never turned into a return code or an absent answer, because a read of the manifest that timed out would
+otherwise read as "no manifest" and drop `required_evidence`. A git that finished is judged by its exit code.
 """
 from __future__ import annotations
 
@@ -38,11 +43,23 @@ import copy
 import json
 import hashlib
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+# Running from the skill snapshot must not add __pycache__ there (`skill_snapshot.py verify` counts any added file and would
+# STOP every later step): set before the import of the helper. `bounded_run` lives in the `_shared` bundle directory, which
+# goes on the import path LAST and only when absent: the gates that load this file by path (pr_gate, review_gate) put their
+# own directories first and pop them again, so nothing here may insert at the front.
+sys.dont_write_bytecode = True
+_SHARED_SCRIPTS = str(Path(__file__).resolve().parents[2] / "_shared" / "scripts")
+if _SHARED_SCRIPTS not in sys.path:
+    sys.path.append(_SHARED_SCRIPTS)
+import bounded_run  # noqa: E402  (every git call below goes through it: tests/test_bounded_run_lint.py)
+
+# Seconds one git call may run, read when the call starts (the tests patch it); SIGKILL for a group that ignores SIGTERM
+# follows up to bounded_run.KILL_AFTER + DRAIN later.
+GIT_TIMEOUT = 60
 MANIFEST_PATH = ".github/pr-evidence.json"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -140,9 +157,16 @@ NEEDS_ADVANCED = "target reuse requires a candidate branch and an advanced base"
 CONTAINED = ("the candidate already contains the base; every later change must be an audited non-execution edit")
 
 
+def timed_out(args: tuple[str, ...], exc: "bounded_run.Timeout") -> TimeoutError:
+    return TimeoutError(f"git {' '.join(args)} timed out after {exc.timeout:g} s and its process group was ended "
+                        f"({exc.ended}); the repository evidence rules cannot be read")
+
+
 def git(worktree: Path, *args: str) -> tuple[int, str]:
     try:
-        p = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True, check=False)
+        p = bounded_run.run(["git", "-C", str(worktree), *args], limit=GIT_TIMEOUT)
+    except bounded_run.Timeout as exc:  # not a return code: rc 127 and rc != 0 both read as "absent" below
+        raise timed_out(args, exc) from None
     except OSError:
         return 127, ""
     return p.returncode, p.stdout
@@ -297,6 +321,14 @@ def validate_controller(record: dict, files: list, read_profile) -> None:
         require(by_id and all(selected==set(expected) for selected in by_id.values()),"native verifier rows omit selected hosts")
 
 
+LINK = "120000"          # the Git mode of a symlink
+MAX_LINK_TARGET = 4096   # bytes (PATH_MAX on Linux): a longer link target is refused, never truncated
+
+
+def git_blob_oid(data: bytes) -> str:
+    """The Git object id (SHA-1) of a blob holding `data`: what a tree entry names for it."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
 
 class Context:
     """Evidence rules for one gate run at a fixed HEAD."""
@@ -442,13 +474,26 @@ class Context:
     def read_file(self, revision: str, path: str) -> bytes | None:
         if not safe_path(path):
             return None
-        proc = subprocess.run(["git", "-C", str(self.worktree), "show", f"{revision}:{path}"],
-                              capture_output=True, check=False)
+        args = ("show", f"{revision}:{path}")
+        try:
+            proc = bounded_run.run(["git", "-C", str(self.worktree), *args], limit=GIT_TIMEOUT, text=False)
+        except bounded_run.Timeout as exc:  # not None: None is "the file is not there"
+            raise timed_out(args, exc) from None
         return None if proc.returncode else proc.stdout
 
     def commit_tree(self, revision: str) -> str | None:
         rc, out = git(self.worktree, "rev-parse", f"{revision}^{{tree}}")
         return None if rc else out.strip()
+
+    def link_target(self, revision: str, path: str, oid: str) -> bytes | None:
+        """The target of the symlink `path` at `revision`: the bytes of its own blob `oid`, or None.
+
+        Read from Git, never from a filesystem: `git show <rev>:<path>` prints the link's blob and does not follow
+        it. The bytes are accepted only when they hash to `oid`, the id the tree names. A verifier that reads the
+        repository through another API must read the blob by its id (`RemoteContext.link_target`): GitHub's contents
+        API follows a link to a file and answers with that file's bytes under the link's path."""
+        data = self.read_file(revision, path)
+        return data if data is not None and git_blob_oid(data) == oid else None
 
     def _machine_scope(self, sha: str, artifact: Any, *,
                        allow_incomplete: bool = False) -> tuple[dict[str, Any] | None, list[str]]:
@@ -577,8 +622,9 @@ class Context:
                               require_non_execution: bool = True) -> tuple[dict[str, Any], list[str]]:
         """Every change since `sha` is evidence-only or a pure base import (the file is unchanged at
         `sha` since the fork and equals the base at HEAD). With `require_non_execution` each imported
-        file must also be a declared non-execution regular file the recorded closure cannot reach;
-        without it any pure import passes (review reuse across a merge-train base integration).
+        file must also be a declared non-execution path, a regular file or a symlink that `_link_problem`
+        accepts, that the recorded closure cannot reach; without it any pure import passes (review reuse
+        across a merge-train base integration).
         Both modes also require HEAD to carry every base change since the fork (see the last loop)."""
         what = "non-execution reuse" if require_non_execution else "base-import reuse"
         if require_non_execution and not self.non_execution:
@@ -604,8 +650,8 @@ class Context:
                 continue
             if not self.non_execution_path(path):
                 return {}, ["base import is not a declared non-execution path: " + path]
-            if any(t.get(path) and t[path][0] not in REGULAR for t in (tested, head)):
-                return {}, ["non-execution import must be a regular file: " + path]
+            if (problem := self._file_type_problem(path, [(sha, tested), (self.head, head)], machine)):
+                return {}, [problem]
             if machine and (reach := self._closure_reach(path, machine)):
                 return {}, [f"non-execution import is reachable from the recorded closure ({reach}): {path}"]
         if (path := self._dropped_base_change(tested, head, upstream, ancestor)):
@@ -629,6 +675,103 @@ class Context:
                 continue
             if head.get(path) != upstream.get(path) or tested.get(path) not in (ancestor.get(path), upstream.get(path)):
                 return path
+        return None
+
+    def _link_problem(self, revision: str, tree: dict[str, tuple[str, str]],
+                      path: str) -> tuple[str | None, list[str]]:
+        """(None, the paths a reader of the symlink `path` reaches) when the link is safe to import as a declared
+        non-execution path; otherwise (the reason it is not, []). `tree` is the tree of `revision` and holds `path`.
+
+        Safe means: the target, read from Git (`link_target`), is a plain relative path that stays inside the
+        repository and names, through no other symlink or submodule, a regular file or a directory whose every
+        file is regular; and every file it resolves to is itself a declared non-execution path. The link's own path
+        being declared (checked by the caller) says nothing about where it points: a link at a declared path can name
+        a playbook. The resolution is lexical, on this tree alone: no filesystem is consulted, and a target that is
+        in any way ambiguous is refused, so no walk can differ between this check and the checkout that uses the
+        link. A reason never repeats a target that failed the plain-path test (the train posts reasons as comments).
+
+        The paths returned are those a reader of the link sees: the link itself for a file, `<link>/<relative path>`
+        for every file of a directory. A recorded closure that names one of them reads through the link."""
+        plain = "symlink target is not a plain relative path: " + path
+        raw = self.link_target(revision, path, tree[path][1])
+        if raw is None:
+            return "symlink target cannot be read: " + path, []
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return plain, []
+        if (not text or len(raw) > MAX_LINK_TARGET or "\\" in text or
+                any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)):
+            return plain, []
+        if text.startswith("/"):
+            return "symlink target is absolute: " + path, []
+        parts = text.split("/")
+        if any(part in ("", ".") for part in parts):  # `//`, `a/./b` and a trailing `/`
+            return plain, []
+        walk = path.split("/")[:-1]  # the directory the link sits in
+        for index, part in enumerate(parts):
+            if part == "..":
+                if not walk:
+                    return "symlink target leaves the repository: " + path, []
+                walk.pop()
+                continue
+            walk.append(part)
+            here = "/".join(walk)
+            mode = tree[here][0] if here in tree else None
+            if mode == LINK:
+                what = "is itself a symlink" if index == len(parts) - 1 else "passes through a symlink"
+                return f"symlink target {what}: {path} -> {here}", []
+            if mode is not None and mode not in REGULAR:
+                return f"symlink target is a submodule: {path} -> {here}", []
+            if index < len(parts) - 1 and not any(q.startswith(here + "/") for q in tree):
+                return f"symlink target does not exist in the tree: {path} -> {here}", []
+        resolved = "/".join(walk)
+        if not resolved:
+            return "symlink target is the repository root: " + path, []
+        if not safe_path(resolved):
+            return plain, []
+        if resolved in tree:
+            members, reached = [resolved], [path]
+        else:
+            members = sorted(q for q in tree if q.startswith(resolved + "/"))
+            if not members:
+                return f"symlink target does not exist in the tree: {path} -> {resolved}", []
+            reached = [path + q[len(resolved):] for q in members]
+        for member in members:
+            if tree[member][0] not in REGULAR:
+                return f"symlink target directory holds a symlink or submodule: {path} -> {member}", []
+            if not self.non_execution_path(member):
+                return f"symlink target resolves outside non_execution_paths: {path} -> {member}", []
+        for seen in reached:
+            if not self.non_execution_path(seen):
+                return "symlink reaches a path outside non_execution_paths: " + seen, []
+        return None, reached
+
+    def _file_type_problem(self, path: str, sides: list[tuple[str, dict[str, tuple[str, str]]]],
+                           machine: dict[str, Any] | None) -> str | None:
+        """None when `path` is a regular file on every side that holds it, or a symlink on every such side that
+        `_link_problem` accepts and through which the recorded closure reads nothing; otherwise the reason.
+
+        `sides` are (revision, tree) pairs: the tested candidate and HEAD. Every side that holds a link is judged in
+        its own tree, so a link HEAD deletes is judged as the candidate had it. A path that is a regular file on one
+        side and a link on the other (a mode change, or a file renamed into a link) is refused whatever the link
+        points to; a submodule is never a regular file."""
+        kinds = {tree[path][0] for _, tree in sides if tree.get(path)}
+        if kinds <= set(REGULAR):
+            return None
+        if kinds != {LINK}:
+            if LINK in kinds and kinds - {LINK} <= set(REGULAR):
+                return "non-execution import changes a regular file into a symlink or back: " + path
+            return "non-execution import must be a regular file: " + path
+        for revision, tree in sides:
+            if not tree.get(path):
+                continue
+            problem, reached = self._link_problem(revision, tree, path)
+            if problem:
+                return problem
+            for seen in reached:
+                if machine and (reach := self._closure_reach(seen, machine)):
+                    return f"non-execution import is reachable from the recorded closure ({reach}): {seen}"
         return None
 
     def _review_shortcut(self, sha: Any, label: str) -> bool:
@@ -916,7 +1059,11 @@ class Context:
             if reach := self._closure_reach(path, machine):
                 return [f"{INCOMPLETE}base import is reachable from the recorded closure ({reach}): {path}"]
             if any(t.get(path) and t[path][0] not in REGULAR for t in (tested, head)):
-                return [INCOMPLETE + "base import outside the closure must be a regular file: " + path]
+                if not self.non_execution_path(path):
+                    return [INCOMPLETE + "base import outside the closure must be a regular file: " + path]
+                if (problem := self._file_type_problem(path, [(sha, tested), (self.head, head)], machine)):
+                    return [INCOMPLETE + problem]
+                continue
             if self.non_execution_path(path):
                 continue
             if any(rx.match(path) for rx in rerun):

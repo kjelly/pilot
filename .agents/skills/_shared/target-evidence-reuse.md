@@ -165,9 +165,11 @@ The base manifest may declare, at top level, `non_execution_paths` (globs of fil
 target run never reads) and `non_execution_exclude` (globs that never count, even
 when a `non_execution_paths` glob matches). A path matching a `required_paths` glob of
 any required record is never non-execution either. This repository declares agent
-skills (`.agents/**`), top-level and `docs/` Markdown except specs
-(`docs/verification/**`), Go test files and `.github/**`: the pilot binary is built
-without `*_test.go`, and no playbook, spec, contract or inventory reads the others.
+skills (`.agents/**`) and the `.claude/skills/**` symlinks into them, top-level and `docs/`
+Markdown except specs (`docs/verification/**`), Go test files and `.github/**`: the pilot
+binary is built without `*_test.go`, and no playbook, spec, contract or inventory reads
+the others. The manifest is read from the base branch, so a glob added to it takes
+effect for a PR only after it is merged.
 
 For a `kind: target-run` record, with no `target_reuse` at all, the gate accepts the
 original candidate when:
@@ -176,8 +178,9 @@ original candidate when:
    that predates both (the same topology as check 1 above);
 2. every path changed from the candidate to HEAD is evidence-only, or a pure base
    import (candidate equals the fork, HEAD equals the current base) of a regular file
-   that is a declared non-execution path. A PR-side edit, a merged blend of both sides,
-   a symlink or a submodule is not;
+   that is a declared non-execution path, or of a symlink that meets the rule under
+   "Symlinks" below. A PR-side edit (of a symlink too), a merged blend of both sides,
+   a regular file that becomes a symlink or the reverse, or a submodule is not;
 3. for a machine record, the record itself still holds (candidate commit/tree, clean,
    successful, `resolution_version: 10`, frozen, recorded blobs and search membership),
    and nothing in its closure can reach an imported path: not a closure file, not a
@@ -188,6 +191,42 @@ original candidate when:
    imported file can be an input, and the same record is accepted at its exact
    candidate. A hand-written record has no closure to consult and relies on the
    declaration.
+
+### Symlinks (kjelly/pilot#373)
+
+`.claude/skills/<name>` is a symlink to `../../.agents/skills/<name>`, so every new skill
+brings one in. A symlink is judged by where it points, never by its own path alone: a link
+at a declared path can name a playbook. A pure base import of a symlink is accepted when
+all of these hold, on the tree of every side that has the link (the tested candidate and
+HEAD; a link HEAD deletes is judged as the candidate had it):
+
+1. the link's own path is a declared non-execution path;
+2. its target is read from Git (the link's blob, checked against the id the tree names;
+   never from a filesystem and never through the contents API, which follows a link to a
+   file) and is a plain relative path: UTF-8, at most 4096 bytes, no control character or
+   backslash, not absolute, no empty or `.` segment (`//`, `a/./b`, a trailing `/`);
+3. the target, resolved lexically from the link's directory, does not leave the repository
+   (`..` above the root is refused, however the rest would resolve) and is not the root;
+4. nothing on the way, and not the target itself, is another symlink or a submodule (no
+   chains), every directory on the way exists in the tree, and case must match;
+5. it names a regular file, or a directory whose every file is regular, and every such file
+   is itself a declared non-execution path (an exclude or a `required_paths` glob still
+   wins: a link to `playbooks/` or to an excluded directory is a base import that needs a
+   new run);
+6. every path a reader sees through a directory link (`<link>/<relative path>`) is declared
+   too, and for a machine record the closure cannot reach it (a search pattern or an
+   unresolved reference that names `.claude/skills/x/SKILL.md` reads through the link).
+
+An edit of the link on the PR side, a regular file that becomes a link (or a link that
+becomes a regular file) and a submodule always need a new run. Reasons name the link and the
+file it resolves to, and never repeat a target that is not a plain path. The prediction the
+review gate makes before the queue (`train_import_invalidates_record`) reads names only, so
+once a glob such as `.claude/skills/**` is declared it cannot see a link; a bad link is
+refused by the train after the integration (step 5 of the merge train), by one more
+integration and CI run, never merged. A blob GitHub cannot serve is a GitHub failure, which
+waits and never Drafts. A skill snapshot taken before this rule still refuses every symlink
+at step 5 ("must be a regular file") while the newer manifest lets the prediction pass:
+refresh the snapshot.
 
 `pr-ready`'s gate applies the same proof to `independent_review`: the PR's own content
 is byte-identical to what was reviewed. HEAD must also carry the base's side (see "Base changes
@@ -296,7 +335,8 @@ must pass, in this order:
 
 1. nothing in the closure can reach it (the same closure-reach test as the declared
    non-execution import): a recorded input cannot be explained away;
-2. it is a regular file;
+2. it is a regular file, or a symlink that meets the rule under "Symlinks" above (a link
+   to a path outside `non_execution_paths` is refused here too);
 3. it is a declared non-execution path (no entry needed), or
 4. it matches no `rerun_paths` glob: those always need a new run, whatever the
    explanation. This repository lists the compiled pilot sources (`cmd/**`,

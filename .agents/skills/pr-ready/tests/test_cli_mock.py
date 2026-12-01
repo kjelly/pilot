@@ -142,9 +142,12 @@ def compare(status, behind, merge_base, files):
 
 
 def tree(*paths):
-    """A complete Git tree; a path has the same object id in every tree that lists it."""
-    return {"truncated": False, "tree": [{"path": f, "mode": "100644", "type": "blob",
-                                          "sha": hashlib.sha1(f.encode()).hexdigest()} for f in paths]}
+    """A complete Git tree; a path has the same object id in every tree that lists it. A (path, mode, id) tuple is an
+    entry with that mode and id (a symlink is mode 120000 and the id of its target's blob)."""
+    def entry(f):
+        path, mode, oid = f if isinstance(f, tuple) else (f, "100644", hashlib.sha1(f.encode()).hexdigest())
+        return {"path": path, "mode": mode, "type": "blob", "sha": oid}
+    return {"truncated": False, "tree": [entry(f) for f in paths]}
 
 
 class CLIMockTests(unittest.TestCase):
@@ -409,6 +412,49 @@ class CLIMockTests(unittest.TestCase):
             self.assertIn("the candidate already contains the base; every later change must be an audited non-execution "
                           "edit: pkg/a_test.go", " ".join(json.loads(blocked.stdout)["errors"]))
             self.assertFalse((t / "ready").exists())
+
+    def test_a_skill_symlink_brought_in_by_main_keeps_the_target_record_through_the_blob_api(self):
+        """kjelly/pilot#373 through pr-ready's own gate, with the real `gh_runtime.blob` and the fake `gh`: main brought a skill and
+        its `.claude/skills/x` symlink; the symlink is read by blob id, kept when it points into the declared paths, refused
+        when it points at a playbook, and a blob GitHub cannot serve is not a pass."""
+        skill, link = ".agents/skills/x/SKILL.md", ".claude/skills/x"
+        manifest = {"schema_version": 1, "evidence_only_paths": ["docs/evidence/**"],
+                    "non_execution_paths": [".agents/**", ".claude/skills/**"],
+                    "required_evidence": [{"id": "actual-run", "kind": "target-run", "source": "AGENTS.md actual-run rule",
+                                           "artifact_glob": "docs/evidence/**/*.md", "required_paths": ["playbooks/**"]}]}
+        cases = (("into the skill", b"../../.agents/skills/x", None, True),
+                 ("at a playbook", b"../../playbooks/apply", "symlink target resolves outside non_execution_paths: "
+                  ".claude/skills/x -> playbooks/apply/x.yml", False),
+                 ("whose blob GitHub does not serve", b"../../.agents/skills/x", "cannot verify that the run at", False))
+        for name, target, reason, accepted in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                repo, head, evidence, env = self.make_pr(t)
+                oid = hashlib.sha1(b"blob %d\0" % len(target) + target).hexdigest()
+                (t / "manifest.json").write_text(json.dumps(manifest))
+                api = {f"contents/{ART}?ref={head}": contents(ART, b"| Tested candidate | `ccccccc` |\n"),
+                       "git/ref/heads/main": {"object": {"type": "commit", "sha": self.base_sha}},
+                       f"compare/{CANDIDATE}...{head}": compare("ahead", 0, CANDIDATE, [ART, skill, link]),
+                       f"compare/{self.base_sha}...{head}": compare("ahead", 0, self.base_sha, [ART, APP]),
+                       f"compare/{CANDIDATE}...{self.base_sha}": compare("diverged", 1, FORK, [skill, link]),
+                       f"git/trees/{FORK}?recursive=1": tree(DEP),
+                       f"git/trees/{CANDIDATE}?recursive=1": tree(APP, DEP),
+                       f"git/trees/{self.base_sha}?recursive=1": tree(DEP, skill, (link, "120000", oid)),
+                       f"git/trees/{head}?recursive=1": tree(APP, DEP, skill, (link, "120000", oid), ART)}
+                if "blob GitHub does not" not in name:
+                    api[f"git/blobs/{oid}"] = {"sha": oid, "size": len(target), "encoding": "base64",
+                                               "content": base64.b64encode(target).decode() + "\n"}
+                (t / "api.json").write_text(json.dumps(api))
+                (t / "bases.json").write_text(json.dumps([self.base_sha]))
+                evidence["target_validation"] = {"decision": "required", "artifact": ART, "tested_revision": CANDIDATE,
+                    "reason": "Native target chain passed on the candidate; the record is committed."}
+                out = self.gate(repo, evidence, env)
+                if accepted:
+                    self.assertEqual(0, out.returncode, out.stdout)
+                    self.assertEqual("GATE-PASS", json.loads(out.stdout)["status"])
+                else:
+                    self.assertEqual(2, out.returncode, out.stdout)
+                    self.assertIn(reason, " ".join(json.loads(out.stdout)["errors"]))
 
     def evidence_only_pr(self, t):
         """make_pr, then: `main` (fetched as origin/main) carries the manifest; the PR branch adds an

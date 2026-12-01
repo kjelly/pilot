@@ -8,7 +8,8 @@
     "*.md",
     "docs/**/*.md",
     "**/*_test.go",
-    ".github/**"
+    ".github/**",
+    ".claude/skills/**"
   ],
   "non_execution_exclude": [
     "docs/verification/**"

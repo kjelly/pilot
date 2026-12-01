@@ -166,7 +166,8 @@ to answer. These rules remove that cost without weakening a gate:
      base into the original head branch with a merge commit under the checkout contract (no
      force-push), then what the integration costs depends on what main brought in (the gate
      computes it; `$SNAP/.agents/skills/_shared/target-evidence-reuse.md`):
-     - **only `non_execution_paths`** (skills, prose, Go tests, `.github/**`): the
+     - **only `non_execution_paths`** (skills and their `.claude/skills/<name>` symlinks, prose, Go
+       tests, `.github/**`; a symlink only when it points into those paths): the
        **align-only path**: merge, push, rerun the local receipts for the packages the
        imported files touch (an imported Go test or lint runs against the PR's code), wait
        for current-HEAD CI, rerun the gate. The target record and the independent review

@@ -165,7 +165,9 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   零寫入：filter、`lookup`、前後有文字或屬性存取的範本、roster 裡的行內 `!vault`、變數未定義、
   是空字串、不是字串（數字、布林、list、`null`）、值本身是行內 `!vault` 或不是單純引用的範本、
   值（或引用鏈的結尾）是 vars 端的 `!unsafe` 字串，或是只有 `__ansible_unsafe` 這一個 key 的字面
-  mapping（原因 `unsafe-marker`，見下）、循環或更長的引用鏈（Ansible 解得開遠長於 8 層的鏈，pilot 在 8 層之後就拒絕）、以及這支 playbook 在
+  mapping（原因 `unsafe-marker`，見下）、值（或引用鏈的結尾）含 ansible-core 2.22 以後取代 vault 值的
+  遮罩字樣 `$REDACTED$`，整個或一部分都算，列出變數的 `ansible-inventory` 因遮罩而無法解析，或這台主機
+  的名稱、變數名稱被遮蔽，而讀不到那個名稱（原因 `ansible-masked`，見下）、循環或更長的引用鏈（Ansible 解得開遠長於 8 層的鏈，pilot 在 8 層之後就拒絕）、以及這支 playbook 在
   讀密碼之前自己定義的名稱（例如 `identity_admin_password`、`ipa_domain`）或 pilot 自己用 `-e` 傳的
   名稱（例如 `freeipa_roster_file`、`target_group`），因為 inventory 裡同名的值不是 playbook 會送的值；
   Ansible 保留給自己的名稱（magic 變數、`ansible_*`、`role_*`、Jinja 的全域）也不解，訊息說的是
@@ -177,7 +179,33 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   把真正的 `!unsafe "x"` 與字面的 `{__ansible_unsafe: x}` mapping 都印成 `{"__ansible_unsafe": "x"}`，
   Ansible 對前者送文字 `x`、對後者送那個 dict 的 JSON，從列出來的結果分不出是哪一個，所以兩者（含引用鏈
   的結尾）都以 `unsafe-marker` 擋下，訊息點名使用者、變數與 `__ansible_unsafe`；要用的話把密碼寫在 roster 裡
-  （加引號，或在 roster 裡標 `!unsafe`），或改用 Ansible engine。沒有密碼操作的使用者（已經有密碼、
+  （加引號，或在 roster 裡標 `!unsafe`），或改用 Ansible engine。**遮罩（issue #456）**：ansible-core
+  2.22 起，Ansible 印出的所有東西（含 `ansible-inventory --list`）把每個 vault 解出來的值、以及整個
+  加密 vars 檔裡每個字串與數字，換成 `$REDACTED$`（沒有開關可關）。遮罩是對整份輸出的子字串取代，所以
+  值可能只被遮蔽一部分（`Welcome-$REDACTED$-1`，剩下的是密碼的真實片段）、主機與變數的名稱也會被遮蔽
+  （vault 裡的 domain 是主機名稱的一部分時，連 `hostvars` 的 key 與群組的主機清單都是遮罩過的），被遮罩的
+  數字不加引號印出，整份 JSON 因此無法解析。這樣的輸出裡沒有 playbook 會送的值，所以含 `$REDACTED$` 的
+  值、因遮罩而無法解析的列表、名稱被遮蔽的主機（或變數）上讀不到的名稱，都以 `ansible-masked` 擋下
+  （結束碼 3、零寫入），訊息點名使用者、`password.initial`、變數與原因（ansible-core 2.22 與它的遮罩字樣），
+  不含任何值（部分遮罩的值仍含密碼的真實片段，所以一律不顯示）；解法是改用 Ansible engine、在 ansible-core
+  2.19 的 controller 上執行（pilot-cli image 釘 `2.19.*`），或把密碼寫在 roster 裡。真的含有 `$REDACTED$`
+  字樣的密碼，經引用取得時也一樣被擋。同一個原因也讓 identity lock
+  與 Go engine 的 preflight 對遮罩過的連線設定直接拒絕：`ansible_host`、`ansible_user` 等 ssh 連線變數含
+  `$REDACTED$`、`target_group` 被遮蔽、要鎖的主機名稱或它的變數名稱被遮蔽（找不到它的 hostvars 就不是
+  「沒有變數」）都明確拒絕並指名原因，不再靠 sshdial 擋下 `$` 的偶然，也不再用 inventory 名稱當鎖的目標。
+  **結構被遮蔽**：遮罩是對整份輸出的子字串取代、沒有最短長度或字界，所以 vault 值如果剛好是（或是其中一段）
+  列表本身用的字（`meta`、`_meta`、`_`、`hostvars`、`vars`、`host`、`hosts`、`children`），列表的 `_meta`、
+  `_meta.hostvars`、群組的 `hosts` 或 `children` 這些 key 本身就被遮蔽。找不到 key 不等於容器是空的
+  （沒有 `hostvars` 不是「沒有主機有變數」，沒有 `_meta` 不是「extra vars 沒設 `target_group`」），所以含
+  `$REDACTED$` 的列表，只要 `_meta`（要是 object）、`_meta.hostvars`（每台主機的條目要是 object）、
+  每個群組只有 `hosts` 與 `children` 兩種 key 而且都是名稱的 array 其中之一沒有原樣在，整份列表就以
+  `ansible-masked` 擋下（lock 與 Go engine 都是；訊息只指名是哪個結構，不印被遮蔽的 key 或任何值）。
+  只有群組**名稱**被遮蔽（例如 vault 值是 `ungrouped` 的一部分，印成 `un$REDACTED$ed`）不擋：群組是整個走訪的，
+  名稱是什麼不影響結論。群組的 `hosts` 或 `children` 被遮蔽時一律拒絕，是保守的：被遮蔽的 key 底下
+  原本有什麼無從得知。沒有 `$REDACTED$` 的列表不受影響，照舊讀取。
+  只含遮罩值、但鎖不讀的變數（例如 `ipa_admin_password`）不會被拒絕。**不在這個變更**：deploy 的 preflight、
+  verify 的 `--one-line` 與 `--host` 解析、gateway-scope、診斷工具等其他讀 Ansible 輸出的地方在 2.22 上
+  仍會讀到遮罩字樣，2.22 是否支援是 #455 待人決定的事。沒有密碼操作的使用者（已經有密碼、
   `preserve_existing` 預設）不會因為它的引用解不出而被擋。`ansible-inventory` 讀不出 run 的變數時，
   錯誤文字不顯示（它可能引用 vault 檔的內容）。混合 run（`--scope full`）走同一個 preflight，
   但 Ansible engine 的引用檢查（上一點）先拒絕沒人定義的名稱，結束碼 1。這條路徑的 live 驗證
@@ -185,6 +213,7 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   [LATEST](../evidence/freeipa-go-reconcile/LATEST.md)，這份 runbook 不記結果。已知限制：
   (a) 送不送的判斷是對 ansible-core 2.19.2 驗證的，
   那是 pilot-cli image 釘住的版本（`2.19.*`），原生 controller 上的其他 ansible-core 版本沒有驗證；
+  在 2.22 以後，遮罩（上一點）讓這條路徑不送任何經引用取得的值，只拒絕，不是在 2.22 上驗證過會送對；
   (b) 這台主機的 run 變數（解密後的值）在整次執行期間留在記憶體裡，所有 formatter 都不印它們。
 - 判斷優先順序是「寧可不判斷，也不拒絕一個能跑的 run」：拒絕的集合必須是 Ansible 會因 undefined
   失敗的集合的子集。`freeipa.server` 或 `ipa_admin_password` 如果剛好是單獨一個 `{{ name }}`

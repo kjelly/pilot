@@ -1,0 +1,4 @@
+Real virsh output captured with libvirt/virsh 12.0.0 (see the PR 463 MG3 round). Redacted before commit:
+socket directories -> /run/pilot-test, domain names -> scratch-vm-*, UUID -> a placeholder.
+The shape (exit codes, stderr lines, the blank line after a UUID or a name list) is unchanged.
+domuuid-hang (a `timeout 8` kill, exit 124) is not kept: the tests model a killed virsh with a shim that kills itself.
