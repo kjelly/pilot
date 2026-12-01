@@ -2633,7 +2633,8 @@ class DocumentationTests(unittest.TestCase):
                 "never kills or renames a window or a session", "still that pane on the same tmux server",
                 "adds a window to the session named for the checkout when that exists", "glob pattern",
                 # the fast-forward: what it fetches and merges, what it leaves alone, what refuses it, and that it is startup only
-                "strictly behind", "fast-forwarded by the runner, at startup only", "by its SHA", "git merge --ff-only",
+                "strictly behind", "fast-forwarded by the runner, at startup only when the run is given PR numbers", "by its SHA",
+                "git merge --ff-only",
                 "hooks and automatic maintenance switched off", "ORIG_HEAD", "does not move a submodule",
                 "write into an ignored path", "is a partial clone", "Apart from the fast-forward at startup",
                 # the switch from another branch: when, what it runs, what it never does, what refuses it, how to go back
@@ -2647,7 +2648,7 @@ class DocumentationTests(unittest.TestCase):
                 "It is not `git clean`", "reads no GitHub (no `gh` call)", "`--yes` is the confirmation: nothing asks again",
                 "`--include-busy` and `--remove-task-dirs` without `--yes` are still a listing",
                 "`--yes`, `--include-busy` and `--remove-task-dirs` without `--clean` are errors",
-                "never builds the checkout the way a run does", "`<PR>-draft` or `<PR>-ready`",
+                "never builds the checkout the way a run does", "`<PR>-draft`, `<PR>-ready` or `<N>-issue`",
                 "its start command is `exec <absolute path>`", "the real paths are equal",
                 "at least a second apart", "Busy panes are closed only with `--include-busy`",
                 "each with `kill-pane` on its ID and never a window or a session",
