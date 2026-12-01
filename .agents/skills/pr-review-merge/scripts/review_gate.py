@@ -149,6 +149,15 @@ class RemoteContext(repo_evidence.Context):
     def commit_tree(self, revision: str) -> str | None:
         return self.client.commit_tree(self.repo, revision)
 
+    def link_target(self, revision: str, path: str, oid: str) -> bytes | None:
+        """A symlink's own bytes by its blob id: `file_at` would follow a link to a file (the contents API answers with
+        the linked file's bytes under the link's path). A blob GitHub lacks or answers with other bytes than its id
+        names is GitHub's inconsistency, not a verdict on the PR: it raises, so the train waits instead of Drafting."""
+        data = self.client.blob(self.repo, oid)
+        if data is None or repo_evidence.git_blob_oid(data) != oid:
+            raise GitHubError(f"GitHub did not return the blob {oid[:12]} of the symlink {path} at {revision[:12]}")
+        return data
+
     def delta_files(self, sha: str) -> list[str] | None:
         if sha in self._cache:
             return self._cache[sha]
