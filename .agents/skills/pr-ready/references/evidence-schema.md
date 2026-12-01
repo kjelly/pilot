@@ -89,8 +89,9 @@ A missing manifest preserves the generic workflow; an unreadable base/manifest
 or missing mandated target record blocks Ready. This does not weaken
 `local_validation`, which remains current-HEAD-specific (or an evidence-only ancestor).
 `independent_review` may also be taken at an ancestor when every change since is
-evidence-only or a pure import of the base manifest's `non_execution_paths`
-(`receipt_reuse` reports it with `method: non-execution-base-import`).
+evidence-only or a pure import of the base manifest's `non_execution_paths` (a symlink among them
+only when its target resolves inside those paths) (`receipt_reuse` reports it with
+`method: non-execution-base-import`).
 
 After integrating an advanced base, a base requirement with `kind: target-run`
 may accept `target_validation.target_reuse` (with `unrelated_runtime_changes` for a

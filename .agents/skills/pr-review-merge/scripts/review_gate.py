@@ -457,6 +457,11 @@ def train_import_invalidates_record(manifest: dict[str, Any] | None, tv: Any,
     record no longer covers HEAD"). Deciding it here is the same verdict, before the PR waits in the
     queue for an integration and a CI run that can only end in Draft. Files that are non-execution but
     reachable from a recorded closure are left to the train, which reads the closure after integrating.
+
+    It reads NAMES only, so it can be optimistic but never stricter than the train: a symlink at a declared path
+    (`.claude/skills/<name>`, kjelly/pilot#373) is judged by where it points, which only the train can read (the link's
+    blob and the integrated tree), so a link that points outside `non_execution_paths` passes here and is Drafted by
+    the train's step 5 after one integration and CI run. A Draft decided here is always a Draft the train would give.
     """
     empty: dict[str, list[str]] = {"files": [], "rerun": []}
     if manifest is None or not isinstance(tv, dict) or tv.get("decision") != "required" or not base_import:
