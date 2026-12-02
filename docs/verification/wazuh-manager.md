@@ -144,8 +144,10 @@ running 或可變 image tag 不足以證明版本與資料健康。
 - 磁碟容量足夠容納冷備份（見下方已知限制）。
 
 被中斷的升級（process 被殺、runner 被取消）會留下 journal，阻止任何一般 run 與 hotfix；回復只能在部署主機上
-以下節的 break-glass 參數（`wazuh_writer_resume_owner`、`wazuh_confirm_previous_operation_stopped=true`、
-`wazuh_recover=true`）執行，這些參數不能由 `pilot hotfix` 或 Deploy workflow 傳遞，回復完成後再重跑 hotfix。
+下節的 break-glass 參數（`wazuh_writer_resume_owner`、`wazuh_confirm_previous_operation_stopped=true`、
+`wazuh_recover=true`）執行。`pilot hotfix` 沒有任何旗標傳遞它們，它們是操作者在部署主機上對 `ansible-playbook` 的明示參數，
+不該放在 vars 檔或 inventory（hotfix 會載入 vars 檔；`wazuh_recover=true` 在 `--check` 預覽會被 playbook 的 pre_task 拒絕，所以即使 vars 檔帶入，
+也到不了 hotfix 的套用）。回復完成後再重跑 hotfix。
 
 交易獨占 inspect、quiesce、backup、switch、verify、rollback 全程。
 停機前先檢查舊版本、目標 images、資料與備份容量。停止三個元件後，
@@ -156,12 +158,12 @@ credentials、憑證及 enrollment identity。成功需驗證有效版本、可�
 舊版可用性及代表性資料。只改回舊 tag 不算恢復，恢復失敗必須明確回報。
 未完成的持久交易阻止一般套用，只能進入明確的同交易 recovery 流程。
 root-only 備份保留於 `/var/backups/pilot/wazuh`，不自動清除。
-`pilot hotfix wazuh-manager-upgrade` 的 `--timeout` 預設是 2h，是每次 ansible 呼叫的上限而不是預期時間：vm-target 上的一次升級約 7 分鐘
-（約 8.7 GiB 的 docker volume，冷備份與換 image 在內），正式環境的資料量更大、備份時間隨資料量成長。逾時會殺掉 ansible-playbook、把中央交易
-留在中途（需要上述 break-glass 回復），所以上限寧可寬鬆。
+`pilot hotfix wazuh-manager-upgrade` 的 `--timeout` 預設是 2h，是每次 ansible 呼叫的上限而不是預期時間：vm-target 上（約 8.7 GiB 的 docker volume，
+冷備份與換 image 在內）實測，主鏈的升級步驟 6 分 53 秒，真實 CLI 的升級 6 分 44 秒到 7 分 38 秒（evidence 見下方 §7 的連結）；正式環境的資料量更大、
+備份時間隨資料量成長。逾時會殺掉 ansible-playbook、把中央交易留在中途（需要上述 break-glass 回復），所以上限寧可寬鬆。
 已知限制：每次中央升級嘗試（含失敗後回復）在 `/var/backups/pilot/wazuh/central-<owner>` 留下一份
 完整冷備份，每次嘗試約 9–11 GiB（4.14.1 → 4.14.9 single-node 測試資料集上的觀察值：備份根目錄增加 8.9–10.6 GiB；
-隨資料量成長），重複嘗試會累積並
+4.14.1 → 4.14.11 在同一個測試資料集上量到約 9.1 GB；隨資料量成長），重複嘗試會累積並
 最終使停機前的備份容量檢查拒絕下一次升級。只有 `writer-inspect` 顯示沒有 journal 與 writer 時，才可以
 **以 owner 目錄為單位**手動刪除已結束嘗試的 `central-<owner>`；不得刪除 `*.lock`、`image-provenance.json`
 或仍被 journal 引用的目錄。納入 restic（見 `group_vars/restic-backup.example.yml`，該範例已建議納入
@@ -526,7 +528,10 @@ playbook 剛寫入的檔案；沒有新增 checklist row，沿用 C1–C3 與 C1
 - 真正的升級：manager 原生版本、三個 image 與 `agent_control -i` 回報的 agent 版本（agent 維持 4.14.1）都符合；
   C1–C3、C12 PASS；以固定參數重跑一次，hotfix 說明已是目標版本、沒有動作，一般 apply 以相同版本重跑第一次即 `changed=0`。
 - 升級後以並行註冊（例如 20 個同時）驗證 wazuh-db 的 agent 資料列不再缺少（#476 的根因）。
-- 失敗回復與被中斷的升級依既有的 break-glass 程序，另行驗收；runbook 只記錄實際跑過的結果。
+- 失敗回復（切換中途停掉 indexer）與被中斷的升級（coordinator 在 `switching` 被殺後依 break-glass 參數回復）。
+
+最近一次 candidate 綁定的實跑與各失敗路徑的結果見 [`docs/evidence/wazuh-manager/LATEST.md`](../evidence/wazuh-manager/LATEST.md)；
+操作步驟與已實跑的指令見 [runbook](../runbooks/hotfix-wazuh-manager-upgrade.md)。
 
 ## 變更紀錄
 
