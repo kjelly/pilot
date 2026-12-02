@@ -2663,15 +2663,43 @@ class RsyslogProbe:
     stock AppArmor profile enforced. The production reader is never touched: it keeps its own
     process, spool and port.
 
+    Privilege boundary (the class this probe must not reopen): the coordinator runs as root, but
+    /var/spool/rsyslog belongs to the account the private rsyslogd drops privileges to (syslog), and so
+    does the probe's directory from the moment it is handed over. That account can rename, replace or
+    delete any name in a directory it owns (a symlink, a FIFO, a directory of its own), at any time.
+    The probe therefore keeps to one invariant: root writes only to objects it created itself, verified
+    and held by descriptor; it hands the spool directory over as its very last write and afterwards
+    only reads, never following a link or waiting on a FIFO, within a bound; and the root rsyslogd
+    (-N1 and both starts, before it drops privileges) reads its configuration only from a directory
+    that root controls (CONFIG_ROOT/<probe name>/probe.conf, the root and every ancestor checked at
+    run time), never from a name the syslog account can replace. Every path below is resolved from
+    the two pinned roots, no root operation resolves a name in a directory that account owns, and
+    removal (sweep and teardown) unlinks below a descriptor and never follows. Known limit: a
+    compromised syslog account can still forge what the daemon reports, so the verdict is not
+    evidence against that account; it cannot, through the probe, gain any effect outside the probe's
+    own objects.
+
     Crash safety (AGENTS.md section 5.14): the unit carries RuntimeMaxSec, so an interrupted
     coordinator leaves no running rsyslogd, and the next probe (sweep, under the coordinator lock)
-    removes any leftover directory or unit. The probe is deterministic on the three qualified 8.2312
-    builds and refuses the 8.2610 build on its cursor schema and queue files (captured in
-    internal/spec/testdata/native-captures); it adds about ten seconds to a real admission.
+    removes any leftover directory (in both roots) or unit. The probe is deterministic on the three
+    qualified 8.2312 builds and refuses the 8.2610 build on its cursor schema and queue files
+    (captured in internal/spec/testdata/native-captures); it adds about ten seconds to a real
+    admission.
     """
     ROOT = Path('/var/spool/rsyslog')
+    # The directory root controls: the private configuration of each probe lives in CONFIG_ROOT/<name>/. The
+    # production reader's own files are there too (31-pilot-wazuh.conf), the stock AppArmor profile lets
+    # rsyslogd read it, and no $IncludeConfig glob of the stock rsyslog.conf matches a directory without a
+    # .conf suffix. CONFIG_ANCHOR is where the ownership walk starts: the root directory.
+    CONFIG_ROOT = Path('/etc/rsyslog.d')
+    CONFIG_ANCHOR = Path('/')
     PREFIX = 'pilot-wazuh-probe-'
     PROC = Path('/proc')
+    # Every descriptor the probe opens below another one: never a link, never waiting on a FIFO.
+    DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    # What may be listed or removed below a directory the syslog account owns: a probe tree is a handful of
+    # entries three levels deep; anything beyond this bound is residue, not work for the coordinator.
+    ENTRIES, DEPTH, BUDGET = 256, 4, 1024
     LINES, WIDTH = 6, 560
     PROPERTIES = ('Type=simple', 'RuntimeMaxSec=300', 'KillMode=control-group', 'SendSIGKILL=yes',
                   'TimeoutStopSec=30', 'LogRateLimitIntervalSec=5', 'LogRateLimitBurst=40')
@@ -2700,7 +2728,8 @@ class RsyslogProbe:
             raise Refused('reader behavior probe configuration was rejected by rsyslogd')
         if (len(obs.get('starts', ())) != 2 or not isinstance(obs.get('cursor'), dict)
                 or not isinstance(obs.get('queue'), dict) or not isinstance(obs.get('received'), dict)
-                or not isinstance(obs.get('residue'), dict)):
+                or not isinstance(obs.get('residue'), dict)
+                or not {'directory', 'config', 'units'} <= set(obs['residue'])):
             raise Refused('reader behavior probe observations are malformed')
         if any(start['exe'] != RsyslogBuild.EXE or start['mac'] != 'rsyslogd (enforce)' for start in obs['starts']):
             raise Refused('reader behavior probe ran an unexpected executable or AppArmor profile')
@@ -2726,7 +2755,7 @@ class RsyslogProbe:
             raise Refused('reader behavior probe did not replay each queued message exactly once')
         if obs['queue']['drained']:
             raise Refused('reader behavior probe left queue files after the replay')
-        if obs['residue']['directory'] or obs['residue']['units']:
+        if obs['residue']['directory'] or obs['residue']['config'] or obs['residue']['units']:
             raise Refused('reader behavior probe residue could not be removed')
 
     def run(self):
@@ -2754,10 +2783,10 @@ class RsyslogProbe:
                           operation='reader behavior probe unit state').stdout
         return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
 
-    def start(self, directory, unit):
+    def start(self, config, unit):
         self.r.run(['systemd-run', '--unit', unit, '--collect', '--quiet',
                     *[value for prop in self.PROPERTIES for value in ('-p', prop)],
-                    RsyslogBuild.EXE, '-n', '-f', str(Path(directory) / 'probe.conf'), '-iNONE'],
+                    RsyslogBuild.EXE, '-n', '-f', str(config), '-iNONE'],
                    timeout=30, operation='reader behavior probe start')
         deadline = time.monotonic() + self.START_DEADLINE
         while True:
@@ -2781,27 +2810,44 @@ class RsyslogProbe:
     def stop(self, unit):
         self.r.run(['systemctl', 'stop', unit], timeout=60, operation='reader behavior probe stop')
 
-    # --- cursor, queue and delivery ---------------------------------------------------------
+    # --- directories, cursor, queue and delivery -------------------------------------------------
+    @classmethod
+    def listing(cls, fd, limit=None):
+        """The sorted names in the directory ``fd``, at most ``limit`` of them (the bound is an OSError, not a prefix).
+
+        The descriptor is listed, not a path, and the listing stops at the bound, so a directory the syslog
+        account stuffed with names costs the coordinator a bounded amount of work.
+        """
+        limit = cls.ENTRIES if limit is None else limit
+        names = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > limit:
+                    raise OSError('directory exceeds the probe bound')
+        return sorted(names)
+
     @staticmethod
-    def read_owned(directory, parts, limit):
-        """At most ``limit`` bytes of the regular file ``directory``/``parts`` that the probe's rsyslogd could have replaced.
+    def read_owned(anchor, parts, limit):
+        """At most ``limit`` bytes of the regular file ``parts`` below the directory descriptor ``anchor``.
 
         The probe runs as root; the private directory, its state directory and the spool files belong to the
         account the private rsyslogd drops to, so any name there may be whatever that account made it: a
-        symlink to a file root can read, or a FIFO or device that would block or never end. Every component,
-        the directory included, is opened with O_NOFOLLOW below the descriptor of the previous one, O_NONBLOCK
-        keeps a FIFO from blocking the open, and the type is judged on the open descriptor, so nothing swapped
-        in after a check is read. None means "not a regular file we may read": the caller records an
-        observation the judge refuses.
+        symlink to a file root can read, or a FIFO or device that would block or never end. Every component is
+        opened with O_NOFOLLOW below the descriptor of the previous one (the anchor is the pinned directory,
+        never a name resolved again), O_NONBLOCK keeps a FIFO from blocking the open, and the type is judged on
+        the open descriptor, so nothing swapped in after a check is read. The anchor stays open and belongs to
+        the caller; every descriptor opened here is closed. None means "not a regular file we may read": the
+        caller records an observation the judge refuses.
         """
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        fd = None
+        fd, owned = anchor, False
         try:
-            fd = os.open(directory, flags | os.O_DIRECTORY)
             for index, part in enumerate(parts):
                 inner = os.open(part, flags | (os.O_DIRECTORY if index < len(parts) - 1 else 0), dir_fd=fd)
-                os.close(fd)
-                fd = inner
+                if owned:
+                    os.close(fd)
+                fd, owned = inner, True
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
             with os.fdopen(fd, 'rb', closefd=False) as stream:
@@ -2809,40 +2855,59 @@ class RsyslogProbe:
         except OSError:
             return None
         finally:
-            if fd is not None:
+            if owned:
                 os.close(fd)
 
     @classmethod
-    def read_cursor(cls, directory, source):
+    def read_cursor(cls, anchor, written):
         """The cursor files as the coordinator reads them (NativeCursor.json, then NativeCursor.at_eof)."""
-        names = sorted(os.listdir(Path(directory) / 'state'))
-        result = {'names': names, 'value': None, 'error': '', 'eof': False, 'sha256': ''}
-        if len(names) != 1:
-            return result
-        data = cls.read_owned(directory, ('state', names[0]), NativeCursor.LIMIT + 1)
-        if data is None or len(data) > NativeCursor.LIMIT:
-            result['error'] = 'native cursor is not a bounded regular file'
-            return result
-        result['sha256'] = hashlib.sha256(data).hexdigest()
+        result = {'names': [], 'value': None, 'error': '', 'eof': False, 'sha256': ''}
         try:
-            result['value'] = NativeCursor.json(data)
-        except Refused as exc:
-            result['error'] = str(exc)
+            state = os.open('state', cls.DIRECTORY, dir_fd=anchor)
+        except OSError:
+            result['error'] = 'native cursor state directory is not a directory'
             return result
-        result['eof'] = NativeCursor.at_eof(result['value'], source.stat().st_size)
-        return result
+        try:
+            try:
+                result['names'] = cls.listing(state)
+            except OSError:
+                result['error'] = 'native cursor state directory cannot be listed'
+                return result
+            if len(result['names']) != 1:
+                return result
+            data = cls.read_owned(state, (result['names'][0],), NativeCursor.LIMIT + 1)
+            if data is None or len(data) > NativeCursor.LIMIT:
+                result['error'] = 'native cursor is not a bounded regular file'
+                return result
+            result['sha256'] = hashlib.sha256(data).hexdigest()
+            try:
+                result['value'] = NativeCursor.json(data)
+            except Refused as exc:
+                result['error'] = str(exc)
+                return result
+            result['eof'] = NativeCursor.at_eof(result['value'], written['size'])
+            return result
+        finally:
+            os.close(state)
 
     @classmethod
-    def read_queue(cls, directory):
+    def read_queue(cls, anchor):
         family = {}
-        for name in sorted(os.listdir(directory)):
+        try:
+            names = cls.listing(anchor)
+        except OSError:
+            return {'unlisted': {'kind': 'other', 'head': ''}}
+        for name in names:
             if name.startswith('wazuh_alerts'):
-                path = Path(directory) / name
-                info = path.lstat()
+                try:
+                    info = os.stat(name, dir_fd=anchor, follow_symlinks=False)
+                except OSError:
+                    family[name] = {'kind': 'other', 'head': ''}
+                    continue
                 kind = 'file' if stat.S_ISREG(info.st_mode) else ('dir' if stat.S_ISDIR(info.st_mode) else 'other')
                 head = ''
                 if kind == 'file':
-                    data = cls.read_owned(directory, (name,), 16)
+                    data = cls.read_owned(anchor, (name,), 16)
                     if data is None:  # replaced after the type check: no longer the regular file that was seen
                         kind = 'other'
                     else:
@@ -2850,18 +2915,27 @@ class RsyslogProbe:
                 family[name] = {'kind': kind, 'head': head}
         return family
 
-    def wait_for_cursor(self, directory, source):
-        size = source.stat().st_size
+    def wait_for_cursor(self, anchor, written):
         deadline = time.monotonic() + self.CURSOR_DEADLINE
         while time.monotonic() < deadline:
-            for name in sorted(os.listdir(Path(directory) / 'state')):
+            try:
+                state = os.open('state', self.DIRECTORY, dir_fd=anchor)
+            except OSError:
+                state = None
+            if state is not None:
                 try:
-                    data = self.read_owned(directory, ('state', name), NativeCursor.LIMIT)
-                    value = None if data is None else json.loads(data)
-                except (ValueError, OSError):
-                    continue
-                if isinstance(value, dict) and value.get('curr_offs') == size:
-                    return True
+                    for name in self.listing(state):
+                        data = self.read_owned(state, (name,), NativeCursor.LIMIT)
+                        try:
+                            value = None if data is None else json.loads(data)
+                        except ValueError:
+                            continue
+                        if isinstance(value, dict) and value.get('curr_offs') == written['size']:
+                            return True
+                except OSError:
+                    pass
+                finally:
+                    os.close(state)
             time.sleep(self.POLL)
         return False
 
@@ -2917,8 +2991,208 @@ class RsyslogProbe:
             thread.join(5)
 
     # --- the probe --------------------------------------------------------------------------
-    def sweep(self):
-        """Remove what an interrupted earlier probe left. The coordinator lock makes any such leftover stale."""
+    class Roots:
+        """The spool and the configuration directory, each held by one descriptor for the whole probe."""
+        def __init__(self, spool, config):
+            self.spool, self.config = spool, config
+
+        def close(self):
+            for fd in (self.spool, self.config):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    @classmethod
+    def pin_roots(cls):
+        """Open the spool and the configuration directory once, as descriptors; a typed refusal for anything else."""
+        try:
+            spool = os.open(canonical(cls.ROOT), cls.DIRECTORY)
+        except (Refused, OSError) as exc:
+            raise Refused('reader behavior probe spool is not available') from exc
+        try:
+            return cls.Roots(spool, cls.pin_config_root())
+        except BaseException:
+            os.close(spool)
+            raise
+
+    @classmethod
+    def pin_config_root(cls):
+        """A descriptor of CONFIG_ROOT, after checking that only root can change what its name leads to.
+
+        The anchor, every directory below it down to CONFIG_ROOT, and CONFIG_ROOT itself must belong to root (or
+        the effective user) and must not be writable by group or others; a sticky directory that others can write
+        (a /tmp) is acceptable only as an ancestor whose next component belongs to root or the effective user.
+        Each component is opened with O_NOFOLLOW below the descriptor of the previous one, so a link anywhere on
+        the path is a refusal too, and what is judged is the directory that is then used, not a name.
+        """
+        trusted = (0, os.geteuid())
+
+        def sound(info, child):
+            if info.st_uid not in trusted:
+                return False
+            if not info.st_mode & 0o022:
+                return True
+            return bool(info.st_mode & stat.S_ISVTX) and child is not None and child.st_uid in trusted
+        try:
+            parts = Path(cls.CONFIG_ROOT).relative_to(cls.CONFIG_ANCHOR).parts
+        except ValueError as exc:
+            raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+        if '..' in parts:
+            raise Refused('reader behavior probe configuration directory is not root controlled')
+        fd = None
+        try:
+            fd = os.open(cls.CONFIG_ANCHOR, cls.DIRECTORY)
+            info = os.fstat(fd)
+            for part in parts:
+                inner = os.open(part, cls.DIRECTORY, dir_fd=fd)
+                child = os.fstat(inner)
+                good = sound(info, child)
+                os.close(fd)
+                fd, info = inner, child
+                if not good:
+                    raise Refused('reader behavior probe configuration directory is not root controlled')
+            if not sound(info, None):
+                raise Refused('reader behavior probe configuration directory is not root controlled')
+            kept, fd = fd, None
+            return kept
+        except OSError as exc:
+            raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @staticmethod
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+
+    def write_config(self, roots, name, port):
+        """CONFIG_ROOT/<name>/probe.conf: created by root below the pinned root, and never handed to anyone.
+
+        The root rsyslogd reads this file before it drops privileges (-N1 and both starts), so no name the syslog
+        account can replace may lead to it. Returns the path the daemon is given with -f.
+        """
+        text = self.config(self.ROOT / name, port).encode()
+        directory = None
+        try:
+            os.mkdir(name, 0o755, dir_fd=roots.config)
+            directory = os.open(name, self.DIRECTORY, dir_fd=roots.config)
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_nlink not in (1, 2) or self.listing(directory):
+                raise Refused('reader behavior probe configuration directory is not root controlled')
+            os.fchmod(directory, 0o755)
+            fd = os.open('probe.conf', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                         dir_fd=directory)
+            try:
+                self.write_all(fd, text)
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+        finally:
+            if directory is not None:
+                os.close(directory)
+        return Path(self.CONFIG_ROOT) / name / 'probe.conf'
+
+    def make_tree(self, roots, name, nonces, owner, group):
+        """The private spool directory and everything in it, built while it is root's alone and then handed over.
+
+        The directory is created below the pinned spool, pinned itself with O_NOFOLLOW, and checked to be what
+        mkdir made (owned by root, mode 0700, nothing in it); anything else is a typed refusal. While it is
+        root-only the state directory, src/alerts and alerts.json are built through descriptors, the source is
+        measured once from the descriptor and the bytes written, and the state directory is given to the
+        syslog account. Handing over the directory itself is the last write root makes in the spool; from then
+        on root only reads (anchored on the returned descriptor, which the caller closes) and removes.
+        Returns that descriptor and the measurement of the source.
+        """
+        opened, kept = [], None
+
+        def below(parent, folder, mode):
+            os.mkdir(folder, mode, dir_fd=parent)
+            fd = os.open(folder, self.DIRECTORY, dir_fd=parent)
+            opened.append(fd)
+            os.fchmod(fd, mode)
+            return fd
+        try:
+            os.mkdir(name, 0o700, dir_fd=roots.spool)
+            directory = os.open(name, self.DIRECTORY, dir_fd=roots.spool)
+            opened.append(directory)
+            info = os.fstat(directory)
+            # btrfs reports 1 for every directory, other filesystems 2 for an empty one
+            if info.st_uid != os.geteuid() or info.st_nlink not in (1, 2) or self.listing(directory):
+                raise Refused('reader behavior probe private directory changed before it was handed over')
+            os.fchmod(directory, 0o700)
+            if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+                raise Refused('reader behavior probe private directory changed before it was handed over')
+            state = below(directory, 'state', 0o700)
+            alerts = below(below(directory, 'src', 0o755), 'alerts', 0o755)
+            lines = []
+            for index, nonce in enumerate(nonces):
+                head = '{"probe":"pilot-wazuh-probe","seq":%d,"nonce":"%s","pad":"' % (index, nonce)
+                lines.append(head + 'x' * (self.WIDTH - len(head) - 3) + '"}\n')
+            data = ''.join(lines).encode()
+            fd = os.open('alerts.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                         dir_fd=alerts)
+            try:
+                self.write_all(fd, data)
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+                written = {'ino': os.fstat(fd).st_ino, 'size': len(data), 'head': data[:512]}
+            finally:
+                os.close(fd)
+            os.fchown(state, owner.pw_uid, group.gr_gid)
+            os.fchown(directory, owner.pw_uid, group.gr_gid)  # the handover: the last write root makes in the spool
+            kept = directory
+        except OSError as exc:
+            raise Refused('reader behavior probe private directory changed before it was handed over') from exc
+        finally:
+            for fd in opened:
+                if fd != kept:
+                    os.close(fd)
+        return kept, written
+
+    @classmethod
+    def purge(cls, parent, name, depth=0, budget=None):
+        """Remove ``name`` below the directory descriptor ``parent``; already gone is success.
+
+        unlink first: it never follows a link and never blocks, whatever the name was swapped for. Only a
+        directory (EISDIR) is entered, with a descriptor opened O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK, so a link or
+        a FIFO put there after the unlink is refused instead of followed; the directory is emptied below that
+        descriptor and removed by name. Depth and the number of entries are bounded: what exceeds a bound is
+        left as residue (an OSError), which the caller reports. This replaces shutil.rmtree, which resolves
+        every name from the path and so reaches wherever a replaced name points.
+        """
+        if not name or name in ('.', '..') or '/' in name:
+            raise OSError('not a single path component')
+        budget = [cls.BUDGET] if budget is None else budget
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise OSError('removal exceeds the probe bound')
+        try:
+            os.unlink(name, dir_fd=parent)
+            return
+        except FileNotFoundError:
+            return
+        except IsADirectoryError:
+            pass
+        if depth >= cls.DEPTH:
+            raise OSError('removal is nested deeper than a probe tree')
+        try:
+            fd = os.open(name, cls.DIRECTORY, dir_fd=parent)
+        except FileNotFoundError:
+            return
+        try:
+            for child in cls.listing(fd):
+                cls.purge(fd, child, depth + 1, budget)
+        finally:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.rmdir(name, dir_fd=parent)
+
+    def sweep(self, roots):
+        """Remove what an interrupted earlier probe left, in both roots. The coordinator lock makes any such leftover stale."""
         text = self.r.run(['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
                           timeout=20, operation='reader behavior probe leftovers').stdout
         for line in text.splitlines():
@@ -2927,27 +3201,41 @@ class RsyslogProbe:
                            operation='reader behavior probe leftover stop')
                 self.r.run(['systemctl', 'reset-failed', line.split()[0]], allowed=(0, 1, 5), timeout=20,
                            operation='reader behavior probe reset')
-        try:
-            names = sorted(os.listdir(self.ROOT))
-        except OSError as exc:
-            raise Refused('reader behavior probe spool is not available') from exc
-        for name in names:
-            if name.startswith(self.PREFIX):
-                path = self.ROOT / name
-                if path.is_symlink() or not path.is_dir():
-                    raise Refused('reader behavior probe found foreign residue in the spool')
-                shutil.rmtree(path)
+        for fd, own in ((roots.spool, False), (roots.config, True)):
+            try:
+                names = self.listing(fd, 4096)
+            except OSError as exc:
+                if own:
+                    raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+                raise Refused('reader behavior probe spool is not available') from exc
+            for name in names:
+                if not name.startswith(self.PREFIX):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise Refused('reader behavior probe found foreign residue in the spool or the configuration directory') from exc
+                if not stat.S_ISDIR(info.st_mode) or (own and info.st_uid != os.geteuid()):
+                    raise Refused('reader behavior probe found foreign residue in the spool or the configuration directory')
+                try:
+                    self.purge(fd, name)
+                except OSError as exc:
+                    raise Refused('reader behavior probe residue could not be removed') from exc
 
-    def teardown(self, directory, units):
+    def teardown(self, directory, units, roots=None):
         """Try every cleanup step whatever the others did, then report what is still there.
 
-        A failed ``systemctl stop`` must not leave the other unit running or the private directory behind
-        (AGENTS.md section 5.14): each unit is stopped, each reset, the directory removed (already gone is
-        success, teardown is idempotent) and the leftovers listed. When any step failed, one typed refusal
-        says so after all were tried; the next admission's sweep removes what is left. The judge still
-        refuses any residue a successful teardown reports.
+        A failed ``systemctl stop`` must not leave the other unit running or the private directories behind
+        (AGENTS.md section 5.14): each unit is stopped, each reset, the spool directory and the configuration
+        directory removed (already gone is success, teardown is idempotent) and the leftovers listed. When any
+        step failed, one typed refusal says so after all were tried; the next admission's sweep removes what is
+        left. The judge still refuses any residue a successful teardown reports. ``roots`` are the pinned
+        roots of the probe; a teardown that is not part of a probe pins its own.
         """
         failed = []
+        name = Path(directory).name
 
         def attempt(step, *arguments, **options):
             try:
@@ -2956,97 +3244,100 @@ class RsyslogProbe:
                 failed.append(step)
                 return None
 
-        def remove():
+        def present(fd):
             try:
-                shutil.rmtree(directory, ignore_errors=False)
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                pass
-        for unit in units:
-            attempt(self.r.run, ['systemctl', 'stop', unit], allowed=(0, 5), timeout=60, operation='reader behavior probe stop')
-        for unit in units:
-            attempt(self.r.run, ['systemctl', 'reset-failed', unit], allowed=(0, 1, 5), timeout=20,
-                    operation='reader behavior probe reset')
-        attempt(remove)
-        listing = attempt(self.r.run, ['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
-                          timeout=20, operation='reader behavior probe leftovers')
-        if failed or listing is None:
-            raise Refused('reader behavior probe residue could not be removed')
-        return {'directory': Path(directory).exists(), 'units': listing.stdout.strip()}
+                return False
+            except OSError:
+                return True
+            return True
+        own = roots is None
+        if own:
+            roots = attempt(self.pin_roots)
+        try:
+            for unit in units:
+                attempt(self.r.run, ['systemctl', 'stop', unit], allowed=(0, 5), timeout=60, operation='reader behavior probe stop')
+            for unit in units:
+                attempt(self.r.run, ['systemctl', 'reset-failed', unit], allowed=(0, 1, 5), timeout=20,
+                        operation='reader behavior probe reset')
+            if roots is not None:
+                attempt(self.purge, roots.spool, name)
+                attempt(self.purge, roots.config, name)
+            listing = attempt(self.r.run, ['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
+                              timeout=20, operation='reader behavior probe leftovers')
+            if failed or listing is None:
+                raise Refused('reader behavior probe residue could not be removed')
+            return {'directory': present(roots.spool), 'config': present(roots.config), 'units': listing.stdout.strip()}
+        finally:
+            if own and roots is not None:
+                roots.close()
 
     def observe(self):
-        """Run the probe and return its observations. The directory and units never outlive this call."""
+        """Run the probe and return its observations. The directories and units never outlive this call."""
         try:
             owner, group = pwd.getpwnam('syslog'), grp.getgrnam('syslog')
         except KeyError as exc:
             raise Refused('reader behavior probe needs the syslog account') from exc
-        self.sweep()
-        name = self.PREFIX + uuid.uuid4().hex[:8]
-        directory, units = self.ROOT / name, [name + '-1', name + '-2']
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', 0))
-            port = probe.getsockname()[1]
-        obs = {'schema': 1, 'nonces': [uuid.uuid4().hex for _ in range(self.LINES)], 'starts': [], 'cursor': {}, 'queue': {}}
+        roots = self.pin_roots()
         try:
-            self.exercise(obs, directory, units, port, owner, group)
-        except BaseException:
-            # The refusal that ended the probe is what the operator must see. A cleanup that fails here is
-            # left to the next admission, whose sweep removes it before anything else runs.
-            with contextlib.suppress(Refused, OSError):
-                self.teardown(directory, units)
-            raise
-        obs['residue'] = self.teardown(directory, units)
-        return obs
+            self.sweep(roots)
+            name = self.PREFIX + uuid.uuid4().hex[:8]
+            units = [name + '-1', name + '-2']
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1', 0))
+                port = probe.getsockname()[1]
+            obs = {'schema': 1, 'nonces': [uuid.uuid4().hex for _ in range(self.LINES)], 'starts': [], 'cursor': {}, 'queue': {}}
+            try:
+                self.exercise(obs, name, units, port, owner, group, roots)
+            except BaseException:
+                # The refusal that ended the probe is what the operator must see. A cleanup that fails here is
+                # left to the next admission, whose sweep removes it before anything else runs.
+                with contextlib.suppress(Refused, OSError):
+                    self.teardown(name, units, roots)
+                raise
+            obs['residue'] = self.teardown(name, units, roots)
+            return obs
+        finally:
+            roots.close()
 
-    def exercise(self, obs, directory, units, port, owner, group):
-        directory.mkdir(mode=0o700)
-        os.chown(directory, owner.pw_uid, group.gr_gid)
-        os.chmod(directory, 0o700)
-        for folder, mode, uid, gid in (('state', 0o700, owner.pw_uid, group.gr_gid), ('src', 0o755, 0, 0),
-                                       ('src/alerts', 0o755, 0, 0)):
-            (directory / folder).mkdir(mode=mode)
-            os.chown(directory / folder, uid, gid)
-            os.chmod(directory / folder, mode)
-        source = directory / 'src/alerts/alerts.json'
-        lines = []
-        for index, nonce in enumerate(obs['nonces']):
-            head = '{"probe":"pilot-wazuh-probe","seq":%d,"nonce":"%s","pad":"' % (index, nonce)
-            lines.append(head + 'x' * (self.WIDTH - len(head) - 3) + '"}\n')
-        source.write_bytes(''.join(lines).encode())
-        os.chmod(source, 0o644)
-        config = directory / 'probe.conf'
-        config.write_text(self.config(directory, port))
-        os.chmod(config, 0o644)
-        obs['config_rc'] = self.r.run([canonical(RsyslogBuild.EXE), '-N1', '-f', str(config)], allowed=(0, 1), timeout=30,
-                                      operation='reader behavior probe configuration check').returncode
-        if obs['config_rc'] != 0:
-            return
-        with socket.socket() as closed:
-            if closed.connect_ex(('127.0.0.1', port)) == 0:
-                raise Refused('reader behavior probe port is not free')
-        # Run 1: the receiver is down, so the action queue must hold everything the input read.
-        pid = self.start(directory, units[0])
-        reached = self.wait_for_cursor(directory, source)
-        time.sleep(self.SETTLE)
-        obs['starts'].append(self.process(pid))
-        self.stop(units[0])
-        cursor = self.read_cursor(directory, source)
-        obs['cursor'] = {'reached': reached, 'names': cursor['names'], 'value': cursor['value'], 'error': cursor['error'],
-                         'eof': cursor['eof'], 'digests': {'stopped': cursor['sha256']},
-                         'expected': 'imfile-state:%d:%s' % (source.stat().st_ino, imfile_id(source.read_bytes()[:512]))}
-        obs['queue']['stopped'] = self.read_queue(directory)
+    def exercise(self, obs, name, units, port, owner, group, roots):
+        config = self.write_config(roots, name, port)
+        anchor, written = self.make_tree(roots, name, obs['nonces'], owner, group)
+        try:
+            obs['config_rc'] = self.r.run([canonical(RsyslogBuild.EXE), '-N1', '-f', str(config)], allowed=(0, 1), timeout=30,
+                                          operation='reader behavior probe configuration check').returncode
+            if obs['config_rc'] != 0:
+                return
+            with socket.socket() as closed:
+                if closed.connect_ex(('127.0.0.1', port)) == 0:
+                    raise Refused('reader behavior probe port is not free')
+            # Run 1: the receiver is down, so the action queue must hold everything the input read.
+            pid = self.start(config, units[0])
+            reached = self.wait_for_cursor(anchor, written)
+            time.sleep(self.SETTLE)
+            obs['starts'].append(self.process(pid))
+            self.stop(units[0])
+            cursor = self.read_cursor(anchor, written)
+            obs['cursor'] = {'reached': reached, 'names': cursor['names'], 'value': cursor['value'], 'error': cursor['error'],
+                             'eof': cursor['eof'], 'digests': {'stopped': cursor['sha256']},
+                             'expected': 'imfile-state:%d:%s' % (written['ino'], imfile_id(written['head']))}
+            obs['queue']['stopped'] = self.read_queue(anchor)
 
-        # Run 2: the receiver is up; every saved message must arrive exactly once.
-        def deliver(counts):
-            pid2 = self.start(directory, units[1])
-            deadline = time.monotonic() + self.DELIVERY_DEADLINE
-            while time.monotonic() < deadline and not all(count >= 1 for count in counts()[0].values()):
-                time.sleep(self.POLL)
-            time.sleep(self.DUPLICATES)
-            obs['starts'].append(self.process(pid2))
-        obs['received'], obs['received_lines'] = self.receive(port, obs['nonces'], deliver)
-        obs['cursor']['digests']['drained'] = self.read_cursor(directory, source)['sha256']
-        self.stop(units[1])
-        obs['queue']['drained'] = self.read_queue(directory)
+            # Run 2: the receiver is up; every saved message must arrive exactly once.
+            def deliver(counts):
+                pid2 = self.start(config, units[1])
+                deadline = time.monotonic() + self.DELIVERY_DEADLINE
+                while time.monotonic() < deadline and not all(count >= 1 for count in counts()[0].values()):
+                    time.sleep(self.POLL)
+                time.sleep(self.DUPLICATES)
+                obs['starts'].append(self.process(pid2))
+            obs['received'], obs['received_lines'] = self.receive(port, obs['nonces'], deliver)
+            obs['cursor']['digests']['drained'] = self.read_cursor(anchor, written)['sha256']
+            self.stop(units[1])
+            obs['queue']['drained'] = self.read_queue(anchor)
+        finally:
+            os.close(anchor)
 
 
 class ReaderNamespace:

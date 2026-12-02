@@ -98,7 +98,10 @@ def probe_observation(q):
                   'drained': queue(p['replay']['queue_after_second_sigterm'])},
         'received': {nonce: counts[0] for nonce in nonces},
         'received_lines': p['replay']['received_total_lines'],
-        'residue': {'directory': p['teardown']['probe_dir_exists'], 'units': p['teardown']['units_after'].strip()},
+        # The captured probe kept its configuration inside the probe directory, so one captured fact answers both
+        # questions the teardown now asks (the spool directory and the configuration directory).
+        'residue': {'directory': p['teardown']['probe_dir_exists'], 'config': p['teardown']['probe_dir_exists'],
+                    'units': p['teardown']['units_after'].strip()},
     }
 
 

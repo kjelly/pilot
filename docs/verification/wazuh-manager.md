@@ -228,12 +228,19 @@ admission 時任何一項不成立，一律在停機或 mutation 之前以固定
   `/etc/apparmor/parser.conf`）不在 md5sums 裡，看 `dpkg-query -W -f='${Conffiles}'` 的 ` <路徑> <md5>` 行，帶 `obsolete` 或
   `newconffile` 旗標的行不算已安裝版本的 checksum。一個沒有 checksum 的檔案無法判斷，會被拒絕而不是被略過。
   套件完整性先判斷，通過之後才執行 `rsyslogd -v`：被判定不是套件檔案的 `rsyslogd` 不會被執行。
-- **行為 probe**：admission 啟動一個私有的 rsyslogd（transient systemd unit，自己的設定與 spool 目錄，只載入
+- **行為 probe**：admission 啟動一個私有的 rsyslogd（transient systemd unit，自己的設定（在 root 控制的 `/etc/rsyslog.d/pilot-wazuh-probe-<id>/`）與 spool 目錄，只載入
   production 的 imfile input 與 tcp omfwd action、相同的 queue 屬性），讀六行 nonce 後以 SIGTERM 停止，再啟動並開 listener，
   要求：cursor 是 coordinator 讀得懂的 native 格式且到達 EOF、queue 為 classic 檔案家族、每個 nonce 在重啟後**恰好**送達
   一次、重啟前後 cursor 不變、重播後 queue 為空、只載入經套件檢查的模組、AppArmor profile 為 enforce、
-  unit 與目錄皆已清除。probe 以 root 讀 `syslog` 帳號寫的 cursor 與 queue 檔案，不跟隨 symlink（逐層以 `O_NOFOLLOW` 開啟、
-  在已開啟的 descriptor 上判斷是一般檔案、有讀取上限），其他型別一律當作未通過；清理的每一步都會嘗試，失敗後才一併回報。
+  unit 與兩個目錄（spool 與設定）皆已清除。權限邊界：`/var/spool/rsyslog` 與交出之後的 probe 私有目錄屬於 rsyslogd 降權後的
+  `syslog` 帳號，那個帳號能改名、替換或刪除其中任何名稱，所以 root 的 coordinator 只在自己建立、驗證並以 descriptor 持有的物件上寫入：
+  私有目錄以 `O_NOFOLLOW` 開啟並確認擁有者、權限、link 數與空目錄後才建立內容，建好之後才把它交給 `syslog`（交出是最後一次寫入），
+  來源檔只在寫入當下量測一次；交出之後 root 只讀與移除，每一層都從已開啟的 descriptor 以 `O_NOFOLLOW|O_NONBLOCK` 開啟
+  （不跟隨 symlink、不等待 FIFO、在 descriptor 上判斷是一般檔案、有讀取與列舉上限），其他型別一律當作未通過。root 的 rsyslogd
+  （`-N1` 與兩次啟動，降權之前）只讀 root 控制的設定目錄，該目錄與每層上層目錄在執行時確認由 root 擁有、群組與其他人不可寫、不是 symlink，
+  否則在任何指令之前拒絕。清理（含上次被中斷留下的）的每一步都會嘗試，兩個目錄都在 descriptor 之下移除，失敗後才一併回報。
+  已知限制：被入侵的 `syslog` 帳號仍能偽造私有 rsyslogd 回報的內容，probe 的判定不是對抗它的證據，只保證它無法經由 probe 讓
+  root 在 probe 自己的物件之外產生效果。
   probe 不碰 production reader 的 process、spool 與 port；unit 帶 `RuntimeMaxSec`，
   coordinator 被中斷時不會留下執行中的 rsyslogd，下一次 probe 在 coordinator lock 內清掉殘留。
 - **何時資格化**：只有「已停用且保留 cursor／queue」與「已啟用」的 reader 有 identity 需要資格化；從未設定與

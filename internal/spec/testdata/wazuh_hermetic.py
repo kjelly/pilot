@@ -200,6 +200,14 @@ def sandbox(module):
     integrity = getattr(module, 'PackageIntegrity', None)
     if integrity is not None:
         integrity.INFO = root / 'var-lib-dpkg-info'
+    # The behavior probe creates its private configuration directory below CONFIG_ROOT through directory
+    # descriptors (dir_fd), which the tripwire above cannot see: left at /etc/rsyslog.d, a harness that reaches
+    # the probe without patching it would create a directory in the real one as root. Redirected, and starting
+    # absent, the probe refuses ("configuration directory is not root controlled") before it creates anything.
+    probe = getattr(module, 'RsyslogProbe', None)
+    if probe is not None and hasattr(probe, 'CONFIG_ROOT'):
+        probe.CONFIG_ROOT = root / 'etc-rsyslog.d'
+        probe.CONFIG_ANCHOR = root
     return root
 
 

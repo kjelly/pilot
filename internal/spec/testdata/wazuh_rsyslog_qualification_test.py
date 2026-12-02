@@ -22,6 +22,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +37,8 @@ import wazuh_transaction_test as existing
 
 w = existing.w
 ENGINE, IMFILE = w.RsyslogBuild.EXE, w.RsyslogBuild.IMFILE
+# The genuine entry points, taken before any Host replaces them (a Host's stat family must not chain to another's).
+REAL = types.SimpleNamespace(stat=os.stat, lstat=os.lstat, fstat=os.fstat, open=os.open)
 UBUNTU = captures.UBUNTU
 NINE_TWO = UBUNTU[1]
 
@@ -95,6 +98,33 @@ class Case(unittest.TestCase):
     def refused(self, pattern, call, *args):
         with self.assertRaisesRegex(w.Refused, pattern):
             call(*args)
+
+    def unblocked(self, call, fifos, what, grace=3.0):
+        """``call()``'s result (or its exception), taken on a thread so that a call blocked on a FIFO fails the test.
+
+        A blocked open of a FIFO waits for a writer: after ``grace`` seconds this is that writer (a regression then
+        fails instead of hanging the suite until the Go timeout), and the test fails.
+        """
+        outcome = []
+
+        def run():
+            try:
+                outcome.append((False, call()))
+            except BaseException as exc:
+                outcome.append((True, exc))
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(grace)
+        if thread.is_alive():
+            for fifo in fifos:
+                with contextlib.suppress(OSError):
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            thread.join(grace)
+            self.fail(what + ' blocked on a FIFO')
+        failed, value = outcome[0]
+        if failed:
+            raise value
+        return value
 
 
 # ----------------------------------------------------------------------------------------------
@@ -574,6 +604,9 @@ class ProbeJudgeTests(Case):
             ('schema', lambda o: o.update(schema=2), 'observations are malformed'),
             ('config_rc not an int', lambda o: o.update(config_rc='0'), 'observations are malformed'),
             ('no residue block', lambda o: o.pop('residue'), 'observations are malformed'),
+            ('no config residue item', lambda o: o['residue'].pop('config'), 'observations are malformed'),
+            ('no directory residue item', lambda o: o['residue'].pop('directory'), 'observations are malformed'),
+            ('no units residue item', lambda o: o['residue'].pop('units'), 'observations are malformed'),
             ('one start only', lambda o: o['starts'].pop(), 'observations are malformed'),
             ('config rejected', lambda o: o.update(config_rc=1), 'configuration was rejected'),
             ('other executable', lambda o: o['starts'][0].update(exe='/usr/local/sbin/rsyslogd'), 'unexpected executable'),
@@ -610,6 +643,7 @@ class ProbeJudgeTests(Case):
             ('queue not drained', lambda o: o['queue']['drained'].update({'wazuh_alerts.qi': {'kind': 'file', 'head': ''}}),
              'left queue files'),
             ('directory left behind', lambda o: o['residue'].update(directory=True), 'residue could not be removed'),
+            ('configuration directory left behind', lambda o: o['residue'].update(config=True), 'residue could not be removed'),
             ('unit left behind', lambda o: o['residue'].update(units='pilot-wazuh-probe-x-1.service loaded active'),
              'residue could not be removed'),
         )
@@ -752,28 +786,48 @@ class Host:
     after the restart, the queue files removed once drained). Knobs make it misbehave, including what the
     unprivileged account the daemon drops to can do to the files the probe reads as root (cursor_hostile,
     state_link, queue_hostile: a symlink to a file outside the spool, a FIFO, a directory, an oversize file)
-    and a systemctl that fails (fail_stop, fail_listing)."""
+    and a systemctl that fails (fail_stop, fail_reset, fail_listing).
+
+    Ownership is modeled, not performed: the tests do not run as root, so chown is recorded per inode and
+    the stat family reports the recorded owner (the account the daemon drops to is a uid that is nobody the
+    tests run as; what root creates belongs to the effective user, which stands for root). The syslog account
+    owns the spool and whatever it is given or makes; the daemon can write only where that account is the
+    owner. Everything the coordinator does as root is observable through ``watch`` (Watch below)."""
     MODULES = tuple(w.RsyslogBuild.DIRECTORY + name for name in ('imfile.so', 'lmnet.so', 'lmnetstrms.so', 'lmtcpclt.so'))
+    SYSLOG = types.SimpleNamespace(pw_uid=4242, gr_gid=4243)
 
     def __init__(self, case, root, canonical=True):
+        self.root = root
         self.spool, self.proc, self.outside = root / 'spool', root / 'proc', root / 'outside'
+        self.config_root = root / 'etc-rsyslog.d'
         self.spool.mkdir(mode=0o700)
+        self.config_root.mkdir(mode=0o755)
         self.proc.mkdir()
         self.outside.mkdir()
         self.listings, self.released = 0, []
         self.units, self.starts, self.chowns, self.knobs, self.occupied = {}, [], [], {}, []
+        self.owners, self.reads, self.phase, self.modeling, self.watch, self.pending_dir_fd, self.moved = {}, [], 0, 0, None, None, 0
+        self.sources = []
         self.pid = 4000
-        account = types.SimpleNamespace(pw_uid=os.geteuid(), gr_gid=os.getegid())
+        self.real, self.pinned = REAL, []
         for patched in (
                 mock.patch.object(w.RsyslogProbe, 'ROOT', self.spool), mock.patch.object(w.RsyslogProbe, 'PROC', self.proc),
+                # create=True: the same harness runs against the code before the configuration moved out of the spool
+                mock.patch.object(w.RsyslogProbe, 'CONFIG_ROOT', self.config_root, create=True),
+                mock.patch.object(w.RsyslogProbe, 'CONFIG_ANCHOR', root, create=True),
                 mock.patch.object(w.RsyslogProbe, 'POLL', 0.01), mock.patch.object(w.RsyslogProbe, 'SETTLE', 0.0),
                 mock.patch.object(w.RsyslogProbe, 'DUPLICATES', 0.3), mock.patch.object(w.RsyslogProbe, 'CURSOR_DEADLINE', 1.0),
                 mock.patch.object(w.RsyslogProbe, 'DELIVERY_DEADLINE', 2.0), mock.patch.object(w.RsyslogProbe, 'START_DEADLINE', 0.5),
-                mock.patch.object(w.pwd, 'getpwnam', return_value=account), mock.patch.object(w.grp, 'getgrnam', return_value=account),
-                mock.patch.object(w.os, 'chown', side_effect=lambda path, uid, gid: self.chowns.append((Path(path), uid, gid)))):
+                mock.patch.object(w.pwd, 'getpwnam', return_value=self.SYSLOG), mock.patch.object(w.grp, 'getgrnam', return_value=self.SYSLOG),
+                mock.patch.object(w.os, 'stat', self.stat), mock.patch.object(w.os, 'lstat', self.lstat),
+                mock.patch.object(w.os, 'fstat', self.fstat), mock.patch.object(w.os, 'open', self.open),
+                mock.patch.object(w.os, 'chown', self.chown), mock.patch.object(w.os, 'fchown', self.fchown)):
             case.enterContext(patched)
         if canonical:
             case.enterContext(mock.patch.object(w, 'canonical', lambda value: Path(value)))
+        # /var/spool/rsyslog belongs to the account the daemon drops to: it can rename or replace any name in it
+        self.own(self.real.lstat(self.spool), self.SYSLOG.pw_uid, self.SYSLOG.gr_gid, named=(str(self.spool), None))
+        self.decoys = self.make_decoys()
         case.addCleanup(self.close)
 
     def close(self):
@@ -781,19 +835,136 @@ class Host:
             self.stop_unit(unit)
         for server in self.occupied:
             server.close()
+        for fd in self.pinned:
+            os.close(fd)
+
+    # --- ownership: what chown does and what the stat family reports ---------------------------
+    def overlay(self, info):
+        owner = self.owners.get((info.st_dev, info.st_ino))
+        if owner is None:
+            return info
+        kind, (visible, hidden) = info.__reduce__()
+        values = list(visible)
+        values[4], values[5] = owner
+        return kind(values, hidden)
+
+    def step(self, event, path, **options):
+        if self.watch is not None:
+            self.watch.wrapped(event, path, **options)
+
+    def stat(self, path, *, dir_fd=None, follow_symlinks=True):
+        self.step('stat', path, dir_fd=dir_fd, follows=follow_symlinks)
+        return self.overlay(self.real.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+
+    def lstat(self, path, *, dir_fd=None):
+        self.step('stat', path, dir_fd=dir_fd, follows=False)
+        return self.overlay(self.real.lstat(path, dir_fd=dir_fd))
+
+    def fstat(self, fd):
+        self.step('stat', fd)
+        return self.overlay(self.real.fstat(fd))
+
+    def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        self.pending_dir_fd = dir_fd
+        try:
+            return self.real.open(path, flags, mode, dir_fd=dir_fd)
+        finally:
+            self.pending_dir_fd = None
+
+    def chown(self, path, uid, gid, *, dir_fd=None, follow_symlinks=True):
+        self.step('os.chown', path, dir_fd=dir_fd, follows=follow_symlinks, write=True, owner=(uid, gid))
+        info = self.real.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        self.record_owner(info, uid, gid, path, dir_fd)
+
+    def fchown(self, fd, uid, gid):
+        self.step('os.chown', fd, write=True, owner=(uid, gid))
+        self.record_owner(self.real.fstat(fd), uid, gid, fd, None)
+
+    def record_owner(self, info, uid, gid, path, dir_fd):
+        self.own(info, uid, gid, path if isinstance(path, int) else None, None if isinstance(path, int) else (path, dir_fd))
+        where = os.readlink('/proc/self/fd/%d' % path) if isinstance(path, int) else os.path.join(
+            os.readlink('/proc/self/fd/%d' % dir_fd) if dir_fd is not None else os.getcwd(), os.fsdecode(path))
+        self.chowns.append((Path(where), uid, gid))
+
+    def own(self, info, uid, gid, fd=None, named=None):
+        """Record the owner of an inode and keep the inode allocated until the host is closed: a deleted object's
+        number must not be reused by a new one, which would inherit the recorded owner."""
+        self.owners[(info.st_dev, info.st_ino)] = (uid, gid)
+        if fd is not None:
+            self.pinned.append(os.dup(fd))
+        else:
+            path, dir_fd = named
+            self.pinned.append(self.real.open(path, os.O_PATH, dir_fd=dir_fd))
+
+    def owner_of(self, path):
+        """The uid the stat family reports for ``path`` (symlinks followed): the syslog account's, or the effective user's."""
+        return self.stat(path).st_uid
+
+    def syslog_owns(self, path):
+        try:
+            return self.owner_of(path) == self.SYSLOG.pw_uid
+        except OSError:
+            return False
+
+    def make_decoys(self):
+        """Objects outside the spool that only root could change: what a replaced name is made to point at.
+
+        victim: a file with a known content, mode 0600. tree: a probe-shaped directory. emptydir: an empty
+        directory, mode 0700, owned by what the stat family reports as root, the one thing a pinned probe directory
+        check cannot tell from the real one by its owner, mode or content."""
+        victim = self.outside / 'victim'
+        victim.write_bytes(b'root only: ' + os.urandom(8).hex().encode())
+        victim.chmod(0o600)
+        tree = self.outside / 'tree'
+        (tree / 'state').mkdir(parents=True)
+        (tree / 'src/alerts').mkdir(parents=True)
+        (tree / 'src/alerts/alerts.json').write_bytes(b'decoy source\n')
+        (tree / ('sentinel-' + os.urandom(4).hex())).write_bytes(b'decoy')
+        empty = self.outside / 'emptydir'
+        empty.mkdir(mode=0o700)
+        empty.chmod(0o700)
+        return types.SimpleNamespace(victim=victim, tree=tree, empty=empty)
+
+    def snapshot(self):
+        """What the decoys are: every name below outside with its type, mode, size, content digest and reported owner."""
+        rows = {}
+        for path in sorted([self.outside, *self.outside.rglob('*')]):
+            info = self.stat(path, follow_symlinks=False)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if stat.S_ISREG(info.st_mode) else ''
+            rows[str(path.relative_to(self.outside))] = (stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_size,
+                                                         digest, info.st_uid, info.st_gid)
+        return rows
 
     # --- the runner interface -------------------------------------------------------------
     def __call__(self, argv):
+        self.modeling += 1
+        try:
+            return self.answer(argv)
+        finally:
+            self.modeling -= 1
+
+    def read_config(self, config):
+        """What rsyslogd reads when it is given -f: the file the name leads to, links followed, recorded."""
+        if self.watch is not None:
+            self.watch.configuration(config)
+        text = Path(config).read_text()
+        self.reads.append((str(config), text))
+        return text
+
+    def answer(self, argv):
         done = lambda code=0, text='': subprocess.CompletedProcess(argv, code, text, '')
         if '-N1' in argv and Path(argv[0]).name != 'systemd-run':
+            text = self.read_config(argv[argv.index('-f') + 1])
             if self.knobs.get('occupy_port'):
                 server = socket.socket()
-                server.bind(('127.0.0.1', int(re.search(r'port="(\d+)"', Path(argv[argv.index('-f') + 1]).read_text()).group(1))))
+                server.bind(('127.0.0.1', int(re.search(r'port="(\d+)"', text).group(1))))
                 server.listen(1)
                 self.occupied.append(server)
             return done(self.knobs.get('config_rc', 0))
         if argv[0] == 'systemd-run':
-            return self.run_unit(argv, done)
+            result = self.run_unit(argv, done)
+            self.phase += 1
+            return result
         if argv[0] != 'systemctl':
             return None
         if argv[1] == 'list-units':
@@ -806,6 +977,8 @@ class Host:
         unit = argv[2].removesuffix('.service')
         if argv[1] == 'stop' and unit.rsplit('-', 1)[1] in self.knobs.get('fail_stop', ()):
             return done(1)
+        if argv[1] == 'reset-failed' and unit.rsplit('-', 1)[1] in self.knobs.get('fail_reset', ()):
+            return done(4)  # outside what the probe accepts: Commands refuses it as Runner.run does
         if argv[1] == 'show':
             state = self.units.get(unit)
             running = bool(state and state['active'])
@@ -815,6 +988,7 @@ class Host:
                 return done(5)
             if argv[1] == 'stop':
                 self.stop_unit(unit)
+                self.phase += 1
             return done(0)
         return None
 
@@ -822,39 +996,50 @@ class Host:
         unit = argv[argv.index('--unit') + 1]
         command = argv[argv.index(str(ENGINE)):]
         config = Path(command[command.index('-f') + 1])
-        self.starts.append({'unit': unit, 'argv': command, 'systemd_run': argv, 'config': config.read_text(),
+        self.starts.append({'unit': unit, 'argv': command, 'systemd_run': argv, 'config': '',
                             'properties': [argv[index + 1] for index, value in enumerate(argv) if value == '-p']})
         if self.knobs.get('interrupt_start') == len(self.starts):
             raise Interrupted()
         if self.knobs.get('fail_start') == len(self.starts):
             return done(1)
         self.start_unit(unit, config)
+        self.starts[-1]['config'] = self.reads[-1][1]
         return done()
 
     # --- the daemon -----------------------------------------------------------------------
     def start_unit(self, unit, config):
-        text = config.read_text()
-        directory = Path(re.search(r'^\$WorkDirectory (\S+)$', text, re.M).group(1))
+        text = self.read_config(config)
         self.pid += 1
-        state = {'pid': self.pid, 'active': not self.knobs.get('never_active'), 'directory': directory,
-                 'port': int(re.search(r'port="(\d+)"', text).group(1)), 'stop': threading.Event(), 'thread': None,
-                 'messages': [], 'replay': False, 'config': text}
+        state = {'pid': self.pid, 'active': not self.knobs.get('never_active'), 'directory': None, 'port': 0,
+                 'stop': threading.Event(), 'thread': None, 'messages': [], 'replay': False, 'config': text}
         self.units[unit] = state
-        if not state['active']:
+        try:
+            directory = Path(re.search(r'^\$WorkDirectory (\S+)$', text, re.M).group(1))
+            source = Path(re.search(r'\bFile="([^"]+)"', text).group(1))
+            state.update(directory=directory, port=int(re.search(r'port="(\d+)"', text).group(1)))
+            # the daemon runs as the syslog account: it can work only in a directory that account owns
+            if not self.syslog_owns(directory):
+                raise OSError('the work directory is not writable by the account the daemon dropped to')
+            if not state['active']:
+                return
+            if (directory / 'wazuh_alerts.qi').exists():
+                self.make_proc(state['pid'])
+                state['replay'] = True
+                state['messages'] = self.saved(directory)
+                state['thread'] = threading.Thread(target=self.deliver, args=(state,), daemon=True)
+                state['thread'].start()
+                return
+            info = source.stat()
+            data = source.read_bytes()
+            self.sources.append({'ino': info.st_ino, 'size': len(data), 'head': data[:512]})
+        except (AttributeError, OSError):
+            state['active'] = False  # the daemon exited at startup
             return
         self.make_proc(state['pid'])
-        if (directory / 'wazuh_alerts.qi').exists():
-            state['replay'] = True
-            state['messages'] = self.saved(directory)
-            state['thread'] = threading.Thread(target=self.deliver, args=(state,), daemon=True)
-            state['thread'].start()
-            return
-        source = directory / 'src/alerts/alerts.json'
-        data = source.read_bytes()
         state['messages'] = data.decode().splitlines()
         if not self.knobs.get('no_cursor'):
             offset = self.knobs.get('cursor_offset', len(data))
-            name = 'imfile-state:%d:%s' % (source.stat().st_ino, w.imfile_id(data[:512]))
+            name = 'imfile-state:%d:%s' % (info.st_ino, w.imfile_id(data[:512]))
             cursor = directory / 'state' / name
             cursor.write_text('{ "filename": %s, "prev_was_nl": 0, "curr_offs": %d, "strt_offs": %d }' % (
                 json.dumps(str(source)).replace('/', '\\/'), offset, offset))
@@ -887,20 +1072,66 @@ class Host:
         else:
             raise AssertionError(kind)
 
+    def assault(self, path, kind, directory=False, aim=None):
+        """The syslog account replaces the name ``path`` (which it controls: the directory holding it is the
+        spool or belongs to that account) with a link to something outside, a FIFO, or an object of its own.
+
+        What was there is moved aside under another name (root's non-empty directory cannot be deleted by that
+        account, only renamed). ``aim`` names the decoy a link points at; by default a directory name points at
+        the probe-shaped tree and a file name at the victim."""
+        path = Path(path)
+        if path.is_symlink() or path.exists():
+            self.moved += 1
+            directory = directory or (path.is_dir() and not path.is_symlink())
+            path.rename(path.with_name('moved-%d' % self.moved))
+        if kind == 'link':
+            path.symlink_to(aim or (self.decoys.tree if directory else self.decoys.victim))
+        elif kind == 'fifo':
+            os.mkfifo(path)
+        elif kind == 'own':
+            if directory:
+                path.mkdir()
+                (path / 'attacker').write_bytes(b'the syslog account was here')
+            else:
+                path.write_bytes(self.attacker_text)
+            self.own(self.real.lstat(path), self.SYSLOG.pw_uid, self.SYSLOG.gr_gid, named=(str(path), None))
+        else:
+            raise AssertionError(kind)
+
+    attacker_text = b'# an attacker configuration\nmodule(load="omprog")\n'
+
     @contextlib.contextmanager
     def watchdog(self, grace=3.0):
-        """A reader that opens a FIFO without O_NONBLOCK waits for a writer for ever. After ``grace`` seconds
-        be that writer, so that a regression fails the test it breaks instead of hanging the suite, and say so:
-        the probe must never have been waiting on a FIFO at all (a correct read returns at once)."""
+        """A reader that opens a FIFO without O_NONBLOCK waits for a writer for ever, and a writer for a reader. After
+        ``grace`` seconds be the other end, so that a regression fails the test it breaks instead of hanging the suite,
+        and say so: the probe must never have been waiting on a FIFO at all (a correct read returns at once)."""
         done, seen = threading.Event(), {}
+        main = threading.main_thread().native_id
+
+        def waiting():  # the coordinator's thread sits in the kernel's FIFO open (Linux: wchan wait_for_partner)
+            try:
+                return Path('/proc/self/task/%d/wchan' % main).read_text() == 'wait_for_partner'
+            except OSError:
+                return False
 
         def release():
+            since = None
             while not done.is_set():
                 try:
+                    now = time.monotonic()
+                    since = (since or now) if waiting() else None
                     for path in self.spool.rglob('*'):
-                        if stat.S_ISFIFO(path.lstat().st_mode) and time.monotonic() - seen.setdefault(path, time.monotonic()) > grace:
-                            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-                            self.released.append(path.name)
+                        if not stat.S_ISFIFO(path.lstat().st_mode):
+                            continue
+                        if now - seen.setdefault(path, now) > grace:
+                            with contextlib.suppress(OSError):  # ENXIO: nobody waits for a writer here
+                                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))  # a blocked reader gets its writer
+                                self.released.append(path.name)
+                                continue
+                        if since is not None and now - since > grace:
+                            with contextlib.suppress(OSError):
+                                os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))  # a blocked writer gets its reader
+                                self.released.append(path.name)
                 except OSError:
                     pass
                 time.sleep(0.02)
@@ -928,7 +1159,12 @@ class Host:
 
     @staticmethod
     def saved(directory):
-        text = (directory / 'wazuh_alerts.00000001').read_text()
+        # the daemon reads its own queue file: a file that is not a regular one is a daemon that cannot start, not one that waits
+        fd = os.open(directory / 'wazuh_alerts.00000001', os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError('the saved queue is not a regular file')
+            text = stream.read().decode()
         return [text[match.end():match.end() + int(match.group(1))] for match in re.finditer(r'\+pszRawMsg:1:(\d+):', text)]
 
     def deliver(self, state):
@@ -954,7 +1190,7 @@ class Host:
         if state['thread']:
             state['thread'].join(5)
         directory = state['directory']
-        if state['active'] and directory.exists():
+        if state['active'] and directory is not None and directory.exists():
             when, kind = self.knobs.get('cursor_hostile', (None, None))
             if when == 'stop' and not state['replay']:
                 for cursor in (directory / 'state').iterdir():
@@ -974,16 +1210,221 @@ class Host:
                 (directory / 'wazuh_alerts.segq').mkdir(exist_ok=True)
         shutil.rmtree(self.proc / str(state['pid']), ignore_errors=True)
 
+    def work_dir(self):
+        """The private directory of the unit that is running (the one the daemon account owns)."""
+        return next(state['directory'] for state in self.units.values() if state['directory'] is not None)
+
     def seed_stale(self, name, active=True, count=1):
-        """What a coordinator killed in the middle of a probe leaves: the directory and a unit that is still up."""
+        """What a coordinator killed in the middle of a probe leaves: the spool directory, the configuration
+        directory and a unit that is still up."""
         directory = self.spool / name
         (directory / 'state').mkdir(parents=True)
-        (directory / 'probe.conf').write_text('# stale\n')
+        (self.config_root / name).mkdir()
+        (self.config_root / name / 'probe.conf').write_text('# stale\n')
         for number in range(1, count + 1):
             self.units['%s-%d' % (name, number)] = {'pid': number, 'active': active, 'directory': directory, 'port': 0,
                                                     'stop': threading.Event(), 'thread': None, 'messages': [], 'replay': False,
                                                     'config': ''}
         return directory
+
+
+# ----------------------------------------------------------------------------------------------
+# R9: what the coordinator does as root where the account the daemon drops to controls the names (finding F6)
+# ----------------------------------------------------------------------------------------------
+_WATCHES = []
+
+
+def _audit(name, args):
+    if _WATCHES:
+        _WATCHES[-1].event(name, args)
+
+
+sys.addaudithook(_audit)  # an audit hook cannot be removed: it does nothing unless a Watch is active
+
+
+class Watch:
+    """Every filesystem step the production module takes as root, seen just before it happens, and the account that
+    controls names acting first.
+
+    A step is a call of the production module (found on the stack, standard library frames skipped) on the main
+    thread: the audit events open, os.mkdir, os.chmod, os.listdir, os.scandir, os.remove, os.rmdir, os.rename and
+    shutil.rmtree (the audit hook sees them before they run), and the stat family and chown the Host models. Each
+    step is described by what it resolves (the directory descriptor or path it names, the leaf, whether the leaf is
+    followed), by its role (the object of the probe it concerns, the random names normalized) and by whether the
+    directory holding the name is one the syslog account controls: only then can the name be replaced before the
+    step. ``attack`` is one such replacement, made at the first step with the given key (phase, event, role); every
+    step is checked against what only root may touch (the decoys under outside/) in the state the attack left."""
+    EVENTS = frozenset(('open', 'os.mkdir', 'os.chmod', 'os.listdir', 'os.scandir', 'os.remove', 'os.rmdir', 'os.rename',
+                        'shutil.rmtree'))
+    WRITING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    ID = re.compile(re.escape(w.RsyslogProbe.PREFIX) + '[0-9a-f]{8}')
+    CURSOR = re.compile(r'imfile-state:\d+:[0-9a-f]+')
+
+    def __init__(self, host, attack=None, config=False, after_start=None):
+        self.host, self.attack, self.attack_config, self.after_start = host, attack, config, after_start
+        self.steps, self.violations, self.configs, self.fired = [], [], [], None
+        self.main, self.busy = threading.get_ident(), False
+        self.roots = {label: os.path.realpath(path) for label, path in (
+            ('spool', host.spool), ('config', host.config_root), ('outside', host.outside), ('proc', host.proc))}
+
+    def __enter__(self):
+        _WATCHES.append(self)
+        self.host.watch = self
+        return self
+
+    def __exit__(self, *exc):
+        _WATCHES.remove(self)
+        self.host.watch = None
+
+    # --- seeing the steps ---------------------------------------------------------------------
+    def event(self, name, args):
+        if name not in self.EVENTS:
+            return
+        dir_fd = lambda value: None if value in (None, -1) else value
+        if name == 'open':
+            path, _, flags = args
+            if isinstance(flags, int):
+                self.step(name, path, dir_fd=None if isinstance(path, int) else self.host.pending_dir_fd,
+                          follows=not flags & os.O_NOFOLLOW, write=bool(flags & self.WRITING),
+                          directory=bool(flags & os.O_DIRECTORY))
+        elif name == 'os.mkdir':
+            self.step(name, args[0], dir_fd=dir_fd(args[2]), follows=False, write=True)
+        elif name == 'os.chmod':
+            self.step(name, args[0], dir_fd=dir_fd(args[2]), write=True)
+        elif name in ('os.listdir', 'os.scandir'):
+            if args[0] is not None:
+                self.step(name, args[0])
+        elif name == 'os.remove' or name == 'os.rmdir':
+            self.step(name, args[0], dir_fd=dir_fd(args[1]), follows=False, write=True)
+        elif name == 'os.rename':
+            self.step(name, args[0], dir_fd=dir_fd(args[2]), follows=False, write=True)
+        else:
+            self.step(name, args[0], dir_fd=dir_fd(args[1]), follows=False, write=True)  # shutil.rmtree: (path, dir_fd)
+
+    def wrapped(self, name, path, **options):
+        self.step(name, path, **options)
+
+    def production(self):
+        frame = sys._getframe()
+        while frame is not None:
+            scope = frame.f_globals
+            if scope is w.__dict__:
+                return frame
+            if (frame.f_code in SKIPPED or scope.get('__name__') == 'wazuh_hermetic'
+                    or scope.get('__name__', '').partition('.')[0] in sys.stdlib_module_names):
+                frame = frame.f_back
+                continue
+            return None
+        return None
+
+    def step(self, name, path, dir_fd=None, follows=True, write=False, owner=None, directory=False):
+        if threading.get_ident() != self.main or self.busy or self.host.modeling:
+            return
+        frame = self.production()
+        if frame is None:
+            return
+        self.busy = True
+        try:
+            self.record(name, path, dir_fd, follows, write, owner, directory, frame)
+        finally:
+            self.busy = False
+
+    def fd_path(self, fd):
+        try:
+            return os.readlink('/proc/self/fd/%d' % fd).removesuffix(' (deleted)')
+        except OSError:
+            return '<descriptor %d is closed>' % fd
+
+    def locate(self, path, dir_fd):
+        """(directory, leaf, target, anchored): what a name leads to, a descriptor being the anchor it is resolved from."""
+        if isinstance(path, int):
+            return None, None, self.fd_path(path), True
+        text = os.fsdecode(path)
+        if dir_fd is not None and not text.startswith('/'):
+            parent = self.fd_path(dir_fd)
+            return parent, text, parent + '/' + text, True
+        parent, leaf = os.path.split(text)
+        parent = os.path.realpath(parent or '.')
+        return parent, leaf, os.path.join(parent, leaf), False
+
+    def role(self, target):
+        for label in ('spool', 'config', 'outside', 'proc'):
+            root = self.roots[label]
+            if target == root or target.startswith(root + '/'):
+                rest = target[len(root):]
+                rest = re.sub(r'moved-\d+', 'moved-<n>', self.CURSOR.sub('imfile-state:<cursor>', self.ID.sub('<id>', rest)))
+                return label + (re.sub(r'\d+', 'N', rest) if label == 'proc' else rest)
+        return 'other:' + re.sub(r'\d+', 'N', target)
+
+    def record(self, name, path, dir_fd, follows, write, owner, directory, frame):
+        host = self.host
+        parent, leaf, target, anchored = self.locate(path, dir_fd)
+        step = {'index': len(self.steps), 'phase': host.phase, 'event': name, 'parent': parent, 'name': leaf, 'target': target,
+                'follows': follows, 'write': write, 'owner': owner, 'anchored': anchored, 'role': self.role(target),
+                'directory': directory or name in ('os.mkdir', 'os.rmdir', 'os.listdir', 'os.scandir'),
+                'function': frame.f_code.co_name, 'controlled': leaf is not None and host.syslog_owns(parent)}
+        step['key'] = (step['phase'], name, step['role'])
+        if self.after_start is not None and host.phase >= 1:
+            act, self.after_start = self.after_start, None
+            act()
+        if self.attack is not None and self.fired is None and step['key'] == self.attack['key']:
+            self.fired = step['index'] if step['controlled'] else 'immune'
+            if step['controlled']:
+                self.replace(step)
+        self.check(step)
+        self.steps.append(step)
+
+    def replace(self, step):
+        """The syslog account swaps the name this step is about, just before the step runs."""
+        self.host.assault(Path(step['parent']) / step['name'], self.attack['kind'], directory=step['directory'],
+                          aim=self.attack.get('aim'))
+
+    def inside(self, path):
+        outside = self.roots['outside']
+        return path is not None and (path == outside or path.startswith(outside + '/'))
+
+    def check(self, step):
+        """No step of the coordinator may resolve into what only root could change, in the state the attack left."""
+        reached = [place for place in (step['parent'], step['target']) if self.inside(place)]
+        if step['follows'] and step['name'] is not None and self.inside(os.path.realpath(step['target'])):
+            reached.append(os.path.realpath(step['target']))
+        if reached:
+            self.violations.append('%s %s reached %s' % (step['event'], step['target'], sorted(set(reached))))
+
+    def configuration(self, config):
+        """The root rsyslogd is about to read ``config`` (it follows links, as the daemon does)."""
+        if threading.get_ident() != self.main:
+            return
+        self.busy = True
+        try:
+            controlled = [str(ancestor) for ancestor in Path(config).parents if str(ancestor) != '/' and self.host.syslog_owns(ancestor)]
+            self.configs.append({'config': str(config), 'controlled': controlled})
+            if controlled:
+                self.violations.append('the root rsyslogd reads %s through %s, which the syslog account controls' % (config, controlled))
+            if self.attack_config and controlled:
+                self.host.assault(Path(config), 'own')
+            if self.inside(os.path.realpath(config)):
+                self.violations.append('the root rsyslogd reads %s, which leads into what only root could change' % config)
+        finally:
+            self.busy = False
+
+    # --- what the test asks of what it saw -----------------------------------------------------
+    def attackable(self):
+        """The distinct keys of the steps whose name the syslog account could replace, in the order they first occur."""
+        seen = []
+        for step in self.steps:
+            if step['controlled'] and step['key'] not in seen:
+                seen.append(step['key'])
+        return seen
+
+    def of(self, role=None, event=None):
+        return [step for step in self.steps if (role is None or step['role'] == role) and (event is None or step['event'] == event)]
+
+
+# What a step is made of in the harness's own code, not the coordinator's: the Host's wrappers and this watch.
+SKIPPED = frozenset(function.__code__ for function in (
+    _audit, Host.step, Host.stat, Host.lstat, Host.fstat, Host.open, Host.chown, Host.fchown,
+    Watch.event, Watch.wrapped, Watch.step, Watch.production))
 
 
 class ProbeDriverTests(Case):
@@ -1016,10 +1457,15 @@ class ProbeDriverTests(Case):
         check = next(index for index, argv in enumerate(runner.argv) if '-N1' in argv)
         self.assertLess(check, runner.first('systemd-run'))
         self.assertEqual(runner.argv[check][:2], [str(ENGINE), '-N1'])
-        started = host.starts[0]
-        directory = str(Path(started['argv'][3]).parent)
-        self.assertEqual(Path(started['argv'][3]).name, 'probe.conf')
-        self.assertEqual(directory, str(host.starts[1]['argv'][3].rsplit('/', 1)[0]), 'both runs use the one private directory')
+        config = Path(host.starts[0]['argv'][3])
+        self.assertEqual(config.name, 'probe.conf')
+        self.assertEqual(config.parent.parent, host.config_root, 'the root rsyslogd reads a file in the directory root controls')
+        given = {Path(argv[argv.index('-f') + 1]) for argv in runner.argv if '-f' in argv}
+        self.assertEqual(given, {config}, 'the check and both runs are given the one file')
+        # the spool directory is the one the configuration names; it is not where the configuration is read from
+        directory = re.search(r'^\$WorkDirectory (\S+)$', host.starts[0]['config'], re.M).group(1)
+        self.assertEqual(Path(directory).parent, host.spool)
+        self.assertEqual(Path(directory).name, config.parent.name, 'one probe name in both roots')
         # the file each unit was started with is the probe configuration of the production reader
         for start in host.starts:
             self.assertEqual(drift(production('tcp', 'auto'), start['config'], '/var/spool/rsyslog/pilot-wazuh', directory), [])
@@ -1027,24 +1473,35 @@ class ProbeDriverTests(Case):
     def test_the_private_tree_belongs_to_the_account_the_daemon_drops_to(self):
         host, runner = self.host()
         self.run_probe(runner)
-        owners = {path.name: (uid, gid) for path, uid, gid in host.chowns}
-        syslog = (os.geteuid(), os.getegid())
-        self.assertEqual(owners['state'], syslog)
-        self.assertEqual(owners['src'], (0, 0))
-        self.assertEqual(owners['alerts'], (0, 0))
-        self.assertEqual([uid for path, uid, gid in host.chowns if path.name.startswith(w.RsyslogProbe.PREFIX)], [syslog[0]])
+        syslog = (host.SYSLOG.pw_uid, host.SYSLOG.gr_gid)
+        named = {path.name: (uid, gid) for path, uid, gid in host.chowns}
+        self.assertEqual(sorted(name for name in named if not name.startswith(w.RsyslogProbe.PREFIX)), ['state'])
+        self.assertEqual(named['state'], syslog)
+        self.assertEqual([(path.parent, owner) for path, *owner in host.chowns if path.name.startswith(w.RsyslogProbe.PREFIX)],
+                         [(host.spool, list(syslog))], 'the private directory is given to the account, once')
+        # what root made and the account only reads (src, alerts, alerts.json, the configuration) is never given away
+        self.assertEqual(len(host.chowns), 2)
 
     def test_a_leftover_from_a_killed_controller_is_swept_before_anything_else(self):
         host, runner = self.host()
         stale = host.seed_stale('pilot-wazuh-probe-deadbeef')
+        # a coordinator killed between creating the configuration and creating the spool directory leaves one root only
+        (host.config_root / 'pilot-wazuh-probe-0badf00d').mkdir()
+        (host.config_root / 'pilot-wazuh-probe-0badf00d/probe.conf').write_text('# stale\n')
         production_spool = host.spool / 'pilot-wazuh'
         (production_spool / 'state').mkdir(parents=True)
         (production_spool / 'wazuh_alerts.00000001').write_text('CURRENT retained queue')
         unrelated = host.spool / 'other-service'
         unrelated.mkdir()
+        (host.config_root / '31-pilot-wazuh.conf').write_text('the production reader')
+        (host.config_root / 'pilot-wazuh').mkdir()
+        (host.config_root / 'pilot-wazuh/profile.json').write_text('{}')
         self.run_probe(runner)
         self.assertFalse(stale.exists())
         self.assertEqual(sorted(os.listdir(host.spool)), ['other-service', 'pilot-wazuh'])
+        self.assertEqual(sorted(os.listdir(host.config_root)), ['31-pilot-wazuh.conf', 'pilot-wazuh'],
+                         'the leftovers of both roots are swept, nothing else in the configuration directory is touched')
+        self.assertEqual((host.config_root / '31-pilot-wazuh.conf').read_text(), 'the production reader')
         self.assertEqual((production_spool / 'wazuh_alerts.00000001').read_text(), 'CURRENT retained queue')
         stops = [argv[2] for argv in runner.argv if argv[:2] == ['systemctl', 'stop']]
         self.assertEqual(stops[0], 'pilot-wazuh-probe-deadbeef-1.service', 'the stale unit is stopped first')
@@ -1064,6 +1521,24 @@ class ProbeDriverTests(Case):
         (host.spool / 'pilot-wazuh-probe-file').write_text('a file, not a directory')
         self.refused('foreign residue in the spool', self.run_probe, runner)
         self.assertEqual(host.starts, [])
+
+    def test_foreign_residue_in_the_configuration_directory_is_refused_and_not_followed(self):
+        host, runner = self.host()
+        outside = host.decoys.tree
+        before = host.snapshot()
+        # a link, a file, and a directory that the syslog account owns: none is a leftover of the probe
+        (host.config_root / 'pilot-wazuh-probe-link').symlink_to(outside)
+        self.refused('foreign residue in the spool or the configuration directory', self.run_probe, runner)
+        (host.config_root / 'pilot-wazuh-probe-link').unlink()
+        (host.config_root / 'pilot-wazuh-probe-file').write_text('a file, not a directory')
+        self.refused('foreign residue in the spool or the configuration directory', self.run_probe, runner)
+        (host.config_root / 'pilot-wazuh-probe-file').unlink()
+        theirs = host.config_root / 'pilot-wazuh-probe-theirs'
+        theirs.mkdir()
+        host.own(host.real.lstat(theirs), host.SYSLOG.pw_uid, host.SYSLOG.gr_gid, named=(str(theirs), None))
+        self.refused('foreign residue in the spool or the configuration directory', self.run_probe, runner)
+        self.assertTrue(theirs.is_dir(), 'a directory root did not create is not removed')
+        self.assertEqual((host.starts, host.snapshot()), ([], before))
 
     def test_a_spool_that_cannot_be_listed_is_a_typed_refusal(self):
         host, runner = self.host()
@@ -1180,20 +1655,29 @@ class ProbeDriverTests(Case):
                     self.refused('queue is not the qualified classic file family', self.run_probe, runner)
                 self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
 
-    def test_a_queue_head_swapped_for_a_link_after_the_type_check_is_not_read_through(self):
+    def swap_queue_file_before_it_is_read(self, name):
+        """The first read of the queue file ``name`` finds a link: it was a regular file when the type was judged."""
         host, runner = self.host()
-        original, swapped = Path.lstat, []
+        original, swapped = w.RsyslogProbe.read_owned, []
 
-        def lstat(path, *args, **kwargs):
-            info = original(path, *args, **kwargs)
-            if path.name == 'wazuh_alerts.qi' and not swapped:
+        def read_owned(anchor, parts, limit):
+            if parts == (name,) and not swapped:
+                path = Path(os.readlink('/proc/self/fd/%d' % anchor)) / name
                 swapped.append(path)
-                host.hostile(path, 'symlink')  # the file is regular when it is looked at, a link when it is opened
-            return info
-        with mock.patch.object(Path, 'lstat', lstat):
+                host.hostile(path, 'symlink')  # a copy outside with the very same bytes: reading through it would satisfy
+            return original(anchor, parts, limit)
+        with mock.patch.object(w.RsyslogProbe, 'read_owned', staticmethod(read_owned)):
             self.refused('queue is not the qualified classic file family', self.run_probe, runner)
         self.assertEqual(len(swapped), 1, 'the race was staged')
-        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+        self.assertEqual((os.listdir(host.spool), os.listdir(host.config_root), host.units), ([], [], {}))
+
+    def test_a_queue_head_swapped_for_a_link_after_the_type_check_is_not_read_through(self):
+        self.swap_queue_file_before_it_is_read('wazuh_alerts.qi')
+
+    def test_a_numbered_queue_member_swapped_after_the_type_check_is_not_read_through(self):
+        # The member's content is not judged, but a member that is no longer a regular file is: the replay below would
+        # otherwise run from a file the daemon account could have pointed anywhere (F3i).
+        self.swap_queue_file_before_it_is_read('wazuh_alerts.00000001')
 
     # --- teardown tries every step (finding F5, AGENTS.md section 5.14) ---------------------------------
     def stale(self, **knobs):
@@ -1212,48 +1696,82 @@ class ProbeDriverTests(Case):
                      w.RsyslogProbe(runner).teardown, directory, units)
         self.assertEqual(self.stops(runner), units, 'every unit was stopped although the first stop failed')
         self.assertEqual(self.stops(runner, 'reset-failed'), units)
-        self.assertFalse(directory.exists())
+        self.assertEqual((directory.exists(), (host.config_root / directory.name).exists()), (False, False))
         self.assertEqual(list(host.units), [units[0]], 'only the unit whose stop failed is left, and it is not hidden')
         self.assertEqual(runner.argv[-1][:3], ['systemctl', 'list-units', '--all'], 'the leftovers were listed last')
         # the next admission removes what a failed teardown could not
         host.knobs.clear()
         self.run_probe(runner)
-        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+        self.assertEqual((os.listdir(host.spool), os.listdir(host.config_root), host.units), ([], [], {}))
 
     def test_a_second_stop_that_fails_still_removes_the_directory(self):
         host, runner, directory, units = self.stale(fail_stop={'2'})
         self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
         self.assertEqual(self.stops(runner), units)
-        self.assertFalse(directory.exists())
+        self.assertEqual((directory.exists(), (host.config_root / directory.name).exists()), (False, False))
         self.assertEqual(list(host.units), [units[1]])
 
     def test_a_directory_that_cannot_be_removed_does_not_skip_the_units_or_the_listing(self):
         host, runner, directory, units = self.stale()
-        real = shutil.rmtree
+        real = w.RsyslogProbe.purge
 
-        def rmtree(path, *args, **kwargs):
-            if Path(path) == directory:
-                raise PermissionError(13, 'Permission denied', str(path))
-            return real(path, *args, **kwargs)
-        with mock.patch.object(shutil, 'rmtree', rmtree):
+        def purge(parent, name, *args, **kwargs):
+            if os.readlink('/proc/self/fd/%d' % parent) == str(host.spool):
+                raise PermissionError(13, 'Permission denied', name)
+            return real(parent, name, *args, **kwargs)
+        with mock.patch.object(w.RsyslogProbe, 'purge', staticmethod(purge)):
             self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
         self.assertEqual(self.stops(runner), units)
         self.assertEqual(self.stops(runner, 'reset-failed'), units)
         self.assertEqual(host.units, {}, 'the units were stopped before the directory was tried')
         self.assertTrue(directory.exists())
+        self.assertFalse((host.config_root / directory.name).exists(), 'the other root is still tried')
         self.assertEqual(runner.argv[-1][:3], ['systemctl', 'list-units', '--all'])
+
+    def test_a_reset_that_fails_still_removes_the_directory_and_lists_the_leftovers(self):
+        host, runner, directory, units = self.stale(fail_reset={'1'})
+        self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
+        self.assertEqual(self.stops(runner), units)
+        self.assertEqual(self.stops(runner, 'reset-failed'), units, 'every unit was reset although the first reset failed')
+        self.assertEqual((host.units, directory.exists(), (host.config_root / directory.name).exists()), ({}, False, False),
+                         'both units were stopped and both directories removed')
+        self.assertEqual(runner.argv[-1][:3], ['systemctl', 'list-units', '--all'], 'the leftovers were listed last')
+
+    def test_a_probe_whose_reset_fails_is_refused_after_everything_else_was_done(self):
+        host, runner = self.host()
+        host.knobs['fail_reset'] = {'1'}
+        self.refused('residue could not be removed', self.run_probe, runner)
+        resets = self.stops(runner, 'reset-failed')
+        self.assertEqual([unit.removesuffix('.service').rsplit('-', 1)[1] for unit in resets], ['1', '2'])
+        self.assertEqual((os.listdir(host.spool), os.listdir(host.config_root), host.units), ([], [], {}))
+        self.assertEqual(runner.argv[-1][:3], ['systemctl', 'list-units', '--all'])
+
+    def test_a_configuration_directory_that_is_still_there_is_reported_and_judged(self):
+        host, runner, directory, units = self.stale()
+        real = w.RsyslogProbe.purge
+
+        def purge(parent, name, *args, **kwargs):
+            if os.readlink('/proc/self/fd/%d' % parent) == str(host.config_root):
+                return None  # says it is done; the directory is still there
+            return real(parent, name, *args, **kwargs)
+        with mock.patch.object(w.RsyslogProbe, 'purge', staticmethod(purge)):
+            report = w.RsyslogProbe(runner).teardown(directory, units)
+        self.assertEqual(report, {'directory': False, 'config': True, 'units': ''})
+        good = captures.probe_observation(captures.qualification(NINE_TWO))
+        self.refused('residue could not be removed', w.RsyslogProbe.judge, captures.mutated(good, lambda obs: obs['residue'].update(report)))
 
     def test_a_listing_that_fails_is_a_refusal_not_an_empty_report(self):
         host, runner, directory, units = self.stale(fail_listing=1)
         self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
-        self.assertEqual((host.units, directory.exists()), ({}, False), 'everything else was done')
+        self.assertEqual((host.units, directory.exists(), (host.config_root / directory.name).exists()), ({}, False, False),
+                         'everything else was done')
 
     def test_teardown_is_idempotent_and_reports_a_clean_host(self):
         host, runner, directory, units = self.stale()
         probe = w.RsyslogProbe(runner)
-        self.assertEqual(probe.teardown(directory, units), {'directory': False, 'units': ''})
-        self.assertEqual(probe.teardown(directory, units), {'directory': False, 'units': ''},
-                         'already gone is success: units rc 5, directory missing')
+        clean = {'directory': False, 'config': False, 'units': ''}
+        self.assertEqual(probe.teardown(directory, units), clean)
+        self.assertEqual(probe.teardown(directory, units), clean, 'already gone is success: units rc 5, both directories missing')
         self.assertEqual(self.stops(runner), units * 2)
 
     def test_a_teardown_that_fails_after_a_passing_probe_is_refused(self):
@@ -1268,15 +1786,564 @@ class ProbeDriverTests(Case):
         self.refused('operation failed: reader behavior probe stop', self.run_probe, runner)
         stopped = self.stops(runner)
         self.assertEqual(len(set(stopped)), 2, 'both units were stopped by the cleanup although the first stop failed')
-        self.assertEqual(os.listdir(host.spool), [], 'the private directory is gone')
+        self.assertEqual((os.listdir(host.spool), os.listdir(host.config_root)), ([], []), 'both private directories are gone')
         self.assertEqual(len(host.units), 1, 'one unit would not stop; it is still named, so the next sweep removes it')
         host.knobs.clear()
         self.run_probe(runner)
-        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+        self.assertEqual((os.listdir(host.spool), os.listdir(host.config_root), host.units), ([], [], {}))
+
+
+class Scope:
+    """What Host asks of a test case, over an ExitStack: many hosts in one test, each undone when its run ends."""
+
+    def __init__(self, stack):
+        self.stack = stack
+
+    def enterContext(self, manager):
+        return self.stack.enter_context(manager)
+
+    def addCleanup(self, function, *args, **kwargs):
+        self.stack.callback(function, *args, **kwargs)
+
+
+# What in RsyslogProbe resolves a name instead of using a descriptor (T5). Path methods that touch the filesystem,
+# the builtin open, shutil, and the os functions that take a path: chown and chmod never (fchown and fchmod take
+# the descriptor), the others only below a directory descriptor (dir_fd=), listing only a descriptor, open only below
+# one or the two pinned roots. /proc belongs to the kernel, not to the syslog account: process() reads it by path.
+PATH_METHODS = frozenset((
+    'exists', 'is_dir', 'is_file', 'is_symlink', 'is_mount', 'read_text', 'read_bytes', 'write_text', 'write_bytes', 'mkdir',
+    'iterdir', 'glob', 'rglob', 'unlink', 'rmdir', 'rename', 'chmod', 'lchmod', 'symlink_to', 'hardlink_to', 'touch', 'resolve',
+    'lstat', 'stat', 'readlink', 'open', 'samefile', 'owner', 'group', 'expanduser', 'absolute'))
+OS_BY_NAME = frozenset((
+    'chown', 'lchown', 'chmod', 'mkdir', 'makedirs', 'unlink', 'remove', 'rmdir', 'removedirs', 'rename', 'replace', 'symlink',
+    'link', 'listdir', 'scandir', 'stat', 'lstat', 'open', 'readlink', 'truncate', 'utime', 'mkfifo', 'mknod', 'walk', 'access',
+    'chdir', 'chroot', 'statvfs'))
+PINNED_ROOTS = frozenset(('canonical(cls.ROOT)', 'cls.CONFIG_ANCHOR'))
+UNANCHORED_EXEMPT = frozenset(('process',))
+
+
+def unanchored(source, scope='RsyslogProbe', exempt=UNANCHORED_EXEMPT):
+    """The calls in class ``scope`` of ``source`` that resolve a name the syslog account may control: (rule, line, text).
+
+    Also returns the names of the methods inspected and the number of os calls judged, so the caller can see the
+    lint looked at something."""
+    import ast
+    tree = ast.parse(source)
+    klass = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == scope)
+    found, methods, judged = [], [], [0]
+
+    def visit(node, method):
+        for child in ast.iter_child_nodes(node):
+            current = method
+            if isinstance(child, ast.FunctionDef) and node is klass:
+                current = child.name
+                methods.append(current)
+            if current in exempt:
+                continue
+            if isinstance(child, ast.Call):
+                judge(child)
+            visit(child, current)
+
+    def judge(call):
+        function, keywords = call.func, {keyword.arg for keyword in call.keywords}
+        text = ast.unparse(call)[:100]
+        if isinstance(function, ast.Name) and function.id == 'open':
+            found.append(('builtin open', call.lineno, text))
+        elif isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name) and function.value.id == 'shutil':
+            found.append(('shutil', call.lineno, text))
+        elif isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name) and function.value.id == 'os':
+            name = function.attr
+            if name not in OS_BY_NAME:
+                return
+            judged[0] += 1
+            first = ast.unparse(call.args[0]) if call.args else ''
+            if name in ('scandir', 'listdir'):
+                good = bool(call.args) and isinstance(call.args[0], ast.Name)
+            elif name == 'open':
+                good = 'dir_fd' in keywords or first in PINNED_ROOTS
+            else:
+                good = 'dir_fd' in keywords and name not in ('chown', 'lchown', 'chmod', 'makedirs', 'removedirs', 'walk')
+            if not good:
+                found.append(('os.' + name, call.lineno, text))
+        elif isinstance(function, ast.Attribute) and function.attr in PATH_METHODS:
+            found.append(('path.' + function.attr, call.lineno, text))
+    visit(klass, None)
+    return found, methods, judged[0]
+
+
+# The base code (e57b142d) of RsyslogProbe.exercise, sweep and teardown, as they were: the lint must find the F6 defects in it.
+BASE_PROBE = '''
+class RsyslogProbe:
+    def sweep(self):
+        try:
+            names = sorted(os.listdir(self.ROOT))
+        except OSError as exc:
+            raise Refused('x') from exc
+        for name in names:
+            if name.startswith(self.PREFIX):
+                path = self.ROOT / name
+                if path.is_symlink() or not path.is_dir():
+                    raise Refused('x')
+                shutil.rmtree(path)
+
+    def teardown(self, directory, units):
+        def remove():
+            try:
+                shutil.rmtree(directory, ignore_errors=False)
+            except FileNotFoundError:
+                pass
+        return {'directory': Path(directory).exists()}
+
+    def exercise(self, obs, directory, units, port, owner, group):
+        directory.mkdir(mode=0o700)
+        os.chown(directory, owner.pw_uid, group.gr_gid)
+        os.chmod(directory, 0o700)
+        for folder, mode, uid, gid in (('state', 0o700, owner.pw_uid, group.gr_gid), ('src', 0o755, 0, 0)):
+            (directory / folder).mkdir(mode=mode)
+            os.chown(directory / folder, uid, gid)
+            os.chmod(directory / folder, mode)
+        source = directory / 'src/alerts/alerts.json'
+        source.write_bytes(b'')
+        os.chmod(source, 0o644)
+        config = directory / 'probe.conf'
+        config.write_text(self.config(directory, port))
+        os.chmod(config, 0o644)
+        obs['expected'] = (source.stat().st_ino, source.read_bytes()[:512])
+'''
+
+
+class ProbePrivilegeBoundaryTests(Case):
+    """Finding F6, class privilege-boundary: the coordinator is root, /var/spool/rsyslog and the probe's directory belong to
+    the account the private rsyslogd drops to, and that account can rename, replace or delete any name in a directory it
+    owns at any time. Whatever it does there, no step root takes may reach outside the probe's own objects, the root
+    rsyslogd may read only what the coordinator wrote, and the coordinator may not hang. Every test runs the production
+    probe against the modeled host (Host, with virtual ownership) and sees the coordinator's steps through Watch."""
+    D = 'spool/<id>'
+    CONFIG = 'config/<id>'
+    REFUSALS = ('reader behavior probe private directory changed before it was handed over',)
+
+    @contextlib.contextmanager
+    def world(self, **knobs):
+        with contextlib.ExitStack() as stack:
+            host = Host(Scope(stack), Path(stack.enter_context(tempfile.TemporaryDirectory())))
+            host.knobs.update(knobs)
+            yield host, Commands(host)
+
+    @staticmethod
+    def outcome(runner):
+        try:
+            w.RsyslogProbe(runner).run()
+        except w.Refused as exc:
+            return str(exc)
+        return 'pass'
+
+    def watched(self, host, runner, **options):
+        watch = Watch(host, **options)
+        with watch, host.watchdog():
+            outcome = self.outcome(runner)
+        return watch, outcome
+
+    def swept(self, host, runner):
+        """The next admission: what the run left behind is removed, or refused as foreign without being followed."""
+        roots = w.RsyslogProbe.pin_roots()
+        try:
+            try:
+                w.RsyslogProbe(runner).sweep(roots)
+            except w.Refused as exc:
+                self.assertIn('foreign residue', str(exc))
+                planted = [name for name in os.listdir(host.spool)
+                           if name.startswith(w.RsyslogProbe.PREFIX)
+                           and ((host.spool / name).is_symlink() or not (host.spool / name).is_dir())]
+                self.assertTrue(planted, 'only a name the account planted is foreign')
+                for name in planted:
+                    (host.spool / name).unlink()
+                w.RsyslogProbe(runner).sweep(roots)
+        finally:
+            roots.close()
+        self.assertEqual([name for root in (host.spool, host.config_root) for name in os.listdir(root)
+                          if name.startswith(w.RsyslogProbe.PREFIX)], [])
+        self.assertEqual(host.units, {})
+
+    # --- T1: whatever the account swaps, root reaches nothing outside -------------------------------------
+    def attacked(self, key, kind, aim=None):
+        with self.world() as (host, runner):
+            before = host.snapshot()
+            watch, outcome = self.watched(host, runner, attack={'key': key, 'kind': kind, 'aim': aim})
+            self.assertIsInstance(watch.fired, int, 'the name was replaced (the step has a name the account controls)')
+            self.assertEqual(watch.violations, [], 'no root step resolved into what only root could change')
+            self.assertEqual(host.snapshot(), before, 'what only root could change is unchanged: bytes, modes, owners, names')
+            self.assertEqual([path for path, *_ in host.chowns if watch.inside(str(path))], [], 'nothing outside was given away')
+            self.assertEqual(host.released, [], 'nothing waited on a FIFO')
+            self.assertTrue(outcome == 'pass' or outcome.startswith('reader behavior probe '), outcome)
+            self.swept(host, runner)
+            return watch, outcome
+
+    def clean_run(self):
+        """The steps of a run in which the account does nothing, and the keys of those it could replace the name of."""
+        with self.world() as (host, runner):
+            clean = Watch(host)
+            with clean, host.watchdog():
+                self.assertEqual(self.outcome(runner), 'pass')
+        self.assertEqual(clean.violations, [])
+        return clean.attackable()
+
+    def attack_every_step_of(self, phase):
+        keys = [key for key in self.clean_run() if key[0] == phase]
+        self.assertTrue(keys, 'a phase with names the account controls')
+        for key in keys:
+            # before the hand-over the name could still be made the account's own object; after it, only links and FIFOs differ
+            for kind in (('link', 'fifo', 'own') if phase == 0 else ('link', 'fifo')):
+                with self.subTest(key=key, kind=kind):
+                    self.attacked(key, kind)
+        return len(keys)
+
+    def test_the_attacked_steps_cover_the_whole_probe(self):
+        keys = self.clean_run()
+        self.assertGreaterEqual(len(keys), 20, 'the clean run names enough steps in directories the account controls: ' + repr(keys))
+        self.assertEqual({key[0] for key in keys}, {0, 1, 2, 3, 4}, 'the steps cover the build, both runs, the reads and the removal')
+        self.assertEqual({key[1] for key in keys}, {'os.mkdir', 'open', 'stat', 'os.remove', 'os.rmdir'})
+
+    def test_whatever_the_daemon_account_swaps_no_root_step_reaches_outside_while_the_directory_is_built(self):
+        self.assertGreaterEqual(self.attack_every_step_of(0), 2)
+
+    def test_whatever_the_daemon_account_swaps_no_root_step_reaches_outside_while_the_first_daemon_runs(self):
+        self.assertGreaterEqual(self.attack_every_step_of(1), 2)
+
+    def test_whatever_the_daemon_account_swaps_no_root_step_reaches_outside_while_the_stopped_daemons_files_are_read(self):
+        self.assertGreaterEqual(self.attack_every_step_of(2), 6)
+
+    def test_whatever_the_daemon_account_swaps_no_root_step_reaches_outside_while_the_second_daemon_runs(self):
+        self.assertGreaterEqual(self.attack_every_step_of(3), 2)
+
+    def test_whatever_the_daemon_account_swaps_no_root_step_reaches_outside_while_the_probe_is_removed(self):
+        self.assertGreaterEqual(self.attack_every_step_of(4), 10)
+
+    # --- T2: the root rsyslogd reads only what the coordinator wrote ------------------------------------------
+    def test_the_root_daemon_reads_only_the_configuration_the_coordinator_wrote(self):
+        with self.world() as (host, runner):
+            watch = Watch(host, config=True)  # the account replaces the file it is given before every read, where it can
+            with watch, host.watchdog():
+                self.assertEqual(self.outcome(runner), 'pass')
+            self.assertEqual(watch.violations, [])
+            config = Path(host.starts[0]['argv'][3])
+            self.assertEqual(config.parent.parent, host.config_root)
+            given = {Path(argv[argv.index('-f') + 1]) for argv in runner.argv if '-f' in argv}
+            self.assertEqual(given, {config}, 'the check and both runs are given the one file')
+            self.assertEqual([entry['controlled'] for entry in watch.configs], [[]] * 3,
+                             'no directory above what the daemon reads belongs to the syslog account: -N1 and both starts')
+            port = re.search(r'port="(\d+)"', host.reads[0][1]).group(1)
+            expected = w.RsyslogProbe.config(host.spool / config.parent.name, int(port))
+            self.assertEqual(host.reads, [(str(config), expected)] * 3, 'every read is the text the coordinator generated')
+            self.assertNotIn('omprog', ''.join(text for _, text in host.reads))
+
+    def test_a_configuration_read_through_a_name_the_account_controls_is_a_violation(self):
+        # the oracle of T2 and T1 sees the base layout: the file below a directory the account owns is read as root
+        with self.world() as (host, runner):
+            directory = host.spool / 'pilot-wazuh-probe-0badc0de'
+            directory.mkdir()
+            host.own(host.real.lstat(directory), host.SYSLOG.pw_uid, host.SYSLOG.gr_gid, named=(str(directory), None))
+            (directory / 'probe.conf').write_text('# generated\n')
+            watch = Watch(host, config=True)
+            with watch:
+                host.read_config(directory / 'probe.conf')
+            self.assertEqual(len(watch.violations), 1)
+            self.assertEqual(host.reads[-1][1].count('attacker'), 1, 'and the account got to replace it')
+
+    # --- T3: every write in the spool precedes the hand-over ---------------------------------------------------
+    def test_every_root_write_in_the_spool_precedes_its_handover_to_the_daemon_account(self):
+        with self.world() as (host, runner):
+            watch = Watch(host)
+            with watch:
+                self.assertEqual(self.outcome(runner), 'pass')
+        writes = [step for step in watch.steps if step['write'] and step['role'].partition('/')[0] in ('spool', 'config')]
+        gives = [step for step in watch.of(event='os.chown')]
+        self.assertEqual([step['role'] for step in gives], [self.D + '/state', self.D],
+                         'root gives away the state directory and then the directory itself: nothing else')
+        handover = next(index for index, step in enumerate(writes) if step['event'] == 'os.chown' and step['role'] == self.D)
+        for step in writes[:handover + 1]:
+            self.assertTrue(step['anchored'], 'a write below a descriptor, never a name resolved again: %(event)s %(target)s' % step)
+            self.assertTrue(step['role'].startswith((self.D, self.CONFIG)), 'root writes only its own objects: ' + step['role'])
+            self.assertEqual(step['phase'], 0, 'before anything runs')
+        after = writes[handover + 1:]
+        self.assertTrue(after, 'the teardown removes what was made')
+        self.assertEqual({step['event'] for step in after} - {'os.remove', 'os.rmdir'}, set(),
+                         'after the hand-over root writes nothing: it removes')
+        self.assertTrue(all(step['anchored'] for step in after))
+
+    # --- T4: the source is measured when it is written and never opened again ---------------------------------
+    def test_the_source_is_measured_when_written_and_never_reopened(self):
+        with self.world() as (host, runner):
+            watch = Watch(host)
+            with watch:
+                obs = w.RsyslogProbe(runner).observe()
+            source = [step for step in watch.steps if step['role'].endswith('/src/alerts/alerts.json') and step['event'] != 'os.remove']
+            self.assertEqual([(step['event'], step['phase'], step['write']) for step in source if step['name'] is not None],
+                             [('open', 0, True)], 'the source is opened by name once, to be created: never read, never stat')
+            self.assertEqual({step['phase'] for step in source}, {0}, 'nothing touches the source, by name or descriptor, once the daemon runs')
+            seen = host.sources[0]
+            self.assertEqual(obs['cursor']['expected'], 'imfile-state:%d:%s' % (seen['ino'], w.imfile_id(seen['head'])),
+                             'the identifier is the one of the file the daemon read')
+            self.assertTrue(obs['cursor']['eof'])
+
+    def swap_source_after_the_first_start(self, host, kind):
+        def act():
+            directory = host.work_dir()
+            host.assault(directory / 'src', 'own', directory=True)
+            (directory / 'src/alerts').mkdir()
+            leaf = directory / 'src/alerts/alerts.json'
+            if kind == 'fifo':
+                os.mkfifo(leaf)
+            else:
+                leaf.write_bytes(b'not what the daemon read\n' * 7)
+        return act
+
+    def test_a_source_the_account_replaced_after_the_start_neither_blocks_nor_changes_the_verdict(self):
+        for kind in ('fifo', 'other file'):
+            with self.subTest(replaced_by=kind), self.world() as (host, runner):
+                watch = Watch(host, after_start=self.swap_source_after_the_first_start(host, kind))
+                with watch, host.watchdog():
+                    obs = w.RsyslogProbe(runner).observe()
+                self.assertIsNone(watch.after_start, 'the replacement was made')
+                seen = host.sources[0]
+                self.assertEqual(obs['cursor']['expected'], 'imfile-state:%d:%s' % (seen['ino'], w.imfile_id(seen['head'])))
+                w.RsyslogProbe.judge(obs)
+                self.assertEqual(watch.violations, [])
+                self.assertEqual(host.released, [])
+
+    # --- T6: a directory replaced before it is pinned is refused ------------------------------------------------
+    def test_a_private_directory_replaced_before_it_is_pinned_is_refused(self):
+        key = (0, 'open', self.D)
+        for kind, aim in (('link', 'empty'), ('link', 'tree'), ('fifo', None), ('own', None)):
+            with self.subTest(replaced_by=kind, pointing_at=aim), self.world() as (host, runner):
+                before = host.snapshot()
+                target = getattr(host.decoys, aim) if aim else None
+                watch, outcome = self.watched(host, runner, attack={'key': key, 'kind': kind, 'aim': target})
+                self.assertIsInstance(watch.fired, int, 'the directory was replaced between its creation and its pinning')
+                self.assertEqual(outcome, self.REFUSALS[0])
+                self.assertEqual(host.snapshot(), before, 'the empty root-owned directory outside, the very thing the checks of a pinned directory cannot tell apart, is untouched')
+                self.assertEqual((host.chowns, host.starts), ([], []), 'nothing was given away and nothing was started')
+                self.assertEqual({step['event'] for step in watch.steps[watch.fired + 1:] if step['write']} - {'os.remove', 'os.rmdir'},
+                                 set(), 'root wrote nothing into what it found: it only removed what the name led to')
+                self.assertEqual(watch.violations, [])
+                self.swept(host, runner)
+
+    # --- T7: a configuration directory others can write is refused before any effect ------------------------
+    def refused_before_any_effect(self, host, runner):
+        self.refused('configuration directory is not root controlled', self.outcome_raising, runner)
+        self.assertEqual((runner.argv, host.starts, os.listdir(host.spool)), ([], [], []), 'no command, no daemon, no directory')
+
+    @staticmethod
+    def outcome_raising(runner):
+        w.RsyslogProbe(runner).run()
+
+    def test_a_configuration_root_others_can_write_is_refused_before_any_effect(self):
+        with self.world() as (host, runner):
+            host.config_root.chmod(0o777)
+            self.refused_before_any_effect(host, runner)
+            host.config_root.chmod(0o755)
+            host.own(host.real.lstat(host.config_root), host.SYSLOG.pw_uid, host.SYSLOG.gr_gid, named=(str(host.config_root), None))
+            self.refused_before_any_effect(host, runner)
+        with self.world() as (host, runner):
+            host.root.chmod(0o777)  # the anchor the walk starts from is judged too
+            self.refused_before_any_effect(host, runner)
+        with self.world() as (host, runner):
+            shutil.rmtree(host.config_root)
+            self.refused_before_any_effect(host, runner)
+        with self.world() as (host, runner):
+            shutil.rmtree(host.config_root)
+            host.config_root.symlink_to(host.decoys.tree)
+            self.refused_before_any_effect(host, runner)
+
+    def test_a_harness_that_leaves_the_configuration_root_unpatched_never_reaches_the_real_one(self):
+        # wazuh_hermetic.sandbox redirects it (the tripwire cannot see the descriptor-relative creation that follows)
+        spool = self.temp()
+        runner = Commands()
+        with (mock.patch.object(w.RsyslogProbe, 'ROOT', spool), mock.patch.object(w, 'canonical', lambda value: Path(value)),
+              mock.patch.object(w.pwd, 'getpwnam', return_value=Host.SYSLOG), mock.patch.object(w.grp, 'getgrnam', return_value=Host.SYSLOG)):
+            self.refused('configuration directory is not root controlled', w.RsyslogProbe(runner).run)
+        self.assertEqual((runner.argv, os.listdir(spool)), ([], []))
+        self.assertNotEqual(Path(w.RsyslogProbe.CONFIG_ROOT), Path('/etc/rsyslog.d'))
+        self.assertFalse(Path(w.RsyslogProbe.CONFIG_ROOT).exists(), 'nothing was created in the redirected root either')
+
+    def test_an_ancestor_of_the_configuration_root_others_can_write_is_refused(self):
+        for label, change, accepted in (
+                ('group writable', lambda host, top, mid: top.chmod(0o775), False),
+                ('world writable', lambda host, top, mid: top.chmod(0o777), False),
+                ('sticky and world writable, the next name root\'s', lambda host, top, mid: top.chmod(0o1777), True),
+                ('sticky, but the next name is the account\'s', lambda host, top, mid: (
+                    top.chmod(0o1777), host.own(host.real.lstat(mid), host.SYSLOG.pw_uid, host.SYSLOG.gr_gid, named=(str(mid), None))), False),
+                ('owned by the account', lambda host, top, mid: host.own(
+                    host.real.lstat(top), host.SYSLOG.pw_uid, host.SYSLOG.gr_gid, named=(str(top), None)), False),
+                ('a link', lambda host, top, mid: (shutil.rmtree(top), top.symlink_to(host.decoys.tree)), False)):
+            with self.subTest(ancestor=label), self.world() as (host, runner):
+                top = host.root / 'top'
+                mid = top / 'mid'
+                (mid / 'rsyslog.d').mkdir(parents=True, mode=0o755)
+                top.chmod(0o755)
+                mid.chmod(0o755)
+                with mock.patch.object(w.RsyslogProbe, 'CONFIG_ROOT', mid / 'rsyslog.d'):
+                    change(host, top, mid)
+                    if accepted:
+                        self.assertEqual(self.outcome(runner), 'pass')
+                    else:
+                        self.refused_before_any_effect(host, runner)
+
+    # --- T8: the remover never follows and never blocks -----------------------------------------------------------
+    def removal_tree(self):
+        root = self.temp()
+        outside = root / 'outside'
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'sub/keep').write_bytes(b'only root may change this')
+        parent = root / 'parent'
+        (parent / 'tree/state').mkdir(parents=True)
+        (parent / 'tree/state/cursor').write_bytes(b'x')
+        return root, outside, parent
+
+    @staticmethod
+    def purge(parent, name):
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return w.RsyslogProbe.purge(fd, name)
+        finally:
+            os.close(fd)
+
+    def test_the_remover_takes_a_tree_with_links_and_fifos_and_follows_none(self):
+        root, outside, parent = self.removal_tree()
+        (parent / 'tree/link').symlink_to(outside / 'sub')
+        (parent / 'tree/state/linkfile').symlink_to(outside / 'sub/keep')
+        os.mkfifo(parent / 'tree/fifo')
+        (parent / 'tree/empty').mkdir()
+        self.purge(parent, 'tree')
+        self.assertEqual(os.listdir(parent), [])
+        self.assertEqual((outside / 'sub/keep').read_bytes(), b'only root may change this')
+        self.assertIsNone(self.purge(parent, 'tree'), 'already gone is success')
+        for name in ('', '.', '..', 'a/b'):
+            with self.subTest(name=name), self.assertRaises(OSError):
+                self.purge(parent, name)
+
+    def race_before_the_directory_is_opened(self, make):
+        """The tree's name is replaced between the unlink that said "a directory" and the open of it; returns the flags of every open."""
+        root, outside, parent = self.removal_tree()
+        flags, swapped = [], []
+
+        def open_(path, mode, *args, **kwargs):
+            if kwargs.get('dir_fd') is not None:
+                flags.append(mode)
+            if path == 'tree' and not swapped:
+                swapped.append(True)
+                os.rename(parent / 'tree', parent / 'tree-aside')
+                make(parent / 'tree', outside / 'sub')
+            return REAL.open(path, mode, *args, **kwargs)
+        with mock.patch.object(w.os, 'open', open_):
+            with self.assertRaises(OSError):
+                self.unblocked(lambda: self.purge(parent, 'tree'), [parent / 'tree'], 'the remover')
+        self.assertTrue(swapped)
+        self.assertEqual((outside / 'sub/keep').read_bytes(), b'only root may change this', 'what the replacement led to is untouched')
+        self.assertTrue((parent / 'tree-aside/state/cursor').exists())
+        return flags
+
+    def test_the_remover_never_follows_or_blocks(self):
+        for label, make in (('a link to a directory outside', lambda path, outside: path.symlink_to(outside)),
+                            ('a FIFO', lambda path, outside: os.mkfifo(path))):
+            with self.subTest(replaced_by=label):
+                flags = self.race_before_the_directory_is_opened(make)
+                required = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY
+                self.assertTrue(flags and all(value & required == required for value in flags),
+                                'every directory it enters is opened O_NOFOLLOW|O_NONBLOCK|O_DIRECTORY: ' + repr(flags))
+
+    def test_the_remover_is_bounded(self):
+        root, outside, parent = self.removal_tree()
+        for count in range(5):
+            (parent / 'tree' / ('file-%d' % count)).write_bytes(b'x')
+        with mock.patch.object(w.RsyslogProbe, 'ENTRIES', 4), self.assertRaisesRegex(OSError, 'bound'):
+            self.purge(parent, 'tree')
+        self.assertEqual(len(os.listdir(parent / 'tree')), 6, 'a directory beyond the bound is left, not partly removed')
+        with mock.patch.object(w.RsyslogProbe, 'BUDGET', 4), self.assertRaisesRegex(OSError, 'bound'):
+            self.purge(parent, 'tree')
+        deep = parent / 'deep'
+        deep.mkdir()
+        chain = deep
+        for level in range(w.RsyslogProbe.DEPTH + 2):
+            chain = chain / ('level-%d' % level)
+            chain.mkdir()
+        with self.assertRaisesRegex(OSError, 'deeper'):
+            self.purge(parent, 'deep')
+        self.assertTrue(deep.exists())
+        self.purge(parent, 'tree')
+        self.assertFalse((parent / 'tree').exists(), 'within the bound the same tree is removed')
+
+    # --- T5: the probe resolves no name the account controls, for good ---------------------------------------------
+    def test_the_probe_resolves_no_name_the_daemon_account_controls(self):
+        source = (existing.REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text()
+        found, methods, judged = unanchored(source)
+        self.assertEqual(found, [], 'RsyslogProbe resolves a name below a directory the daemon account controls')
+        self.assertTrue({'purge', 'make_tree', 'write_config', 'sweep', 'teardown', 'read_owned', 'pin_roots', 'pin_config_root',
+                         'exercise', 'observe', 'read_cursor', 'read_queue', 'wait_for_cursor', 'listing'} <= set(methods), methods)
+        self.assertGreaterEqual(judged, 20, 'the lint looked at the probe\'s calls')
+        # the one exemption is /proc (the kernel's, not the account's), and it hides nothing else
+        hidden, _, _ = unanchored(source, exempt=())
+        self.assertEqual(sorted(rule for rule, *_ in hidden), ['os.readlink', 'path.read_text', 'path.read_text'])
+
+    def test_the_lint_finds_what_the_base_probe_did(self):
+        found, methods, judged = unanchored(BASE_PROBE)
+        rules = {rule for rule, *_ in found}
+        self.assertLessEqual({'os.chown', 'os.chmod', 'os.listdir', 'shutil', 'path.mkdir', 'path.write_bytes', 'path.write_text',
+                              'path.read_bytes', 'path.stat', 'path.exists', 'path.is_dir', 'path.is_symlink'}, rules)
+        self.assertGreaterEqual(len(found), 18)
+        good = 'class RsyslogProbe:\n  def f(self, fd):\n    os.mkdir("a", 0o700, dir_fd=fd)\n    os.fchown(fd, 1, 1)\n    os.scandir(fd)\n'
+        self.assertEqual(unanchored(good)[0], [])
+        for bad in ('os.mkdir("a", 0o700)', 'os.chown("a", 1, 1, dir_fd=fd)', 'os.scandir("a")', 'os.open("a", 0)',
+                    'os.unlink("a")', 'Path("a").write_bytes(b"")', 'shutil.rmtree(fd)', 'open("a")', 'os.stat("a")'):
+            with self.subTest(bad=bad):
+                self.assertEqual(len(unanchored('class RsyslogProbe:\n  def f(self, fd):\n    ' + bad + '\n')[0]), 1)
+        for fine in ('os.open(canonical(cls.ROOT), flags)', 'os.open(cls.CONFIG_ANCHOR, flags)', 'os.open("a", 0, dir_fd=fd)'):
+            with self.subTest(fine=fine):
+                self.assertEqual(unanchored('class RsyslogProbe:\n  def f(self, fd):\n    ' + fine + '\n')[0], [])
+
+    # --- P4-c: nothing the probe opens stays open --------------------------------------------------------------------
+    def held(self, host):
+        roots = [os.path.realpath(path) for path in (host.spool, host.config_root, host.outside)]
+        mine = set(host.pinned)
+        found = []
+        for name in os.listdir('/proc/self/fd'):
+            if int(name) in mine:
+                continue
+            try:
+                target = os.readlink('/proc/self/fd/' + name)
+            except OSError:
+                continue
+            if any(target == root or target.startswith(root + '/') for root in roots):
+                found.append(target)
+        return found
+
+    def test_no_descriptor_into_the_probes_roots_outlives_the_probe(self):
+        cases = (('passes', {}, 'pass'), ('cursor stops short', {'cursor_offset': 100}, 'never reached'),
+                 ('the second start fails', {'fail_start': 2}, 'operation failed'), ('configuration rejected', {'config_rc': 1}, 'rejected'),
+                 ('queue replaced by a link', {'queue_hostile': 'symlink'}, 'classic file family'),
+                 ('a FIFO cursor', {'cursor_hostile': ('start', 'fifo')}, 'never reached'),
+                 ('the port is taken', {'occupy_port': True}, 'port is not free'))
+        for label, knobs, expected in cases:
+            with self.subTest(case=label), self.world(**knobs) as (host, runner):
+                before = self.held(host)
+                with host.watchdog():
+                    self.assertIn(expected, self.outcome(runner))
+                self.assertEqual(self.held(host), before)
+        with self.world() as (host, runner):
+            host.knobs['interrupt_start'] = 1
+            with self.assertRaises(Interrupted):
+                w.RsyslogProbe(runner).run()
+            self.assertEqual(self.held(host), [])
+        for label, change in (('no spool', lambda host: shutil.rmtree(host.spool)),
+                              ('a configuration directory others write', lambda host: host.config_root.chmod(0o777))):
+            with self.subTest(case=label), self.world() as (host, runner):
+                change(host)
+                with self.assertRaises(w.Refused):
+                    w.RsyslogProbe(runner).run()
+                self.assertEqual(self.held(host), [])
 
 
 class OwnedReadTests(Case):
-    """RsyslogProbe.read_owned: the bounded, link-free read of a name the unprivileged daemon account controls."""
+    """RsyslogProbe.read_owned: the bounded, link-free read below a pinned directory of a name the unprivileged daemon account controls."""
 
     def tree(self):
         root = self.temp()
@@ -1286,10 +2353,18 @@ class OwnedReadTests(Case):
         (root / 'outside/state/cursor').write_bytes(b'root only')
         return root
 
+    def anchored(self, path, parts, limit):
+        """read_owned below a descriptor of ``path`` (the descriptor is the caller's and is closed here)."""
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return w.RsyslogProbe.read_owned(fd, parts, limit)
+        finally:
+            os.close(fd)
+
     def test_a_regular_file_is_read_up_to_the_limit_and_no_further(self):
         root = self.tree()
         (root / 'dir/state/cursor').write_bytes(b'0123456789')
-        read = w.RsyslogProbe.read_owned
+        read = self.anchored
         self.assertEqual(read(root / 'dir', ('state', 'cursor'), 4), b'0123')
         self.assertEqual(read(root / 'dir', ('state', 'cursor'), 10), b'0123456789')
         self.assertEqual(read(root / 'dir', ('state', 'cursor'), 100), b'0123456789')
@@ -1298,21 +2373,19 @@ class OwnedReadTests(Case):
 
     def test_a_link_is_not_followed_at_any_component(self):
         root = self.tree()
-        read = w.RsyslogProbe.read_owned
+        read = self.anchored
         (root / 'dir/state/link').symlink_to(root / 'outside/secret')
         (root / 'dir/linkdir').symlink_to(root / 'outside/state')
         (root / 'dir/head').symlink_to(root / 'outside/secret')
-        (root / 'linked').symlink_to(root / 'dir')
         self.assertIsNone(read(root / 'dir', ('state', 'link'), 100), 'the last component')
         self.assertIsNone(read(root / 'dir', ('linkdir', 'cursor'), 100), 'a directory in the middle')
         self.assertIsNone(read(root / 'dir', ('head',), 16), 'a file next to the directory')
         (root / 'dir/state/cursor').write_bytes(b'ok')
         self.assertEqual(read(root / 'dir', ('state', 'cursor'), 100), b'ok', 'the same directory without the links')
-        self.assertIsNone(read(root / 'linked', ('state', 'cursor'), 100), 'the directory itself')
 
     def test_what_is_not_a_regular_file_is_nothing_and_never_blocks(self):
         root = self.tree()
-        read = w.RsyslogProbe.read_owned
+        read = self.anchored
         os.mkfifo(root / 'dir/state/fifo')
         (root / 'dir/state/folder').mkdir()
         result = []
@@ -1326,8 +2399,50 @@ class OwnedReadTests(Case):
         self.assertEqual(result, [None])
         self.assertIsNone(read(root / 'dir', ('state', 'folder'), 100))
         self.assertIsNone(read(root / 'dir', ('state', 'absent'), 100))
-        self.assertIsNone(read(root / 'absent', ('state', 'cursor'), 100))
         self.assertIsNone(read('/dev', ('null',), 100), 'a device is not a regular file')
+
+    def test_the_anchor_stays_open_and_belongs_to_the_caller(self):
+        root = self.tree()
+        (root / 'dir/state/cursor').write_bytes(b'ok')
+        fd = os.open(root / 'dir', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertEqual(w.RsyslogProbe.read_owned(fd, ('state', 'cursor'), 100), b'ok')
+            self.assertIsNone(w.RsyslogProbe.read_owned(fd, ('state', 'absent'), 100))
+            self.assertEqual(w.RsyslogProbe.read_owned(fd, ('state', 'cursor'), 100), b'ok', 'still usable after both')
+        finally:
+            os.close(fd)
+
+    def descriptors(self):
+        return {int(name) for name in os.listdir('/proc/self/fd')}
+
+    def test_owned_reads_release_every_descriptor(self):
+        # Every outcome of a read, repeated, leaves the set of open descriptors as it was (F3m, F3n): a leak per read
+        # would, in a coordinator that lives for a whole transaction, be a file descriptor limit.
+        root = self.tree()
+        (root / 'dir/state/cursor').write_bytes(b'0123456789')
+        (root / 'dir/head').write_bytes(b'x' * 100)
+        (root / 'dir/state/link').symlink_to(root / 'outside/secret')
+        (root / 'dir/linkdir').symlink_to(root / 'outside/state')
+        os.mkfifo(root / 'dir/state/fifo')
+        (root / 'dir/state/folder').mkdir()
+        cases = (('within the limit', ('state', 'cursor'), 100), ('over the limit', ('state', 'cursor'), 4),
+                 ('a short head', ('head',), 16), ('a link at the end', ('state', 'link'), 100),
+                 ('a link in the middle', ('linkdir', 'cursor'), 100), ('a FIFO', ('state', 'fifo'), 100),
+                 ('a directory', ('state', 'folder'), 100), ('a missing component', ('state', 'absent'), 100),
+                 ('a missing directory', ('absent', 'cursor'), 100))
+        anchor = os.open(root / 'dir', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            before = self.descriptors()
+            for label, parts, limit in cases:
+                for _ in range(50):
+                    self.unblocked(lambda: w.RsyslogProbe.read_owned(anchor, parts, limit), [root / 'dir/state/fifo'], label)
+                self.assertEqual(self.descriptors(), before, label)
+            for _ in range(50):
+                w.RsyslogProbe.read_owned(anchor, parts, limit)
+                self.anchored('/dev', ('null',), 100)
+            self.assertEqual(self.descriptors(), before, 'a device')
+        finally:
+            os.close(anchor)
 
 
 class QualifyTests(Case):
@@ -1474,4 +2589,5 @@ class BoundaryIdentityTests(Case):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    import wazuh_shard
+    wazuh_shard.run_tests()

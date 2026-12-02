@@ -131,7 +131,16 @@ restart.
   checksum 清單相符，且 `dpkg --verify` 沒有回報它們。
 - admission 另外跑一次行為 probe（約十秒）：用一個私有的 rsyslogd 實際驗證「寫入 queue、停止、再啟動後每筆訊息恰好重播一次、
   cursor 不變」。probe 不碰 production reader 的 process、spool 與 port；中途被中斷時 unit 的 `RuntimeMaxSec` 會把它收掉，下一次 probe
-  會清掉殘留。
+  會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以 `pilot-wazuh-probe-` 開頭的目錄與殘留 unit）。
+- probe 的權限邊界：coordinator 以 root 執行，但 `/var/spool/rsyslog` 與交出之後的 probe 私有目錄屬於私有 rsyslogd 降權後的 `syslog` 帳號，
+  那個帳號隨時能改名、替換（symlink、FIFO、它自己的目錄）或刪除那裡的任何名稱。所以 probe 只做三件事：(1) 設定檔放在 root 控制的
+  `/etc/rsyslog.d/pilot-wazuh-probe-<id>/probe.conf`，`-N1` 與兩次啟動（都以 root 讀設定，之後才降權）只讀它，而且在任何指令、
+  任何目錄建立之前先確認 `/etc/rsyslog.d` 與每一層上層目錄由 root 擁有、群組與其他人不可寫、不是 symlink；(2) spool 內 root 的每一次
+  寫入都經由已開啟的目錄描述子，並在把私有目錄交給 `syslog` 之前完成（交出是最後一次寫入），來源檔只在寫入當下量測一次，之後不再開啟；
+  (3) 交出之後 root 只讀（不跟隨 symlink、不等待 FIFO、有上限）與移除（同樣在描述子之下、不跟隨、有深度與項目數上限）。
+  已知限制：被入侵的 `syslog` 帳號仍能偽造私有 rsyslogd 回報的內容（它本來就控制 production reader 的 spool），所以 probe 的判定
+  不是對抗那個帳號的證據；它做不到的是經由 probe 對 probe 自己物件以外的東西造成 root 的效果、讓 root 的 rsyslogd 讀到它改過的設定，
+  或讓 coordinator 卡住。
 
 ### 4.2 什麼時候會資格化
 
@@ -185,7 +194,9 @@ restart.
 | `reader behavior probe configuration was rejected by rsyslogd` | 這個 build 不接受 production 的屬性 | 回報（此 build 不能重播） |
 | `reader behavior probe did not start` / `could not listen on its private port` / `port is not free` | probe 的 unit 或私有 port 起不來 | 檢查 systemd 與本機 port，重試 |
 | `reader behavior probe needs the syslog account` | 主機沒有 `syslog` 帳號 | 不支援 |
-| `reader behavior probe spool is not available` / `found foreign residue in the spool` | `/var/spool/rsyslog` 不可用，或有不是 probe 留下的檔案 | 檢查目錄擁有者與內容；不要手動刪不認得的檔案 |
+| `reader behavior probe spool is not available` / `found foreign residue in the spool or the configuration directory` | `/var/spool/rsyslog` 不可用，或 `/var/spool/rsyslog`、`/etc/rsyslog.d` 裡有名稱以 `pilot-wazuh-probe-` 開頭、卻不是 probe 留下的東西（symlink、一般檔案、擁有者不是 root 的設定目錄）。sweep 只把它列出，不跟隨、不刪除 | 檢查目錄擁有者與內容；不要手動刪不認得的檔案（確認是 `syslog` 帳號放的 symlink 或檔案後，只刪那個名稱） |
+| `reader behavior probe configuration directory is not root controlled` | `/etc/rsyslog.d`（或它的任一層上層目錄）不屬於 root、群組或其他人可寫、是 symlink，或 probe 要建立的設定目錄不是剛建出來的空目錄。probe 的 `-N1` 與兩次啟動以 root 讀這份設定，不能經由 `syslog` 帳號或其他人能改名的路徑讀它，所以在任何指令、任何目錄建立之前就拒絕 | 修正 `/etc/rsyslog.d` 與上層目錄的擁有者與權限（root、`0755`）後重試；不要放寬判斷 |
+| `reader behavior probe private directory changed before it was handed over` | probe 在 `/var/spool/rsyslog` 建立私有目錄後、交給 `syslog` 帳號之前，那個名稱被換成別的東西（symlink、FIFO、對方自己的目錄），或建立時已存在、不是空的 root 目錄。probe 在這一步只經由已開啟的目錄描述子操作，不會寫進被換掉的東西，也不會阻塞 | 檢查 `/var/spool/rsyslog` 的擁有者與是否有別的程序在寫入；下一次 admission 的 sweep 會清掉殘留 |
 | `reader behavior probe process is not observable` | 讀不到 probe process 的 maps／exe／AppArmor 狀態 | 重試；重複發生則回報 |
 | `reader behavior probe ran an unexpected executable or AppArmor profile` | probe 不是 `/usr/sbin/rsyslogd`，或 AppArmor profile 不是 enforce | 修復 AppArmor 狀態後重試 |
 | `reader behavior probe loaded modules other than the package checked set` | probe 載入了不受套件檢查的模組 | 檢查 rsyslog 模組目錄是否多了檔案 |
@@ -193,7 +204,7 @@ restart.
 | `reader behavior probe cursor is not the qualified native format` / `cursor name is not the qualified native identifier` | cursor 格式或名稱與 coordinator 不同，或 cursor 不是一般檔案、超過上限（probe 以 root 讀取 `syslog` 帳號寫的檔案，不跟隨 symlink，FIFO、目錄、裝置一律當作不是一般檔案） | 這個 build 的格式已變，不支援，勿繼續；回報 |
 | `reader behavior probe queue is not the qualified classic file family` | queue 檔案家族不是 classic，或其中的檔案不是一般檔案（symlink、FIFO、目錄；讀取同樣不跟隨 symlink） | 同上 |
 | `reader behavior probe changed its cursor across a restart` / `did not replay each queued message exactly once` / `left queue files after the replay` | 此 build 不能證明重啟後恰好一次重播 | 不支援，勿繼續；回報 |
-| `reader behavior probe residue could not be removed` | probe 的清理有一步失敗（停止 unit、reset-failed、移除目錄、列出殘留）。每一步都會嘗試，一個 `systemctl stop` 失敗不會讓另一個 unit 或私有目錄留下；全部試過後才回報這個訊息。probe 本身因別的原因被拒絕時，操作者看到的仍是那個原因 | 下一次 admission 會在 coordinator lock 內清掃；仍殘留則手動確認 `pilot-wazuh-probe-*` 的 unit 與目錄 |
+| `reader behavior probe residue could not be removed` | probe 的清理有一步失敗（停止 unit、reset-failed、移除 `/var/spool/rsyslog/pilot-wazuh-probe-*` 或 `/etc/rsyslog.d/pilot-wazuh-probe-*`、列出殘留），或回報兩個目錄、unit 之一還在。每一步都會嘗試，一個 `systemctl stop` 或 `reset-failed` 失敗不會讓另一個 unit 或任一個私有目錄留下；全部試過後才回報這個訊息。移除一律在已開啟的目錄描述子之下進行，不跟隨 symlink、不等待 FIFO，目錄深度與項目數有上限，超過上限的留作殘留。probe 本身因別的原因被拒絕時，操作者看到的仍是那個原因 | 下一次 admission 會在 coordinator lock 內清掃兩個目錄；仍殘留則手動確認 `pilot-wazuh-probe-*` 的 unit 與兩個目錄 |
 | `reader behavior probe observations are malformed` | 內部錯誤 | 回報 |
 | `loaded imfile module differs from qualified on-disk identity` | 已啟用的 reader：執行中的 rsyslogd 載入的 `imfile.so` 與磁碟上的不同（套件已更新但 rsyslog 尚未重啟） | 在交易之外重啟 rsyslog 後重試 |
 | `actual native reader queue engine has not been qualified` | transport 不是 tcp，或設定了 `queue.diskqueuetype` | 不支援這個設定 |

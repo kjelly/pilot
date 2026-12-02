@@ -348,7 +348,8 @@ func TestWazuhReaderPrestartAuthority(t *testing.T) {
 // on a target host passes the probe is target evidence this harness does not provide.
 
 func TestWazuhRsyslogQualification(t *testing.T) {
-	runWazuhHarness(t, "testdata/wazuh_rsyslog_qualification_test.py", "Wazuh rsyslog behavior and integrity qualification controls")
+	// The privilege-boundary controls replace every name the daemon account controls, one step at a time: three shards.
+	runWazuhHarnessSharded(t, "testdata/wazuh_rsyslog_qualification_test.py", "Wazuh rsyslog behavior and integrity qualification controls", 3)
 }
 
 // Kernel FD EOF does not prove imfile's logical or durable queue handoff.
