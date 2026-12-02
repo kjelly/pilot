@@ -60,14 +60,14 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 升級期間中央停止接收與查詢事件。manager 已有主機 rsyslog reader（已啟用，或已停用但保留 queue）時，升級會暫停共用的 rsyslog，
 回復後可能重送最近的告警造成重複事件；執行本指令即表示確認這個影響（實測：reader 已啟用的 manager 升級後，rsyslog 行程重新啟動、imfile 仍載入，
 升級後 `wazuh-alert-delivery` 的 fresh nonce 檢查 1/0/0）。從未有 reader、只用 legacy container `<syslog_output>` 的 manager
-只做版本升級，不會動轉送設定（實測：rsyslog 行程不變，舊式 `<syslog_output>` 與 `wazuh-csyslogd` 升級後仍在）。本指令絕不遷移或變更轉送設定。
+只做版本升級，不會動轉送設定（實測：[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)：rsyslog 行程不變，舊式 `<syslog_output>` 與 `wazuh-csyslogd` 升級後仍在）。本指令絕不遷移或變更轉送設定。
 要改目的地、TLS 或 profile，先完成版本升級，再另跑一般 apply。指令無法得知 manager 屬於哪一種，所以計畫畫面兩種情況都寫明。
 
 ### 逾時（`--timeout`，預設 2h）
 
-`--timeout` 是每次 ansible 呼叫（唯讀偵測、預覽、套用、事後讀回各自計時）的**上限**，不是預期時間。vm-target 上實測（manager 約 8.7 GiB 的 docker volume，
+`--timeout` 是每次 ansible 呼叫（唯讀偵測、預覽、套用、事後讀回各自計時）的**上限**，不是預期時間。vm-target 上實測（manager 約 8.7 GiB 的 docker volume，console 觀察見 [issue-488-console-observations.md](../evidence/wazuh-manager/issue-488-console-observations.md)；
 冷備份與換 image 在內）：主鏈的升級步驟 6 分 53 秒；真實 CLI 的升級 6 分 44 秒到 7 分 38 秒；切換中途失敗並回復的一次嘗試共 16 分 34 秒。
-偵測與預覽只要幾秒。正式環境的資料量遠大於此，備份時間隨資料量成長。逾時會讓 ansible-playbook 被殺，把 coordinator 留在交易中途，
+偵測與預覽只要幾秒。正式環境的資料量可能更大，備份時間隨資料量成長。逾時會讓 ansible-playbook 被殺，把 coordinator 留在交易中途，
 之後要依本文 §5 的 break-glass 程序回復，所以預設寧可寬鬆。資料量特別大時用 `--timeout` 再調高，不要調低。
 
 ### 備份不會自動清除
@@ -77,7 +77,7 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 
 ## 3. 前置條件與拒絕
 
-任何一項不成立都在停機前拒絕、不改動任何東西。下列訊息都是在 candidate 上實際觸發並確認「沒有任何改動」（升級前後的容器、image、compose 雜湊、journal 與登記表完全相同）的：
+任何一項不成立都在停機前拒絕、不改動任何東西。下列訊息都是在 candidate 上實際觸發並確認「沒有任何改動」（升級前後的容器、image、compose 雜湊與 journal 完全相同；登記表有 `(null)` 版本 agent 的案例，登記表只差測試用的那一筆登記）的：
 
 | 情況 | coordinator 的 typed 拒絕 |
 |------|---------------------------|
@@ -103,9 +103,9 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 1. 用設定變更把 `wazuh_docker_version: "4.14.11"` 補進 manager group 的 inventory。沒補的話，之後的一般部署會因降級保護在
    wazuh-manager 被 typed 拒絕（實測：回到預設的 4.14.1 時被拒絕、沒有改動；`-e wazuh_docker_version=4.14.11` 的一般 apply `--check --diff` 與
    真實 apply 都是 `changed=0`）。這是設定 PR，不是這個指令的一部分。
-2. 驗收看外部行為：manager 的原生版本、三個 image 的版本、`agent_control -i` 回報的 agent 版本（agent 維持 4.14.1，狀態 Active）；
+2. 驗收看外部行為：manager 的原生版本、三個 image 的版本、`agent_control -i` 回報的 agent 版本（agent 維持 4.14.1，狀態 Active；[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)）；
    `pilot verify docs/verification/wazuh-manager.md`（升級後實測 12/0/0）與 `docs/verification/wazuh-fim.md`（33/0/0）。若這台 manager
-   沒有轉送目的地（沒有 `siem-log-server` 別名、沒有主機 reader），C10 與 C11 本來就不適用而失敗：升級前的 4.14.1 在同樣狀態下也是 10 通過、2 失敗。
+   沒有轉送目的地（沒有 `siem-log-server` 別名、沒有主機 reader），C10 與 C11 本來就不適用而失敗：回滾到升級前的快照後驗證，4.14.1 在同樣狀態下也是 10 通過、2 失敗（[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)）。
 3. **升級後第一次一般的 wazuh-manager 部署會把轉送收斂到 inventory 的設定。** 實測：舊式 `<syslog_output>` 的 manager，升級後第一次一般 apply
    （inventory 沒有轉送目的地）移除了舊式區塊並重建 manager 容器（`changed=2`），`wazuh-csyslogd` 停止。inventory 有設轉送目的地時，同一個動作會改為嘗試
    啟用主機 rsyslog reader（本次未實測）；那需要主機的 rsyslog build 已通過資格化（#491），否則會在改動前被 typed 拒絕。正式環境若仍是舊式轉送，
@@ -116,7 +116,7 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 
 ## 5. 被中斷的升級（break-glass）
 
-process 被殺或 runner 被取消不一定會停掉遠端的 coordinator：它是 manager 主機上獨立的行程，可能照常跑完，也可能被一起殺掉（實測兩種都發生過）。
+process 被殺或 runner 被取消不一定會停掉遠端的 coordinator：它是 manager 主機上獨立的行程，只殺 controller 端時它照常跑完（實測三次）；直接對 coordinator 行程送 SIGKILL 才會停在交易中途（實測）。
 無論哪一種，host writer 標記或中央 journal 會留下，阻止任何一般 run 與這個指令；它們在偵測階段就拒絕並指向這一節。回復只能在部署主機上用
 spec 定義的 break-glass 參數直接執行 `ansible-playbook`；`pilot hotfix` 沒有任何旗標傳遞這些參數，它們也不該放在 vars 檔或 inventory
 （`wazuh_recover=true` 在 `--check` 預覽會被 playbook 拒絕，所以 vars 檔帶入也到不了 hotfix 的套用）。
@@ -145,7 +145,7 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 
 ### 5.2 controller 被殺，但遠端的 coordinator 已經跑完
 
-觀察到（兩次回復都得到退出碼 2，另一次用監控確認機制）：hotfix 與 ansible-playbook 被殺後，coordinator 繼續走完 `validating`、`committed`，中央 journal 被收掉，stack 停在 4.14.11，但 `writer-active.json` 留著，
+觀察到（三次，回復都得到退出碼 2，訊息逐字見 [console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)；其中一次用監控確認機制）：hotfix 與 ansible-playbook 被殺後，coordinator 繼續走完 `validating`、`committed`，中央 journal 被收掉，stack 停在 4.14.11，但 `writer-active.json` 留著，
 所以一般 apply 與 hotfix 仍被拒絕。此時上面的回復指令會得到退出碼 2、`central refused: no active central transaction to recover`（因為已經沒有交易可回復），
 但 playbook 的收尾會清除 writer 標記，之後 manager 在 4.14.11、journal 與 writer 都是空的。這種結果的判斷方式：`--preview-only` 應該印「已是目標版本」，
 並用 spec 驗收。先看 `central-active.json` 是否還在、phase 是什麼，再決定是哪一種；不確定時不要直接重跑 hotfix。
@@ -162,8 +162,8 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 | 項目 | 結果 |
 |------|------|
 | 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過；L3 16 秒、L4 6 分 53 秒、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 12/0/0 |
-| 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle（容器、image、compose 雜湊、journal、登記表）與基線相同 |
-| `--preview-only`（真實 CLI） | 通過、沒有任何改動（oracle 與基線相同）；被 coordinator 拒絕的案例（`(null)` agent）證明預覽真的有諮詢 coordinator |
+| 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle（容器、image、compose 雜湊、journal、登記表）與基線相同；`(null)` agent 的案例只差測試用的那一筆登記 |
+| `--preview-only`（真實 CLI） | 在 candidate 上通過，每次 `--force` 也都先跑同樣的預覽；乾淨基線上「oracle 與基線相同」的比對取自前一個 candidate 的 build（`--check --diff` 路徑兩個 candidate 之間沒有改動）；被 coordinator 拒絕的案例（`(null)` agent，在這個 candidate 上實跑）證明預覽真的有諮詢 coordinator |
 | `--force` 加含敵意值的 `.vault/main.yaml` | 升到 4.14.11（6 分 51 秒），不是 vars 檔要求的 4.14.9 |
 | 已是目標版本時重跑 | 印「已是目標版本，沒有任何東西被執行」，沒有 ansible-playbook |
 | 升級後降級保護 | 預設 4.14.1 與明確降級到 4.14.9 都被拒絕、沒有改動 |
@@ -175,5 +175,5 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 | 偵測階段失敗形態 | coordinator 未安裝、連不上、`--limit` 選不中，三種都整次拒絕 |
 
 尚未涵蓋、沒有證據的限制：`4.14.9 → 4.14.11`（不在轉換表）、已停用但保留 queue 的 reader 模式的升級、AlmaLinux 等其他作業系統上的 manager、
-資料量遠大於測試資料集時的時長與備份大小、每個失敗與回復路徑只各注入一次，以及正式環境實際的 rsyslog build 與 reader 組合（本次沒有碰正式環境）。
+資料量大於測試資料集時的時長與備份大小、每個失敗與回復路徑只各注入一次，以及正式環境實際的 rsyslog build 與 reader 組合（本次沒有碰正式環境）。
 Deploy workflow（部署設定 repo）對這個子指令名稱（`operation=hotfix`）的 preview 與 staging gate 也沒有驗證，在部署設定 repo 端。
