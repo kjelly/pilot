@@ -1,6 +1,8 @@
 package spec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -27,10 +29,11 @@ const (
 	hmOldBinary      = "#!/bin/sh\necho 'node_exporter, version 1.11.0 (old build)'\n"
 	hmNewBinary      = "#!/bin/sh\necho 'node_exporter, version 1.12.1 (new build)'\n"
 	hmOldUnit        = "[Unit]\nDescription=previous node exporter\n[Service]\nExecStart=/previous\n"
-	hmOldWebConfig   = "basic_auth_users:\n  prometheus: $2y$10$OLDHASHMARKEROLDHASHMARKEROLDHASHMARKER\n"
-	hmOldFingerprint = "old-fingerprint"
-	hmNewHashMarker  = "NEWHASHMARKER"
-	hmOldHashMarker  = "OLDHASHMARKER"
+	hmOldWebConfig   = "basic_auth_users:\n  prometheus: $2y$10$SENTINEL-OLD-BCRYPT-HASH-0001\n"
+	hmOldFingerprint = "SENTINEL-OLD-CREDENTIAL-FINGERPRINT-0002"
+	hmNewHashMarker  = "SENTINEL-NEW-BCRYPT-HASH-0003" // printed by the htpasswd shim
+	hmOldHashMarker  = "SENTINEL-OLD-BCRYPT-HASH-0001"
+	hmBasicAuthPass  = "SENTINEL-BASIC-AUTH-PASSWORD-0004"
 )
 
 // hostMonitoringTransform rewrites the loaded production play for the test.
@@ -134,7 +137,7 @@ func (h *resticHarness) leftoverBackups() []string {
 
 func hostMonitoringOpts(h *resticHarness, extra map[string]any) resticRunOpts {
 	vars := map[string]any{
-		"node_exporter_basic_auth_password": "test-basic-auth-password",
+		"node_exporter_basic_auth_password": hmBasicAuthPass,
 		// An unlikely port, so the port-occupied detection finds nothing on the
 		// machine running the test.
 		"node_exporter_port":           59117,
@@ -403,5 +406,66 @@ func TestRegression_HostMonitoringRollbackProbes(t *testing.T) {
 		if got := h.callsMatching(hmService, "enable"); len(got) > 0 {
 			t.Fatalf("--check must not enable the service: %v", got)
 		}
+	})
+}
+
+// web-config.yml holds the bcrypt hash and .basic_auth.fingerprint a hash of the
+// credential. The read-only rollback probe slurps both (as base64) and the
+// rescue writes them back, so the only thing keeping them out of Ansible's
+// output is the no_log on those tasks. The runs below go through the probe and,
+// for the failing one, through the restore, and look in the whole callback
+// output for the files that existed before the run (whole content and the
+// sentinels in it), the new hash and the configured password, each as plain
+// text and as base64. Removing the no_log of the probe or of the restore puts
+// the old files' base64 into the output.
+func TestRegression_HostMonitoringCredentialsStayOutOfOutput(t *testing.T) {
+	t.Parallel()
+	hostMonitoringArch(t)
+	newFingerprint := sha256.Sum256([]byte("prometheus:" + hmBasicAuthPass))
+	secrets := []string{
+		hmOldWebConfig, hmOldHashMarker, hmOldFingerprint,
+		hmNewHashMarker, hmBasicAuthPass, hex.EncodeToString(newFingerprint[:]),
+	}
+
+	t.Run("a failing run that reads the old credential files and restores them", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedHealthyMonitoring()
+		h.stageRelease(t)
+		before := h.hostMonitoringState()
+		failing := hostMonitoringOpts(h, nil)
+		failing.Env = []string{"FAKE_SYSTEMCTL_FAIL=restart:" + hmService}
+		run := h.run(failing)
+		if !run.Failed() {
+			t.Fatalf("expected the apply to fail:\n%s", run.Raw)
+		}
+		// The premise: the probe read the existing files, the run wrote the new
+		// credential, and the rescue put the old files back.
+		if !run.ran("Step 0c:") || !run.ran("ROLLBACK — restore the small files that existed before this run") {
+			t.Fatalf("the premise of this test is that the probe and the restore both ran:\n%v", run.Tasks)
+		}
+		if tk, ok := run.task("Step 9: Render web-config.yml"); !ok || !tk.Changed {
+			t.Fatalf("the premise of this test is that the new credential was written before the failure: %+v", tk)
+		}
+		h.assertHostMonitoringState(before)
+		assertNoSecretInOutput(t, run, "failing run", secrets...)
+	})
+
+	t.Run("a successful run that reads the old credential files and replaces them", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedHealthyMonitoring()
+		h.stageRelease(t)
+		run := h.run(hostMonitoringOpts(h, nil))
+		if run.Failed() {
+			t.Fatalf("upgrade failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if !run.ran("Step 0c:") {
+			t.Fatalf("the premise of this test is that the probe read the existing files:\n%v", run.Tasks)
+		}
+		if got, _ := h.read("etc/node_exporter/web-config.yml"); !strings.Contains(got, hmNewHashMarker) || strings.Contains(got, hmOldHashMarker) {
+			t.Fatalf("the premise of this test is that web-config.yml now holds the new hash, got %q", got)
+		}
+		assertNoSecretInOutput(t, run, "successful run", secrets...)
 	})
 }

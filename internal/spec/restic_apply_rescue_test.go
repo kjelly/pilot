@@ -396,3 +396,75 @@ func TestRegression_ResticNoMaintainerWarning(t *testing.T) {
 		})
 	}
 }
+
+// The env file holds the S3 key, the S3 secret and the repository password.
+// The read-only rollback probes slurp it (and the rescue writes it back), so the
+// only thing keeping its content, as base64, out of Ansible's output is the
+// no_log on those tasks; the run below goes through both and looks for every
+// secret, as plain text and as base64, in the whole callback output. With the
+// probe or the restore losing its no_log, the sentinels of the file that
+// existed before the run appear in the output of the failing run.
+func TestRegression_ResticBackupCredentialsStayOutOfOutput(t *testing.T) {
+	t.Parallel()
+	const (
+		oldKey      = "SENTINEL-OLD-S3-KEY-ID-0001"
+		oldSecret   = "SENTINEL-OLD-S3-SECRET-0002"
+		oldPassword = "SENTINEL-OLD-REPO-PASSWORD-0003"
+		newKey      = "SENTINEL-NEW-S3-KEY-ID-0004"
+		newSecret   = "SENTINEL-NEW-S3-SECRET-0005"
+		newPassword = "SENTINEL-NEW-REPO-PASSWORD-0006"
+		oldEnv      = "export AWS_ACCESS_KEY_ID=" + oldKey + "\n" +
+			"export AWS_SECRET_ACCESS_KEY=" + oldSecret + "\n" +
+			"export RESTIC_REPOSITORY=s3:https://s3.example.invalid/previous\n" +
+			"export RESTIC_PASSWORD=" + oldPassword + "\n" +
+			"export RESTIC_TIMER_ENABLED=true\n"
+	)
+	secrets := []string{oldKey, oldSecret, oldPassword, oldEnv, newKey, newSecret, newPassword}
+	opts := func(h *resticHarness) resticRunOpts {
+		h.write("etc/pilot/restic-env", oldEnv, 0o600)
+		h.write("usr/local/bin/pilot-restic-backup.sh", "#!/bin/bash\n# the previous backup script\n", 0o700)
+		h.seedUnit(resticServiceUnit, "[Unit]\nDescription=previous service\n", false, false)
+		h.seedUnit(resticTimerUnit, "[Unit]\nDescription=previous timer\n[Timer]\nOnCalendar=daily\n", true, true)
+		return resticBackupOpts(map[string]any{
+			"restic_backup_timer_enabled":  true,
+			"restic_aws_access_key_id":     newKey,
+			"restic_aws_secret_access_key": newSecret,
+			"restic_password":              newPassword,
+		})
+	}
+
+	t.Run("a failing run that reads the old env file and restores it", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		failing := opts(h)
+		failing.Env = []string{"FAKE_RESTIC_RC=1"}
+		run := h.run(failing)
+		if !run.Failed() {
+			t.Fatalf("expected the apply to fail:\n%s", run.Raw)
+		}
+		// The premise: the probe read the existing env file and the rescue wrote it back.
+		if !run.ran("Step 0c:") || !run.ran("ROLLBACK — restore the files that existed before this run") {
+			t.Fatalf("the premise of this test is that the probe and the restore both ran:\n%v", run.Tasks)
+		}
+		if got, _ := h.read("etc/pilot/restic-env"); got != oldEnv {
+			t.Fatalf("the env file must be restored byte for byte, got %q", got)
+		}
+		assertNoSecretInOutput(t, run, "failing run", secrets...)
+	})
+
+	t.Run("a successful run that reads the old env file and replaces it", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		run := h.run(opts(h))
+		if run.Failed() {
+			t.Fatalf("apply failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if !run.ran("Step 0c:") {
+			t.Fatalf("the premise of this test is that the probe read the existing files:\n%v", run.Tasks)
+		}
+		if got, _ := h.read("etc/pilot/restic-env"); !strings.Contains(got, newPassword) || strings.Contains(got, oldPassword) {
+			t.Fatalf("the premise of this test is that the env file now holds the configured values, got %q", got)
+		}
+		assertNoSecretInOutput(t, run, "successful run", secrets...)
+	})
+}

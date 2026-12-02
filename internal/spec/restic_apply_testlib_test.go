@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -125,7 +126,7 @@ if [ -n "$FAKE_HTPASSWD_FAIL" ]; then
   exit 1
 fi
 # args: -nbBC 10 <user> <password>
-echo "$3:\$2y\$10\$NEWHASHMARKERNEWHASHMARKERNEWHASHMARKER"
+echo "$3:\$2y\$10\$SENTINEL-NEW-BCRYPT-HASH-0003"
 `
 
 // fakeResticShim answers every subcommand with FAKE_RESTIC_RC (default 0) and
@@ -588,6 +589,51 @@ func (h *resticHarness) sourceEnvWith(shell, rel string, names ...string) map[st
 		}
 	}
 	return got
+}
+
+// secretForms lists the forms in which a secret can reach the callback output
+// of a run: its plain text and its base64. The base64 matters because the
+// rollback probes slurp whole credential-bearing files, and a slurp result (and
+// every loop item that carries it) holds the file as base64: a secret that is a
+// substring of such a file shows up as the interior of the file's base64, whose
+// alignment depends on the offset of the secret inside the file, so all three
+// alignments (offset 0, 1 or 2 bytes into a 3-byte group) are listed. Only the
+// base64 characters wholly determined by the secret are kept, so a needle never
+// depends on the bytes around the secret. Pass a whole file's content as well to
+// also cover its exact base64.
+func secretForms(secret string) map[string]string {
+	forms := map[string]string{"plain text": secret}
+	for shift := 0; shift < 3; shift++ {
+		enc := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("\x00", shift) + secret))
+		from := (shift*8 + 5) / 6
+		to := (shift + len(secret)) * 8 / 6
+		if to-from < 12 {
+			// A needle this short could match unrelated text; the callers' sentinels are longer.
+			continue
+		}
+		forms[fmt.Sprintf("base64 at offset %d", shift)] = enc[from:to]
+	}
+	return forms
+}
+
+// assertNoSecretInOutput fails when any of the secrets appears in the run's
+// whole callback output, in plain text or as base64 (see secretForms). The
+// secrets are obviously synthetic sentinels a test planted in the files that
+// exist before the run and in the configured inputs. It also fails when a
+// secret is too short to be told apart from unrelated output, so a test cannot
+// silently lose its base64 check.
+func assertNoSecretInOutput(t *testing.T, run resticRun, what string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if len(secret) < 16 {
+			t.Fatalf("test bug: the sentinel %q is too short (%d) for a reliable base64 check", secret, len(secret))
+		}
+		for form, needle := range secretForms(secret) {
+			if strings.Contains(run.Raw, needle) {
+				t.Errorf("%s: the callback output contains the sentinel %q as %s (a no_log is missing on a task that reads or writes it)", what, secret, form)
+			}
+		}
+	}
 }
 
 // requireRestic returns the path of the real restic binary. Where it is missing
