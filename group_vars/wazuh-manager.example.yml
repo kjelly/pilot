@@ -43,10 +43,19 @@ siem_forward_host: ""
 #  audit-log-forwarding group 時,這個值也會用在它的 rsyslog TCP 轉送,而那
 #  個埠必須等於 log-server 的 siem_receiver_tcp_port。
 # wazuh_docker_version: "4.14.1"
-# Optional common release shared with agents; conflicts with an explicitly
-# different wazuh_docker_version are rejected. Existing installations require
-# one-time wazuh_upgrade=true to change release; only 4.14.1 -> 4.14.9 is supported.
-# wazuh_version: "4.14.9"
+#  The release of the central stack. Changing it on an existing installation is a
+#  controlled upgrade that no inventory value can authorize: its single-use
+#  authorization is never an inventory variable. The only supported transitions are:
+#    4.14.1 -> 4.14.9
+#    4.14.1 -> 4.14.11
+#  4.14.1 -> 4.14.11 is run by `pilot hotfix wazuh-manager-upgrade`, which supplies
+#  the target and the authorization itself. After it finishes, set
+#  wazuh_docker_version here to "4.14.11"; until then a normal deployment is refused
+#  by the downgrade protection.
+# Optional common release shared with the wazuh-fim agents; conflicts with an
+# explicitly different wazuh_docker_version are rejected. Do not use it to move the
+# central stack: it would also ask co-located agents to move.
+# wazuh_version: "4.14.1"
 # Controlled upgrade stops all three containers and retains a complete cold
 # backup under /var/backups/pilot/wazuh. Normal apply never cleans backups.
 

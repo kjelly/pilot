@@ -8,7 +8,8 @@ path. The invariant for every agent with an observed manager M: installed agent 
 and after apply. A fresh install is exactly the requested release, or M; a compatible
 installed agent is kept as-is. A release change of an agent or of an existing central stack
 is a typed refusal before the first mutation unless the operator authorized a controlled
-upgrade (wazuh_upgrade, 4.14.1 -> 4.14.9 only), which runs as a durable transaction below.
+upgrade (wazuh_upgrade). A central stack may only move along CENTRAL_TRANSITIONS; an agent upgrade
+is only ever to 4.14.9. An authorized upgrade runs as a durable transaction below.
 
 Central transactions hold flock for their complete lifetime. Agent transactions
 span Ansible package tasks: a durable owner/phase journal reserves the resource,
@@ -61,6 +62,12 @@ AGENT_RECOVERY = {
     'restored': 'verify-old', 'committed': 'verify-target', 'recovered': 'verify-old',
     'recovered-before-install': 'resume-old',
 }
+# The only central release changes an explicit upgrade (wazuh_upgrade) may perform, as (source, target).
+# It is the single source: the transition rule, the Compose directory an upgraded stack may keep and the image
+# selectors that are rewritten are all derived from it. The hotfix's target constant, the typed refusal text
+# in Central.execute and the spec/runbook/example tables are kept equal to it by tests (Issue #488). Agents
+# are a separate rule (agent_plan) and are not listed here.
+CENTRAL_TRANSITIONS = (('4.14.1', '4.14.9'), ('4.14.1', '4.14.11'))
 
 
 class Refused(RuntimeError):
@@ -94,6 +101,11 @@ def desired(common='', legacy=''):
     result = common or legacy or '4.14.1'
     version(result)
     return result
+
+
+def central_sources(target):
+    """Every release from which an explicit central upgrade to target is listed."""
+    return tuple(source for source, destination in CENTRAL_TRANSITIONS if destination == target)
 
 
 def agent_plan(installed, manager, requested='', upgrade=False):
@@ -4749,11 +4761,12 @@ class Central(Transaction):
         return {}
 
     def expect_directory(self, state, target):
-        """The active Compose project must be the requested release's own directory. A controlled
-        4.14.1 -> 4.14.9 upgrade retains the original directory, so that one is also accepted for 4.14.9."""
-        allowed = {canonical(self.managed_root / ('wazuh-docker-' + target) / 'single-node')}
-        if target == '4.14.9':
-            allowed.add(canonical(self.managed_root / 'wazuh-docker-4.14.1' / 'single-node'))
+        """The active Compose project must be the requested release's own directory. A controlled upgrade
+        retains the SOURCE release's directory, so the directory of every release the transition table lists as
+        a source of this target is accepted too (an upgraded 4.14.11 stack may still live in wazuh-docker-4.14.1);
+        any other directory is refused."""
+        allowed = {canonical(self.managed_root / ('wazuh-docker-' + release) / 'single-node')
+                   for release in (target, *central_sources(target))}
         if Path(state['directory']) not in allowed:
             raise Refused('active Compose directory does not match the requested release')
 
@@ -4793,8 +4806,8 @@ class Central(Transaction):
                 self.expect_directory(state, target)
                 return {'changed': False, 'fresh': False, 'version': target,
                         'directory': state['directory']}
-            if not upgrade or (state['version'], target) != ('4.14.1', '4.14.9'):
-                raise Refused('only explicit central 4.14.1 -> 4.14.9 upgrade is supported')
+            if not upgrade or (state['version'], target) not in CENTRAL_TRANSITIONS:
+                raise Refused('only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported')
             state['reader'] = self.reader.admit(state, preview)
             state['previous_reader_receipt'] = ReplayReceipt(self).inspect()
             state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root)
@@ -4807,7 +4820,7 @@ class Central(Transaction):
             text = old_text
             for service in SERVICES:
                 repo = 'wazuh/' + service.replace('.', '-')
-                text, count = re.subn(re.escape(repo) + r':4\.14\.1(?=[\s\"\']|$)', repo + ':' + target, text)
+                text, count = re.subn(re.escape(repo) + ':' + re.escape(state['version']) + r'(?=[\s\"\']|$)', repo + ':' + target, text)
                 if count != 1:
                     raise Refused('expected exactly one pinned image selector per central component')
             state['target_compose_sha256'] = hashlib.sha256(text.encode('utf-8')).hexdigest()

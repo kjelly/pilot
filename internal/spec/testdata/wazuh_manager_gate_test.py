@@ -17,6 +17,9 @@ import unittest
 import yaml
 
 REPO = Path(__file__).resolve().parents[3]
+# The one typed refusal of a central release change the coordinator's transition table does not authorize
+# (Issue #488); wazuh_transaction_test.py keeps it equal to the table.
+TRANSITION_REFUSAL = 'only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported'
 SOURCE = REPO / 'playbooks/apply'
 BACKEND = REPO / 'internal/spec/testdata/wazuh_manager_gate_backend.py'
 NAMES = ('Gate: common and legacy Wazuh release inputs agree',
@@ -123,28 +126,40 @@ class ManagerGateTests(unittest.TestCase):
         cases = ((('present', '4.14.1'), {'wazuh_version': '4.14.9'}, None),
                  (('present', '4.14.9'), {}, {'001': '4.14.1'}),
                  (('present', '4.14.1'), {'wazuh_docker_version': '4.14.9'}, None),
-                 (('present', '4.14.6'), {'wazuh_version': '4.14.9'}, None))
+                 (('present', '4.14.6'), {'wazuh_version': '4.14.9'}, None),
+                 # Issue #488: the new target is refused just as visibly without the single-use authorization,
+                 # whether it comes from the common or the legacy variable.
+                 (('present', '4.14.1'), {'wazuh_docker_version': '4.14.11'}, None),
+                 (('present', '4.14.1'), {'wazuh_version': '4.14.11'}, None))
         for (stack, release), inputs, agents in cases:
             for flags in ((), ('--check',)):
                 with self.subTest(release=release, inputs=inputs, flags=flags):
                     run, actions, docker, facts = self.run_gate(stack, release, inputs=inputs, flags=flags, agents=agents)
                     self.assertNotEqual(run.returncode, 0)
-                    self.assertIn('only explicit central 4.14.1 -> 4.14.9 upgrade is supported', run.stdout)
+                    self.assertIn(TRANSITION_REFUSAL, run.stdout)
                     self.assertIn('error_kind', run.stdout)
                     self.assertNotIn('mutation', actions, 'no stack task may follow a refused gate')
                     self.assertIsNone(facts)
                     self.assertFalse([a for a in docker if a[1] in ('compose', 'pull', 'stop', 'rm', 'up')], docker)
 
     def test_upgrade_authorization_never_widens_the_supported_pair_or_allows_a_downgrade(self):
-        # B contract: an explicit wazuh_upgrade authorizes only 4.14.1 -> 4.14.9 of an existing stack.
+        # B contract: an explicit wazuh_upgrade authorizes only the pairs of the coordinator's transition table
+        # (4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11) of an existing stack; the hotfix's input shape (the legacy
+        # variable plus the rsyslog acknowledgement) does not widen it either.
+        hotfix = {'wazuh_upgrade': 'true', 'wazuh_ack_rsyslog_downtime_and_replay': 'true', 'wazuh_docker_version': '4.14.11'}
         for (stack, release), inputs, agents in ((('present', '4.14.6'), {'wazuh_version': '4.14.9'}, None),
                                                  (('present', '4.14.9'), {'wazuh_version': '4.14.1'}, {'001': '4.14.1'}),
-                                                 (('present', '4.14.1'), {'wazuh_version': '4.14.6'}, None)):
+                                                 (('present', '4.14.1'), {'wazuh_version': '4.14.6'}, None),
+                                                 (('present', '4.14.1'), {'wazuh_docker_version': '4.14.10'}, None),
+                                                 (('present', '4.14.6'), {'wazuh_docker_version': '4.14.11'}, None),
+                                                 (('present', '4.14.9'), {'wazuh_docker_version': '4.14.11'}, {'001': '4.14.1'}),
+                                                 (('present', '4.14.10'), hotfix, {'001': '4.14.1'}),
+                                                 (('present', '4.14.11'), {'wazuh_docker_version': '4.14.1'}, {'001': '4.14.1'})):
             with self.subTest(release=release, inputs=inputs):
                 run, actions, docker, facts = self.run_gate(stack, release, inputs=dict(inputs, wazuh_upgrade=True),
                                                             flags=('--tags', 'C1'), agents=agents)
                 self.assertNotEqual(run.returncode, 0)
-                self.assertIn('only explicit central 4.14.1 -> 4.14.9 upgrade is supported', run.stdout)
+                self.assertIn(TRANSITION_REFUSAL, run.stdout)
                 self.assertNotIn('mutation', actions)
                 self.assertFalse([a for a in docker if a[1] in ('compose', 'pull', 'stop', 'rm', 'up')], docker)
         # A fresh host has nothing to upgrade: the authorization is simply unused.
@@ -152,6 +167,21 @@ class ManagerGateTests(unittest.TestCase):
                                                     flags=('--tags', 'C1'))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(facts['docker_version'], '4.14.9')
+        run, actions, docker, facts = self.run_gate('absent', inputs=hotfix)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(facts['docker_version'], '4.14.11')
+
+    def test_the_hotfix_inputs_without_the_authorization_leave_a_listed_source_refused_and_unchanged(self):
+        # The same target with the acknowledgement alone is not an authorization: the source stack stays untouched.
+        for inputs in ({'wazuh_docker_version': '4.14.11', 'wazuh_ack_rsyslog_downtime_and_replay': 'true'},
+                       {'wazuh_docker_version': '4.14.11', 'wazuh_upgrade': 'false'}):
+            for flags in ((), ('--check',)):
+                with self.subTest(inputs=inputs, flags=flags):
+                    run, actions, docker, facts = self.run_gate('present', '4.14.1', inputs=inputs, flags=flags)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn(TRANSITION_REFUSAL, run.stdout)
+                    self.assertNotIn('mutation', actions)
+                    self.assertFalse([a for a in docker if a[1] in ('compose', 'pull', 'stop', 'rm', 'up')], docker)
 
     def test_a_non_boolean_upgrade_authorization_is_refused_before_any_docker_command(self):
         for value in ('yes', '1', 'maybe'):
@@ -220,7 +250,7 @@ class ManagerGateTests(unittest.TestCase):
         self.assertEqual(facts['planned'], False, 'C12 alone selects no installation')
         run, actions, docker, facts = self.run_gate('present', '4.14.1', inputs={'wazuh_version': '4.14.9'}, flags=('--tags', 'C12'))
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn('only explicit central 4.14.1 -> 4.14.9 upgrade is supported', run.stdout)
+        self.assertIn(TRANSITION_REFUSAL, run.stdout)
         run, actions, docker, facts = self.run_gate('absent', flags=('--tags', 'C12'))
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('Fresh Wazuh central tasks require C1/C2/C3 container installation to be selected', run.stdout)

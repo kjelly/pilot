@@ -1,0 +1,76 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-02T01:35:29.439683Z",
+                    "start": "2026-12-02T01:35:29.085249Z"
+                },
+                "id": "d843aed6-143c-c2b3-bd15-000000000003",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "mgr-1": {
+                            "_ansible_no_log": false,
+                            "action": "ansible.builtin.shell",
+                            "changed": true,
+                            "cmd": "python3 -c \"import json;print(json.dumps({'version':'4.14.1'}, sort_keys=True))\"",
+                            "delta": "0:00:00.027393",
+                            "end": "2026-12-02 09:35:29.406533",
+                            "invocation": {
+                                "module_args": {
+                                    "_raw_params": "python3 -c \"import json;print(json.dumps({'version':'4.14.1'}, sort_keys=True))\"",
+                                    "_uses_shell": true,
+                                    "argv": null,
+                                    "chdir": null,
+                                    "cmd": null,
+                                    "creates": null,
+                                    "executable": null,
+                                    "expand_argument_vars": true,
+                                    "removes": null,
+                                    "stdin": null,
+                                    "stdin_add_newline": true,
+                                    "strip_empty_ends": true
+                                }
+                            },
+                            "msg": "",
+                            "rc": 0,
+                            "start": "2026-12-02 09:35:29.379140",
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "{\"version\": \"4.14.1\"}",
+                            "stdout_lines": [
+                                "{\"version\": \"4.14.1\"}"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-02T01:35:29.439683Z",
+                            "start": "2026-12-02T01:35:29.090625Z"
+                        },
+                        "id": "d843aed6-143c-c2b3-bd15-000000000005",
+                        "name": "ansible.builtin.shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "mgr-1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

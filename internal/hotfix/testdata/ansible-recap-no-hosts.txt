@@ -1,0 +1,7 @@
+[WARNING]: Invalid characters were found in group names but not replaced, use -vvvv to see details
+
+PLAY [wazuh-manager] ***********************************************************
+skipping: no hosts matched
+
+PLAY RECAP *********************************************************************
+
