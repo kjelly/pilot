@@ -87,3 +87,31 @@ coordinator processes kept running; that monitor log was overwritten by the corr
 ## Size of the data set used for the timings
 
 `du -sh /var/lib/docker/volumes` on the 4.14.1 baseline manager of the three-node topology: `8.7G` (a different machine and directory from the `8.7G` backups directory of the single-node manager above). A cold backup of one upgrade attempt: `9.1G` (the backups directory after the run).
+
+## A real baseline that hit the #476 defect, and the repair (run on the merged HEAD `40ed1b29`)
+
+After the topology's baseline was built on Wazuh 4.14.1 (three agents enrolled concurrently), before the chain's first attempt was refused at L3. The state and the repair (restarting only `wazuh-modulesd` inside the manager container) as printed on the console:
+
+```
+### before: agent_control -l
+   ID: 000, Name: wazuh.manager (server), IP: 127.0.0.1, Active/Local
+   ID: 001, Name: wf244-el, IP: any, Active
+   ID: 002, Name: wf244-manager, IP: any, Unknown
+   ID: 003, Name: wf244-deb, IP: any, Active
+### client.keys id/name
+001 wf244-el
+002 wf244-manager
+003 wf244-deb
+(agent_control -i 002 had printed Status: (undefined) and Client version: (null))
+### after pkill -TERM wazuh-modulesd and wazuh-control start (authd, remoted and wazuh-db kept running)
+wazuh-modulesd is running...
+wazuh-remoted is running...
+wazuh-db is running...
+wazuh-authd is running...
+   ID: 002, Name: wf244-manager, IP: any, Active
+ Agent Name: wf244-manager
+ Status: Active
+ Client version: Wazuh v4.14.1
+```
+
+The chain's refusal text for that state was `central refused: unknown retained agent version in manager registry (agent ID 002)`.
