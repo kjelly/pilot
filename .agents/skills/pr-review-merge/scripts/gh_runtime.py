@@ -272,6 +272,31 @@ def file_at(repo: Repo, path: str, ref: str) -> bytes | None:
         raise GitHubError(f"Undecodable content for {path} at {ref[:12]}") from exc
 
 
+def blob(repo: Repo, oid: str) -> bytes | None:
+    """The bytes of the Git blob `oid`, or None when GitHub has no such blob.
+
+    Read by object id and never by path: for a symlink to a file the contents API (`file_at`) answers with the
+    TARGET's bytes under the link's own path (captured against kjelly/pilot: `.claude/agents/issue-sa.md`, a link, came
+    back as `type: file` holding the linked file), and for a symlink to a directory with `type: symlink`. Only the git
+    blobs API returns the link's own bytes, which are its target. The caller checks that they hash to `oid`."""
+    if not COMMIT_SHA.fullmatch(oid):
+        raise ValueError(f"blob needs a full lowercase object id, got {oid!r}")
+    cp = run_gh(["api", *host_args(repo), f"repos/{repo.owner}/{repo.name}/git/blobs/{oid}"], check=False)
+    if cp.returncode != 0:
+        if _not_found(cp):
+            return None
+        raise GitHubError(f"gh api blob {oid[:12]} failed ({cp.returncode}): {cp.stderr.strip()[:300]}")
+    data = parse_json(cp.stdout, "blob")
+    if not isinstance(data, dict) or data.get("sha") != oid:
+        raise GitHubError(f"GitHub answered for another object than blob {oid[:12]}")
+    if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+        raise GitHubError(f"GitHub did not return the content of blob {oid[:12]} (too large?)")
+    try:
+        return base64.b64decode(data["content"])
+    except (ValueError, binascii.Error) as exc:
+        raise GitHubError(f"Undecodable content for blob {oid[:12]}") from exc
+
+
 def compare(repo: Repo, base: str, head: str) -> dict[str, Any] | None:
     """Files changed from the merge base of `base` and `head` to `head`, and whether `base` is an
     ancestor of `head`; None when GitHub does not know one of the commits.

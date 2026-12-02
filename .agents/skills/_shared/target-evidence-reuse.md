@@ -6,9 +6,9 @@ waiver for merging main. The manifest on the current base must declare
 `required_evidence[].kind: target-run`; untyped required records, including CI or
 coverage URLs, retain the existing strict comparison.
 
-The default remains exact candidate/HEAD equality or an evidence-only delta. Two
-more ways keep the record after an advanced base is merged into the candidate
-branch:
+The default remains exact candidate/HEAD equality or an evidence-only delta. More
+ways keep the record after an advanced base is merged into the candidate branch, or
+when the candidate already contains the base:
 
 - **Declared non-execution import (no attestation).** When every file main brought
   in is one the base manifest declares a target run never reads, the gate keeps the
@@ -17,6 +17,10 @@ branch:
   to the required target record. `issue-to-pr` puts it on the
 `repo_required_evidence[]` entry; the other workflows put it inside
 `target_validation`. The original tested revision and artifact are retained.
+- **A candidate that already contains the base.** The reviewed `target_reuse` also covers
+  a later edit of audited non-execution files when main never advanced past the candidate
+  (see "A candidate that already contains the base" below), and it survives the merge
+  train's own import of main (see "Chained reuse across the merge train's import").
 
 ```json
 {
@@ -42,9 +46,10 @@ The shared verifier checks:
 
 1. The reviewer attestation has `reviewer_confirmed: true`, a `dependency_review` of
    at least 60 characters (after trimming), and names the current full HEAD and base
-   SHAs. The candidate and current base are ancestors of HEAD, with a common fork
-   predating both: a candidate that is itself on the base, or a base that never advanced
-   past the candidate's fork, is refused. The remote verifier resolves the live base
+   SHAs. The candidate and current base are ancestors of HEAD. The candidate either forked
+   from an advanced base (a common fork predating both) or already contains the base (see
+   "A candidate that already contains the base" below); a candidate that is itself on the
+   base is refused. The remote verifier resolves the live base
    branch too; stale PR `baseRefOid` metadata is not accepted as proof of the current
    base. The Ready and merge gates (`pr-ready`, `pr-review-merge`) use the **integrated
    base**: the newest base commit HEAD contains (merge base of HEAD and the live tip), since
@@ -87,15 +92,87 @@ The remote verifier in `pr-review-merge/scripts/review_gate.py` supplies complet
 GitHub trees to the same algorithm; `pr-ready` calls that same read-only target
 validator before Ready, and checks it again immediately before mutation.
 
+## A candidate that already contains the base
+
+A PR that merged main before it froze its candidate has no advanced base to import
+afterwards, and the reviewed reuse refused it for that ("a base that never advanced past
+the candidate's fork"), although the later edit was a `*_test.go` file: the pilot binary
+is built without test files and no target input reads one (the repository has no
+`go:embed` of or in a test file and no `go:generate`). The reviewed reuse
+(`Context._verify_target_trees`, through the `allow_contained` parameter of
+`Context._base_fork`) now accepts that topology. Only that proof does: the attestation-free
+path and the review reuse (`Context._non_execution_import`) stay strict and refuse it with
+`target reuse requires a candidate branch and an advanced base: the candidate already
+contains the base`.
+
+When the fork of the candidate and the base is the base itself nothing is imported, so
+every path changed from the candidate to HEAD must be evidence-only or have an entry in
+`non_execution_changes`. Each entry must pass check 4 above and, strictly more than in an
+advanced-base reuse:
+
+1. the BASE manifest declares the path non-execution (`non_execution_paths`, outside
+   `non_execution_exclude` and every `required_paths`): an audited `Makefile` or a spec
+   under `docs/verification/**` is refused;
+2. it is a regular file before and after: a symlink, a submodule or a mode change to a
+   symlink is refused;
+3. nothing a machine record recorded can reach it: not a closure file, not a search
+   pattern, not an unresolved or external reference (the closure-reach test of the
+   declared non-execution import, applied to a complete closure too).
+
+The scoped execution inputs stay byte- and mode-identical (check 2), so renaming an
+execution input into a test file name is a deleted input. Each refusal names its case:
+`the candidate already contains the base; every later change must be an audited
+non-execution edit: <path>` (no audit entry), `... <path> is not a declared non-execution
+path`, `... <path> is reachable from the recorded closure (<how>)`; a symlink keeps check
+4's reason. A candidate that is itself on the base and a history with more than one merge
+base stay refused, each with the old sentence and its own detail (`...: the candidate is on
+the base`, `...: no single merge base joins the candidate and the base (a criss-cross
+history)`; GitHub's compare API reports one merge base, so the criss-cross refusal is
+enforced locally only, as before). The accepted proof is reported under `delta_accepted`
+with `method: reviewed-non-execution-edit`. It grants nothing the rule above did not: the
+execution inputs are byte- and mode-identical, and every other change is evidence-only or
+an audited edit of a path the base manifest says no target run reads.
+
+## Chained reuse across the merge train's import
+
+A reviewed `target_reuse` names the HEAD it was reviewed at. The merge train's integration
+of main moves HEAD (a merge commit whose changes all equal main's), so a reuse that names
+the old HEAD stopped covering it, and `merge_train.finish` returned the PR to Draft after a
+pure non-execution import, the very import the attestation-free path keeps.
+
+When `target_reuse.head_sha` is an earlier HEAD H1 of the branch (a strict ancestor of the
+current HEAD) the gate chains two proofs it accepts on their own: (1) the reuse holds at H1,
+that is with H1 as HEAD and the base H1 contains (`Context.with_head`; `base_sha` names that
+base), and (2) every change from H1 to HEAD is evidence-only or a pure import from the base of
+declared non-execution files no recorded input can reach (a symlink is judged by where it points, as
+under "Symlinks" below), with HEAD carrying every change the base made
+(`Context._non_execution_import`, including "Base changes HEAD must carry" below).
+A PR-side commit after H1 needs its own audit and attestation; a runtime file imported since
+H1 needs a new run. The candidate's execution inputs are checked once more, byte- and
+mode-identical at HEAD. A reviewed HEAD that is not an ancestor of HEAD is refused. When the
+chain fails the refusal keeps the original reason and appends `chained reuse: <why>`. The
+`delta_accepted` entry keeps the method of the reuse at H1 (`reviewed-non-execution-edit` or
+`reviewed-base-integration`) and adds `chained_from` (H1) and `imported_since` (the non-evidence
+files since H1). The evidence schema is unchanged and existing records stay valid.
+
+`pr-review-merge`'s prediction before the queue (`train_import_invalidates_record`) is the
+same verdict: a saved record, with or without `target_reuse`, plus a base import of a file
+that is neither evidence-only nor declared non-execution is a Draft decided now, and a pure
+non-execution import is none. The prediction reads names only, so a symlink at a declared path whose
+target is outside the declared paths passes it and is Drafted by the train after the integration
+("Symlinks" below).
+
 ## Declared non-execution imports
 
 The base manifest may declare, at top level, `non_execution_paths` (globs of files a
 target run never reads) and `non_execution_exclude` (globs that never count, even
 when a `non_execution_paths` glob matches). A path matching a `required_paths` glob of
 any required record is never non-execution either. This repository declares agent
-skills (`.agents/**`), top-level and `docs/` Markdown except specs
-(`docs/verification/**`), Go test files and `.github/**`: the pilot binary is built
-without `*_test.go`, and no playbook, spec, contract or inventory reads the others.
+skills (`.agents/**`) and the `.claude/skills/**` symlinks into them, top-level and `docs/`
+Markdown except specs (`docs/verification/**`), Go test files and `.github/**`: the pilot
+binary is built without `*_test.go`, and no playbook, spec, contract or inventory reads
+the others. The manifest is read from the base branch, so a glob added to it takes
+effect for a PR only after it is merged.
 
 For a `kind: target-run` record, with no `target_reuse` at all, the gate accepts the
 original candidate when:
@@ -104,8 +181,9 @@ original candidate when:
    that predates both (the same topology as check 1 above);
 2. every path changed from the candidate to HEAD is evidence-only, or a pure base
    import (candidate equals the fork, HEAD equals the current base) of a regular file
-   that is a declared non-execution path. A PR-side edit, a merged blend of both sides,
-   a symlink or a submodule is not;
+   that is a declared non-execution path, or of a symlink that meets the rule under
+   "Symlinks" below. A PR-side edit (of a symlink too), a merged blend of both sides,
+   a regular file that becomes a symlink or the reverse, or a submodule is not;
 3. for a machine record, the record itself still holds (candidate commit/tree, clean,
    successful, `resolution_version: 10`, frozen, recorded blobs and search membership),
    and nothing in its closure can reach an imported path: not a closure file, not a
@@ -116,6 +194,42 @@ original candidate when:
    imported file can be an input, and the same record is accepted at its exact
    candidate. A hand-written record has no closure to consult and relies on the
    declaration.
+
+### Symlinks (kjelly/pilot#373)
+
+`.claude/skills/<name>` is a symlink to `../../.agents/skills/<name>`, so every new skill
+brings one in. A symlink is judged by where it points, never by its own path alone: a link
+at a declared path can name a playbook. A pure base import of a symlink is accepted when
+all of these hold, on the tree of every side that has the link (the tested candidate and
+HEAD; a link HEAD deletes is judged as the candidate had it):
+
+1. the link's own path is a declared non-execution path;
+2. its target is read from Git (the link's blob, checked against the id the tree names;
+   never from a filesystem and never through the contents API, which follows a link to a
+   file) and is a plain relative path: UTF-8, at most 4096 bytes, no control character or
+   backslash, not absolute, no empty or `.` segment (`//`, `a/./b`, a trailing `/`);
+3. the target, resolved lexically from the link's directory, does not leave the repository
+   (`..` above the root is refused, however the rest would resolve) and is not the root;
+4. nothing on the way, and not the target itself, is another symlink or a submodule (no
+   chains), every directory on the way exists in the tree, and case must match;
+5. it names a regular file, or a directory whose every file is regular, and every such file
+   is itself a declared non-execution path (an exclude or a `required_paths` glob still
+   wins: a link to `playbooks/` or to an excluded directory is a base import that needs a
+   new run);
+6. every path a reader sees through a directory link (`<link>/<relative path>`) is declared
+   too, and for a machine record the closure cannot reach it (a search pattern or an
+   unresolved reference that names `.claude/skills/x/SKILL.md` reads through the link).
+
+An edit of the link on the PR side, a regular file that becomes a link (or a link that
+becomes a regular file) and a submodule always need a new run. Reasons name the link and the
+file it resolves to, and never repeat a target that is not a plain path. The prediction the
+review gate makes before the queue (`train_import_invalidates_record`) reads names only, so
+once a glob such as `.claude/skills/**` is declared it cannot see a link; a bad link is
+refused by the train after the integration (step 5 of the merge train), by one more
+integration and CI run, never merged. A blob GitHub cannot serve is a GitHub failure, which
+waits and never Drafts. A skill snapshot taken before this rule still refuses every symlink
+at step 5 ("must be a regular file") while the newer manifest lets the prediction pass:
+refresh the snapshot.
 
 `pr-ready`'s gate applies the same proof to `independent_review`: the PR's own content
 is byte-identical to what was reviewed. HEAD must also carry the base's side (see "Base changes
@@ -224,7 +338,8 @@ must pass, in this order:
 
 1. nothing in the closure can reach it (the same closure-reach test as the declared
    non-execution import): a recorded input cannot be explained away;
-2. it is a regular file;
+2. it is a regular file, or a symlink that meets the rule under "Symlinks" above (a link
+   to a path outside `non_execution_paths` is refused here too);
 3. it is a declared non-execution path (no entry needed), or
 4. it matches no `rerun_paths` glob: those always need a new run, whatever the
    explanation. This repository lists the compiled pilot sources (`cmd/**`,
@@ -272,7 +387,8 @@ revert itself is a review question, and the review gates refuse it.
 After `pr-review-merge` queues a PR, its merge train may push one commit that merges the live
 base tip into the PR (clean merge, every changed file equal to the base). For the target record
 that commit is an ordinary pure base import: the rules above decide whether the record still
-covers the new HEAD, and if not the train returns the PR to Draft for `pr-ready`. The independent
+covers the new HEAD (a reviewed `target_reuse` takes part through the chained reuse above), and
+if not the train returns the PR to Draft for `pr-ready`. The independent
 review carries across it as a pure import of any files (`Context.accepts_pure_import`), and only
 when HEAD carries the base's changes too; check receipts never do. The train works only on a HEAD
 the gate decided on or that it pushed itself. Details: `pr-review-merge/references/merge-train.md`.

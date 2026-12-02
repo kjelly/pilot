@@ -163,9 +163,19 @@ class Phase1NonExecutionImportTests(NonExecutionBase):
         self.assertAutoRejected("change is neither evidence-only nor a pure base import: .agents/x.md")
 
     def test_symlink_import_is_refused(self):
+        """A link at a declared path is judged by where it points (kjelly/pilot#373): this one resolves to code."""
         self.build(main={".agents/link.md": Link("../src/app.go")})
         self.record()
-        self.assertAutoRejected("non-execution import must be a regular file: .agents/link.md")
+        self.assertAutoRejected("symlink target resolves outside non_execution_paths: .agents/link.md -> src/app.go")
+
+    def test_symlink_import_into_declared_paths_is_kept(self):
+        """The positive twin: the same link shape, pointing into `.agents/**`, is a declared non-execution import."""
+        main = {".agents/skills/x/SKILL.md": "rule\n", ".agents/link.md": Link("skills/x/SKILL.md")}
+        self.build(main=main)
+        self.record()
+        ok, ctx = self.auto()
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        self.assertEqual(sorted(main), ctx.report()["delta_accepted"][-1]["changed"])
 
     def test_closure_reach_refuses_even_a_declared_path(self):
         # A closure file: a run that read docs/runbooks/x.md (a lookup) has it hashed.
@@ -395,6 +405,308 @@ class Phase3ReviewedIncompleteClosureTests(NonExecutionBase):
         self.assertTrue(rx("ansible.cfg").match("ansible.cfg"))
         self.assertTrue(rx("../tasks/x.yml").match("playbooks/apply/tasks/x.yml"))
         self.assertTrue(rx("{{ d }}.pilot-backup").match("playbooks/apply/a.pilot-backup"))
+
+
+CONTAINED = "the candidate already contains the base; every later change must be an audited non-execution edit"
+NEEDS_ADVANCED = "target reuse requires a candidate branch and an advanced base"
+TEST_EDIT = {"pkg/a_test.go": "package pkg // re-anchored\n"}
+TEST_WHY = "Test-only edit: the pilot binary is built without _test.go and no target input reads it."
+
+
+class ContainedTopology(NonExecutionBase):
+    """The graph of a candidate that already contains the base: shared by the contained and the chained tests."""
+
+    def contained(self, post=None, *, fork=None, record=False, merge=None):
+        """main reaches B, the PR integrates it and the run is taken on that merge (the candidate contains B);
+        `post` is committed after the run, then the evidence-only record."""
+        wt = self.wt
+        git(wt, "checkout", "-q", "-B", "main", self.root)
+        self.fork = ttr.commit_files(wt, {"src/dependency.go": "package dependency\n", "pkg/a_test.go": "package pkg\n",
+                                          "docs/runbooks/x.md": "v1\n", **(fork or {})}, "fork")
+        git(wt, "checkout", "-q", "-B", "fix/1-x", self.fork)
+        ttr.commit_files(wt, {"src/app.go": "package app\n"}, "pr work")
+        git(wt, "checkout", "-q", "main")
+        self.base = ttr.commit_files(wt, merge or {"src/unrelated.go": "package unrelated\n"}, "advance main")
+        git(wt, "update-ref", "refs/remotes/origin/main", self.base)
+        git(wt, "checkout", "-q", "fix/1-x")
+        git(wt, "merge", "-q", "main", "-m", "integrate main")
+        self.candidate = git(wt, "rev-parse", "HEAD")
+        ttr.commit_files(wt, post or {}, "after the run")
+        if record:
+            self.record()
+        else:
+            commit(wt, ART, "Tested " + self.candidate)
+
+    def audit(self, *paths, reason=TEST_WHY):
+        return [{"path": p, "reason": reason} for p in paths]
+
+
+class ContainedCandidateTests(ContainedTopology):
+    """A candidate that already contains the base (kjelly/pilot#348 B): later `*_test.go` and prose edits.
+
+    The pilot binary is built without `_test.go` and no target input reads one, yet an edit after a candidate
+    that contained main had no way to keep the record: the reviewed reuse needed main to have ADVANCED past the
+    candidate's fork. Contained topology, the reuse still proves what it always did: the execution inputs are
+    byte- and mode-identical, and every other change is evidence-only or a reviewer-audited edit of a path the
+    BASE manifest declares non-execution and that no recorded input can reach. As in the neighbouring classes,
+    each refusal is the only guard that rejects its case, and the test asserts that guard's own reason.
+    """
+
+    def kept(self, reuse, **kw):
+        ok, ctx = self.accepts(reuse)
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        return ctx.report()["delta_accepted"][-1]
+
+    def test_an_audited_test_edit_after_a_candidate_that_contains_the_base_keeps_the_record(self):
+        self.contained(TEST_EDIT)
+        accepted = self.kept(self.reuse(non_execution_changes=self.audit("pkg/a_test.go")))
+        self.assertEqual("reviewed-non-execution-edit", accepted["method"])
+        self.assertEqual((self.base, [{"path": "pkg/a_test.go", "reason": TEST_WHY}]),
+                         (accepted["base"], accepted["non_execution_changes"]))
+        # The same graph and the same edit are refused when the reviewer did not audit it: the audit is what keeps it.
+        self.assertRejected(self.reuse(), CONTAINED + ": pkg/a_test.go")
+
+    def test_a_machine_record_takes_the_same_audited_edit_and_so_does_the_required_record_check(self):
+        self.contained(TEST_EDIT, record=True)
+        ok, ctx = self.reviewed(non_execution_changes=self.audit("pkg/a_test.go"))
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        self.assertEqual("reviewed-non-execution-edit", ctx.report()["delta_accepted"][-1]["method"])
+        entry = {"id": "e2e-run", "status": "pass", "head_sha": self.candidate, "artifact": ART,
+                 "summary": "VM target chain and failure paths passed on the candidate.",
+                 "target_reuse": self.reuse(non_execution_changes=self.audit("pkg/a_test.go"))}
+        self.assertEqual([], self.ctx().check_required([entry]))
+        entry["target_reuse"]["non_execution_changes"] = []
+        self.assertTrue(self.ctx().check_required([entry]))
+
+    def test_an_evidence_only_delta_needs_no_audit_and_the_receipts_and_review_still_need_their_own_run(self):
+        self.contained()
+        accepted = self.kept(self.reuse())
+        self.assertEqual((self.base, []), (accepted["base"], accepted["non_execution_changes"]))
+        self.contained(TEST_EDIT)
+        ctx = self.ctx()
+        # The attestation is for the target record only: a check receipt and a review taken at the candidate still
+        # do not cover a HEAD that edits a test.
+        self.assertTrue(ctx.accepts_target(self.candidate, "actual-run", self.reuse(non_execution_changes=self.audit("pkg/a_test.go"))))
+        self.assertFalse(ctx.accepts(self.candidate, "checks[0]"))
+        self.assertFalse(ctx.accepts_review(self.candidate, "independent_review"))
+
+    def test_makefile_and_specs_are_not_declared_non_execution(self):
+        for path, why in (("Makefile", "all:\n\techo changed\n"), ("docs/verification/y.md", "checklist\n")):
+            with self.subTest(path=path):
+                self.contained({path: why})
+                self.assertRejected(self.reuse(non_execution_changes=self.audit(path, reason="The target does not run this file's changes.")),
+                                    f"{CONTAINED}: {path} is not a declared non-execution path")
+        # Control: the same shape on a declared path is kept, so the manifest declaration is what decides.
+        self.contained({"docs/runbooks/x.md": "v2\n"})
+        self.kept(self.reuse(non_execution_changes=self.audit("docs/runbooks/x.md")))
+
+    def test_runtime_source_cannot_be_audited_at_all(self):
+        self.contained({"internal/x.go": "package x\n"})
+        self.assertRejected(self.reuse(non_execution_changes=self.audit("internal/x.go")),
+                            "each non-execution change needs an eligible exact path")
+
+    def test_a_symlink_or_a_mode_flip_to_a_symlink_is_not_a_text_edit(self):
+        reason = "non-execution audit cannot exempt a symlink or submodule: "
+        self.contained({"pkg/link_test.go": Link("../src/app.go")})
+        self.assertRejected(self.reuse(non_execution_changes=self.audit("pkg/link_test.go")), reason + "pkg/link_test.go")
+        # An existing regular test file whose entry becomes a symlink (mode 100644 -> 120000).
+        self.contained({"pkg/a_test.go": Link("../src/app.go")})
+        self.assertRejected(self.reuse(non_execution_changes=self.audit("pkg/a_test.go")), reason + "pkg/a_test.go")
+
+    def test_renaming_an_execution_input_into_a_test_name_is_not_an_audited_edit(self):
+        self.contained()
+        git(self.wt, "mv", "src/dependency.go", "pkg/dependency_test.go")
+        git(self.wt, "commit", "-q", "-m", "rename an execution input to a test name")
+        self.assertRejected(self.reuse(non_execution_changes=self.audit("pkg/dependency_test.go")),
+                            "execution input changed, missing or not a regular file: src/dependency.go")
+
+    def test_a_changed_scoped_blob_needs_a_new_run(self):
+        self.contained({"src/dependency.go": "package dependency // edited after the run\n", **TEST_EDIT})
+        self.assertRejected(self.reuse(non_execution_changes=self.audit("pkg/a_test.go")),
+                            "execution input changed, missing or not a regular file: src/dependency.go")
+
+    def test_what_the_recorded_closure_can_reach_is_never_an_audited_edit(self):
+        # A search pattern that names the test files: the run may have read them, so an existing member's edit refuses.
+        self.contained(TEST_EDIT, record=False)
+        self.record(patterns=("src/dependency*.go", "pkg/*_test.go"))
+        ok, ctx = self.reviewed(non_execution_changes=self.audit("pkg/a_test.go"))
+        self.assertFalse(ok)
+        self.assertIn(f"{CONTAINED}: pkg/a_test.go is reachable from the recorded closure (closure search pattern pkg/*_test.go)",
+                      ctx.target_stale_reason(self.candidate))
+        # An unresolved templated reference (files/{{ name }}.md) can name a prose file the resolver cannot list.
+        self.contained({"docs/runbooks/files/new.md": "x\n"}, record=True)
+        ok, ctx = self.reviewed(non_execution_changes=self.audit("docs/runbooks/files/new.md"))
+        self.assertFalse(ok)
+        self.assertIn(f"{CONTAINED}: docs/runbooks/files/new.md is reachable from the recorded closure "
+                      "(unresolved reference files/{{ name }}.md)", ctx.target_stale_reason(self.candidate))
+        # Control: the same record with no reaching reference keeps the edit.
+        self.contained(TEST_EDIT, record=True)
+        self.assertTrue(self.reviewed(non_execution_changes=self.audit("pkg/a_test.go"))[0])
+
+    def test_a_candidate_on_the_base_and_a_criss_cross_history_stay_refused_with_their_own_reasons(self):
+        wt = self.wt
+        # The "candidate" is the commit main had: no branch of its own, whatever the audit says.
+        self.contained(TEST_EDIT, fork={"docs/runbooks/y.md": "y\n"})
+        git(wt, "checkout", "-q", "-B", "main", self.root)
+        self.candidate = ttr.commit_files(wt, {"src/dependency.go": "package dependency\n"}, "main")
+        git(wt, "checkout", "-q", "-B", "fix/1-x", self.candidate)
+        ttr.commit_files(wt, TEST_EDIT, "edit")
+        commit(wt, ART, "Tested " + self.candidate)
+        self.base = self.candidate
+        git(wt, "update-ref", "refs/remotes/origin/main", self.base)
+        self.assertRejected(self.reuse(execution_paths=["src/dependency.go"], non_execution_changes=self.audit("pkg/a_test.go")),
+                            NEEDS_ADVANCED + ": the candidate is on the base")
+        # A criss-cross: each side merged the other's tip, so two merge bases join the candidate and the base.
+        git(wt, "checkout", "-q", "-B", "main", self.root)
+        self.fork = commit(wt, "src/dependency.go", "package dependency\n")
+        git(wt, "checkout", "-q", "-B", "fix/1-x", self.fork)
+        c1 = commit(wt, "src/app.go", "package app\n")
+        git(wt, "checkout", "-q", "main")
+        m1 = commit(wt, "src/unrelated.go", "package unrelated\n")
+        git(wt, "checkout", "-q", "fix/1-x")
+        git(wt, "merge", "-q", "--no-ff", "-m", "main into the candidate", m1)
+        self.candidate = git(wt, "rev-parse", "HEAD")
+        git(wt, "checkout", "-q", "main")
+        git(wt, "merge", "-q", "--no-ff", "-m", "the candidate into main", c1)
+        self.base = git(wt, "rev-parse", "HEAD")
+        git(wt, "update-ref", "refs/remotes/origin/main", self.base)
+        git(wt, "checkout", "-q", "fix/1-x")
+        git(wt, "merge", "-q", "-m", "integrate main", "main")
+        ttr.commit_files(wt, TEST_EDIT, "edit")
+        commit(wt, ART, "Tested " + self.candidate)
+        self.assertEqual(2, len(git(wt, "merge-base", "--all", self.candidate, self.base).splitlines()), "precondition: two merge bases")
+        self.assertRejected(self.reuse(non_execution_changes=self.audit("pkg/a_test.go")), NEEDS_ADVANCED + ": no single merge base")
+
+    def test_the_attestation_free_path_keeps_the_strict_rule(self):
+        # No reviewer attests: a PR-side edit after a candidate that contains the base is still not a pure base import.
+        self.contained(TEST_EDIT, record=True)
+        self.assertAutoRejected(NEEDS_ADVANCED + ": the candidate already contains the base")
+        self.assertTrue(self.reviewed(non_execution_changes=self.audit("pkg/a_test.go"))[0])        # control: the audit keeps it
+
+
+class ChainedReuseTests(ContainedTopology):
+    """A reuse reviewed at H1 survives later commits that only import declared non-execution files (kjelly/pilot#348 B).
+
+    The merge train integrates main with exactly such a commit, and `merge_train.finish` Drafts the PR when the record no
+    longer covers the new HEAD. The reuse names the HEAD it was reviewed at; HEAD is that plus the train's merge. Two proofs
+    that the gates already accept on their own are composed: the reuse at H1, and a pure non-execution import H1 -> HEAD.
+    """
+
+    def ictx(self):
+        return re_.Context.load(self.wt, git(self.wt, "rev-parse", "HEAD"), "refs/remotes/origin/main", integrated_base=True)
+
+    def train(self, files):
+        """Main moves on and the train merges it into the PR branch (a merge commit, every changed file equal to main's)."""
+        wt = self.wt
+        git(wt, "checkout", "-q", "main")
+        self.later = ttr.commit_files(wt, files, "main moves on")
+        git(wt, "update-ref", "refs/remotes/origin/main", self.later)
+        git(wt, "checkout", "-q", "fix/1-x")
+        git(wt, "merge", "-q", "main", "-m", "train: integrate main")
+
+    def chained(self, reuse, **kw):
+        ctx = self.ictx()
+        return ctx.accepts_target(self.candidate, "actual-run", reuse, **kw), ctx
+
+    def assertChainRefused(self, reuse, reason, **kw):
+        ok, ctx = self.chained(reuse, **kw)
+        self.assertFalse(ok, "accepted, expected: " + reason)
+        why = ctx.target_stale_reason(self.candidate)
+        self.assertIn("chained reuse", why)
+        self.assertIn(reason, why)
+
+    def reviewed_reuse(self, **kw):
+        """The attestation a reviewer wrote at the current HEAD (H1), before the train moved it."""
+        return self.reuse(non_execution_changes=self.audit("pkg/a_test.go"), **kw)
+
+    def test_a_pure_non_execution_train_import_keeps_a_reviewed_contained_reuse(self):
+        self.contained(TEST_EDIT)
+        reuse, h1 = self.reviewed_reuse(), git(self.wt, "rev-parse", "HEAD")
+        self.train({".agents/skills/x/SKILL.md": "rule\n", "docs/runbooks/later.md": "steps\n", "internal/spec/lint_test.go": "package spec\n"})
+        self.assertNotEqual(h1, git(self.wt, "rev-parse", "HEAD"), "precondition: the train moved HEAD")
+        ok, ctx = self.chained(reuse)
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        accepted = ctx.report()["delta_accepted"][-1]
+        self.assertEqual(("reviewed-non-execution-edit", h1, sorted([".agents/skills/x/SKILL.md", "docs/runbooks/later.md", "internal/spec/lint_test.go"])),
+                         (accepted["method"], accepted["chained_from"], accepted["imported_since"]))
+        self.assertEqual(self.base, accepted["base"])      # the base the reuse was reviewed against, not the newer one
+
+    def test_a_machine_record_chains_the_same_way(self):
+        self.contained(TEST_EDIT, record=True)
+        reuse = self.reuse(non_execution_changes=self.audit("pkg/a_test.go"))
+        del reuse["execution_paths"]
+        self.train({"docs/runbooks/later.md": "steps\n"})
+        ok, ctx = self.chained(reuse, artifact=ART, rid="e2e-run")
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        self.assertIs(False, ctx.report()["delta_accepted"][-1]["closure_complete"])
+
+    def test_an_evidence_only_commit_after_the_reviewed_head_keeps_it_without_any_import(self):
+        self.contained(TEST_EDIT)
+        reuse = self.reviewed_reuse()
+        commit(self.wt, "qa/evidence/later.md", "more evidence\n")
+        ok, ctx = self.chained(reuse)
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        self.assertEqual([], ctx.report()["delta_accepted"][-1]["imported_since"])
+
+    def test_a_runtime_train_import_is_refused_because_the_import_check_is_the_one_that_rejects(self):
+        self.contained(TEST_EDIT)
+        reuse = self.reviewed_reuse()
+        self.train({"src/later.go": "package later\n", "docs/runbooks/later.md": "steps\n"})
+        self.assertChainRefused(reuse, "base import is not a declared non-execution path: src/later.go")
+
+    def test_an_import_the_recorded_closure_can_reach_is_refused_even_when_declared_non_execution(self):
+        hook = ".agents/hooks/a.md"
+        self.contained(TEST_EDIT, fork={hook: "v1\n"}, record=False)
+        self.record(patterns=("src/dependency*.go", ".agents/hooks/*.md"))
+        reuse = self.reuse(non_execution_changes=self.audit("pkg/a_test.go"))
+        del reuse["execution_paths"]
+        self.assertTrue(self.ctx().non_execution_path(hook), "precondition: declared non-execution")
+        self.train({hook: "v2\n"})
+        self.assertChainRefused(reuse, f"non-execution import is reachable from the recorded closure (closure search pattern .agents/hooks/*.md): {hook}",
+                                artifact=ART, rid="e2e-run")
+
+    def test_an_import_that_changes_a_scoped_input_is_refused_by_the_identity_check(self):
+        # A declared non-execution file that the reviewer listed as an execution input (the run read it): the import check
+        # alone would pass it (no closure to consult), the candidate's inputs being identical at HEAD is what refuses.
+        self.contained(TEST_EDIT)
+        reuse = self.reviewed_reuse(execution_paths=["src/app.go", "src/dependency.go", "docs/runbooks/x.md"])
+        self.train({"docs/runbooks/x.md": "v2\n"})
+        self.assertChainRefused(reuse, "execution input changed, missing or not a regular file: docs/runbooks/x.md")
+
+    def test_a_reviewed_head_that_is_not_an_ancestor_of_head_is_refused(self):
+        self.contained(TEST_EDIT)
+        git(self.wt, "checkout", "-q", "-b", "elsewhere", self.fork)
+        other = commit(self.wt, "pkg/other_test.go", "package pkg\n")
+        git(self.wt, "checkout", "-q", "fix/1-x")
+        self.assertChainRefused(self.reviewed_reuse(head_sha=other), "is not an ancestor of this HEAD")
+
+    def test_the_reuse_must_still_hold_at_the_head_it_names(self):
+        self.contained(TEST_EDIT)
+        reuse = self.reviewed_reuse()
+        self.train({"docs/runbooks/later.md": "steps\n"})
+        # an attestation that never held at H1: no audit of the test edit made after the run
+        stale = self.reuse(head_sha=reuse["head_sha"], non_execution_changes=[])
+        self.assertChainRefused(stale, "the reuse does not hold at " + reuse["head_sha"][:12])
+        self.assertChainRefused(self.reuse(head_sha=reuse["head_sha"], base_sha=self.later, non_execution_changes=reuse["non_execution_changes"]),
+                                "target reuse base SHA does not match current base")
+
+    def test_a_pr_side_edit_after_the_reviewed_head_needs_its_own_audit(self):
+        self.contained(TEST_EDIT)
+        reuse = self.reviewed_reuse()
+        commit(self.wt, "pkg/b_test.go", "package pkg\n")
+        self.assertChainRefused(reuse, "since " + reuse["head_sha"][:12] + ": " + NEEDS_ADVANCED)
+
+    def test_a_train_import_after_an_ordinary_reviewed_import_is_chained_too(self):
+        # The same composition for the topology the reviewed reuse always handled: main advanced, the PR merged it, the
+        # reviewer attested; then the train merged main again. The method stays the ordinary one.
+        self.build(main={"docs/runbooks/main1.md": "1\n"}, post=TEST_EDIT)
+        reuse = self.reuse(non_execution_changes=[{"path": "pkg/a_test.go", "reason": TEST_WHY}])
+        self.assertTrue(self.accepts(reuse)[0], "precondition: the reuse holds at its own HEAD")
+        self.train({"docs/runbooks/main2.md": "2\n"})
+        ok, ctx = self.chained(reuse)
+        self.assertTrue(ok, ctx.target_stale_reason(self.candidate))
+        accepted = ctx.report()["delta_accepted"][-1]
+        self.assertEqual(("reviewed-base-integration", ["docs/runbooks/main2.md"]), (accepted["method"], accepted["imported_since"]))
 
 
 if __name__ == "__main__":

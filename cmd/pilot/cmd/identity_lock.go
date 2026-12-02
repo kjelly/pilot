@@ -197,6 +197,14 @@ func identityLockTarget(ctx context.Context, req identityLockRequest) (string, s
 		return "", sshdial.Target{}, fmt.Errorf("freeipa-identity 取鎖需要剛好一台 freeipa-server 主機(contract hostCardinality: exactly-one)，%s 有 %d 台：%v", req.Inventory, len(hosts), hosts)
 	}
 	host := hosts[0]
+	// The variables the listing holds for the host the lock goes to, or a refusal when Ansible
+	// masked the host's name or the name of one of its variables (issue #456): reading nothing for
+	// a host whose entry is masked would lock the inventory name with the playbook's connection
+	// settings ignored.
+	hostVars, _, err := snapshot.hostVarsOf(host)
+	if err != nil {
+		return "", sshdial.Target{}, fmt.Errorf("不能對 %s 取 FreeIPA 的 %s 鎖，所以不執行 freeipa-identity-apply.yml(它一律先取鎖，不會無鎖執行)：%w", host, sshdial.DefaultLockPath, err)
+	}
 	defaults, err := loadAnsibleConnectionConfig(ctx)
 	if err != nil {
 		return "", sshdial.Target{}, fmt.Errorf("不能讀出 Ansible 設定(ansible.cfg、ANSIBLE_* 環境變數)裡的連線設定，所以不能確定 playbook 會怎麼連 %s：%w", host, err)
@@ -204,7 +212,7 @@ func identityLockTarget(ctx context.Context, req identityLockRequest) (string, s
 	if defaults.AskPass != "" {
 		return "", sshdial.Target{}, fmt.Errorf("不能對 %s 取 FreeIPA 的 %s 鎖，所以不執行 freeipa-identity-apply.yml：%s 開啟了 ask_pass，playbook 會用 ssh 密碼連線，pilot 的 ssh 不支援", host, sshdial.DefaultLockPath, defaults.AskPass)
 	}
-	vars, applied := withConnectionDefaults(snapshot.HostVars[host], defaults)
+	vars, applied := withConnectionDefaults(hostVars, defaults)
 	target, err := sshdial.TargetFromHostVars(host, vars)
 	if err != nil {
 		if len(applied) > 0 {

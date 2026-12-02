@@ -149,6 +149,15 @@ class RemoteContext(repo_evidence.Context):
     def commit_tree(self, revision: str) -> str | None:
         return self.client.commit_tree(self.repo, revision)
 
+    def link_target(self, revision: str, path: str, oid: str) -> bytes | None:
+        """A symlink's own bytes by its blob id: `file_at` would follow a link to a file (the contents API answers with
+        the linked file's bytes under the link's path). A blob GitHub lacks or answers with other bytes than its id
+        names is GitHub's inconsistency, not a verdict on the PR: it raises, so the train waits instead of Drafting."""
+        data = self.client.blob(self.repo, oid)
+        if data is None or repo_evidence.git_blob_oid(data) != oid:
+            raise GitHubError(f"GitHub did not return the blob {oid[:12]} of the symlink {path} at {revision[:12]}")
+        return data
+
     def delta_files(self, sha: str) -> list[str] | None:
         if sha in self._cache:
             return self._cache[sha]
@@ -442,12 +451,24 @@ def train_import_invalidates_record(manifest: dict[str, Any] | None, tv: Any,
     `rerun_paths`), empty lists when nothing does.
 
     After the train integrates the live base, the saved evidence keeps the record only through an
-    evidence-only delta or a pure import of `non_execution_paths` (a reviewed `target_reuse` names the
-    old HEAD and base, so it cannot match the train's new HEAD). An imported file that is neither
+    evidence-only delta or a pure import of `non_execution_paths`. That holds for a reviewed
+    `target_reuse` as well (kjelly/pilot#348 B): it names the HEAD it was reviewed at, which is no longer
+    the train's new HEAD, so `Context.accepts_target` chains it: the reuse must hold at its own HEAD and
+    every change since must be evidence-only or such a pure import. An imported file that is neither
     evidence-only nor non-execution therefore always ends in the train's step-5 Draft ("the target
-    record no longer covers HEAD"). Deciding it here is the same verdict, before the PR waits in the
+    record no longer covers HEAD"), with or without a `target_reuse`, and a pure non-execution import
+    ends in none (a symlink: below). Deciding it here is the same verdict, before the PR waits in the
     queue for an integration and a CI run that can only end in Draft. Files that are non-execution but
     reachable from a recorded closure are left to the train, which reads the closure after integrating.
+
+    For a symlink import it reads NAMES only. A symlink at a declared path (`.claude/skills/<name>`, kjelly/pilot#373)
+    is judged by where it points, which only the train can read (the link's blob and the integrated tree), so a link
+    that points outside `non_execution_paths` passes here and is Drafted by the train's step 5 after one integration
+    and CI run: the prediction can be optimistic about a link, but on a link it is never stricter than the gate (a link
+    at an undeclared path is flagged here and refused by the gate too; `tests/test_symlink_import.py` checks this on
+    every case of its matrix). That is all it claims. It is not a general guarantee: a path that the PR candidate and
+    main changed byte-identically (both add the same file) is in `base_import`, so it is flagged here while the gate
+    sees no delta for it and accepts it. That exception predates the symlink rule and is outside kjelly/pilot#373.
     """
     empty: dict[str, list[str]] = {"files": [], "rerun": []}
     if manifest is None or not isinstance(tv, dict) or tv.get("decision") != "required" or not base_import:

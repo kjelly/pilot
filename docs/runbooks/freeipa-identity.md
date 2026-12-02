@@ -165,7 +165,9 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   零寫入：filter、`lookup`、前後有文字或屬性存取的範本、roster 裡的行內 `!vault`、變數未定義、
   是空字串、不是字串（數字、布林、list、`null`）、值本身是行內 `!vault` 或不是單純引用的範本、
   值（或引用鏈的結尾）是 vars 端的 `!unsafe` 字串，或是只有 `__ansible_unsafe` 這一個 key 的字面
-  mapping（原因 `unsafe-marker`，見下）、循環或更長的引用鏈（Ansible 解得開遠長於 8 層的鏈，pilot 在 8 層之後就拒絕）、以及這支 playbook 在
+  mapping（原因 `unsafe-marker`，見下）、值（或引用鏈的結尾）含 ansible-core 2.22 以後取代 vault 值的
+  遮罩字樣 `$REDACTED$`，整個或一部分都算，列出變數的 `ansible-inventory` 因遮罩而無法解析，或這台主機
+  的名稱、變數名稱被遮蔽，而讀不到那個名稱（原因 `ansible-masked`，見下）、循環或更長的引用鏈（Ansible 解得開遠長於 8 層的鏈，pilot 在 8 層之後就拒絕）、以及這支 playbook 在
   讀密碼之前自己定義的名稱（例如 `identity_admin_password`、`ipa_domain`）或 pilot 自己用 `-e` 傳的
   名稱（例如 `freeipa_roster_file`、`target_group`），因為 inventory 裡同名的值不是 playbook 會送的值；
   Ansible 保留給自己的名稱（magic 變數、`ansible_*`、`role_*`、Jinja 的全域）也不解，訊息說的是
@@ -177,7 +179,33 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   把真正的 `!unsafe "x"` 與字面的 `{__ansible_unsafe: x}` mapping 都印成 `{"__ansible_unsafe": "x"}`，
   Ansible 對前者送文字 `x`、對後者送那個 dict 的 JSON，從列出來的結果分不出是哪一個，所以兩者（含引用鏈
   的結尾）都以 `unsafe-marker` 擋下，訊息點名使用者、變數與 `__ansible_unsafe`；要用的話把密碼寫在 roster 裡
-  （加引號，或在 roster 裡標 `!unsafe`），或改用 Ansible engine。沒有密碼操作的使用者（已經有密碼、
+  （加引號，或在 roster 裡標 `!unsafe`），或改用 Ansible engine。**遮罩（issue #456）**：ansible-core
+  2.22 起，Ansible 印出的所有東西（含 `ansible-inventory --list`）把每個 vault 解出來的值、以及整個
+  加密 vars 檔裡每個字串與數字，換成 `$REDACTED$`（沒有開關可關）。遮罩是對整份輸出的子字串取代，所以
+  值可能只被遮蔽一部分（`Welcome-$REDACTED$-1`，剩下的是密碼的真實片段）、主機與變數的名稱也會被遮蔽
+  （vault 裡的 domain 是主機名稱的一部分時，連 `hostvars` 的 key 與群組的主機清單都是遮罩過的），被遮罩的
+  數字不加引號印出，整份 JSON 因此無法解析。這樣的輸出裡沒有 playbook 會送的值，所以含 `$REDACTED$` 的
+  值、因遮罩而無法解析的列表、名稱被遮蔽的主機（或變數）上讀不到的名稱，都以 `ansible-masked` 擋下
+  （結束碼 3、零寫入），訊息點名使用者、`password.initial`、變數與原因（ansible-core 2.22 與它的遮罩字樣），
+  不含任何值（部分遮罩的值仍含密碼的真實片段，所以一律不顯示）；解法是改用 Ansible engine、在 ansible-core
+  2.19 的 controller 上執行（pilot-cli image 釘 `2.19.*`），或把密碼寫在 roster 裡。真的含有 `$REDACTED$`
+  字樣的密碼，經引用取得時也一樣被擋。同一個原因也讓 identity lock
+  與 Go engine 的 preflight 對遮罩過的連線設定直接拒絕：`ansible_host`、`ansible_user` 等 ssh 連線變數含
+  `$REDACTED$`、`target_group` 被遮蔽、要鎖的主機名稱或它的變數名稱被遮蔽（找不到它的 hostvars 就不是
+  「沒有變數」）都明確拒絕並指名原因，不再靠 sshdial 擋下 `$` 的偶然，也不再用 inventory 名稱當鎖的目標。
+  **結構被遮蔽**：遮罩是對整份輸出的子字串取代、沒有最短長度或字界，所以 vault 值如果剛好是（或是其中一段）
+  列表本身用的字（`meta`、`_meta`、`_`、`hostvars`、`vars`、`host`、`hosts`、`children`），列表的 `_meta`、
+  `_meta.hostvars`、群組的 `hosts` 或 `children` 這些 key 本身就被遮蔽。找不到 key 不等於容器是空的
+  （沒有 `hostvars` 不是「沒有主機有變數」，沒有 `_meta` 不是「extra vars 沒設 `target_group`」），所以含
+  `$REDACTED$` 的列表，只要 `_meta`（要是 object）、`_meta.hostvars`（每台主機的條目要是 object）、
+  每個群組只有 `hosts` 與 `children` 兩種 key 而且都是名稱的 array 其中之一沒有原樣在，整份列表就以
+  `ansible-masked` 擋下（lock 與 Go engine 都是；訊息只指名是哪個結構，不印被遮蔽的 key 或任何值）。
+  只有群組**名稱**被遮蔽（例如 vault 值是 `ungrouped` 的一部分，印成 `un$REDACTED$ed`）不擋：群組是整個走訪的，
+  名稱是什麼不影響結論。群組的 `hosts` 或 `children` 被遮蔽時一律拒絕，是保守的：被遮蔽的 key 底下
+  原本有什麼無從得知。沒有 `$REDACTED$` 的列表不受影響，照舊讀取。
+  只含遮罩值、但鎖不讀的變數（例如 `ipa_admin_password`）不會被拒絕。**不在這個變更**：deploy 的 preflight、
+  verify 的 `--one-line` 與 `--host` 解析、gateway-scope、診斷工具等其他讀 Ansible 輸出的地方在 2.22 上
+  仍會讀到遮罩字樣，2.22 是否支援是 #455 待人決定的事。沒有密碼操作的使用者（已經有密碼、
   `preserve_existing` 預設）不會因為它的引用解不出而被擋。`ansible-inventory` 讀不出 run 的變數時，
   錯誤文字不顯示（它可能引用 vault 檔的內容）。混合 run（`--scope full`）走同一個 preflight，
   但 Ansible engine 的引用檢查（上一點）先拒絕沒人定義的名稱，結束碼 1。這條路徑的 live 驗證
@@ -185,6 +213,7 @@ task 的 `fatal:` 結果行被 no_log 遮蔽，所以失敗發生在執行到一
   [LATEST](../evidence/freeipa-go-reconcile/LATEST.md)，這份 runbook 不記結果。已知限制：
   (a) 送不送的判斷是對 ansible-core 2.19.2 驗證的，
   那是 pilot-cli image 釘住的版本（`2.19.*`），原生 controller 上的其他 ansible-core 版本沒有驗證；
+  在 2.22 以後，遮罩（上一點）讓這條路徑不送任何經引用取得的值，只拒絕，不是在 2.22 上驗證過會送對；
   (b) 這台主機的 run 變數（解密後的值）在整次執行期間留在記憶體裡，所有 formatter 都不印它們。
 - 判斷優先順序是「寧可不判斷，也不拒絕一個能跑的 run」：拒絕的集合必須是 Ansible 會因 undefined
   失敗的集合的子集。`freeipa.server` 或 `ipa_admin_password` 如果剛好是單獨一個 `{{ name }}`
@@ -498,6 +527,27 @@ ansible-playbook、ssh、approval 紀錄與入口自己的步驟之前拒絕（�
    有效（`ipa_client_fqdn`）。掉鎖若發生在 finalize 之後（receipt 已記錄），這一輪仍以非 0 結束，因為它沒有持有鎖到結束；
    但訊息寫的是「下架已完成」，並說明同時執行的 identity 作業可能讓 client 的授權快取沒被刷新（client 在 SSSD 快取過期前
    可能仍沿用被下架主機的授權），不會叫你重跑。已完成的 plan 重跑只重播 receipt，不取鎖。
+
+### 4.3.1 Go engine 的混合執行：roster 的 HBAC 由 Go 寫入（`--engine golang --scope full`）
+
+`pilot reconcile --dir <workspace> --component freeipa-identity --engine golang --scope full [--preview-only | --force] [--result-out <檔>] [--plan-out <檔>]` 是 Ansible engine 的 reconcile 流程（依賴、availability、預覽、stage、冪等性檢查），只是 identity 這一步改成：
+
+```
+Go(users/groups) → identity playbook 第 1 次 → Go(HBAC) → identity playbook 第 2 次（--tags client-cache）
+```
+
+- **HBAC 在 playbook 之後**：rule 引用的 host、hostgroup 由 playbook 建立，所以同一輪建 hostgroup 與引用它的 rule 會收斂。第 1 次 playbook 帶 `-e pilot_identity_users_groups_engine=go`、`-e pilot_identity_hbac_engine=go`（略過 roster 的 users/groups 與 HBAC，SSH key、hosts、hostgroups、sudo、NFS 與 `pilot access` 編譯出的 rule 照常）與 `-e pilot_identity_cache_settle=defer`；第 2 次只刷新授權快取並確認義務。這幾個變數是 pilot 自己帶的，不要手動帶：playbook 的 gate 會擋下沒有 users/groups engine 的 `hbac_engine=go`、沒有 `hbac_engine=go` 的 `cache_settle=defer`、以及不認得的值。
+- **Go(HBAC) 管的**：`hbac.services`、`hbac.rules`（建立、成員增減、`hostcat`／`all` 與指定 host／hostgroup 之間的切換、`enabled`、`state: absent` 的刪除）與 `hbac.disable_allow_all`。比對一律小寫（rule 名稱與 host；host 的短名稱補上 server 的 domain），所以大小寫或短名稱不同不會來回變動。
+- **寫入順序（收窄存取在放寬之前）**：HBAC 階段的順序是 service 建立（H1）→ rule 建立（H2）→ **宣告 `enabled: false` 的 rule 先停用（H3，含剛建立的 rule；與成員移除同一階段，停用自成一批、排在移除之前）**→ 分類更新（H4）→ 成員附加（H5）→ **宣告 `enabled: true` 的 rule 最後才啟用（H6）**→ 刪除（H7）→ `allow_all` lockdown（H8）。所以 roster 宣告停用的 rule 不會在失敗的那一輪停在「已啟用、已有成員」：它先被停用，之後才附加成員；宣告啟用的 rule 要等它的成員與分類都成功才生效。
+- **不會做的**：roster 沒有提到的 rule 不會被刪（preview 會列出「FreeIPA 有、roster 沒有提到的 HBAC rule」，內建的 rule 不列）；要刪就在 roster 把它寫成 `state: absent`。`allow_all` 不能用 `state: absent` 刪（roster 驗證器直接拒絕），要用 `hbac.disable_allow_all: true`。
+- **lockdown**：停用 `allow_all` 之前與之後各用 `hbactest` 證明 admin 仍能以 `sshd` 登入這台 server；停用之後的證明失敗就把 `allow_all` 重新啟用，結果檔的 `hbac.result.lockdown.rollback` 只在 enable 被 server 回答之後才寫 `re-enabled`。lockdown 之前的寫入不回滾。
+- **預覽**（`--preview-only`，不取鎖）：Go 的唯讀 plan 含 HBAC（roster 宣告而 FreeIPA 還沒有的 host、hostgroup、service 視為 playbook 會建立）加 Ansible 的 `--check --diff`。plan 有被阻擋的物件（`reference_unresolved`、`lockdown_no_break_glass`、`user_category_all`、`case_collision`、`duplicate_rule`、`name_collision_with_grant`）就在 playbook 開始之前結束碼 3、零寫入；套用時同樣的 plan 也是結束碼 3、不執行 playbook。
+- **被阻擋的原因**：`reference_unresolved`（rule 引用的 host、hostgroup、service 在 FreeIPA 與 roster 宣告都沒有；user／group 只對 roster 的宣告檢查，不看 FreeIPA）、`lockdown_no_break_glass`、`user_category_all`（live 的 rule 有 user category `all` 而 roster 給了具名成員）、`case_collision`／`duplicate_rule`（rule 名稱只差大小寫或完全重複）、`allow_all_delete`（roster 驗證器通常先拒絕）、`name_collision_with_grant`（roster 的 rule 名稱——`present` 或 `absent`，大小寫不分——以 `pilot-grant-login-` 開頭：那個名稱空間屬於 `pilot access` 的 grant 編譯，由 playbook 管理，Go 不 reconcile 也不刪；被擋的 rule 不產生任何操作，改名即可，live 上同名前綴的 rule 不會被動到）。
+- **不要手動帶 `-e ipa_hbac_*`**：go 模式下 roster 的 HBAC 屬於 Go 階段，playbook 在任何變更之前會拒絕 `-e`／vault 檔裡的 `ipa_hbac_disable_allow_all`、`ipa_hbac_services`、`ipa_hbac_rules`、`ipa_hbac_rules_absent`（訊息指名變數）；只有 HBAC（admin break-glass rule 加 `disable_allow_all`）的 roster 照常通過「至少一個資料清單」的檢查。
+- **已知限制（第二次 Ctrl-C）**：第一次 Ctrl-C 讓 pilot 走完回滾與記錄；第二次 Ctrl-C 立刻結束行程（`golangSignalContext` 的 `AfterFunc(stop)`）。若第二次剛好落在 `allow_all` 停用之後、停用後的 `hbactest` 證明之前，回滾不會執行：最後的狀態是 roster 想要的（`allow_all` 已停用），但缺少「admin 仍能登入」的證明——請用 `ipa hbactest --user=admin --host=<server FQDN> --service=sshd` 自己確認，必要時 `ipa hbacrule-enable allow_all`。
+- **結束碼**：0 全部完成、驗證，義務已結清；1 失敗（含部分套用：Go 已寫入的不回滾）；3 plan 被阻擋（零寫入）；4 只剩授權快取義務未結清。第 1 次 playbook 失敗：HBAC 階段與第 2 次都不執行（結果檔 `hbac.skipped`）；HBAC 階段失敗（例如 rule 名單列了同一份 roster 刪除的使用者，該成員是 `conflict-failed`）：第 2 次仍會執行，整輪是結束碼 1；第 2 次失敗（例如 client 失聯）：結束碼 1，義務維持未結清，下一次選到 identity 或 client-cache 的 apply 會重做刷新。client 在這一輪開始前就失聯，pilot 的套用前可用性檢查會以結束碼 1 中止，什麼都沒套用。
+- **讀回對不對**：用 server 自己的話，不要用 pilot 的輸出：`ipa hbacrule-find --all`、`ipa hbactest --user=<使用者> --host=<client FQDN> --service=sshd`；結果檔（`--result-out`）的 `hbac` 物件有每個操作的結果、讀回驗證與 lockdown 報告。client 的登入跟著 rule 變（以 ssh 登入探測，不清 SSSD 快取）。
+- **還沒有的**：`--scope users-groups` 與預設的 Ansible engine 不讀 HBAC、不帶上面的變數；正式規模的 rule 數與多台 client 的結算成本沒有量過。實跑紀錄與未涵蓋項目見 [驗收紀錄](../evidence/freeipa-go-reconcile/LATEST.md)。
 
 ### 4.4 只跑一部分（tags）
 
