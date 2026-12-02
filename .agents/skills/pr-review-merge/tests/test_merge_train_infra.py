@@ -1283,7 +1283,7 @@ class InjectionMatrixTests(Harness):
     # one that landed (the push, the merge) is in the tests above and below.
     EXTERNAL_WRITES = {'merge_pr', 'mark_draft', 'post_comment', 'edit_label', 'git:push'}
     CLIENT = ('pr_view', 'branch_head', 'pr_checks', 'labeled_open_prs', 'label_added_at', 'merge_base',
-              'commit_tree', 'branch_rules', 'is_ancestor', 'compare', 'tree_entries', 'file_at',
+              'commit_tree', 'branch_rules', 'is_ancestor', 'compare', 'tree_entries', 'file_at', 'blob',
               'unresolved_threads', 'edit_label', 'post_comment', 'mark_draft', 'merge_pr')
 
     def aligned(self):
@@ -1296,6 +1296,14 @@ class InjectionMatrixTests(Harness):
     def overlap(self):
         self.queue()
         self.advance_main('pkg/a.go', 'package a // main change\n')
+
+    def linked(self):
+        """The author merged a main that brings a skill and its symlink into the PR branch after the review: HEAD holds
+        the live base, so the train reads the target record (and the link's blob, kjelly/pilot#373) before it merges."""
+        evidence = self.pr_with_a_target_record()
+        self.advance_main_with_a_skill()
+        later = self.merge_main()
+        self.queue(head=self.reviewed, gate_head=later, **evidence)
 
     def stale(self):
         """The saved review does not cover the HEAD the gate decided on: after the checks the train dequeues it."""
@@ -1384,6 +1392,22 @@ class InjectionMatrixTests(Harness):
                             out, _ = self.run_once(point, nth, make_exc)
                             where = f'{scenario}: {point} #{nth} {exc_name}, run {run + 1}'
                             self.assertInvariants(out, baseline, allowed, where, exc_name, point)
+
+    def test_the_blob_of_a_symlink_fails_in_every_way_without_counting_or_writing(self):
+        """kjelly/pilot#373: the train reads a link's blob (`blob`) before it merges a PR whose HEAD holds a skill and
+        its symlink. The full matrix above is slow, so this runs only that point of that scenario, in every way."""
+        points = [point for point in self.points(self.linked) if point[0] == 'blob']
+        self.assertTrue(points, 'the scenario reads the link blob before anything is written')
+        self.setUp()
+        self.linked()
+        baseline = len(self.gh.writes)
+        for point, nth in points:
+            with self.subTest(point=point, nth=nth):
+                for exc_name, make_exc in self.EXCEPTIONS.items():
+                    for run in range(self.RUNS):
+                        out, _ = self.run_once(point, nth, make_exc)
+                        self.assertInvariants(out, baseline, set(), f'linked: {point} #{nth} {exc_name}, run {run + 1}',
+                                              exc_name, point)
 
     def assertInvariants(self, out, baseline, allowed, where, exc_name, point):
         if out['status'] == 'INFRA':

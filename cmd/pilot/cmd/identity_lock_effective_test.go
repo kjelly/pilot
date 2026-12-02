@@ -401,6 +401,20 @@ func TestTargetGroupFromExtraVars(t *testing.T) {
 		{"a list", map[string]any{"target_group": []any{"g"}}, "", "非空的字串"},
 		{"blank", map[string]any{"target_group": "  "}, "", "非空的字串"},
 		{"an option", map[string]any{"target_group": "-m"}, "", "以 - 開頭"},
+		// ansible-core 2.22 and later print a placeholder for a target_group a vault file supplies
+		// (issue #456, the capture of cmd's testdata/ansible-inventory-masked/target-group-list.stdout):
+		// it is not a host pattern, and the playbook's play is not on the default group either.
+		{"masked by Ansible", map[string]any{"target_group": "$REDACTED$"}, "", "2.22"},
+		{"partly masked by Ansible", map[string]any{"target_group": "web-$REDACTED$"}, "", "2.22"},
+		{"the word without its dollars is a pattern", map[string]any{"target_group": "REDACTED"}, "REDACTED", ""},
+		// A variable NAME that holds a vault value is masked too (a vault value "group" prints
+		// target_group as target_<placeholder>, capture extra-vars-name-masked-list.stdout): the key
+		// that says which group the play runs on is then not found, and "unset" would be the default
+		// group while the playbook runs on the group the extra vars name.
+		{"the name target_group is masked by Ansible", map[string]any{"target_$REDACTED$": "web", "ipa_note": "$REDACTED$"}, "", "2.22"},
+		{"another name is masked beside a target_group that is set", map[string]any{"target_group": "web", "ipa_$REDACTED$_x": "v"}, "", "2.22"},
+		{"a name that only looks like the placeholder is a name", map[string]any{"target_REDACTED": "x", "target_group": "web"}, "web", ""},
+		{"a masked value under a name that is not masked is not a masked name", map[string]any{"ipa_note": "$REDACTED$"}, identityDefaultTargetGroup, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := targetGroupFromExtraVars(tc.vars)

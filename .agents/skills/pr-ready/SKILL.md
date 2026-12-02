@@ -166,11 +166,18 @@ to answer. These rules remove that cost without weakening a gate:
      base into the original head branch with a merge commit under the checkout contract (no
      force-push), then what the integration costs depends on what main brought in (the gate
      computes it; `$SNAP/.agents/skills/_shared/target-evidence-reuse.md`):
-     - **only `non_execution_paths`** (skills, prose, Go tests, `.github/**`): the
+     - **only `non_execution_paths`** (skills and their `.claude/skills/<name>` symlinks, prose, Go
+       tests, `.github/**`; a symlink only when it points into those paths): the
        **align-only path**: merge, push, rerun the local receipts for the packages the
        imported files touch (an imported Go test or lint runs against the PR's code), wait
        for current-HEAD CI, rerun the gate. The target record and the independent review
        carry over without attestation; no Coder, SA or full reviewer;
+     - **a later test-file or prose edit after a candidate that already contains main**
+       (main did not advance past it, so there is nothing to import): the delta review
+       writes `target_reuse` with the edit as an audited `non_execution_changes` entry. The
+       path must be declared non-execution on the base manifest (a `Makefile` or a spec is
+       not), a regular file, and out of the closure's reach; the reuse then also survives
+       the merge train's own import of main (`$SNAP/.agents/skills/_shared/target-evidence-reuse.md`);
      - **runtime files outside the target record's closure** (another component's playbook
        or spec): a delta review of the merge writes `target_reuse` with
        `unrelated_runtime_changes`; no new target run. A file the closure reaches, or one in

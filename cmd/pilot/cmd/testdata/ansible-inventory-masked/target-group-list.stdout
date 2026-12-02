@@ -1,0 +1,21 @@
+{
+    "_meta": {
+        "hostvars": {
+            "localhost": {
+                "ipa_admin_password": "$REDACTED$",
+                "target_group": "$REDACTED$"
+            }
+        },
+        "profile": "inventory_legacy"
+    },
+    "all": {
+        "children": [
+            "ungrouped"
+        ]
+    },
+    "ungrouped": {
+        "hosts": [
+            "localhost"
+        ]
+    }
+}
