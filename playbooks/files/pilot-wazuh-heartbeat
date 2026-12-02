@@ -444,8 +444,9 @@ def inspect_reader(cold=False):
         raise ValueError('unsupported owned reader input/action semantics')
     if not int(pid) and not cold:
         raise ValueError('enabled reader has no live native invocation')
-    # The qualified fixed build defaults to an8192-byte message bound.
-    # Larger/unknown overrides invalidate the queue memory-save/capacity bound.
+    # The qualified series (rsyslog 8.2312.0, see RsyslogBuild in wazuh-transaction.py) defaults to an
+    # 8192-byte message bound; the admission behavior probe runs with that default. Larger or unknown
+    # overrides invalidate the queue memory-save/capacity bound.
     for text in files.values():
         ts = tokens(text)
         for offset, (kind, word) in enumerate(ts):

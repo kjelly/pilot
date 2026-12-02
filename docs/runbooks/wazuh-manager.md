@@ -113,3 +113,90 @@ while containers remain running. Official image default credentials must be
 rotated before production. Manager configuration injection requires container
 recreation; the official initialization path is unsafe to assume on a plain
 restart.
+
+## 4. 版本交易與 rsyslog 資格化（Issue #491）
+
+中央版本交易會暫停共用的 rsyslog，並把保留的 cursor／queue 交給**同一個 native rsyslog** 日後重播。因此交易在
+停機前先資格化這個 rsyslog；契約見 [wazuh-manager spec](../verification/wazuh-manager.md) 的「rsyslog build 的資格化」。
+這一節只寫操作者需要知道的規則與處置，不記錄任何執行結果：真實主機上的 probe 與真實 SRU 交易以
+[current evidence](../evidence/wazuh-manager/LATEST.md) 為準。
+
+### 4.1 合格的 build 是「系列＋套件完整性＋行為」，不是 hash 清單
+
+- 合格範圍很窄，不是「任何 rsyslog」：Ubuntu 24.04、套件 `rsyslog` 版本 `8.2312.0-3ubuntu<N>`（SRU 會帶 `.<M>`）、amd64、
+  classic linked-list queue、tcp transport。仍不支援 `queue.diskqueuetype`。其他一律在任何停機或 mutation 之前被拒絕。
+- 被治理的檔案（rsyslogd、`imfile.so` 與其他經 omfwd／imfile 載入的 rsyslog 模組；reader 啟動前會執行或讀取的
+  `rsyslog.service`、`reload-apparmor-profile`、`dash`、`aa-status`、`apparmor_parser`、`parser.conf`）必須是各自
+  Ubuntu 套件出貨的檔案：由該套件擁有、沒有被別的套件 divert、root 擁有、不可被他人寫入、單一 hard link、內容 md5 與套件的
+  checksum 清單相符，且 `dpkg --verify` 沒有回報它們。
+- admission 另外跑一次行為 probe（約十秒）：用一個私有的 rsyslogd 實際驗證「寫入 queue、停止、再啟動後每筆訊息恰好重播一次、
+  cursor 不變」。probe 不碰 production reader 的 process、spool 與 port；中途被中斷時 unit 的 `RuntimeMaxSec` 會把它收掉，下一次 probe
+  會清掉殘留。
+
+### 4.2 什麼時候會資格化
+
+| reader 狀態 | 資格化 | 原因 |
+|-------------|--------|------|
+| 從未設定 | 不資格化 | 沒有 engine 保留的資料 |
+| 已停用、沒有保留 cursor／queue | 不資格化 | 同上；一般 enable／migration 路徑維持原樣 |
+| 已停用、保留 cursor 或 queue | 資格化 | 日後重播這些資料的是這個 build |
+| 已啟用 | 資格化 | 同上，另要求 live process 映射的 `imfile.so` 與磁碟上的一致 |
+
+`--check`／preview 只做靜態檢查（系列與套件完整性），不啟動 probe，也不改變任何東西；probe 只在真正的 admission 執行一次。
+
+### 4.3 套件更新（SRU）
+
+- **兩次交易之間**：Ubuntu 的 rsyslog／apparmor／dash 安全更新不需要任何動作。系列不變、套件完整性成立、probe 通過，
+  下一次 admission 就自動資格化新 build；不必擷取新 hash，也不必改 pilot。
+- **交易進行中**：admission 記錄了當時 build 的 identity。交易途中 build 改變（常見原因是 unattended-upgrades 在交易期間
+  安裝了更新）時，下一個 boundary 以 `native reader software/engine changed before an effect`（rsyslog）或
+  `reader prestart execution/input authority changed`（apparmor／dash／unit）fail closed，不會自動重新資格化。處置：
+  把套件還原成 admission 時的版本（journal 的 engine 記錄含 admission 時的套件版本），再用 recovery 入口續行；之後用新的 owner 重試。
+- **預防**：版本交易期間，以 apt 的 hold 機制 hold `rsyslog`、`apparmor`、`dash` 三個套件，並暫停 unattended-upgrades 與
+  apt-daily 計時器，交易結束後再解除。套件資格化接受被 hold 的狀態（`hi`）。這些操作的具體指令與其在目標主機的實跑紀錄
+  尚未寫進本 runbook；依 AGENTS.md §1，實跑確認後才補上。
+
+### 4.4 要資格化一個新系列
+
+新的 rsyslog 系列（例如 Adiscon 8.2610：cursor schema 與 queue 檔案都已改變，目前 probe 以固定字面值拒絕它）
+**不是放寬 `RsyslogBuild.REVISION` 的 pattern 就能支援**。步驟：在一台拋棄式 target 上對該系列實際跑同一個 probe，
+把真實擷取（套件 dpkg 事實與 probe 觀察）放進 `internal/spec/testdata/native-captures/`；
+確認 probe judge 在該擷取上通過、在 negative control 上失敗；再同時更新 `RsyslogBuild` 的系列與 revision 範圍、
+`wazuh_rsyslog_qualification_test.py` 的案例與 wazuh-manager spec。不得手寫擷取內容代替真實輸出。
+
+### 4.5 拒絕訊息與處置
+
+所有訊息都是固定字面值，出現在 `error_kind=refused` 的 typed 結果中。下表只列與 rsyslog 資格化直接相關者。
+
+| 訊息 | 意義 | 處置 |
+|------|------|------|
+| `reader rsyslog series or Ubuntu revision has not been qualified` | 套件版本不是 `8.2312.0-3ubuntu<N>` | 換回受支援的 Ubuntu 套件；新系列依 4.4 另案資格化 |
+| `reader native software identity differs from qualification` | `rsyslogd -v` 的系列與套件不符 | 同上；檢查 `/usr/sbin/rsyslogd` 是否為套件的檔案 |
+| `reader governed package is not cleanly installed` | 被治理的套件不是 installed／hold 狀態（半設定、已移除） | 先修復 dpkg 狀態，再重裝該套件 |
+| `reader governed package architecture is not qualified` | 套件不是 amd64 | 不支援；勿在此主機啟用 forwarding 版本交易 |
+| `reader governed file is not owned by an installed package` | 檔案不屬於任何已安裝套件 | 以套件重裝該檔案 |
+| `reader governed file is owned by an unexpected package` | 路徑由預期以外的套件擁有 | 檢查是哪個套件，移除衝突 |
+| `reader governed file is diverted by another package` | 另一個套件以 dpkg-divert 接管該路徑 | 移除 diversion；不然此主機不在支援範圍 |
+| `reader governed file is missing or has an unsafe type, owner or link count` | 檔案缺失、被 symlink 取代、非 root 擁有、可被他人寫入或有多個 hard link | 重裝套件還原檔案屬性 |
+| `reader governed file has no package checksum` | 套件的 md5sums／Conffiles 清單缺失，無法判斷 | 重裝套件；不會被略過 |
+| `reader governed file does not match its package checksum` | 檔案內容與套件的 checksum 不同 | 重裝套件；若是本地刻意修改，不在支援範圍 |
+| `reader package verification reports a governed file as changed` | `dpkg --verify` 回報被治理的檔案已改 | 同上 |
+| `reader package verification output is not understood` | `dpkg --verify` 的輸出格式不認得 | 回報；不要放寬判斷 |
+| `reader behavior probe configuration was rejected by rsyslogd` | 這個 build 不接受 production 的屬性 | 回報（此 build 不能重播） |
+| `reader behavior probe did not start` / `could not listen on its private port` / `port is not free` | probe 的 unit 或私有 port 起不來 | 檢查 systemd 與本機 port，重試 |
+| `reader behavior probe needs the syslog account` | 主機沒有 `syslog` 帳號 | 不支援 |
+| `reader behavior probe spool is not available` / `found foreign residue in the spool` | `/var/spool/rsyslog` 不可用，或有不是 probe 留下的檔案 | 檢查目錄擁有者與內容；不要手動刪不認得的檔案 |
+| `reader behavior probe process is not observable` | 讀不到 probe process 的 maps／exe／AppArmor 狀態 | 重試；重複發生則回報 |
+| `reader behavior probe ran an unexpected executable or AppArmor profile` | probe 不是 `/usr/sbin/rsyslogd`，或 AppArmor profile 不是 enforce | 修復 AppArmor 狀態後重試 |
+| `reader behavior probe loaded modules other than the package checked set` | probe 載入了不受套件檢查的模組 | 檢查 rsyslog 模組目錄是否多了檔案 |
+| `reader behavior probe input never reached a complete end position` | probe 讀不到檔尾 | 重試；重複發生則回報 |
+| `reader behavior probe cursor is not the qualified native format` / `cursor name is not the qualified native identifier` | cursor 格式或名稱與 coordinator 不同 | 這個 build 的格式已變，不支援，勿繼續；回報 |
+| `reader behavior probe queue is not the qualified classic file family` | queue 檔案家族不是 classic | 同上 |
+| `reader behavior probe changed its cursor across a restart` / `did not replay each queued message exactly once` / `left queue files after the replay` | 此 build 不能證明重啟後恰好一次重播 | 不支援，勿繼續；回報 |
+| `reader behavior probe residue could not be removed` | probe 的 unit 或目錄沒有被移除 | 下一次 admission 會在 coordinator lock 內清掃；仍殘留則手動確認 `pilot-wazuh-probe-*` 的 unit 與目錄 |
+| `reader behavior probe observations are malformed` | 內部錯誤 | 回報 |
+| `loaded imfile module differs from qualified on-disk identity` | 已啟用的 reader：執行中的 rsyslogd 載入的 `imfile.so` 與磁碟上的不同（套件已更新但 rsyslog 尚未重啟） | 在交易之外重啟 rsyslog 後重試 |
+| `actual native reader queue engine has not been qualified` | transport 不是 tcp，或設定了 `queue.diskqueuetype` | 不支援這個設定 |
+| `native reader software/engine changed before an effect` | 交易途中 rsyslog 的 build 改變 | 見 4.3 |
+| `reader prestart execution/input authority changed` | 交易途中 apparmor／dash／unit 等 prestart 成員改變 | 見 4.3 |
+| `reader prestart differs from authenticated Ubuntu member` | prestart 成員的屬主或權限不是套件預設 | 重裝該套件 |

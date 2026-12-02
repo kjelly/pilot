@@ -3,12 +3,15 @@
 Real source files, native-shaped cursor bytes and private journals remain real.
 These observations do not certify rsyslog/systemd/VM behavior.
 """
+import copy
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 from unittest import mock
 import wazuh_models
+import wazuh_rsyslog_captures as captures
 import wazuh_transaction_test as existing
 w = existing.w
 
@@ -67,41 +70,100 @@ def process(proc, source, pid, exe='/usr/sbin/rsyslogd', opened=True, cgroup='',
 
 
 class Rsyslog:
-    """The native observations Reader.qualify reads, so the real qualify runs in a harness.
+    """The native observations the real Reader.qualify reads, so qualification runs in a harness.
 
-    Modeled leaves, each shaped from a native capture (Ubuntu 24.04, rsyslog 8.2312.0-3ubuntu9.2):
-    the on-disk rsyslogd and imfile.so (private files registered in READER_ENGINES by their own
-    digest, with the real qualification's version/package/engine/transport), `rsyslogd -v`,
-    `dpkg-query -W -f=${Version} rsyslog`, and /proc/<pid>/maps (rsyslog-maps.*.txt, with only the
-    device, inode and path of imfile.so substituted by the private file's). The comparison itself
-    (identity, version, package, mapping) is the production code: qualify is never stubbed.
+    Modeled leaves, each answered from a native capture of the chosen build (Ubuntu 24.04, by default
+    rsyslog 8.2312.0-3ubuntu9.2, internal/spec/testdata/native-captures):
+    the governed on-disk files (rsyslogd and the modules omfwd/imfile load) are private files whose
+    package checksums are written to a private dpkg info directory, `rsyslogd -v`, and the dpkg
+    commands PackageIntegrity runs (`dpkg-query -W`/`-S`, `dpkg-divert --truename`, `dpkg --verify`)
+    with the captured answers, and /proc/<pid>/maps (rsyslog-maps.*.txt, with only the device, inode
+    and path of imfile.so substituted by the private file's). The behavior probe is the one leaf that
+    needs a live daemon: observe returns the capture's own probe observation. Only the root UID of
+    the private files is substituted. The comparison itself (series, integrity, identity, mapping) is
+    production code: qualify is never stubbed. Knobs for faults: version, verify, owners, truename,
+    probe_observation.
     """
     ENGINE = '/usr/sbin/rsyslogd'
     MODULE = '/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so'
 
-    def __init__(self, root):
+    def __init__(self, root, build=None):
+        self.captures = captures
+        self.build = build or 'ubuntu2404-8.2312.0-3ubuntu9.2'
+        self.q = captures.qualification(self.build)
         folder = Path(root) / 'rsyslog-engine'
         folder.mkdir()
-        self.engine, self.module = (folder / 'rsyslogd').resolve(), (folder / 'imfile.so').resolve()
-        self.engine.write_bytes(b'modeled native rsyslogd executable identity')
-        self.module.write_bytes(b'modeled native rsyslog imfile module identity')
+        self.info = folder / 'dpkg-info'
+        self.info.mkdir()
+        self.private = {}
+        for index, path in enumerate(w.RsyslogBuild.GOVERNED):
+            private = (folder / Path(path).name).resolve()
+            private.write_bytes(('modeled native %s identity %d' % (Path(path).name, index)).encode())
+            private.chmod(0o755 if path == self.ENGINE else 0o644)
+            self.private[path] = private
+        self.engine, self.module = self.private[self.ENGINE], self.private[self.MODULE]
+        self.version = self.q['packages']['rsyslog']['fields']['Version']
+        self.verify = ''.join(line + '\n' for item in self.q['dpkg_verify'].values() for line in item['stdout'].splitlines())
+        self.owners, self.truename = {}, {}
+        self.probe_observation = captures.probe_observation(self.q)
+        self.probes = 0
+        self.commands = []
+        self.write_checksums()
 
-    def enter(self, case):
-        """Point the production qualify at this engine for the duration of one test case."""
+    def write_checksums(self):
+        """The package checksum lists dpkg keeps (`<md5>  <path without the leading slash>`), for the private files."""
+        lines = [hashlib.md5(private.read_bytes(), usedforsecurity=False).hexdigest() + '  ' + path.lstrip('/')
+                 for path, private in self.private.items()]
+        (self.info / 'rsyslog.md5sums').write_text('\n'.join(lines) + '\n')
+
+    def enter(self, case, root_uid=None, observe=True):
+        """Point the production qualify at this engine for the duration of one test case.
+
+        root_uid is the owner the harness's file-metadata leaf reports for the private files: the real
+        effective uid by default (the files really belong to it), or 0 when the caller's own leaf
+        already synthesizes root ownership for them.
+        """
         real = w.canonical
-        mapping = {self.ENGINE: self.engine, self.MODULE: self.module}
+        mapping = {path: private for path, private in self.private.items()}
         case.enterContext(mock.patch.object(w, 'canonical', lambda value: real(mapping.get(str(value), value))))
-        qualified = dict(next(iter(w.READER_ENGINES.values())), imfile_sha256=w.digest(self.module))
-        case.enterContext(mock.patch.dict(w.READER_ENGINES, {w.digest(self.engine): qualified}))
+        case.enterContext(mock.patch.object(w.PackageIntegrity, 'INFO', self.info))
+        case.enterContext(mock.patch.object(w.PackageIntegrity, 'ROOT_UID', os.geteuid() if root_uid is None else root_uid))
+        def probed(probe):
+            self.probes += 1
+            return copy.deepcopy(self.probe_observation)
+        if observe:
+            # The behavior probe needs a live daemon: answer it with the capture's own observation. A caller
+            # that models the daemon (wazuh_rsyslog_qualification_test.Host) passes observe=False.
+            case.enterContext(mock.patch.object(w.RsyslogProbe, 'observe', probed))
         return self
 
     def run(self, argv):
-        """The two native version commands qualify issues, else None (not this model's command)."""
+        """The native commands qualify issues (version, dpkg), else None (not this model's command)."""
         argv = [str(value) for value in argv]
+        self.commands.append(argv)
         if argv == [str(self.engine), '-v']:
             return subprocess.CompletedProcess(argv, 0, wazuh_models.capture('rsyslogd-v.ubuntu2404.rc0.txt'), '')
-        if argv[:2] == ['dpkg-query', '-W'] and argv[-1] == 'rsyslog':
-            return subprocess.CompletedProcess(argv, 0, wazuh_models.capture('dpkg-query-Version.rsyslog.ubuntu2404.rc0.txt'), '')
+        if argv[:2] == ['dpkg-query', '-W'] and '${Conffiles}' in argv[2]:
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        if argv[:2] == ['dpkg-query', '-W']:
+            name = argv[-1]
+            field = self.q['packages'].get(name)
+            if not field or not field['fields']:
+                return subprocess.CompletedProcess(argv, 1, '', 'dpkg-query: no packages found matching ' + name + '\n')
+            text = field['raw']
+            if name == 'rsyslog':
+                text = text.replace(field['fields']['Version'], self.version)
+            return subprocess.CompletedProcess(argv, 0, text, '')
+        if argv[:2] == ['dpkg-query', '-S']:
+            if argv[2] in self.owners:
+                return subprocess.CompletedProcess(argv, 0, self.owners[argv[2]], '')
+            rows = {spelling: item for row in self.q['integrity'].values() for spelling, item in row['dpkg_query_S'].items()}
+            item = rows[argv[2]]
+            return subprocess.CompletedProcess(argv, item['rc'], item['stdout'], item['stderr'])
+        if argv[:2] == ['dpkg-divert', '--truename']:
+            return subprocess.CompletedProcess(argv, 0, self.truename.get(argv[2], self.q['integrity'][argv[2]]['divert_truename']) + '\n', '')
+        if argv[:2] == ['dpkg', '--verify']:
+            return subprocess.CompletedProcess(argv, 0, self.verify, '')
         return None
 
     def maps(self, imfile=False, inode=None):

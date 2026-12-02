@@ -5,6 +5,7 @@ The filesystem controls substitute only root UID for private user-owned files.
 Native stock systemd execution and enforcement remain target requirements.
 """
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import wazuh_rsyslog_captures as captures
 import wazuh_transaction_test as existing
 
 w = existing.w
@@ -24,16 +26,20 @@ def record(path, args=None):
 
 
 class ExecTests(unittest.TestCase):
-    def test_member_pins_match_independently_authenticated_archive_lineage(self):
+    def test_governed_members_and_owning_packages_match_independently_authenticated_archive_lineage(self):
+        # The members the stock prestart reads or runs, and the package each belongs to, are the ones the
+        # independently authenticated Ubuntu archive receipt lists; the build-specific content hashes the
+        # receipt also carries are no longer the admission gate (package integrity is, see PackageIntegrity).
         receipt=json.loads(Path(__file__).with_name('wazuh_reader_units_ubuntu24.json').read_text())['vendor_provenance']
         members={}
-        for package in receipt['packages'].values():
-            self.assertRegex(package['deb_sha256'],r'^[a-f0-9]{64}$')
-            for member in package['members']:
+        for package,value in receipt['packages'].items():
+            self.assertRegex(value['deb_sha256'],r'^[a-f0-9]{64}$')
+            for member in value['members']:
                 name=member['name'].removeprefix('.')
                 if name=='/sbin/apparmor_parser':name='/usr/sbin/apparmor_parser'
-                members[name]=member['sha256']
-        self.assertEqual(w.ReaderPrestart.PINS,members)
+                members[name]=package
+        self.assertEqual(w.ReaderPrestart.GOVERNED,members)
+        self.assertFalse(hasattr(w.ReaderPrestart,'PINS'),'no exact-build hash table remains')
 
     def test_actual_stock_declarations_and_runtime_only_changes(self):
         for unit in FIXTURE.values():
@@ -74,6 +80,7 @@ class ExecTests(unittest.TestCase):
             if str(path)=='/etc/os-release':return 'ID=ubuntu\nVERSION_ID="24.04"\n'
             return original(path,*args,**kwargs)
         with mock.patch.object(Path,'read_text',read), mock.patch.object(w.ReaderPrestart,'inspect',return_value={'qualified-native-leaf':True}) as hook, mock.patch.object(w.os,'stat',wraps=os.stat):
+            self.inspected=hook
             # Root ownership of unit fragment is a native leaf here; real
             # immutable content/path admission is exercised below separately.
             original_stat=Path.stat
@@ -88,6 +95,9 @@ class ExecTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             proof,calls=self.admit(root)
             self.assertEqual(calls,1);self.assertEqual(proof['schema'],2)
+            # Admission (the default) demands package integrity of the prestart members; only a mid-transaction
+            # re-read (Reader.pause) and the boundary skip it.
+            self.assertIs(self.inspected.call_args.kwargs.get('qualify'),True)
             proof,calls=self.admit(root,lambda values:values['rsyslog.service'].update(ExecStartPre=''))
             self.assertEqual(calls,0);self.assertIsNone(proof['prestart'])
 
@@ -184,7 +194,7 @@ class StaticFilesystemTests(unittest.TestCase):
         # the production inspector walks, hashes, projects and compares real files.
         for attr,value in (('CONFIG',config),('FEATURES',features),('CACHE',cache)):
             self.enterContext(mock.patch.object(w.ReaderPrestart,attr,value))
-        self.enterContext(mock.patch.object(w.ReaderPrestart,'PINS',{str(config/'parser.conf'):w.digest(config/'parser.conf')}))
+        self.enterContext(mock.patch.object(w.ReaderPrestart,'GOVERNED',{str(config/'parser.conf'):'apparmor'}))
         self.enterContext(mock.patch.object(w.ReaderPrestart,'aliases',return_value={'native-alias-leaf':'fixed'}))
         self.enterContext(mock.patch.object(w.ReaderPrestart,'environment',return_value={'LANG':'C','PATH':'native-path-leaf'}))
         self.enterContext(mock.patch.object(w.ReaderPrestart,'tools',return_value={'native-tools-leaf':'fixed'}))
@@ -207,6 +217,62 @@ class StaticFilesystemTests(unittest.TestCase):
         (self.policy/'nested/base').write_text('changed included input')
         with self.assertRaisesRegex(w.Refused,'input authority changed'):units.boundary(proof)
 
+    def integrity(self,hook,member):
+        """A private dpkg database for the one governed member, answered with the captured stock rows of
+        /etc/apparmor/parser.conf (real dpkg answers; only the path asked about is the private one)."""
+        q=captures.qualification(captures.UBUNTU[1]);stock=q['integrity']['/etc/apparmor/parser.conf']
+        info=self.root/'dpkg-info';info.mkdir()
+        self.enterContext(mock.patch.object(w.PackageIntegrity,'INFO',info))
+        native,commands=hook.r,[]
+        def listing():
+            (info/'apparmor.md5sums').write_text(hashlib.md5(Path(member).read_bytes(),usedforsecurity=False).hexdigest()+'  '+str(member).lstrip('/')+'\n')
+        class Dpkg:
+            def run(_,argv,**kwargs):
+                if argv[0] in ('dpkg','dpkg-query','dpkg-divert'):
+                    commands.append(argv)
+                    if argv[:2]==['dpkg-query','-W'] and '${Conffiles}' in argv[2]:return subprocess.CompletedProcess(argv,0,'','')
+                    if argv[:2]==['dpkg-query','-W']:return subprocess.CompletedProcess(argv,0,q['packages']['apparmor']['raw'],'')
+                    if argv[:2]==['dpkg-query','-S']:
+                        row=stock['dpkg_query_S']['/etc/apparmor/parser.conf']
+                        return subprocess.CompletedProcess(argv,row['rc'],row['stdout'],row['stderr'])
+                    if argv[:2]==['dpkg-divert','--truename']:return subprocess.CompletedProcess(argv,0,argv[2]+'\n','')
+                    return subprocess.CompletedProcess(argv,0,'','')  # dpkg --verify: clean
+                return native.run(argv,**kwargs)
+        hook.r=Dpkg()
+        listing()
+        return listing,commands
+
+    def test_admission_demands_package_integrity_and_a_boundary_notices_a_changed_member_without_it(self):
+        # The members are no longer pinned to one build's hash: at admission each must be what its package
+        # shipped (PackageIntegrity), so a security update is admitted; a boundary compares the recorded
+        # node of the member (digest included), so an update during the transaction is still refused.
+        hook,service,protected,payload=self.inspection()
+        member=Path(next(iter(hook.GOVERNED)))
+        listing,commands=self.integrity(hook,member)
+        admitted=hook.inspect(service,protected,qualify=True)
+        self.assertTrue(any(command[0]=='dpkg' for command in commands),'admission asks the package database')
+        units=w.ReaderUnits(hook.r);units.show=lambda _:service
+        proof={'schema':2,'boot':w.AuditRuntime.boot(),'units':{units.SERVICE:units.control(service)},'fragments':{},'prestart':admitted}
+        commands.clear()
+        units.boundary(proof)
+        self.assertEqual(commands,[],'a boundary never asks the package database')
+        # Trigger 1: a member edited in place is no longer the package's file: refused at admission, by the
+        # package checksum; a boundary refuses it for the changed node.
+        member.write_bytes(member.read_bytes()+b'# locally edited\n')
+        with self.assertRaisesRegex(w.Refused,'does not match its package checksum'):
+            hook.inspect(service,protected,qualify=True)
+        with self.assertRaisesRegex(w.Refused,'input authority changed'):units.boundary(proof)
+        # Trigger 2 (the case that was refused for every update): a package update replaces the member and its
+        # checksum list together. The new build is admitted; a transaction already running on the old one is not.
+        listing()
+        updated=hook.inspect(service,protected,qualify=True)
+        self.assertNotEqual(updated,admitted)
+        with self.assertRaisesRegex(w.Refused,'input authority changed'):units.boundary(proof)
+        units.boundary(dict(proof,prestart=updated))
+        # A member whose checksum list is gone cannot be judged and is refused, not skipped.
+        (self.root/'dpkg-info'/'apparmor.md5sums').unlink()
+        with self.assertRaisesRegex(w.Refused,'no package checksum'):hook.inspect(service,protected,qualify=True)
+
     def test_cache_redirect_into_protected_data_and_output_alias_refuse(self):
         hook,service,protected,payload=self.inspection()
         with self.assertRaisesRegex(w.Refused,'overlap protected'):
@@ -218,7 +284,7 @@ class StaticFilesystemTests(unittest.TestCase):
         with mock.patch.dict(existing.MOUNT_NAMESPACE,{'text':'1 0 8:1 / / ro - ext4 /dev/synthetic ro\n'}):
             with self.assertRaisesRegex(w.Refused,'cache output filesystem is read-only'):
                 hook.inspect(service,protected)
-        config=next(iter(hook.PINS));Path(config).chmod(0o600)
+        config=next(iter(hook.GOVERNED));Path(config).chmod(0o600)
         with self.assertRaisesRegex(w.Refused,'authenticated Ubuntu member'):hook.inspect(service,protected)
         Path(config).chmod(0o644)
         payload.unlink();payload.symlink_to(self.policy/'nested/base')
@@ -237,10 +303,12 @@ class StaticFilesystemTests(unittest.TestCase):
         (source/'alerts/alerts.json').write_bytes(b'complete record\n')
         before={'schema':2,'units':{},'fragments':{},'boot':'same','process':{'pid':1},'prestart':{'policy':'old'}}
         changed=copy.deepcopy(before);changed['prestart']['policy']='new'
+        asked={}
         class NativeUnits:
             def show(self,name):return {'ActiveState':'active','MainPID':'1','Job':''}
             def process(self,pid):return {'pid':1}
-            def admit(self,**kwargs):return changed
+            def admit(self,**kwargs):
+                asked.update(kwargs);return changed
         reader=object.__new__(w.Reader);reader.units=NativeUnits()
         reader.use=lambda item:item['reader'];reader.boundary=lambda item:None
         reader.source_users=lambda *args,**kwargs:None  # native FD leaf
@@ -252,6 +320,9 @@ class StaticFilesystemTests(unittest.TestCase):
             'units':before,'source':str(source),'phase':'exposure-intent'}}
         with self.assertRaisesRegex(w.Refused,'differs from the admitted native policy'):
             reader.pause(item)
+        # A pause re-reads the static closure to compare it with the admitted one; it does not ask dpkg again
+        # (integrity was judged at admission, and a changed member is refused by the comparison itself).
+        self.assertIs(asked.get('qualify'),False)
 
 
 

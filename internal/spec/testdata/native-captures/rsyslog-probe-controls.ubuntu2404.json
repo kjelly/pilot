@@ -1,0 +1,352 @@
+{
+ "adiscon_pin_unavailable": "NOTE: rsyslog 8.2608.0-0adiscon1noble2 (fixture pin) was removed from the Adiscon PPA on 2026-10-22; pool URL and librarian URL return 404. Installing the current Adiscon stable 8.2610.0-0adiscon1noble1 instead.\n",
+ "kind": "rsyslog-probe-controls",
+ "negative_control_oracle": {
+  "probe": {
+   "apparmor_denials_since_start": [
+    "Dec 02 02:12:20.733356 probe-host kernel: audit: type=1400 audit(1796177540.731:169): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/\" pid=4771 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+    "Dec 02 02:12:20.733409 probe-host kernel: audit: type=1400 audit(1796177540.731:170): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/\" pid=4771 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+    "Dec 02 02:12:20.733420 probe-host kernel: audit: type=1400 audit(1796177540.731:171): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/spool/\" pid=4771 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+    "Dec 02 02:12:27.845291 probe-host kernel: audit: type=1400 audit(1796177547.843:172): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/\" pid=4783 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+    "Dec 02 02:12:27.845321 probe-host kernel: audit: type=1400 audit(1796177547.843:173): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/\" pid=4783 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+    "Dec 02 02:12:27.845335 probe-host kernel: audit: type=1400 audit(1796177547.843:174): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/spool/\" pid=4783 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0"
+   ],
+   "config_check": {
+    "rc": 0,
+    "stderr": "rsyslogd: version 8.2312.0, config validation run (level 1), master config /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf\nrsyslogd: End of config validation run. Bye.\n"
+   },
+   "cursor_after_eof": [
+    {
+     "coordinator_json_ok": true,
+     "eof_by_coordinator_rule": true,
+     "generic_keys": [
+      "curr_offs",
+      "filename",
+      "prev_was_nl",
+      "strt_offs"
+     ],
+     "name": "imfile-state:262253:2ae8a29187bbab57",
+     "row": {
+      "gid": 102,
+      "mode": "0o600",
+      "name": "imfile-state:262253:2ae8a29187bbab57",
+      "size": 149,
+      "type": "file",
+      "uid": 102
+     },
+     "sha256": "a1a4f495e5706f9624708b01e895b8611ac9d33bc47ca064bcb338cf11000e21",
+     "source_size": 3360,
+     "text": "{ \"filename\": \"\\/var\\/spool\\/rsyslog\\/pilot-wazuh-probe-fac01afb\\/src\\/alerts\\/alerts.json\", \"prev_was_nl\": 0, \"curr_offs\": 3360, \"strt_offs\": 3360 }"
+    }
+   ],
+   "cursor_after_first_sigterm": [
+    {
+     "coordinator_json_ok": true,
+     "eof_by_coordinator_rule": true,
+     "generic_keys": [
+      "curr_offs",
+      "filename",
+      "prev_was_nl",
+      "strt_offs"
+     ],
+     "name": "imfile-state:262253:2ae8a29187bbab57",
+     "row": {
+      "gid": 102,
+      "mode": "0o600",
+      "name": "imfile-state:262253:2ae8a29187bbab57",
+      "size": 149,
+      "type": "file",
+      "uid": 102
+     },
+     "sha256": "a1a4f495e5706f9624708b01e895b8611ac9d33bc47ca064bcb338cf11000e21",
+     "source_size": 3360,
+     "text": "{ \"filename\": \"\\/var\\/spool\\/rsyslog\\/pilot-wazuh-probe-fac01afb\\/src\\/alerts\\/alerts.json\", \"prev_was_nl\": 0, \"curr_offs\": 3360, \"strt_offs\": 3360 }"
+    }
+   ],
+   "cursor_name_equals_coordinator_imfile_id": true,
+   "cursor_reached_eof": true,
+   "determinism": {
+    "runs": 1
+   },
+   "first_start": {
+    "attr_current": "rsyslogd (enforce)",
+    "exe": "/usr/sbin/rsyslogd",
+    "mainpid": "4771",
+    "maps_imfile": [
+     "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so fd:01 6446"
+    ],
+    "maps_rsyslog_so": [
+     "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+     "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+     "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+     "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so"
+    ],
+    "status_uids": [
+     "Uid:\t102\t102\t102\t102",
+     "Gid:\t102\t102\t102\t102"
+    ],
+    "unit": "pilot-wazuh-probe-fac01afb-1"
+   },
+   "first_stop": {
+    "journal_head": [
+     "Dec 02 02:12:20.712725 probe-host systemd[1]: Started pilot-wazuh-probe-fac01afb-1.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE.",
+     "Dec 02 02:12:20.732240 probe-host rsyslogd[4771]: rsyslogd's groupid changed to 102",
+     "Dec 02 02:12:20.732249 probe-host rsyslogd[4771]: rsyslogd's userid changed to 102",
+     "Dec 02 02:12:20.732252 probe-host rsyslogd[4771]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"4771\" x-info=\"https://www.rsyslog.com\"] start",
+     "Dec 02 02:12:20.734248 probe-host rsyslogd[4771]: rsyslogd: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:20.734406 probe-host rsyslogd[4771]: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:20.734538 probe-host rsyslogd[4771]: rsyslogd: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:20.734414 probe-host rsyslogd[4771]: action 'wazuh_alerts' suspended (module 'builtin:omfwd'), retry 0. There should be messages before this one giving the reason for suspension. [v8.2312.0 try https://www.rsyslog.com/e/2007 ]",
+     "Dec 02 02:12:20.734452 probe-host rsyslogd[4771]: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:21.735821 probe-host rsyslogd[4771]: rsyslogd: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:21.736296 probe-host rsyslogd[4771]: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:22.737343 probe-host rsyslogd[4771]: rsyslogd: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:22.737779 probe-host rsyslogd[4771]: cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:23.734484 probe-host systemd[1]: Stopping pilot-wazuh-probe-fac01afb-1.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE..."
+    ],
+    "journal_kinds": {
+     "internal:-2007": 48,
+     "internal:-2027": 51,
+     "internal:-2041": 2,
+     "internal:-3000": 1,
+     "rsyslogdN: [origin software=\"rsyslogd\" swVersion=\"N.N.N\" x-pid=\"N\" x-i": 2,
+     "rsyslogdN: action 'wazuh_alerts' suspended (module 'builtin:omfwd'), r": 1,
+     "rsyslogdN: cannot connect to N.N.N.N:N: Connection refused [vN.N.N try": 4,
+     "rsyslogdN: rsyslogd's groupid changed to N": 1,
+     "rsyslogdN: rsyslogd's userid changed to N": 1,
+     "rsyslogdN: rsyslogd: cannot connect to N.N.N.N:N: Connection refused [": 4,
+     "systemdN: Started pilot-wazuh-probe-facNafb-N.service - /usr/sbin/rsys": 1,
+     "systemdN: Stopping pilot-wazuh-probe-facNafb-N.service - /usr/sbin/rsy": 1
+    },
+    "journal_lines": 119,
+    "journal_tail": [
+     "Dec 02 02:12:24.756471 probe-host rsyslogd[4771]: rsyslog internal message (4,-2007): action 'wazuh_alerts' suspended (module 'builtin:omfwd'), retry 0. There should be messages before this one giving the reason for suspension. [v8.2312.0 try https://www.rsyslog.com/e/2007 ]",
+     "Dec 02 02:12:24.756590 probe-host rsyslogd[4771]: rsyslog internal message (3,-2027): cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:24.756628 probe-host rsyslogd[4771]: rsyslog internal message (4,-2007): action 'wazuh_alerts' suspended (module 'builtin:omfwd'), retry 0. There should be messages before this one giving the reason for suspension. [v8.2312.0 try https://www.rsyslog.com/e/2007 ]",
+     "Dec 02 02:12:24.756743 probe-host rsyslogd[4771]: rsyslog internal message (3,-2027): cannot connect to 127.0.0.1:44509: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+     "Dec 02 02:12:24.807686 probe-host systemd[1]: pilot-wazuh-probe-fac01afb-1.service: Deactivated successfully.",
+     "Dec 02 02:12:24.807811 probe-host systemd[1]: Stopped pilot-wazuh-probe-fac01afb-1.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE."
+    ],
+    "stop_seconds": 1.079
+   },
+   "maps_rsyslog_so_after_connect": [
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so"
+   ],
+   "method": {
+    "conf": "# Private behavior probe. Mirrors the production Wazuh reader (tcp transport, auto queue engine).\n$FileOwner syslog\n$FileGroup adm\n$FileCreateMode 0640\n$DirCreateMode 0755\n$Umask 0022\n$PrivDropToUser syslog\n$PrivDropToGroup syslog\n$WorkDirectory /var/spool/rsyslog/pilot-wazuh-probe-fac01afb\nmodule(load=\"imfile\" statefile.directory=\"/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/state\")\nruleset(name=\"pilotWazuhForward\") {\n  action(name=\"wazuh_alerts\" type=\"omfwd\"\n    target=\"127.0.0.1\" port=\"44509\"\n    template=\"RSYSLOG_SyslogProtocol23Format\"\n    protocol=\"tcp\" ResendLastMSGOnReconnect=\"on\"\n    action.resumeRetryCount=\"-1\" action.resumeInterval=\"1\" action.resumeIntervalMax=\"10\"\n    queue.type=\"LinkedList\" queue.filename=\"wazuh_alerts\"\n    queue.spoolDirectory=\"/var/spool/rsyslog/pilot-wazuh-probe-fac01afb\"\n    queue.size=\"10000\" queue.highWatermark=\"8000\" queue.lowWatermark=\"2000\"\n    queue.maxDiskSpace=\"256m\" queue.maxFileSize=\"1m\"\n    queue.saveOnShutdown=\"off\" queue.discardSeverity=\"8\")\n  stop\n}\ninput(type=\"imfile\" File=\"/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts/alerts.json\"\n  Tag=\"pilot-wazuh-alert:\" Facility=\"local5\" Severity=\"info\"\n  PersistStateInterval=\"1\" freshStartTail=\"off\" reopenOnTruncate=\"on\"\n  addMetadata=\"off\" ruleset=\"pilotWazuhForward\")\n",
+    "cursor_name_expected_from_coordinator_imfile_id": "imfile-state:<inode>:2ae8a29187bbab57",
+    "description": "Private rsyslogd (`/usr/sbin/rsyslogd -n -f <conf> -iNONE`) as a transient systemd unit (`systemd-run --collect -p Type=simple -p RuntimeMaxSec=300 -p KillMode=control-group -p SendSIGKILL=yes -p TimeoutStopSec=30 -p LogRateLimitIntervalSec=5 -p LogRateLimitBurst=40`), everything under one directory in /var/spool/rsyslog; imfile + omfwd tcp with the production reader attributes (playbooks/apply/tasks/wazuh-alert-forward.yml, transport tcp, engine auto); six nonce lines of 560 bytes written to the watched file; wait for the imfile cursor to reach EOF; stop the unit (SIGTERM) with the receiver port closed; inspect the queue; start a listener on the port; start the unit again; count nonces; stop; remove everything.",
+    "difference_from_the_normal_probe": "queue.saveOnShutdown=\"off\" in the action; everything else identical (same 8.2312.0-3ubuntu9.2 build on the same VM)",
+    "line_bytes": 560,
+    "nonce_lines": 6,
+    "source_size": 3360
+   },
+   "open_files_first_run": [
+    "/dev/null",
+    "/dev/urandom",
+    "/var/spool/rsyslog",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts/alerts.json",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts/alerts.json",
+    "anon_inode:inotify",
+    "socket:[121181]",
+    "socket:[121181]",
+    "socket:[121193]"
+   ],
+   "open_files_second_run_after_drain": [
+    "/dev/null",
+    "/dev/urandom",
+    "/var/spool/rsyslog",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts/alerts.json",
+    "/var/spool/rsyslog/pilot-wazuh-probe-fac01afb/src/alerts/alerts.json",
+    "anon_inode:inotify",
+    "socket:[121245]",
+    "socket:[121245]",
+    "socket:[121261]"
+   ],
+   "port_closed_before_first_start": true,
+   "queue_after_first_sigterm": {},
+   "queue_files_while_running_first_run": [],
+   "replay": {
+    "cursor_after_drain": [
+     {
+      "coordinator_json_ok": true,
+      "eof_by_coordinator_rule": true,
+      "generic_keys": [
+       "curr_offs",
+       "filename",
+       "prev_was_nl",
+       "strt_offs"
+      ],
+      "name": "imfile-state:262253:2ae8a29187bbab57",
+      "row": {
+       "gid": 102,
+       "mode": "0o600",
+       "name": "imfile-state:262253:2ae8a29187bbab57",
+       "size": 149,
+       "type": "file",
+       "uid": 102
+      },
+      "sha256": "a1a4f495e5706f9624708b01e895b8611ac9d33bc47ca064bcb338cf11000e21",
+      "source_size": 3360,
+      "text": "{ \"filename\": \"\\/var\\/spool\\/rsyslog\\/pilot-wazuh-probe-fac01afb\\/src\\/alerts\\/alerts.json\", \"prev_was_nl\": 0, \"curr_offs\": 3360, \"strt_offs\": 3360 }"
+     }
+    ],
+    "cursor_unchanged_across_restart": true,
+    "nonces": 6,
+    "queue_after_second_sigterm": {},
+    "queue_while_running_after_restart": {},
+    "received_counts_per_nonce": [
+     0
+    ],
+    "received_first_line": "",
+    "received_total_lines": 0
+   },
+   "second_start": {
+    "attr_current": "rsyslogd (enforce)",
+    "exe": "/usr/sbin/rsyslogd",
+    "mainpid": "4783",
+    "maps_imfile": [
+     "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so fd:01 6446"
+    ],
+    "maps_rsyslog_so": [
+     "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+     "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+     "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+     "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so"
+    ],
+    "status_uids": [
+     "Uid:\t102\t102\t102\t102",
+     "Gid:\t102\t102\t102\t102"
+    ],
+    "unit": "pilot-wazuh-probe-fac01afb-2"
+   },
+   "second_stop": {
+    "journal_head": [
+     "Dec 02 02:12:27.840696 probe-host systemd[1]: Started pilot-wazuh-probe-fac01afb-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE.",
+     "Dec 02 02:12:27.844563 probe-host rsyslogd[4783]: rsyslogd's groupid changed to 102",
+     "Dec 02 02:12:27.844885 probe-host rsyslogd[4783]: rsyslogd's userid changed to 102",
+     "Dec 02 02:12:27.844997 probe-host rsyslogd[4783]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"4783\" x-info=\"https://www.rsyslog.com\"] start",
+     "Dec 02 02:14:04.949139 probe-host systemd[1]: Stopping pilot-wazuh-probe-fac01afb-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE...",
+     "Dec 02 02:14:05.950442 probe-host rsyslogd[4783]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"4783\" x-info=\"https://www.rsyslog.com\"] exiting on signal 15.",
+     "Dec 02 02:14:05.952438 probe-host systemd[1]: pilot-wazuh-probe-fac01afb-2.service: Deactivated successfully.",
+     "Dec 02 02:14:05.952914 probe-host systemd[1]: Stopped pilot-wazuh-probe-fac01afb-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE."
+    ],
+    "journal_kinds": {
+     "rsyslogdN: [origin software=\"rsyslogd\" swVersion=\"N.N.N\" x-pid=\"N\" x-i": 2,
+     "rsyslogdN: rsyslogd's groupid changed to N": 1,
+     "rsyslogdN: rsyslogd's userid changed to N": 1,
+     "systemdN: Started pilot-wazuh-probe-facNafb-N.service - /usr/sbin/rsys": 1,
+     "systemdN: Stopped pilot-wazuh-probe-facNafb-N.service - /usr/sbin/rsys": 1,
+     "systemdN: Stopping pilot-wazuh-probe-facNafb-N.service - /usr/sbin/rsy": 1,
+     "systemdN: pilot-wazuh-probe-facNafb-N.service: Deactivated successfull": 1
+    },
+    "journal_lines": 8,
+    "journal_tail": [
+     "Dec 02 02:12:27.844885 probe-host rsyslogd[4783]: rsyslogd's userid changed to 102",
+     "Dec 02 02:12:27.844997 probe-host rsyslogd[4783]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"4783\" x-info=\"https://www.rsyslog.com\"] start",
+     "Dec 02 02:14:04.949139 probe-host systemd[1]: Stopping pilot-wazuh-probe-fac01afb-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE...",
+     "Dec 02 02:14:05.950442 probe-host rsyslogd[4783]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"4783\" x-info=\"https://www.rsyslog.com\"] exiting on signal 15.",
+     "Dec 02 02:14:05.952438 probe-host systemd[1]: pilot-wazuh-probe-fac01afb-2.service: Deactivated successfully.",
+     "Dec 02 02:14:05.952914 probe-host systemd[1]: Stopped pilot-wazuh-probe-fac01afb-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-fac01afb/probe.conf -iNONE."
+    ],
+    "stop_seconds": 1.014
+   },
+   "spool_after_first_sigterm": [
+    {
+     "gid": 0,
+     "mode": "0o644",
+     "name": "probe.conf",
+     "size": 1289,
+     "type": "file",
+     "uid": 0
+    },
+    {
+     "gid": 0,
+     "mode": "0o755",
+     "name": "src",
+     "size": 4096,
+     "type": "dir",
+     "uid": 0
+    },
+    {
+     "gid": 102,
+     "mode": "0o700",
+     "name": "state",
+     "size": 4096,
+     "type": "dir",
+     "uid": 102
+    }
+   ],
+   "spool_while_running_first_run": [
+    {
+     "gid": 0,
+     "mode": "0o644",
+     "name": "probe.conf",
+     "size": 1289,
+     "type": "file",
+     "uid": 0
+    },
+    {
+     "gid": 0,
+     "mode": "0o755",
+     "name": "src",
+     "size": 4096,
+     "type": "dir",
+     "uid": 0
+    },
+    {
+     "gid": 102,
+     "mode": "0o700",
+     "name": "state",
+     "size": 4096,
+     "type": "dir",
+     "uid": 102
+    }
+   ],
+   "teardown": {
+    "probe_dir_exists": false,
+    "processes_matching": "",
+    "spool_entries_after": [],
+    "spool_entries_before": [],
+    "units_after": "",
+    "units_before": ""
+   },
+   "timings_seconds": {
+    "first_stop": 1.079,
+    "note": "the wait loops poll after a fixed 1.0 s settle, so the first and third values have 1.0 s granularity",
+    "restart_to_all_nonces": 91.1,
+    "start_to_cursor_eof": 1.01,
+    "whole_probe": 98.3
+   }
+  },
+  "purpose": "the probe oracle is \"every nonce received exactly once after the restart\"; this run breaks the persistence it relies on (saveOnShutdown off) and shows the oracle fails"
+ },
+ "provenance": {
+  "base_image_sha256": "bfab799e2c50a83f77c607e50290646c07628a67ed73fe90c28658a28b0a5394",
+  "captured_utc": "2026-12-02",
+  "issue": "kjelly/pilot#491 phase 1 (native capture only, AGENTS.md section 5.6)",
+  "sanitized": [
+   "the disposable target host name is replaced by `probe-host`"
+  ],
+  "target": "disposable libvirt/KVM VMs from the golden image (Ubuntu 24.04.4, rsyslog 8.2312.0-3ubuntu9.2 for the first two parts, 8.2312.0-3ubuntu9.2 and Adiscon 8.2610.0-0adiscon1noble1 for the flood counts)"
+ },
+ "schema": 1,
+ "shutdown_flood_internal_log_lines": {
+  "purpose": "journal lines per second while the receiver refuses connections and the unit is stopped (flood on SIGTERM is a property of the 8.2312 build; it is why the probe unit carries LogRateLimitIntervalSec/LogRateLimitBurst)",
+  "rsyslog_8_2312_0_3ubuntu9_2": "total journal lines: 21760\nlines per wall-clock second (cannot connect / suspended):\n      5 02:10:57\n      2 02:10:58\n      2 02:10:59\n      2 02:11:00\n      2 02:11:01\n      2 02:11:02\n      2 02:11:03\n      2 02:11:04\n   5891 02:11:05\n  15836 02:11:06\n",
+  "rsyslog_8_2610_0_0adiscon1noble1": "total journal lines: 36\nlines per wall-clock second (cannot connect / suspended):\n      5 02:11:07\n      2 02:11:08\n      2 02:11:09\n      2 02:11:10\n      2 02:11:11\n      2 02:11:12\n      2 02:11:13\n      2 02:11:14\n      1 02:11:15\n"
+ },
+ "watchdog_when_the_controller_is_killed": {
+  "purpose": "a transient unit with RuntimeMaxSec=4 survives the SIGKILL of the process that started it, is stopped by systemd after the runtime limit, and leaves only its spool directory",
+  "raw_text": "controller pid 4321; unit state while controller alive:\nRuntimeMaxUSec=4s\nMainPID=4324\nActiveState=active\nSubState=running\ncontroller killed -9\nt+~1s after kill: \nbash: line 27:  4321 Killed                  ( systemd-run --unit pilot-wazuh-probe-wdtest --collect --quiet -p Type=simple -p RuntimeMaxSec=4 -p KillMode=control-group -p SendSIGKILL=yes -p TimeoutStopSec=5 -p LogRateLimitIntervalSec=5 -p LogRateLimitBurst=40 /usr/sbin/rsyslogd -n -f $D/probe.conf -iNONE; sleep 300 )\nActiveState=active\nSubState=running\nt+~6s after kill: unit/process state:\n(list-units rc=0)\nno rsyslogd process\njournal:\nDec 02 02:08:09.538520 probe-host systemd[1]: Started pilot-wazuh-probe-wdtest.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-wdtest/probe.conf -iNONE.\nDec 02 02:08:13.586157 probe-host rsyslogd[4324]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"4324\" x-info=\"https://www.rsyslog.com\"] exiting on signal 15.\nDec 02 02:08:13.596615 probe-host rsyslogd[4324]: rsyslog internal message (6,-2041): wazuh_alerts queue: regular queue shutdown timed out on primary queue (this is OK, timeout was 10) [v8.2312.0 try ht\nDec 02 02:08:14.596753 probe-host rsyslogd[4324]: rsyslog internal message (4,-3000): wazuh_alerts queue: need to do cooperative cancellation - some data may be lost, increase timeout? [v8.2312.0]\nDec 02 02:08:14.658423 probe-host systemd[1]: pilot-wazuh-probe-wdtest.service: Failed with result 'timeout'.\nleftovers on disk:\ntotal 28\ndrwx------ 4 syslog syslog 4096 Dec  2 02:08 .\ndrwx------ 3 syslog adm    4096 Dec  2 02:08 ..\n-rw-r--r-- 1 root   root    802 Dec  2 02:08 probe.conf\ndrwxr-xr-x 3 root   root   4096 Dec  2 02:08 src\ndrwx------ 2 syslog syslog 4096 Dec  2 02:08 state\n-rw------- 1 syslog syslog  543 Dec  2 02:08 wazuh_alerts.00000001\n-rw------- 1 syslog syslog  563 Dec  2 02:08 wazuh_alerts.qi\n/var/spool/rsyslog/pilot-wazuh-probe-wdtest/state/imfile-state:262244\n/var/spool/rsyslog/pilot-wazuh-probe-wdtest/wazuh_alerts.00000001\n/var/spool/rsyslog/pilot-wazuh-probe-wdtest/wazuh_alerts.qi\n"
+ }
+}

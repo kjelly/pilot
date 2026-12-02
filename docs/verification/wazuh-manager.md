@@ -1,6 +1,6 @@
 # Verification Spec — wazuh-manager（Wazuh 中央伺服器：FIM/who-data 告警引擎 + CVE 弱點掃描 + 選填轉送 SIEM，Docker 部署）
 
-> 版本：v2.1（Issue #211、Issue #244 A 與 B）
+> 版本：v2.2（Issue #211、Issue #244 A 與 B、Issue #491）
 > 對齊規範：pilot 通用 config-only 服務規範；為 `wazuh-fim.md`（agent 端 FIM +
 > auditd who-data）提供中央分析/告警引擎，轉送目標為 `docs/verification/log-server.md`
 > （rsyslog 中央接收端）。三份 spec 搭配構成一組 Shape 3（agent → manager →
@@ -210,6 +210,40 @@ agents 作版本上界檢查，未知版本仍拒絕。須資格化實際選定�
 profile。欲改目的地／TLS／profile 的 mixed request 必須拒絕，先以 current profile 作版本
 交易，再另以新版 ordinary apply 收斂，不能靜默忽略或混入設定變更。
 
+**rsyslog build 的資格化（Issue #491）**：保留的 cursor／queue 由 native rsyslog 日後重播，所以決定「這個 build
+能不能重播」的是**系列、套件完整性與行為**，不是某一個 build 的 SHA-256 或完整版本字串。舊的精確 hash 表
+（`READER_ENGINES`、`ReaderPrestart.PINS`）已移除；Ubuntu 的安全更新（`8.2312.0-3ubuntu9.2` →
+`3ubuntu9.5` 這類）不再使資格化失敗，也不再需要先擷取新 build 的 hash。只有下列條件全部成立才算已資格化；
+admission 時任何一項不成立，一律在停機或 mutation 之前以固定字面值的 typed `Refused` 拒絕（交易途中的變化見最後一項）：
+
+- **系列與平台**：套件 `rsyslog` 的版本符合 Ubuntu `8.2312.0-3ubuntu<N>`（可帶 `.<M>` 的 SRU 後綴）、
+  架構 amd64、`rsyslogd -v` 的 banner 為 8.2312.0；queue 引擎為 classic linked-list、transport 為 tcp，
+  仍拒絕 `queue.diskqueuetype`。不是「任何 rsyslog」：新系列（例如 Adiscon 8.2610，cursor schema 與 queue 檔案都已改變）
+  必須先以同一個 probe 對該系列取得真實擷取並修改合格範圍，不能放寬這個 pattern。
+- **套件完整性**：被治理的檔案（rsyslogd、`imfile.so`、`lmnet.so`、`lmnetstrms.so`、`lmtcpclt.so`、`lmnsd_ptcp.so`；
+  reader prestart 的 `rsyslog.service`、`reload-apparmor-profile`、`dash`、`aa-status`、`apparmor_parser`、
+  `parser.conf`）必須就是其 Ubuntu 套件出貨的檔案：套件狀態為 installed（或 hold）、`dpkg-query -S` 證明由該套件擁有
+  且沒有被其他套件 divert、檔案為 root 擁有的一般檔案、不可被他人寫入、只有單一 hard link、內容 md5 與套件的
+  `md5sums`／Conffiles 相符，且 `dpkg --verify` 沒有回報這些檔案。一個沒有 checksum 清單的套件無法判斷，會被拒絕而不是被略過。
+- **行為 probe**：admission 啟動一個私有的 rsyslogd（transient systemd unit，自己的設定與 spool 目錄，只載入
+  production 的 imfile input 與 tcp omfwd action、相同的 queue 屬性），讀六行 nonce 後以 SIGTERM 停止，再啟動並開 listener，
+  要求：cursor 是 coordinator 讀得懂的 native 格式且到達 EOF、queue 為 classic 檔案家族、每個 nonce 在重啟後**恰好**送達
+  一次、重啟前後 cursor 不變、重播後 queue 為空、只載入經套件檢查的模組、AppArmor profile 為 enforce、
+  unit 與目錄皆已清除。probe 不碰 production reader 的 process、spool 與 port；unit 帶 `RuntimeMaxSec`，
+  coordinator 被中斷時不會留下執行中的 rsyslogd，下一次 probe 在 coordinator lock 內清掉殘留。
+- **何時資格化**：只有「已停用且保留 cursor／queue」與「已啟用」的 reader 有 identity 需要資格化；從未設定與
+  已停用且沒有保留資料者維持不資格化，一般 enable／migration 路徑不變。preview／check 只做靜態檢查（系列與套件完整性），
+  不啟動 probe（check 不改變任何東西，也不起 daemon）；probe 只在真正非 preview 的 admission 執行一次，並且在來源 process
+  closure 檢查之後。
+- **交易內**：admission 記錄 build identity（schema 2：系列、套件版本、`rsyslogd`、`imfile.so` 與各模組的 SHA-256）；
+  之後每個 boundary 與兩個 recovery 入口只重算這份便宜的 identity 並與記錄比對，不重跑 `dpkg --verify` 與 probe。交易途中
+  build 改變（例如 unattended-upgrades 安裝了安全更新）在 boundary fail closed，不自動重新資格化；還原 admission 時的
+  build 後可續行 recovery（runbook 要求版本交易期間 hold rsyslog、apparmor、dash 並暫停 unattended-upgrades）。
+  先前版本寫下的 v1 journal（精確 package／imfile／engine digest）仍以那些欄位比對，不放寬。
+
+已知限制：套件資料庫看不到「檔案與其 md5sums 清單被一起改掉」的情況（`dpkg --verify` 也看不到）；靜態判斷不能證明它，
+行為 probe 只限縮這個風險，不能保證。目標主機上真實 rsyslogd 通過 probe 與真實 SRU 交易仍須 target evidence。
+
 原先已有 manager／agent skew 的故障回復可恢復精確舊資料、images、設定與 native availability，
 但不能宣稱 fleet 健康。相同已觀察到的原始 skew 須持久標記
 `restored_preexisting_incompatible_baseline`、`overall_success=false`、`c12_pass=false`；
@@ -236,8 +270,8 @@ final／retire／recovery／rollback）與明示 recovery 使用同一個判斷�
   rsyslog 啟動時間不構成拒絕：在沒有先前 Wazuh reader 設定的主機上，保持 forwarding 關閉的一般 apply 不重啟 rsyslog（啟用轉為停用的轉換則會重啟）。imfile 已映射
   （例如操作者自己的 imfile input）時，仍須證明 include／profile 已載入，並以 FD 排除證明 owned input
   已卸載。
-- retained engine 資格化（精確的 `rsyslogd`、套件與 `imfile.so` 的 on-disk identity，它們決定日後
-  重播保留的 cursor／queue 的軟體）在資格化執行的地方一律比對 on-disk identity：已啟用的 reader 一律執行；
+- retained engine 資格化（`rsyslogd`、套件與 `imfile.so` 等模組的系列、套件完整性與 on-disk identity，它們決定日後
+  重播保留的 cursor／queue 的軟體；不是精確 build hash，見上）在資格化執行的地方一律比對 on-disk identity：已啟用的 reader 一律執行；
   已停用的 reader 只在有保留的 cursor 或 queue 時執行；從未設定不執行資格化。live process 映射的
   `imfile.so` 與 on-disk identity 一致，只對已啟用且正在執行的 reader 另行要求。停用 reader 的 live process
   沒有映射 imfile 是正常狀態，不是 identity 漂移。
@@ -282,7 +316,7 @@ container 才能放掉 FD。這只忽略該 FD，不授權它：非 orphan 的 c
 group／mount／flags 檢查，其餘路徑（含 reader 自己的 FD）不變。不能用去掉 suffix、特定 FD
 編號或 512 offset 豁免。watch 證明不是 drain 證明。
 
-資格化精確 native build 與完整 canonical single-line input/module attrs；額外 multiline、
+資格化 native build（系列、套件完整性與行為 probe，不是精確 build hash）與完整 canonical single-line input/module attrs；額外 multiline、
 regex、trim、rate、delay 等 record-processing 選項不得繼承此證明。先停止三個 producer
 並排除外部存取，凍結 current 與所有相關 retained inode groups 的 identity、封閉 aliases、
 長度、時間及完整紀錄邊界。cursor basename 須以 inode 與精確 native
@@ -299,7 +333,7 @@ O_TRUNC 原地更新，live 空白／部分 JSON 或變動可有界重讀，不�
 持久記錄原 invocation 的 stop intent，再驗真正 StopProof：Result、ExecMainCode／Status、
 確切 exit、cgroup／FD／job 與 activation socket 均符合；timeout、forced kill 或 survivor 不算
 save。停止後必須重驗同一凍結 source 及最終 native cursor，再 fsync/seal 完整 CURRENT
-cursor 與 queue，持久發布綁定 owner/cycle/data epoch、build/profile、StopProof、source、
+cursor 與 queue，持久發布綁定 owner/cycle/data epoch、build（admission 記錄的 engine identity）／profile、StopProof、source、
 cursor 與 queue checkpoint 的 handoff certificate，之後才可 queue-sealed／成功返回 pause。
 舊 drain boolean、pre-stop sample 或 stopped-but-uncertified 狀態均不授予 capture、restore、
 remove 或 cursor retire/reset；資料回復開始前另持久記錄由該 certificate 派生的 restore intent。
@@ -346,7 +380,7 @@ candidate-bound 故障驗收須在 backup 完成且 target runtime 真正運作�
 sealed queue evidence，且 hashes 對應 restore 前後的 live queue。receiver 在 checkpoint／
 restore 時不可接收；恢復 transport 後，target nonce 必須先抵達實際 receiver，再產生並驗證
 另一個 fresh old-runtime nonce，同驗 C11/C12、舊資料／設定／identity、安全 metadata 與 replay counts。
-每次 delivery challenge 獨立且不可重用；資格化所選 TCP/RELP 與 native engine，不悄改選擇。
+每次 delivery challenge 獨立且不可重用；資格化所選 TCP/RELP 與 native engine（系列、套件完整性與行為 probe，見上），不悄改選擇。
 本機 C11、isolated engine prototype、停用／從未設定情境都不替代 enabled recovery delivery。
 不新增在任意 operator monitored directory 寫測試資料的 runtime hook；既有 retained-agent
 版本 bound、native package protection、agent audit/enrollment、host owner 與 sealed cold recovery
@@ -481,3 +515,4 @@ manager 與 wazuh-fim 的列；receiver 的 self-forwarding 與 real-alert deliv
 | 2026-11-06 | Issue #244 (A) | 原生實跑後修正：從未連線或 pre-4.14 agent 的 fail closed 帶出 agent ID 並記載 `manage_agents -r` 解除方式；target chain 加入 log receiver 使 C10/C11 適用；dashboard/indexer 各自獨立讀取 release。未放寬任何 Expected。 |
 | 2026-11-09 | Issue #244 (B) | 以已合併的 A（#271）為基底重新整合受控升級（B）：版本契約由 A 負責、B 只加 writer／transaction／reader／preview；未帶 `wazuh_upgrade=true` 的版本變更仍 typed 拒絕；版本標示加上 B。未放寬任何 Expected。 |
 | 2026-11-10 | Issue #244 (B) | 原生實跑發現：從已停用且收斂的 reader 升級在 pause 之後被拒絕而無法回復（要求 live rsyslogd 映射 `imfile.so`，停用狀態本來就沒有），從未設定的全新 manager 在一般 apply 後無法升級（要求 include／profile 不晚於 rsyslog 啟動，而在沒有先前 reader 設定的主機上，保持 forwarding 關閉的一般 apply 不重啟 rsyslog）。釐清「loaded runtime 一致」依 mode 判斷（既有 reader mode 條文的說明，不是新增或收緊的條件）：停用與從未設定以 live rsyslogd 未映射 imfile 作為 owned input 未載入的證明；engine identity 在資格化執行的地方比對 on-disk identity（已啟用一律、已停用僅在有保留 cursor／queue 時、從未設定不執行），live imfile 映射只對已啟用且執行中的 reader 要求；admission、boundary 與 recovery 共用同一判斷。升級後以相同參數重跑時，官方 Docker bundle 只在作用中的 project 缺少 compose 檔時才下載，第一次重跑即 changed=0（先前第一次重跑會再下載一次不會被使用的 bundle 並回報 changed）。補記備份不自動清除的已知限制。未放寬任何 Expected。 |
+| 2026-12-02 | Issue #491 | 以系列、套件完整性與行為資格化保留 reader 資料的 native rsyslog，取代精確 build hash 表（`READER_ENGINES` 與 `ReaderPrestart.PINS`）：Ubuntu 的 SRU（`8.2312.0-3ubuntu9.x`）與 apparmor／dash 的套件更新不再拒絕交易，系列外、非 Ubuntu 修訂、非 amd64、非 classic linked-list、非 tcp 與任何與套件資料庫不符的檔案仍在停機前以固定字面值拒絕。只有「已停用且保留 cursor／queue」與「已啟用」的 reader 資格化，從未設定與無保留資料者維持不資格化；preview 只做靜態檢查，行為 probe 只在真正的 admission 執行一次；交易途中 build 改變在 boundary fail closed。原因：舊 hash 表在 Ubuntu 3ubuntu9.2 之後的每個 SRU 都使所有交易被拒，只能靠新增 hash 追趕。checklist 的 Command／Expected 不變，未放寬任何 Expected。 |

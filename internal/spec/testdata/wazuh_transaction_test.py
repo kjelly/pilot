@@ -98,6 +98,7 @@ class HermeticHarnessTests(unittest.TestCase):
                           lambda: Path('/var/spool/rsyslog/pilot-wazuh').exists(),
                           lambda: os.listdir('/etc/rsyslog.d'),
                           lambda: Path('/etc/apparmor.d/usr.sbin.rsyslogd').read_bytes(),
+                          lambda: Path('/var/lib/dpkg/info/rsyslog.md5sums').read_text(),
                           # Mutations of host state are refused too: as root they would succeed.
                           lambda: os.mkdir('/var/backups/pilot/hermetic-probe'),
                           lambda: Path('/etc/dnf/plugins/versionlock.list').write_text('x'),
@@ -116,6 +117,7 @@ class HermeticHarnessTests(unittest.TestCase):
                       'Reader.RSYSLOG': w.Reader.RSYSLOG}
         for name in ('POLICY', 'CONFIG', 'FEATURES', 'CACHE'):
             redirected['ReaderPrestart.' + name] = getattr(w.ReaderPrestart, name)
+        redirected['PackageIntegrity.INFO'] = w.PackageIntegrity.INFO
         for name, value in redirected.items():
             self.assertIsNone(wazuh_hermetic.offending(value), name + ' still names real host state')
             self.assertTrue(str(value).startswith(str(HERMETIC_ROOT)), name)

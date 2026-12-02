@@ -28,7 +28,7 @@ import traceback
 # Absolute prefixes that hold state the coordinator inspects or mutates.
 HOST_STATE = (
     '/var/spool/rsyslog', '/var/ossec', '/var/backups/pilot', '/var/lib/docker',
-    '/var/lib/rpm', '/usr/lib/sysimage/rpm', '/var/cache/apparmor',
+    '/var/lib/rpm', '/usr/lib/sysimage/rpm', '/var/lib/dpkg', '/var/cache/apparmor',
     '/etc/rsyslog.d', '/etc/rsyslog.conf', '/etc/audit', '/etc/hosts',
     '/etc/dnf', '/etc/apparmor', '/etc/apparmor.d', '/etc/apt', '/etc/yum.repos.d',
     '/usr/local/libexec', '/usr/local/sbin/pilot-wazuh-transaction', '/opt/pilot', '/run/pilot',
@@ -197,6 +197,9 @@ def sandbox(module):
         prestart.CONFIG = root / 'etc-apparmor'
         prestart.FEATURES = root / 'sys-kernel-security-apparmor-features'
         prestart.CACHE = root / 'var-cache-apparmor'
+    integrity = getattr(module, 'PackageIntegrity', None)
+    if integrity is not None:
+        integrity.INFO = root / 'var-lib-dpkg-info'
     return root
 
 

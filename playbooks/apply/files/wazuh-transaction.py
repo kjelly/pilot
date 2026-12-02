@@ -36,10 +36,12 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -1910,16 +1912,236 @@ class Transaction:
 
 
 
-# These descriptors are software qualifications, not operator-supplied passes.
-# V4 demonstrated only this native classic LinkedList mechanism. Systemd and
-# integrated producer/recovery evidence is separately required for a candidate.
-READER_ENGINES = {
-    'd6ae52a9a0b5451ba10f3e936e81a10ddae8c0acc0f9618c54544dad2af9e3c8':
-        {
-            'version': '8.2312.0', 'package': '8.2312.0-3ubuntu9.2',
-            'imfile_sha256': '8117d858deb8bbaef7c967e3af128fab5cd08ad930ffa943824c737a723f3c1b',
-            'engine': 'classic-linked-list', 'transport': 'tcp'},
-}
+class PackageIntegrity:
+    """Package-database evidence that governed files are what their Ubuntu package shipped.
+
+    The evidence is collected once (collect) and judged by pure code (judge), so the
+    same decision runs over native captures. What each fact does and does not prove
+    was measured on Ubuntu 24.04 (dpkg 1.22.6) and is the reason for the shape below:
+
+    * ``dpkg --verify`` always exits 0; the printed lines are the only signal. It
+      compares md5 sums (and file type), so it reports a changed, missing or
+      symlink-replaced file but NOT a mode-only change, an owner-only change, an
+      extra hard link, or a file edited together with its md5sums list. Owner, mode
+      and link count are therefore read from the file itself (node), and the file is
+      hashed against its package checksum here as well, so a package whose checksum
+      list is absent cannot pass by being silently skipped.
+    * It honours a diversion silently: a third-party package diverting a governed
+      path leaves the verification output empty while the file at the path is not
+      the package's. ``dpkg-divert --truename`` and the ``diversion by`` lines of
+      ``dpkg-query -S`` expose it.
+    * usrmerge: dpkg may list /usr/sbin/apparmor_parser as /sbin/apparmor_parser
+      (verify output and ``dpkg-query -S`` use that spelling), so both are tried.
+    The behavior probe is the backstop for what a package database cannot prove.
+    """
+    STATUS = ('ii ', 'hi ')  # installed, or installed and held (the hold the runbook asks for)
+    ARCH = 'amd64'
+    ROOT_UID = 0
+    INFO = Path('/var/lib/dpkg/info')
+    LINE = re.compile(r'(missing|[?.A-Za-z0-9]{9}) +(?:c )?(/.+)')
+
+    def __init__(self, runner):
+        self.r = runner
+
+    @staticmethod
+    def merged(path):
+        """The /usr spelling of a usrmerge path."""
+        return '/usr' + path if path.startswith(('/bin/', '/sbin/', '/lib/', '/lib64/')) else path
+
+    @staticmethod
+    def spellings(path):
+        return [path, path[4:]] if path.startswith(('/usr/bin/', '/usr/sbin/', '/usr/lib/', '/usr/lib64/')) else [path]
+
+    def packages(self, names):
+        result = {}
+        for name in sorted(names):
+            text = self.r.run(['dpkg-query', '-W', '-f=${Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\t'
+                               '${db:Status-Status}\t${Multi-Arch}\n', name], allowed=(0, 1), timeout=15,
+                              operation='reader native package state').stdout
+            for line in text.splitlines():
+                fields = line.split('\t')
+                if len(fields) == 6 and fields[0] == name:
+                    result[name] = {'version': fields[1], 'arch': fields[2], 'status': fields[3]}
+        return result
+
+    @staticmethod
+    def node(path):
+        try:
+            info = Path(canonical(path)).lstat()
+        except OSError:
+            return None
+        return {'regular': stat.S_ISREG(info.st_mode), 'uid': info.st_uid,
+                'mode': stat.S_IMODE(info.st_mode), 'nlink': info.st_nlink}
+
+    def checksums(self, governed):
+        """The package checksum of every governed path: md5sums lines, else the Conffiles field."""
+        table = {}
+        for package in sorted(set(governed.values())):
+            listed = {}
+            for name in (package, package + ':' + self.ARCH):
+                try:
+                    text = (self.INFO / (name + '.md5sums')).read_text()
+                except OSError:
+                    continue
+                for line in text.splitlines():
+                    checksum, _, name = line.partition('  ')
+                    if re.fullmatch('[0-9a-f]{32}', checksum) and name:
+                        listed['/' + name] = checksum
+            if any(path.startswith('/etc/') and owner == package for path, owner in governed.items()):
+                text = self.r.run(['dpkg-query', '-W', '-f=${Conffiles}\n', package], allowed=(0, 1), timeout=15,
+                                  operation='reader package conffiles').stdout
+                for line in text.splitlines():
+                    fields = line.split()
+                    if len(fields) >= 2 and re.fullmatch('[0-9a-f]{32}', fields[1]):
+                        listed.setdefault(fields[0], fields[1])
+            for path, owner in governed.items():
+                if owner == package:
+                    table[path] = next((listed[name] for name in self.spellings(path) + [self.merged(path)] if name in listed), None)
+        return table
+
+    def md5(self, path):
+        try:
+            with open(canonical(path), 'rb') as stream:
+                return hashlib.md5(stream.read(), usedforsecurity=False).hexdigest()
+        except OSError:
+            return None
+
+    def collect(self, governed):
+        """The dpkg facts for ``governed`` (path -> owning package), one command per question."""
+        facts = {'packages': self.packages(set(governed.values())), 'owners': {}, 'truename': {}, 'nodes': {}, 'md5': {}}
+        expected = self.checksums(governed)
+        for path in governed:
+            facts['md5'][path] = {'actual': self.md5(path), 'expected': expected[path]}
+            facts['owners'][path] = [
+                result.stdout for result in (
+                    self.r.run(['dpkg-query', '-S', name], allowed=(0, 1), timeout=15, operation='reader file ownership')
+                    for name in self.spellings(path)) if result.returncode == 0]
+            facts['truename'][path] = self.r.run(['dpkg-divert', '--truename', path], timeout=15,
+                                                 operation='reader file diversion').stdout.strip()
+            facts['nodes'][path] = self.node(path)
+        facts['verify'] = self.r.run(['dpkg', '--verify', *sorted(set(governed.values()))], timeout=300,
+                                     operation='reader package verification').stdout.splitlines()
+        return facts
+
+    @classmethod
+    def installed(cls, facts, packages):
+        for name in sorted(packages):
+            state = facts['packages'].get(name)
+            if not state or state['status'] not in cls.STATUS:
+                raise Refused('reader governed package is not cleanly installed')
+            if state['arch'] != cls.ARCH:
+                raise Refused('reader governed package architecture is not qualified')
+
+    @classmethod
+    def files(cls, facts, governed):
+        for path, package in governed.items():
+            owners = facts['owners'].get(path) or []
+            if not owners:
+                raise Refused('reader governed file is not owned by an installed package')
+            for text in owners:
+                lines = text.splitlines()
+                if any(line.startswith('diversion by ') for line in lines):
+                    raise Refused('reader governed file is diverted by another package')
+                names = {name.strip() for line in lines for name in line.split(': ', 1)[0].split(',')}
+                if names != {package}:
+                    raise Refused('reader governed file is owned by an unexpected package')
+            if facts['truename'].get(path) != path:
+                raise Refused('reader governed file is diverted by another package')
+            node = facts['nodes'].get(path)
+            if (not node or not node['regular'] or node['uid'] != cls.ROOT_UID
+                    or node['mode'] & 0o022 or node['nlink'] != 1):
+                raise Refused('reader governed file is missing or has an unsafe type, owner or link count')
+            checksum = facts['md5'].get(path) or {}
+            if not checksum.get('expected'):
+                raise Refused('reader governed file has no package checksum')
+            if checksum.get('actual') != checksum['expected']:
+                raise Refused('reader governed file does not match its package checksum')
+        merged = {cls.merged(path) for path in governed}
+        for line in facts['verify']:
+            match = cls.LINE.fullmatch(line)
+            if not match:
+                raise Refused('reader package verification output is not understood')
+            if cls.merged(match[2]) in merged:
+                raise Refused('reader package verification reports a governed file as changed')
+
+    @classmethod
+    def judge(cls, facts, governed):
+        cls.installed(facts, set(governed.values()))
+        cls.files(facts, governed)
+
+    def check(self, governed):
+        self.judge(self.collect(governed), governed)
+
+
+class RsyslogBuild:
+    """Which native rsyslog builds may govern retained Wazuh reader data, by behavior and integrity.
+
+    A build is qualified by its series and package integrity, not by an exact build hash: the
+    series 8.2312.0 with an Ubuntu 3ubuntuN revision (security updates keep the file formats), amd64,
+    classic-linked-list queue files, tcp transport, whose governed files are the package's own
+    (PackageIntegrity), and which passes the admission-time behavior probe (RsyslogProbe). Anything
+    else is refused before any effect: a new series (the queue and cursor formats changed in 8.2610)
+    is qualified by capturing the same probe against it, never by widening this pattern.
+    """
+    PACKAGE, SERIES = 'rsyslog', '8.2312.0'
+    REVISION = re.compile(r'8\.2312\.0-3ubuntu[0-9]+(?:\.[0-9]+)*')
+    EXE = '/usr/sbin/rsyslogd'
+    DIRECTORY = '/usr/lib/x86_64-linux-gnu/rsyslog/'
+    IMFILE = DIRECTORY + 'imfile.so'
+    # The modules omfwd (tcp) and imfile load, from the captured probe maps; the integrity-checked set.
+    MODULES = tuple(map(DIRECTORY.__add__, ('imfile.so', 'lmnet.so', 'lmnetstrms.so', 'lmtcpclt.so', 'lmnsd_ptcp.so')))
+    ENGINE, TRANSPORT = 'classic-linked-list', 'tcp'
+    GOVERNED = dict.fromkeys((EXE, *MODULES), PACKAGE)
+
+    def __init__(self, runner):
+        self.r = runner
+
+    def facts(self):
+        banner = self.r.run([canonical(self.EXE), '-v'], timeout=15, operation='reader software build').stdout.splitlines()
+        return {'banner': banner[0] if banner else '', 'integrity': PackageIntegrity(self.r).collect(self.GOVERNED)}
+
+    @classmethod
+    def judge(cls, facts):
+        integrity = facts['integrity']
+        PackageIntegrity.installed(integrity, {cls.PACKAGE})
+        if not cls.REVISION.fullmatch(integrity['packages'][cls.PACKAGE]['version']):
+            raise Refused('reader rsyslog series or Ubuntu revision has not been qualified')
+        if not re.fullmatch(re.escape('rsyslogd') + r'\s+' + re.escape(cls.SERIES) + r'\s.*', facts['banner']):
+            raise Refused('reader native software identity differs from qualification')
+        PackageIntegrity.files(integrity, cls.GOVERNED)
+
+    def static(self):
+        self.judge(self.facts())
+
+    def identity(self):
+        """What a later boundary compares: the observed build, cheap and free of dpkg verification."""
+        state = PackageIntegrity(self.r).packages({self.PACKAGE}).get(self.PACKAGE)
+        if not state:
+            raise Refused('reader governed package is not cleanly installed')
+        try:
+            hashes = {path: digest(canonical(path)) for path in (self.EXE, *self.MODULES)}
+        except OSError as exc:
+            raise Refused('reader governed file is missing or has an unsafe type, owner or link count') from exc
+        return {'schema': 2, 'series': self.SERIES, 'package': state['version'], 'engine': self.ENGINE,
+                'transport': self.TRANSPORT, 'sha256': hashes[self.EXE], 'imfile_sha256': hashes[self.IMFILE],
+                'modules': {Path(path).name: value for path, value in hashes.items()
+                            if path not in (self.EXE, self.IMFILE)}}
+
+    @staticmethod
+    def same(recorded, observed):
+        """The build recorded at admission is still the build on disk.
+
+        A journal written before series qualification carries the version 1 identity (exact package,
+        imfile and engine digests): it is compared on exactly those fields, so a transaction admitted
+        by the earlier code is still protected against a build change and never loosened.
+        """
+        if recorded.get('schema') == 2:
+            return recorded == observed
+        return recorded == {'version': observed['series'], 'package': observed['package'],
+                            'imfile_sha256': observed['imfile_sha256'], 'engine': observed['engine'],
+                            'transport': observed['transport'], 'sha256': observed['sha256']}
+
+
 READER_PHASES = {
     'admitted', 'producer-stop-intent', 'producers-stopped', 'drained',
     'reader-stop-intent', 'reader-stopped', 'queue-sealed', 'cursor-prepare-intent',
@@ -1930,11 +2152,13 @@ READER_PHASES = {
 
 
 def imfile_id(data):
-    """Exact Ubuntu8.2312 imfile SipHash2-4, key00..0f, output LE bytes.
+    """The 8.2312 imfile file identifier: SipHash2-4, key 00..0f, output as little-endian bytes.
 
-    Authenticated orig77403200... member plugins/imfile/siphash.c SHA5a26dbc0...
-    and imfile.c SHA7cf15f39... get_file_id_hash/getFileID1315-1348. A short
-    read has NO suffix; this identifier disambiguates, it does not authenticate.
+    Ported from plugins/imfile/siphash.c and imfile.c get_file_id_hash/getFileID of the Ubuntu 8.2312
+    orig tarball (authenticated members siphash.c SHA5a26dbc0..., imfile.c SHA7cf15f39...). It is the
+    series' state file format, not a property of one build; the admission behavior probe (RsyslogProbe)
+    compares it with the state file name the real rsyslogd writes, so a series that changes it is
+    refused. A short read has NO suffix; this identifier disambiguates, it does not authenticate.
     """
     if len(data) < 512:
         return ''
@@ -2172,6 +2396,12 @@ class NativeCursor:
             raise Refused('unsupported native cursor schema/types')
         return value
 
+    @staticmethod
+    def at_eof(value, size):
+        """The one definition of a complete end position of a source of ``size`` bytes."""
+        return (value['curr_offs'] == size and value['strt_offs'] == size and value['prev_was_nl'] == 0
+                and not value.get('prev_line_segment') and not value.get('prev_msg_segment'))
+
     @classmethod
     def read(cls, data, source, required, eof=False, frozen=None):
         with data.directory() as directory:
@@ -2210,8 +2440,7 @@ class NativeCursor:
                 size = group['identity'][6]
                 if not 0 <= value['strt_offs'] <= value['curr_offs'] <= size:
                     raise Refused('native cursor logical range differs from source')
-                if (eof or key not in required) and (not group['complete'] or value['curr_offs'] != size or value['strt_offs'] != size
-                            or value['prev_was_nl'] != 0 or value.get('prev_line_segment') or value.get('prev_msg_segment')):
+                if (eof or key not in required) and (not group['complete'] or not cls.at_eof(value, size)):
                     raise Refused('native logical input has not reached a complete EOF')
                 if frozen is not None and frozen.get(identifier) != group:
                     raise Refused('frozen source changed before native cursor witness')
@@ -2372,22 +2601,370 @@ class ReaderData:
 
 
 class ReaderInputProfile:
-    @staticmethod
-    def qualify(observed, source, spool, owner):
+    # The fixed attributes of the production imfile input (wazuh-alert-forward.yml). The input qualifier
+    # below and the admission behavior probe (RsyslogProbe) both read these, so the probe exercises the
+    # configuration the reader really runs; ProbeConfigMatchesProductionTests (wazuh_rsyslog_qualification_test.py)
+    # parses the rendered task template and fails if either side drifts.
+    INPUT = (('Tag', 'pilot-wazuh-alert:'), ('Facility', 'local5'), ('Severity', 'info'),
+             ('PersistStateInterval', '1'), ('freshStartTail', 'off'), ('reopenOnTruncate', 'on'),
+             ('addMetadata', 'off'), ('ruleset', 'pilotWazuhForward'))
+
+    @classmethod
+    def input_attrs(cls, filename):
+        return {'type': 'imfile', 'file': str(filename), **{name.lower(): value for name, value in cls.INPUT}}
+
+    @classmethod
+    def qualify(cls, observed, source, spool, owner):
         inputs, modules = [], []
         for entry in observed['resources']:
             attrs = entry['attrs']
             if entry['file'] == owner and entry['kind'] == 'input' and attrs.get('type', '').lower() == 'imfile': inputs.append(entry)
             if entry['file'] == owner and entry['kind'] == 'module' and Path(attrs.get('load', '')).name in ('imfile', 'imfile.so'): modules.append(entry)
-        expected = {'type':'imfile', 'file':str(Path(source) / 'alerts/alerts.json'),
-                    'tag':'pilot-wazuh-alert:', 'facility':'local5', 'severity':'info',
-                    'persiststateinterval':'1', 'freshstarttail':'off', 'reopenontruncate':'on',
-                    'addmetadata':'off', 'ruleset':'pilotWazuhForward'}
+        expected = cls.input_attrs(Path(source) / 'alerts/alerts.json')
         module = {'load':'imfile', 'statefile.directory':str(Path(spool) / 'state')}
         if (len(inputs) != 1 or len(modules) != 1 or inputs[0]['file'] != owner
                 or modules[0]['file'] != owner or inputs[0]['attrs'] != expected or modules[0]['attrs'] != module):
             raise Refused('unqualified complete native imfile input/module semantics')
         return {'schema':1, 'input':expected, 'module':module}
+
+
+class RsyslogProbe:
+    """Admission-time behavior probe: does THIS rsyslog replay a saved queue after a restart?
+
+    A private rsyslogd (a transient systemd unit, its own configuration and spool directory under
+    /var/spool/rsyslog) loads only the production imfile input and a tcp omfwd action with the
+    production queue attributes (ACTION, ReaderInputProfile.INPUT), reads six nonce lines to the end
+    of a private file while the receiver port is closed, is stopped with SIGTERM, and is started
+    again with a listener up. The build is accepted only when the evidence of that run (judge) shows
+    what the coordinator relies on: the cursor file in the format NativeCursor reads, the classic
+    LinkedList queue file family saved at stop, every nonce delivered exactly once after the restart,
+    an unchanged cursor, an empty queue afterwards, only package-checked modules loaded, and the
+    stock AppArmor profile enforced. The production reader is never touched: it keeps its own
+    process, spool and port.
+
+    Crash safety (AGENTS.md section 5.14): the unit carries RuntimeMaxSec, so an interrupted
+    coordinator leaves no running rsyslogd, and the next probe (sweep, under the coordinator lock)
+    removes any leftover directory or unit. The probe is deterministic on the three qualified 8.2312
+    builds and refuses the 8.2610 build on its cursor schema and queue files (captured in
+    internal/spec/testdata/native-captures); it adds about ten seconds to a real admission.
+    """
+    ROOT = Path('/var/spool/rsyslog')
+    PREFIX = 'pilot-wazuh-probe-'
+    PROC = Path('/proc')
+    LINES, WIDTH = 6, 560
+    PROPERTIES = ('Type=simple', 'RuntimeMaxSec=300', 'KillMode=control-group', 'SendSIGKILL=yes',
+                  'TimeoutStopSec=30', 'LogRateLimitIntervalSec=5', 'LogRateLimitBurst=40')
+    # The omfwd action of wazuh-alert-forward.yml for the tcp transport and the auto queue engine, in
+    # its order. None is the private spool directory (production: /var/spool/rsyslog/pilot-wazuh).
+    ACTION = (('template', 'RSYSLOG_SyslogProtocol23Format'), ('protocol', 'tcp'), ('ResendLastMSGOnReconnect', 'on'),
+              ('action.resumeRetryCount', '-1'), ('action.resumeInterval', '1'), ('action.resumeIntervalMax', '10'),
+              ('queue.type', 'LinkedList'), ('queue.filename', 'wazuh_alerts'), ('queue.spoolDirectory', None),
+              ('queue.size', '10000'), ('queue.highWatermark', '8000'), ('queue.lowWatermark', '2000'),
+              ('queue.maxDiskSpace', '256m'), ('queue.maxFileSize', '1m'), ('queue.saveOnShutdown', 'on'),
+              ('queue.discardSeverity', '8'))
+    REQUIRED = frozenset(RsyslogBuild.DIRECTORY + name for name in ('imfile.so', 'lmnet.so', 'lmnetstrms.so', 'lmtcpclt.so'))
+    QUEUE = re.compile(r'wazuh_alerts\.(?:qi|[0-9]+)')
+    QUEUE_HEAD = '<OPB:1:qqueue:1:'
+    POLL, SETTLE, DUPLICATES, CURSOR_DEADLINE, DELIVERY_DEADLINE, START_DEADLINE = 0.1, 1.0, 4.0, 40, 60, 10
+
+    def __init__(self, runner):
+        self.r = runner
+
+    # --- pure judgement over the observations -----------------------------------------------
+    @classmethod
+    def judge(cls, obs):
+        if not isinstance(obs, dict) or obs.get('schema') != 1 or type(obs.get('config_rc')) is not int:
+            raise Refused('reader behavior probe observations are malformed')
+        if obs['config_rc'] != 0:
+            raise Refused('reader behavior probe configuration was rejected by rsyslogd')
+        if (len(obs.get('starts', ())) != 2 or not isinstance(obs.get('cursor'), dict)
+                or not isinstance(obs.get('queue'), dict) or not isinstance(obs.get('received'), dict)
+                or not isinstance(obs.get('residue'), dict)):
+            raise Refused('reader behavior probe observations are malformed')
+        if any(start['exe'] != RsyslogBuild.EXE or start['mac'] != 'rsyslogd (enforce)' for start in obs['starts']):
+            raise Refused('reader behavior probe ran an unexpected executable or AppArmor profile')
+        mapped = {path for start in obs['starts'] for path in start['modules']}
+        if not mapped <= set(RsyslogBuild.MODULES) or not cls.REQUIRED <= set(obs['starts'][1]['modules']):
+            raise Refused('reader behavior probe loaded modules other than the package checked set')
+        cursor = obs['cursor']
+        if not cursor['reached']:
+            raise Refused('reader behavior probe input never reached a complete end position')
+        if cursor['error'] or cursor['value'] is None or not cursor['eof']:
+            raise Refused('reader behavior probe cursor is not the qualified native format')
+        if cursor['names'] != [cursor['expected']]:
+            raise Refused('reader behavior probe cursor name is not the qualified native identifier')
+        queue = obs['queue']['stopped']
+        if (len(queue) < 2 or any(not cls.QUEUE.fullmatch(name) or entry['kind'] != 'file' for name, entry in queue.items())
+                or queue.get('wazuh_alerts.qi', {}).get('head') != cls.QUEUE_HEAD):
+            raise Refused('reader behavior probe queue is not the qualified classic file family')
+        if cursor['digests']['stopped'] != cursor['digests']['drained']:
+            raise Refused('reader behavior probe changed its cursor across a restart')
+        received = obs['received']
+        if (sorted(received) != sorted(obs['nonces']) or any(count != 1 for count in received.values())
+                or obs['received_lines'] != len(obs['nonces'])):
+            raise Refused('reader behavior probe did not replay each queued message exactly once')
+        if obs['queue']['drained']:
+            raise Refused('reader behavior probe left queue files after the replay')
+        if obs['residue']['directory'] or obs['residue']['units']:
+            raise Refused('reader behavior probe residue could not be removed')
+
+    def run(self):
+        self.judge(self.observe())
+
+    # --- private configuration --------------------------------------------------------------
+    @classmethod
+    def config(cls, directory, port):
+        directory = Path(directory)
+        action = [('name', 'wazuh_alerts'), ('type', 'omfwd'), ('target', '127.0.0.1'), ('port', str(port)),
+                  *((name, str(directory) if value is None else value) for name, value in cls.ACTION)]
+        entry = [('type', 'imfile'), ('File', str(directory / 'src/alerts/alerts.json')), *ReaderInputProfile.INPUT]
+        render = lambda pairs: ' '.join(name + '="' + value + '"' for name, value in pairs)
+        return '\n'.join([
+            '# Private behavior probe of the Wazuh reader. Managed by wazuh-transaction.py; removed after the run.',
+            '$FileOwner syslog', '$FileGroup adm', '$FileCreateMode 0640', '$DirCreateMode 0755', '$Umask 0022',
+            '$PrivDropToUser syslog', '$PrivDropToGroup syslog', '$WorkDirectory ' + str(directory),
+            'module(load="imfile" statefile.directory="' + str(directory / 'state') + '")',
+            'ruleset(name="pilotWazuhForward") {', '  action(' + render(action) + ')', '  stop', '}',
+            'input(' + render(entry) + ')', ''])
+
+    # --- unit and process facts -------------------------------------------------------------
+    def show(self, unit):
+        text = self.r.run(['systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'MainPID'], timeout=20,
+                          operation='reader behavior probe unit state').stdout
+        return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+
+    def start(self, directory, unit):
+        self.r.run(['systemd-run', '--unit', unit, '--collect', '--quiet',
+                    *[value for prop in self.PROPERTIES for value in ('-p', prop)],
+                    RsyslogBuild.EXE, '-n', '-f', str(Path(directory) / 'probe.conf'), '-iNONE'],
+                   timeout=30, operation='reader behavior probe start')
+        deadline = time.monotonic() + self.START_DEADLINE
+        while True:
+            state = self.show(unit)
+            if state.get('ActiveState') == 'active' and state.get('MainPID', '0').isdigit() and int(state['MainPID']) > 0:
+                return int(state['MainPID'])
+            if time.monotonic() >= deadline:
+                raise Refused('reader behavior probe did not start')
+            time.sleep(self.POLL)
+
+    def process(self, pid):
+        folder = self.PROC / str(pid)
+        try:
+            maps = (folder / 'maps').read_text().splitlines()
+            return {'exe': os.readlink(folder / 'exe'), 'mac': (folder / 'attr/current').read_text().strip(),
+                    'modules': sorted({line.split()[-1] for line in maps
+                                       if '/rsyslog/' in line and line.split()[-1].endswith('.so')})}
+        except OSError as exc:
+            raise Refused('reader behavior probe process is not observable') from exc
+
+    def stop(self, unit):
+        self.r.run(['systemctl', 'stop', unit], timeout=60, operation='reader behavior probe stop')
+
+    # --- cursor, queue and delivery ---------------------------------------------------------
+    @staticmethod
+    def read_cursor(directory, source):
+        """The cursor files as the coordinator reads them (NativeCursor.json, then NativeCursor.at_eof)."""
+        names = sorted(os.listdir(Path(directory) / 'state'))
+        result = {'names': names, 'value': None, 'error': '', 'eof': False, 'sha256': ''}
+        if len(names) != 1:
+            return result
+        data = (Path(directory) / 'state' / names[0]).read_bytes()
+        result['sha256'] = hashlib.sha256(data).hexdigest()
+        try:
+            result['value'] = NativeCursor.json(data)
+        except Refused as exc:
+            result['error'] = str(exc)
+            return result
+        result['eof'] = NativeCursor.at_eof(result['value'], source.stat().st_size)
+        return result
+
+    @staticmethod
+    def read_queue(directory):
+        family = {}
+        for name in sorted(os.listdir(directory)):
+            if name.startswith('wazuh_alerts'):
+                path = Path(directory) / name
+                info = path.lstat()
+                kind = 'file' if stat.S_ISREG(info.st_mode) else ('dir' if stat.S_ISDIR(info.st_mode) else 'other')
+                head = ''
+                if kind == 'file':
+                    with open(path, 'rb') as stream:
+                        head = stream.read(16).decode('ascii', errors='replace')
+                family[name] = {'kind': kind, 'head': head}
+        return family
+
+    def wait_for_cursor(self, directory, source):
+        size = source.stat().st_size
+        deadline = time.monotonic() + self.CURSOR_DEADLINE
+        while time.monotonic() < deadline:
+            for name in sorted(os.listdir(Path(directory) / 'state')):
+                try:
+                    value = json.loads((Path(directory) / 'state' / name).read_bytes())
+                except (ValueError, OSError):
+                    continue
+                if isinstance(value, dict) and value.get('curr_offs') == size:
+                    return True
+            time.sleep(self.POLL)
+        return False
+
+    def receive(self, port, nonces, observe):
+        """Listen on the probe port; ``observe`` runs while the listener is up and returns after delivery."""
+        received, lock, stopping = bytearray(), threading.Lock(), threading.Event()
+        try:
+            server = socket.socket()
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(('127.0.0.1', port))
+            server.listen(8)
+            server.settimeout(0.2)
+        except OSError as exc:
+            raise Refused('reader behavior probe could not listen on its private port') from exc
+
+        def pump(connection):
+            connection.settimeout(0.2)
+            while not stopping.is_set():
+                try:
+                    chunk = connection.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                with lock:
+                    received.extend(chunk)
+            connection.close()
+
+        def accept():
+            while not stopping.is_set():
+                try:
+                    connection, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=pump, args=(connection,), daemon=True).start()
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+
+        def counts():
+            with lock:
+                text = bytes(received).decode('utf-8', errors='replace')
+            return {nonce: text.count(nonce) for nonce in nonces}, len([line for line in text.split('\n') if line])
+        try:
+            observe(counts)
+            return counts()
+        finally:
+            stopping.set()
+            server.close()
+            thread.join(5)
+
+    # --- the probe --------------------------------------------------------------------------
+    def sweep(self):
+        """Remove what an interrupted earlier probe left. The coordinator lock makes any such leftover stale."""
+        text = self.r.run(['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
+                          timeout=20, operation='reader behavior probe leftovers').stdout
+        for line in text.splitlines():
+            if line.split() and line.split()[0].startswith(self.PREFIX):
+                self.r.run(['systemctl', 'stop', line.split()[0]], allowed=(0, 5), timeout=60,
+                           operation='reader behavior probe leftover stop')
+                self.r.run(['systemctl', 'reset-failed', line.split()[0]], allowed=(0, 1, 5), timeout=20,
+                           operation='reader behavior probe reset')
+        try:
+            names = sorted(os.listdir(self.ROOT))
+        except OSError as exc:
+            raise Refused('reader behavior probe spool is not available') from exc
+        for name in names:
+            if name.startswith(self.PREFIX):
+                path = self.ROOT / name
+                if path.is_symlink() or not path.is_dir():
+                    raise Refused('reader behavior probe found foreign residue in the spool')
+                shutil.rmtree(path)
+
+    def teardown(self, directory, units):
+        """Stop the units, remove the directory, and report what is still there (judge refuses any residue)."""
+        for unit in units:
+            self.r.run(['systemctl', 'stop', unit], allowed=(0, 5), timeout=60, operation='reader behavior probe stop')
+        for unit in units:
+            self.r.run(['systemctl', 'reset-failed', unit], allowed=(0, 1, 5), timeout=20, operation='reader behavior probe reset')
+        shutil.rmtree(directory, ignore_errors=False)
+        listing = self.r.run(['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
+                             timeout=20, operation='reader behavior probe leftovers').stdout.strip()
+        return {'directory': Path(directory).exists(), 'units': listing}
+
+    def observe(self):
+        """Run the probe and return its observations. The directory and units never outlive this call."""
+        try:
+            owner, group = pwd.getpwnam('syslog'), grp.getgrnam('syslog')
+        except KeyError as exc:
+            raise Refused('reader behavior probe needs the syslog account') from exc
+        self.sweep()
+        name = self.PREFIX + uuid.uuid4().hex[:8]
+        directory, units = self.ROOT / name, [name + '-1', name + '-2']
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        obs = {'schema': 1, 'nonces': [uuid.uuid4().hex for _ in range(self.LINES)], 'starts': [], 'cursor': {}, 'queue': {}}
+        try:
+            self.exercise(obs, directory, units, port, owner, group)
+        except BaseException:
+            # The refusal that ended the probe is what the operator must see. A cleanup that fails here is
+            # left to the next admission, whose sweep removes it before anything else runs.
+            with contextlib.suppress(Refused, OSError):
+                self.teardown(directory, units)
+            raise
+        obs['residue'] = self.teardown(directory, units)
+        return obs
+
+    def exercise(self, obs, directory, units, port, owner, group):
+        directory.mkdir(mode=0o700)
+        os.chown(directory, owner.pw_uid, group.gr_gid)
+        os.chmod(directory, 0o700)
+        for folder, mode, uid, gid in (('state', 0o700, owner.pw_uid, group.gr_gid), ('src', 0o755, 0, 0),
+                                       ('src/alerts', 0o755, 0, 0)):
+            (directory / folder).mkdir(mode=mode)
+            os.chown(directory / folder, uid, gid)
+            os.chmod(directory / folder, mode)
+        source = directory / 'src/alerts/alerts.json'
+        lines = []
+        for index, nonce in enumerate(obs['nonces']):
+            head = '{"probe":"pilot-wazuh-probe","seq":%d,"nonce":"%s","pad":"' % (index, nonce)
+            lines.append(head + 'x' * (self.WIDTH - len(head) - 3) + '"}\n')
+        source.write_bytes(''.join(lines).encode())
+        os.chmod(source, 0o644)
+        config = directory / 'probe.conf'
+        config.write_text(self.config(directory, port))
+        os.chmod(config, 0o644)
+        obs['config_rc'] = self.r.run([canonical(RsyslogBuild.EXE), '-N1', '-f', str(config)], allowed=(0, 1), timeout=30,
+                                      operation='reader behavior probe configuration check').returncode
+        if obs['config_rc'] != 0:
+            return
+        with socket.socket() as closed:
+            if closed.connect_ex(('127.0.0.1', port)) == 0:
+                raise Refused('reader behavior probe port is not free')
+        # Run 1: the receiver is down, so the action queue must hold everything the input read.
+        pid = self.start(directory, units[0])
+        reached = self.wait_for_cursor(directory, source)
+        time.sleep(self.SETTLE)
+        obs['starts'].append(self.process(pid))
+        self.stop(units[0])
+        cursor = self.read_cursor(directory, source)
+        obs['cursor'] = {'reached': reached, 'names': cursor['names'], 'value': cursor['value'], 'error': cursor['error'],
+                         'eof': cursor['eof'], 'digests': {'stopped': cursor['sha256']},
+                         'expected': 'imfile-state:%d:%s' % (source.stat().st_ino, imfile_id(source.read_bytes()[:512]))}
+        obs['queue']['stopped'] = self.read_queue(directory)
+
+        # Run 2: the receiver is up; every saved message must arrive exactly once.
+        def deliver(counts):
+            pid2 = self.start(directory, units[1])
+            deadline = time.monotonic() + self.DELIVERY_DEADLINE
+            while time.monotonic() < deadline and not all(count >= 1 for count in counts()[0].values()):
+                time.sleep(self.POLL)
+            time.sleep(self.DUPLICATES)
+            obs['starts'].append(self.process(pid2))
+        obs['received'], obs['received_lines'] = self.receive(port, obs['nonces'], deliver)
+        obs['cursor']['digests']['drained'] = self.read_cursor(directory, source)['sha256']
+        self.stop(units[1])
+        obs['queue']['drained'] = self.read_queue(directory)
 
 
 class ReaderNamespace:
@@ -2521,19 +3098,22 @@ class ReaderNamespace:
 class ReaderPrestart:
     """Qualified Ubuntu vendor hook; OS loader/runtime remains the trusted baseline.
 
-    Pins originate in official Ubuntu snapshot 20260610T120000Z signed indexes
-    (noble/noble-updates), not a hash learned from the running host. The full
-    policy tree is sealed conservatively; unrelated static edits also refuse.
-    Compiled cache bytes are outputs of -W/-T, never immutable input authority.
+    The governed members are the files the stock prestart reads or runs. At admission each must be
+    the file its Ubuntu package shipped (PackageIntegrity: owned by that package, undiverted, intact
+    under dpkg --verify, root owned, not writable by others, one link), not a hash of one build, so a
+    package security update does not refuse a transaction. Within a transaction the recorded node of
+    every member (content digest included) is compared again at each boundary, so a build change
+    after admission still refuses. The full policy tree is sealed conservatively; unrelated static
+    edits also refuse. Compiled cache bytes are outputs of -W/-T, never immutable input authority.
     """
     HOOK = '/usr/lib/rsyslog/reload-apparmor-profile'
-    PINS = {
-        '/usr/lib/systemd/system/rsyslog.service': '2728f43f3e86d6eb2480d6cbc38a977e185b369c3733351459f40a9fc7581b2c',
-        HOOK: 'eec0bf16836e34f166fb5da22836bd65676e5b670152a00c257f24d4176b2cac',
-        '/usr/bin/dash': '86d31f6fb799e91fa21bad341484564510ca287703a16e9e46c53338776f4f42',
-        '/usr/sbin/aa-status': 'af9f579ad039f0e669bfb15735c55efd17896f838d684e7f9be15b09fa1e2dd4',
-        '/usr/sbin/apparmor_parser': '6bc852b37807961c14976be9a227ae96bd817f73b5189cb0e0ff5eca4448c01c',
-        '/etc/apparmor/parser.conf': 'f8586f1c3bfd7abac6a182c1b45d22a8397c0db5a737b54bc8f9fc48da53d5bd',
+    GOVERNED = {
+        '/usr/lib/systemd/system/rsyslog.service': 'rsyslog',
+        HOOK: 'rsyslog',
+        '/usr/bin/dash': 'dash',
+        '/usr/sbin/aa-status': 'apparmor',
+        '/usr/sbin/apparmor_parser': 'apparmor',
+        '/etc/apparmor/parser.conf': 'apparmor',
     }
     CONTEXT = ('Environment', 'EnvironmentFiles', 'PassEnvironment', 'UnsetEnvironment',
                'ExecSearchPath', 'RootDirectory', 'RootImage', 'WorkingDirectory',
@@ -2686,7 +3266,9 @@ class ReaderPrestart:
             result[name] = [info.st_dev, info.st_ino, target]
         return result
 
-    def inspect(self, service, protected):
+    def inspect(self, service, protected, qualify=False):
+        """The static prestart closure. ``qualify`` also demands package integrity of the governed
+        members (admission); a boundary recomputes the closure and compares it with the recorded one."""
         if (any(service.get(name, '') for name in self.CONTEXT)
                 or service.get('DynamicUser') != 'no' or service.get('ProtectSystem') != 'no'
                 or service.get('FragmentPath') != '/usr/lib/systemd/system/rsyslog.service'):
@@ -2694,11 +3276,13 @@ class ReaderPrestart:
         if not protected:
             raise Refused('prestart namespace lacks actual protected transaction roots')
         files = {}
-        for name, expected in self.PINS.items():
+        for name in self.GOVERNED:
             files[name] = self.node(name)
             member_mode = 0o644 if name.endswith(('rsyslog.service', 'parser.conf')) else 0o755
-            if (files[name][-1] != expected or files[name][4:6] != [0, member_mode]):
+            if files[name][4:6] != [0, member_mode]:
                 raise Refused('reader prestart differs from authenticated Ubuntu member')
+        if qualify:
+            PackageIntegrity(self.r).check(self.GOVERNED)
         # Deliberately finite stock usrmerge/interpreter aliases, not arbitrary
         # resolution followed by trusting whatever target happens to exist.
         aliases = self.aliases()
@@ -2724,7 +3308,7 @@ class ReaderPrestart:
             if any(row['point'] != root and root in row['point'].parents for row in table.rows):
                 raise Refused('prestart namespace contains a foreign mount')
         ancestry = {}
-        for root in [*roots, *(Path(name).parent for name in self.PINS)]:
+        for root in [*roots, *(Path(name).parent for name in self.GOVERNED)]:
             ancestry.update(self.ancestry(root))
         if not table.containing(cache)['writable']:
             raise Refused('prestart cache output filesystem is read-only')
@@ -2832,7 +3416,7 @@ class ReaderUnits:
                       gid=re.search(r'^Gid:\s+(.+)$', status, re.M)[1].split())
         return result
 
-    def admit(self, protected=()):
+    def admit(self, protected=(), qualify=True):
         release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                        if '=' in line)
         if release.get('ID', '').strip('"') != 'ubuntu' or release.get('VERSION_ID', '').strip('"') != '24.04':
@@ -2871,7 +3455,7 @@ class ReaderUnits:
         if controls[self.SERVICE]['ExecStartPre']:
             if controls[self.SERVICE]['ExecStartPre'] != [command(ReaderPrestart.HOOK, [ReaderPrestart.HOOK])]:
                 raise Refused('unsupported reader declared prestart commands')
-            prestart = ReaderPrestart(self.r).inspect(service, protected)
+            prestart = ReaderPrestart(self.r).inspect(service, protected, qualify=qualify)
         if service['ControlGroup'] != '/system.slice/rsyslog.service':
             raise Refused('reader cgroup escaped qualified service scope')
         process = self.process(int(service['MainPID']))
@@ -3259,39 +3843,35 @@ class Reader:
                 if time.monotonic() >= deadline: raise
                 time.sleep(0.05)
 
-    def qualify(self, baseline, mode):
-        """Qualify the native rsyslog engine that governs this reader's retained data.
+    def qualify(self, baseline, mode, admission=False, preview=False):
+        """Qualify the native rsyslog build that governs this reader's retained data.
 
-        ``mode`` is the reader state being qualified and is deliberately mandatory:
-        the on-disk rsyslogd, package and imfile.so identities are compared for
-        every mode (they govern the later replay of a kept cursor or queue), but a
-        live process can only be compared against them when an enabled reader is
-        running. A disabled or never-configured reader has no owned input loaded,
-        so its rsyslogd legitimately maps no imfile.so; its "unloaded" state is
-        proven by FD exclusion, not by this identity check. Admission, every later
-        boundary and recovery call this with the same mode, so a state the
-        ordinary apply converged to cannot be accepted at admission and then
-        refused at the first boundary (native run 19cfe69b, R2c/R2d).
+        ``mode`` is the reader state being qualified and is deliberately mandatory. Only a reader
+        with retained data (disabled with a kept cursor or queue) or an enabled one has an identity:
+        a never-configured reader or a disabled one without retained data keeps nothing the engine
+        governs, so its ordinary enable and migration paths stay unqualified (the old exact-build
+        gate also refused every other build before the reader was ever enabled).
+
+        ``admission`` runs the full qualification once, when the transaction is admitted: series and
+        package integrity (RsyslogBuild), and, unless ``preview`` (a check run changes nothing and
+        must not start a daemon), the behavior probe (RsyslogProbe). Every later boundary and both
+        recovery entries call this without ``admission``: they recompute only the cheap identity and
+        the caller compares it with the recorded one (RsyslogBuild.same), so a build that changed
+        during the transaction is refused. For an enabled reader the live process is also compared
+        with the on-disk imfile.so; a disabled or never-configured reader has no owned input loaded,
+        so its rsyslogd legitimately maps no imfile.so (native run 19cfe69b, R2c/R2d).
         """
-        if mode not in ('never', 'disabled', 'enabled'):
+        if mode not in ('disabled', 'enabled'):
             raise Refused('unknown reader baseline mode')
-        engine = canonical('/usr/sbin/rsyslogd')
-        qualification = READER_ENGINES.get(digest(engine))
         action = baseline.get('action', {})
-        if (not qualification or baseline['profile']['transport'] != qualification['transport']
-                or action.get('queue.diskqueuetype') is not None
-                or qualification['engine'] != 'classic-linked-list'):
+        if baseline['profile']['transport'] != RsyslogBuild.TRANSPORT or action.get('queue.diskqueuetype') is not None:
             raise Refused('actual native reader queue engine has not been qualified')
-        # New software/file engines are not inferred from a familiar selector.
-        native = self.r.run([engine, '-v'], timeout=15, operation='reader software build').stdout
-        if qualification['version'] not in native:
-            raise Refused('reader native software identity differs from qualification')
-        package = self.r.run(['dpkg-query', '-W', '-f=$' + '{Version}', 'rsyslog'], timeout=15,
-                             operation='reader native package build').stdout.strip()
-        module = canonical('/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so')
-        if package != qualification['package'] or digest(module) != qualification['imfile_sha256']:
-            raise Refused('reader package/module differs from qualified software build')
+        build = RsyslogBuild(self.r)
+        if admission:
+            build.static()
+        identity = build.identity()
         if mode == 'enabled' and baseline['pid']:
+            module = canonical(RsyslogBuild.IMFILE)
             info = module.stat()
             maps = (self.PROC / str(baseline['pid']) / 'maps').read_text().splitlines()
             entries = [line.split() for line in maps if str(module) in line]
@@ -3300,7 +3880,9 @@ class Reader:
                                   or entry[4] != str(info.st_ino) or entry[5] != str(module)
                                   for entry in entries):
                 raise Refused('loaded imfile module differs from qualified on-disk identity')
-        return dict(qualification, sha256=digest(engine))
+        if admission and not preview:
+            RsyslogProbe(self.r).run()
+        return identity
 
     def admit(self, state, preview=False):
         observed = self.inspect(state)
@@ -3390,7 +3972,7 @@ class Reader:
             result.update(spool_identity=None, cursor_present=False, queue_present=False, cursor_identity=None)
         if mode == 'disabled':
             if result['cursor_present'] or result['queue_present']:
-                result['engine'] = self.qualify(observed, mode)
+                result['engine'] = self.qualify(observed, mode, admission=True, preview=preview)
                 if any(name.endswith(('.da-engine', '.segq')) for name in names):
                     raise Refused('retained disabled queue uses an unqualified engine')
             if self.fds(observed['pid'], source):
@@ -3400,7 +3982,7 @@ class Reader:
             return result
         if not self.ack and not preview:
             raise Refused('configured version upgrade requires rsyslog downtime and replay acknowledgement')
-        result['engine'] = self.qualify(observed, mode)
+        result['engine'] = self.qualify(observed, mode, admission=True, preview=preview)
         if not result.get('spool_identity') or not result.get('cursor_present'):
             raise Refused('enabled native input lacks a qualified nonempty cursor baseline')
         native = self.cursor(dict(state, reader=result), pid=observed['pid'], retry=True)
@@ -3483,7 +4065,7 @@ class Reader:
             self.units.boundary(value['units'])
         if value.get('engine'):
             software = current if current else dict(baseline, pid=0)
-            if self.qualify(software, value['mode']) != value['engine']:
+            if not RsyslogBuild.same(value['engine'], self.qualify(software, value['mode'])):
                 raise Refused('native reader software/engine changed before an effect')
 
 
@@ -3694,7 +4276,7 @@ class Reader:
                 expected = value.get('resumed_process', value['units']['process'])
                 if process != expected and value['phase'] != 'exposure-intent':
                     raise Refused('reader invocation changed outside a recorded exposure')
-                proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)])
+                proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)], qualify=False)
                 if ReaderUnits.static(proof) != ReaderUnits.static(value['units']):
                     raise Refused('recovery reader differs from the admitted native policy')
                 value['units'] = proof
