@@ -1,7 +1,7 @@
 # Verification Spec — restic-maintenance（共用 restic repository 的集中保留與修剪）
 
 > 版本：v0.1（playbook 已實作；以真實 restic 與暫存 repository、真實 ansible 與假 `systemctl` 做過本機行為測試。
-> **尚未**在 vm-target 實跑：row 的 command 沒有對真實目標環境執行，`--dry-run` 與鎖的行為尚待實測，見 §5）。
+> row 的 command 在 vm-target 實跑的目前有效結果、節點與未涵蓋範圍只在 `docs/evidence/restic-maintenance/LATEST.md`，此處不重複；已知偏差見 §5）。
 > 需求脈絡與決策見 `docs/superpowers/specs/2026-12-01-restic-repository-scope-and-maintenance-spec.md`
 > （起因：kjelly/pilot#473）。
 > 對齊規範：pilot 通用 config-only 服務規範；本角色疊加在 `restic-backup` 之上，沿用它寫好的
@@ -66,8 +66,8 @@
 > C3–C6 的指令含字面 `|`，依模板約定直接寫 `|`、不用 `\|` 跳脫，讓 parser 把多出來的欄位接回同一個 Command。
 > C4／C6 用 `test -f … && ! …` 避免維護腳本不存在時「沒有違規行」造成假通過；C4 在「完全沒有
 > forget 行」時仍會通過，那一種情況由 C3 擋下。
-> C9 沒有 `--retry-lock` 以外的內建等待：維護腳本的 `forget --dry-run` 預期不取獨占鎖，`prune --dry-run`
-> 的取鎖行為尚待實測（需求摘要 U1、U4）；每個 member 一次 `forget`，加上一次 `prune`，
+> C9 沒有 `--retry-lock` 以外的內建等待：`forget`（含 `--dry-run`）與 `prune --dry-run` 都取獨占鎖，有備份在跑時
+> 等 `--retry-lock` 後失敗（需求摘要 U1、U4 的實測）；每個 member 一次 `forget`，加上一次 `prune`，
 > 在最壞情況下等待上限是 `restic_lock_retry`（120 秒）的整數倍，所以 verify 用 `--timeout 180`；
 > member 很多時要依實測結果再調整，不要等到逾時才補。
 
@@ -115,7 +115,7 @@
 gate 的「應該通過」與「應該觸發」兩種案例（含 `--limit` 只框單台）；以真實 restic 與暫存 repository 重現 #473 的
 host-a／host-b 案例（較短保留的主機不會修剪較長保留主機的快照）。
 
-## 7. SOP（實跑證據見 `docs/evidence/restic-maintenance/LATEST.md`；該檔不存在代表尚未實跑）
+## 7. SOP（目前有效的實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`）
 
 ```bash
 # 1. inventory：把其中一台 restic-backup member 同時加進 restic-maintainer group。
@@ -138,4 +138,4 @@ go run ./cmd/pilot vm-target topology test --topology <topology.yaml> \
 
 | 日期 | 版本 | 變更 | 變更者 |
 |------|------|------|--------|
-| 2026-12-01 | v0.1 | 初版（kjelly/pilot#473）：共用 restic repository 的集中保留與修剪，取代「每台 client 各自 `forget --prune`」；playbook 與 decommission playbook 已實作並通過本機行為測試；vm-target 實跑證據見 `docs/evidence/restic-maintenance/LATEST.md`，該檔不存在代表尚未實跑 | pilot |
+| 2026-12-01 | v0.1 | 初版（kjelly/pilot#473）：共用 restic repository 的集中保留與修剪，取代「每台 client 各自 `forget --prune`」；playbook 與 decommission playbook 已實作並通過本機行為測試；目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md` | pilot |

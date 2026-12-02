@@ -228,10 +228,9 @@ hm-k8s-sim                 : ok=19   changed=0    unreachable=0    failed=0    s
   htpasswd 套件。它們無害，也可能被別的服務共用，與舊版相同。
 
 行為由 `internal/spec/host_monitoring_rescue_test.go` 證明（真實 ansible、假 `systemctl`、production 的
-block 與 rescue，並做突變驗證）。vm-target 實跑（Ubuntu 24.04）：L3 check-mode、apply、verify 11/11、冪等
-`changed=0` 全過；失敗注入在健康主機上重現舊行為（下載 404 → 服務被停用、`:9100` 無回應），同一個故障在新版
-服務完全不受影響，換掉二進位之後才失敗時舊二進位被放回去、服務不重啟，見 [LATEST.md](../evidence/host-monitoring/LATEST.md)。
-沒有在 VM 上跑的：真 systemd 上的重啟失敗與全新主機的失敗（只有本機假 `systemctl` 測試）、EL9。
+block 與 rescue，並做突變驗證）。vm-target 實跑做過 L3 check-mode、apply、verify、冪等與失敗注入
+（健康主機上的下載失敗與換掉二進位之後的失敗）；目前有效的節點、OS、verdict 與沒有在 VM 上跑的範圍
+只在 [LATEST.md](../evidence/host-monitoring/LATEST.md)，這裡不重複。
 
 ## 5. 跨主機整合證明（`prometheus` 自動探索 + 認證通過的 scrape）
 

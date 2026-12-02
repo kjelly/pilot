@@ -1,6 +1,6 @@
 # restic-backup：client 排程 opt-in、集中維護與 per-host repository 設計與交付計畫
 
-- 狀態：**PR 1 已實作並通過本機行為測試（真實 restic、真實 ansible、假 `systemctl`）；vm-target 實跑證據見 `docs/evidence/restic-maintenance/LATEST.md`（該檔不存在代表尚未實跑），尚未合併**
+- 狀態：**PR 1 已實作並通過本機行為測試（真實 restic、真實 ansible、假 `systemctl`）；目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`，尚未合併**
 - 日期：2026-12-01
 - 起因：kjelly/pilot#473（共用 repository 時，每台主機的 `forget --prune` 沒有主機範圍）
 - 流程：依 AGENTS.md §0.2，先確定 spec，再寫 playbook 與 regression test，最後依 §1.4 在目標環境實跑
