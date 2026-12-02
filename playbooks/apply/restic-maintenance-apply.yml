@@ -123,8 +123,15 @@
     # A member's repository key is its effective repository with the
     # s3-backup-server alias replaced by the S3 target host, computed the same
     # way restic-backup-apply.yml resolves it (the seaweedfs-s3 group's first
-    # host is the fallback target). The key is never printed: restic_repository
-    # may carry URL userinfo.
+    # host is the fallback target). The key is the effective restic_repository
+    # string itself, so it appears in the facts of the "Compute each
+    # restic-backup member's repository key" task result
+    # (restic_member_repo_keys) and is not hidden by no_log: restic_repository
+    # is declared secret: false (contracts/restic-backup.yaml), and
+    # restic-backup-apply.yml already prints the same value when it resolves the
+    # default. A repository URL with userinfo (for example a REST backend with
+    # credentials in the URL) would therefore be visible; keep credentials in
+    # restic_aws_*/restic_password, which are secret.
     - name: "Reset the per-member repository keys before computing them"
       tags: [always]
       ansible.builtin.set_fact:

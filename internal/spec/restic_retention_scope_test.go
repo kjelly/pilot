@@ -203,8 +203,15 @@ func TestRegression_ResticMaintenanceSkipsMembersOfAnotherRepository(t *testing.
 			if !tc.wantForeign && (!hasB || warned) {
 				t.Fatalf("members of the same repository must be maintained without a warning (script has it: %v, warned: %v)\n%s", hasB, warned, script)
 			}
+			// Boundary of this check: it reads only the tasks' own messages (the
+			// foreign-member warning and failure texts), not the task facts. The
+			// repository string itself does appear in the facts of "Compute each
+			// restic-backup member's repository key" (restic_member_repo_keys):
+			// restic_repository is declared secret: false, as it already was in
+			// restic-backup-apply.yml, and a URL with userinfo would be visible
+			// there. What stays true is that the warning text does not repeat it.
 			if strings.Contains(run.messages(), "s3:https://") {
-				t.Fatal("the repository string may carry credentials and must never be printed")
+				t.Fatal("the foreign-member warning and failure messages must not repeat a repository string (it is non-secret by contract, but a URL with userinfo would leak through them)")
 			}
 		})
 	}
