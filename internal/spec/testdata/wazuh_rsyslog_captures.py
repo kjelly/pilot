@@ -26,6 +26,13 @@ def controls():
     return json.loads(wazuh_models.capture('rsyslog-probe-controls.ubuntu2404.json'))
 
 
+def conffiles():
+    """The dpkg Conffiles/md5sums captures: raw `dpkg-query -W -f=${Conffiles}\\n` per package and build, the real
+    md5sums lists (the conffile /etc/apparmor/parser.conf is NOT in apparmor.md5sums), the stock parser.conf bytes,
+    the real lines that carry a third token, and a real obsolete conffile (dpkg-conffiles.ubuntu2404.json)."""
+    return json.loads(wazuh_models.capture('dpkg-conffiles.ubuntu2404.json'))
+
+
 def packages(q):
     return {name: {'version': value['fields']['Version'], 'arch': value['fields']['Architecture'],
                    'status': value['fields']['db:Status-Abbrev']}
@@ -47,7 +54,7 @@ def integrity_facts(q, governed):
 
 
 def build_facts(q):
-    """RsyslogBuild.facts for the capture."""
+    """The facts RsyslogBuild.judge judges, for the capture."""
     return {'banner': q['rsyslogd_v'].splitlines()[0],
             'integrity': integrity_facts(q, w.RsyslogBuild.GOVERNED)}
 

@@ -1992,7 +1992,11 @@ class PackageIntegrity:
                                   operation='reader package conffiles').stdout
                 for line in text.splitlines():
                     fields = line.split()
-                    if len(fields) >= 2 and re.fullmatch('[0-9a-f]{32}', fields[1]):
+                    # ` <path> <md5>` is a conffile the installed version ships. A third token is a dpkg flag:
+                    # ` obsolete` keeps the md5 an EARLIER version shipped for a file the package no longer owns
+                    # (dpkg --verify stays silent for a file put back to that content), and
+                    # ` newconffile remove-on-upgrade` has no md5 at all. Neither says what the installed package shipped.
+                    if len(fields) == 2 and re.fullmatch('[0-9a-f]{32}', fields[1]):
                         listed.setdefault(fields[0], fields[1])
             for path, owner in governed.items():
                 if owner == package:
@@ -2096,22 +2100,39 @@ class RsyslogBuild:
     def __init__(self, runner):
         self.r = runner
 
-    def facts(self):
-        banner = self.r.run([canonical(self.EXE), '-v'], timeout=15, operation='reader software build').stdout.splitlines()
-        return {'banner': banner[0] if banner else '', 'integrity': PackageIntegrity(self.r).collect(self.GOVERNED)}
+    def banner(self):
+        """The first line of ``rsyslogd -v``: this EXECUTES the governed binary, so it is asked last (static)."""
+        lines = self.r.run([canonical(self.EXE), '-v'], timeout=15, operation='reader software build').stdout.splitlines()
+        return lines[0] if lines else ''
 
     @classmethod
-    def judge(cls, facts):
-        integrity = facts['integrity']
+    def judge_package(cls, integrity):
+        """What the package database and the files say, judged before anything of the build is executed."""
         PackageIntegrity.installed(integrity, {cls.PACKAGE})
         if not cls.REVISION.fullmatch(integrity['packages'][cls.PACKAGE]['version']):
             raise Refused('reader rsyslog series or Ubuntu revision has not been qualified')
-        if not re.fullmatch(re.escape('rsyslogd') + r'\s+' + re.escape(cls.SERIES) + r'\s.*', facts['banner']):
-            raise Refused('reader native software identity differs from qualification')
         PackageIntegrity.files(integrity, cls.GOVERNED)
 
+    @classmethod
+    def judge_banner(cls, banner):
+        if not re.fullmatch(re.escape('rsyslogd') + r'\s+' + re.escape(cls.SERIES) + r'\s.*', banner):
+            raise Refused('reader native software identity differs from qualification')
+
+    @classmethod
+    def judge(cls, facts):
+        cls.judge_package(facts['integrity'])
+        cls.judge_banner(facts['banner'])
+
     def static(self):
-        self.judge(self.facts())
+        """Verify, then execute: the binary is run for its banner only after the package evidence passed.
+
+        ``rsyslogd -v`` runs the file at /usr/sbin/rsyslogd as root, so an unqualified file (an edited,
+        diverted, replaced or foreign build) must be refused from the package database and the file's own
+        metadata and checksum first; nothing the static check does executes a build it has not already accepted.
+        """
+        integrity = PackageIntegrity(self.r).collect(self.GOVERNED)
+        self.judge_package(integrity)
+        self.judge_banner(self.banner())
 
     def identity(self):
         """What a later boundary compares: the observed build, cheap and free of dpkg verification."""
@@ -2762,13 +2783,46 @@ class RsyslogProbe:
 
     # --- cursor, queue and delivery ---------------------------------------------------------
     @staticmethod
-    def read_cursor(directory, source):
+    def read_owned(directory, parts, limit):
+        """At most ``limit`` bytes of the regular file ``directory``/``parts`` that the probe's rsyslogd could have replaced.
+
+        The probe runs as root; the private directory, its state directory and the spool files belong to the
+        account the private rsyslogd drops to, so any name there may be whatever that account made it: a
+        symlink to a file root can read, or a FIFO or device that would block or never end. Every component,
+        the directory included, is opened with O_NOFOLLOW below the descriptor of the previous one, O_NONBLOCK
+        keeps a FIFO from blocking the open, and the type is judged on the open descriptor, so nothing swapped
+        in after a check is read. None means "not a regular file we may read": the caller records an
+        observation the judge refuses.
+        """
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = None
+        try:
+            fd = os.open(directory, flags | os.O_DIRECTORY)
+            for index, part in enumerate(parts):
+                inner = os.open(part, flags | (os.O_DIRECTORY if index < len(parts) - 1 else 0), dir_fd=fd)
+                os.close(fd)
+                fd = inner
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                return stream.read(limit)
+        except OSError:
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @classmethod
+    def read_cursor(cls, directory, source):
         """The cursor files as the coordinator reads them (NativeCursor.json, then NativeCursor.at_eof)."""
         names = sorted(os.listdir(Path(directory) / 'state'))
         result = {'names': names, 'value': None, 'error': '', 'eof': False, 'sha256': ''}
         if len(names) != 1:
             return result
-        data = (Path(directory) / 'state' / names[0]).read_bytes()
+        data = cls.read_owned(directory, ('state', names[0]), NativeCursor.LIMIT + 1)
+        if data is None or len(data) > NativeCursor.LIMIT:
+            result['error'] = 'native cursor is not a bounded regular file'
+            return result
         result['sha256'] = hashlib.sha256(data).hexdigest()
         try:
             result['value'] = NativeCursor.json(data)
@@ -2778,8 +2832,8 @@ class RsyslogProbe:
         result['eof'] = NativeCursor.at_eof(result['value'], source.stat().st_size)
         return result
 
-    @staticmethod
-    def read_queue(directory):
+    @classmethod
+    def read_queue(cls, directory):
         family = {}
         for name in sorted(os.listdir(directory)):
             if name.startswith('wazuh_alerts'):
@@ -2788,8 +2842,11 @@ class RsyslogProbe:
                 kind = 'file' if stat.S_ISREG(info.st_mode) else ('dir' if stat.S_ISDIR(info.st_mode) else 'other')
                 head = ''
                 if kind == 'file':
-                    with open(path, 'rb') as stream:
-                        head = stream.read(16).decode('ascii', errors='replace')
+                    data = cls.read_owned(directory, (name,), 16)
+                    if data is None:  # replaced after the type check: no longer the regular file that was seen
+                        kind = 'other'
+                    else:
+                        head = data.decode('ascii', errors='replace')
                 family[name] = {'kind': kind, 'head': head}
         return family
 
@@ -2799,7 +2856,8 @@ class RsyslogProbe:
         while time.monotonic() < deadline:
             for name in sorted(os.listdir(Path(directory) / 'state')):
                 try:
-                    value = json.loads((Path(directory) / 'state' / name).read_bytes())
+                    data = self.read_owned(directory, ('state', name), NativeCursor.LIMIT)
+                    value = None if data is None else json.loads(data)
                 except (ValueError, OSError):
                     continue
                 if isinstance(value, dict) and value.get('curr_offs') == size:
@@ -2881,15 +2939,39 @@ class RsyslogProbe:
                 shutil.rmtree(path)
 
     def teardown(self, directory, units):
-        """Stop the units, remove the directory, and report what is still there (judge refuses any residue)."""
+        """Try every cleanup step whatever the others did, then report what is still there.
+
+        A failed ``systemctl stop`` must not leave the other unit running or the private directory behind
+        (AGENTS.md section 5.14): each unit is stopped, each reset, the directory removed (already gone is
+        success, teardown is idempotent) and the leftovers listed. When any step failed, one typed refusal
+        says so after all were tried; the next admission's sweep removes what is left. The judge still
+        refuses any residue a successful teardown reports.
+        """
+        failed = []
+
+        def attempt(step, *arguments, **options):
+            try:
+                return step(*arguments, **options)
+            except (Refused, OSError):
+                failed.append(step)
+                return None
+
+        def remove():
+            try:
+                shutil.rmtree(directory, ignore_errors=False)
+            except FileNotFoundError:
+                pass
         for unit in units:
-            self.r.run(['systemctl', 'stop', unit], allowed=(0, 5), timeout=60, operation='reader behavior probe stop')
+            attempt(self.r.run, ['systemctl', 'stop', unit], allowed=(0, 5), timeout=60, operation='reader behavior probe stop')
         for unit in units:
-            self.r.run(['systemctl', 'reset-failed', unit], allowed=(0, 1, 5), timeout=20, operation='reader behavior probe reset')
-        shutil.rmtree(directory, ignore_errors=False)
-        listing = self.r.run(['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
-                             timeout=20, operation='reader behavior probe leftovers').stdout.strip()
-        return {'directory': Path(directory).exists(), 'units': listing}
+            attempt(self.r.run, ['systemctl', 'reset-failed', unit], allowed=(0, 1, 5), timeout=20,
+                    operation='reader behavior probe reset')
+        attempt(remove)
+        listing = attempt(self.r.run, ['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
+                          timeout=20, operation='reader behavior probe leftovers')
+        if failed or listing is None:
+            raise Refused('reader behavior probe residue could not be removed')
+        return {'directory': Path(directory).exists(), 'units': listing.stdout.strip()}
 
     def observe(self):
         """Run the probe and return its observations. The directory and units never outlive this call."""

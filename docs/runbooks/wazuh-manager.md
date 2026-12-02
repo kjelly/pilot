@@ -171,14 +171,14 @@ restart.
 | 訊息 | 意義 | 處置 |
 |------|------|------|
 | `reader rsyslog series or Ubuntu revision has not been qualified` | 套件版本不是 `8.2312.0-3ubuntu<N>` | 換回受支援的 Ubuntu 套件；新系列依 4.4 另案資格化 |
-| `reader native software identity differs from qualification` | `rsyslogd -v` 的系列與套件不符 | 同上；檢查 `/usr/sbin/rsyslogd` 是否為套件的檔案 |
+| `reader native software identity differs from qualification` | `rsyslogd -v` 的系列與套件不符（只在套件完整性判斷通過之後才執行 `rsyslogd -v`，被判定不是套件檔案的 `rsyslogd` 不會被執行） | 同上；檢查 `/usr/sbin/rsyslogd` 是否為套件的檔案 |
 | `reader governed package is not cleanly installed` | 被治理的套件不是 installed／hold 狀態（半設定、已移除） | 先修復 dpkg 狀態，再重裝該套件 |
 | `reader governed package architecture is not qualified` | 套件不是 amd64 | 不支援；勿在此主機啟用 forwarding 版本交易 |
 | `reader governed file is not owned by an installed package` | 檔案不屬於任何已安裝套件 | 以套件重裝該檔案 |
 | `reader governed file is owned by an unexpected package` | 路徑由預期以外的套件擁有 | 檢查是哪個套件，移除衝突 |
 | `reader governed file is diverted by another package` | 另一個套件以 dpkg-divert 接管該路徑 | 移除 diversion；不然此主機不在支援範圍 |
 | `reader governed file is missing or has an unsafe type, owner or link count` | 檔案缺失、被 symlink 取代、非 root 擁有、可被他人寫入或有多個 hard link | 重裝套件還原檔案屬性 |
-| `reader governed file has no package checksum` | 套件的 md5sums／Conffiles 清單缺失，無法判斷 | 重裝套件；不會被略過 |
+| `reader governed file has no package checksum` | 套件的 md5sums（套件出貨的檔案）或 `dpkg-query -W -f='${Conffiles}'`（conffile，例如 `/etc/apparmor/parser.conf`，不在 md5sums 裡）沒有這個檔案已安裝版本的 md5。Conffiles 行只有 `<路徑> <md5>` 兩欄才算；帶 `obsolete`（md5 是舊版的、套件已不擁有該檔）或 `newconffile remove-on-upgrade`（沒有 md5）旗標的行不算，因為 `dpkg --verify` 對還原成 `obsolete` md5 的檔案不會回報 | 重裝套件；不會被略過 |
 | `reader governed file does not match its package checksum` | 檔案內容與套件的 checksum 不同 | 重裝套件；若是本地刻意修改，不在支援範圍 |
 | `reader package verification reports a governed file as changed` | `dpkg --verify` 回報被治理的檔案已改 | 同上 |
 | `reader package verification output is not understood` | `dpkg --verify` 的輸出格式不認得 | 回報；不要放寬判斷 |
@@ -190,10 +190,10 @@ restart.
 | `reader behavior probe ran an unexpected executable or AppArmor profile` | probe 不是 `/usr/sbin/rsyslogd`，或 AppArmor profile 不是 enforce | 修復 AppArmor 狀態後重試 |
 | `reader behavior probe loaded modules other than the package checked set` | probe 載入了不受套件檢查的模組 | 檢查 rsyslog 模組目錄是否多了檔案 |
 | `reader behavior probe input never reached a complete end position` | probe 讀不到檔尾 | 重試；重複發生則回報 |
-| `reader behavior probe cursor is not the qualified native format` / `cursor name is not the qualified native identifier` | cursor 格式或名稱與 coordinator 不同 | 這個 build 的格式已變，不支援，勿繼續；回報 |
-| `reader behavior probe queue is not the qualified classic file family` | queue 檔案家族不是 classic | 同上 |
+| `reader behavior probe cursor is not the qualified native format` / `cursor name is not the qualified native identifier` | cursor 格式或名稱與 coordinator 不同，或 cursor 不是一般檔案、超過上限（probe 以 root 讀取 `syslog` 帳號寫的檔案，不跟隨 symlink，FIFO、目錄、裝置一律當作不是一般檔案） | 這個 build 的格式已變，不支援，勿繼續；回報 |
+| `reader behavior probe queue is not the qualified classic file family` | queue 檔案家族不是 classic，或其中的檔案不是一般檔案（symlink、FIFO、目錄；讀取同樣不跟隨 symlink） | 同上 |
 | `reader behavior probe changed its cursor across a restart` / `did not replay each queued message exactly once` / `left queue files after the replay` | 此 build 不能證明重啟後恰好一次重播 | 不支援，勿繼續；回報 |
-| `reader behavior probe residue could not be removed` | probe 的 unit 或目錄沒有被移除 | 下一次 admission 會在 coordinator lock 內清掃；仍殘留則手動確認 `pilot-wazuh-probe-*` 的 unit 與目錄 |
+| `reader behavior probe residue could not be removed` | probe 的清理有一步失敗（停止 unit、reset-failed、移除目錄、列出殘留）。每一步都會嘗試，一個 `systemctl stop` 失敗不會讓另一個 unit 或私有目錄留下；全部試過後才回報這個訊息。probe 本身因別的原因被拒絕時，操作者看到的仍是那個原因 | 下一次 admission 會在 coordinator lock 內清掃；仍殘留則手動確認 `pilot-wazuh-probe-*` 的 unit 與目錄 |
 | `reader behavior probe observations are malformed` | 內部錯誤 | 回報 |
 | `loaded imfile module differs from qualified on-disk identity` | 已啟用的 reader：執行中的 rsyslogd 載入的 `imfile.so` 與磁碟上的不同（套件已更新但 rsyslog 尚未重啟） | 在交易之外重啟 rsyslog 後重試 |
 | `actual native reader queue engine has not been qualified` | transport 不是 tcp，或設定了 `queue.diskqueuetype` | 不支援這個設定 |

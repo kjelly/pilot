@@ -74,20 +74,24 @@ class Rsyslog:
 
     Modeled leaves, each answered from a native capture of the chosen build (Ubuntu 24.04, by default
     rsyslog 8.2312.0-3ubuntu9.2, internal/spec/testdata/native-captures):
-    the governed on-disk files (rsyslogd and the modules omfwd/imfile load) are private files whose
-    package checksums are written to a private dpkg info directory, `rsyslogd -v`, and the dpkg
-    commands PackageIntegrity runs (`dpkg-query -W`/`-S`, `dpkg-divert --truename`, `dpkg --verify`)
-    with the captured answers, and /proc/<pid>/maps (rsyslog-maps.*.txt, with only the device, inode
-    and path of imfile.so substituted by the private file's). The behavior probe is the one leaf that
-    needs a live daemon: observe returns the capture's own probe observation. Only the root UID of
-    the private files is substituted. The comparison itself (series, integrity, identity, mapping) is
-    production code: qualify is never stubbed. Knobs for faults: version, verify, owners, truename,
-    probe_observation.
+    the governed on-disk files (rsyslogd and the modules omfwd/imfile load; with ``prestart`` also the
+    files the stock prestart reads or runs, ReaderPrestart.GOVERNED) are private files whose package
+    checksums are written to a private dpkg info directory exactly where dpkg keeps them: the md5sums list
+    for a file the package ships, the `${Conffiles}` field for a conffile (dpkg-conffiles.ubuntu2404.json:
+    /etc/apparmor/parser.conf is NOT in apparmor.md5sums, only its Conffiles line carries the md5, and the
+    private parser.conf holds the real stock bytes so that line is served exactly as captured). Also modeled:
+    `rsyslogd -v`, and the dpkg commands PackageIntegrity runs (`dpkg-query -W`/`-S`, `dpkg-divert
+    --truename`, `dpkg --verify`) with the captured answers, and /proc/<pid>/maps (rsyslog-maps.*.txt, with
+    only the device, inode and path of imfile.so substituted by the private file's). The behavior probe is
+    the one leaf that needs a live daemon: observe returns the capture's own probe observation. Only the
+    root UID of the private files is substituted. The comparison itself (series, integrity, identity,
+    mapping) is production code: qualify is never stubbed. Knobs for faults: version, verify, owners,
+    truename, banner, probe_observation, conffiles_capture (the captured Conffiles answers by package).
     """
     ENGINE = '/usr/sbin/rsyslogd'
     MODULE = '/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so'
 
-    def __init__(self, root, build=None):
+    def __init__(self, root, build=None, prestart=False):
         self.captures = captures
         self.build = build or 'ubuntu2404-8.2312.0-3ubuntu9.2'
         self.q = captures.qualification(self.build)
@@ -95,26 +99,62 @@ class Rsyslog:
         folder.mkdir()
         self.info = folder / 'dpkg-info'
         self.info.mkdir()
+        self.governed = dict(w.RsyslogBuild.GOVERNED)
+        if prestart:
+            self.governed.update(w.ReaderPrestart.GOVERNED)
+        capture = captures.conffiles()
+        self.conffiles_capture = capture['builds'][self.build]['conffiles'] if self.build in capture['builds'] else {}
         self.private = {}
-        for index, path in enumerate(w.RsyslogBuild.GOVERNED):
+        for index, path in enumerate(self.governed):
             private = (folder / Path(path).name).resolve()
-            private.write_bytes(('modeled native %s identity %d' % (Path(path).name, index)).encode())
-            private.chmod(0o755 if path == self.ENGINE else 0o644)
+            if path == capture['parser_conf']['path']:
+                private.write_bytes(capture['parser_conf']['content'].encode())
+            else:
+                private.write_bytes(('modeled native %s identity %d' % (Path(path).name, index)).encode())
+            private.chmod(int(self.q['integrity'][path]['mode'], 8))
             self.private[path] = private
         self.engine, self.module = self.private[self.ENGINE], self.private[self.MODULE]
         self.version = self.q['packages']['rsyslog']['fields']['Version']
         self.verify = ''.join(line + '\n' for item in self.q['dpkg_verify'].values() for line in item['stdout'].splitlines())
         self.owners, self.truename = {}, {}
+        self.banner = wazuh_models.capture('rsyslogd-v.ubuntu2404.rc0.txt')
         self.probe_observation = captures.probe_observation(self.q)
         self.probes = 0
         self.commands = []
+        self.conffile_md5 = {}
         self.write_checksums()
 
     def write_checksums(self):
-        """The package checksum lists dpkg keeps (`<md5>  <path without the leading slash>`), for the private files."""
-        lines = [hashlib.md5(private.read_bytes(), usedforsecurity=False).hexdigest() + '  ' + path.lstrip('/')
-                 for path, private in self.private.items()]
-        (self.info / 'rsyslog.md5sums').write_text('\n'.join(lines) + '\n')
+        """The package databases dpkg keeps for the private files, as a package update rewrites them together with the files.
+
+        A file the package ships gets a line of `<package>.md5sums` (`<md5>  <name without the leading slash>`,
+        under the spelling the real list uses: /sbin/apparmor_parser, not /usr/sbin/...). A conffile gets no line
+        there: its md5 is kept for the `${Conffiles}` answer (conffiles()), exactly where the capture says
+        the checksum came from.
+        """
+        lists, self.conffile_md5 = {}, {}
+        for path, private in self.private.items():
+            md5 = hashlib.md5(private.read_bytes(), usedforsecurity=False).hexdigest()
+            kind, _, name = self.q['integrity'][path]['expected_from'].partition(':')
+            if kind == 'md5sums':
+                lists.setdefault(self.governed[path], []).append(md5 + '  ' + name)
+            else:
+                assert kind == 'dpkg-status-Conffiles', kind
+                self.conffile_md5[path] = md5
+        for package, lines in lists.items():
+            (self.info / (package + '.md5sums')).write_text('\n'.join(lines) + '\n')
+
+    def conffiles(self, package):
+        """`dpkg-query -W -f=${Conffiles}\\n <package>` as captured (leading space, one conffile per line); only the
+        md5 of a governed conffile follows the private file's current bytes, so a modeled package update that
+        replaces the file and its checksum together changes that one value and nothing else."""
+        lines = []
+        for line in self.conffiles_capture[package]['stdout'].splitlines(keepends=True):
+            fields = line.split()
+            if len(fields) == 2 and fields[0] in self.conffile_md5 and fields[1] != self.conffile_md5[fields[0]]:
+                line = line.replace(fields[1], self.conffile_md5[fields[0]], 1)
+            lines.append(line)
+        return ''.join(lines)
 
     def enter(self, case, root_uid=None, observe=True):
         """Point the production qualify at this engine for the duration of one test case.
@@ -142,9 +182,11 @@ class Rsyslog:
         argv = [str(value) for value in argv]
         self.commands.append(argv)
         if argv == [str(self.engine), '-v']:
-            return subprocess.CompletedProcess(argv, 0, wazuh_models.capture('rsyslogd-v.ubuntu2404.rc0.txt'), '')
+            return subprocess.CompletedProcess(argv, 0, self.banner, '')
         if argv[:2] == ['dpkg-query', '-W'] and '${Conffiles}' in argv[2]:
-            return subprocess.CompletedProcess(argv, 0, '', '')
+            if argv[-1] not in self.conffiles_capture:
+                return subprocess.CompletedProcess(argv, 1, '', 'dpkg-query: no packages found matching ' + argv[-1] + '\n')
+            return subprocess.CompletedProcess(argv, 0, self.conffiles(argv[-1]), '')
         if argv[:2] == ['dpkg-query', '-W']:
             name = argv[-1]
             field = self.q['packages'].get(name)

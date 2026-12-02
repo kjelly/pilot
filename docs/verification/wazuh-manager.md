@@ -224,12 +224,17 @@ admission 時任何一項不成立，一律在停機或 mutation 之前以固定
   reader prestart 的 `rsyslog.service`、`reload-apparmor-profile`、`dash`、`aa-status`、`apparmor_parser`、
   `parser.conf`）必須就是其 Ubuntu 套件出貨的檔案：套件狀態為 installed（或 hold）、`dpkg-query -S` 證明由該套件擁有
   且沒有被其他套件 divert、檔案為 root 擁有的一般檔案、不可被他人寫入、只有單一 hard link、內容 md5 與套件的
-  `md5sums`／Conffiles 相符，且 `dpkg --verify` 沒有回報這些檔案。一個沒有 checksum 清單的套件無法判斷，會被拒絕而不是被略過。
+  `md5sums`／Conffiles 相符，且 `dpkg --verify` 沒有回報這些檔案。套件出貨的檔案看 `<package>.md5sums`；conffile（例如
+  `/etc/apparmor/parser.conf`）不在 md5sums 裡，看 `dpkg-query -W -f='${Conffiles}'` 的 ` <路徑> <md5>` 行，帶 `obsolete` 或
+  `newconffile` 旗標的行不算已安裝版本的 checksum。一個沒有 checksum 的檔案無法判斷，會被拒絕而不是被略過。
+  套件完整性先判斷，通過之後才執行 `rsyslogd -v`：被判定不是套件檔案的 `rsyslogd` 不會被執行。
 - **行為 probe**：admission 啟動一個私有的 rsyslogd（transient systemd unit，自己的設定與 spool 目錄，只載入
   production 的 imfile input 與 tcp omfwd action、相同的 queue 屬性），讀六行 nonce 後以 SIGTERM 停止，再啟動並開 listener，
   要求：cursor 是 coordinator 讀得懂的 native 格式且到達 EOF、queue 為 classic 檔案家族、每個 nonce 在重啟後**恰好**送達
   一次、重啟前後 cursor 不變、重播後 queue 為空、只載入經套件檢查的模組、AppArmor profile 為 enforce、
-  unit 與目錄皆已清除。probe 不碰 production reader 的 process、spool 與 port；unit 帶 `RuntimeMaxSec`，
+  unit 與目錄皆已清除。probe 以 root 讀 `syslog` 帳號寫的 cursor 與 queue 檔案，不跟隨 symlink（逐層以 `O_NOFOLLOW` 開啟、
+  在已開啟的 descriptor 上判斷是一般檔案、有讀取上限），其他型別一律當作未通過；清理的每一步都會嘗試，失敗後才一併回報。
+  probe 不碰 production reader 的 process、spool 與 port；unit 帶 `RuntimeMaxSec`，
   coordinator 被中斷時不會留下執行中的 rsyslogd，下一次 probe 在 coordinator lock 內清掉殘留。
 - **何時資格化**：只有「已停用且保留 cursor／queue」與「已啟用」的 reader 有 identity 需要資格化；從未設定與
   已停用且沒有保留資料者維持不資格化，一般 enable／migration 路徑不變。preview／check 只做靜態檢查（系列與套件完整性），

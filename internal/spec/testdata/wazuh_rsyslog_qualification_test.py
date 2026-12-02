@@ -10,14 +10,17 @@ VM. It certifies the driver's bookkeeping and crash safety, not rsyslog: the beh
 builds is what the captured observations in R3 judge, and target evidence still requires a run on
 a real host.
 """
+import contextlib
 import copy
 import functools
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -378,6 +381,159 @@ class IntegrityCollectorTests(Case):
         engine.q['packages']['rsyslog']['raw'] = raw.replace('ii ', 'hi ')
         w.RsyslogBuild(runner).static()
 
+    # --- a build is not executed before its package evidence is accepted (verify, then execute) ---------
+    def executed(self, engine, runner):
+        return [argv for argv in runner.argv if argv == [str(engine.engine), '-v']]
+
+    def test_nothing_of_the_build_is_executed_before_its_package_evidence_is_accepted(self):
+        def package_state(engine, status):
+            engine.q['packages']['rsyslog']['raw'] = engine.q['packages']['rsyslog']['raw'].replace('ii ', status)
+        faults = (
+            ('rsyslogd edited in place', lambda engine: engine.engine.write_bytes(b'edited'), 'does not match its package checksum'),
+            ('imfile.so edited in place', lambda engine: engine.module.write_bytes(b'edited'), 'does not match its package checksum'),
+            ('rsyslogd group writable', lambda engine: engine.engine.chmod(0o775), 'missing or has an unsafe type'),
+            ('rsyslogd replaced by a symlink', lambda engine: (engine.engine.rename(engine.engine.with_name('real')),
+                                                             engine.engine.symlink_to('real')), 'symlink'),
+            ('rsyslogd diverted by another package', lambda engine: engine.truename.update({ENGINE: ENGINE + '.distrib'}),
+             'diverted by another package'),
+            ('dpkg --verify reports rsyslogd', lambda engine: setattr(engine, 'verify', '??5?????? ' + ENGINE + '\n'),
+             'reports a governed file as changed'),
+            ('checksum list gone', lambda engine: (engine.info / 'rsyslog.md5sums').unlink(), 'has no package checksum'),
+            ('revision not qualified', lambda engine: setattr(engine, 'version', '8.2610.0-0adiscon1noble1'),
+             'series or Ubuntu revision has not been qualified'),
+            ('package half configured', lambda engine: package_state(engine, 'iF '), 'not cleanly installed'),
+        )
+        for label, change, expected in faults:
+            with self.subTest(fault=label):
+                engine, runner = self.model()
+                change(engine)
+                self.refused(expected, w.RsyslogBuild(runner).static)
+                self.assertTrue(runner.argv, 'the package questions were asked')
+                self.assertEqual(self.executed(engine, runner), [], 'rsyslogd -v ran although the package evidence was refused')
+
+    def test_the_banner_is_asked_last_and_once_and_is_still_judged(self):
+        engine, runner = self.model()
+        w.RsyslogBuild(runner).static()
+        self.assertEqual(self.executed(engine, runner), [[str(engine.engine), '-v']])
+        self.assertEqual(runner.argv[-1], [str(engine.engine), '-v'], 'every dpkg question comes before the execution')
+        engine, runner = self.model()
+        engine.banner = 'rsyslogd  8.2610.0 (aka 2026.01.12) compiled with:\n'
+        self.refused('native software identity differs from qualification', w.RsyslogBuild(runner).static)
+        self.assertEqual(runner.argv[-1], [str(engine.engine), '-v'], 'a banner fault is found after the evidence passed')
+        engine, runner = self.model()
+        engine.banner = ''
+        self.refused('native software identity differs from qualification', w.RsyslogBuild(runner).static)
+
+    # --- a conffile's package checksum is its Conffiles line, not an md5sums line (finding F1) ----------
+    PARSER = '/etc/apparmor/parser.conf'
+    CONFFILES = ['dpkg-query', '-W', '-f=${Conffiles}\n', 'apparmor']
+
+    def prestart(self, build=NINE_TWO):
+        engine = native_model.Rsyslog(self.temp(), build, prestart=True).enter(self)
+        return engine, Commands(engine.run)
+
+    def test_the_captured_database_keeps_the_conffile_checksum_only_in_the_conffiles_field(self):
+        capture = captures.conffiles()
+        stock = hashlib.md5(capture['parser_conf']['content'].encode(), usedforsecurity=False).hexdigest()
+        self.assertEqual(stock, capture['parser_conf']['md5'])
+        self.assertEqual(sorted(capture['builds']), sorted(UBUNTU))
+        for build, record in capture['builds'].items():
+            with self.subTest(build=build):
+                self.assertFalse(record['parser_conf_in_apparmor_md5sums'])
+                self.assertTrue(record['parser_conf_in_apparmor_conffiles_list'])
+                self.assertNotIn('parser.conf', record['md5sums_files']['apparmor'])
+                self.assertNotIn('etc/', record['md5sums_files']['apparmor'], 'no conffile is an md5sums member of apparmor')
+                text = record['conffiles']['apparmor']['stdout']
+                self.assertIn(' ' + self.PARSER + ' ' + stock + '\n', text, 'one leading space, path, md5')
+                self.assertTrue(all(line.startswith(' ') and len(line.split()) == 2 for line in text.splitlines()))
+                self.assertEqual(record['conffiles']['apparmor']['argv'], self.CONFFILES[:2] + [self.CONFFILES[2]] + ['apparmor'])
+                self.assertEqual(record['conffiles']['dash']['stdout'], '\n', 'a package without conffiles answers an empty field')
+                self.assertEqual({row['rc'] for row in record['conffiles'].values()}, {0})
+                real = captures.qualification(build)['integrity'][self.PARSER]
+                self.assertEqual((real['expected_md5'], real['expected_from']), (stock, 'dpkg-status-Conffiles:' + self.PARSER))
+
+    def test_the_model_serves_parser_conf_only_through_conffiles_exactly_as_captured(self):
+        for build in UBUNTU:
+            with self.subTest(build=build):
+                engine, runner = self.prestart(build)
+                self.assertFalse(any(self.PARSER.lstrip('/') in path.read_text() for path in engine.info.glob('*.md5sums')))
+                self.assertEqual(engine.conffiles('apparmor'), captures.conffiles()['builds'][build]['conffiles']['apparmor']['stdout'],
+                                 'the real stock bytes make the captured line current: it is served verbatim')
+                table = w.PackageIntegrity(runner).checksums({self.PARSER: 'apparmor'})
+                self.assertEqual(table, {self.PARSER: captures.conffiles()['parser_conf']['md5']})
+
+    def test_prestart_members_pass_and_only_the_conffile_package_is_asked_for_conffiles(self):
+        for build in UBUNTU:
+            with self.subTest(build=build):
+                engine, runner = self.prestart(build)
+                w.PackageIntegrity(runner).check(w.ReaderPrestart.GOVERNED)
+                asked = [argv for argv in runner.argv if len(argv) > 2 and '${Conffiles}' in argv[2]]
+                self.assertEqual(asked, [self.CONFFILES], 'Conffiles is asked once, for the one package that owns an /etc governed file')
+                self.assertEqual(len([argv for argv in runner.argv if argv[:2] == ['dpkg-query', '-W'] and '${Conffiles}' not in argv[2]]), 3,
+                                 'package state for rsyslog, dash and apparmor')
+
+    def test_a_governed_set_without_an_etc_file_never_asks_for_conffiles(self):
+        engine, runner = self.model()
+        w.RsyslogBuild(runner).static()
+        self.assertFalse([argv for argv in runner.argv if len(argv) > 2 and '${Conffiles}' in argv[2]])
+
+    def test_conffile_checksum_triggers(self):
+        capture = captures.conffiles()
+        stock = capture['parser_conf']['md5']
+        steps = {step['step'].split(':')[0]: step for step in capture['obsolete']['steps']}
+        line = lambda text: next(item for item in text.splitlines() if item.endswith(' obsolete'))
+        obsolete = line(steps['and the Conffiles field still lists it as obsolete']['stdout'])
+        self.assertRegex(obsolete, r'^ /etc/pilot-probe/b\.conf [0-9a-f]{32} obsolete$')
+        flagged = capture['flag_lines']['packagekit']['stdout'].splitlines()[0]
+        self.assertEqual(flagged, ' /etc/dbus-1/system.d/org.freedesktop.PackageKit.conf newconffile remove-on-upgrade')
+
+        def replaced(new):
+            def change(engine):
+                text = engine.conffiles_capture['apparmor']['stdout']
+                engine.conffiles_capture['apparmor']['stdout'] = re.sub(r'^ ' + re.escape(self.PARSER) + r' [0-9a-f]{32}$', new, text, flags=re.M)
+                self.assertNotEqual(engine.conffiles_capture['apparmor']['stdout'], text)
+            return change
+
+        def edited(engine):
+            engine.private[self.PARSER].write_bytes(engine.private[self.PARSER].read_bytes() + b'# edited locally\n')
+        no_line = lambda engine: engine.conffiles_capture['apparmor'].update(stdout=''.join(
+            item for item in engine.conffiles_capture['apparmor']['stdout'].splitlines(keepends=True) if self.PARSER not in item))
+        cases = (
+            # the file is not what dpkg recorded: dpkg --verify is the modeled clean capture, the Conffiles md5 refuses it
+            ('conffile edited in place', edited, 'does not match its package checksum'),
+            # a package database that records another md5 for the file (the model serves the md5 it is told the package ships)
+            ('Conffiles records another md5', lambda engine: engine.conffile_md5.update({self.PARSER: '0' * 32}),
+             'does not match its package checksum'),
+            ('no Conffiles line for the file', no_line, 'has no package checksum'),
+            ('package unknown to dpkg-query', lambda engine: engine.conffiles_capture.pop('apparmor'), 'has no package checksum'),
+            # real dpkg lines with a third token: the file is intact, md5 equal, and still no checksum of the installed package
+            ('obsolete line, file intact', replaced(' ' + self.PARSER + ' ' + stock + obsolete[obsolete.index(' obsolete'):]), 'has no package checksum'),
+            ('newconffile remove-on-upgrade line', replaced(' ' + self.PARSER + flagged[flagged.index(' newconffile'):]), 'has no package checksum'),
+        )
+        for label, change, expected in cases:
+            with self.subTest(case=label):
+                engine, runner = self.prestart()
+                w.PackageIntegrity(runner).check(w.ReaderPrestart.GOVERNED)  # the same model passes unmodified
+                engine, runner = self.prestart()
+                change(engine)
+                self.refused(expected, w.PackageIntegrity(runner).check, w.ReaderPrestart.GOVERNED)
+
+    def test_an_obsolete_conffile_is_what_dpkg_cannot_see(self):
+        # The real dpkg answers recorded for a conffile put back to the md5 its OBSOLETE line records: owned, not diverted,
+        # dpkg --verify silent. Only the third token tells it is no longer part of the installed package.
+        steps = {step['step']: step for step in captures.conffiles()['obsolete']['steps']}
+        silent = steps['the file is put back to the md5 the obsolete line records: dpkg --verify is silent']
+        self.assertEqual((silent['rc'], silent['stdout']), (0, ''))
+        self.assertEqual(steps['and it is still owned']['stdout'], 'pilot-probe: /etc/pilot-probe/b.conf\n')
+        self.assertIn(captures.conffiles()['obsolete']['reverted_md5'] + ' obsolete', steps['and the Conffiles field still lists it as obsolete']['stdout'])
+        engine, runner = self.prestart()
+        stock = captures.conffiles()['parser_conf']['md5']
+        text = engine.conffiles_capture['apparmor']['stdout']
+        engine.conffiles_capture['apparmor']['stdout'] = text.replace(' ' + self.PARSER + ' ' + stock + '\n', ' ' + self.PARSER + ' ' + stock + ' obsolete\n')
+        self.assertEqual(engine.verify, '', 'dpkg --verify is silent for this file, as captured')
+        self.refused('has no package checksum', w.PackageIntegrity(runner).check, w.ReaderPrestart.GOVERNED)
+        self.assertEqual(w.PackageIntegrity(runner).checksums({self.PARSER: 'apparmor'}), {self.PARSER: None})
+
 
 # ----------------------------------------------------------------------------------------------
 # R3: the behavior probe's judgement
@@ -593,13 +749,18 @@ class Host:
     """systemd-run, systemctl and the private rsyslogd the probe starts, over a real directory, real
     sockets and a redirected /proc. The daemon's observable behavior follows the captures (the cursor
     file text and name, the .qi + .0000000N queue family saved at SIGTERM, a replay of the saved queue
-    after the restart, the queue files removed once drained). Knobs make it misbehave."""
+    after the restart, the queue files removed once drained). Knobs make it misbehave, including what the
+    unprivileged account the daemon drops to can do to the files the probe reads as root (cursor_hostile,
+    state_link, queue_hostile: a symlink to a file outside the spool, a FIFO, a directory, an oversize file)
+    and a systemctl that fails (fail_stop, fail_listing)."""
     MODULES = tuple(w.RsyslogBuild.DIRECTORY + name for name in ('imfile.so', 'lmnet.so', 'lmnetstrms.so', 'lmtcpclt.so'))
 
     def __init__(self, case, root, canonical=True):
-        self.spool, self.proc = root / 'spool', root / 'proc'
+        self.spool, self.proc, self.outside = root / 'spool', root / 'proc', root / 'outside'
         self.spool.mkdir(mode=0o700)
         self.proc.mkdir()
+        self.outside.mkdir()
+        self.listings, self.released = 0, []
         self.units, self.starts, self.chowns, self.knobs, self.occupied = {}, [], [], {}, []
         self.pid = 4000
         account = types.SimpleNamespace(pw_uid=os.geteuid(), gr_gid=os.getegid())
@@ -636,10 +797,15 @@ class Host:
         if argv[0] != 'systemctl':
             return None
         if argv[1] == 'list-units':
+            self.listings += 1
+            if self.knobs.get('fail_listing') == self.listings:
+                return done(1)
             return done(0, ''.join('%s.service loaded %s running Transient\n' % (name, 'active' if state['active'] else 'activating')
                                    for name, state in sorted(self.units.items())
                                    if re.fullmatch(argv[-1].replace('*', '.*'), name + '.service')))
         unit = argv[2].removesuffix('.service')
+        if argv[1] == 'stop' and unit.rsplit('-', 1)[1] in self.knobs.get('fail_stop', ()):
+            return done(1)
         if argv[1] == 'show':
             state = self.units.get(unit)
             running = bool(state and state['active'])
@@ -693,6 +859,63 @@ class Host:
             cursor.write_text('{ "filename": %s, "prev_was_nl": 0, "curr_offs": %d, "strt_offs": %d }' % (
                 json.dumps(str(source)).replace('/', '\\/'), offset, offset))
             cursor.chmod(0o600)
+            when, kind = self.knobs.get('cursor_hostile', (None, None))
+            if when == 'start':
+                self.hostile(cursor, kind)
+            if self.knobs.get('state_link'):
+                moved = self.outside / 'state'
+                (directory / 'state').rename(moved)
+                (directory / 'state').symlink_to(moved)
+
+    def hostile(self, path, kind):
+        """What the account the daemon drops to can make of a name in its own directory, which the probe reads as root.
+
+        A symlink points at a copy outside the spool that holds exactly what the probe expects to find, so
+        a reader that follows it would be satisfied."""
+        data = path.read_bytes() if path.exists() else b''
+        path.unlink(missing_ok=True)
+        if kind == 'symlink':
+            target = self.outside / ('copy-of-' + path.name)
+            target.write_bytes(data)
+            path.symlink_to(target)
+        elif kind == 'fifo':
+            os.mkfifo(path)
+        elif kind == 'directory':
+            path.mkdir()
+        elif kind == 'oversize':
+            path.write_bytes(data + b' ' * (w.NativeCursor.LIMIT + 1))
+        else:
+            raise AssertionError(kind)
+
+    @contextlib.contextmanager
+    def watchdog(self, grace=3.0):
+        """A reader that opens a FIFO without O_NONBLOCK waits for a writer for ever. After ``grace`` seconds
+        be that writer, so that a regression fails the test it breaks instead of hanging the suite, and say so:
+        the probe must never have been waiting on a FIFO at all (a correct read returns at once)."""
+        done, seen = threading.Event(), {}
+
+        def release():
+            while not done.is_set():
+                try:
+                    for path in self.spool.rglob('*'):
+                        if stat.S_ISFIFO(path.lstat().st_mode) and time.monotonic() - seen.setdefault(path, time.monotonic()) > grace:
+                            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                            self.released.append(path.name)
+                except OSError:
+                    pass
+                time.sleep(0.02)
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(5)
+        self.released_check()
+
+    def released_check(self):
+        if self.released:
+            raise AssertionError('the probe was blocked reading a FIFO: ' + repr(self.released))
 
     def make_proc(self, pid):
         folder = self.proc / str(pid)
@@ -732,6 +955,10 @@ class Host:
             state['thread'].join(5)
         directory = state['directory']
         if state['active'] and directory.exists():
+            when, kind = self.knobs.get('cursor_hostile', (None, None))
+            if when == 'stop' and not state['replay']:
+                for cursor in (directory / 'state').iterdir():
+                    self.hostile(cursor, kind)
             if state['replay']:
                 if not self.knobs.get('keep_queue'):
                     for path in directory.glob('wazuh_alerts*'):
@@ -740,18 +967,22 @@ class Host:
                 (directory / 'wazuh_alerts.qi').write_text('<OPB:1:qqueue:1:\n+iQueueSize:2:1:6:\n')
                 (directory / 'wazuh_alerts.00000001').write_text('<Obj:1:msg:1:\n' + ''.join(
                     '+pszRawMsg:1:%d:%s:\n' % (len(message), message) for message in state['messages']))
+                if self.knobs.get('queue_hostile'):
+                    self.hostile(directory / 'wazuh_alerts.qi', self.knobs['queue_hostile'])
             elif self.knobs.get('queue') == 'newer':
                 (directory / 'wazuh_alerts.da-engine').write_text('')
                 (directory / 'wazuh_alerts.segq').mkdir(exist_ok=True)
         shutil.rmtree(self.proc / str(state['pid']), ignore_errors=True)
 
-    def seed_stale(self, name, active=True):
+    def seed_stale(self, name, active=True, count=1):
         """What a coordinator killed in the middle of a probe leaves: the directory and a unit that is still up."""
         directory = self.spool / name
         (directory / 'state').mkdir(parents=True)
         (directory / 'probe.conf').write_text('# stale\n')
-        self.units[name + '-1'] = {'pid': 1, 'active': active, 'directory': directory, 'port': 0, 'stop': threading.Event(),
-                                   'thread': None, 'messages': [], 'replay': False, 'config': ''}
+        for number in range(1, count + 1):
+            self.units['%s-%d' % (name, number)] = {'pid': number, 'active': active, 'directory': directory, 'port': 0,
+                                                    'stop': threading.Event(), 'thread': None, 'messages': [], 'replay': False,
+                                                    'config': ''}
         return directory
 
 
@@ -913,6 +1144,190 @@ class ProbeDriverTests(Case):
                 cursor.write_text(cursor.read_text().rstrip(' }') + ', "inode_gen": 1, "line_number": 6 }')
         with mock.patch.object(host, 'start_unit', start):
             self.refused('cursor is not the qualified native format', self.run_probe, runner)
+
+    # --- the probe reads, as root, names the unprivileged daemon account made (finding F3) ---------------
+    NATIVE = 'cursor is not the qualified native format'
+    NEVER = 'never reached a complete end position'
+
+    def test_a_cursor_the_daemon_account_replaced_is_never_read_through(self):
+        cases = (
+            # while the daemon is up the cursor is the link: the input is never seen to reach the end
+            ('start', 'symlink', self.NEVER), ('start', 'fifo', self.NEVER), ('start', 'directory', self.NEVER),
+            # the cursor reached the end and is replaced before the coordinator reads it back at the stop
+            ('stop', 'symlink', self.NATIVE), ('stop', 'fifo', self.NATIVE), ('stop', 'directory', self.NATIVE),
+            ('stop', 'oversize', self.NATIVE), ('start', 'oversize', self.NATIVE))
+        for when, kind, expected in cases:
+            with self.subTest(when=when, kind=kind):
+                host, runner = self.host()
+                host.knobs['cursor_hostile'] = (when, kind)
+                with host.watchdog():
+                    self.refused(expected, self.run_probe, runner)
+                self.assertEqual((os.listdir(host.spool), host.units), ([], {}), 'a refused probe leaves nothing behind')
+
+    def test_a_state_directory_that_became_a_link_is_not_entered(self):
+        host, runner = self.host()
+        host.knobs['state_link'] = True
+        self.refused(self.NEVER, self.run_probe, runner)
+        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+        self.assertTrue((host.outside / 'state').is_dir(), 'what the link pointed at is not removed by the probe cleanup')
+
+    def test_a_queue_file_that_is_not_a_regular_file_is_refused(self):
+        for kind in ('symlink', 'fifo'):
+            with self.subTest(kind=kind):
+                host, runner = self.host()
+                host.knobs['queue_hostile'] = kind
+                with host.watchdog():
+                    self.refused('queue is not the qualified classic file family', self.run_probe, runner)
+                self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+
+    def test_a_queue_head_swapped_for_a_link_after_the_type_check_is_not_read_through(self):
+        host, runner = self.host()
+        original, swapped = Path.lstat, []
+
+        def lstat(path, *args, **kwargs):
+            info = original(path, *args, **kwargs)
+            if path.name == 'wazuh_alerts.qi' and not swapped:
+                swapped.append(path)
+                host.hostile(path, 'symlink')  # the file is regular when it is looked at, a link when it is opened
+            return info
+        with mock.patch.object(Path, 'lstat', lstat):
+            self.refused('queue is not the qualified classic file family', self.run_probe, runner)
+        self.assertEqual(len(swapped), 1, 'the race was staged')
+        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+
+    # --- teardown tries every step (finding F5, AGENTS.md section 5.14) ---------------------------------
+    def stale(self, **knobs):
+        host, runner = self.host()
+        host.knobs.update(knobs)
+        name = w.RsyslogProbe.PREFIX + 'cafe0001'
+        directory = host.seed_stale(name, count=2)
+        return host, runner, directory, [name + '-1', name + '-2']
+
+    def stops(self, runner, verb='stop'):
+        return [argv[2] for argv in runner.argv if argv[:2] == ['systemctl', verb]]
+
+    def test_a_first_stop_that_fails_does_not_leave_the_second_unit_or_the_directory(self):
+        host, runner, directory, units = self.stale(fail_stop={'1'})
+        self.refused('reader behavior probe residue could not be removed',
+                     w.RsyslogProbe(runner).teardown, directory, units)
+        self.assertEqual(self.stops(runner), units, 'every unit was stopped although the first stop failed')
+        self.assertEqual(self.stops(runner, 'reset-failed'), units)
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(host.units), [units[0]], 'only the unit whose stop failed is left, and it is not hidden')
+        self.assertEqual(runner.argv[-1][:3], ['systemctl', 'list-units', '--all'], 'the leftovers were listed last')
+        # the next admission removes what a failed teardown could not
+        host.knobs.clear()
+        self.run_probe(runner)
+        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+
+    def test_a_second_stop_that_fails_still_removes_the_directory(self):
+        host, runner, directory, units = self.stale(fail_stop={'2'})
+        self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
+        self.assertEqual(self.stops(runner), units)
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(host.units), [units[1]])
+
+    def test_a_directory_that_cannot_be_removed_does_not_skip_the_units_or_the_listing(self):
+        host, runner, directory, units = self.stale()
+        real = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path) == directory:
+                raise PermissionError(13, 'Permission denied', str(path))
+            return real(path, *args, **kwargs)
+        with mock.patch.object(shutil, 'rmtree', rmtree):
+            self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
+        self.assertEqual(self.stops(runner), units)
+        self.assertEqual(self.stops(runner, 'reset-failed'), units)
+        self.assertEqual(host.units, {}, 'the units were stopped before the directory was tried')
+        self.assertTrue(directory.exists())
+        self.assertEqual(runner.argv[-1][:3], ['systemctl', 'list-units', '--all'])
+
+    def test_a_listing_that_fails_is_a_refusal_not_an_empty_report(self):
+        host, runner, directory, units = self.stale(fail_listing=1)
+        self.refused('residue could not be removed', w.RsyslogProbe(runner).teardown, directory, units)
+        self.assertEqual((host.units, directory.exists()), ({}, False), 'everything else was done')
+
+    def test_teardown_is_idempotent_and_reports_a_clean_host(self):
+        host, runner, directory, units = self.stale()
+        probe = w.RsyslogProbe(runner)
+        self.assertEqual(probe.teardown(directory, units), {'directory': False, 'units': ''})
+        self.assertEqual(probe.teardown(directory, units), {'directory': False, 'units': ''},
+                         'already gone is success: units rc 5, directory missing')
+        self.assertEqual(self.stops(runner), units * 2)
+
+    def test_a_teardown_that_fails_after_a_passing_probe_is_refused(self):
+        host, runner = self.host()
+        host.knobs['fail_listing'] = 2  # the sweep lists first; the teardown after the second run lists second
+        self.refused('residue could not be removed', self.run_probe, runner)
+        self.assertEqual((os.listdir(host.spool), host.units), ([], {}), 'the cleanup itself was done')
+
+    def test_the_refusal_that_ended_a_probe_survives_a_failing_cleanup(self):
+        host, runner = self.host()
+        host.knobs['fail_stop'] = {'1'}
+        self.refused('operation failed: reader behavior probe stop', self.run_probe, runner)
+        stopped = self.stops(runner)
+        self.assertEqual(len(set(stopped)), 2, 'both units were stopped by the cleanup although the first stop failed')
+        self.assertEqual(os.listdir(host.spool), [], 'the private directory is gone')
+        self.assertEqual(len(host.units), 1, 'one unit would not stop; it is still named, so the next sweep removes it')
+        host.knobs.clear()
+        self.run_probe(runner)
+        self.assertEqual((os.listdir(host.spool), host.units), ([], {}))
+
+
+class OwnedReadTests(Case):
+    """RsyslogProbe.read_owned: the bounded, link-free read of a name the unprivileged daemon account controls."""
+
+    def tree(self):
+        root = self.temp()
+        (root / 'dir/state').mkdir(parents=True)
+        (root / 'outside/state').mkdir(parents=True)
+        (root / 'outside/secret').write_bytes(b'root only')
+        (root / 'outside/state/cursor').write_bytes(b'root only')
+        return root
+
+    def test_a_regular_file_is_read_up_to_the_limit_and_no_further(self):
+        root = self.tree()
+        (root / 'dir/state/cursor').write_bytes(b'0123456789')
+        read = w.RsyslogProbe.read_owned
+        self.assertEqual(read(root / 'dir', ('state', 'cursor'), 4), b'0123')
+        self.assertEqual(read(root / 'dir', ('state', 'cursor'), 10), b'0123456789')
+        self.assertEqual(read(root / 'dir', ('state', 'cursor'), 100), b'0123456789')
+        (root / 'dir/head').write_bytes(b'<OPB:1:qqueue:1:\n+more')
+        self.assertEqual(read(root / 'dir', ('head',), 16), b'<OPB:1:qqueue:1:')
+
+    def test_a_link_is_not_followed_at_any_component(self):
+        root = self.tree()
+        read = w.RsyslogProbe.read_owned
+        (root / 'dir/state/link').symlink_to(root / 'outside/secret')
+        (root / 'dir/linkdir').symlink_to(root / 'outside/state')
+        (root / 'dir/head').symlink_to(root / 'outside/secret')
+        (root / 'linked').symlink_to(root / 'dir')
+        self.assertIsNone(read(root / 'dir', ('state', 'link'), 100), 'the last component')
+        self.assertIsNone(read(root / 'dir', ('linkdir', 'cursor'), 100), 'a directory in the middle')
+        self.assertIsNone(read(root / 'dir', ('head',), 16), 'a file next to the directory')
+        (root / 'dir/state/cursor').write_bytes(b'ok')
+        self.assertEqual(read(root / 'dir', ('state', 'cursor'), 100), b'ok', 'the same directory without the links')
+        self.assertIsNone(read(root / 'linked', ('state', 'cursor'), 100), 'the directory itself')
+
+    def test_what_is_not_a_regular_file_is_nothing_and_never_blocks(self):
+        root = self.tree()
+        read = w.RsyslogProbe.read_owned
+        os.mkfifo(root / 'dir/state/fifo')
+        (root / 'dir/state/folder').mkdir()
+        result = []
+        thread = threading.Thread(target=lambda: result.append(read(root / 'dir', ('state', 'fifo'), 100)), daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():  # be the writer a blocking open waits for, so a regression fails instead of hanging
+            os.close(os.open(root / 'dir/state/fifo', os.O_WRONLY | os.O_NONBLOCK))
+            thread.join(5)
+            self.fail('the FIFO blocked the read')
+        self.assertEqual(result, [None])
+        self.assertIsNone(read(root / 'dir', ('state', 'folder'), 100))
+        self.assertIsNone(read(root / 'dir', ('state', 'absent'), 100))
+        self.assertIsNone(read(root / 'absent', ('state', 'cursor'), 100))
+        self.assertIsNone(read('/dev', ('null',), 100), 'a device is not a regular file')
 
 
 class QualifyTests(Case):
