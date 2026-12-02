@@ -1,15 +1,19 @@
 ---
-# Apply chain for docs/verification/restic-backup.md and
-# docs/verification/restic-maintenance.md against
+# Apply chain for docs/verification/restic-backup.md,
+# docs/verification/restic-maintenance.md and (on the AlmaLinux 9 member)
+# docs/verification/host-monitoring.md against
 # docs/topologies/restic-maintenance-topology.yaml (kjelly/pilot#473, #399).
 #
 # 1. Fixture inputs. A topology node cannot carry variables, so the per-host
 #    values are set here, per group membership: the maintainer opts in to the
-#    backup timer and keeps 7 daily snapshots; the other member leaves the timer
-#    variable unset (the default, no timer on a client) and keeps exactly 2 daily
-#    snapshots (weekly and monthly 0).
+#    backup timer and keeps 7 daily snapshots; every other member (the Ubuntu
+#    i473-b and the AlmaLinux 9 i473-e) leaves the timer variable unset (the
+#    default, no timer on a client) and keeps exactly 2 daily snapshots (weekly
+#    and monthly 0).
 # 2. The real playbooks/site.yml. Only the groups of the topology exist, so only
-#    docker, seaweedfs-s3, restic-backup and restic-maintenance run.
+#    docker, seaweedfs-s3, host-monitoring (i473-e), restic-backup and
+#    restic-maintenance run. host-monitoring needs node_exporter_basic_auth_password
+#    from the vars file.
 # 3. Fixtures that need a repository the apply has just created:
 #    - every restic-backup member gets six snapshots of its own (one made by the
 #      installed backup service, five backdated one day apart with --time), plus
@@ -26,13 +30,16 @@
 #
 # The fixtures are test scaffolding, not part of any component: they are
 # `changed_when: false` and only seed a host that has no snapshots yet, so the
-# chain's second run (the idempotency step) reports changed=0.
+# chain's second run (the idempotency step) reports changed=0. They use only
+# POSIX sh, GNU date -d, grep, wc and systemctl, which AlmaLinux 9 has as well;
+# restic itself comes from the apply (EPEL on EL).
 #
 #   pilot vm-target topology test \
 #       --topology docs/topologies/restic-maintenance-topology.yaml \
 #       --playbook playbooks/test/restic-maintenance-chain.yml \
 #       --verify docs/verification/restic-backup.md=restic-backup \
 #       --verify docs/verification/restic-maintenance.md=restic-maintainer \
+#       --verify docs/verification/host-monitoring.md=host-monitoring \
 #       --verify-timeout 180 \
 #       -- -e stage=sandbox -e @~/.vault/<sandbox>.yaml
 - name: Fixture inputs (per-host values the topology file cannot carry)
