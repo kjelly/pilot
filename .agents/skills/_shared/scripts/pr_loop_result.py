@@ -28,8 +28,9 @@ LEGACY_TASK_DIR, LEGACY_TASK_PREFIX = ".tmux-ai-pr", "tmux-ai-pr-"
 LAYOUT = f"expected the absolute path of <checkout>/{TASK_DIR}/<nonce>/task.json"
 # A `WAITING` result may carry `draft_evidence`: the absolute path of the review evidence the guarded actor was given, for a
 # Draft the Ready skill confirmed and could not execute (the approval of the agent's own sandbox refused the actor). The
-# runner (scripts/pr_loop.py) then runs the actor itself on a copy of that file; the actor judges the live gate again and
-# converts to Draft only when it still says DRAFT. The path is data, never a command: this is its only shape check.
+# runner (scripts/pr_loop.py) then runs the actor itself (`--execute --draft-only`) on the content of that file, given on
+# the actor's standard input; the actor judges the live gate again and converts to Draft only when it still says DRAFT,
+# and writes nothing for any other decision. The path is data, never a command: this is its only shape check.
 EVIDENCE_PATH_MAX = 1024
 
 

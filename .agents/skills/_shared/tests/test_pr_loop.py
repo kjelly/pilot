@@ -1605,8 +1605,9 @@ class RunActorTests(unittest.TestCase):
         self.assertEqual(["r"], report["gate"]["reasons"])
         seen = json.loads(self.log.read_text())
         self.assertEqual(["--repo", "acme/demo", "--pr", "7", "--evidence", "/dev/stdin", "--worktree", str(self.checkout),
-                          "--execute"], seen["argv"],
-                         "--execute is the only mode: this runner never asks for a dry run, never for --pr-loop-task")
+                          "--execute", "--draft-only"], seen["argv"],
+                         "--execute --draft-only is the only mode: this runner never asks for a dry run, never for "
+                         "--pr-loop-task, and never lets the actor write anything but a Draft (kjelly/pilot#471)")
         self.assertEqual(evidence, seen["evidence"])
         self.assertEqual(str(self.checkout), os.path.realpath(seen["cwd"]))
         self.assertTrue(seen["bytecode"], "no bytecode is written next to the skill's scripts")
@@ -1615,6 +1616,17 @@ class RunActorTests(unittest.TestCase):
         self.assertEqual(["apply_decision.py", "checkout", "log.json"], sorted(p.name for p in self.directory.iterdir()),
                          "the runner made no file for the evidence")
         self.assertEqual([], list(self.checkout.iterdir()))
+
+    def test_the_actor_is_always_restricted_to_the_draft(self):
+        # Every caller of run_actor (the conflict path and the pending-Draft path) runs the actor that way: a gate that
+        # decides MERGE must not enqueue the PR as the user's own process.
+        for evidence in ({"observed_head": HEAD}, {"schema_version": 1, "verdict": "PASS"}):
+            with self.subTest(evidence=sorted(evidence)):
+                self.run_stub(evidence=evidence)
+                argv = json.loads(self.log.read_text())["argv"]
+                self.assertIn("--execute", argv)
+                self.assertIn("--draft-only", argv)
+                self.assertNotIn("--method", argv)
 
     def test_a_run_without_a_report_is_an_error_report_with_what_it_said(self):
         for mode, said in (("garbage", "exited 3 without a report: boom"), ("no-outcome", "exited 1 without a report")):
@@ -1633,6 +1645,58 @@ class RunActorTests(unittest.TestCase):
         self.assertEqual("WAITING: ", pr_loop.actor_said({"outcome": "WAITING"}))
         self.assertEqual("ERROR: a?b", pr_loop.actor_said({"outcome": "ERROR", "error": "a\nb"}))
         self.assertEqual(300, len(pr_loop.actor_said({"outcome": "ERROR", "error": "x" * 900})) - len("ERROR: "))
+
+
+def load_actor_integration():
+    """pr-review-merge's end-to-end harness (its fake `gh`, the signed-Ready PR and the clean secret scan; tests/test_integration.py),
+    loaded by path so that the real actor can be run by the runner's own `run_actor`."""
+    tests = ROOT / ".agents" / "skills" / "pr-review-merge" / "tests"
+    sys.path.append(str(tests))   # after this directory's: _shared/tests has a test_secret_scan of its own
+    try:
+        spec = importlib.util.spec_from_file_location("actor_integration_harness", tests / "test_integration.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(tests))
+    return module
+
+
+ACTOR_HARNESS = load_actor_integration()
+
+
+class RunActorAgainstTheRealActorTests(ACTOR_HARNESS.IntegrationBase):
+    """`run_actor` runs the real `apply_decision.py` against pr-review-merge's fake `gh`: the PASS-shaped evidence of a pending
+    Draft, on a PR whose live gate decides MERGE (a re-run check turned green), must not enqueue it, because the runner never
+    merges or queues (kjelly/pilot#471); a DRAFT decision is still converted."""
+
+    def run_actor(self, evidence):
+        harness = ACTOR_HARNESS
+        # The real script with the secret scan replaced by a clean one (the PR has fake SHAs): a wrapper that execs the stub
+        # runner on it with the runner's own arguments and standard input.
+        wrapper = self.path / "actor.py"
+        wrapper.write_text("import os, sys\n"
+                           f"os.execv(sys.executable, [sys.executable, {str(harness.ROOT / 'tests' / 'scan_stub_runner.py')!r}, "
+                           f"{str(pr_loop.ACTOR)!r}, *sys.argv[1:]])\n")
+        checkout = self.path / "checkout"
+        checkout.mkdir()
+        with patch.object(pr_loop, "ACTOR", wrapper), patch.dict(os.environ, self.env):
+            return pr_loop.run_actor(pr_loop.Repo.parse("acme/demo"), 42, evidence, checkout)
+
+    def test_a_merge_decision_is_not_enqueued_by_the_runner(self):
+        report = self.run_actor(ACTOR_HARNESS.evidence())
+        self.assertEqual("DRY_RUN_MERGE", report["outcome"], report)
+        self.assertFalse(report["executed"])
+        self.assertEqual([], self.mutations())
+        self.assertFalse(self.state().get("labels"), "no merge-queue label")
+        self.assertFalse((Path(self.env["PRM_STATE_DIR"]) / "queue").exists(), "the evidence was not saved for the train")
+
+    def test_a_draft_decision_is_converted_by_the_runner(self):
+        self.conflict()
+        report = self.run_actor({"observed_head": ACTOR_HARNESS.HEAD, "observed_base": ACTOR_HARNESS.BASE,
+                                 "summary": "no review was run"})
+        self.assertEqual(("DRAFT-BLOCKED", True), (report["outcome"], report["executed"]), report)
+        self.assertTrue(self.state()["view"]["isDraft"])
+        self.assertEqual(["comment", "ready"], [a[1] for a in self.mutations()][:2])
 
 
 class UnverifiedTests(RunPRCase):

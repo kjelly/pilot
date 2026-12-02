@@ -68,8 +68,9 @@ nothing to GitHub.
 The one thing the runner writes to GitHub is a Draft, through the Ready skill's guarded actor (apply_decision.py --execute,
 never `gh` directly) and only when that actor's own live gate says DRAFT: for a Ready PR that GitHub reports as conflicting
 with its base, and for a Ready agent that confirmed a Draft and could not run the actor (it publishes `draft_evidence`, the
-path of the evidence it gave the actor, in its WAITING result). It never runs the actor for a merge or an enqueue.
-`--no-auto-draft` turns both off.
+path of the evidence it gave the actor, in its WAITING result). The actor is always run with `--draft-only`: it writes to
+the PR only when its own live gate decides DRAFT, and for any other decision (a merge, an enqueue, a hand-off) it writes
+nothing. `--no-auto-draft` turns both off.
 
 A Draft agent's result is written once, so a `DRAFT-BLOCKED` it reports cannot be taken back when the agent then recovers
 (a check that timed out on the CI runner and is re-run, with a gate waiting to mark the PR Ready once it passes). The runner
@@ -2013,16 +2014,17 @@ def read_evidence(path):
 
 
 def run_actor(repo, number, evidence, directory):
-    """One `apply_decision.py --execute` of the Ready skill on `evidence` (a dict), with the checkout `directory` as its
-    worktree, and the report it prints. The evidence goes in on the actor's standard input (`--evidence /dev/stdin`, which
-    the actor reads once): no file is made and none is left, and what the actor judges is exactly what the runner read. The
-    actor judges the live gate again, writes only what that gate decides (here the caller wants a Draft: a gate that decides
-    anything else writes nothing, or only what the skill's own hand-off says) and reads the PR back before it reports. A run
-    that prints no report is an ERROR report."""
+    """One `apply_decision.py --execute --draft-only` of the Ready skill on `evidence` (a dict), with the checkout `directory`
+    as its worktree, and the report it prints. The evidence goes in on the actor's standard input (`--evidence /dev/stdin`,
+    which the actor reads once): no file is made and none is left, and what the actor judges is exactly what the runner read.
+    The actor judges the live gate again and, because of `--draft-only`, writes to the PR only when that gate decides DRAFT: a
+    gate that decides anything else (a MERGE included: no queue label) writes nothing and is reported as a dry run is
+    (`DRY_RUN_MERGE`, or `WAITING`). It reads the PR back before it reports a Draft. A run that prints no report is an ERROR
+    report."""
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
     done = run([sys.executable, "-s", "-B", str(ACTOR), "--repo", repo.raw, "--pr", str(number), "--evidence", "/dev/stdin",
-                "--worktree", str(directory), "--execute"], cwd=directory, env=env, data=json.dumps(evidence),
+                "--worktree", str(directory), "--execute", "--draft-only"], cwd=directory, env=env, data=json.dumps(evidence),
                timeout=ACTOR_TIMEOUT)
     try:
         report = json.loads(done.stdout)
@@ -2478,7 +2480,7 @@ def main():
     parser.add_argument("--no-auto-draft", dest="auto_draft", action="store_false",
                         help="do not run the Ready skill's guarded actor yourself to convert a Ready PR to Draft: neither one "
                              "GitHub reports as conflicting with its base, nor one whose agent confirmed a Draft and could "
-                             "not execute it (the default does both; it never merges or queues)")
+                             "not execute it (the default does both; the actor runs with --draft-only, so it never merges or queues)")
     parser.add_argument("--no-blocked-wait", dest="blocked_wait", action="store_false",
                         help="stop at once when the Draft agent reports DRAFT-BLOCKED (the default waits while a check of "
                              "the PR's HEAD is running, or was less than --blocked-quiet seconds ago, for the PR to become "
