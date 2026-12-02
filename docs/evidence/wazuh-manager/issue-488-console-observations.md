@@ -86,4 +86,4 @@ coordinator processes kept running; that monitor log was overwritten by the corr
 
 ## Size of the data set used for the timings
 
-`du -sh /var/lib/docker/volumes` on the 4.14.1 baseline manager: `8.7G`. A cold backup of one upgrade attempt: `9.1G` (the backups directory after the run).
+`du -sh /var/lib/docker/volumes` on the 4.14.1 baseline manager of the three-node topology: `8.7G` (a different machine and directory from the `8.7G` backups directory of the single-node manager above). A cold backup of one upgrade attempt: `9.1G` (the backups directory after the run).

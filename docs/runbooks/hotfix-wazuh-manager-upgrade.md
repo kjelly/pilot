@@ -163,7 +163,7 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 |------|------|
 | 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過；L3 16 秒、L4 6 分 53 秒、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 12/0/0 |
 | 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle（容器、image、compose 雜湊、journal、登記表）與基線相同；`(null)` agent 的案例只差測試用的那一筆登記 |
-| `--preview-only`（真實 CLI） | 在 candidate 上通過，每次 `--force` 也都先跑同樣的預覽；乾淨基線上「oracle 與基線相同」的比對取自前一個 candidate 的 build（`--check --diff` 路徑兩個 candidate 之間沒有改動）；被 coordinator 拒絕的案例（`(null)` agent，在這個 candidate 上實跑）證明預覽真的有諮詢 coordinator |
+| `--preview-only`（真實 CLI） | 在 candidate 上通過，每次 `--force` 也都先跑同樣的預覽；乾淨基線上「oracle 與基線相同」的比對取自前一個 candidate 的 build（預覽的旗標與 playbook 在兩個 candidate 之間不變；改的是 `-e` 的順序與成功訊息文字，沒有 vars 檔時 argv 相同）；被 coordinator 拒絕的案例（`(null)` agent，在這個 candidate 上實跑）證明預覽真的有諮詢 coordinator |
 | `--force` 加含敵意值的 `.vault/main.yaml` | 升到 4.14.11（6 分 51 秒），不是 vars 檔要求的 4.14.9 |
 | 已是目標版本時重跑 | 印「已是目標版本，沒有任何東西被執行」，沒有 ansible-playbook |
 | 升級後降級保護 | 預設 4.14.1 與明確降級到 4.14.9 都被拒絕、沒有改動 |
