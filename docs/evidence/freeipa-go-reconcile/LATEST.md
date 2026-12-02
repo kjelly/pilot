@@ -2,17 +2,17 @@
 
 ## Phase 3a：HBAC 的 Go 階段（PR #396 積木，PR #418 接線與 live，P3-5 與 P3-6）
 
-目前狀態：**PASS**。驗收日期 2026-11-30，candidate `c86614f383c5ecf6edc276d469b72a762ad6b0fa`，tree `12be28556dc6119a74fdc6eebbcd2017aa8a3608`（branch `feat/freeipa-go-reconcile-hbac-wire`，已合併 main，含 #396 的最終 writer、#394 的密碼參照與憑證 no_log 拆分，以及這個 PR 的 F4／F5／F6 變更）。機器產生的 record 由 pilot 寫出，指標如下：
+目前狀態：**PASS**。驗收日期 2026-12-02，candidate `bd6169b69190541ed090d9cf946879b03e580f7e`，tree `21c89225774ea9903fcce0a473ebec2f8d2dd58d`（branch `feat/freeipa-go-reconcile-hbac-wire`；前一個 candidate `c86614f3` 再合併 main `07ba8121`，含 #456 的遮罩處理、#359、#455 等；合併沒有衝突，也沒有其他變更）。機器產生的 record 由 pilot 寫出，指標如下：
 
 | Record | Tested commit | Outcome | Finished (UTC) | Verify |
 |---|---|---|---|---|
-| [pr-418.md](pr-418.md) | `c86614f383c5ecf6edc276d469b72a762ad6b0fa` | success | 2026-11-30 12:50 | PASS 24/0/0 |
+| [pr-418.md](pr-418.md) | `bd6169b69190541ed090d9cf946879b03e580f7e` | success | 2026-12-02 00:55 | PASS 24/0/0 |
 
 - **範圍**：`pilot reconcile --component freeipa-identity --engine golang --scope full --force`：Go(users/groups) → playbook 第 1 次 apply（延後授權快取的結算）→ Go(HBAC)（services、rules、成員、分類、enabled、刪除、`allow_all` lockdown）→ playbook 第 2 次 apply（`--tags client-cache`，結算）。
-- **Target**：拋棄式 `vm-target` VM：一台 FreeIPA 4.13.4 server（AlmaLinux 9.8）與一台 enrolled client（Ubuntu 24.04）；只在這裡實跑，沒有任何正式環境。
-- **結果（全部在這個 candidate 上實跑）**：預設模式的正式鏈 L1–L6 通過（L3 `changed=0`、`freeipa-identity.md` 24/0/0、L6 `changed=0`）；`TestLiveHBACDriver` 15／15 arm（A1 加 H0 到 H13）PASS、0 skip，3814.7 秒；`TestLiveGoApplyDriver` 的 12 個混合 arm（A1 baseline、A16、H1–H6、A17(iii)×2、A17(iv)、A23(d)）PASS、0 skip，1586.9 秒；三個 negative control（F1 的 H12、F4 的 H11、F6 的 H13）各在被變更的 arm 以該 invariant 失敗；手動 run：go 模式不帶 tag 的 playbook `changed=0`（帶與不帶 `defer`），以及兩台主機在 `staging` 環境 group 的混合 run 結束碼 0、冪等性檢查真的執行。
-- **前一個 candidate**：`f18e9c7c` 先跑過（正式鏈 PASS、Phase 2 12/12、HBAC driver 13/15）；H11 與 H13 失敗在 arm 的斷言比對到 gate 的 TASK 名稱，product 是對的；`c86614f3` 只改了那個測試檔（test-only），全部重跑。細節在 [PR #418 驗收紀錄](pr-418.md)。
-- **實跑抓到並修掉的（先前 candidate 的記錄）**：`hbactest` 的答案沒有內層 `result`，client 的成功契約原本拒絕它，lockdown 的 proof 因此一律失敗；計畫為空時 HBAC 階段誤印「讀回不一致」。
+- **Target**：兩台全新建立的拋棄式 `vm-target` VM：一台 FreeIPA 4.13.4 server（AlmaLinux 9.8）與一台 enrolled client（Ubuntu 24.04.4）；只在這裡實跑，沒有任何正式環境。
+- **結果（全部在這個 candidate 上實跑）**：預設模式的正式鏈 L1–L6 通過（L3 `changed=0`、L4 `changed=68`、`freeipa-identity.md` 24/0/0、L6 `changed=0`）；`TestLiveHBACDriver` 15／15 arm（A1 加 H0 到 H13）PASS、0 skip，4022.7 秒；`TestLiveGoApplyDriver` 的 12 個混合 arm（A1 baseline、A16、H1–H6、A17(iii)×2、A17(iv)、A23(d)）PASS，其中 A23(d) 第一次因 lab 的環境變數失敗、修正環境後與 A1 一起重跑通過；手動 run：兩次 sandbox 混合 run 結束碼 0（第二次 0 個寫入）、go 模式不帶 tag 的 playbook `changed=0`（帶與不帶 `defer`）、兩台主機在 `staging` 環境 group 的混合 run 結束碼 0 且冪等性檢查真的執行。negative control 沒有重做（被變更的檔案與 arm 自 `c86614f3` 起沒有變，理由見 record）。
+- **前一個 candidate**：`c86614f3`（2026-11-30）的同一組項目全部通過；合併 main 之後帶進 `rerun_paths` 內的 Go 與 playbook 變更，所以在 `bd6169b6` 上全部重跑，`c86614f3` 的結果不沿用。細節在 [PR #418 驗收紀錄](pr-418.md)。
+- **實跑抓到並修掉的（更早的 candidate）**：`hbactest` 的答案沒有內層 `result`，client 的成功契約原本拒絕它，lockdown 的 proof 因此一律失敗；計畫為空時 HBAC 階段誤印「讀回不一致」。
 - **未達**：正式規模的 rule 數與讀取成本（K9）、多台 client 的結算成本、apply 時才被阻擋的 HBAC 階段（只有假 server 測試）、F3（grant 與 Go HBAC 階段並存）、`duplicate_rule` 的 live 案例、自然故障、N8（第二次 Ctrl-C）、replica 與非 Ubuntu client、正式環境的 staging／prod 路徑。
 
 ## Phase 3a：HBAC 組件的 playbook 變更（PR #396）
