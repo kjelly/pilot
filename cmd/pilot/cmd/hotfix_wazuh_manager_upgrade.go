@@ -25,6 +25,14 @@ var (
 	hotfixMgrUpPreviewOnlyFlag bool
 )
 
+// hotfixMgrUpDefaultTimeout is the default --timeout, the ceiling of each Ansible call (observation, preview and
+// apply are timed separately). It is deliberately generous: the observation and the preview take seconds, and
+// the apply took about 7 minutes on a vm-target whose manager held about 8.7 GiB of Docker volumes (cold backup
+// and image switch included), but a production manager holds much more and the backup time grows with the data.
+// A timeout kills ansible-playbook and leaves the coordinator's transaction half done (recovering it needs the
+// break-glass procedure), so the ceiling errs on the side of too long.
+const hotfixMgrUpDefaultTimeout = "2h"
+
 // hotfixManagerVersionCommand is the coordinator's read-only observation of the manager's native release:
 // it takes a shared lock, refuses while a Wazuh transaction is unfinished, and creates nothing. The path is
 // where wazuh-manager-apply.yml installs the coordinator (kept equal by internal/spec
@@ -38,16 +46,23 @@ var hotfixWazuhManagerUpgradeCmd = &cobra.Command{
 4.14.9 起上游已修正。這個子指令把 manager 從 4.14.1 受控升級到 4.14.11：
 
   1. 唯讀偵測：讀 manager 目前的原生版本；已是 4.14.11 就什麼都不做，不是 4.14.1 就整次拒絕。
-  2. 預覽：對 wazuh-manager-apply.yml 以 --check --diff 跑一次，由 coordinator 判斷這次升級會不會
-     被接受（轉換表、登記表、Compose 目錄、容量…），不改動任何東西。
+  2. 預覽：對 wazuh-manager-apply.yml 以 --check --diff 跑一次，由 coordinator 做它在預覽階段的判斷
+     （轉換表、登記表、reader 資格、容量、Compose 版本一致性），不改動任何東西；canary、image 下載與
+     provenance 檢查、停機之後的步驟要到套用時才執行，仍可能失敗（失敗時 coordinator 會回復）。
   3. 確認（預設 No）後才套用 coordinator 的升級交易：停止三個容器、冷備份、只換 image、驗證；
      失敗會回復舊版本與舊資料。
   4. 套用後再讀一次 manager 的原生版本，必須是 4.14.11 才算完成。
 
-目標版本、單次升級授權（wazuh_upgrade）與 rsyslog 重送確認（wazuh_ack_rsyslog_downtime_and_replay）
-都由 pilot 固定帶入，沒有任何旗標、inventory 變數或答案可以改變；執行本指令即表示確認升級期間
-停機、以及（manager 已有主機 rsyslog reader 時）共用 rsyslog 停機與可能重送造成的重複事件。
-本指令不會遷移或變更轉送設定。
+目標版本、單次升級授權（wazuh_upgrade）、rsyslog 重送確認（wazuh_ack_rsyslog_downtime_and_replay）
+與 stage 決定都由 pilot 固定帶入，沒有任何旗標或答案可以改變。操作者的 vars 檔（--force 會自動採用
+<inventory 目錄>/.vault/main.yaml）仍會被載入，但 pilot 固定的值排在最後、優先序最高：vars 檔裡同名的
+變數（不同的 wazuh_docker_version、wazuh_upgrade、stage、confirm_*）改不了它們；-e 的優先序也高於
+inventory 的 group_vars／host_vars。執行本指令即表示確認升級期間停機、以及（manager 已有主機 rsyslog
+reader 時）共用 rsyslog 停機與可能重送造成的重複事件。本指令不會遷移或變更轉送設定。
+
+--timeout（預設 2h）是每次 ansible 呼叫（偵測、預覽、套用各自計時）的上限，不是預期時間：vm-target 上的升級約 7 分鐘
+（manager 約 8.7 GiB 的 docker volume，含冷備份與換 image），正式環境的資料量大得多，備份時間隨資料量成長。逾時會讓
+ansible-playbook 被殺、把 coordinator 留在交易中途（要用 break-glass 回復），所以寧可上限寬鬆；偵測與預覽本來就只要幾秒。
 
 前置條件不成立（登記表有版本為 (null) 的 agent、有未完成的交易、版本組合不在 coordinator 的轉換表）
 一律在停機前拒絕、不改動任何東西。inventory 的 wazuh-manager group 必須恰好一台主機。
@@ -62,7 +77,7 @@ func init() {
 	f := hotfixWazuhManagerUpgradeCmd.Flags()
 	f.StringVar(&hotfixMgrUpDirFlag, "dir", ".", "workspace directory containing inventory.yml and hosts.yml (default: current directory)")
 	f.StringVarP(&hotfixMgrUpInventoryFlag, "inventory", "i", "inventory.yml", "預先填入的 inventory 路徑(仍會再問一次，可直接按 Enter 採用)")
-	f.StringVar(&hotfixMgrUpTimeoutFlag, "timeout", "30m", "每次 ansible 呼叫(偵測、預覽、套用，各自獨立計時)的逾時上限，Go duration 格式(例如 45m、1h30m)")
+	f.StringVar(&hotfixMgrUpTimeoutFlag, "timeout", hotfixMgrUpDefaultTimeout, "每次 ansible 呼叫(偵測、預覽、套用，各自獨立計時)的逾時上限，Go duration 格式(例如 45m、3h)；這是上限，不是預期時間：vm-target 上的升級約 7 分鐘，正式環境資料量更大、備份時間隨資料量成長，逾時會讓 ansible-playbook 被殺、把 coordinator 留在交易中途(需要 break-glass 回復)，所以預設寧可寬鬆")
 	f.BoolVar(&hotfixMgrUpForceFlag, "force", false, "不顯示互動提示：各欄位採用預設值，偵測到可升級時略過確認直接套用（即表示確認停機與重送的影響）")
 	f.BoolVar(&hotfixMgrUpPreviewOnlyFlag, "preview-only", false, "不顯示互動提示：各欄位採用預設值，只做偵測與預覽（--check --diff），不變更任何東西")
 	f.StringVar(&limitFlag, "limit", "", "限定可處理的主機範圍；必須選中 inventory 唯一的 wazuh-manager 主機，否則拒絕")
@@ -143,8 +158,11 @@ func runHotfixWazuhManagerUpgrade(cmd *cobra.Command, _ []string) error {
 		runner.Stdin = stdin
 	}
 
-	// The stage is decided before any Ansible call: the manager playbook's own stage gates need it even for
-	// --check, and a staging/prod host without its confirmation is refused before anything is run (AGENTS.md 4.3).
+	// The stage is decided before any Ansible call (the read-only observation included): the manager playbook's own
+	// stage gates need it even for --check, and a stage that is refused or cancelled leaves nothing run. The command
+	// does not derive the stage from the host's environment group (as wazuh-agent-skew does not): a staging/prod
+	// host reached with the default stage is refused by the playbook's stage cross-check in the --check preview,
+	// which changes nothing (AGENTS.md 4.3).
 	decision, err := promptStageDecision(out, "hotfix wazuh-manager-upgrade")
 	if err != nil {
 		return abortOrErr(err)
@@ -173,7 +191,7 @@ func runHotfixWazuhManagerUpgrade(cmd *cobra.Command, _ []string) error {
 	if _, err := hotfixManagerRunPlaybook(ctx, runner, manager, hotfixManagerUpgradeArgs(inv, manager, extra, vault, true), "預覽"); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "✅ 預覽通過：coordinator 的所有拒絕判斷（轉換表、登記表、Compose 目錄、版本一致性、容量…）都沒有拒絕 %s → %s；沒有變更任何東西。\n", current, hotfix.WazuhManagerUpgradeTarget)
+	fmt.Fprintf(out, "✅ 預覽通過：coordinator 在預覽階段的判斷（轉換表、登記表、reader 資格、容量、Compose 版本一致性）都沒有拒絕 %s → %s；沒有變更任何東西。canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行。\n", current, hotfix.WazuhManagerUpgradeTarget)
 	if hotfixMgrUpPreviewOnlyFlag {
 		fmt.Fprintln(out, "✅ --preview-only：沒有變更任何東西。")
 		return nil
@@ -221,14 +239,23 @@ func checkHotfixManagerUpgradeInventory(snapshot deployInventorySnapshot) (strin
 }
 
 // hotfixManagerUpgradeArgs is the argv of one ansible-playbook run of the manager playbook, always limited to
-// the one manager. The fixed upgrade input (target and authorization) is part of extra; check is the
-// read-only preview.
+// the one manager. The fixed upgrade input (target, authorization and the stage decision) is part of extra;
+// check is the read-only preview.
+//
+// The operator's vars file (-e @file, the vault) is still loaded, but it comes FIRST: Ansible gives the last
+// -e the highest precedence, so pilot's fixed values, placed after it, win over anything the file sets
+// (a different wazuh_docker_version, the authorization set to false, stage, confirm_*). ansibleExtraVarArgs, which the
+// other commands use, puts the file last; it is deliberately not used here, because there the file may
+// legitimately override pilot's values and here it must not.
 func hotfixManagerUpgradeArgs(inv, manager string, extra []string, vault vaultInput, check bool) []string {
 	args := []string{hotfix.WazuhManagerUpgradePlaybook, "-i", inv, "--limit", manager}
 	if check {
 		args = append(args, "--check", "--diff")
 	}
-	args = append(args, ansibleExtraVarArgs(extra, vault)...)
+	args = append(args, vault.args()...)
+	for _, value := range extra {
+		args = append(args, "-e", value)
+	}
 	return append(args, vault.becomeArgs()...)
 }
 

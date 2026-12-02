@@ -44,8 +44,8 @@ siem_forward_host: ""
 #  個埠必須等於 log-server 的 siem_receiver_tcp_port。
 # wazuh_docker_version: "4.14.1"
 #  The release of the central stack. Changing it on an existing installation is a
-#  controlled upgrade that no inventory value can authorize: its single-use
-#  authorization is never an inventory variable. The only supported transitions are:
+#  controlled upgrade, and its single-use authorization must never be set here or
+#  in any inventory or vars file. The only supported transitions are:
 #    4.14.1 -> 4.14.9
 #    4.14.1 -> 4.14.11
 #  4.14.1 -> 4.14.11 is run by `pilot hotfix wazuh-manager-upgrade`, which supplies

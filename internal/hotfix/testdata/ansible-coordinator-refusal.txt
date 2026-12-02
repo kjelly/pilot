@@ -1,23 +1,4 @@
 
-PLAY [mgr-1] *******************************************************************
-
-TASK [Inspect compatibility or execute the explicitly authorized central upgrade] ***
-[ERROR]: Task failed: Module failed: non-zero return code
-Origin: /work/refusal.yml:7:7
-
-5   tasks:
-6   - block:
-7     - name: Inspect compatibility or execute the explicitly authorized central upgrade
-        ^ column 7
-
-fatal: [mgr-1]: FAILED! => {"changed": false, "cmd": "printf '%s\\n' '{\"error\": \"only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported\", \"error_kind\": \"refused\"}'; exit 1", "delta": "0:00:00.003587", "end": "2026-12-02 09:36:02.654743", "failed_when_result": true, "msg": "non-zero return code", "rc": 1, "start": "2026-12-02 09:36:02.651156", "stderr": "", "stderr_lines": [], "stdout": "{\"error\": \"only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported\", \"error_kind\": \"refused\"}", "stdout_lines": ["{\"error\": \"only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported\", \"error_kind\": \"refused\"}"]}
-
-TASK [Retain the original Wazuh failure while settling transient preview ownership] ***
-ok: [mgr-1]
-
-TASK [Extract only the bounded typed refusal from each coordinator result hidden by no_log] ***
-ok: [mgr-1]
-
 TASK [Disclose the typed coordinator refusal that no_log hid from its failed task] ***
 ok: [mgr-1] => {
     "msg": "Wazuh coordinator refusal: central refused: only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported"
@@ -25,15 +6,14 @@ ok: [mgr-1] => {
 
 TASK [Surface the original Wazuh failure after its recorded task diagnostics] ***
 [ERROR]: Task failed: Action failed: Wazuh operation failed; the original task failure remains authoritative. Transient cleanup and exact writer settlement follow.
-Origin: /work/refusal.yml:43:7
+Origin: /work/playbooks/apply/wazuh-manager-apply.yml:1168:11
 
-41       tags:
-42       - always
-43     - name: Surface the original Wazuh failure after its recorded task diagnostics
-         ^ column 7
+1166           when: wazuh_coordinator_refusals | default('') | length > 0
+1167           tags: [always]
+1168         - name: "Surface the original Wazuh failure after its recorded task diagnostics"
+               ^ column 11
 
 fatal: [mgr-1]: FAILED! => {"changed": false, "msg": "Wazuh operation failed; the original task failure remains authoritative. Transient cleanup and exact writer settlement follow."}
 
 PLAY RECAP *********************************************************************
-mgr-1                      : ok=3    changed=0    unreachable=0    failed=1    skipped=0    rescued=1    ignored=0   
-
+mgr-1              : ok=43   changed=0    unreachable=0    failed=1    skipped=22   rescued=1    ignored=0   

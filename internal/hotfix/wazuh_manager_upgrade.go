@@ -176,7 +176,8 @@ func (p ManagerUpgradePlan) RenderPlan(w io.Writer) {
 	case ManagerUpgrade:
 		fmt.Fprintln(w, "\n將執行的是 wazuh-manager 的受控中央升級（coordinator 的交易）：")
 		fmt.Fprintln(w, "  • 停止 manager、indexer、dashboard 三個容器，冷備份全部 persistent volume、設定與憑證到 /var/backups/pilot/wazuh")
-		fmt.Fprintf(w, "    （每次嘗試約 9–11 GiB；備份不會自動清除），只把三個官方 image 換成 %s，其餘設定與資料不動\n", p.Target)
+		fmt.Fprintf(w, "    （每次嘗試的備份約 9–11 GiB 是 4.14.9 測試資料集上的觀察值，隨資料量成長，%s 尚未量測；備份不會自動清除），\n", p.Target)
+		fmt.Fprintf(w, "    只把三個官方 image 換成 %s，其餘設定與資料不動\n", p.Target)
 		fmt.Fprintln(w, "  • 驗證三個元件的原生版本、資料與可用性；任何一步失敗就回復舊版本與舊資料並回報")
 		fmt.Fprintln(w, "  • 升級期間中央停止接收與查詢事件")
 		fmt.Fprintln(w, "  • 若這台 manager 已有主機 rsyslog reader（已啟用，或已停用但保留 queue）：升級會暫停共用的 rsyslog，")
@@ -193,8 +194,9 @@ func (p ManagerUpgradePlan) RenderPlan(w io.Writer) {
 var coordinatorRefusal = regexp.MustCompile(`Wazuh coordinator refusal: ([^"\\\n]+)`)
 
 // CoordinatorRefusals returns the typed reasons the coordinator refused with, in order and without repeats,
-// so a failed run can say why: Ansible's own failure line only says "non-zero return code". It reads the
-// message the manager playbook itself discloses and falls back to the typed JSON of the failed task.
+// so a failed run can say why: Ansible's own failure line only says "non-zero return code". It reads only the
+// message the manager playbook itself discloses. The failed coordinator task's own output is not read: the
+// playbook hides it (no_log), and a real refusal capture of the playbook carries nothing else to read.
 func CoordinatorRefusals(output string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -204,9 +206,6 @@ func CoordinatorRefusals(output string) []string {
 			seen[reason] = true
 			out = append(out, reason)
 		}
-	}
-	if len(out) == 0 {
-		return Refusals(output)
 	}
 	return out
 }

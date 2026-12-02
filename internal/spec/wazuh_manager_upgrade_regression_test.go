@@ -361,10 +361,19 @@ func TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted(t *testing.T) {
 	assigns := regexp.MustCompile("[\"'`]" + hotfix.UpgradeAuthorizationVar + "[\"'`=]|" + hotfix.UpgradeAuthorizationVar + "=")
 	var holders []string
 	_ = filepath.Walk(filepath.Join("..", ".."), func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if err != nil {
 			return nil
 		}
-		if strings.Contains(path, string(filepath.Separator)+"tmp"+string(filepath.Separator)) {
+		if info.IsDir() {
+			// Every dot-directory (.git, .agents, .claude, .github) and tmp are skipped: no Go program lives there,
+			// and a walk that opened skill or docs content would be a reader of the narrow CI paths
+			// (cmd/pilot/cmd ci_impact_narrow_readers_test.go). Only non-test .go files are ever opened.
+			if name := info.Name(); name != ".." && (strings.HasPrefix(name, ".") || name == "tmp" || name == "vendor" || name == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		if data, err := os.ReadFile(path); err == nil && assigns.Match(data) {

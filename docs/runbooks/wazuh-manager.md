@@ -119,8 +119,9 @@ coordinator's `CENTRAL_TRANSITIONS`, and repeated here and in the spec:
 | 4.14.1 | 4.14.9 | 直接以 `ansible-playbook` 帶單次 `-e wazuh_upgrade=true`（既有入口，已有 candidate evidence） |
 | 4.14.1 | 4.14.11 | `pilot hotfix wazuh-manager-upgrade`（目標與授權由 pilot 固定帶入） |
 
-The single-use authorization is never an inventory or contract variable, and `pilot deploy` has no way to carry
-it, so a deployment alone can never upgrade a stack. For 4.14.1 to 4.14.11 (the fix for the authd registration
+The single-use authorization must never be an inventory or contract variable, and `pilot deploy` has no entry of
+its own for it (its generic `-e` and vars-file inputs would pass whatever an operator wrote there, so keep it out
+of vars files too). For 4.14.1 to 4.14.11 (the fix for the authd registration
 race of #476) run the hotfix, see [hotfix-wazuh-manager-upgrade](hotfix-wazuh-manager-upgrade.md): it observes the
 manager, previews the upgrade with `--check --diff`, asks for confirmation, applies, and reads the native release
 back. Its fixed input includes the rsyslog acknowledgement, so running it confirms the shared-rsyslog downtime and

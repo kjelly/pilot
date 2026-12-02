@@ -5,10 +5,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -16,10 +19,12 @@ import (
 
 // hotfixMgrUpHarness runs the real `pilot hotfix wazuh-manager-upgrade` entry point against fake
 // ansible-inventory, ansible (the ad-hoc read-only observation of the manager) and ansible-playbook binaries
-// that log their argv. What the fakes print is the real Ansible capture committed in internal/hotfix/testdata
-// (the ad-hoc ansible.posix.json documents, the PLAY RECAP and the playbook's own refusal disclosure), with
-// only the field a test varies (the observed release, the exit status) substituted, so the whole path from the
-// cobra flags through the parse to the exit status is exercised, not just the parser.
+// that log their argv. What the fakes print is the Ansible output committed in internal/hotfix/testdata (the
+// ad-hoc ansible.posix.json documents, the PLAY RECAP and the playbook's own refusal disclosure; the manager
+// version and the refusal disclosure were captured on a real Wazuh 4.14.1 manager, and testdata/README.md says
+// where every file comes from, including the one that is a composition), with only the field a test varies (the
+// observed release, the exit status) substituted, so the whole path from the cobra flags through the parse to
+// the exit status is exercised, not just the parser.
 type hotfixMgrUpHarness struct {
 	t   *testing.T
 	log string
@@ -260,10 +265,15 @@ func TestHotfixMgrUpPreviewOnlyObservesAndPreviewsAndChangesNothing(t *testing.T
 			t.Errorf("preview argv %q must not carry %q", preview, forbidden)
 		}
 	}
-	for _, want := range []string{"4.14.1", "4.14.11", "預覽通過", "沒有變更任何東西", "已有主機 rsyslog reader", "不會動轉送設定"} {
+	for _, want := range []string{"4.14.1", "4.14.11", "預覽通過", "預覽階段的判斷", "要到套用時才執行", "沒有變更任何東西", "已有主機 rsyslog reader", "不會動轉送設定",
+		"4.14.9 測試資料集上的觀察值"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+	// The preview returns before the canary, the image pull and the provenance check: it must not claim "all".
+	if strings.Contains(out, "所有拒絕判斷") {
+		t.Errorf("the preview claims every refusal check ran, but the coordinator returns before the canary and the image pull:\n%s", out)
 	}
 }
 
@@ -479,7 +489,7 @@ func TestHotfixMgrUpSuccessIsOnlyWhatTheManagerReportsAfterwards(t *testing.T) {
 	})
 }
 
-func TestHotfixMgrUpStageIsDecidedBeforeAnyCallAndTravelsWithItsConfirmation(t *testing.T) {
+func TestHotfixMgrUpStageAndItsConfirmationTravelWithBothPlaybookRuns(t *testing.T) {
 	for _, tc := range []struct {
 		stage, attested string
 		want            []string
@@ -510,6 +520,273 @@ func TestHotfixMgrUpStageIsDecidedBeforeAnyCallAndTravelsWithItsConfirmation(t *
 			}
 		})
 	}
+}
+
+// The stage prompt is answered before the first Ansible call of any kind (the read-only observation
+// included): a stage that is refused or cancelled leaves nothing run. (A host in a staging or prod group
+// reached with the default stage is refused later, by the playbook's own stage cross-check in the --check
+// preview, which changes nothing; the command does not derive the stage from the host's group.)
+func TestHotfixMgrUpStageIsDecidedBeforeTheReadOnlyObservation(t *testing.T) {
+	no := false
+	h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{})
+	hotfixStdinIsTerminal = func() bool { return true }
+	// The wizard's own answers up to the stage question; the operator then declines the staging confirmation.
+	activePromptAutomation = &promptAutomation{answers: []promptAnswer{
+		{PromptID: promptInventory},
+		{PromptID: promptVaultNeedFile, Select: "不需要"},
+		{PromptID: promptBecomePassword, Confirm: &no},
+		{PromptID: promptStage, Select: "staging（測試環境"},
+		{PromptID: promptStageConfirmStaging, Confirm: &no},
+	}}
+	out, err := h.run()
+	if err != nil {
+		t.Fatalf("declining the stage confirmation must be a clean exit: %v\n%s", err, out)
+	}
+	if got := h.order(); len(got) != 0 {
+		t.Fatalf("calls = %q: nothing, not even the read-only observation, may run before the stage is decided", got)
+	}
+	if automation := activePromptAutomation; automation.err != nil || len(automation.answers) != 0 {
+		t.Fatalf("the wizard did not reach and consume the stage answers (err %v, left %v):\n%s", automation.err, automation.answers, out)
+	}
+	// Control: the same wizard with the stage confirmed runs the observation first and the preview next.
+	yes := true
+	h = newHotfixMgrUpHarness(t, hotfixMgrUpConfig{})
+	hotfixStdinIsTerminal = func() bool { return true }
+	activePromptAutomation = &promptAutomation{answers: []promptAnswer{
+		{PromptID: promptInventory},
+		{PromptID: promptVaultNeedFile, Select: "不需要"},
+		{PromptID: promptBecomePassword, Confirm: &no},
+		{PromptID: promptStage, Select: "staging（測試環境"},
+		{PromptID: promptStageConfirmStaging, Confirm: &yes},
+		{PromptID: promptExecutionConfirmApply, Confirm: &no},
+	}}
+	if out, err := h.run(); err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check"}) {
+		t.Fatalf("calls = %q, want the observation then the preview once the stage is confirmed", got)
+	}
+	if call := h.calls("ansible-playbook")[0]; !strings.Contains(call, "-e stage=staging") || !strings.Contains(call, "-e confirm_staging=true") {
+		t.Errorf("the confirmed stage did not reach the preview: %q", call)
+	}
+}
+
+// hostileVarsFile is an operator's vars file that tries every way of redirecting the upgrade: another release of
+// the coordinator's table, no authorization, no acknowledgement, another stage and its confirmations.
+const hostileVarsFile = `wazuh_docker_version: "4.14.9"
+wazuh_upgrade: "false"
+wazuh_ack_rsyslog_downtime_and_replay: "false"
+stage: prod
+confirm_prod: false
+confirm_staging: false
+staging_attested_within_hours: 999
+`
+
+// lastWins resolves a run's -e values the way Ansible does for the same variable: the last one wins. A vars file
+// (@path) contributes the keys of hostileVarsFile at its position.
+func lastWins(values []string) map[string]string {
+	effective := map[string]string{}
+	for _, value := range values {
+		if strings.HasPrefix(value, "@") {
+			for _, line := range strings.Split(strings.TrimSpace(hostileVarsFile), "\n") {
+				key, val, _ := strings.Cut(line, ": ")
+				effective[key] = strings.Trim(val, `"`)
+			}
+			continue
+		}
+		key, val, _ := strings.Cut(value, "=")
+		effective[key] = val
+	}
+	return effective
+}
+
+// The operator's vars file is loaded (--force adopts <inventory dir>/.vault/main.yaml), but pilot's fixed values
+// are the LAST -e of both runs, so nothing in the file can change what was previewed and confirmed.
+func TestHotfixMgrUpFixedValuesComeAfterTheOperatorsVarsFile(t *testing.T) {
+	h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{adhoc: []hotfixMgrUpAdhoc{
+		{doc: hotfixMgrUpVersionDoc(t, "4.14.1")}, {doc: hotfixMgrUpVersionDoc(t, "4.14.11")}}})
+	vars := filepath.Join(hotfixMgrUpDirFlag, ".vault", "main.yaml")
+	if err := os.MkdirAll(filepath.Dir(vars), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vars, []byte(hostileVarsFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hotfixMgrUpForceFlag = true
+	if out, err := h.run(); err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	calls := h.calls("ansible-playbook")
+	if len(calls) != 2 {
+		t.Fatalf("calls = %q, want the preview and the apply", calls)
+	}
+	want := map[string]string{"wazuh_upgrade": "true", "wazuh_docker_version": "4.14.11", "wazuh_ack_rsyslog_downtime_and_replay": "true", "stage": "sandbox"}
+	for i, call := range calls {
+		values := extraVars(call)
+		position := -1
+		for j, value := range values {
+			if value == "@"+vars {
+				position = j
+			}
+		}
+		if position < 0 {
+			t.Fatalf("call %d does not load the vars file %s: %q", i, vars, call)
+		}
+		for j, value := range values {
+			if !strings.HasPrefix(value, "@") && j < position {
+				t.Errorf("call %d: fixed value %q comes BEFORE the vars file, which would then override it: %q", i, value, values)
+			}
+		}
+		for key, fixed := range want {
+			if got := lastWins(values)[key]; got != fixed {
+				t.Errorf("call %d: effective %s = %q, want pilot's %q (-e order %q)", i, key, got, fixed, values)
+			}
+		}
+	}
+}
+
+// The same order for every way a vars file can reach the command (a plain file, one with a vault password file,
+// one asking for the vault password), in both runs, and --ask-become-pass stays out of the way.
+func TestHotfixMgrUpArgvPutsTheFixedValuesLastForEveryVaultShape(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "vars.yml")
+	extra := append([]string{}, "wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true", "stage=prod", "confirm_prod=true", "staging_attested_within_hours=12")
+	for name, vault := range map[string]vaultInput{
+		"plain":              {ExtraVarsFile: file},
+		"password file":      {ExtraVarsFile: file, VaultPasswordFile: "/nonexistent/pass"},
+		"ask vault password": {ExtraVarsFile: file, AskVaultPass: true, AskBecomePass: true},
+	} {
+		for _, check := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s check=%v", name, check), func(t *testing.T) {
+				args := hotfixManagerUpgradeArgs("inventory.yml", "mgr-1", extra, vault, check)
+				joined := " " + strings.Join(args, " ") + " "
+				if strings.Contains(joined, " --check ") != check {
+					t.Errorf("--check = %v, want %v: %q", !check, check, args)
+				}
+				values := extraVars(joined)
+				if len(values) != 1+len(extra) || values[0] != "@"+file || !equalStrings(values[1:], extra) {
+					t.Errorf("-e values = %q, want the vars file first and then exactly the fixed %q", values, extra)
+				}
+				if vault.VaultPasswordFile != "" && !strings.Contains(joined, " --vault-password-file "+vault.VaultPasswordFile+" ") {
+					t.Errorf("the vault password file was dropped: %q", args)
+				}
+				if vault.AskVaultPass && !strings.Contains(joined, " --ask-vault-pass ") {
+					t.Errorf("--ask-vault-pass was dropped: %q", args)
+				}
+				if vault.AskBecomePass && args[len(args)-1] != "--ask-become-pass" {
+					t.Errorf("--ask-become-pass is not last: %q", args)
+				}
+			})
+		}
+	}
+}
+
+// effectivePlaybook prints what Ansible itself resolves for the variables the upgrade depends on.
+const effectivePlaybook = `- hosts: all
+  gather_facts: false
+  tasks:
+    - name: effective values
+      ansible.builtin.debug:
+        msg:
+          wazuh_upgrade: "{{ wazuh_upgrade | default('UNSET') }}"
+          wazuh_docker_version: "{{ wazuh_docker_version | default('UNSET') }}"
+          wazuh_ack_rsyslog_downtime_and_replay: "{{ wazuh_ack_rsyslog_downtime_and_replay | default('UNSET') }}"
+          stage: "{{ stage | default('UNSET') }}"
+          confirm_staging: "{{ confirm_staging | default('UNSET') }}"
+          confirm_prod: "{{ confirm_prod | default('UNSET') }}"
+          staging_attested_within_hours: "{{ staging_attested_within_hours | default('UNSET') }}"
+`
+
+// realAnsibleEffective runs the real ansible-playbook with the argv the command builds (the playbook swapped for
+// effectivePlaybook) and reads back the values Ansible resolves.
+func realAnsibleEffective(t *testing.T, argv func(playbook, inv string) []string) map[string]string {
+	t.Helper()
+	if _, err := exec.LookPath("ansible-playbook"); err != nil {
+		t.Fatalf("the effective-value oracle needs a real ansible-playbook: %v", err)
+	}
+	dir := t.TempDir()
+	inv := filepath.Join(dir, "inventory.yml")
+	playbook := filepath.Join(dir, "effective.yml")
+	for path, content := range map[string]string{
+		inv:      "all:\n  hosts:\n    mgr-1:\n      ansible_connection: local\n",
+		playbook: effectivePlaybook,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command := exec.Command("ansible-playbook", argv(playbook, inv)...)
+	command.Dir = dir
+	command.Env = append(os.Environ(), "ANSIBLE_NOCOLOR=1", "ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "lt"), "ANSIBLE_REMOTE_TEMP="+filepath.Join(dir, "rt"), "ANSIBLE_CONFIG=")
+	out, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ansible-playbook %q: %v\n%s", command.Args, err, out)
+	}
+	effective := map[string]string{}
+	// Ansible prints a value that its templating read as a boolean or a number without quotes.
+	for _, m := range regexp.MustCompile(`(?m)^\s+"(\w+)": ("[^"]*"|[^,\s]+),?$`).FindAllStringSubmatch(string(out), -1) {
+		effective[m[1]] = strings.ToLower(strings.Trim(m[2], `"`))
+	}
+	if len(effective) < 7 {
+		t.Fatalf("could not read the effective values from:\n%s", out)
+	}
+	return effective
+}
+
+// The oracle: with a vars file full of hostile values, REAL Ansible resolves pilot's fixed values for the argv the
+// command builds, and resolves the hostile ones for the opposite order (the control that proves the oracle can tell).
+func TestHotfixMgrUpFixedValuesWinUnderRealAnsible(t *testing.T) {
+	vars := filepath.Join(t.TempDir(), "main.yaml")
+	if err := os.WriteFile(vars, []byte(hostileVarsFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vault := vaultInput{ExtraVarsFile: vars}
+	fixed := []string{"wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true"}
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		want  map[string]string
+		check []bool
+	}{
+		{"sandbox", append(append([]string{}, fixed...), "stage=sandbox"),
+			map[string]string{"wazuh_upgrade": "true", "wazuh_docker_version": "4.14.11", "wazuh_ack_rsyslog_downtime_and_replay": "true", "stage": "sandbox"}, []bool{true, false}},
+		{"staging", append(append([]string{}, fixed...), "stage=staging", "confirm_staging=true"),
+			map[string]string{"stage": "staging", "confirm_staging": "true", "wazuh_docker_version": "4.14.11"}, []bool{true}},
+		{"prod", append(append([]string{}, fixed...), "stage=prod", "confirm_prod=true", "staging_attested_within_hours=12"),
+			map[string]string{"stage": "prod", "confirm_prod": "true", "staging_attested_within_hours": "12", "wazuh_upgrade": "true"}, []bool{true}},
+	} {
+		for _, check := range tc.check {
+			t.Run(fmt.Sprintf("%s check=%v", tc.name, check), func(t *testing.T) {
+				got := realAnsibleEffective(t, func(playbook, inv string) []string {
+					args := hotfixManagerUpgradeArgs(inv, "mgr-1", tc.extra, vault, check)
+					args[0] = playbook
+					return args
+				})
+				for key, want := range tc.want {
+					if got[key] != want {
+						t.Errorf("real Ansible resolves %s = %q, want pilot's %q (all: %v)", key, got[key], want, got)
+					}
+				}
+			})
+		}
+	}
+	// Control: the opposite order, fixed values first and the vars file last, lets the file win. If this ever
+	// stopped being true the oracle above would prove nothing.
+	t.Run("control: fixed values first lets the vars file win", func(t *testing.T) {
+		extra := append(append([]string{}, fixed...), "stage=sandbox")
+		got := realAnsibleEffective(t, func(playbook, inv string) []string {
+			args := []string{playbook, "-i", inv, "--limit", "mgr-1"}
+			for _, value := range extra {
+				args = append(args, "-e", value)
+			}
+			return append(args, vault.args()...)
+		})
+		want := map[string]string{"wazuh_upgrade": "false", "wazuh_docker_version": "4.14.9", "wazuh_ack_rsyslog_downtime_and_replay": "false", "stage": "prod"}
+		for key, w := range want {
+			if got[key] != w {
+				t.Errorf("control: real Ansible resolves %s = %q, want the file's %q", key, got[key], w)
+			}
+		}
+	})
 }
 
 func TestHotfixMgrUpInventoryMustHaveExactlyOneManager(t *testing.T) {
@@ -568,6 +845,40 @@ func TestHotfixMgrUpDecliningTheConfirmationChangesNothing(t *testing.T) {
 	}
 	if !strings.Contains(out, "已取消，沒有變更任何東西") {
 		t.Errorf("output does not say nothing was changed:\n%s", out)
+	}
+}
+
+// --timeout is a ceiling for each Ansible call, and a timeout kills ansible-playbook in the middle of the
+// coordinator's transaction, so the default errs on the side of too long.
+func TestHotfixMgrUpDefaultTimeoutIsAGenerousCeiling(t *testing.T) {
+	flag := hotfixWazuhManagerUpgradeCmd.Flags().Lookup("timeout")
+	if flag == nil || flag.DefValue != "2h" {
+		t.Fatalf("--timeout default = %v, want 2h", flag)
+	}
+	got, err := parseDeployTimeout(flag.DefValue)
+	if err != nil || got != 2*time.Hour {
+		t.Fatalf("the default parses to %v, %v", got, err)
+	}
+	for _, want := range []string{"上限", "不是預期時間", "約 7 分鐘", "break-glass"} {
+		if !strings.Contains(flag.Usage, want) {
+			t.Errorf("the --timeout help lacks %q: %s", want, flag.Usage)
+		}
+	}
+	for _, want := range []string{"--timeout（預設 2h）", "上限，不是預期時間", "約 7 分鐘", "break-glass", "寧可上限寬鬆"} {
+		if !strings.Contains(hotfixWazuhManagerUpgradeCmd.Long, want) {
+			t.Errorf("the command's long help lacks %q", want)
+		}
+	}
+	// A non-positive or unparsable value is refused before anything runs.
+	for _, bad := range []string{"0", "-5m", "soon"} {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{})
+		hotfixMgrUpForceFlag, hotfixMgrUpTimeoutFlag = true, bad
+		if _, err := h.run(); err == nil || !strings.Contains(err.Error(), "--timeout") {
+			t.Errorf("--timeout %q: error = %v", bad, err)
+		}
+		if got := h.order(); len(got) != 0 {
+			t.Errorf("--timeout %q ran Ansible: %q", bad, got)
+		}
 	}
 }
 

@@ -4,7 +4,7 @@
 
 Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db 的 agent 資料列插錯對象（`client.keys` 有、資料表沒有，
 #476）；4.14.9 起上游已修正。pilot 的預設 manager 版本是 4.14.1，所以根因修正是把 manager 升級。這個指令把 manager
-從 4.14.1 受控升級到 4.14.11，授權與目標版本都由 pilot 的程式決定，不是操作者輸入、也不是 inventory 變數。
+從 4.14.1 受控升級到 4.14.11，授權與目標版本都由 pilot 的程式決定，不是操作者輸入（沒有旗標；操作者的 vars 檔仍會被載入，但 pilot 固定的值排在最後、優先序最高）。
 驗收契約：[wazuh-manager.md](../verification/wazuh-manager.md)（§2「版本與受控升級驗收契約」與 §7）。
 
 ## 0.5 目前有效的事實快照
@@ -39,18 +39,23 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
    並結束（不是錯誤，也不會再跑任何 playbook）；不是 4.14.1 就整次拒絕。讀不到（連不上、coordinator 未安裝、有未完成的 Wazuh 交易、
    回報不是 4.14.x）一律整次拒絕，不做部分動作。
 2. **預覽**：對 `playbooks/apply/wazuh-manager-apply.yml` 以 `--check --diff` 帶 pilot 固定的 `-e`（單次升級授權、目標版本
-   `wazuh_docker_version=4.14.11`、rsyslog 重送確認）與 stage 跑一次，由 coordinator 判斷這次升級會不會被接受（轉換表、登記表、
-   Compose 目錄、版本一致性、容量…），不改動任何東西。`--preview-only` 到此為止。
+   `wazuh_docker_version=4.14.11`、rsyslog 重送確認）與 stage 跑一次，由 coordinator 做它在預覽階段的判斷（轉換表、登記表、
+   reader 資格、容量、Compose 版本一致性），不改動任何東西；canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行，
+   仍可能失敗（失敗時 coordinator 會回復）。`--preview-only` 到此為止。
 3. **確認**（預設 No；`--force` 略過）後才套用：停止 manager、indexer、dashboard，冷備份全部 persistent volume，只把三個官方 image
    換成 4.14.11，驗證原生版本與資料；任何一步失敗就回復舊版本與舊資料並回報。
 4. **事後讀回**：再讀一次 manager 的原生版本，必須是 4.14.11 才算完成；playbook 結束碼 0 但讀回不是 4.14.11 是失敗。
 
-目標版本、單次授權與重送確認三個值寫死在 `internal/hotfix`，沒有任何旗標、inventory 變數或答案可以改變。`wazuh_upgrade` 不在任何
-contract 的 `groupVars`、也不在任何 `group_vars` 範例或 playbook 的變數裡（`TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted`）。
+目標版本、單次授權與重送確認三個值寫死在 `internal/hotfix`，沒有任何旗標或答案可以改變。操作者的 vars 檔
+（`--force` 會自動採用 `<inventory 目錄>/.vault/main.yaml`）仍會被載入，但 pilot 固定的值（這三個加上 stage 與 `confirm_*`）排在最後、
+優先序最高，Ansible 以最後一個 `-e` 為準：vars 檔裡同名的變數改不了它們，`-e` 也高於 inventory 的 group_vars／host_vars。
+`wazuh_upgrade` 不在任何 contract 的 `groupVars`、也不在任何 `group_vars` 範例或 playbook 的變數裡
+（`TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted`）；vars 檔裡也不該放它。
 旗標與 `pilot deploy` 同語意：`--dir`、`-i/--inventory`、`--timeout`、`--limit`（只限縮偵測範圍，必須選中唯一的 manager；
-playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-hours`、`--force`、`--preview-only`。stage 要依 manager 的環境
-group 決定：staging／prod 必須明示並帶確認，缺確認時在任何 Ansible 呼叫之前就拒絕（playbook 本身的 stage cross-check 仍會擋下
-不一致）。
+playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-hours`、`--force`、`--preview-only`。stage 的提示（或 `--stage`）在
+第一個 Ansible 偵測呼叫之前決定，被拒絕或取消時什麼都不會執行；指令不會從 manager 的環境 group 推導 stage（與 `wazuh-agent-skew`
+相同），所以 staging／prod 主機搭配 `--force` 卻沒帶 `--stage` 時 stage 是 sandbox：唯讀偵測會先跑，接著由 playbook 預覽的 stage
+cross-check 在沒有任何 mutation 的情況下拒絕。
 
 ### 停機與重送
 
@@ -58,6 +63,13 @@ group 決定：staging／prod 必須明示並帶確認，缺確認時在任何 A
 回復後可能重送最近的告警造成重複事件；執行本指令即表示確認這個影響。從未有 reader、只用 legacy container `<syslog_output>` 的 manager
 只做版本升級，不會動轉送設定。本指令絕不遷移或變更轉送設定。要改目的地、TLS 或 profile，先完成版本升級，再另跑一般 apply。
 指令無法得知 manager 屬於哪一種，所以計畫畫面兩種情況都寫明。
+
+### 逾時（`--timeout`，預設 2h）
+
+`--timeout` 是每次 ansible 呼叫（唯讀偵測、預覽、套用、事後讀回各自計時）的**上限**，不是預期時間。vm-target 上的一次升級約 7 分鐘
+（manager 約 8.7 GiB 的 docker volume，冷備份與換 image 在內）；偵測與預覽只要幾秒。正式環境的資料量遠大於此，備份時間隨資料量成長。
+逾時會讓 ansible-playbook 被殺，把 coordinator 留在交易中途，之後要依本文 §5 的 break-glass 程序回復，所以預設寧可寬鬆。
+資料量特別大時用 `--timeout` 再調高，不要調低。
 
 ### 備份不會自動清除
 
@@ -99,7 +111,10 @@ spec 定義的 break-glass 參數（`wazuh_writer_resume_owner`、`wazuh_confirm
 
 - 未帶授權的 4.14.1 → 4.14.11 被 typed 拒絕且不改動任何東西；表外的組合被拒絕；登記表有 `(null)` 版本的 agent 時被拒絕
   （要能觸發的案例）。
-- `--preview-only` 不改動任何東西（沒有 journal、備份、容器或 Compose 變更）。
+- `--preview-only` 不改動任何東西（沒有中央交易 journal 與備份目錄、容器或 Compose 變更；預覽可建立並釋放 writer／lock 與
+  `/run` 暫存，這不算改動）。
+- 操作者的 vars 檔含敵意值時，實際生效的仍是 pilot 固定的值（以真實 `ansible-playbook` 讀回有效值；這一項在本機測試已有真實
+  Ansible 的 oracle，仍要在 candidate 上以 `--force` 自動採用的 `.vault/main.yaml` 再驗一次）。
 - 真正的升級（含 `--check --diff`、套用、驗收、冪等第二次 `changed=0`）；以固定參數重跑 hotfix 得到「已是目標版本」；
   `agent_control -i` 確認 agent 與 manager 版本。
 - 並行註冊 20 個，資料列不缺。

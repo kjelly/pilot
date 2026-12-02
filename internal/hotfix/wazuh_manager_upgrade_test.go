@@ -9,9 +9,10 @@ import (
 	"testing"
 )
 
-// adHocStdout reads the module stdout of one host out of a real ansible.posix.json callback document
-// (testdata/ansible-adhoc-*.json: captured from `ansible <host> -m shell` printing what the coordinator's
-// main() prints, the same ad-hoc path `pilot hotfix wazuh-manager-upgrade` observes the manager with).
+// adHocStdout reads the module stdout of one host out of an ansible.posix.json callback document, the form
+// `pilot hotfix wazuh-manager-upgrade` observes the manager with. Where each testdata/ansible-adhoc-*.json comes
+// from (a real manager, a real Ansible run against a local test host, or a composition of the two) is written
+// in testdata/README.md; the assertions below use only what each file really contains.
 func adHocStdout(t *testing.T, name, host string) (stdout string, rc int) {
 	t.Helper()
 	data, err := os.ReadFile("testdata/" + name)
@@ -87,14 +88,14 @@ func TestParseManagerVersionReadsTheCoordinatorsReport(t *testing.T) {
 	}
 }
 
-func TestTypedErrorReadsTheRealRefusalAndNothingElse(t *testing.T) {
+func TestTypedErrorReadsTheCoordinatorsRefusalShapeAndNothingElse(t *testing.T) {
 	stdout, rc := adHocStdout(t, "ansible-adhoc-manager-version-refused.json", "mgr-1")
 	if rc != 1 {
-		t.Fatalf("capture rc = %d, want the coordinator's refusal exit 1", rc)
+		t.Fatalf("fixture rc = %d, want the coordinator's refusal exit 1", rc)
 	}
 	message, ok := TypedError(stdout)
 	if !ok || message != "incomplete Wazuh transaction; explicit recovery with its owner is required" {
-		t.Fatalf("TypedError(real capture) = %q, %v", message, ok)
+		t.Fatalf("TypedError(refusal fixture) = %q, %v", message, ok)
 	}
 	ordinary, _ := adHocStdout(t, "ansible-adhoc-manager-version.json", "mgr-1")
 	for _, text := range []string{"", "Traceback (most recent call last)", ordinary, `{"error": "", "error_kind": "refused"}`,
@@ -138,11 +139,15 @@ func TestPlanManagerUpgradeDecidesFromTheObservedVersion(t *testing.T) {
 func TestRenderPlanStatesTheImpactWithoutClaimingWhatItCannotKnow(t *testing.T) {
 	var up bytes.Buffer
 	PlanManagerUpgrade("mgr-1", "4.14.1").RenderPlan(&up)
-	for _, want := range []string{"mgr-1", "4.14.1", "4.14.11", "停止 manager、indexer、dashboard", "冷備份", "9–11 GiB", "任何一步失敗就回復",
+	for _, want := range []string{"mgr-1", "4.14.1", "4.14.11", "停止 manager、indexer、dashboard", "冷備份", "9–11 GiB 是 4.14.9 測試資料集上的觀察值", "隨資料量成長", "4.14.11 尚未量測", "任何一步失敗就回復",
 		"已有主機 rsyslog reader", "重複事件", "從未有 reader", "不會動轉送設定", "不會遷移或變更轉送設定", "(null)"} {
 		if !strings.Contains(up.String(), want) {
 			t.Errorf("upgrade plan lacks %q:\n%s", want, up.String())
 		}
+	}
+	// The backup size is an observation on another release's dataset: it must never read as a promise.
+	if strings.Contains(up.String(), "約 9–11 GiB；") {
+		t.Errorf("the backup size is stated without its qualification:\n%s", up.String())
 	}
 	// The command cannot know whether a reader exists, so it must not say so for either case.
 	for _, forbidden := range []string{"已有主機 rsyslog reader。", "沒有 reader。", "這台 manager 有 reader"} {
@@ -171,19 +176,20 @@ func TestCoordinatorRefusalsReadTheRealPlaybookOutput(t *testing.T) {
 	if got := CoordinatorRefusals(string(data)); !slices.Equal(got, want) {
 		t.Fatalf("CoordinatorRefusals(real capture) = %q, want %q", got, want)
 	}
-	// Without the playbook's disclosure line the failed task's own typed JSON is still read, never nothing.
+	// Only the playbook's own disclosure line is a refusal: without it the same run reports none (the failed
+	// task's output is hidden by the playbook, so nothing else is guessed from), and a typed refusal of another
+	// playbook (the skew hotfix's real capture) is not read as the coordinator's.
 	var kept []string
 	for _, line := range strings.Split(string(data), "\n") {
 		if !strings.Contains(line, "Wazuh coordinator refusal:") {
 			kept = append(kept, line)
 		}
 	}
-	got := CoordinatorRefusals(strings.Join(kept, "\n"))
-	if !slices.Equal(got, []string{"only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported"}) {
-		t.Fatalf("fallback to the failed task's typed JSON = %q", got)
+	if got := CoordinatorRefusals(strings.Join(kept, "\n")); len(got) != 0 {
+		t.Fatalf("without the disclosure line CoordinatorRefusals = %q, want none", got)
 	}
-	// Triggering control: a successful run has nothing to report.
-	for _, name := range []string{"testdata/ansible-recap-manager.txt", "testdata/ansible-recap-no-hosts.txt"} {
+	// Triggering control: a successful run has nothing to report, and neither has another playbook's typed refusal.
+	for _, name := range []string{"testdata/ansible-recap-manager.txt", "testdata/ansible-recap-no-hosts.txt", "testdata/ansible-failed-typed-refusal.txt"} {
 		ok, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
