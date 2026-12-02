@@ -210,14 +210,26 @@ Agent 判讀先讀 command result 或 compact summary：candidate/tree、exit co
 （base manifest 須標 `kind: target-run`；不改寫 tested revision，CI 一律對目前 HEAD 重跑）：
 
 - **只帶進 `non_execution_paths`**（`.github/pr-evidence.json` 宣告 target run 不會讀的檔案：
-  `.agents/**`、最上層與 `docs/` 的 Markdown（`docs/verification/**` 除外）、Go test 檔、
-  `.github/**`），且都是純 upstream 匯入、一般檔案、不在 machine record closure 的
-  files/patterns/unresolved 參考可觸及的範圍內：gate 自動沿用，不需 reviewer 盤點；
-  pr-ready 的 independent review 也沿用。local check receipt 不沿用，因為帶進來的 test
-  要對 PR 的程式碼實際跑過。
+  `.agents/**`、`.claude/skills/**`（skill 的 symlink）、最上層與 `docs/` 的 Markdown
+  （`docs/verification/**` 除外）、Go test 檔、`.github/**`），且都是純 upstream 匯入、
+  一般檔案或 symlink、不在 machine record closure 的 files/patterns/unresolved 參考可觸及的
+  範圍內：gate 自動沿用，不需 reviewer 盤點；pr-ready 的 independent review 也沿用。
+  symlink 只看它指向哪裡：link 自己的路徑已宣告、target 是留在 repo 內的相對路徑，且（不經過其他
+  symlink 或 submodule）解析後的所有檔案都屬於 `non_execution_paths`；指向 `playbooks/`、
+  離開 repo、經過 symlink 的 link，以及 PR 端對 link 的編輯，仍然要重跑
+  （`.agents/skills/_shared/target-evidence-reuse.md` 的 "Symlinks"，kjelly/pilot#373）。
+  manifest 讀 base branch，新增的 glob 要合入後才對其他 PR 生效。local check receipt 不沿用，
+  因為帶進來的 test 要對 PR 的程式碼實際跑過。
 - **帶進 closure 外的 runtime 檔**（例如其他元件的 playbook 或 spec）：獨立 reviewer
   對最新 HEAD/base 盤點，以 `target_reuse` 證明；machine record 的 closure 含
   unresolved/external 時，逐檔寫 `unrelated_runtime_changes` 理由。
+- **candidate 已含 base（main 沒有超過它）**：之後只改 `*_test.go` 或文件時沒有 base 可匯入，
+  reviewer 對最新 HEAD 以 `target_reuse` 的 `non_execution_changes` 逐檔作證（`method:
+  reviewed-non-execution-edit`）：每個路徑必須是 base manifest 宣告的 non-execution 路徑（
+  `Makefile`、`docs/verification/**` 不是）、一般檔案，且 machine record 的 closure 觸及不到；
+  執行輸入的 blob/mode 仍須與 candidate 相同。`target_reuse` 也能跨過 merge train 自己的整合
+  commit：它指向的 HEAD 之後只有 evidence-only 或純 non-execution 匯入時沿用（chained reuse），
+  含 runtime 檔、closure 可觸及的檔案或 PR 自己的新提交則重跑。
 - **一律重跑**：closure 內或其搜尋範圍可觸及的檔案、`rerun_paths`（編譯進 pilot 的
   `cmd/**`、`internal/**`、非 test 的 `.go`、`go.mod`/`go.sum`，以及 `images/**`、
   `contracts/**`、`group_vars/**`、`host_vars/**`、`ansible.cfg`、`requirements.yml`、

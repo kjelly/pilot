@@ -3,6 +3,8 @@ package inventory
 import (
 	"fmt"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // Two facts of a run that decide whether the freeipa-identity playbook renders
@@ -33,6 +35,17 @@ import (
 // literal mapping is declared) or empty (AdminPasswordProvided: a literal
 // mapping is a non-empty dict, so truthy); on ansible-core 2.19.2 a genuine
 // !unsafe "" lists as null, so an empty text there is always a literal mapping.
+//
+// A listing that Ansible masked (ansible-core 2.22 and later print ansible.MaskPlaceholder in
+// place of every vault-decrypted value, whole or in part) holds no value to send: a value that holds
+// the placeholder is PasswordReasonAnsibleMasked, whether it is the variable's own value or the end
+// of its chain, and it is decided before the template parsing, so a masked template reports the
+// cause as well. RosterRunVars.Masked is the listing-level counterpart, set by the caller that
+// could not read the listing or the host in it because of the masking: what would otherwise be
+// "the run's variables were not read" or "undefined" is then the masked reason. ServerDeclared and
+// AdminPasswordProvided read a value through the masked bit unchanged (pre-existing, as with the
+// marker above, tracked in #358 and #455); for the listing-level signal they say "unknown", which
+// is what a run whose variables were not read says.
 
 // maxRunVarHops bounds the chain of bare references one lookup follows.
 const maxRunVarHops = 8
@@ -49,6 +62,12 @@ type RosterRunVars struct {
 	// for itself before it renders a roster string are not the inventory's
 	// (a play `vars:` entry outranks an inventory value), so they are unknown.
 	Consumer RosterVarConsumer
+	// Masked is set by the caller that could not read the run's variables, or the host in them,
+	// because Ansible masked part of the listing (ansible.MaskPlaceholder): the listing did not
+	// parse, or the host's name or one of its variable names is masked. HostVars then holds nothing
+	// to trust, and a name that is not in it is not undefined: its name may be the masked one.
+	// It never says anything about a variable that is in HostVars; the per-value check does.
+	Masked bool
 }
 
 type runValueState int
@@ -83,6 +102,9 @@ type runValue struct {
 	// identically, but Ansible holds the first as an unsafe string and the
 	// second as a dict, so the text cannot tell which one the run sends.
 	unsafeMarker bool
+	// masked is set where the value, or the text of an unwrapped marker, holds the placeholder
+	// Ansible prints for a secret (ansible.Masked): the value is not what the playbook sends.
+	masked bool
 }
 
 // lookup follows name through chains of bare references. shadow is the set of
@@ -108,6 +130,10 @@ func (r RosterRunVars) lookup(name string, shadow map[string]bool, visited map[s
 	}
 	switch x := v.(type) {
 	case string:
+		if ansible.Masked(x) {
+			// Before the template parsing: a masked template is masked, whatever it was.
+			return runValue{state: runKnown, value: x, masked: true}
+		}
 		if inner := bareTemplateName(x); inner != "" {
 			return r.lookup(inner, shadow, visited, depth+1)
 		}
@@ -117,7 +143,7 @@ func (r RosterRunVars) lookup(name string, shadow map[string]bool, visited map[s
 	case map[string]any:
 		if len(x) == 1 {
 			if text, ok := x["__ansible_unsafe"].(string); ok {
-				return runValue{state: runKnown, value: text, unsafeMarker: true}
+				return runValue{state: runKnown, value: text, unsafeMarker: true, masked: ansible.Masked(text)}
 			}
 			if _, ok := x["__ansible_vault"]; ok {
 				return runValue{state: runUnknown, reason: PasswordReasonInlineVault}
@@ -141,7 +167,9 @@ func (r RosterRunVars) lookup(name string, shadow map[string]bool, visited map[s
 // inline !vault value, an empty string, a chain that loops or is longer than
 // maxRunVarHops, and a value that is, or a chain that ends in, the
 // {"__ansible_unsafe": x} marker (an !unsafe string or a literal mapping, which
-// the listing cannot tell apart). A whitespace-only string is a password, as a literal one is.
+// the listing cannot tell apart), and a value that holds the placeholder Ansible prints for a
+// secret, whole or in part, or a name the listing does not hold when RosterRunVars.Masked says
+// why (PasswordReasonAnsibleMasked). A whitespace-only string is a password, as a literal one is.
 // Only the identity consumer renders a user's password.
 func (r RosterRunVars) UserInitialPassword(template string) (string, PasswordValueReason) {
 	name := bareTemplateName(template)
@@ -153,7 +181,18 @@ func (r RosterRunVars) UserInitialPassword(template string) (string, PasswordVal
 	}
 	got := r.lookup(name, passwordCaptureNames(r.Consumer), map[string]bool{}, 0)
 	if got.state != runKnown {
+		if r.Masked && (got.reason == PasswordReasonUndefined || got.reason == PasswordReasonNoRunVars) {
+			// The name is not in what was read because Ansible masked the listing (or the
+			// host or the name in it), not because nothing defines it.
+			return "", PasswordReasonAnsibleMasked
+		}
 		return "", got.reason
+	}
+	if got.masked {
+		// The value, or the end of its chain, is the placeholder or holds it: whatever else it is
+		// (a marker, a number-looking text), it is not what the playbook sends, and a part of it
+		// that is not masked is a real fragment of the password.
+		return "", PasswordReasonAnsibleMasked
 	}
 	if got.unsafeMarker {
 		// {"__ansible_unsafe": x} is what a genuine !unsafe string and a literal
@@ -184,6 +223,9 @@ func (r RosterRunVars) ServerDeclared(name string) RosterFact {
 	case runUnknown:
 		return RosterFactUnknown
 	case runUndefined:
+		if r.Masked {
+			return RosterFactUnknown
+		}
 		return RosterFactNo
 	}
 	if text, ok := got.value.(string); ok {
@@ -204,6 +246,9 @@ func (r RosterRunVars) AdminPasswordProvided() RosterFact {
 	case runUnknown:
 		return RosterFactUnknown
 	case runUndefined:
+		if r.Masked {
+			return RosterFactUnknown
+		}
 		return RosterFactNo
 	}
 	if truthy(got.value) {

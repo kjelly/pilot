@@ -126,7 +126,9 @@ definitions shipped beside it; there is no personal installation. Codex invocati
   is the reviewer's call, since only some need a run), or `required` without a committed `docs/evidence/**` record that names
   a tested revision covering HEAD (same SHA, an ancestor whose delta to HEAD is
   evidence-only, or a merged base that brought in only the manifest's
-  `non_execution_paths`, or a reviewed `target_reuse`) is `WAITING`, never `MERGE` (`references/evidence-contract.md`). The
+  `non_execution_paths`, or a reviewed `target_reuse`, which also covers a candidate that already contains the base
+  with audited non-execution edits and survives the train's own pure non-execution import) is `WAITING`, never `MERGE`
+  (`references/evidence-contract.md`). The
   reviewer still files a blocking `P1` at the changed path when a change needs a record
   and has none: that is a confirmed violation of a hard repository rule and the only way
   a missing record becomes `DRAFT`. Docs-, skill- or pure-Go changes proven by native-tool tests need
@@ -137,7 +139,8 @@ definitions shipped beside it; there is no personal installation. Codex invocati
   `non_execution_paths` (`contracts/**`, Go code, `docs/verification/**`, ...), the train's step 5
   would return the PR to Draft after an integration and a CI run, so the gate decides that Draft
   now (`train_import_rerun` in the result) with the steps for `pr-ready`: merge the live base, run
-  the target chain again (or record a reviewed `target_reuse`), commit the record, get a fresh review.
+  the target chain again (or record a reviewed `target_reuse`), commit the record, get a fresh review. A saved
+  `target_reuse` does not change that verdict: it survives a pure non-execution import (chained reuse) and not a runtime file.
 - **Cost.** The full Go suite takes about 45 minutes in CI. Reviewers run the
   packages the diff touches (and `make skill-test` for `.agents/skills` changes)
   locally and rely on the `Go test` check for the whole suite.

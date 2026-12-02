@@ -212,11 +212,15 @@ ALLOWLIST = {
             "besides", "new-session"): "reads `q:pane_start_path`: " + SERVER_SIDE,
     (TESTS, "RealTmuxListingTests.test_the_start_command_is_shown_as_the_fake_shows_it", "new-window"):
         "reads `pane_start_command` only: " + SERVER_SIDE,
-    (TESTS, "RealTmuxCloseGateTests.agent", "Agent"):
+    (TESTS, "RealTmuxGateCase.agent", "Agent"):
         "waits for the pane's foreground command to be the program the agent script `exec`s (`sleep`, `python3`): the value "
         "asserted is one only a process that has exec'd can show",
     (TESTS, "RealTmuxCloseGateTests.test_an_idle_pane_that_is_started_again_before_the_kill_is_left_open_when_only_its_process_is_"
             "another", "respawn-pane"):
+        "waits for another process ID and a foreground command of `sleep`, which only the process that has run the agent "
+        "script to its `exec` shows",
+    (TESTS, "RealTmuxReuseGateTests.test_a_pane_started_again_before_the_paste_gets_nothing_when_only_its_process_is_another",
+     "respawn-pane"):
         "waits for another process ID and a foreground command of `sleep`, which only the process that has run the agent "
         "script to its `exec` shows",
     (FAKES, "FakeEnv.start_real_tmux", "new-session"):

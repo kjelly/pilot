@@ -393,7 +393,10 @@ class TargetReuseGuardTests(ReuseHelpers):
                     self.assertTrue(self.accepts(reuse)[0])
                 else:
                     self.assertEqual(self.fork, self.base, "precondition: main did not advance")
-                    self.assertRejected(reuse, "target reuse requires a candidate branch and an advanced base")
+                    # The candidate already contains the base (kjelly/pilot#348 B): refused for that case's own reason,
+                    # here because the audited spec prose is not declared non-execution (this manifest declares none).
+                    self.assertRejected(reuse, "the candidate already contains the base; every later change must be "
+                                               "an audited non-execution edit: " + PROSE)
 
     def test_criss_cross_merge_bases_fail_closed(self):
         wt = self.wt

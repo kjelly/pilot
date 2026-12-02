@@ -245,7 +245,7 @@ func TestGateNeedsTheLockTheEntryAndTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := held.Attach(context.Background())
-	g := NewGate()
+	g := NewUsersGroupsGate()
 	if err := g.Check(context.Background(), "user_add"); !errors.Is(err, identitylock.ErrNoLock) {
 		t.Fatalf("no lock in the context: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestGateNeedsTheLockTheEntryAndTheHost(t *testing.T) {
 	// Released: Lost stays open, the gate does not (the reason the gate asks Active).
 	lock2 := &identitylocktest.Fake{Host: "ipa-1"}
 	held2, _ := lock2.Acquirer()(context.Background())
-	g2 := NewGate()
+	g2 := NewUsersGroupsGate()
 	g2.open(held2)
 	ctx2 := held2.Attach(context.Background())
 	if err := g2.Check(ctx2, "user_add"); err != nil {
@@ -312,12 +312,16 @@ func TestGateRefusesEveryWriteOfTheModelUntilTheEntryIsObserved(t *testing.T) {
 // run's Go phase (P2-7), each in a file of its own, under the lock of its run. Nothing else outside this
 // package and its tests refers to the things that start a run.
 func TestTheExecutorIsReachedOnlyFromTheUsersGroupsApplyAndTheMixedRun(t *testing.T) {
-	startsARun := []string{"Execute", "NewGate", "NewAuthCacheEntry", "NewRosterPasswords", "Options"}
+	// NewHBACGate is the gate of the mixed run's HBAC stage, which only the mixed run has.
+	startsARun := []string{"Execute", "NewUsersGroupsGate", "NewHBACGate", "NewAuthCacheEntry", "NewRosterPasswords", "Options"}
 	entries := []string{"cmd/pilot/cmd/reconcile_golang_apply.go", "cmd/pilot/cmd/reconcile_golang_mixed.go"}
 	problems := reachabilityProblems(t, map[string]string{}, startsARun)
 	var want []string
 	for _, entry := range entries {
 		for _, n := range startsARun {
+			if n == "NewHBACGate" && !strings.HasSuffix(entry, "_mixed.go") {
+				continue
+			}
 			want = append(want, entry+": identityreconcile."+n)
 		}
 	}

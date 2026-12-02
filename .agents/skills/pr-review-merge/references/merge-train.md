@@ -54,6 +54,11 @@ Notes on the table:
 - The reviewed Base must be on the live base branch: the PR's Base, or an ancestor of the live tip.
 - Target evidence imports from the base HEAD actually contains (the merge base of HEAD and the live
   tip), and the manifest is read at the live tip. See `.agents/skills/_shared/target-evidence-reuse.md`.
+  A reviewed `target_reuse` names the HEAD it was reviewed at: it survives the train's integration
+  commit when every change since is evidence-only or a pure import of declared non-execution files
+  the recorded closure cannot reach (chained reuse; kjelly/pilot#348 B; a symlink is judged by where it
+  points, kjelly/pilot#373), and `train_import_invalidates_record` predicts the same verdict before the
+  queue, by names only (a link that points outside the declared paths is Drafted at step 5).
 
 ## Queue
 
@@ -288,8 +293,12 @@ The consumer takes the oldest PR in the queue and:
      Draft, so `pr-ready` runs the chain again or records `unrelated_runtime_changes`. The gate
      already decides this Draft before the queue when the base it sees brings a file that is neither
      evidence-only nor in `non_execution_paths` (`train_import_rerun`), so a PR reaches it here when
-     the base moved again after the enqueue, or when an imported non-execution file is one the
-     recorded closure reaches (only the train, after integrating, reads that).
+     the base moved again after the enqueue, when an imported non-execution file is one the
+     recorded closure reaches, or when an imported symlink at a declared path points outside the
+     declared paths (only the train, after integrating, reads those: the gate sees names, never the
+     closure or a link's blob, which `RemoteContext.link_target` reads by id from the integrated
+     HEAD; a symlink that points into declared paths, like every new skill's `.claude/skills/<name>`,
+     keeps the record).
    - A GitHub or infrastructure failure while checking either of those: WAITING. A failure to read
      says nothing about the review or the record, so it never dequeues or drafts the PR.
    - Otherwise rerun `review_gate.evaluate()` with the saved evidence:
