@@ -1105,10 +1105,7 @@ Site-wide deploy 在 operator 沒帶 `--tags` 時,`effectiveDeploymentTags` 仍�
    no-op)。同一輪修正 `restic-backup-apply.yml`(timer 的四個結果)、`restic-maintenance-apply.yml`(兩個結果)與
    `host-monitoring-apply.yml`,各有一個「enable 成功、start 失敗」或「restart 失敗」的行為測試,突變驗證:改回只看
    `changed`,測試看到 timer 仍然是 enabled、或服務沒有被重新啟動。同類掃描(2026-12-02 以 Python/yaml 走訪 `playbooks/**` 每個 `rescue:` 區段,讀完整的 `when:` 條件;含
-   `changed` 的共 13 個 rescue task):(a) 判斷「動過 process 或啟用狀態」卻只算 `changed`:目前 0 個。這個 PR
-   新寫的三個 rescue(`restic-backup-apply.yml` 與 `restic-maintenance-apply.yml` 的 `stop the timer this run touched`、
-   `host-monitoring-apply.yml` 的 `stop the service this run touched`;base 上是無條件停用)第一版是這個寫法,
-   實作時發現後改成 `changed` 或 `failed`;(b) 已經同時算
+   `changed` 的共 13 個 rescue task):(a) 判斷「動過 process 或啟用狀態」卻只算 `changed`:目前 0 個。這個類別是實作 restic-backup 的 timer rescue 時由真實 ansible 的行為測試(「`enable` 成功、`start` 失敗」)發現的,這個 PR 的三個 rescue(`restic-backup-apply.yml` 與 `restic-maintenance-apply.yml` 的 `stop the timer this run touched`、`host-monitoring-apply.yml` 的 `stop the service this run touched`)commit 時都已經是 `changed` 或 `failed`(restic-backup 與 host-monitoring 在 base 上是無條件停用,restic-maintenance 是這個 PR 新增的 component);(b) 已經同時算
    `failed` 共 4 個:上述 3 個加 `audit-log-forwarding-apply.yml` 的 `validate the restored rsyslog configuration`
    (`siem_forward_rsyslog_start_result`/`_restart_result` 在 base 就是 `is changed` 或 `is failed`,所以本 PR 不需要改它;
    它的其餘條件是還原檔案的結果,見 (c));(c) 只決定要不要還原、移除、重新載入或驗證檔案與設定、不是 process 的啟用狀態,
