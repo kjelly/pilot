@@ -134,7 +134,7 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
   `RuntimeMaxSec=300` 秒，這段期間下一次 admission 以 `unknown additional native reader invocation` 拒絕（fail closed：不停機、不碰 Wazuh stack 與 reader；playbook 仍會先冪等地重新複製 coordinator 與 helper 檔案），
   等幾分鐘再重試即可；unit 結束後，下一次 admission 的 sweep 會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以
   `pilot-wazuh-probe-` 開頭的目錄）。
-- 每次 probe 啟動，kernel log 會有 3 行 AppArmor `DENIED`（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
+- probe 執行時 kernel log 會出現 AppArmor `DENIED` 行，每次 rsyslogd 啟動約 3 行（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
   production reader 也有同類的行；它們不影響 probe 或 reader 的結果，不需要處理。
 - probe 的權限邊界：coordinator 以 root 執行，但 `/var/spool/rsyslog` 與交出之後的 probe 私有目錄屬於私有 rsyslogd 降權後的 `syslog` 帳號，
   那個帳號隨時能改名、替換（symlink、FIFO、它自己的目錄）或刪除那裡的任何名稱。所以 probe 只做三件事：(1) 設定檔放在 root 控制的
@@ -183,7 +183,7 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
   root 專用的 `/root/pilot-wazuh-hold-record`（mode `0600`），解除區塊只讀這個檔案，所以兩個區塊不必在同一個 shell 或同一條連線裡執行。
 
   交易前：先確認沒有 apt 正在安裝，記錄現況，再 hold 並暫停。`apt-daily.service` 或 `apt-daily-upgrade.service` 為 active、
-  dpkg lock 被持有、`fuser`／`apt-mark`／`systemctl` 不存在、`/var/lib/dpkg/lock-frontend` 不存在（無法判斷 lock），以及記錄檔已經存在
+  dpkg lock 被持有（`fuser` 只要看到有 process 開著 `/var/lib/dpkg/lock-frontend` 就算，即使它沒有持鎖；這是保守的方向）、`fuser`／`apt-mark`／`systemctl` 不存在、`/var/lib/dpkg/lock-frontend` 不存在（無法判斷 lock），以及記錄檔已經存在
   （代表上一次的 hold 沒有解除），都會在任何變更之前拒絕。拒絕時先等它結束、補裝 `psmisc`，或處理掉上一次的 hold 再開始：
 
   ```bash
@@ -221,7 +221,9 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
   ```
 
   交易後：**只有交易已經結束時才執行**——交易成功完成，或交易失敗後已用同一個 owner 完成 recovery、journal 已清除
-  （`/usr/local/sbin/pilot-wazuh-transaction writer-inspect` 顯示 `"journals": []`）。交易失敗而 journal 還在時，先完成 recovery，
+  （`/usr/local/sbin/pilot-wazuh-transaction writer-inspect` 顯示 `"journals": []`）。recovery 以 `-e wazuh_recover=true -e wazuh_writer_resume_owner=<writer-inspect 顯示的 owner> -e wazuh_confirm_previous_operation_stopped=true`
+  重跑同一個 playbook（不帶這三個旗標時，交易以 `another Wazuh writer owns this host; inspect and explicitly resume if interrupted` 拒絕）。
+  交易失敗而 journal 還在時，先完成 recovery，
   不要先解除 hold：解除之後 unattended-upgrades 可能更新 rsyslog／apparmor／dash，recovery 會以
   `reader prestart execution/input authority changed` 拒絕，而且沒有可行的處置（見上）。區塊只解除記錄中原本沒有的 hold、
   只重新啟用記錄中原本啟用的 unit，成功後移除記錄檔；記錄檔不存在或不完整時以訊息拒絕（exit 1），不解除任何東西。
