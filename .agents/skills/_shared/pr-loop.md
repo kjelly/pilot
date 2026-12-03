@@ -384,8 +384,10 @@ from, what the merge train merged. It prints `Fast-forwarded <branch> from <L12>
 <T12>, origin's tip` when it moved. After a merged PR the tip must also contain that PR's
 final HEAD (the merge train merges with merge commits); GitHub may say merged a moment
 before origin shows it, so the runner reads the tip again up to 3 times, `--poll-interval`
-apart, and then stops before starting the next Issue. A tip that no longer carries the
-Issue phase is refused like at startup.
+apart, and then stops before starting the next Issue. That HEAD is taken from the
+response in which GitHub showed the PR merged and is not read again afterwards, so a
+GitHub read failure after the merge does not skip the check. A tip that no longer
+carries the Issue phase is refused like at startup.
 
 **Umbrellas.** When the skill handled an umbrella (`issue-batch-planner`'s umbrella
 and its open sub-issues are one work item), its result names the umbrella and each

@@ -1,7 +1,7 @@
 """scripts/pr_loop.py `--issue`: a run given Issues (kjelly/pilot#487).
 
 The runner starts the Issue skill (issue-to-pr) for each Issue, waits for the one result it publishes, drives the PR it hands
-over to merge with the unchanged `run_pr`, and only then starts the next Issue, from origin's tip. These tests drive the real
+over to merge with `run_pr`, and only then starts the next Issue, from origin's tip. These tests drive the real
 `Batch` and the real `Checkout` on real git (FakeEnv: a real clone of a real bare repository), the real `Agent` on the fake
 tmux, and the real `observe` through the fake `gh`; time is a fake clock. What the Issue agent publishes goes through the real
 result helper (`pr_loop_result.py --phase issue`), as the skill's does. The commits an Issue agent leaves behind (the branch, the
@@ -1007,6 +1007,78 @@ class OrderTests(IssueCase):
                          self.summary())
         self.assertEqual(2, len([line for line in self.told if "reading it again" in line]), "it read again, two times")
 
+    # The merged HEAD is the one in the view in which GitHub said MERGED; it is never read again, because a read that fails
+    # after the merge must not decide that the next Issue may start from a tip that lacks the merged PR (kjelly/pilot#490).
+    def merged_then_github_fails(self, *, origin_shows_the_merge):
+        """Issue 11's PR is merged (and origin's `main` shows the merge or not), and from the moment `run_pr` returns every read
+        of the PR fails. Returns `(flow, reads)`, `reads` being the PR reads there were when `PR #7: merged` was printed;
+        the run is not started."""
+        flow = self.flow()
+        self.issue_agent("%1", flow)
+        self.ready_agent("%2", flow)
+        if not origin_shows_the_merge:
+            enter = self.env.tmux()["panes"]["%2"]["enter"]
+            del enter[0]["remote_main"]  # GitHub says merged; origin's `main` does not show it
+            self.env.set_pane("%2", enter=enter)
+        self.no_pr("%3", "INVALID")
+        reads = []
+        printed = self.told.append
+
+        def tell(line):
+            if line == "PR #7: merged":
+                reads.append(self.pr_reads())
+            printed(line)
+        real_drive = pr_loop.Batch.drive
+
+        def drive(batch, number):
+            merged = real_drive(batch, number)  # its value is returned unchanged
+            self.env.update_gh(seq=[{"exit": 1, "stderr": "HTTP 502: injected"}])
+            return merged
+        for target, name, value in ((pr_loop, "tell", tell), (pr_loop.Batch, "drive", drive)):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return flow, reads
+
+    def pr_reads(self):
+        return len([call for call in self.env.gh_calls() if call[:2] == ["pr", "view"]])
+
+    def test_a_failed_read_after_the_merge_cannot_skip_the_check_that_origin_has_it(self):
+        flow, reads = self.merged_then_github_fails(origin_shows_the_merge=False)
+        message = self.stops(r"^Issue #12: origin's default branch is at %s, which does not contain %s, the HEAD of the PR that "
+                             "was just merged, after 3 reads; nothing was dispatched$" % (flow.tip[:12], flow.sha[:12]),
+                             issue=[11, 12])
+        self.assertEqual(["11-issue", "7-ready"], self.windows(), "the second Issue was not dispatched")
+        self.assertEqual(2, len(self.pastes()))
+        self.assertEqual(["Issue #11: PR #7 merged", "Issue #12: stopped: " + message.removeprefix("Issue #12: ")],
+                         self.summary())
+        self.assertEqual(1, len(reads), "the merge was reported once")
+        self.assertEqual(reads[0], self.pr_reads(), "and the PR was not read after it, so no failed read could matter")
+        self.assertEqual(2, len([line for line in self.told if "reading it again" in line]))
+        self.assertEqual([], [line for line in self.told if "could not be read" in line])
+        self.assertEqual(flow.tip, self.git("rev-parse", "HEAD"), "the checkout stayed where it was")
+
+    def test_the_same_run_with_origin_showing_the_merge_goes_on_with_no_read_after_it(self):
+        flow, reads = self.merged_then_github_fails(origin_shows_the_merge=True)
+        self.run_batch(issue=[11, 12])
+        self.assertEqual(["11-issue", "7-ready", "12-issue"], self.windows())
+        self.assertEqual(flow.merge, self.task_of(self.pastes()[-1][1])["base_sha"])
+        self.assertEqual(["Issue #11: PR #7 merged", "Issue #12: skipped INVALID: synthetic"], self.summary())
+        self.assertEqual(1, len(reads))
+        self.assertEqual(reads[0], self.pr_reads(), "no read of the PR after the merge was reported")
+        self.assertEqual([], [line for line in self.told if "reading it again" in line or "could not be read" in line])
+
+    def test_run_pr_returns_the_view_in_which_github_said_merged_and_nothing_for_a_dry_run(self):
+        # the contract `run_issue` relies on: the merged HEAD comes out of the observation that said MERGED
+        merged = pr_view_json("merged", head=self.env.remote_head)
+        self.env.update_gh(view=merged)
+        returned = self.batch().run_pr(7)
+        self.assertEqual(merged, returned)
+        self.assertEqual("PR #7: merged", self.told[-1])
+        self.told.clear()
+        self.assertIsNone(self.batch(dry_run=True).run_pr(7), "a dry run drives nothing and has no merged view")
+        self.assertEqual(["PR #7: merged"], self.told)
+
     def test_a_merge_that_shows_up_in_origin_a_read_later_is_waited_for(self):
         flow = self.flow()
         self.issue_agent("%1", flow)
@@ -1346,6 +1418,27 @@ class WholeRunTests(ProgramCase):
         self.assertEqual({}, self.env.live(), "every window was closed: the run ended well")
         self.assertTrue(any(line.startswith("Kept:") and "Between Issues it fast-forwarded main 1 time(s)" in line for line in lines))
 
+    def test_a_read_that_fails_after_the_merge_does_not_let_the_next_issue_start_from_a_tip_without_it(self):
+        # kjelly/pilot#490: GitHub says merged, origin's `main` does not show it yet, and every read after that fails
+        self.hand_over()
+        queued, merged = pr_view_json("queued", head=self.sha), pr_view_json("merged", head=self.sha)
+        sequence = [{"view": v} for v in (queued, queued, queued, merged, merged, merged)] + [{"exit": 1, "stderr": "HTTP 502"}]
+        self.env.set_pane("%2", enter=[{"gh": {"set_seq": sequence},
+                                        "result": {"outcome": "ENQUEUED", "reason": "queued for the train"}}])  # no `remote_main`
+        self.env.set_pane("%3", enter=[{"result": {"outcome": "INVALID", "reason": "the claim does not hold"}}])
+        proc = self.run_program("--issue", "11", "--issue", "12")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertEqual(f"pr-loop: Issue #12: origin's default branch is at {self.tip[:12]}, which does not contain "
+                         f"{self.sha[:12]}, the HEAD of the PR that was just merged, after 3 reads; nothing was dispatched\n",
+                         proc.stderr, "exactly: a different number of reads before the merge makes this test fail, not pass")
+        self.assertEqual(["11-issue", "7-ready"], [made["window"] for made in self.env.created()])
+        self.assertEqual("PR #7: merged", [line for line in proc.stdout.splitlines() if line.startswith("PR #7: merged")][0])
+        self.assertEqual(["Issues:", "  Issue #11: PR #7 merged", "  Issue #12: stopped: origin's default branch is at "
+                          f"{self.tip[:12]}, which does not contain {self.sha[:12]}, the HEAD of the PR that was just merged, "
+                          "after 3 reads; nothing was dispatched"], proc.stdout.splitlines()[-3:])
+        self.assertNotIn("could not be read", proc.stdout)
+        self.assertEqual(self.tip, self.git("rev-parse", "HEAD"))
+
     def test_blocked_stops_the_run_with_exit_1_and_keeps_the_window(self):
         self.env.set_pane("%1", enter=[{"result": {"outcome": "BLOCKED", "reason": "the claim was lost"}}])
         proc = self.run_program("--issue", "11", "--issue", "12")
@@ -1510,6 +1603,17 @@ class IssueDocumentationTests(unittest.TestCase):
         self.assertIn(f"seconds waiting for an Issue agent's result (default: {pr_loop.ISSUE_TIMEOUT})", text)
         self.assertIn("(default: /issue-to-pr {issue})", text)
         self.assertIn("(default: claude)", text)
+
+    def test_the_document_says_the_merged_head_is_not_read_again_after_the_merge(self):
+        # what the runner does (`Batch.run_issue` takes the HEAD from the view `run_pr` returns; see OrderTests) is what the
+        # document promises
+        doc = self.doc()
+        for phrase in ("the tip must also contain that PR's final HEAD",
+                       "That HEAD is taken from the response in which GitHub showed the PR merged and is not read again "
+                       "afterwards, so a GitHub read failure after the merge does not skip the check."):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, doc)
+        self.assertNotIn("could not be read", doc, "the runner no longer prints a line about an unreadable merged HEAD")
 
     def test_the_document_still_says_what_a_pr_run_does_at_startup(self):
         # the pins of DocumentationTests (test_pr_loop.py) name the PR run's words; the Issue run's differ in one place

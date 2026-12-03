@@ -2197,7 +2197,8 @@ def actor_said(report):
 
 
 class IssueOutcome(NamedTuple):
-    """What one Issue came to: its line in the summary, the HEAD of the PR that was merged (None when no PR was), and the umbrella
+    """What one Issue came to: its line in the summary, the HEAD of the PR that was merged (the HEAD of the view in which GitHub
+    said MERGED; None only when the Issue handed over no PR, never for a merged PR whose HEAD is unknown), and the umbrella
     the skill handled with its sub-issues (None and an empty list outside umbrella mode)."""
     line: str
     merged_head: object
@@ -2427,7 +2428,7 @@ class Batch:
 
     def drive(self, number):
         try:
-            self.run_pr(number)
+            return self.run_pr(number)
         except (Stop, GitHubError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise Stop(f"PR #{number}: {exc}") from exc
 
@@ -2530,6 +2531,9 @@ class Batch:
                 time.sleep(self.args.poll_interval)
 
     def run_pr(self, number):
+        """Drive one PR to merge. Returns the view GitHub answered in the observation that said MERGED (None for `--dry-run`,
+        which drives nothing), so that a caller that needs the merged HEAD takes it from that answer and never reads the PR
+        again afterwards."""
         agents = {}
         active = None  # the `Dispatch` under way, or None: everything that belongs to one dispatch lives on it
         current = None  # the phase the run is occupied with: the one `active` is working on, or the merge train
@@ -2619,7 +2623,7 @@ class Batch:
                 if phase == "merged":
                     self.finished.extend(agents.values())
                     tell(f"PR #{number}: merged")
-                    return
+                    return view
                 deadline = time.monotonic() + self.args.phase_timeout
                 current = phase
                 if phase == "queued":
@@ -2668,8 +2672,9 @@ class Batch:
     # ---- Issue mode (`--issue N ...`): each Issue is run by its skill, and the PR it hands over is driven to merge ------------
     #
     # One Issue at a time: its agent (`<N>-issue`, the Issue skill) is given a task and publishes one result; a result that
-    # hands over a PR is checked against what this run did (`check_issue_pr`) and then driven by `run_pr`, unchanged, from what
-    # GitHub says of the PR, until it is merged; only then does the next Issue start, from origin's tip (`Checkout.refresh`).
+    # hands over a PR is checked against what this run did (`check_issue_pr`) and then driven by `run_pr` from what GitHub says
+    # of the PR, until it is merged (the PR's merged HEAD is the one in the view `run_pr` returns, never read again); only then
+    # does the next Issue start, from origin's tip (`Checkout.refresh`).
     # `pr_loop_result.issue_group` says what each outcome means: `handoff` goes on to the PR, `skip` is recorded and the batch
     # goes on, `stop` (BLOCKED) stops it, with the windows open.
 
@@ -2723,8 +2728,10 @@ class Batch:
 
     def refresh_checkout(self, merged):
         """Before an Issue that is not the first: the checkout at origin's tip again. When the Issue before was merged (`merged`
-        is the HEAD its PR had), the tip must also contain that HEAD: GitHub may say `merged` a moment before `git ls-remote`
-        shows the merge, so the tip is read again, up to READ_ATTEMPTS times, `--poll-interval` apart, before the run stops.
+        is the HEAD of the view in which GitHub said the PR was MERGED), the tip must also contain that HEAD; `merged` is None
+        only when the Issue before handed over no PR (it was skipped), never for a PR that was merged with an unknown HEAD.
+        GitHub may say `merged` a moment before `git ls-remote` shows the merge, so the tip is read again, up to
+        READ_ATTEMPTS times, `--poll-interval` apart, before the run stops.
         The merge train merges with merge commits, which is what makes the HEAD part of the tip."""
         for attempt in range(1, READ_ATTEMPTS + 1):
             self.checkout.refresh()
@@ -2767,13 +2774,9 @@ class Batch:
             self.wait_for_signal(pr)
         tell(f"Issue #{number}: {outcome} ({reason}); driving PR #{pr} to merge")
         self.finished.append(agent)
-        self.drive(pr)
-        try:
-            merged = head_of(self.read(pr)[0])  # the HEAD the PR was merged at: the next Issue's checkout must contain it
-        except Stop as exc:
-            merged = None
-            tell(f"PR #{pr}: merged; its HEAD could not be read, so the checkout is not checked for containing it before the "
-                 f"next Issue ({exc})")
+        # The HEAD the PR was merged at is taken from the view in which GitHub said MERGED, not from a later read (which can
+        # fail): the next Issue's checkout must contain it. A view without a valid HEAD is a Stop: the next Issue is not started.
+        merged = head_of(self.drive(pr))
         return IssueOutcome(merged_line(pr), merged, umbrella, members)
 
     def wait_for_issue_result(self, number, agent, task_path, task):
