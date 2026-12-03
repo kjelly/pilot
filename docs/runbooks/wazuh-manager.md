@@ -118,8 +118,8 @@ restart.
 
 中央版本交易會暫停共用的 rsyslog，並把保留的 cursor／queue 交給**同一個 native rsyslog** 日後重播。因此交易在
 停機前先資格化這個 rsyslog；契約見 [wazuh-manager spec](../verification/wazuh-manager.md) 的「rsyslog build 的資格化」。
-這一節只寫操作者需要知道的規則與處置，不記錄任何執行結果：真實主機上的 probe 與真實 SRU 交易以
-[current evidence](../evidence/wazuh-manager/LATEST.md) 為準。
+這一節寫操作者需要知道的規則與處置，不累積執行紀錄：最多附一兩句目前有效的實跑摘要，真實主機上的 probe 與真實 SRU 交易的日期、
+revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.md) 為準。
 
 ### 4.1 合格的 build 是「系列＋套件完整性＋行為」，不是 hash 清單
 
@@ -131,7 +131,7 @@ restart.
   checksum 清單相符，且 `dpkg --verify` 沒有回報它們。
 - admission 另外跑一次行為 probe（約十秒）：用一個私有的 rsyslogd 實際驗證「寫入 queue、停止、再啟動後每筆訊息恰好重播一次、
   cursor 不變」。probe 不碰 production reader 的 process、spool 與 port；中途被中斷（例如 coordinator 被 SIGKILL）時，殘留的 probe transient unit 最多再存活
-  `RuntimeMaxSec=300` 秒，這段期間下一次 admission 以 `unknown additional native reader invocation` 拒絕（fail closed，不停機、不改任何東西），
+  `RuntimeMaxSec=300` 秒，這段期間下一次 admission 以 `unknown additional native reader invocation` 拒絕（fail closed：不停機、不碰 Wazuh stack 與 reader；playbook 仍會先冪等地重新複製 coordinator 與 helper 檔案），
   等幾分鐘再重試即可；unit 結束後，下一次 admission 的 sweep 會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以
   `pilot-wazuh-probe-` 開頭的目錄）。
 - 每次 probe 啟動，kernel log 會有 3 行 AppArmor `DENIED`（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
@@ -164,7 +164,7 @@ restart.
 | 已停用、保留 cursor 或 queue | 資格化 | 日後重播這些資料的是這個 build |
 | 已啟用 | 資格化 | 同上，另要求 live process 映射的 `imfile.so` 與磁碟上的一致 |
 
-`--check`／preview 只做靜態檢查（系列與套件完整性），不啟動 probe，也不改變任何東西；probe 只在真正的 admission 執行一次。
+`--check`／preview 只做靜態檢查（系列與套件完整性），不啟動 probe，也不改變 Wazuh stack、reader 或套件（preview 仍可能建立 writer／lock 與執行 metadata，見 spec）；probe 只在真正的 admission 執行一次。
 
 ### 4.3 套件更新（SRU）
 
@@ -178,41 +178,81 @@ restart.
   已經發生時，保留 journal 與 `/var/backups/pilot/wazuh` 的備份，不要手動改 journal，回報並人工處理（kjelly/pilot#493 追蹤）。
   可靠的作法是下面的預防。
 - **預防**：版本交易期間，以 apt 的 hold 機制 hold `rsyslog`、`apparmor`、`dash` 三個套件，並暫停 unattended-upgrades 與
-  apt-daily 計時器，交易結束後再解除。套件資格化接受被 hold 的狀態（`hi`）。下面兩個區塊在拋棄式 Ubuntu 24.04.4 target 上
-  逐字執行過（結果摘要在 [current evidence](../evidence/wazuh-manager/LATEST.md) 的 `issue-491.md`「Failure paths and arms」L 列）。
+  apt-daily 計時器，交易結束後再解除。套件資格化接受被 hold 的狀態（`hi`）。下面兩個區塊以 root 在 bash 中執行；
+  直接貼進互動式 root shell 或當 script 跑都可以，拒絕時只結束區塊自己的 subshell（exit 1），不會登出。交易前記錄的現況寫在
+  root 專用的 `/root/pilot-wazuh-hold-record`（mode `0600`），解除區塊只讀這個檔案，所以兩個區塊不必在同一個 shell 或同一條連線裡執行。
 
-  交易前：先記錄現況（解除時只還原這份記錄），確認沒有 apt 正在安裝，再 hold 並暫停。`apt-daily.service`、
-  `apt-daily-upgrade.service` 為 `active` 或 dpkg lock 被持有時，等它結束再開始；實跑時前兩者為 `inactive`、lock 未被持有：
-
-  ```bash
-  # 1. record what is there now (the release step restores only this record)
-  held_before=$(apt-mark showhold)
-  units_before=$(for u in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
-    systemctl is-enabled --quiet "$u" && echo "$u"; done)
-  printf 'held_before=[%s]\nunits_before=[%s]\n' "$(echo $held_before)" "$(echo $units_before)"
-  # 2. nothing may be installing right now
-  systemctl is-active apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
-  fuser /var/lib/dpkg/lock-frontend 2>&1 || echo "dpkg lock: not held"
-  # 3. hold the three governed packages and pause the unattended installers
-  apt-mark hold rsyslog apparmor dash
-  systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer
-  ```
-
-  交易後（`held_before`、`units_before` 要沿用交易前那個 shell 的值）：只解除交易前記錄中原本沒有的 hold，只重新啟用記錄中原本啟用的 unit：
+  交易前：先確認沒有 apt 正在安裝，記錄現況，再 hold 並暫停。`apt-daily.service` 或 `apt-daily-upgrade.service` 為 active、
+  dpkg lock 被持有、`fuser`／`apt-mark`／`systemctl` 不存在、`/var/lib/dpkg/lock-frontend` 不存在（無法判斷 lock），以及記錄檔已經存在
+  （代表上一次的 hold 沒有解除），都會在任何變更之前拒絕。拒絕時先等它結束、補裝 `psmisc`，或處理掉上一次的 hold 再開始：
 
   ```bash
-  for p in rsyslog apparmor dash; do
-    printf '%s\n' "$held_before" | grep -qx "$p" || apt-mark unhold "$p"
-  done
-  [ -z "$units_before" ] || systemctl enable --now $units_before
+  (
+    # root, bash. Every refusal below exits this subshell with 1 before anything is changed.
+    umask 077
+    record=/root/pilot-wazuh-hold-record
+    # 0. a record that is still there belongs to a hold that was never released
+    [ ! -e "$record" ] || { echo "$record exists: release (or inspect and remove) the earlier hold first" >&2; exit 1; }
+    for c in apt-mark systemctl fuser; do
+      command -v "$c" >/dev/null || { echo "$c is missing (fuser: apt-get install psmisc): cannot continue" >&2; exit 1; }
+    done
+    # 1. nothing may be installing right now
+    for u in apt-daily.service apt-daily-upgrade.service; do
+      s=$(systemctl is-active "$u")
+      echo "$u: $s"
+      case $s in active|activating|reloading|deactivating) echo "$u is running: wait for it to finish" >&2; exit 1 ;; esac
+    done
+    [ -e /var/lib/dpkg/lock-frontend ] || { echo "/var/lib/dpkg/lock-frontend is missing: cannot check the dpkg lock" >&2; exit 1; }
+    if fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then echo "dpkg lock is held: wait for the installer to finish" >&2; exit 1; fi
+    echo "dpkg lock: not held"
+    # 2. record what is there now (the release step restores only this record)
+    held_before=$(apt-mark showhold) || { echo "apt-mark showhold failed" >&2; exit 1; }
+    units_before=$(for u in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+      systemctl is-enabled --quiet "$u" && echo "$u"; done)
+    { echo "pilot-wazuh-hold-record v1"
+      printf '%s\n' "$held_before" | sed '/^$/d; s/^/hold /'
+      printf '%s\n' "$units_before" | sed '/^$/d; s/^/unit /'
+      echo end; } > "$record" || { echo "cannot write $record" >&2; exit 1; }
+    echo "recorded in $record:"; cat "$record"
+    # 3. hold the three governed packages and pause the unattended installers
+    apt-mark hold rsyslog apparmor dash || exit 1
+    systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || exit 1
+  )
   ```
 
-  實跑結果：交易前 `held_before=[]`、`units_before=[unattended-upgrades.service]`（該 image 的兩個 apt-daily 計時器本來就是 disabled），
-  三個套件顯示 `hi`；hold 期間 `apt-get -y install rsyslog=<較新版>` 以
-  `E: Held packages were changed and -y was used without --allow-change-held-packages` 失敗，rsyslog 版本與 MainPID 不變，
-  交易照常完成；套件資格化回 `ok: true`。解除後 hold 數為 0，只有 `unattended-upgrades.service` 被重新啟用。交易前已經 hold 了
-  `dash` 時（`held_before=[dash]`），解除後 `dash` 仍被 hold。沒有 hold 時，交易途中安裝的更新會讓交易 fail closed，而且事後把套件
-  裝回去再用 recovery 入口續行並不可靠（prestart 成員的 inode 與 ctime 已改變），所以預防比事後處置可靠。
+  交易後：**只有交易已經結束時才執行**——交易成功完成，或交易失敗後已用同一個 owner 完成 recovery、journal 已清除
+  （`/usr/local/sbin/pilot-wazuh-transaction writer-inspect` 顯示 `"journals": []`）。交易失敗而 journal 還在時，先完成 recovery，
+  不要先解除 hold：解除之後 unattended-upgrades 可能更新 rsyslog／apparmor／dash，recovery 會以
+  `reader prestart execution/input authority changed` 拒絕，而且沒有可行的處置（見上）。區塊只解除記錄中原本沒有的 hold、
+  只重新啟用記錄中原本啟用的 unit，成功後移除記錄檔；記錄檔不存在或不完整時以訊息拒絕（exit 1），不解除任何東西。
+  不要憑記憶手動 `apt-mark unhold`：那會把操作者原本就 hold 的套件一併解除。
+
+  ```bash
+  (
+    # root, bash. Run it only when the version transaction is over: finished, or failed and recovered (journal cleared).
+    record=/root/pilot-wazuh-hold-record
+    for c in apt-mark systemctl; do
+      command -v "$c" >/dev/null || { echo "$c is missing: cannot restore the recorded state" >&2; exit 1; }
+    done
+    # no record, no release: nothing is unheld from memory or guesswork
+    [ -f "$record" ] || { echo "$record is missing: nothing recorded, nothing released" >&2; exit 1; }
+    [ "$(head -n1 "$record")" = "pilot-wazuh-hold-record v1" ] && [ "$(tail -n1 "$record")" = end ] ||
+      { echo "$record is incomplete or not a hold record: nothing released" >&2; exit 1; }
+    # release only the holds that were not there before
+    for p in rsyslog apparmor dash; do
+      grep -qxF "hold $p" "$record" || apt-mark unhold "$p" || { echo "cannot unhold $p" >&2; exit 1; }
+    done
+    # re-enable only the units that were enabled before
+    units=$(for u in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+      grep -qxF "unit $u" "$record" && echo "$u"; done)
+    [ -z "$units" ] || systemctl enable --now $units || { echo "cannot re-enable: $units" >&2; exit 1; }
+    rm -f "$record" && echo "released; $record removed"
+  )
+  ```
+
+  實跑摘要：在拋棄式 Ubuntu 24.04.4 target 上，hold 期間 `apt-get -y install rsyslog=<較新版>` 因
+  `E: Held packages were changed and -y was used without --allow-change-held-packages` 失敗、交易照常完成；解除後只還原交易前記錄的狀態
+  （交易前已 hold 的 `dash` 仍被 hold）。tested revision、日期與完整結果見 [current evidence](../evidence/wazuh-manager/LATEST.md)。
 
 ### 4.4 要資格化一個新系列
 

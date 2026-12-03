@@ -4337,6 +4337,7 @@ class Reader:
                                 raise Refused('mixed TLS material and version transition refused')
                         if observed['action'].get('tls.permittedpeer') != self.request.get('peer'):
                             raise Refused('mixed TLS peer and version transition refused')
+        # checker_sha256 and request.tools pin helper bytes into the journal: never edit the three helpers, see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502)
         result = {'schema': 1, 'protocol': 2, 'source_epoch': uuid.uuid4().hex,
                   'mode': mode, 'phase': 'admitted', 'cycle': 0,
                   'generation': None, 'checkpoints': [], 'checker_sha256': self.checker_hash,
@@ -4409,6 +4410,7 @@ class Reader:
         return result
 
     def verify_tools(self):
+        # The journal's request.tools pins these helpers by sha256: see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502)
         tools = self.request.get('tools', {})
         for name in ('pilot-wazuh-delivery', 'pilot-siem-relp-check'):
             path = preview_tool(self.preview_tools,name,tools.get(name)) if self.preview_tools else Path('/usr/local/libexec') / name
