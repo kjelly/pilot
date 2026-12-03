@@ -2701,6 +2701,14 @@ class RsyslogProbe:
     # entries three levels deep; anything beyond this bound is residue, not work for the coordinator.
     ENTRIES, DEPTH, BUDGET = 256, 4, 1024
     LINES, WIDTH = 6, 560
+    # What the probe's private receiver accepts. Its port is random but any local user can find it, and the syslog
+    # account is a legitimate client of it, so the receiver is bounded: the traffic of a correct daemon is LINES lines
+    # of WIDTH bytes, each wrapped by the action template in an RFC 5424 header (FRAME bytes are allowed per line, the
+    # header fields are bounded) on one connection. COPIES times that much, over at most CONNECTIONS connections, is
+    # the headroom for a daemon that replays more than once (still counted, and refused by judge as such); more of
+    # either ends the probe. The buffer, the decoding and the number of threads are bounded by these three.
+    FRAME, COPIES, CONNECTIONS = 512, 16, 4
+    RECEIVED_LIMIT = COPIES * LINES * (WIDTH + FRAME)
     PROPERTIES = ('Type=simple', 'RuntimeMaxSec=300', 'KillMode=control-group', 'SendSIGKILL=yes',
                   'TimeoutStopSec=30', 'LogRateLimitIntervalSec=5', 'LogRateLimitBurst=40')
     # The omfwd action of wazuh-alert-forward.yml for the tcp transport and the auto queue engine, in
@@ -2811,9 +2819,12 @@ class RsyslogProbe:
         self.r.run(['systemctl', 'stop', unit], timeout=60, operation='reader behavior probe stop')
 
     # --- directories, cursor, queue and delivery -------------------------------------------------
+    class Bound(OSError):
+        """A directory the syslog account can fill held more names than the probe allows itself to list."""
+
     @classmethod
     def listing(cls, fd, limit=None):
-        """The sorted names in the directory ``fd``, at most ``limit`` of them (the bound is an OSError, not a prefix).
+        """The sorted names in the directory ``fd``, at most ``limit`` of them (the bound is a Bound, not a prefix).
 
         The descriptor is listed, not a path, and the listing stops at the bound, so a directory the syslog
         account stuffed with names costs the coordinator a bounded amount of work.
@@ -2824,7 +2835,7 @@ class RsyslogProbe:
             for entry in entries:
                 names.append(entry.name)
                 if len(names) > limit:
-                    raise OSError('directory exceeds the probe bound')
+                    raise cls.Bound('directory exceeds the probe bound')
         return sorted(names)
 
     @staticmethod
@@ -2885,6 +2896,9 @@ class RsyslogProbe:
             except Refused as exc:
                 result['error'] = str(exc)
                 return result
+            except RecursionError:  # content nested deeper than the parser allows: not a ValueError, and not a cursor
+                result['error'] = 'incoherent native cursor JSON'
+                return result
             result['eof'] = NativeCursor.at_eof(result['value'], written['size'])
             return result
         finally:
@@ -2928,7 +2942,7 @@ class RsyslogProbe:
                         data = self.read_owned(state, (name,), NativeCursor.LIMIT)
                         try:
                             value = None if data is None else json.loads(data)
-                        except ValueError:
+                        except (ValueError, RecursionError):  # unparseable, or nested deeper than the parser allows
                             continue
                         if isinstance(value, dict) and value.get('curr_offs') == written['size']:
                             return True
@@ -2940,8 +2954,15 @@ class RsyslogProbe:
         return False
 
     def receive(self, port, nonces, observe):
-        """Listen on the probe port; ``observe`` runs while the listener is up and returns after delivery."""
-        received, lock, stopping = bytearray(), threading.Lock(), threading.Event()
+        """Listen on the probe port; ``observe`` runs while the listener is up and returns after delivery.
+
+        The receiver is bounded (RECEIVED_LIMIT bytes in all, CONNECTIONS connections, one thread each): more of
+        either is not the probe's own daemon, and the next ``counts()`` raises the typed refusal that ends the
+        probe. ``counts()`` decodes and counts again only when data arrived since its last answer. Every thread
+        and socket the receiver opened is closed when this returns or raises.
+        """
+        received, lock, stopping, excess = bytearray(), threading.Lock(), threading.Event(), threading.Event()
+        workers, answer, server = [], {'size': -1, 'value': None}, None
         try:
             server = socket.socket()
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2949,39 +2970,56 @@ class RsyslogProbe:
             server.listen(8)
             server.settimeout(0.2)
         except OSError as exc:
+            if server is not None:
+                server.close()
             raise Refused('reader behavior probe could not listen on its private port') from exc
 
         def pump(connection):
-            connection.settimeout(0.2)
-            while not stopping.is_set():
-                try:
-                    chunk = connection.recv(65536)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                with lock:
-                    received.extend(chunk)
-            connection.close()
+            try:
+                connection.settimeout(0.2)
+                while not stopping.is_set() and not excess.is_set():
+                    try:
+                        chunk = connection.recv(65536)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    with lock:
+                        if len(received) + len(chunk) > self.RECEIVED_LIMIT:
+                            excess.set()
+                            break
+                        received.extend(chunk)
+            finally:
+                connection.close()
 
         def accept():
-            while not stopping.is_set():
+            while not stopping.is_set() and not excess.is_set():
                 try:
                     connection, _ = server.accept()
                 except socket.timeout:
                     continue
                 except OSError:
                     break
-                threading.Thread(target=pump, args=(connection,), daemon=True).start()
+                if len(workers) >= self.CONNECTIONS:
+                    excess.set()
+                    connection.close()
+                    break
+                workers.append(threading.Thread(target=pump, args=(connection,), daemon=True))
+                workers[-1].start()
         thread = threading.Thread(target=accept, daemon=True)
         thread.start()
 
         def counts():
             with lock:
-                text = bytes(received).decode('utf-8', errors='replace')
-            return {nonce: text.count(nonce) for nonce in nonces}, len([line for line in text.split('\n') if line])
+                if excess.is_set():
+                    raise Refused('reader behavior probe receiver got more than the probe sent')
+                if len(received) != answer['size']:
+                    text = bytes(received).decode('utf-8', errors='replace')
+                    answer['size'] = len(received)
+                    answer['value'] = ({nonce: text.count(nonce) for nonce in nonces}, len([line for line in text.split('\n') if line]))
+                return dict(answer['value'][0]), answer['value'][1]
         try:
             observe(counts)
             return counts()
@@ -2989,6 +3027,8 @@ class RsyslogProbe:
             stopping.set()
             server.close()
             thread.join(5)
+            for worker in workers:
+                worker.join(5)
 
     # --- the probe --------------------------------------------------------------------------
     class Roots:
@@ -3204,6 +3244,8 @@ class RsyslogProbe:
         for fd, own in ((roots.spool, False), (roots.config, True)):
             try:
                 names = self.listing(fd, 4096)
+            except self.Bound as exc:  # more names than any probe leaves behind: not residue the sweep can account for
+                raise Refused('reader behavior probe found foreign residue in the spool or the configuration directory') from exc
             except OSError as exc:
                 if own:
                     raise Refused('reader behavior probe configuration directory is not root controlled') from exc

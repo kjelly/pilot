@@ -236,9 +236,11 @@ admission 時任何一項不成立，一律在停機或 mutation 之前以固定
   `syslog` 帳號，那個帳號能改名、替換或刪除其中任何名稱，所以 root 的 coordinator 只在自己建立、驗證並以 descriptor 持有的物件上寫入：
   私有目錄以 `O_NOFOLLOW` 開啟並確認擁有者、權限、link 數與空目錄後才建立內容，建好之後才把它交給 `syslog`（交出是最後一次寫入），
   來源檔只在寫入當下量測一次；交出之後 root 只讀與移除，每一層都從已開啟的 descriptor 以 `O_NOFOLLOW|O_NONBLOCK` 開啟
-  （不跟隨 symlink、不等待 FIFO、在 descriptor 上判斷是一般檔案、有讀取與列舉上限），其他型別一律當作未通過。root 的 rsyslogd
-  （`-N1` 與兩次啟動，降權之前）只讀 root 控制的設定目錄，該目錄與每層上層目錄在執行時確認由 root 擁有、群組與其他人不可寫、不是 symlink，
-  否則在任何指令之前拒絕。清理（含上次被中斷留下的）的每一步都會嘗試，兩個目錄都在 descriptor 之下移除，失敗後才一併回報。
+  （不跟隨 symlink、不等待 FIFO、在 descriptor 上判斷是一般檔案、有讀取與列舉上限），其他型別一律當作未通過；內容也是外來輸入，
+  無法解析（含巢狀深度超過 JSON parser 上限）的 cursor 與其他不是 cursor 的內容一樣被拒絕。probe 自己的接收端有資料總量與連線數上限
+  （由 probe 送出的內容推導），超過就以固定字面值拒絕並關閉所有 thread 與 socket。root 的 rsyslogd
+  （`-N1` 與兩次啟動，降權之前）只讀 root 控制的設定目錄，該目錄與每層上層目錄在執行時確認由 root 擁有、群組與其他人不可寫、不是 symlink
+  （例外只有 sticky 且路徑下一層也由 root 擁有的上層目錄，如 `/tmp`；設定目錄本身沒有例外），否則在任何指令之前拒絕。清理（含上次被中斷留下的）的每一步都會嘗試，兩個目錄都在 descriptor 之下移除，失敗後才一併回報。
   已知限制：被入侵的 `syslog` 帳號仍能偽造私有 rsyslogd 回報的內容，probe 的判定不是對抗它的證據，只保證它無法經由 probe 讓
   root 在 probe 自己的物件之外產生效果。
   probe 不碰 production reader 的 process、spool 與 port；unit 帶 `RuntimeMaxSec`，

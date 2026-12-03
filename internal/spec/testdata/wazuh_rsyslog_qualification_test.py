@@ -83,6 +83,15 @@ class Case(unittest.TestCase):
     def temp(self):
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    @contextlib.contextmanager
+    def umask(self, value):
+        """The process umask for the block: what a coordinator started by systemd, a shell or a cron job inherits differs."""
+        previous = os.umask(value)
+        try:
+            yield
+        finally:
+            os.umask(previous)
+
     def model(self, build=NINE_TWO, observe=True):
         engine = native_model.Rsyslog(self.temp(), build).enter(self, observe=observe)
         return engine, Commands(engine.run)
@@ -807,7 +816,7 @@ class Host:
         self.listings, self.released = 0, []
         self.units, self.starts, self.chowns, self.knobs, self.occupied = {}, [], [], {}, []
         self.owners, self.reads, self.phase, self.modeling, self.watch, self.pending_dir_fd, self.moved = {}, [], 0, 0, None, None, 0
-        self.sources = []
+        self.sources, self.handed = [], None
         self.pid = 4000
         self.real, self.pinned = REAL, []
         for patched in (
@@ -878,7 +887,20 @@ class Host:
 
     def fchown(self, fd, uid, gid):
         self.step('os.chown', fd, write=True, owner=(uid, gid))
-        self.record_owner(self.real.fstat(fd), uid, gid, fd, None)
+        info = self.real.fstat(fd)
+        where = Path(os.readlink('/proc/self/fd/%d' % fd))
+        if (stat.S_ISDIR(info.st_mode) and where.name.startswith(w.RsyslogProbe.PREFIX)
+                and os.path.realpath(where.parent) == os.path.realpath(self.spool)):
+            self.handed = self.tree_modes(where)  # what the private directory held, as it was when it was given away
+        self.record_owner(info, uid, gid, fd, None)
+
+    def tree_modes(self, directory):
+        """{name relative to ``directory``: (reported owner, permission bits)} for it and everything below it."""
+        rows = {}
+        for path in (directory, *sorted(directory.rglob('*'))):
+            info = self.overlay(self.real.lstat(path))
+            rows[str(path.relative_to(directory))] = (info.st_uid, stat.S_IMODE(info.st_mode))
+        return rows
 
     def record_owner(self, info, uid, gid, path, dir_fd):
         self.own(info, uid, gid, path if isinstance(path, int) else None, None if isinstance(path, int) else (path, dir_fd))
@@ -1069,6 +1091,10 @@ class Host:
             path.mkdir()
         elif kind == 'oversize':
             path.write_bytes(data + b' ' * (w.NativeCursor.LIMIT + 1))
+        elif kind == 'deep':  # under the size limit, deeper than the JSON parser's recursion allows
+            path.write_bytes(b'[' * 100000)
+        elif kind == 'deepobject':
+            path.write_bytes(b'{"a":' * 100000)
         else:
             raise AssertionError(kind)
 
@@ -1182,7 +1208,18 @@ class Host:
             for message in state['messages']:
                 for _ in range(2 if self.knobs.get('duplicate') else 1):
                     connection.sendall((message + '\n').encode())
+            if self.knobs.get('flood'):  # more bytes than a correct daemon has to send
+                with contextlib.suppress(OSError):  # the receiver closes the connection once it has had enough
+                    connection.sendall(b'z' * (w.RsyslogProbe.RECEIVED_LIMIT + 1))
+            sprawl = []
+            try:
+                for _ in range(w.RsyslogProbe.CONNECTIONS if self.knobs.get('sprawl') else 0):  # one more than the receiver allows
+                    sprawl.append(socket.create_connection(('127.0.0.1', state['port']), timeout=1))
+            except OSError:
+                pass
             state['stop'].wait(10)
+            for extra in sprawl:
+                extra.close()
 
     def stop_unit(self, unit):
         state = self.units.pop(unit)
@@ -1398,9 +1435,21 @@ class Watch:
         self.busy = True
         try:
             controlled = [str(ancestor) for ancestor in Path(config).parents if str(ancestor) != '/' and self.host.syslog_owns(ancestor)]
-            self.configs.append({'config': str(config), 'controlled': controlled})
+            # who can change what root reads is decided by the owner and the permission bits of the file and its directory
+            # as well as by where they are: they are measured at the read, whatever the umask the coordinator was started with
+            file, folder = (self.host.overlay(self.host.real.stat(place)) for place in (config, Path(config).parent))
+            entry = {'config': str(config), 'controlled': controlled,
+                     'file': (file.st_uid, stat.S_IMODE(file.st_mode)), 'directory': (folder.st_uid, stat.S_IMODE(folder.st_mode))}
+            self.configs.append(entry)
             if controlled:
                 self.violations.append('the root rsyslogd reads %s through %s, which the syslog account controls' % (config, controlled))
+            elif entry['file'][0] != os.geteuid() or entry['directory'][0] != os.geteuid():
+                self.violations.append('the root rsyslogd reads %s, owned by %s in a directory owned by %s: not root' % (
+                    config, entry['file'][0], entry['directory'][0]))
+            for label in ('file', 'directory'):
+                if entry[label][1] & 0o022:
+                    self.violations.append('the root rsyslogd reads %s, whose %s is writable by group or others (%o)' % (
+                        config, label, entry[label][1]))
             if self.attack_config and controlled:
                 self.host.assault(Path(config), 'own')
             if self.inside(os.path.realpath(config)):
@@ -1595,6 +1644,8 @@ class ProbeDriverTests(Case):
                 ('queue not saved', {'queue': 'none'}, 'classic file family'),
                 ('a newer queue engine', {'queue': 'newer'}, 'classic file family'),
                 ('queue left after the replay', {'keep_queue': True}, 'left queue files'),
+                ('floods the receiver', {'flood': True}, 'receiver got more than the probe sent'),
+                ('opens more connections than a daemon needs', {'sprawl': True}, 'receiver got more than the probe sent'),
                 ('cursor stops short of the end', {'cursor_offset': 100}, 'never reached a complete end position'),
                 ('no cursor is written', {'no_cursor': True}, 'never reached a complete end position'),
                 ('another executable', {'exe': '/usr/local/sbin/rsyslogd'}, 'unexpected executable'),
@@ -1623,6 +1674,28 @@ class ProbeDriverTests(Case):
     # --- the probe reads, as root, names the unprivileged daemon account made (finding F3) ---------------
     NATIVE = 'cursor is not the qualified native format'
     NEVER = 'never reached a complete end position'
+
+    def test_a_cursor_nested_too_deeply_to_parse_is_a_typed_refusal_not_a_traceback(self):
+        # F8: the content, not only the type and the size, of what the daemon account wrote is hostile input. A cursor
+        # of '[' * 100000 (a tenth of NativeCursor.LIMIT) is a RecursionError, which is not a ValueError.
+        cases = (('start', 'deep', self.NEVER), ('stop', 'deep', self.NATIVE),
+                 ('start', 'deepobject', self.NEVER), ('stop', 'deepobject', self.NATIVE))
+        for when, kind, expected in cases:
+            with self.subTest(when=when, kind=kind):
+                host, runner = self.host()
+                host.knobs['cursor_hostile'] = (when, kind)
+                self.refused(expected, self.run_probe, runner)  # a Refused of the judge, not a RecursionError
+                self.assertEqual((os.listdir(host.spool), os.listdir(host.config_root), host.units), ([], [], {}),
+                                 'a refused probe leaves nothing behind')
+
+    def test_a_directory_with_more_names_than_the_sweep_lists_is_foreign_residue_not_an_unavailable_spool(self):
+        for label, root in (('spool', 'spool'), ('configuration directory', 'config_root')):
+            with self.subTest(root=label):
+                host, runner = self.host()
+                for number in range(4097):
+                    (getattr(host, root) / ('other-%d' % number)).touch()
+                self.refused('found foreign residue in the spool or the configuration directory', self.run_probe, runner)
+                self.assertEqual(host.starts, [])
 
     def test_a_cursor_the_daemon_account_replaced_is_never_read_through(self):
         cases = (
@@ -2020,21 +2093,80 @@ class ProbePrivilegeBoundaryTests(Case):
 
     # --- T2: the root rsyslogd reads only what the coordinator wrote ------------------------------------------
     def test_the_root_daemon_reads_only_the_configuration_the_coordinator_wrote(self):
-        with self.world() as (host, runner):
-            watch = Watch(host, config=True)  # the account replaces the file it is given before every read, where it can
-            with watch, host.watchdog():
-                self.assertEqual(self.outcome(runner), 'pass')
+        # Under the umask the process was started with, with none at all, and with the strictest: the coordinator's own
+        # explicit modes (not the umask) decide who can change the file the root rsyslogd reads (F9).
+        for umask in (None, 0o000, 0o077):
+            with self.subTest(umask=umask), contextlib.ExitStack() as stack:
+                if umask is not None:
+                    stack.enter_context(self.umask(umask))
+                host, runner = stack.enter_context(self.world())
+                watch = Watch(host, config=True)  # the account replaces the file it is given before every read, where it can
+                with watch, host.watchdog():
+                    self.assertEqual(self.outcome(runner), 'pass')
+                self.assertEqual(watch.violations, [])
+                config = Path(host.starts[0]['argv'][3])
+                self.assertEqual(config.parent.parent, host.config_root)
+                given = {Path(argv[argv.index('-f') + 1]) for argv in runner.argv if '-f' in argv}
+                self.assertEqual(given, {config}, 'the check and both runs are given the one file')
+                self.assertEqual([entry['controlled'] for entry in watch.configs], [[]] * 3,
+                                 'no directory above what the daemon reads belongs to the syslog account: -N1 and both starts')
+                self.assertEqual(len(watch.configs), 3)
+                for entry in watch.configs:  # root's, and neither the file nor its directory is writable by group or others
+                    for label in ('file', 'directory'):
+                        self.assertEqual(entry[label][0], os.geteuid(), '%s of %s is root\'s' % (label, entry['config']))
+                        self.assertEqual(entry[label][1] & 0o022, 0, '%s of %s: mode %o' % (label, entry['config'], entry[label][1]))
+                port = re.search(r'port="(\d+)"', host.reads[0][1]).group(1)
+                expected = w.RsyslogProbe.config(host.spool / config.parent.name, int(port))
+                self.assertEqual(host.reads, [(str(config), expected)] * 3, 'every read is the text the coordinator generated')
+                self.assertNotIn('omprog', ''.join(text for _, text in host.reads))
+
+    def test_a_configuration_whose_file_or_directory_others_can_write_is_a_violation(self):
+        # the oracle of T2 sees the modes: a file or a directory root owns but group or others can write is the same defect
+        for label, mode, target in (('file', 0o666, 'probe.conf'), ('file', 0o664, 'probe.conf'), ('file', 0o646, 'probe.conf'),
+                                    ('directory', 0o777, ''), ('directory', 0o775, ''), ('directory', 0o757, '')):
+            with self.subTest(**{label: oct(mode)}), self.world() as (host, runner):
+                directory = host.config_root / 'pilot-wazuh-probe-0badc0de'
+                directory.mkdir()
+                directory.chmod(0o755)
+                (directory / 'probe.conf').write_text('# generated\n')
+                (directory / 'probe.conf').chmod(0o644)
+                (directory / target).chmod(mode)
+                watch = Watch(host)
+                with watch:
+                    host.read_config(directory / 'probe.conf')
+                self.assertEqual(len(watch.violations), 1, watch.violations)
+                self.assertIn('writable by group or others', watch.violations[0])
+                self.assertIn(label, watch.violations[0])
+        with self.world() as (host, runner):  # the control: the modes the coordinator gives
+            directory = host.config_root / 'pilot-wazuh-probe-0badc0de'
+            directory.mkdir()
+            directory.chmod(0o755)
+            (directory / 'probe.conf').write_text('# generated\n')
+            (directory / 'probe.conf').chmod(0o644)
+            watch = Watch(host)
+            with watch:
+                host.read_config(directory / 'probe.conf')
             self.assertEqual(watch.violations, [])
-            config = Path(host.starts[0]['argv'][3])
-            self.assertEqual(config.parent.parent, host.config_root)
-            given = {Path(argv[argv.index('-f') + 1]) for argv in runner.argv if '-f' in argv}
-            self.assertEqual(given, {config}, 'the check and both runs are given the one file')
-            self.assertEqual([entry['controlled'] for entry in watch.configs], [[]] * 3,
-                             'no directory above what the daemon reads belongs to the syslog account: -N1 and both starts')
-            port = re.search(r'port="(\d+)"', host.reads[0][1]).group(1)
-            expected = w.RsyslogProbe.config(host.spool / config.parent.name, int(port))
-            self.assertEqual(host.reads, [(str(config), expected)] * 3, 'every read is the text the coordinator generated')
-            self.assertNotIn('omprog', ''.join(text for _, text in host.reads))
+
+    def test_what_root_creates_in_the_spool_is_writable_by_root_alone_until_it_is_given_away(self):
+        # the private directory is 0700 when it is handed over, and the source and the directories above it are not writable
+        # by group or others, whatever the umask: the account cannot put anything into what root is building (F9)
+        for umask in (None, 0o000, 0o077):
+            with self.subTest(umask=umask), contextlib.ExitStack() as stack:
+                if umask is not None:
+                    stack.enter_context(self.umask(umask))
+                host, runner = stack.enter_context(self.world())
+                self.assertEqual(self.outcome(runner), 'pass')
+                handed = host.handed
+                self.assertIsNotNone(handed, 'the private directory was given away')
+                self.assertEqual(sorted(handed), ['.', 'src', 'src/alerts', 'src/alerts/alerts.json', 'state'])
+                self.assertEqual(handed['.'], (os.geteuid(), 0o700), 'root alone can enter the directory until it is given away')
+                self.assertEqual(handed['state'][1], 0o700)
+                self.assertEqual(handed['src/alerts/alerts.json'], (os.geteuid(), 0o644))
+                for name in ('src', 'src/alerts', 'src/alerts/alerts.json'):
+                    self.assertEqual(handed[name][0], os.geteuid(), name + ' is root\'s')
+                for name, (_, mode) in handed.items():
+                    self.assertEqual(mode & 0o022, 0, '%s is writable by group or others (%o)' % (name, mode))
 
     def test_a_configuration_read_through_a_name_the_account_controls_is_a_violation(self):
         # the oracle of T2 and T1 sees the base layout: the file below a directory the account owns is read as root
@@ -2042,7 +2174,9 @@ class ProbePrivilegeBoundaryTests(Case):
             directory = host.spool / 'pilot-wazuh-probe-0badc0de'
             directory.mkdir()
             host.own(host.real.lstat(directory), host.SYSLOG.pw_uid, host.SYSLOG.gr_gid, named=(str(directory), None))
+            directory.chmod(0o755)
             (directory / 'probe.conf').write_text('# generated\n')
+            (directory / 'probe.conf').chmod(0o644)
             watch = Watch(host, config=True)
             with watch:
                 host.read_config(directory / 'probe.conf')
@@ -2443,6 +2577,327 @@ class OwnedReadTests(Case):
             self.assertEqual(self.descriptors(), before, 'a device')
         finally:
             os.close(anchor)
+
+
+class CursorContentTests(Case):
+    """Finding F8: what the daemon account wrote into the cursor file is parsed as root, so its content is hostile input too."""
+    SIZE = 100
+
+    def state(self, content):
+        root = self.temp()
+        (root / 'state').mkdir()
+        (root / 'state/imfile-state:1:0123456789abcdef').write_bytes(content)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def waited(self, fd):
+        with mock.patch.object(w.RsyslogProbe, 'CURSOR_DEADLINE', 0.3), mock.patch.object(w.RsyslogProbe, 'POLL', 0.01):
+            return w.RsyslogProbe(None).wait_for_cursor(fd, {'size': self.SIZE})
+
+    def test_a_cursor_in_the_native_format_is_read_and_waited_for(self):
+        good = ('{ "filename": "/x", "prev_was_nl": 0, "curr_offs": %d, "strt_offs": %d }' % (self.SIZE, self.SIZE)).encode()
+        fd = self.state(good)
+        result = w.RsyslogProbe.read_cursor(fd, {'size': self.SIZE})
+        self.assertEqual((result['error'], result['eof'], result['names']), ('', True, ['imfile-state:1:0123456789abcdef']))
+        self.assertTrue(self.waited(fd))
+
+    def test_content_that_is_not_json_is_not_a_cursor(self):
+        for content in (b'', b'[', b'not json', b'\xff\xfe', b'[' * 10):
+            with self.subTest(content=content[:12]):
+                fd = self.state(content)
+                result = w.RsyslogProbe.read_cursor(fd, {'size': self.SIZE})
+                self.assertEqual((result['error'], result['value'], result['eof']), ('incoherent native cursor JSON', None, False))
+                self.assertFalse(self.waited(fd))
+
+    def test_content_nested_deeper_than_the_parser_allows_is_not_a_cursor_either(self):
+        for label, content in (('array', b'[' * 100000), ('object', b'{"a":' * 100000)):
+            with self.subTest(nesting=label):
+                self.assertLess(len(content), w.NativeCursor.LIMIT, 'under the size bound: it is the content that is hostile')
+                fd = self.state(content)
+                result = w.RsyslogProbe.read_cursor(fd, {'size': self.SIZE})  # RecursionError without the handling
+                self.assertEqual((result['error'], result['value'], result['eof']), ('incoherent native cursor JSON', None, False))
+                self.assertEqual(result['sha256'], hashlib.sha256(content).hexdigest(), 'the bytes that were read are recorded')
+                self.assertFalse(self.waited(fd))  # RecursionError without the handling
+
+
+class ProbeReceiverTests(Case):
+    """Finding F7, class unbounded-input: the probe's receiver listens on a local port any user can find and the syslog account
+    is a legitimate client of it. Everything below drives the production ``receive()`` over real loopback sockets."""
+
+    def setUp(self):
+        self.nonces = [os.urandom(8).hex() for _ in range(w.RsyslogProbe.LINES)]
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            self.port = probe.getsockname()[1]
+
+    def line(self, nonce):
+        """What the omfwd action sends for one of the probe's messages: the RFC 5424 header and the WIDTH-byte JSON."""
+        head = '{"probe":"pilot-wazuh-probe","nonce":"%s","pad":"' % nonce
+        return ('<14>1 2026-12-03T00:00:00.000000+00:00 manager rsyslogd - - - ' + head
+                + 'x' * (w.RsyslogProbe.WIDTH - len(head) - 3) + '"}\n').encode()
+
+    def receive(self, observe, nonces=None):
+        return w.RsyslogProbe(None).receive(self.port, self.nonces if nonces is None else nonces, observe)
+
+    def connect(self):
+        connection = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+        self.addCleanup(connection.close)
+        return connection
+
+    @staticmethod
+    def until(counts, done, what, limit=10.0):
+        """Poll ``counts()`` until ``done(counts)``: delivery is asynchronous."""
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            seen = counts()
+            if done(seen):
+                return seen
+            time.sleep(0.01)
+        raise AssertionError('the receiver never saw ' + what)
+
+    def ended_by_the_receiver(self, connection):
+        """The receiver closed this connection (it sets its excess flag before it does)."""
+        connection.settimeout(5)
+        try:
+            while connection.recv(65536):
+                pass
+        except socket.timeout:
+            self.fail('the receiver kept the connection open')
+        except OSError:
+            pass  # reset: closed with unread data
+
+    def everything(self, seen):
+        return all(count >= 1 for count in seen[0].values())
+
+    # --- what a correct daemon sends is received, counted and returned, as before ---------------------
+    def test_one_connection_with_each_nonce_once_is_counted_and_returned(self):
+        def observe(counts):
+            connection = self.connect()
+            for nonce in self.nonces:
+                connection.sendall(self.line(nonce))
+            self.until(counts, self.everything, 'every nonce')
+        counts, lines = self.receive(observe)
+        self.assertEqual((counts, lines), ({nonce: 1 for nonce in self.nonces}, len(self.nonces)))
+
+    def test_a_duplicate_is_counted_so_that_the_judge_can_refuse_it(self):
+        def observe(counts):
+            connection = self.connect()
+            for nonce in (*self.nonces, self.nonces[0]):
+                connection.sendall(self.line(nonce))
+            self.until(counts, lambda seen: seen[1] == len(self.nonces) + 1, 'the duplicate')
+        counts, lines = self.receive(observe)
+        self.assertEqual(counts, {**{nonce: 1 for nonce in self.nonces}, self.nonces[0]: 2})
+        self.assertEqual(lines, len(self.nonces) + 1)
+        with self.assertRaisesRegex(w.Refused, 'did not replay each queued message exactly once'):
+            w.RsyslogProbe.judge(self.observation(counts, lines))
+
+    def observation(self, counts, lines):
+        """The captured observation of a passing probe, with what this receiver counted in place of what was captured."""
+        return captures.mutated(captures.probe_observation(captures.qualification(NINE_TWO)), lambda obs: obs.update(
+            nonces=list(counts), received=counts, received_lines=lines))
+
+    def test_as_many_connections_as_the_receiver_allows_are_served(self):
+        def observe(counts):
+            for nonce in self.nonces[:w.RsyslogProbe.CONNECTIONS]:
+                self.connect().sendall(self.line(nonce))
+            self.until(counts, lambda seen: seen[1] == w.RsyslogProbe.CONNECTIONS, 'every connection')
+        counts, lines = self.receive(observe)
+        self.assertEqual(lines, w.RsyslogProbe.CONNECTIONS)
+        self.assertEqual(sum(counts.values()), w.RsyslogProbe.CONNECTIONS)
+
+    # --- the byte bound ----------------------------------------------------------------------------------
+    def test_the_bound_is_derived_from_the_traffic_it_has_to_carry(self):
+        probe = w.RsyslogProbe
+        traffic = probe.LINES * (probe.WIDTH + 100)  # the lines of a run with the header the production template adds
+        self.assertGreater(probe.RECEIVED_LIMIT, traffic * 4, 'headroom for a daemon that replays more than once')
+        self.assertLess(probe.RECEIVED_LIMIT, 1 << 20, 'a bound, not a gigabyte')
+        self.assertEqual(probe.RECEIVED_LIMIT, probe.COPIES * probe.LINES * (probe.WIDTH + probe.FRAME))
+        self.assertLessEqual(2, probe.CONNECTIONS)
+        self.assertLessEqual(probe.CONNECTIONS, 8)
+
+    def sent(self, size, nonce):
+        """``size`` bytes ending in ``nonce`` and a newline: the nonce is counted when all of it has arrived."""
+        return b'y' * (size - len(nonce) - 1) + nonce.encode() + b'\n'
+
+    def test_what_fits_in_the_bound_exactly_is_received(self):
+        def observe(counts):
+            self.connect().sendall(self.sent(w.RsyslogProbe.RECEIVED_LIMIT, self.nonces[0]))
+            self.until(counts, lambda seen: seen[0][self.nonces[0]] == 1, 'the last byte')
+        counts, lines = self.receive(observe)
+        self.assertEqual((counts[self.nonces[0]], lines), (1, 1))
+
+    def test_one_byte_more_than_the_bound_ends_the_probe(self):
+        def observe(counts):
+            self.connect().sendall(self.sent(w.RsyslogProbe.RECEIVED_LIMIT + 1, self.nonces[0]))
+            self.until(counts, lambda seen: False, 'what the receiver refuses')
+        with self.assertRaisesRegex(w.Refused, '^reader behavior probe receiver got more than the probe sent$'):
+            self.receive(observe)
+
+    def test_the_refusal_comes_from_the_last_count_too_when_nobody_polls(self):
+        def observe(counts):
+            connection = self.connect()
+            with contextlib.suppress(OSError):
+                connection.sendall(self.sent(w.RsyslogProbe.RECEIVED_LIMIT + 1, self.nonces[0]))
+            self.ended_by_the_receiver(connection)
+        with self.assertRaisesRegex(w.Refused, '^reader behavior probe receiver got more than the probe sent$'):
+            self.receive(observe)
+
+    def test_a_stream_far_larger_than_the_probe_sent_is_refused_without_being_kept(self):
+        flood = b'z' * (8 << 20)
+
+        def observe(counts):
+            connection = self.connect()
+            with contextlib.suppress(OSError):  # the receiver closes the connection as soon as it has had enough
+                connection.sendall(flood)
+            self.until(counts, lambda seen: False, 'what the receiver refuses')
+        started = time.monotonic()
+        with self.assertRaisesRegex(w.Refused, 'receiver got more than the probe sent'):
+            self.receive(observe)
+        self.assertLess(time.monotonic() - started, 5, 'the probe ends at once, not after the stream')
+
+    def test_the_stream_of_several_connections_counts_against_one_bound(self):
+        part = w.RsyslogProbe.RECEIVED_LIMIT // w.RsyslogProbe.CONNECTIONS + 1
+
+        def observe(counts):
+            for number in range(w.RsyslogProbe.CONNECTIONS):
+                with contextlib.suppress(OSError):
+                    self.connect().sendall(b'q' * part)
+            self.until(counts, lambda seen: False, 'what the receiver refuses')
+        with self.assertRaisesRegex(w.Refused, 'receiver got more than the probe sent'):
+            self.receive(observe)
+
+    # --- the connection bound ----------------------------------------------------------------------------
+    def test_a_connection_more_than_the_receiver_allows_ends_the_probe(self):
+        def observe(counts):
+            for _ in range(w.RsyslogProbe.CONNECTIONS):
+                self.connect()
+            extra = self.connect()
+            self.ended_by_the_receiver(extra)
+        with self.assertRaisesRegex(w.Refused, '^reader behavior probe receiver got more than the probe sent$'):
+            self.receive(observe)
+
+    def test_connections_that_come_and_go_are_bounded_too(self):
+        def observe(counts):
+            for _ in range(w.RsyslogProbe.CONNECTIONS * 3):
+                with contextlib.suppress(OSError):
+                    self.connect().close()
+            self.until(counts, lambda seen: False, 'what the receiver refuses')
+        with self.assertRaisesRegex(w.Refused, 'receiver got more than the probe sent'):
+            self.receive(observe)
+
+    # --- nothing is left behind ------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def tracked_sockets(self):
+        """The listener and every connection the receiver accepts, kept alive by the test: a socket nobody closed would
+        otherwise be closed by the garbage collector when ``receive()`` returns, and the test could not tell."""
+        listeners, accepted = [], []
+
+        class Tracked(socket.socket):
+            def listen(self, *arguments):
+                listeners.append(self)
+                return super().listen(*arguments)
+
+            def accept(self):
+                connection, address = super().accept()
+                accepted.append(connection)
+                return connection, address
+        with mock.patch.object(socket, 'socket', Tracked):
+            yield listeners, accepted
+
+    def assert_closed(self, before, connections=(), sockets=None):
+        left = [thread for thread in threading.enumerate() if thread not in before and thread.is_alive()]
+        self.assertEqual(left, [], 'the receiver\'s threads are gone when receive() has returned')
+        if sockets is not None:
+            listeners, accepted = sockets
+            self.assertEqual(len(listeners), 1, 'the receiver listened once')
+            self.assertEqual([each.fileno() for each in (*listeners, *accepted)], [-1] * (1 + len(accepted)),
+                             'the listener and every accepted connection were closed by the receiver itself')
+        with socket.socket() as again:  # the listener is closed: its port can be bound again at once
+            again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            again.bind(('127.0.0.1', self.port))
+        for connection in connections:
+            connection.settimeout(2)
+            try:
+                self.assertEqual(connection.recv(1), b'', 'the receiver closed the connection')
+            except OSError:
+                pass  # reset: closed all the same
+
+    def test_every_thread_and_socket_is_closed_however_receive_ends(self):
+        clients = []
+
+        def serving(counts):
+            connection = self.connect()
+            clients.append(connection)
+            connection.sendall(self.line(self.nonces[0]))
+            self.until(counts, lambda seen: seen[1] == 1, 'the line')
+
+        def flooding(counts):
+            connection = self.connect()
+            clients.append(connection)
+            with contextlib.suppress(OSError):
+                connection.sendall(b'z' * (w.RsyslogProbe.RECEIVED_LIMIT + 1))
+            self.ended_by_the_receiver(connection)
+
+        def sprawling(counts):
+            clients.extend(self.connect() for _ in range(w.RsyslogProbe.CONNECTIONS + 1))
+            self.ended_by_the_receiver(clients[-1])
+
+        def interrupted(counts):
+            clients.append(self.connect())
+            clients[-1].sendall(self.line(self.nonces[0]))
+            self.until(counts, lambda seen: seen[1] == 1, 'the line')  # the receiver has accepted the connection
+            raise Interrupted()
+        for label, observe, expected in (('delivered', serving, None), ('flooded', flooding, w.Refused),
+                                         ('too many connections', sprawling, w.Refused), ('interrupted', interrupted, Interrupted)):
+            with self.subTest(ending=label), self.tracked_sockets() as sockets:
+                clients.clear()
+                before = set(threading.enumerate())
+                if expected is None:
+                    self.receive(observe)
+                else:
+                    with self.assertRaises(expected):
+                        self.receive(observe)
+                self.assert_closed(before, clients, sockets)
+                self.assertGreaterEqual(len(sockets[1]), 1, 'the receiver accepted a connection')
+
+    def test_a_port_that_cannot_be_listened_on_is_a_typed_refusal_and_closes_what_it_opened(self):
+        with socket.socket() as taken:
+            taken.bind(('127.0.0.1', 0))
+            taken.listen(1)
+            port = taken.getsockname()[1]
+            before = set(threading.enumerate())
+            with self.assertRaisesRegex(w.Refused, 'could not listen on its private port'):
+                w.RsyslogProbe(None).receive(port, self.nonces, lambda counts: None)
+        self.assertEqual([thread for thread in threading.enumerate() if thread not in before], [])
+
+    # --- the count is recomputed only when something arrived ---------------------------------------------------
+    def test_the_count_is_recomputed_only_when_data_arrived(self):
+        class Counted(list):
+            iterations = 0
+
+            def __iter__(self):
+                type(self).iterations += 1
+                return super().__iter__()
+        nonces = Counted(self.nonces)
+
+        def observe(counts):
+            for _ in range(200):
+                counts()  # nothing has arrived: one answer, however often it is asked for
+            self.assertLessEqual(Counted.iterations, 1, 'no data: no recount')
+            connection = self.connect()
+            connection.sendall(self.line(self.nonces[0]))
+            self.until(counts, lambda seen: seen[1] == 1, 'the line')
+            settled = Counted.iterations
+            for _ in range(200):
+                counts()
+            self.assertEqual(Counted.iterations, settled, 'the same data: the same answer, not decoded again')
+            connection.sendall(self.line(self.nonces[1]))
+            self.until(counts, lambda seen: seen[1] == 2, 'the second line')
+            self.assertGreater(Counted.iterations, settled, 'new data is counted')
+        counts, lines = self.receive(observe, nonces)
+        self.assertEqual((counts[self.nonces[0]], counts[self.nonces[1]], lines), (1, 1, 2))
+        self.assertLessEqual(Counted.iterations, 8, 'a recount per arrival, not one per poll')
 
 
 class QualifyTests(Case):
