@@ -47,8 +47,12 @@ WARN_UNKNOWN_PERCENT = 10
 ENFORCE_UNKNOWN_PERCENT = 20
 WARN_UNKNOWN_TEST_SECONDS = 120
 HEAVIEST_UNKNOWN_LISTED = 5
-# Refreshing the weights (refresh-weights). Only successful push runs of this workflow on
-# main of this repository may feed them: a PR or a fork could otherwise skew the partition.
+# Refreshing the weights (refresh-weights). Only completed push runs of this workflow on main
+# of this repository may feed them: a PR or a fork could otherwise skew the partition. A run
+# that succeeded or failed qualifies; whether its evidence is usable is decided by the shard
+# artifacts (fetch_run), not by the run's conclusion, because enforce-freshness turns a run
+# red exactly when the weights have to be refreshed.
+REFRESH_CONCLUSIONS = ("success", "failure")
 REPOSITORY = "kjelly/pilot"
 CI_WORKFLOW = "ci.yml"
 CI_WORKFLOW_PATH = ".github/workflows/" + CI_WORKFLOW
@@ -971,11 +975,20 @@ def select_runs(listing, repository=REPOSITORY, only=None):
 
     `listing` is the JSON of `gh api repos/<repository>/actions/workflows/<file>/runs`. The
     query's own filters are not trusted: a run qualifies only when its own fields say it is a
-    completed, successful push of this workflow on main of `repository`, built from a commit
-    of that repository. Pull requests, forks, other branches or workflows, failures,
-    cancellations and runs still going are dropped: the weights decide how every later run is
-    partitioned, so a run an outsider can cause must never feed them. `only` (a set of run
-    ids) narrows the result further, for re-deriving a past refresh.
+    completed push of this workflow on main of `repository`, built from a commit of that
+    repository, and its conclusion is success or failure. Pull requests, forks, other
+    branches or workflows, cancellations, timeouts, skips, startup failures, neutral and
+    action-required runs and runs still going are dropped: the weights decide how every later
+    run is partitioned, so a run an outsider can cause must never feed them. `only` (a set of
+    run ids) narrows the result further, for re-deriving a past refresh.
+
+    A failed run is not excluded, on purpose. What makes a run's measurements usable is the
+    verification of its shard artifacts (fetch_run: every shard's report succeeded and the
+    set is complete and consistent), not the conclusion of the run. A run whose spec or cmd
+    shard failed has a report that does not verify, so it is skipped there; a run that went
+    red in enforce-freshness (every shard passed) or in a job unrelated to the Go tests has
+    good evidence. The enforce step turns a run red exactly when the weights have to be
+    refreshed, so refusing failed runs would leave nothing to refresh from.
     """
     if not isinstance(listing, dict) or not isinstance(listing.get("workflow_runs"), list):
         raise ValueError("invalid run listing: expected an object with workflow_runs")
@@ -986,7 +999,7 @@ def select_runs(listing, repository=REPOSITORY, only=None):
         head, base = run.get("head_repository"), run.get("repository")
         if (type(run.get("id")) is not int or run["id"] < 1 or type(run.get("run_attempt")) is not int or run["run_attempt"] < 1
                 or run.get("event") != "push" or run.get("head_branch") != "main" or run.get("status") != "completed"
-                or run.get("conclusion") != "success" or run.get("path") != CI_WORKFLOW_PATH
+                or run.get("conclusion") not in REFRESH_CONCLUSIONS or run.get("path") != CI_WORKFLOW_PATH
                 or not isinstance(head, dict) or head.get("full_name") != repository
                 or not isinstance(base, dict) or base.get("full_name") != repository
                 or not isinstance(run.get("head_sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", run["head_sha"])
@@ -1065,7 +1078,7 @@ def fetch_run(run, directory, gh, repository, seconds):
 
 def refresh_weights(directory, output, runs=REFRESH_RUNS, minimum=REFRESH_MIN_RUNS, scan=REFRESH_SCAN_RUNS, only=None,
                     gh="gh", repository=REPOSITORY, seconds=GH_TIMEOUT_SECONDS, log=print):
-    """Rewrite the weights file from the newest successful main push runs whose evidence verifies.
+    """Rewrite the weights file from the newest completed main push runs whose evidence verifies.
 
     The newest `scan` eligible runs are tried newest first until `runs` of them are usable; a run
     whose evidence is expired or does not verify is skipped and said so. Fewer than `minimum`
@@ -1074,7 +1087,7 @@ def refresh_weights(directory, output, runs=REFRESH_RUNS, minimum=REFRESH_MIN_RU
     """
     if not 1 <= minimum <= runs or scan < runs:
         raise ValueError("invalid refresh limits: need 1 <= min-runs <= runs <= scan")
-    listing = strict_json(gh_call(["api", f"repos/{repository}/actions/workflows/{CI_WORKFLOW}/runs?branch=main&event=push&status=success&per_page={LISTED_RUNS}"], gh, seconds))
+    listing = strict_json(gh_call(["api", f"repos/{repository}/actions/workflows/{CI_WORKFLOW}/runs?branch=main&event=push&status=completed&per_page={LISTED_RUNS}"], gh, seconds))
     candidates = select_runs(listing, repository, only)
     if only is None:
         candidates = candidates[:scan]
@@ -1133,7 +1146,7 @@ def main(argv=None):
     verify.add_argument("--artifact-prefix", default="")
     enforce = subs.add_parser("enforce-freshness", help="fail when verify-run's summary says too much measured time had no committed weight")
     enforce.add_argument("summary")
-    refresh = subs.add_parser("refresh-weights", help="rewrite the weights file from recent successful main push runs (needs gh)")
+    refresh = subs.add_parser("refresh-weights", help="rewrite the weights file from recent completed main push runs whose shard artifacts verify (needs gh)")
     refresh.add_argument("--runs", type=int, default=REFRESH_RUNS, help="runs to use")
     refresh.add_argument("--min-runs", type=int, default=REFRESH_MIN_RUNS, help="fail with fewer usable runs")
     refresh.add_argument("--scan", type=int, default=REFRESH_SCAN_RUNS, help="newest eligible runs to try")

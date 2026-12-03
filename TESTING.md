@@ -111,7 +111,7 @@ ci-workflow-test`）用真正的 `partition()`、已提交的權重與 Makefile 
 
 [ci-go-test-weights.json](scripts/ci-go-test-weights.json) 保存 top-level 測試的
 毫秒權重（每個測試取所有來源 run 的中位數）及每個來源 run 的 candidate、run、
-toolchain。來源是 main 上 push 觸發、成功的 `ci.yml` run 的 shard artifacts（一次
+toolchain。來源是 main 上 push 觸發、已完成的 `ci.yml` run 的 shard artifacts（一次
 採用的 run 數與規則見下節），或乾淨的完整 baseline 報告。LPT 依耗時降序分派，
 相同耗時按測試名稱、相同累積耗時按 shard index 決定；沒有權重的測試使用 1,000 ms
 預設權重並列在報告，不需要手動補測試名稱。預設權重只是暫時的估計：新增很多或很
@@ -173,21 +173,40 @@ PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重�
 過期規則，只看資料。看到警告或 main 上的失敗時：
 
 ```bash
-make ci-go-weights-refresh                                   # 最近 5 次成功的 main push CI run；可用的不到 3 次就失敗
+make ci-go-weights-refresh                                   # 最近 5 次已完成、shard artifacts 通過核對的 main push CI run；可用的不到 3 次就失敗
 make ci-go-weights-refresh GO_WEIGHTS_RUNS=7 GO_WEIGHTS_MIN_RUNS=4
 python3 scripts/ci-go-test-shards.py refresh-weights --run <run-id> --run <run-id> --run <run-id>   # 指定 run，可重現
 ```
 
 它需要已登入的 `gh`，每個 `gh` 呼叫都有時間上限；下載失敗、下載不完整或可用的 run
 少於下限都是明確的失敗，權重檔保持原樣。只採用 `kjelly/pilot` 的 `ci.yml` 在
-`main` 上 push 觸發且成功的 run（不信任 API 的篩選：event、branch、conclusion、
+`main` 上 push 觸發、已完成（結論是 success 或 failure；取消、逾時、略過等其他結論
+一律不採用）的 run（不信任 API 的篩選：event、branch、status、conclusion、
 workflow 路徑、head repository 與 sha 都再檢查一次），每個 run 的 shard artifacts 要
-通過與 `verify-run` 相同、不依賴目前 checkout 的核對（同 run/attempt/identity、每個
-group 的 shards 齊全且互不重複、重新讀 raw events、partition 符合自己的 manifest）。
-Actions artifact 只保留 7 天，過期的 run 會被略過並印出原因，所以要在權重警告出現
-後趁 artifacts 還在時更新。結果寫進 `scripts/ci-go-test-weights.json`，把它當一般
-變更提交並跑完整 CI；提交前也跑 `make ci-workflow-test`（planned-budget 測試用新
-權重重算最大 shard）。
+通過與 `verify-run` 相同、不依賴目前 checkout 的核對（每份 report 都是成功的、同
+run/attempt/identity、每個 group 的 shards 齊全且互不重複、重新讀 raw events、
+partition 符合自己的 manifest）。
+
+為什麼失敗的 run 也可以當來源：run 的結論不能決定它的量測能不能用，shard artifacts
+的核對才能。`Enforce fresh Go shard weights (main only)` 在權重過期時讓 main 的 run
+變紅，而這種 run 的每個分片都已通過、量測完整，正是更新權重該用的資料；若只認成功
+的 run，這個檢查一觸發，更新就失去最新的來源，而且新的 push 一樣會被它擋成紅燈。
+run 是否被採用只看它的 spec 與 cmd 分片 artifacts 能不能通過核對：不論 run 是因為
+enforce、`pilot-cli image` job 或其他與 Go 測試無關的原因變紅，只要每個 spec 與 cmd
+分片都成功，就會被採用。spec 或 cmd 有分片失敗（該分片的 report 不是成功的）或缺
+artifact 的 run，核對會拒絕整個 run，更新印出原因並改用下一個 run，不會把失敗分片的
+量測帶進權重。rest 分片沒有權重，artifact 不會被下載，它的結果不影響是否採用。
+
+main 變紅時的處理步驟：
+
+1. 跑 `make ci-go-weights-refresh`，確認輸出採用的 run 與略過的 run（及原因）。
+2. 檢查 `scripts/ci-go-test-weights.json` 的變更，當一般變更提交並跑完整 CI；提交前
+   也跑 `make ci-workflow-test`（planned-budget 測試用新權重重算最大 shard）。
+3. Actions artifact 只保留 7 天，過期的 run 會被略過並印出原因，所以要在權重警告或
+   main 失敗出現後趁 artifacts 還在時更新。main 超過 7 天沒有新的 push，artifacts
+   都過期而可用的 run 不到下限時，對 main 最新的那次 run 用「Re-run all jobs」
+   （`gh run rerun <run-id>`，不要加 `--failed`；見上節）重跑出新一輪 artifacts，
+   等它跑完再回到步驟 1。
 
 `weights` 操作（`python3 scripts/ci-go-test-shards.py weights --output <file>
 <report.json>…`）是同一條路徑的底層：接受乾淨的 baseline 報告，或一個以上完整 run 的
