@@ -336,7 +336,11 @@ cross-row invariant）與 `freeipa_client_regression_test.go`（單一 host + `t
   - **機器強制（2026-07-18 起）**：`cmd/pilot/cmd/tag_coverage_test.go::TestSpecPlaybookTagAlignment`
     鎖兩個方向——playbook 有 spec 沒有的 row-shaped tag（孤兒 tag）、spec row 沒有
     對應 tag 的 task 又不在豁免表。新增 spec/playbook 必須進該測試的 `specTagMap`
-    （或豁免表附理由）；刻意不用 row tag 的 playbook 用 `noRowTags` 寫明原因。
+    （或豁免表附理由）：每個 spec 一個檔案 `cmd/pilot/cmd/tag_coverage_spec_<spec 名>_test.go`
+    （spec 檔名的 `-` 寫成 `_`），在 `init()` 呼叫 `registerSpecTag`（沒有 apply playbook 的
+    spec 用 `tag_coverage_exempt_<spec 名>_test.go` 與 `registerTagExemptSpec`），不要改
+    `tag_coverage_test.go` 本身（`TestSpecTagMappingRegistryIsOneFilePerSpec` 鎖住）；
+    刻意不用 row tag 的 playbook 用 `noRowTags` 寫明原因。
   - `pilot spec --generate` 的診斷產物即使自動帶 tag，也**不算**正式 apply
     traceability；`playbooks/apply/*.yml` 的 tag 必須由 coding agent 對照 spec
     實際補齊並由 regression test 鎖住。
@@ -452,16 +456,24 @@ IPA 帳號生效」需要 FreeIPA **server** 上先有帳號 + sudo 規則）。
 
 ### 4.3 stage gate 必須跟 inventory 的環境 group 對齊(cross-check assert)
 
-`playbooks/apply/*.yml` 現在**全部 41 支**都有 `stage`/`confirm_staging`/
-`confirm_prod` gate,規則一致、沒有例外(`core-infra-provider`、`dns`、`docker`、
-`freeipa-server`、`freeipa-client`、`freeipa-identity`、`freeipa-dns`、
-`freeipa-dns-client`、`freeipa-ca-trust`、`freeipa-nfs-server`、
-`freeipa-nfs-client`、`freeipa-server-replica`、`freeipa-realm-replacement`、
-`keycloak`、`keycloak-db`、`seaweedfs-s3`、`pam-oidc-sshd`、`log-server`、
-`audit-log-forwarding`、`wazuh-manager`、`wazuh-fim`、`restic-backup`、
-`os-patch-sla`(用 `patch_stage`)、`host-monitoring`、`dcgm-exporter`、`prometheus`、`thanos-query`、
-`detection-engine`、`alertmanager`、`snmp-exporter`、`dashboard`、`log-shipping`、`reverse-proxy`、`internal-endpoint`、
-`agent-controller`、`gateway-scope`、`pilot-access-gateway`、`pilot-access-directory`、`pilot-session-store`、`pilot-access-target-policy`、`login-probe`)。
+`playbooks/apply/*.yml` 的**每一個 play** 都要有 `stage`/`confirm_staging`/
+`confirm_prod` 的 confirm gate、下面的環境 group cross-check 與 prod attestation
+gate(第 5 點),規則一致:一般元件的 `<component>-apply.yml`、§4.0 的內部入口
+(`<component>-<purpose>.yml`)與 hotfix 都算在內,一個檔案有多個 play 時每個 play
+各自要有(例如 `internal-endpoint-apply.yml` 的 fleet-wide baseline play、
+`wazuh-fim-agent-skew-hotfix.yml` 的唯讀判定 play)。本節刻意不列總數與元件清單:
+先前寫死的「全部 41 支」是照 deploy catalog 的元件數手動更新,漏算了沒有 catalog
+項目的內部入口(`freeipa-identity-auth-cache.yml`、`wazuh-fim-agent-skew-hotfix.yml`),
+而且沒有任何測試要求每個 play 都帶 gate(issue #315)。唯一的例外是純唯讀、不
+mutate 任何東西的 play:在檔頭註解寫明為什麼不需要 gate,並登記在
+`everyApplyPlayStageGateAllowlist`(每筆附理由;目前是空的)。
+`internal/spec/tagged_run_gates_regression_test.go::TestRegression_EveryApplyPlayHasAStageGate`
+對每個 play 檢查:沒有 confirm gate 或沒有 prod attestation gate、又不在 allowlist
+的 play 讓測試失敗並指名檔案與 play;allowlist 裡的 play 已經有 gate 或已經不存在時,
+測試要求刪掉那一筆。環境 group cross-check 由第 6 點的
+`TestRegression_ApplyPlaysWithConfirmGateHaveCrossCheck` 檢查(對每個有 confirm gate
+的 play)。兩者以 `assert` 的 `that:` 文字判斷(`when:` 不會被求值,寫成 `fail` 的
+gate 不算,gate 與第一個 mutation 的先後不檢查)。
 **不要因為一支 playbook 單獨執行、或「角色感覺不重要」就假設它可以不用 gate**,新增任何 apply
 playbook 一律要帶。
 
@@ -503,7 +515,8 @@ playbook 讀 `group_names` 去反推 `stage`,導致「機器已經歸進 `stagin
    的可觀測性角色,兩輪才補齊——教訓是「規則要對所有 `playbooks/apply/*.yml`
    一致套用,不要因為某支還沒接進 site.yml、或角色看起來次要,就假設它可以
    例外」。真的有理由不需要 gate 的 playbook(純唯讀、不 mutate 任何東西的
-   inspect playbook),在檔頭註解寫清楚原因,不要沉默省略。
+   inspect playbook),在檔頭註解寫清楚原因,並登記在
+   `everyApplyPlayStageGateAllowlist`,不要沉默省略。
 5. prod attestation gate 一律寫成
    `that: [(staging_attested_within_hours | int) <= 168]` + `when: stage == 'prod'`。
    **不要**在 `that:` 裡再放 `stage != 'prod'`:`that:` 的每一項都要成立,
@@ -575,8 +588,9 @@ inventory 的主機角色決定要不要執行(`site.include: false`、`optIn: t
 replica 與 `site.yml` 後面的 play 都不會跑(ansible-core 2.19.2 的 `playbook_executor.py`:serial 批次全部失敗就
 中斷整份 playbook 的所有 play;`ansible-playbook` 失敗時結束碼 2、連不上時 4,已升級的 replica 不還原)。這兩件事由
 `internal/spec/freeipa_server_replica_site_gates_regression_test.go::TestRegression_SiteDay2RolesReplicaPlayIsSerial`
-與 `::TestRegression_SiteDay2RolesReplicasPromoteOneAtATime` 鎖住。`agent-controller` 等 kjelly/pilot#195(它的 `always` 備份步驟每次執行都回報
-changed,不符合第 2 點),修好之後再放。其餘刻意單獨執行:`freeipa-identity`(名冊驅動,不是主機角色,
+與 `::TestRegression_SiteDay2RolesReplicasPromoteOneAtATime` 鎖住。`agent-controller` 原本不符合第 2 點(它的 `always` 備份步驟每次執行都回報
+changed),kjelly/pilot#195 已修掉這個障礙,但這個 PR 沒有把它放進 `site.yml`:要不要放進去,
+以及 §5.7 第 5 點要求的全站部署實跑,是 #362 剩下的範圍,目前仍單獨執行。其餘刻意單獨執行:`freeipa-identity`(名冊驅動,不是主機角色,
 影響所有使用者)、`freeipa-dns`、`internal-endpoint`(manifest 驅動的 reconciler,角色與 `freeipa-server`
 共用)、`freeipa-realm-replacement`(一次性、不可逆)、`pilot-gateway-scope`(`pilot gateway-scope` CLI 的後端)、
 `pilot-access-target-policy`(刻意收緊 transport target 的 sshd,要由人主動觸發,見
@@ -711,10 +725,17 @@ Site-wide deploy 在 operator 沒帶 `--tags` 時,`effectiveDeploymentTags` 仍�
   `internal/spec/always_tag_convergence_regression_test.go::TestRegression_AlwaysTaggedTasksConverge`
   對全部 `playbooks/apply/*.yml` 與它們 include 的 task 檔鎖住。#190 之前的 tag
   放回去時,前面幾條 `always`/tag lint 全部仍然通過,因為沒有一條看 `always` task
-  回報什麼。ratchet allowlist 兩筆,不再違規的 task 會讓測試要求刪掉那一筆:
-  agent-controller 的 Step 4(跟 #190 之前的 detection-engine 同型,待
-  kjelly/pilot#195)、freeipa-realm-replacement 的 trust snapshot(一次性遷移,
-  prior-state 檔存在就拒絕重跑,也不在 `site.yml`)。這一點原本由 #190 寫進本節,
+  回報什麼。ratchet allowlist 剩一筆,不再違規的 task 會讓測試要求刪掉那一筆:
+  freeipa-realm-replacement 的 trust snapshot(一次性遷移,prior-state 檔存在就
+  拒絕重跑,也不在 `site.yml`)。agent-controller 的 Step 4 原本也在清單上(跟
+  #190 之前的 detection-engine 同型),kjelly/pilot#195 比照 detection-engine 修掉備份部分:
+  Step 3–5 帶 Step 6 的 tag、每次升級用自己的 `apply-*` 目錄、`always` 的
+  Step 0e 重設還原授權,快照驗證過才授權,rescue 只還原這次驗證過的素材
+  (`cmd/pilot/cmd/agent_controller_backup_tags_test.go`)。只有在 Step 6 之前失敗時,
+  rescue 保證不動服務;沒選到 Step 6 的 run 在失敗前改過的 config/unit/env 與重啟不會還原,
+  最後的訊息會列出。detection-engine 的「記錄服務原狀、還原 config/unit/env、重啟後
+  確認可用性」沒有移植:選到 Step 6 但沒換 binary 的 run 在 Step 6 之後失敗,仍會停止並停用
+  服務(kjelly/pilot#395,未修)。這一點原本由 #190 寫進本節,
   #203 合併時被刪掉,v1.58 補回並改寫成 class 層級的規則。
 
 ### 4.5 Ansible 語意陷阱:語法合法、執行不報錯,結果卻是錯的
@@ -967,12 +988,27 @@ Site-wide deploy 在 operator 沒帶 `--tags` 時,`effectiveDeploymentTags` 仍�
    的說法):`ansible.builtin.command` 預設 `expand_argument_vars: true`,argv 裡的
    `$HOME`、`$name` 會在 exec 前被展開(ansible-core 2.19.2 實測:`$(…)` 不會被執行),
    而且任何本機使用者都能從 `/proc/<pid>/cmdline` 讀到,所以 argv 只用在沒有其他輸入方式的程式(FreeIPA installer:`ipa-server-install`、
-   `ipa-replica-install`、`ipa-client-install` 只收選項;它們的 argv 展開風險另案追蹤)。
+   `ipa-replica-install`、`ipa-client-install` 只收選項),而且那個 task 必須同時設
+   `expand_argument_vars: false` 與 `no_log: true`(issue #359)。沒設的話,module 的
+   `run_command` 對每個 argv 元素套用 `os.path.expandvars` 與 `os.path.expanduser`
+   (free-form 字串與 `cmd:` 先斷詞,再同樣處理):`$NAME`、`${NAME}` 只要是 module 環境裡
+   有設的變數(含 task/play 的 `environment:`)就被換成它的值,整個元素以 `~`、`~/`、`~user`
+   開頭時,開頭被換成家目錄;沒設的名稱、`$$`、`$(…)`、反引號不動,stdin 完全不展開
+   (ansible-core 2.19.2 與 2.20.1 實測)。installer 收到的因此不是宣告的密碼(`$HOME-` 變成
+   家目錄加 `-`),controller 上沒有任何錯誤。選項從 ansible-core 2.16 起存在(CI 與
+   pilot-cli image 釘 2.19.*),要寫成 YAML 布林 `false`,放在 module 參數(`argv:` 旁)或
+   task 的 `args:` 下,兩處都有時以 module 參數為準;字串 `"false"` 與模板,lint 不接受。
+   `TestRegression_NoSecretInCommandText` 檢查這兩個條件,非 installer 的 argv 秘密仍然
+   一律違規(旗標擋不住 `/proc/<pid>/cmdline`);
+   `internal/spec/freeipa_installer_argv_regression_test.go::TestRegression_FreeIPAInstallerArgvPassesPasswordUnchanged`
+   自動找出所有 argv 帶秘密的 task(沒有 row 就失敗),用真實 `ansible-playbook` 與假 installer
+   餵 21 個敵意值,要求 installer 收到的 argv 等於 Ansible 渲染的 argv;
+   `TestRegression_InstallerArgvHarnessDetectsExpansion` 證明這個 oracle 看得出沒設旗標的寫法。
    `kadmin.local cpw` 用 `argv: [kadmin.local, -q, "cpw <principal>"]` 加兩行 `stdin`,
    不用 `cpw -pw`(argv);它在錯誤時仍以 rc=0 結束(實測),成功與否要從輸出判斷。
    `internal/spec/secret_command_text_regression_test.go::TestRegression_NoSecretInCommandText`
    對全部 `playbooks/**` 檢查:shell/command/raw/expect/script 的指令文字與 command 的 argv
-   (含 `vars:` 間接引用的)不准出現秘密,有 `stdin` 帶秘密的 task 必須 `no_log: true`。
+   (含 `vars:` 間接引用的)不准出現秘密(上面的 installer 例外除外),有 `stdin` 帶秘密的 task 必須 `no_log: true`。
    指令文字的 allowlist 現在只剩三個 htpasswd task(記錄每個 `<檔案>::<task 名稱>` 的 task 數:
    同名 task 被複製一份也會失敗,遷移後不調低數字也會失敗;第 3 批遷移由 #118 追蹤);
    argv 與 stdin 沒有 allowlist。`TestRegression_FreeIPAKinitTasksPassPasswordUnchanged`
@@ -1041,6 +1077,23 @@ Site-wide deploy 在 operator 沒帶 `--tags` 時,`effectiveDeploymentTags` 仍�
      `TestRegression_IdentitySecretFillResultStaysOutOfOutput`(#142)、
      `TestRegression_IdentitySecretUserLoopsStayOutOfOutput`(#216);`-v`、`-vvv`、JSON callback 與
      `ANSIBLE_LOG_PATH` 各讀一次,並確認密碼原樣到達 passwd API(`make identity-secret-test`)。
+18. **寫進「之後會被 shell `.`/`source` 的檔案」的值,要依 shell 的語法編碼**:Ansible 把值
+   代入檔案時不會替 shell 跳脫,`export NAME='{{ x }}'` 這種在 template 裡手動加引號的寫法,
+   值裡只要有一個 `'` 就提早結束字串:輕則語法錯誤,值經過設計時會在 source 它的 shell 裡
+   執行指令。`no_log`、`0600` 都擋不住(第 15 點是同一類:秘密在送到程式之前先經過 shell
+   解析)。issue #360:`restic-backup-apply.yml` 的 `/etc/pilot/restic-env` 以 root 被備份腳本、
+   Step 10/10a 與 spec C4–C6 source,`RESTIC_PASSWORD` 等值全部用單引號包住。**規則**:這種
+   檔案的值一律寫成 `export NAME={{ x | quote }}`(Ansible `quote` = `shlex.quote`,None 會變成
+   空字串;不要先接 `| string`,那會把 None 變成字串 `None`)。
+   `internal/spec/restic_env_quoting_regression_test.go::TestRegression_ShellExportsOfJinjaValuesAreQuoted`
+   對全部 `playbooks/**` 檢查 `export NAME=` 行;`TestRegression_ResticEnvFileReadsBackEveryValueUnchanged`
+   用真實 `ansible-playbook` 產生檔案,再由 sh/dash/bash source 回來比對每個值,並確認沒有執行
+   任何嵌入的指令。這個 lint 只看以 `export NAME=` 開頭的行,看不到 `declare -x`、`readonly`、
+   `set -a` 之後的裸 `NAME=`、寫在 YAML 字串或 `echo … >> file` 裡的 export,以及
+   `{{ prefix ~ x | quote }}` 這種只對部分值 quote 的寫法,這些要靠 review。限制:`quote` 只處理
+   shell;值本身含 `{{`、`{%`、`{#` 時,Ansible 在 `quote` 之前就先把它當模板展開(整份 vault 檔
+   與 `-e` 的值也一樣;inline `!vault` 字串不會),這不是 shell 的問題,`quote` 擋不住。systemd `EnvironmentFile=` 的解析規則
+   不同(不是 shell),不適用 `quote`。
 
 驗證方式:改完依 §4.0 對**全新** target 跑 `--check --diff`,再依 §1.4 用
 `vm-target test`/`topology test --ephemeral` 確認 L6 冪等檢查是接在一次
@@ -1607,6 +1660,34 @@ package 變數本身並掛 `t.Cleanup` 復原,不能只 `t.Setenv` 就假設下�
    (終端機、`--actions`、plan、apply)都是同一種「未同步、請手動修改」的回報(`ErrRosterNeedsHandEdit`),
    不拒絕存檔,preflight 跟無效 YAML 一樣略過;循環的 vault 讀起來就是沒有密碼。會因輸入而 stack overflow 或卡住的
    測試一律在子行程(重新執行測試 binary + timeout)跑,不能讓失敗的一次拖垮整個 package。
+7. 外部輸入決定寫入路徑時,先用目標服務自己的解析語意把它濾成單一路徑元件,再用真實服務做反向測試。
+   issue #363:log-server 的 rsyslog 路徑 template 寫 `%HOSTNAME%`,這個值取自 sender 的訊息,沒有 option 時
+   rsyslog 原樣接進路徑。Ubuntu 24.04.4(rsyslog 8.2312.0,AppArmor enforce,rsyslogd 降權成 `syslog`)實測:
+   RFC 5424 的 HOSTNAME 為 `..` 時,`local6` 訊息寫到 `/var/log/audit.log`,`auth` 訊息寫進這台自己的
+   `/var/log/auth.log`(`syslog:adm 640`);`a/../../x` 走出落地根目錄;沒有 tag 的 RFC 3164 裸訊息(hostname 之後
+   什麼都沒有)跳過 hostname 檢查,`..` 一樣逃出;`.` 與空名稱寫到根目錄本身;`../../tmp` 被擋下的是 AppArmor,
+   不是 rsyslog,而且被拒的那次寫入讓同一條 TCP 連線上的下一則合法訊息一起遺失。
+   - 過濾用服務自己的機制,不自己寫 regex 去猜它怎麼解析:三個路徑 template 都寫
+     `%HOSTNAME:::secpath-replace%`(`/` 換成 `_`,`.` 換成 `_`,`..` 換成 `_.`,每個來源恰好是根目錄底下一層)。
+     **只用這一個 option**:8.2312 併用時有 bug(`lowercase,secpath-replace` 把 `a//b` 變成 `a_/b`,又是兩層),
+     `secpath-drop` 把 `a//b` 併成 `ab`,不同來源共用一個目錄。合法名稱(`host1.example.com`、
+     `HOST2.EXAMPLE.COM`、`-`)的路徑不變,改名只影響惡意輸入。
+   - 讀這個路徑字串的地方一起改(§5.7):spec row 用 sed 從接收設定讀根目錄(`log-server.md` C6、C7、C8、C12、C13,
+     `log-shipping.md` C3)、rescue 解析還原後接收設定的 Python(還原的可能是修正前的檔案,兩種拼法都要認,
+     其他拼法 fail closed)、測試裡手寫的 template 複本。`TestRegression_SiemRootReadersAgree` 鎖住所有 row 讀同一個 sed
+     並對真實的 template 行驗證;測試 fixture 改由 `siemReceiverTemplate` 從 playbook 取出 template 行,不再手抄。
+   - 反向測試要對真的服務做,不只比對文字:把 `..`、`.`、空名稱、`a/../../x`、`../../log/…`、RFC 3164 裸訊息、
+     auth facility 送進真的 rsyslogd 跑 production 的 Step 3(Ansible 渲染),從檔案系統讀每一行落在哪
+     (`TestRegression_LogServerReceiverKeepsHostnamePathsUnderTheRoot`)。**oracle 要求訊息落在根目錄底下恰好一層**:
+     只檢查「根目錄外沒有新檔案」,服務什麼都沒收到時也會通過。同一組 frame 對舊寫法必須逐個逃出,證明 oracle 看得到
+     缺陷;spec row(C13)用同樣的判斷,rsyslog 停掉或沒有寫入時回 1。
+   - 全 repo lint:`internal/spec/rsyslog_dynafile_secpath_regression_test.go::TestRegression_RsyslogDynaFilePathsAreSecpathReplaced`
+     對 `playbooks/**` 每個被 `dynaFile=`(含舊式 `$template` 加 `?Name`)引用的 template,要求路徑裡每個 `%property%`
+     的 option 恰好是 `secpath-replace`(list 型 template 要求 `securePath="replace"`)。它讀文字:Jinja 組出來的
+     template、`omfile file=` 的靜態路徑、`playbooks/**` 以外的 include 看不到;`TestRsyslogDynaFileLintCases`
+     給通過與觸發兩種案例。對修正前的程式碼跑,會指名 `SiemAuditPath`、`SiemAuthPath`、`SiemWazuhPath`。
+   - 已知限制:`.` 開頭的名稱(`.hidden`)會建出隱藏目錄,logrotate 的 `*/*.log` 不會輪替;修正不會移除修正前已經
+     寫到根目錄外的檔案(`/var/log/audit.log` 等),要操作者自己檢查。
 
 ### 5.12 每個 gate、matcher、`changed_when` 都要證明它會觸發
 
@@ -1628,7 +1709,7 @@ package 變數本身並掛 `t.Cleanup` 復原,不能只 `t.Setenv` 就假設下�
   略過不印,聯合查詢時誤判「有 candidate」。
 - `131ae5a`/`0bb39cc`:`dig` 的錯誤診斷被當成 DNS 紀錄。
 
-§5.6 規定 fixture 要來自真實擷取;這裡再加三條:
+§5.6 規定 fixture 要來自真實擷取;這裡再加四條:
 
 1. 新增或修改任何 gate、matcher、`failed_when`、`changed_when`、verify regex 時,
    regression test 要**同時**有「應該通過」和「應該觸發」兩種案例,兩者都用
@@ -1637,6 +1718,15 @@ package 變數本身並掛 `t.Cleanup` 復原,不能只 `t.Setenv` 就假設下�
    觸發一次,確認它會 fail,不是只看到它 PASS。
 3. 送出去的查詢或參數,要確認接收端真的有處理(`3f29243`)。接收端沒有對應
    分支時要 fail,不能回傳空結果。
+4. verify 讀 row 自己印出的結果(`cmd; echo $?`、`cmd && echo 0 || echo 1` 印出的
+   整數)時,只從 stdout 讀,而且每條 runner 路徑讀法相同:同一份結果在 local、
+   one-line、per-host 路徑上的數值 verdict 必須相同。issue #332:`pilot verify --local`
+   把 stdout 和 stderr 合在一起找這個整數,工具不存在時 shell 的 `not found` 混在
+   裡面,整數讀不到,就退回 `&& echo 0 || echo 1` 永遠為 0 的程序 rc,缺工具的 row
+   一律 PASS;現在 local 路徑跟 inventory 路徑一樣只從 stdout 讀
+   (`internal/tools/verify_local_missing_tool_test.go`)。仍未解決(#385):stdout 在整數
+   之前還印了別的文字時,三條路徑都讀不到整數而退回程序 rc,所以這種 row 要把整數以外的
+   stdout 導到 `/dev/null`。
 
 ### 5.13 主機身分統一用小寫 FQDN,在邊界轉換一次
 
@@ -1792,7 +1882,7 @@ package 變數本身並掛 `t.Cleanup` 復原,不能只 `t.Setenv` 就假設下�
 - ❌ 不要因為 Codex/Claude 是主要 authoring 介面，就把 LLM provider / prompt orchestration / agent loop 重新加回 pilot runtime
 - ❌ 新增或移除會產生資料/設定檔的軟體角色時，不要漏改 `group_vars/restic-backup.example.yml` 的對應備份範例（見 §4.2）
 - ❌ 新增/改 stage gate 時，不要只做「confirm 旗標」檢查而漏掉「host 的環境 group 是否與 stage 一致」的 cross-check（見 §4.3）——否則機器已歸類進 `staging`/`prod`，但指令忘了帶 `-e stage=`，會靜默用 `sandbox` 門檻套用
-- ❌ 新增 apply playbook 時，不要沒有依 §4.3 的四點說明它為什麼放進或不放進 `playbooks/site.yml`——放不進去的元件被指定給主機時，全站部署會靜默略過它且 run 仍回報成功（issue #362）
+- ❌ 新增 apply playbook 時，不要沒有依 §4.3.1 的四點說明它為什麼放進或不放進 `playbooks/site.yml`——放不進去的元件被指定給主機時，全站部署會靜默略過它且 run 仍回報成功（issue #362）
 - ❌ 不要移除或繞過 `playbooks/site.yml` 開頭的 `target_group` 安全閥（見 §4.3）——它擋的是「全站入口誤帶 `-e target_group=` 同時覆寫全部子 playbook 目標」的事故
 - ❌ 新增/改 `playbooks/apply/*.yml` 的 task 標 `tags: [always]` 時，不要漏查它依賴的前置 fact/探測 task 是否也標了 `always`（見 §4.4）——`pre_tasks:` 跟 `tasks:` 都要檢查
 - ❌ 改動 `deploy.go` 的 `--limit`/依賴展開/tags 篩選邏輯時，不要只憑既有 mock 測試綠燈就合併；至少要有一個跨兩跳依賴的 regression test + 一次真實 topology 部署證據（見 §5.5）
@@ -1802,7 +1892,7 @@ package 變數本身並掛 `t.Cleanup` 復原,不能只 `t.Setenv` 就假設下�
 - ❌ 呼叫 `internal/ansible.Runner` 時不要只檢查 `err`；playbook 失敗記在 `Result.ExitCode`（見 §5.8）
 - ❌ 授權、信任、mutation 的判斷不要讀快取或 apply 當下抓的快照（見 §5.9）；要清快取才會正確的結果是 bug，不是可以寫進 evidence 的 workaround
 - ❌ shell task 用了 `pipefail` 或其他 bash 語法時，不要漏掉 `args: {executable: /bin/bash}`（見 §4.5 第 7 點）——Debian/Ubuntu 的 `/bin/sh` 是 dash，會以 rc=2 直接結束
-- ❌ 不要把密碼、token 這類秘密值插進 shell 或 free-form `command:` 字串（見 §4.5 第 15 點）——用 `stdin` 傳入；`no_log` 只隱藏輸出，擋不住 shell 展開
+- ❌ 不要把密碼、token 這類秘密值插進 shell 或 free-form `command:` 字串（見 §4.5 第 15 點）——用 `stdin` 傳入；`no_log` 只隱藏輸出，擋不住 shell 展開；只能放在 argv 的 FreeIPA installer 密碼要設 `expand_argument_vars: false` 與 `no_log: true`
 - ❌ 修 bug 時不要只修發現的那一處；先 `git grep` 同類寫法，會在新程式碼重犯的要做成全 repo lint（見 §5.10）
 - ❌ 不要讓預設值、validator、實際載入各自 join 同一個路徑，也不要把 repo-relative 路徑交給 Ansible `lookup('file')`（見 §5.11）
 - ❌ 新增 gate、matcher、`changed_when` 時，不要只寫「應該通過」的測試；也要有用真實輸出證明它會觸發的案例（見 §5.12）
@@ -1927,6 +2017,8 @@ git status --short
 
 ## 8. 變更紀錄
 
+版本號依合併到 main 的順序遞增,日期是該列撰寫的日期;平行 PR 合併時兩者可能不同序。
+
 | 日期       | 版本 | 變更 | 變更者 |
 |------------|------|------|--------|
 | 2026-07-01 | v1.0 | 初版（spec-vs-inventory 事故後寫的硬規則）| sre |
@@ -1947,8 +2039,8 @@ git status --short
 | 2026-07-22 | v1.15 | 新增「Trec-related issues never go in runbooks」：任何 trec 驅動 wizard 過程中發現的 issue（opcodes 行為、MCP/CLI 差異、wizard prompt chain、host-key churn、預填行為等）一律記錄在 `.agents/skills/pilot-trec-verification/SKILL.md` 及其同層 tool-driver skills；operational runbook 只記錄「這次 pass 做了什麼/驗證了什麼」，不記錄「trec 驅動時踩了什麼坑」。原因：v11.0 重新驗證時把 wizard banner 的 UI 落差誤列為「Real bugs #27」，實際是 trec 驅動時的 prompting 路徑問題，應該留在 trec skill 的 §7 gotcha list 而非 runbook 的 bug table | pilot |
 | 2026-07-22 | v1.16 | actual-run evidence 與操作文件分離：runbook/spec 只留目前有效摘要與連結，完整輸出進獨立 artifact；正式完整測試改為先凍結本地 candidate commit，再從乾淨隔離 checkout 驗證，後續 evidence-only commit 引用 tested revision/tree。日常 dirty worktree 仍可跑快速測試 | pilot |
 | 2026-07-23 | v1.17 | 新增 committed-document link rule：tracked 文件的 repository-relative Markdown link 必須指向 Git 追蹤檔；不得連到 `.verification/`、暫存、vault、generated local-only、ignored 或不存在的檔案。一次性驗收改以 sanitized candidate/tree、target 與 verdict 摘要表達 | pilot |
-| 2026-08-03 | v1.19 | 新增 per-run wizard driver 與路徑刪除規則：agent 依當前環境產生暫存 driver，不提交、不當作 runbook 契約；刪除／搬移 tracked path 前後必須盤點並清除引用 | pilot |
 | 2026-07-31 | v1.18 | 新增第 25 支 apply playbook `freeipa-dns-client-apply.yml`(目標主機把 DNS resolver 指向已經在跑 DNS 的 FreeIPA server/replica;與 `freeipa-client` AAA 納管互不相依,day-2/opt-in,不接進 `site.yml`,比照 `freeipa-server-replica`/`freeipa-dns`);§4.3 playbook 清點更新為 25 支,補上先前清點漏掉的 `freeipa-dns` | pilot |
+| 2026-08-03 | v1.19 | 新增 per-run wizard driver 與路徑刪除規則：agent 依當前環境產生暫存 driver，不提交、不當作 runbook 契約；刪除／搬移 tracked path 前後必須盤點並清除引用 | pilot |
 | 2026-08-24 | v1.20 | 新增 `dcgm-exporter` apply playbook(GPU 主機的 NVIDIA dcgm-exporter 監控 agent,獨立於 `host-monitoring` 之外的 component,依賴 `docker`;已接進 `site.yml`);§4.3 playbook 清點更新為 31 支 | sre |
 | 2026-08-28 | v1.21 | Stage A-2:新增 `detection-engine` apply playbook(中央 Detection Engine,從 Thanos metrics 建立 adaptive SignalEvent,依賴 host-monitoring/thanos-query/alertmanager,已接進 `site.yml`,見 `docs/superpowers/specs/2026-08-28-detection-engine-spec.md`);§4.3 playbook 清點更新為 32 支 | sre |
 | 2026-09-01 | v1.22 | Agent Monitoring Phase 1:新增 `agent-controller` apply playbook(observe-only incident controller,接收 Alertmanager webhook、正規化成 incident、派送唯讀診斷請求給外部 Agent Runtime,零 mutation 權限,不依賴其他 component,experimental/day-2 opt-in,不接進 `site.yml`,見 `docs/superpowers/specs/2026-09-01-agent-monitoring-phase-1-observe-only-controller-spec.md`、`docs/architecture/agent-monitoring.md`);§4.3 playbook 清點更新為 33 支 | pilot |
@@ -2003,3 +2095,9 @@ git status --short
 | 2026-11-19 | v1.71 | §5.7 一致性表新增兩列(issue #394):Go engine 對 `password.initial` 的單純 `{{ 名稱 }}` 引用現在能送出:`pilot reconcile --engine golang` 原本把所有範本都擋成 `password_value_unsupported`(roster 用 `'{{ ipa_default_initial_password }}'` 引用 `.vault/main.yaml` 是文件化的慣例)。受限範本:`password.initial` 剛好是一個 `{{ 名稱 }}`,由**一個** resolver(`inventory.RosterRunVars.UserInitialPassword`)從 `ansible-inventory --list -e @<.vault/main.yaml 絕對路徑> --playbook-dir <root>/playbooks/apply` 對 `freeipa-server` 主機列出的有效變數取值(加密的 vault 檔用環境的 vault 密碼),只在有使用者用到時才列一次(`golangPreflightFor`,預覽、users-groups apply 與混合 run 的三次 preflight 共用);值必須是非空字串,其他一律 `password_value_unsupported`,訊息點名使用者、`password.initial`、原因與(只有 bare reference 時)變數名稱,不含值、也不含非 bare 範本的文字。四個已查證、會悄悄送錯密碼的陷阱各有鑑別性測試:(a) 值在 `Normalize canonical users and groups` include 才被捕捉,在 settings `set_fact`(`identity_admin_principal`、`identity_admin_password`、`ipa_hbac_services`、`ipa_sudo_command_groups`)之後,`set_fact` 優先於 inventory 變數,所以名稱集合不是第一次 render 的 `playbookDefinedNames`(實驗 E3:inventory 的 `identity_admin_password` 被 `ansible-inventory` 列出,playbook 送的是 vault 的 admin 密碼);(b) `!unsafe` 在值之上時 playbook 送字面文字(原本被擋成範本),被 alias/merge 在 `!unsafe` 與一般 YAML 之間共用的值是 `PasswordAmbiguous`(`newYAMLTrust`,與 #341 同一個信任圖);(c) pilot 自己的 `-e` 名稱(`freeipa_roster_file`、`target_group`、`pilot_deferred_hosts`、`pilot_identity_users_groups_engine`、`pilot_identity_auth_cache_output`);(d) normalize task 的 vars。實測更正(`TestRosterUserPasswordValuesMatchAnsible` 對 ansible-core 2.19.2):`item` 不是陷阱——名冊的範本在 loop 項目被展開時(loop 變數還不存在)就 render,`item` 是 inventory 的值,所以拒絕它只是保守,不是防止送錯;`pilot_identity_roster_user` 與 `pilot_identity_with_credentials` 是真的陷阱(task 變數蓋掉 inventory 的同名值)。ansible-inventory 與 ansible-playbook 載入的 `group_vars` 不同(前者載入工作目錄的、後者載入 playbook 目錄的,對 2.19.2 用同樣三個目錄實測),所以列變數時帶 `--playbook-dir`。`ansible-inventory` 的錯誤文字一律不顯示(帶 vault 參數時它可能引用檔案內容)、原始列表不保留;`DesiredUser` 只帶形態、讀過旗標、不含值的原因碼與變數名稱(`DesiredRevision` 是 `fingerprint(Desired)`,會公開在 plan JSON);plan 與密碼來源問同一個 `inventory.PasswordSendable`,沒有計畫的密碼操作的使用者不會被未解析的原因擋下。測試:inventory 單元表(`TestUserInitialPasswordResolvesOnlyWhatTheRunDecides` 等)、對真的 ansible-core 的 oracle(兩種 vault 模式,每個 Go 解出的列 Ansible 送出同樣的位元組,每個拒絕的列記錄 Ansible 做了什麼,`make identity-secret-test`)、cmd 層從 cobra 指令到 FreeIPA 的列(真的 `ansible-inventory`/`ansible-vault`、plain 與加密 vault、hostile 值、server 收到的就是 vault 的值恰好一次、輸出/plan/結果檔/journal/資料目錄都沒有值、假的 `ansible-inventory` 失敗並在 stderr 放 sentinel 時不外洩、混合 scope)。下列單點 mutation 各自在 `git archive` 的暫存複本讓指定的測試因指定的 invariant 失敗:第一次 render 的名稱集合(oracle 的 12 個陷阱列)、拿掉信任圖、inline `!vault` 當文字、空值照送、數字轉成字串、改壞 vault 輸入的配對(兩個 engine 各改一邊)、拿掉 `--playbook-dir`、plan 與密碼來源各自判斷、值進 `Desired`、列變數的輸出進 `ansible.log`、`golangPrep` 印出欄位;例外:引用鏈的上限 8 是 pilot 保守的設計常數,不是 oracle 的 invariant(Ansible 解得開遠長於 8 的鏈:oracle 的 30 個名稱解得開,100 個名稱時 Ansible 自己的範本遞迴上限讓 play 失敗、什麼都不送;Go 超過 `maxRunVarHops` 就拒絕),由單元測試的「九個名稱／十個名稱」字面列釘住。**實跑狀態**:live arm A23(a)–(f) 在 `TestLiveGoApplyDriver`(Ansible engine 由同一種範本建立使用者的 (f) 與 Go engine 的 (a) 一起比較兩個 engine 的密碼),實跑的紀錄見 `docs/evidence/freeipa-go-reconcile/LATEST.md`,這裡不記結果;playbook、contract、spec row 都沒改。Ansible 保留的名稱(magic 變數、`ansible_*`、`role_*`、Jinja 全域)有自己的原因碼 `Reserved`,訊息不說「有人定義了它」。同類掃描(base `90a2249b`):同一 invariant 在範圍內的點已修(`RosterUserPasswords`、兩個 `NewRosterPasswords` 呼叫端、單一 choke point `golangPreflightFor`);其餘是另案:F1(Go engine 把非秘密 roster 字串、`freeipa.server`、`freeipa.admin.principal`、vault 的 `ipa_admin_password` 裡的 Jinja 當字面值或拒絕)、F2(Go engine 讀 `freeipa_roster_file` 與 `ipa_admin_password` 時沒有套用 run 的 `-e`/vault 層,與 #322 同類);另外觀察到 vars 檔若把 `pilot_identity_normalize_credentials` 設成 false,playbook 對字面值密碼也不送(同 F2 類,沒有動)。merge-gate review 之後補:vars 端的 `!unsafe` 字串與字面的 `{__ansible_unsafe: x}` mapping 在 `ansible-inventory --list` 裡一模一樣、Ansible 送的卻不同(文字與 dict 的 JSON),原本是已知限制,現在以新原因碼 `unsafe-marker`(附在 `Reserved` 之後)擋下;`ServerDeclared`、`AdminPasswordProvided` 讀 marker 的行為沒有改(另案)。Refs #358、#322 | pilot |
 | 2026-11-26 | v1.72 | §5.7 一致性表新增一列(issue #455,class `ci-toolchain-from-runner-image`:CI job 執行的工具,版本來自 runner image 而不是 repo 的 pin)。`Go test` job 只在 spec group 安裝 `ansible-core==2.19.*`,cmd 與 rest 用 runner image 附的 pipx Ansible,跟著 image 浮動。runner image 20261122.9 帶 2.22.0(2026-11-02 發行):新增 secret masking,所有被 Ansible 顯示的 vault 解出值與 vault 加密 vars 檔的字串、數字值都變成 `$REDACTED$`(含 `ansible-inventory --list/--host`,沒有開關可關),而且 image 是每個 job 各自分配,同一次 run 的 shard 混用 2.21.x 與 2.22.0:兩個 cmd 測試(Go engine 送出的密碼不是 vault 的值,fake server 收到的就是 `$REDACTED$`)與 `internal/inventory` 的 `TestRosterUserPasswordValuesMatchAnsible`(被遮蔽的數字值讓 JSON 變成 `invalid character '$'`)失敗,同一批測試在 2.21.6、2.19.15、2.19.2 通過。第一次獨立 review 又找到 `mcp-remote` job:它的 `pilot_diagnose_delivery` 測試會啟動 `ansible` 與 `ansible-inventory`,卻先被當成「不啟動 Ansible」列入 allowlist,實際上同樣用 runner image 的 Ansible。`pilot` 既有的 pin 測試看不到這件事:它只讀安裝指令,不看步驟的 `if:`、步驟順序與 collections 路徑,拿掉 `if:` 之前的 base 也通過。修法:`test` job 的安裝步驟拿掉 `if:`(三個 group 都裝),`mcp-remote` job 比照(setup-python 3.11,因為 runner 的系統 Python 可能是 externally managed,再接同一份安裝與斷言文字);collections 裝到 `/usr/share/ansible/collections`(與 image 相同,因為 pilot 每次 run 設獨立的 `ANSIBLE_HOME`,看不到 `~/.ansible/collections`,`internal/identityreconcile` 與 `TestDiagnoseRunWire_*` 在只裝到 home 預設路徑時失敗);在安裝之後、第一個跑 Go test 的步驟之前,一個沒有 `if:` 的斷言步驟,逐一檢查六個 entry point 的 series,並以隔離的 `ANSIBLE_HOME` 呼叫 JSON callback;`internal/spec` 的 `usersAnsibleCollectionsPath()` 補上同一個系統路徑(`ANSIBLE_COLLECTIONS_PATH` 取代預設清單,不是延伸它)。守衛(`cmd/pilot/cmd/ansible_core_pin_consistency_test.go`,見 §5.7 表):在解析後的 workflow 上檢查每個 group 都有 install、install 與斷言在第一個跑 Go test 的步驟之前、斷言沒有 `if:`、install 與斷言步驟和它們的 job 沒有 `continue-on-error`(字面 `false` 除外)也沒有在 `env:` 設 `PATH`、每個跑 Go test 的 job 有工具鏈或列在 allowlist 並附理由(只剩 `root-tests`、`skills`)、每個 `ansible-galaxy collection install` 的 `-p` 與 image 相同,並以假的 `ansible*` 工具執行斷言步驟自己的文字(從 image 的 pin 推出 series);負向對照每一項各自失敗並指名原因,在 base 的 `git archive` 複本上也會失敗。**沒有涵蓋**:Galaxy collections 的版本沒有 pin;`ansible-lint` 沒有 pin;`ansible-galaxy` 沒有重試也沒有快取;`playbook-lint`、`playbook-integration` 兩個 job 有 pin 但沒有執行期斷言,collections 也裝在 home 的預設路徑,後者以 `make "$TARGET"` 跑 Go test,測試不會跟進這個變數;`detection-engine-rollback.yml` 另外 pin `ansible-core==2.19.2`(exact),不在這個測試範圍;`root-tests`、`skills` 沒有工具鏈,靠 allowlist 的理由(root-tests 只用 `ansible-vault` 加解密與檢視名冊檔,skills 不啟動 Ansible);Go engine 看到 `$REDACTED$` 仍會當成密碼送出,另案 kjelly/pilot#456;產品是否支援 ansible-core 2.22 還沒決定。Refs #455 | pilot |
 | 2026-11-18 | v1.77 | §5.6 新增第 4 點、§6 改寫秘密那一條(issue #283):真實擷取寫進 `testdata/`、golden file、`docs/evidence/**` 或 GitHub 文字前必須先遮罩,只請求需要的欄位,原始擷取只放 `.verification/`／`/tmp`,寫進 repo 的副本用固定 placeholder 保留欄位形狀,新的擷取來源要帶 guard test(範本 `internal/freeiparpc/fixture_secrets_test.go`)。§6 從「密碼／token 不寫進 spec、playbook、runbook」擴大到任何 Git 追蹤檔與 Issue／PR／review 文字,涵蓋衍生值(NT hash、Kerberos key 等)、disposable lab 帳號的密碼與 evidence 的手寫段落。詳細規則與檢查方式只留在 `.agents/skills/_shared/committed-secrets.md`(PR #280),AGENTS.md 只連過去。起因:PR #255 照 §5.6 第 1 點把含 lab 使用者 `ipanthash` 的完整 `user_find` 回應寫進公開 repo | pilot |
+| 2026-11-19 | v1.78 | §4.3:「全部 41 支都有 stage gate」改成集合規則(issue #315)。41 是照 deploy catalog 的元件數手動更新,漏算沒有 catalog 項目的 §4.0 內部入口(`freeipa-identity-auth-cache.yml`、`wazuh-fim-agent-skew-hotfix.yml`;實際是 43 個檔案、45 個 play),`TestDeployCatalog_PlaybooksExistAndAreWellFormed` 的註解還把這個數字寫成「AGENTS.md §4.3 tracks this count」。而且沒有任何測試要求每個 play 都有 gate:`TestRegression_ApplyPlaysWithConfirmGateHaveCrossCheck` 只檢查已經有 confirm gate 的 play,所以一支沒有 gate 的新 apply playbook,或只被拿掉 prod attestation gate 的 play,通過所有既有 lint。現在 §4.3 不再列總數與清單,改成「每一個 play(元件、內部入口、hotfix 都算,多 play 的檔案逐 play)都要有 confirm gate、環境 group cross-check 與 prod attestation gate」,例外只有檔頭註明原因、登記在 `everyApplyPlayStageGateAllowlist` 的純唯讀 play(目前是空的)。新增全 repo lint `TestRegression_EveryApplyPlayHasAStageGate`(`internal/spec/tagged_run_gates_regression_test.go`;與 `TestRegression_ApplyPlaysWithConfirmGateHaveCrossCheck` 共用 `playGates`,「什麼算 confirm gate」只有一份定義;`TestEveryApplyPlayStageGateDetection` 用合成 YAML 鎖住通過與觸發的案例,含兩種過期 allowlist),`TestDeployCatalog_PlaybooksExistAndAreWellFormed` 寫死的數字改成 deployCatalog 與 `playbooks/apply/*-apply.yml` 的集合比對,`DELIVERY.md` 的「全部 20 支」改成指向 §4.3,§6 的「依 §4.3 的四點」更正為 §4.3.1。§8 加一句版本號與日期的說明,並把 v1.19、v1.18 兩列對調回版本順序(只移動、文字不變);版本號依合併順序遞增、日期是撰寫日期,所以 v1.53/54、v1.55/56、v1.66 的日期也不同序。掃描範圍:`playbooks/apply/*.yml`、`*.yaml` 頂層共 45 個 play,目前全部帶有 confirm 與 prod attestation gate,沒有 playbook 需要修改。未處理(另列 follow-up):§4.3 第 4 點「gate 放在其他 gate/pre-flight 檢查之前」的先後沒有 lint(部分 play 先跑唯讀檢查);`playbooks/decommission/wazuh-manager-agent-deregister.yml` 沒有 cross-check,decommission 目錄不在這個 lint 的範圍;§4.2 的「四組/四個範例」restic 範例數已過時 | pilot |
+| 2026-11-18 | v1.79 | §5.12 新增第 4 點(issue #332):verify 的 PASS 要建立在檢查真的執行過。`pilot verify --local` 與 `--local --probe` 對 v1 row 把 stdout 和 stderr 合在一起找 `cmd; echo $?`／`cmd && echo 0 \|\| echo 1` 印出的整數;工具不存在時 shell 的 `sh: 1: <tool>: not found` 混在裡面,整數讀不到,matcher 退回程序 rc(這個寫法永遠是 0),缺工具的 row 一律 PASS(`wazuh-manager.md` C11/C12、`wazuh-fim.md` C10、`wazuh-alert-delivery.md` C1 都是這個形狀)。inventory 路徑本來就只從 stdout 讀(`pilot verify -i` 走 per-host 的 `ansible.posix.json`,以 `(rc=N) <stdout>` 判斷;`(stdout)` 段只出現在 `--probe -i` 的 one-line 輸出),判斷正確。`internal/tools/verify_spec.go` 的 local 路徑(`runLocal` 的 v1 分支與 `Probe`)改成只從 stdout 讀這個整數(`evaluateV1LocalExpected`),`Probe` 不再用 `CombinedOutput`,改跟 `runLocal` 一樣先 stdout 再 stderr;文字比對的內容不變(local 的文字比對仍看 stdout 加 stderr,inventory 路徑只看 stdout,兩者不同由 #386 追蹤,`TestVerifyLocal_TextMatchersStillSeeStdoutThenStderr` 鎖住目前行為);只印在 stderr 的整數不再當成 rc(與 inventory 路徑相同);整數的讀取只有一處(`legacyRCEcho`/`extractRC`,§5.7),local 與 per-host 路徑餵它同一種 `(rc=N) <stdout>` 文字。stdout 在整數之前還有其他文字時,三條路徑仍退回程序 rc,未修(#385)。`internal/tools/verify_local_missing_tool_test.go` 以真實 `sh -c` 鎖住:缺工具 FAIL、工具在或 stderr 只有警告時照常判斷、同一份結果 local、one-line 與 per-host 的數值 verdict 相同、issue 列出的四個 row 在沒有工具的機器上經 local 路徑 FAIL;把修正拿掉時四個測試都失敗 | pilot |
+| 2026-11-18 | v1.80 | §4.5 新增第 18 點(issue #360):`restic-backup-apply.yml` Step 4 把 `/etc/pilot/restic-env` 的每個值寫成 `export NAME='<值>'`,這個檔以 root 被備份腳本、Step 10/10a 與 spec C4–C6 source,值裡有 `'` 時語法錯誤,特製的值會在 root shell 執行指令。改成 `export NAME={{ x \| quote }}`(`shlex.quote`;None 仍渲染成空字串,所以不接 `\| string`)。保留 shell 格式而不改用 `RESTIC_PASSWORD_FILE`:同一個檔的 AWS 金鑰、repository、備份路徑與 pre-hook 也一樣要安全地送進 shell,而 spec C4–C6 與腳本都以 source 讀它。新增全 repo lint `TestRegression_ShellExportsOfJinjaValuesAreQuoted`(`export NAME=` 行的 Jinja 值必須是單一 `{{ … \| quote }}`),以及真實 `ansible-playbook` 的 `TestRegression_ResticEnvFileReadsBackEveryValueUnchanged`(10 種值:引號、`$(…)`、反引號、`'; touch …; '`、成對引號包住的 `x'$(…)'y`、換行、tab、空值;sh/dash/bash source 回來逐值相同,沒有指令被執行)、`TestRegression_ResticEnvFileKeepsTypedInputs`(整數 retention、路徑清單、null pre-hook 讀回原意)與 `TestRegression_ResticUsesTheConfiguredPasswordThroughTheEnvFile`(真實 restic 經 source 的檔案 init、backup、restore,再以原密碼直接開 repository)。換回原本的 Step 4 時,lint、讀回與真實 restic 三個測試都失敗(typed-inputs 測試在 base 上本來就通過,用來擋 `| string | quote` 這種改法) | pilot |
+| 2026-11-18 | v1.81 | §4.4(kjelly/pilot#195):`agent-controller-apply.yml` 比照 detection-engine 的 #190/#203 修正備份部分。Step 3–5(升級偵測、state.db 備份、舊 binary 快照)從 `always` 改帶 Step 6 的 `agent-controller-C4`,沒選到 Step 6 的 run 不再備份、也不因 Step 4 的 `changed_when: true` 讓第二次 apply changed;每次升級用 `tempfile` 建自己的 `apply-*` 目錄,state.db 快照要通過 `db check` 與 checksum、binary 快照要與安裝中的 binary checksum 相同(Step 5 拿掉 `failed_when: false`,快照失敗就不換 binary);`always` 的 Step 0e 重設 `agent_controller_rollback`,Step 4f/5d/5e 驗證後才授權。rescue 只還原這次驗證過的素材,還原前重驗 checksum、還原後驗 binary checksum 與 SQLite,還原失敗時服務維持停止並在訊息中說明;不再讀備份目錄最上層的固定檔名。`TestRegression_AlwaysTaggedTasksConverge` 的 allowlist 刪掉 agent-controller Step 4(剩一筆)。新增 `cmd/pilot/cmd/agent_controller_backup_tags_test.go`(真實 ansible-playbook):9 種 tag 選擇下備份恰好在 Step 6 執行時發生、沒選到時 `changed=0`、升級後第二次 apply `changed=0`;Step 6 之後失敗會還原 binary 與 state.db、舊固定檔名的快照不會被還原、沒選到 Step 6 的 run 不還原、驗證後被改的快照拒絕還原。三個針對性突變(tag 改回 `always`、拿掉還原條件、拿掉 checksum 重驗)各自讓對應測試失敗。獨立 review 後補強:rescue 只在 Step 6 已開始換 binary 時才停止服務(之前在 Step 6 前失敗會把健康的服務停止並停用,比修正前更差;保證服務不動的只有「在 Step 6 之前失敗」,沒選到 Step 6 的 run 在失敗前改過的 config/unit/env 與重啟不還原),重啟結果與「停止失敗」都如實寫進最後的錯誤訊息;最後的訊息只描述實際發生的事:沒選到 Step 6 的 run 改過 config/unit/env 或重啟過服務時列出改了什麼(`--skip-tags agent-controller-C4` 原本寫「服務維持原狀」,實際已重啟),第一次安裝在 unit 建立前失敗時說 systemd 沒有這個 unit、沒有服務可停(原本寫「無法停止」),狀態查詢本身失敗時不當成 unit 不存在,`--check` 不報任何變更,由 `TestAgentControllerRescueMessageSaysWhatHappened` 的 7 個案例鎖住;Step 12/14 讀 register 結果改用 `(x \| default({})) is changed`(§4.4,`--skip-tags agent-controller-C4` 原本在 Step 14 報 undefined),由 `TestAgentControllerRestartDecisionReadsOnlyWhatTheSelectionRegistered` 對 4 種 tag 選擇用真實 Step 6/8/9/11–14 鎖住(沒變就不重啟、config/unit/secret 變了就重啟);已知限制 kjelly/pilot#395 未修:選到 Step 6 但沒換 binary 的 run 在 Step 6 之後失敗仍停止並停用服務,rescue 不還原 config/unit/env;agent-controller 的 criterion-2 障礙(`always` 備份步驟每次回報 changed,§4.3.1)已由本修正解除,但仍未 import `site.yml`(import 決定與全站部署實跑是 #362 剩下的範圍,§4.3.1、`site.yml` 註解、`siteYMLStandaloneComponents` 的理由、`minimal-poc-configuration.md` 同步更正);測試改用真正的 rescue stop/restart task 加 fake systemctl,並補上 `db backup` 失敗、快照 `db check` 失敗、沒有 state.db、DB 快照被改、WAL/SHM、跨 play 授權重設與 `--check` 的案例 | pilot |
+| 2026-11-20 | v1.82 | §4.5 第 15 點(issue #359):FreeIPA installer 的 argv 秘密被 `ansible.builtin.command` 的 `expand_argument_vars`(預設 true)改寫。`run_command` 對每個 argv 元素套用 `os.path.expandvars` 與 `os.path.expanduser`(free-form 字串與 `cmd:` 先斷詞再處理):`$NAME`、`${NAME}`(module 環境裡有設的變數,含 `environment:`)與開頭的 `~`、`~/`、`~user` 被換掉;沒設的名稱、`$$`、`$(…)`、反引號不動,stdin 不展開(ansible-core 2.19.2 與 2.20.1);installer 因此收到另一個密碼,controller 上沒有錯誤。5 個 task 加 `expand_argument_vars: false`(`freeipa-server-apply.yml` 的 `ipa-server-install` `-p`/`-a`、`freeipa-client-apply.yml` 的 `ipa-client-install` `--password=`、`freeipa-server-replica-apply.yml` 的 `ipa-client-install` 與 `ipa-replica-install`、`freeipa-realm-replacement-apply.yml` 的新 realm enroll;這些 task 的非秘密 argv 元素都沒有依賴 `$`/`~` 展開),其餘 playbook 不動。`TestRegression_NoSecretInCommandText` 把 installer 的 argv 例外改成有條件:程式是三個 installer 之一、`expand_argument_vars` 是 YAML 布林 `false`(module 參數或 `args:`,module 參數優先)、`no_log` 是 `true`,缺一項就失敗並指名缺的選項;非 installer 的 argv 秘密即使設了旗標仍然違規(`TestSecretCommandTextScanClassifiesSites` 的旗標缺、`true`、字串 `"false"`、模板、`args:` 下、經 task `vars:`、沒有 `no_log`、非 installer 設旗標各一列)。新增 `internal/spec/freeipa_installer_argv_regression_test.go`:`TestRegression_FreeIPAInstallerArgvPassesPasswordUnchanged` 用 lint 自己的 `argvSecrets` 找出所有 argv 帶秘密的 task(沒有 row 或 row 沒有對應 task 都失敗),以真實 `ansible-playbook` 跑從真實 playbook 依名稱抽出的 task(秘密合併進 task 自己的 `vars:`、`!unsafe`、`creates:` 指向不存在的路徑),假 installer 逐 byte 記錄 argv,要求等於前一個 task 以同一個 argv 運算式與同一組 vars 渲染出的 argv(沒有手寫元素位置),21 個敵意值含 `$HOME-`、`${HOME}`、`${PATH}`、play `environment:` 的變數、開頭的 `~`、`~/`、`~root`、引號、空白、換行、`%`、`\`、反引號、`$(touch …)`、`{{ not_jinja }}` 與沒設的 `$name`(對照組);`TestRegression_InstallerArgvHarnessDetectsExpansion` 對移除旗標的 server task 要求偵測到會被展開的值、且不誤報不會被展開的值。`make identity-secret-test` 一併執行這兩個測試(`PILOT_REQUIRE_CONTAINER_TESTS=1`)。掃描範圍:`playbooks/**` 全部 YAML 的 command argv 秘密,只有上述 5 個 installer task,非 installer 的 argv 秘密 0 個;其他 installer 呼叫(`ipa-client-install --uninstall -U`、realm 救援 re-enroll 的 `--keytab=<tmp path>`)沒有秘密。沒有做:非秘密的 argv 元素同樣會被展開(沒有掃描,也沒有改);`args:` 下的 `argv` lint 不讀(repo 裡沒有);installer 的 argv 密碼仍可從 `/proc/<pid>/cmdline` 讀到(installer 不收 stdin);三個 htpasswd free-form task(#118 第 3 批);realm-replacement 的新 realm enroll 只有 runtime test(harness 的 installer 是假的),沒有在 VM 實跑;server、replica、client 的 installer 由 3 台全新 VM 的 `site.yml` topology run 實跑(`docs/evidence/freeipa-server/LATEST.md`) | pilot |
+| 2026-11-20 | v1.83 | §5.11 新增第 7 點(issue #363):外部輸入決定寫入路徑時,先用目標服務自己的解析語意濾成單一路徑元件,並以真實服務做反向測試。起因:`log-server-apply.yml` Step 3 的 `SiemAuditPath`、`SiemAuthPath`、`SiemWazuhPath` 三個 dynaFile template 寫 `%HOSTNAME%`,值取自 sender 的訊息;Ubuntu 24.04.4/rsyslog 8.2312.0 實測,RFC 5424 HOSTNAME 為 `..` 時 `local6` 寫到 `/var/log/audit.log`、`auth` 寫進這台自己的 `/var/log/auth.log`(`syslog:adm 640`),`a/../../x` 走出根目錄,沒有 tag 的 RFC 3164 裸訊息跳過 hostname 檢查,`.` 與空名稱寫到根目錄本身,`../../tmp` 只是被 AppArmor(不是 rsyslog)擋下,且被拒的寫入讓同一條 TCP 連線上的下一則合法訊息一起遺失。修法:三個 template 都寫 `%HOSTNAME:::secpath-replace%`(只用這一個 option:8.2312 併用時 `lowercase,secpath-replace` 把 `a//b` 變成 `a_/b`,`secpath-drop` 把 `a//b` 併成 `ab`),合法名稱的路徑不變。讀這個 template 字串的地方一起改:`log-server.md` C6、C7、C8、C12 與 `log-shipping.md` C3 的 sed 改成同時接受兩種拼法(Expected 不變),rescue 的 Python 解析器兩種拼法都認、其他 fail closed,三份測試 fixture 改從 playbook 取 template。新增 `log-server.md` C13(security,送 hostname `..` 的 nonce 訊息,要求落在根目錄底下恰好一層、不在上一層,什麼都沒收到也回 1)、全 repo lint `TestRegression_RsyslogDynaFilePathsAreSecpathReplaced`、`TestRegression_SiemRootReadersAgree`,以及對真實 rsyslogd 的 `TestRegression_LogServerReceiverKeepsHostnamePathsUnderTheRoot`(production Step 3 經 Ansible 渲染;同一組 frame 對舊寫法逐個逃出)。掃描範圍:全 repo `git grep -i dynafile`,只有 `playbooks/apply/log-server-apply.yml` 的三處,全部修正。已知未涵蓋:`.hidden` 這類 `.` 開頭名稱建出的隱藏目錄不被 logrotate 輪替(待 follow-up),修正前已寫到根目錄外的檔案不會被移除。 | pilot |

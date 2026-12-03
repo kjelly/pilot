@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // Host variables that change the SSH connection and that pilot's own ssh
@@ -20,6 +22,15 @@ var unsupportedSSHHostVars = []string{
 	"ansible_private_key_file", "ansible_ssh_executable",
 }
 
+// maskableSSHHostVars are the host variables TargetFromHostVars reads to decide where it connects
+// and as whom: the settings ansible-core 2.22 and later print as a placeholder when a vault value
+// supplies them (ansible.MaskPlaceholder). A value that holds it is not the connection setting the
+// playbook will use, so none of them is read from a masked listing.
+var maskableSSHHostVars = []string{
+	"ansible_connection", "ansible_host", "ansible_user", "ansible_port", "ansible_ssh_private_key_file",
+	"ansible_ssh_common_args", "ansible_ssh_extra_args", "ansible_ssh_args",
+}
+
 // multiplexOptions are the only options ansible_ssh_args may carry: they
 // tune Ansible's connection reuse, which pilot's ssh does on its own (it
 // always runs with ControlPath=none).
@@ -29,6 +40,10 @@ var multiplexOptions = map[string]bool{"ControlMaster": true, "ControlPath": tru
 // effective host variables (ansible-inventory --list). host is the inventory
 // name: it is the connection address only when ansible_host does not say
 // otherwise, never the host's identity (AGENTS.md §5.13).
+//
+// A host name or a connection variable that holds the placeholder Ansible prints for a secret
+// (ansible.Masked) is refused by name with the cause: it is not what the playbook will connect to
+// or as, and pilot's own ssh would otherwise dial the placeholder or ignore the setting.
 //
 // Anything pilot's ssh cannot honor is an error that names the variable:
 // a password, ProxyCommand and any `-o` outside the allowlist of Target,
@@ -40,6 +55,16 @@ func TargetFromHostVars(host string, vars map[string]any) (Target, error) {
 	for _, key := range unsupportedSSHHostVars {
 		if v, ok := vars[key]; ok && v != nil && v != "" {
 			return t, fmt.Errorf("%s 設定了 %s；不支援", host, key) // gate: ssh-unsupported-var
+		}
+	}
+	// Before the ansible_connection check: a masked connection name is masked, not "another
+	// connection". The host's name is not echoed: it is what Ansible masked.
+	if ansible.Masked(host) {
+		return t, fmt.Errorf("主機的 inventory 名稱含 %s，所以它叫什麼不在 ansible-inventory 印出的內容裡：%s；不猜測，也不用它連線", ansible.MaskPlaceholder, ansible.MaskedCause) // gate: ssh-masked-host
+	}
+	for _, key := range maskableSSHHostVars {
+		if ansible.MaskedValue(vars[key]) {
+			return t, fmt.Errorf("%s 的 %s 含 %s：%s；不猜測它的意思，也不用它連線", host, key, ansible.MaskPlaceholder, ansible.MaskedCause) // gate: ssh-masked-var
 		}
 	}
 	if c, ok := vars["ansible_connection"]; ok && c != nil && !IsSSHConnection(c) {

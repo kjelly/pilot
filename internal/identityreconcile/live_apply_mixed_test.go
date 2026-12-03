@@ -15,10 +15,17 @@ import (
 )
 
 // The mixed arms of TestLiveGoApplyDriver (spec 2026-11-06 phase 2 §10.2, P2-7): A16, A17(iii)(iv) and H1 to
-// H5 of `pilot reconcile --engine golang --scope full --force`, against the same two VMs and from the same acked
+// H6 of `pilot reconcile --engine golang --scope full --force`, against the same two VMs and from the same acked
 // baseline as the users-groups arms. A mixed run is the Ansible engine's whole reconcile path, so each of these
 // includes the freeipa-server dependency's playbook and the identity playbook's own: a run takes minutes, and the
 // arms that need a stop point use the identity_live_hooks build as the others do.
+//
+// A mixed run is, since the Go HBAC stage was wired (spec 2026-11-19 phase 3a), Go(users/groups) -> identity playbook
+// run 1 (the settlement deferred, the roster's HBAC left to Go) -> Go(HBAC) -> identity playbook run 2 (--tags
+// client-cache, the settlement). The playbook observation these arms read is therefore the second run's, the exit code
+// of a failure of either playbook run or of the HBAC stage is 1, and an HBAC rule that names a user the same roster
+// deletes fails in the Go stage and not in the playbook (H6). Arm H6 and the H5 additions were rewritten for that flow;
+// TestLiveHBACDriver is the driver of the stage itself.
 //
 // What the arms assert is what the spec says each is for: the entry (the obligation recorded) before the first
 // write; the client's cache refreshed by a full run and not by a users-groups one, said by the cache oracle of
@@ -62,6 +69,21 @@ func (a *armCtx) serverHelperCalls(since int64) int {
 	out, _ := a.lv.onServer(fmt.Sprintf("journalctl --since @%d --no-pager 2>/dev/null | grep -c 'ssh-cache.json' || true", since))
 	n, _ := strconv.Atoi(strings.TrimSpace(out))
 	return n
+}
+
+// failedHBACOps are the operations of the HBAC stage that did not end as a success or a no-op, as
+// "kind object: outcome".
+func failedHBACOps(res *HBACResult) []string {
+	var bad []string
+	if res == nil {
+		return bad
+	}
+	for _, o := range res.Ops {
+		if f := o.Final(); f != OutcomeSuccess && f != OutcomeNoop {
+			bad = append(bad, fmt.Sprintf("%s %s: %s", o.Operation.Kind, o.Operation.Object, f))
+		}
+	}
+	return bad
 }
 
 // usersGroupsTaskNames are the names of the identity playbook's tasks of the two ranges the Go engine owns, read from
@@ -378,14 +400,24 @@ func (d *applyDriver) runMixed(base func() rosterDoc, oneUser func(string, ...fu
 			a.fact("run", map[string]any{"outcome": r.Doc.Outcome, "failed_step": r.Doc.FailedStep, "verdict": r.Doc.Verdict})
 		}
 		a.ok(strings.Contains(a.serverHas("ipa user-show p26-n5 2>&1"), "User login: p26-n5"), "the Go engine's write is not on the server")
+		// A first playbook run that failed ends the step: neither the Go HBAC stage nor the second run starts, and the
+		// obligation stays owed (spec 2026-11-19 phase 3a §7.3).
+		a.ok(r.HasDoc && r.Doc.HBAC != nil && !r.Doc.HBAC.Ran && r.Doc.HBAC.Skipped != "", "the Go HBAC stage ran or says nothing after the playbook's first run failed: %+v", r.Doc.HBAC)
+		a.ok(!strings.Contains(r.Out, "第 2 次：--tags client-cache"), "the second playbook run started after the first one failed")
 		a.pending(true)
 		a.ok(a.lockFree(30*time.Second), "the lock is not free after the run")
 	})
 
-	// H6: the Go engine deletes a user that a grant of the roster still names; the playbook's grant task fails on the
-	// deleted user. The run is partial_failed at the apply, exit 1, the revocations stay and the obligation stays owed
-	// (the entry recorded it); the roster without the grant then settles it with nothing left for the Go engine to write.
-	d.arm("H6 a grant that names the deleted user fails the playbook, and the corrected roster settles it", func(a *armCtx) {
+	// H6: the Go engine deletes a user that an HBAC rule of the roster still names. Since the Go HBAC stage (spec
+	// 2026-11-19 phase 3a) writes the roster's HBAC, the identity playbook no longer meets that rule (its HBAC tasks do
+	// nothing in a mixed run): its first run succeeds, and what fails is the stage's own member_user.add of the deleted
+	// user, which the server refuses (the same situation as arm H10 of TestLiveHBACDriver, which covers the stage's side
+	// of it). The run is partial_failed at the apply, exit 1, the revocations stay, and the second playbook run
+	// (--tags client-cache) still settles the obligation for what the Go phases wrote, so the client is refreshed and the
+	// journal is acked; the roster without the rule's reference to the deleted user then converges with nothing left for
+	// the Go users and groups phase to write. (Before the wiring this arm asserted the opposite: a playbook that failed on
+	// the deleted user, an observation of none and an obligation still owed.)
+	d.arm("H6 an HBAC rule that names the deleted user fails the Go HBAC stage, the second playbook run settles, and the corrected roster converges", func(a *armCtx) {
 		if !a.fresh() || !a.warmClient() {
 			return
 		}
@@ -393,13 +425,21 @@ func (d *applyDriver) runMixed(base func() rosterDoc, oneUser func(string, ...fu
 		r := a.mixed(ws)
 		a.exit(r, 1)
 		if r.HasDoc {
-			a.ok(r.Doc.Outcome == "partial_failed" && r.Doc.FailedStep == "apply" && r.Doc.Verdict == VerdictPartial && r.Doc.Playbook != nil && r.Doc.Playbook.Ran &&
-				r.Doc.Playbook.Observation == nil && r.Doc.Committed() && r.Doc.Authorization.Owed,
-				"the result file: outcome %q step %q verdict %q playbook %+v committed %v authorization %+v", r.Doc.Outcome, r.Doc.FailedStep, r.Doc.Verdict, r.Doc.Playbook, r.Doc.Committed(), r.Doc.Authorization)
+			a.ok(r.Doc.Outcome == "partial_failed" && r.Doc.FailedStep == "apply" && r.Doc.Verdict == VerdictPartial && r.Doc.Committed(),
+				"the result file: outcome %q step %q verdict %q committed %v", r.Doc.Outcome, r.Doc.FailedStep, r.Doc.Verdict, r.Doc.Committed())
+			// The first playbook run did not fail on the deleted user; the second one ran and its observation acked.
+			a.ok(r.Doc.Playbook != nil && r.Doc.Playbook.Ran && r.Doc.Playbook.Observation != nil && r.Doc.Playbook.Observation.Acked && !r.Doc.Authorization.Owed,
+				"the playbook: %+v authorization %+v (want the second run's acknowledgement, nothing owed)", r.Doc.Playbook, r.Doc.Authorization)
+			if a.ok(r.Doc.HBAC != nil && r.Doc.HBAC.Ran && r.Doc.HBAC.Result != nil, "the result file has no HBAC stage that ran: %+v", r.Doc.HBAC) {
+				bad := failedHBACOps(r.Doc.HBAC.Result)
+				a.ok(len(bad) > 0, "no HBAC operation failed: the member of the deleted user was accepted")
+				a.fact("hbac_failed_operations", bad)
+			}
 		}
+		a.ok(strings.Contains(r.Out, "第 2 次：--tags client-cache"), "the second playbook run did not start after the stage failed")
 		a.serverRevoked()
-		a.clientStillAllows()
-		a.pending(true)
+		a.clientDenies()
+		a.pending(false)
 		fixed := lv.copyWorkspace(d.revokedRoster(base), "", nil)
 		r2 := a.mixed(fixed)
 		a.exit(r2, 0)

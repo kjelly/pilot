@@ -50,6 +50,29 @@ diff. The planner is advisory: generated files, non-Go dependencies, deleted
 packages and dynamic runtime dependencies still need human/Reviewer assessment.
 Add their checks explicitly to the plan and acceptance evidence.
 
+### Tests that read a changed file (kjelly/pilot#348)
+
+The plan also prints `reader_scan`: the Go tests that read a changed file. A `*_test.go` file that names a changed path as one
+literal, as the components of a `filepath.Join` (with `..` steps, or `testdata/...` from the test's own directory), or by a
+basename no other tracked file has (`match: basename`, the weakest form) is a reader. The plan lists each reader with its
+package and tests, adds the package of every reader to the plan, and for a package whose `--regression` regex does not run one
+of its reader tests it is `NEEDS_SELECTION`, with the missed tests in `uncovered_readers` and every reader test in
+`reader_tests`; a regex that runs them is `PLANNED`. A hit in a package-level table or in a helper maps to every Test function of
+its file, because the scan cannot tell which of them reads it. A changed file under a package's `testdata` directory selects
+that package (`go list` ignores the directory). The regex is judged as `go test -run` reads it: split at `/` and `|` outside
+brackets and parentheses, the first element of each alternative searched in the test's name.
+
+The scan is text search, never complete: `reader_scan.complete` is always `false` and `reader_scan.limits` says what it cannot
+see (a path computed at run time, joined from variables or built with `+`; a reader in a helper file outside `*_test.go`; a
+`Glob`, `WalkDir` or `ReadDir` pattern; the tests of a merge train's integrated result). A test that names the changed file's
+parent directory and calls one of those functions is a `possible_walkers` entry: advice for the reviewer, never a reason for
+`NEEDS_SELECTION`. `reader_scan.unmatched` lists the changed paths no reader names. GitHub CI's full suite remains the
+authority; the scan only keeps the local run from choosing a regex that skips the one test that anchors on the change.
+
+`--live-base REF` also scans the tests of REF (main, or the train's base) and lists, as `base_readers_not_in_head`, the reader
+tests REF has and HEAD has not: a test main added, or edited to read a changed file, after the branch forked. They run in CI on
+the integrated HEAD; to run them locally the base must be integrated first. They never change the plan's status.
+
 Do not run entire cmd/spec packages merely because one regression lives there.
 Full normal/race suites belong to CI unless explicitly requested or CI is
 unavailable. Record an explicit reason for any local expansion. Reviewers audit
