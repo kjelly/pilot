@@ -96,15 +96,27 @@ go run ./cmd/pilot vm-target test --name <vm> \
 ### 1.1 Go CI 分片、權重與結果核對
 
 分片數與 package 契約的唯一設定是
-[ci-go-test-shards.json](scripts/ci-go-test-shards.json)。目前 spec/cmd 各兩個
-top-level shards，rest 一組；`changes` job 由此產生 matrix 與並行上限。
-package selector 使用 race build 的 package 清單，新增 package 自動進入 rest。
-callback、skill、duplicate-key 與 Go fixture 測試都只在唯一的 rest entry 執行。
+[ci-go-test-shards.json](scripts/ci-go-test-shards.json)：spec/cmd 的 top-level
+shard 數是各自的 `shards`，rest 固定一組；`changes` job 由此產生 matrix 與並行
+上限，`python3 scripts/ci-go-test-shards.py matrix` 印出目前實際的 matrix。本文件
+刻意不寫死目前的數字（寫死的數字會和設定檔分歧）。分片數不是隨意的值：它和
+Makefile 的 `go test -timeout` 是同一個決定記在兩個地方，由
+`scripts/tests/test_ci_go_test_shards.py::PlannedBudgetTests`（`make
+ci-workflow-test`）用真正的 `partition()`、已提交的權重與 Makefile 的 `-timeout`
+檢查：每個 spec/cmd group（包含被改回單一 shard 的）最大的 planned shard 不可超過
+`-timeout` 的 75%。權重更新後這個測試變紅，代表該增加 `shards`，不是拉長
+`-timeout`。package selector 使用 race build 的 package 清單，新增 package 自動
+進入 rest。callback、skill、duplicate-key 與 Go fixture 測試都只在唯一的 rest entry
+執行。
 
-[ci-go-test-weights.json](scripts/ci-go-test-weights.json) 保存成功完整 race run
-量出的毫秒權重及來源 candidate/run/toolchain。LPT 依耗時降序分派，相同耗時按
-測試名稱、相同累積耗時按 shard index 決定；新增測試使用 1,000 ms 預設權重並
-列在報告，不需要手動補測試名稱。Example 與 Fuzz seeds 隨其 top-level 項目執行。
+[ci-go-test-weights.json](scripts/ci-go-test-weights.json) 保存 top-level 測試的
+毫秒權重（每個測試取所有來源 run 的中位數）及每個來源 run 的 candidate、run、
+toolchain。來源是 main 上 push 觸發、成功的 `ci.yml` run 的 shard artifacts（一次
+採用的 run 數與規則見下節），或乾淨的完整 baseline 報告。LPT 依耗時降序分派，
+相同耗時按測試名稱、相同累積耗時按 shard index 決定；沒有權重的測試使用 1,000 ms
+預設權重並列在報告，不需要手動補測試名稱。預設權重只是暫時的估計：新增很多或很
+慢的測試而沒有更新權重時，最重的測試會集中到同一個 shard，這就是下節的警告與
+main 上的檢查要擋的情況。Example 與 Fuzz seeds 隨其 top-level 項目執行。
 
 以下入口已以實際 GNU Make、Python 與 Go fixture 執行；不啟動大型完整套件：
 
@@ -144,15 +156,50 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
 自己失敗時，同樣只印說明原因的 notice，這個步驟仍以 exit 0 結束，不會多出第二個
 失敗。
 
-權重更新由 coding agent 取回成功完整 package 報告，交給工具的 `weights` 操作；
-可使用 baseline 或 shard 數為 1 的完整模式，不能將局部 shard 報告當成完整權重
-來源。工具會先重新核對 raw events，再產生權重檔，更新後提交新 candidate 並跑
-完整 CI。`summarize` 可合併同 run/attempt 的 Actions job/run metadata，區分排隊、
-準備、build、test、post-test 與 runner 分鐘；未取得的資料保留為缺失。
+#### 權重過期的偵測與更新
 
-回滾分片可將 spec/cmd 的 `shards` 改為 1，重新產生 matrix 並提交驗證；此模式
-不需要權重檔，仍保留完整 discovery/事件核對及發布 gate。若要退回導入前工具，
-須將 matrix、Makefile、結果 job、image dependencies 與對應契約測試一起還原。
+權重是一次量測，不會自己更新；沒有權重的測試越多，partition 越偏。為此
+`verify-run` 對每個 spec/cmd group 計算 U：該 group 實際 top-level 測試時間中，
+排 partition 時沒有已提交權重的測試所佔的比例（只用已驗證的 manifest 與 report，
+名稱必須符合 `Test*`/`Example*`/`Fuzz*`，之後才進入 annotation）。
+
+| 位置 | 條件 | 結果 |
+|---|---|---|
+| `Verify actual Go execution`（所有 push 與 PR） | U 達 10%，或任一沒有權重的測試跑了 120 秒以上 | 印 `::warning title=Go shard weights are stale::`，列出最重的幾個沒有權重的測試；**不改變驗證結果**，exit code 照舊 |
+| `Enforce fresh Go shard weights (main only)`（只在 main 的 push，排在 summary 上傳之後） | 任一 group 的 U 達 20% | 該步驟失敗並指名 group 與 U；summary 仍已上傳 |
+
+PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
+是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的
+過期規則，只看資料。看到警告或 main 上的失敗時：
+
+```bash
+make ci-go-weights-refresh                                   # 最近 5 次成功的 main push CI run；可用的不到 3 次就失敗
+make ci-go-weights-refresh GO_WEIGHTS_RUNS=7 GO_WEIGHTS_MIN_RUNS=4
+python3 scripts/ci-go-test-shards.py refresh-weights --run <run-id> --run <run-id> --run <run-id>   # 指定 run，可重現
+```
+
+它需要已登入的 `gh`，每個 `gh` 呼叫都有時間上限；下載失敗、下載不完整或可用的 run
+少於下限都是明確的失敗，權重檔保持原樣。只採用 `kjelly/pilot` 的 `ci.yml` 在
+`main` 上 push 觸發且成功的 run（不信任 API 的篩選：event、branch、conclusion、
+workflow 路徑、head repository 與 sha 都再檢查一次），每個 run 的 shard artifacts 要
+通過與 `verify-run` 相同、不依賴目前 checkout 的核對（同 run/attempt/identity、每個
+group 的 shards 齊全且互不重複、重新讀 raw events、partition 符合自己的 manifest）。
+Actions artifact 只保留 7 天，過期的 run 會被略過並印出原因，所以要在權重警告出現
+後趁 artifacts 還在時更新。結果寫進 `scripts/ci-go-test-weights.json`，把它當一般
+變更提交並跑完整 CI；提交前也跑 `make ci-workflow-test`（planned-budget 測試用新
+權重重算最大 shard）。
+
+`weights` 操作（`python3 scripts/ci-go-test-shards.py weights --output <file>
+<report.json>…`）是同一條路徑的底層：接受乾淨的 baseline 報告，或一個以上完整 run 的
+全部 shard 報告（spec 與 cmd 的每個 shard 都要在），不接受局部 shard 或 dirty
+candidate。工具先重新核對 raw events 才產生權重檔。`summarize` 可合併同 run/attempt
+的 Actions job/run metadata，區分排隊、準備、build、test、post-test 與 runner 分鐘；
+未取得的資料保留為缺失。
+
+分片不能再以改回單一 shard 作為回滾：把 spec 或 cmd 的 `shards` 改為 1 只在該 group
+全部測試的總耗時仍在 planned-budget 的上限內才成立，而 `PlannedBudgetTests` 會用
+目前的權重拒絕超過上限的設定（兩個 group 的總耗時現在都已超過）。若要退回導入前
+工具，須將 matrix、Makefile、結果 job、image dependencies 與對應契約測試一起還原。
 導入期間的完整/分片對照由 `compare` 操作核對同一 candidate 的 top-level、
 subtest verdict 與 skip 原因；完整對照 jobs 是暫時驗收成本，收斂時移除。
 

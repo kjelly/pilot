@@ -6,10 +6,12 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -840,6 +842,1135 @@ class TimingTests(unittest.TestCase):
         self.assertIsNone(result["jobs"][0]["execution_seconds"])
         self.assertIsNone(result["jobs"][0]["queue_seconds"])
         self.assertTrue(result["runner_cost_complete"])
+
+
+# ---- Complete run sets, weights from shard reports, the stale-weights guard, the refresh path (issue #453) ----
+#
+# Why these exist: the committed weights were measured once, 213 of 752 spec tests (about 63% of
+# the measured time) had no weight, partition() costs a test without one at 1000 ms, and weights()
+# only took a clean unsharded baseline that no workflow produces, so nothing could refresh them.
+# Every run below is written the way `record` leaves it (real partition(), real event streams),
+# so the code under test reads real evidence files, not hand-made report dicts.
+
+SPEC = shards.PACKAGES["spec"]
+CMD = shards.PACKAGES["cmd"]
+SPEC_NAMES = [f"TestSpec{i}" for i in range(9)]
+CMD_NAMES = [f"TestCmd{i}" for i in range(6)]
+CHECKOUT_CONFIG_HASH, CHECKOUT_WEIGHTS_HASH = "c" * 64, "d" * 64
+
+
+def run_identity(run_id="100", attempt="1", revision="a" * 40, tree="b" * 40):
+    return {"revision": revision, "tree": tree, "dirty": False, "run_id": run_id, "run_attempt": attempt,
+            "go_version": "go version go-fixture", "platform": "Linux/fixture",
+            "go_environment": {"CGO_ENABLED": "1", "GOARCH": "amd64", "GOEXPERIMENT": "", "GOOS": "linux"},
+            "goflags_hash": "0" * 64}
+
+
+def write_stream(path, events):
+    Path(path).write_text("".join(json.dumps(event) + "\n" for event in events))
+
+
+def write_run(directory, run_id="100", attempt="1", revision="a" * 40, tree="b" * 40, counts=None, names=None,
+              elapsed=None, measured=None, config_hash=CHECKOUT_CONFIG_HASH, weights_hash=CHECKOUT_WEIGHTS_HASH, prefix=""):
+    """Write the artifact directories of one CI run; return {shard: report.json path}.
+
+    `measured` is what the run was planned with, {package: {test: ms}}: by default every test is
+    known. `elapsed` is {test: seconds} (default 1 s). A group with one shard is planned without weights.
+    """
+    counts = {"spec": 3, "cmd": 2, "rest": 1, **(counts or {})}
+    names = {"spec": SPEC_NAMES, "cmd": CMD_NAMES, **(names or {})}
+    elapsed = elapsed or {}
+    measured = measured or {SPEC: {n: 1000 for n in names["spec"]}, CMD: {n: 1000 for n in names["cmd"]}}
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    identity = run_identity(run_id, attempt, revision, tree)
+    reports = {}
+    for group in shards.GROUPS:
+        total = counts[group]
+        package = shards.PACKAGES[group] or "example/other"
+        manifest = {"schema_version": 1, "group": group, "packages": [package], "config_hash": config_hash,
+                    "weights_hash": weights_hash if group != "rest" and total > 1 else None}
+        if group == "rest":
+            manifest["shards"] = [None]
+        else:
+            manifest.update(shards.partition(names[group], total, measured[package] if total > 1 else {}))
+        for index in range(total):
+            entry = shards.shard_entry(group, index, total)
+            target = directory / (prefix + entry["shard"])
+            target.mkdir()
+            events = [{"Action": "start", "Package": package}]
+            for name in ([] if group == "rest" else manifest["shards"][index]):
+                events += [{"Action": "run", "Package": package, "Test": name},
+                           {"Action": "run", "Package": package, "Test": name + "/child"},
+                           {"Action": "pass", "Package": package, "Test": name + "/child", "Elapsed": 0.01},
+                           {"Action": "pass", "Package": package, "Test": name, "Elapsed": elapsed.get(name, 1.0)}]
+            write_stream(target / "events.jsonl", events + [{"Action": "pass", "Package": package, "Elapsed": 0.5}])
+            if group != "rest":
+                write_stream(target / "discovery.jsonl", [{"Action": "start", "Package": package}] + [
+                    {"Action": "output", "Package": package, "Output": name + "\n"} for name in manifest["discovered"]] +
+                    [{"Action": "pass", "Package": package, "Elapsed": 0}])
+            shards.write_json(target / "manifest.json", manifest)
+            shards.write_json(target / "report.json", {
+                "schema_version": 1, "mode": "shard", "group": group, "shard": entry, "identity": identity,
+                "command": ["go", "test"], "exit_code": 0, "success": True, "wall_seconds": 1.0,
+                "manifest_digest": shards.digest(manifest), **shards.events_report(target / "events.jsonl")})
+            reports[entry["shard"]] = target / "report.json"
+    return reports
+
+
+def edit_json(path, change):
+    value = shards.read_json(path)
+    change(value)
+    shards.write_json(path, value)
+
+
+def edit_manifest(report_path, change):
+    """Change a shard's manifest and keep its report's digest in step, as a consistent (not corrupted) artifact."""
+    manifest_path = Path(report_path).parent / "manifest.json"
+    edit_json(manifest_path, change)
+    edit_json(report_path, lambda report: report.update(manifest_digest=shards.digest(shards.read_json(manifest_path))))
+
+
+def run_set_of(reports, required=shards.WEIGHT_GROUPS):
+    return shards.complete_run_set(shards.verified_rows(list(reports.values())), required)
+
+
+def cli(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = shards.main([str(arg) for arg in argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+class CompleteRunSetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.reports = write_run(self.root / "run")
+
+    def rows(self):
+        return shards.verified_rows(list(self.reports.values()))
+
+    def reason(self, rows, required=shards.WEIGHT_GROUPS):
+        with self.assertRaises(ValueError) as caught:
+            shards.complete_run_set(rows, required)
+        return str(caught.exception)
+
+    def test_a_complete_run_is_accepted_and_described(self):
+        run_set = shards.complete_run_set(self.rows(), shards.GROUPS)
+        self.assertEqual([(g, info["total"], len(info["reports"])) for g, info in run_set["groups"].items()],
+                         [("spec", 3, 3), ("cmd", 2, 2), ("rest", 1, 1)])
+        self.assertEqual([r["shard"]["index"] for r in run_set["groups"]["spec"]["reports"]], [0, 1, 2])
+        self.assertEqual(run_set["identity"]["run_id"], "100")
+
+    def test_it_does_not_depend_on_the_checkout(self):
+        # The point of the split: no HEAD, no current configuration or weights file, no go list.
+        with patch.object(shards, "identity", side_effect=AssertionError("reads the checkout")), \
+                patch.object(shards, "package_inventory", side_effect=AssertionError("runs go list")), \
+                patch.object(shards, "load_config", side_effect=AssertionError("reads the configuration")), \
+                patch.object(shards, "load_weights", side_effect=AssertionError("reads the weights file")):
+            self.assertEqual(sorted(shards.complete_run_set(self.rows())["groups"]), ["cmd", "rest", "spec"])
+
+    def test_missing_shard(self):
+        rows = [row for row in self.rows() if row[0]["shard"]["shard"] != "spec-3-of-3"]
+        self.assertEqual(self.reason(rows), "incomplete shard set: 2 of 3 shards of spec")
+
+    def test_a_missing_middle_shard_is_not_a_complete_set_of_two(self):
+        rows = [row for row in self.rows() if row[0]["shard"]["shard"] != "spec-2-of-3"]
+        self.assertEqual(self.reason(rows), "incomplete shard set: 2 of 3 shards of spec")
+
+    def test_duplicate_shard(self):
+        rows = self.rows()
+        rows.append(next(row for row in rows if row[0]["shard"]["shard"] == "cmd-1-of-2"))
+        self.assertEqual(self.reason(rows), "duplicate shard index in cmd")
+
+    def test_a_group_with_no_shards_at_all(self):
+        rows = [row for row in self.rows() if row[0]["group"] != "cmd"]
+        self.assertEqual(self.reason(rows), "incomplete run set: no shards of cmd")
+        self.assertEqual(sorted(shards.complete_run_set(rows)["groups"]), ["rest", "spec"], "required only when asked for")
+
+    def test_mixed_run_and_attempt(self):
+        other = write_run(self.root / "other", run_id="101", counts={"rest": 1})
+        mixed_run = self.rows()[:-1] + shards.verified_rows([other["rest"]])
+        self.assertEqual(self.reason(mixed_run), "mixed run or attempt in a run set")
+        rerun = write_run(self.root / "rerun", attempt="2")
+        mixed_attempt = self.rows()[:-1] + shards.verified_rows([rerun["rest"]])
+        self.assertEqual(self.reason(mixed_attempt), "mixed run or attempt in a run set")
+
+    def test_mixed_candidate_or_toolchain(self):
+        for label, change in {"revision": {"revision": "e" * 40}, "tree": {"tree": "f" * 40},
+                              "go version": {"go_version": "go version go-other"},
+                              "go environment": {"go_environment": {"GOOS": "plan9"}}}.items():
+            rows = self.rows()
+            rows[0] = (dict(rows[0][0], identity={**rows[0][0]["identity"], **change}), rows[0][1])
+            with self.subTest(label):
+                self.assertEqual(self.reason(rows), "mixed candidate or toolchain identity in a run set")
+
+    def test_dirty_candidate(self):
+        rows = self.rows()
+        rows[0] = (dict(rows[0][0], identity={**rows[0][0]["identity"], "dirty": True}), rows[0][1])
+        self.assertEqual(self.reason(rows), "dirty candidate identity in a run set")
+        rows[0] = (dict(rows[0][0], identity={k: v for k, v in rows[0][0]["identity"].items() if k != "dirty"}), rows[0][1])
+        self.assertEqual(self.reason(rows), "dirty candidate identity in a run set", "an identity that does not say is not clean")
+
+    def test_shards_that_disagree_about_the_partition(self):
+        edit_manifest(self.reports["spec-2-of-3"], lambda m: m.update(weights_hash="9" * 64))
+        self.assertEqual(self.reason(self.rows()), "shards of spec disagree about the full partition")
+
+    def test_a_partition_that_is_not_the_partition_of_its_own_weights(self):
+        for shard in ("spec-1-of-3", "spec-2-of-3", "spec-3-of-3"):
+            edit_manifest(self.reports[shard], lambda m: m["totals_ms"].__setitem__(0, m["totals_ms"][0] + 1))
+        self.assertEqual(self.reason(self.rows()), "the manifest of spec is not the partition of its own weights")
+
+    def test_weights_that_do_not_add_up_to_the_unknown_list(self):
+        # A test claimed unknown is costed at the 1000 ms default on rebuild, whatever else the manifest says.
+        def claim_unknown(manifest):
+            manifest["weights_ms"]["TestSpec0"] = 5000
+            manifest["unknown"] = ["TestSpec0"]
+        for shard in ("spec-1-of-3", "spec-2-of-3", "spec-3-of-3"):
+            edit_manifest(self.reports[shard], claim_unknown)
+        self.assertEqual(self.reason(self.rows()), "the manifest of spec is not the partition of its own weights")
+
+    def test_an_executed_set_that_does_not_cover_the_discovered_tests(self):
+        rows = self.rows()
+        report = rows[0][0]
+        shortened = dict(report, tests=[t for t in report["tests"] if t["name"].split("/")[0] != report["tests"][0]["name"]])
+        self.assertEqual(self.reason([(shortened, rows[0][1])] + rows[1:]),
+                         "the executed top-level tests of spec do not cover the discovered tests exactly once")
+
+    def test_the_same_test_executed_in_two_shards(self):
+        rows = self.rows()
+        first, second = rows[0][0], rows[1][0]
+        doubled = dict(second, tests=second["tests"] + [t for t in first["tests"] if "/" not in t["name"]][:1])
+        self.assertEqual(self.reason([rows[0], (doubled, rows[1][1])] + rows[2:]),
+                         "the executed top-level tests of spec do not cover the discovered tests exactly once")
+
+    def test_shards_that_disagree_about_how_many_there_are(self):
+        rows = self.rows()
+        rows[1] = (dict(rows[1][0], shard=shards.shard_entry("spec", 1, 2)), rows[1][1])
+        self.assertEqual(self.reason(rows), "shards of spec disagree about the shard count")
+
+    def test_a_claimed_shard_count_costs_nothing(self):
+        rows = self.rows()
+        rows[0] = (dict(rows[0][0], shard=shards.shard_entry("spec", 0, 10 ** 12)), rows[0][1])
+        rows[1] = (dict(rows[1][0], shard=shards.shard_entry("spec", 1, 10 ** 12)), rows[1][1])
+        rows[2] = (dict(rows[2][0], shard=shards.shard_entry("spec", 2, 10 ** 12)), rows[2][1])
+        self.assertEqual(self.reason(rows), "incomplete shard set: 3 of 1000000000000 shards of spec")
+
+    def raw_rows(self, reports):
+        """The reports and manifests as they lie on disk, without verified_rows' own checks."""
+        return [(shards.read_json(path), shards.read_json(path.parent / "manifest.json")) for path in reports.values()]
+
+    def test_malformed_reports(self):
+        rows = self.rows()
+        for label, bad in {
+            "a baseline report": (dict(rows[0][0], mode="baseline"), rows[0][1]),
+            "no manifest": (rows[0][0], None),
+            "a shard index that is a bool": (dict(rows[0][0], shard={**rows[0][0]["shard"], "index": False}), rows[0][1]),
+            "an index outside the shards": (dict(rows[0][0], shard={**rows[0][0]["shard"], "index": 3}), rows[0][1]),
+            "a shard name that is not the entry's": (dict(rows[0][0], shard={**rows[0][0]["shard"], "shard": "spec-9-of-3"}), rows[0][1]),
+            "an unknown group": (dict(rows[0][0], group="other", shard={**rows[0][0]["shard"], "group": "other"}), rows[0][1]),
+            "no identity": ({k: v for k, v in rows[0][0].items() if k != "identity"}, rows[0][1]),
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.reason([bad] + rows[1:]), "run set holds something other than a well-formed shard report with its manifest")
+
+    def test_malformed_manifests(self):
+        malformed, not_its_own = "the manifest of spec is malformed", "the manifest of spec is not the partition of its own weights"
+        for label, change, message in (
+                ("no weights", lambda m: m.pop("weights_ms"), malformed),
+                ("weights that are not a mapping", lambda m: m.update(weights_ms=[]), malformed),
+                ("no unknown list", lambda m: m.pop("unknown"), malformed),
+                ("obsolete weights that are not names", lambda m: m.update(obsolete_weights=[1]), not_its_own),
+                ("obsolete weights that are discovered tests", lambda m: m.update(obsolete_weights=["TestSpec0"]), not_its_own),
+                ("another package", lambda m: m.update(packages=["example/other"]), "the manifest of spec does not name its fixed package")):
+            fresh = write_run(self.root / ("m-" + label.replace(" ", "-")))
+            for shard in ("spec-1-of-3", "spec-2-of-3", "spec-3-of-3"):
+                edit_manifest(fresh[shard], change)
+            with self.subTest(label):
+                self.assertEqual(self.reason(self.raw_rows(fresh)), message)
+
+    def test_a_manifest_of_another_group(self):
+        for shard in ("cmd-1-of-2", "cmd-2-of-2"):
+            edit_manifest(self.reports[shard], lambda m: m.update(group="spec"))
+        self.assertEqual(self.reason(self.rows()), "the manifest of cmd belongs to another group")
+
+    def test_the_rest_group_must_have_its_shape(self):
+        rows = self.rows()
+        rest = next(i for i, row in enumerate(rows) if row[0]["group"] == "rest")
+        rows[rest] = (rows[rest][0], dict(rows[rest][1], shards=[["TestX"]]))
+        self.assertEqual(self.reason(rows), "invalid rest manifest")
+
+    def test_a_name_read_from_a_download_is_never_echoed(self):
+        hostile = "TestEvil\n::error::injected"
+        for shard in ("spec-1-of-3", "spec-2-of-3", "spec-3-of-3"):
+            edit_manifest(self.reports[shard], lambda m: m["discovered"].__setitem__(0, hostile))
+        message = self.reason(self.raw_rows(self.reports))
+        self.assertNotIn("injected", message)
+        self.assertNotIn("\n", message)
+
+    def test_a_single_shard_group_is_a_complete_set_of_one(self):
+        single = write_run(self.root / "single", counts={"spec": 1})
+        run_set = run_set_of(single)
+        self.assertEqual(run_set["groups"]["spec"]["total"], 1)
+        self.assertEqual(run_set["groups"]["spec"]["manifest"]["weights_hash"], None)
+
+
+class WeightsFromShardSetsTests(unittest.TestCase):
+    """AC1: the weights writer takes the shard reports of complete runs, which is what CI produces."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def seconds(self, base):
+        return {name: float(base + index) for index, name in enumerate([*SPEC_NAMES, *CMD_NAMES])}
+
+    def paths(self, *runs):
+        return [path for reports in runs for path in reports.values()]
+
+    def produce(self, *runs, order=None):
+        output = self.root / "weights.json"
+        paths = self.paths(*runs)
+        code, out, err = cli("weights", "--output", output, *(paths if order is None else order(paths)))
+        return code, out, err, output
+
+    def test_a_complete_shard_set_gives_the_weights_of_every_test(self):
+        # The same input on the base commit is rejected with "weights require a clean, full baseline";
+        # here it is the way the weights are produced.
+        run = write_run(self.root / "a", elapsed=self.seconds(10))
+        code, out, err, output = self.produce(run)
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertIn("verified reports", out)
+        value = shards.read_json(output)
+        self.assertEqual(value["weights"][SPEC], {name: (10 + index) * 1000 for index, name in enumerate(SPEC_NAMES)})
+        self.assertEqual(value["weights"][CMD], {name: (19 + index) * 1000 for index, name in enumerate(CMD_NAMES)})
+        self.assertEqual(sorted(value["weights"]), sorted([SPEC, CMD]), "the rest group has no weights")
+        self.assertEqual(value["sources"], [{k: v for k, v in run_identity().items() if k in shards.PROVENANCE}])
+        self.assertEqual(shards.load_weights(output), value["weights"])
+
+    def test_the_weights_cover_what_the_run_planned_so_nothing_is_unknown(self):
+        run = write_run(self.root / "a", elapsed=self.seconds(10))
+        _, _, _, output = self.produce(run)
+        for package, names in ((SPEC, SPEC_NAMES), (CMD, CMD_NAMES)):
+            plan = shards.partition(names, 3, shards.load_weights(output)[package])
+            self.assertEqual((plan["unknown"], plan["obsolete_weights"]), ([], []))
+
+    def test_the_median_of_several_runs_and_a_test_that_is_in_only_some(self):
+        times = {"a": 10.0, "b": 20.0, "c": 90.0}
+        runs = []
+        for number, (label, seconds) in enumerate(times.items()):
+            names = SPEC_NAMES + (["TestSpecNew"] if label != "a" else [])
+            elapsed = {**{name: 1.0 for name in names}, "TestSpec0": seconds, "TestSpecNew": 4.0 if label == "b" else 6.0}
+            runs.append(write_run(self.root / label, run_id=str(200 + number), names={"spec": names}, elapsed=elapsed,
+                                  measured={SPEC: {n: 1000 for n in names}, CMD: {n: 1000 for n in CMD_NAMES}}))
+        code, _, err, output = self.produce(*runs)
+        self.assertEqual((code, err), (0, ""), err)
+        value = shards.read_json(output)["weights"][SPEC]
+        self.assertEqual(value["TestSpec0"], 20000, "the median of 10, 20 and 90 seconds")
+        self.assertEqual(value["TestSpec1"], 1000)
+        self.assertEqual(value["TestSpecNew"], 5000, "the median of the two samples there are")
+
+    def test_one_source_per_run_and_attempt_in_a_stable_order(self):
+        runs = [write_run(self.root / str(n), run_id=str(300 + n), revision=str(n) * 40, tree=str(n) * 40) for n in (3, 1, 2)]
+        outputs = []
+        for label, order in {"as given": None, "reversed": lambda paths: list(reversed(paths)),
+                             "sorted by name": lambda paths: sorted(paths, key=str)}.items():
+            code, _, err, output = self.produce(*runs, order=order)
+            self.assertEqual((code, err), (0, ""), err)
+            outputs.append((label, output.read_bytes()))
+        self.assertEqual(len({data for _, data in outputs}), 1, "the output must not depend on the order of the reports")
+        sources = shards.read_json(self.root / "weights.json")["sources"]
+        self.assertEqual([s["run_id"] for s in sources], ["301", "302", "303"])
+        shards.load_weights(self.root / "weights.json")
+
+    def test_the_same_reports_given_twice_are_refused_not_counted_twice(self):
+        run = write_run(self.root / "a", elapsed=self.seconds(10))
+        rows = shards.verified_rows(self.paths(run))
+        with self.assertRaisesRegex(ValueError, "duplicate shard index in spec"):
+            shards.weights([r for r, _ in rows * 2], [m for _, m in rows * 2])
+
+    def test_baseline_reports_of_one_run_are_one_source(self):
+        # A spec baseline and a cmd baseline of the same run used to be two copies of one source.
+        identity = run_identity("500")
+        reports = []
+        for group, package, names in (("spec", SPEC, ["TestA", "TestB"]), ("cmd", CMD, ["TestC"])):
+            events = [{"Action": "start", "Package": package}]
+            for name in names:
+                events += [{"Action": "run", "Package": package, "Test": name}, {"Action": "pass", "Package": package, "Test": name, "Elapsed": 2.0}]
+            write_stream(self.root / f"{group}.jsonl", events + [{"Action": "pass", "Package": package, "Elapsed": 3.0}])
+            reports.append({"schema_version": 1, "mode": "baseline", "group": group, "identity": identity,
+                            **shards.events_report(self.root / f"{group}.jsonl")})
+        result = shards.weights(reports)
+        self.assertEqual([s["run_id"] for s in result["sources"]], ["500"])
+        self.assertEqual(result["weights"][SPEC], {"TestA": 2000, "TestB": 2000})
+        path = self.root / "baseline-weights.json"
+        shards.write_json(path, result)
+        shards.load_weights(path)
+
+    def test_the_rest_group_reports_are_validated_and_ignored(self):
+        run = write_run(self.root / "a")
+        rows = shards.verified_rows(self.paths(run))
+        self.assertEqual(sorted(shards.weights([r for r, _ in rows], [m for _, m in rows])["weights"]), sorted([SPEC, CMD]))
+
+    # Each way a set can be incomplete or inconsistent is refused, with its own reason, and no weights file is written.
+    def rejected(self, expected, *runs, select=lambda path: True):
+        output = self.root / "never.json"
+        code, out, err = cli("weights", "--output", output, *[p for p in self.paths(*runs) if select(p)])
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertEqual(err, "Go CI evidence rejected: " + expected + "\n")
+        self.assertFalse(output.exists())
+
+    def test_a_missing_shard_is_refused(self):
+        run = write_run(self.root / "a")
+        self.rejected("incomplete shard set: 2 of 3 shards of spec", run, select=lambda p: p.parent.name != "spec-2-of-3")
+
+    def test_a_duplicate_shard_is_refused(self):
+        run = write_run(self.root / "a")
+        self.rejected("duplicate shard index in cmd", run, {"cmd-2-of-2-again": run["cmd-2-of-2"]})
+
+    def test_shards_of_two_runs_are_not_one_set(self):
+        first, second = write_run(self.root / "a", run_id="1"), write_run(self.root / "b", run_id="2")
+        # Run 1 supplies spec-1 and all of cmd, run 2 the other two spec shards: neither run is complete.
+        mixed = {name: first[name] for name in ("spec-1-of-3", "cmd-1-of-2", "cmd-2-of-2")}
+        mixed.update({name: second[name] for name in ("spec-2-of-3", "spec-3-of-3")})
+        self.rejected("incomplete shard set: 1 of 3 shards of spec", mixed)
+
+    def test_a_missing_group_is_refused(self):
+        run = write_run(self.root / "a")
+        self.rejected("incomplete run set: no shards of cmd", run, select=lambda p: not p.parent.name.startswith("cmd"))
+
+    def test_a_dirty_candidate_is_refused(self):
+        run = write_run(self.root / "a")
+        edit_json(run["cmd-1-of-2"], lambda r: r["identity"].update(dirty=True))
+        self.rejected("dirty candidate identity in a run set", run)
+
+    def test_shards_with_different_manifests_are_refused(self):
+        run = write_run(self.root / "a")
+        edit_manifest(run["spec-3-of-3"], lambda m: m.update(weights_hash="9" * 64))
+        self.rejected("shards of spec disagree about the full partition", run)
+
+    def test_a_failed_shard_is_refused(self):
+        run = write_run(self.root / "a")
+        edit_json(run["spec-2-of-3"], lambda r: r.update(exit_code=1, success=False))
+        output = self.root / "never.json"
+        code, _, err = cli("weights", "--output", output, *self.paths(run))
+        self.assertEqual(code, 2)
+        self.assertTrue(err.startswith("Go CI evidence rejected: unsuccessful report: "), err)
+        self.assertFalse(output.exists())
+
+    def test_events_that_do_not_match_their_report_are_refused(self):
+        run = write_run(self.root / "a")
+        edit_json(run["spec-1-of-3"], lambda r: r["tests"][0].update(elapsed_seconds=99))
+        output = self.root / "never.json"
+        code, _, err = cli("weights", "--output", output, *self.paths(run))
+        self.assertEqual(code, 2)
+        self.assertIn("does not match actual events", err)
+
+    def test_a_shard_report_without_its_manifest_is_still_not_a_baseline(self):
+        run = write_run(self.root / "a")
+        report = shards.verified_rows([run["spec-1-of-3"]])[0][0]
+        with self.assertRaisesRegex(ValueError, "weights require a clean, full baseline"):
+            shards.weights([report])
+        dirty = dict(report, mode="baseline", identity={**report["identity"], "dirty": True})
+        with self.assertRaisesRegex(ValueError, "clean, full baseline"):
+            shards.weights([dirty])
+
+    def test_a_hostile_name_cannot_reach_the_weights_file(self):
+        run = write_run(self.root / "a")
+        rows = shards.verified_rows(self.paths(run))
+        row = {"package": SPEC, "name": "TestX\n::error::injected", "elapsed_seconds": 1.0, "runs": 1, "verdict": "pass", "skip_reason": ""}
+        reports = [r for r, _ in rows]
+        # Through a shard set the run no longer covers its discovered tests ...
+        stretched = [dict(reports[0], tests=[*reports[0]["tests"], row])] + reports[1:]
+        with self.assertRaises(ValueError) as caught:
+            shards.weights(stretched, [m for _, m in rows])
+        self.assertNotIn("injected", str(caught.exception))
+        # ... and through a baseline the name itself is refused, without being echoed.
+        baseline = {"mode": "baseline", "identity": run_identity(), "tests": [row]}
+        with self.assertRaisesRegex(ValueError, "^invalid top-level test name$"):
+            shards.weights([baseline])
+
+    def test_load_weights_refuses_a_run_listed_twice(self):
+        run = write_run(self.root / "a")
+        _, _, _, output = self.produce(run)
+        value = shards.read_json(output)
+        shards.load_weights(output)
+        value["sources"].append(dict(value["sources"][0]))
+        duplicate = self.root / "dup.json"
+        shards.write_json(duplicate, value)
+        with self.assertRaisesRegex(ValueError, "same run and attempt more than once"):
+            shards.load_weights(duplicate)
+        # Another attempt of the same run is another measurement.
+        value["sources"][1]["run_attempt"] = "2"
+        shards.write_json(duplicate, value)
+        self.assertEqual(shards.load_weights(duplicate), value["weights"])
+
+    def test_the_committed_weights_have_one_source_per_run(self):
+        sources = shards.read_json(shards.WEIGHTS)["sources"]
+        self.assertGreaterEqual(len(sources), shards.REFRESH_MIN_RUNS)
+        self.assertEqual(len({(s["run_id"], s["run_attempt"]) for s in sources}), len(sources))
+        shards.load_weights(shards.WEIGHTS)
+
+
+class StaleWeightsGuardTests(unittest.TestCase):
+    """The guard: how much measured time ran without a committed weight, as a warning and as a main-only failure."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def stale_run(self, unknown, seconds=None, heavy=None, name="run"):
+        """A spec run planned without weights for `unknown` spec tests; every spec test takes `seconds` (the rest 1 s)."""
+        elapsed = {n: seconds or 10.0 for n in SPEC_NAMES}
+        elapsed.update(heavy or {})
+        measured = {SPEC: {n: 1000 for n in SPEC_NAMES if n not in unknown}, CMD: {n: 1000 for n in CMD_NAMES}}
+        return write_run(self.root / name, elapsed=elapsed, measured=measured)
+
+    def test_the_numbers_of_a_stale_run(self):
+        reports = self.stale_run(["TestSpec0", "TestSpec1"], heavy={"TestSpec0": 130.0})
+        stats = shards.freshness(run_set_of(reports))["groups"]
+        self.assertEqual(sorted(stats), ["cmd", "spec"])
+        spec = stats["spec"]
+        self.assertEqual((spec["shards"], spec["tests"], spec["unknown_tests"]), (3, 9, 2))
+        self.assertEqual((spec["top_level_seconds"], spec["unknown_seconds"]), (210.0, 140.0))
+        self.assertAlmostEqual(spec["unknown_percent"], 66.6667, places=3)
+        self.assertEqual(spec["heaviest_unknown"], [{"name": "TestSpec0", "seconds": 130.0}, {"name": "TestSpec1", "seconds": 10.0}])
+        manifest = shards.read_json(reports["spec-1-of-3"].parent / "manifest.json")
+        self.assertEqual([row["planned_seconds"] for row in spec["per_shard"]], [t / 1000 for t in manifest["totals_ms"]])
+        self.assertEqual(sum(row["actual_seconds"] for row in spec["per_shard"]), 210.0, "sub-tests are not counted twice")
+        self.assertEqual(sum(row["unknown_seconds"] for row in spec["per_shard"]), 140.0)
+        self.assertEqual((stats["cmd"]["unknown_tests"], stats["cmd"]["unknown_seconds"], stats["cmd"]["unknown_percent"]), (0, 0.0, 0.0))
+
+    def test_a_group_with_one_shard_has_no_number(self):
+        reports = write_run(self.root / "one", counts={"spec": 1})
+        self.assertEqual(sorted(shards.freshness(run_set_of(reports))["groups"]), ["cmd"])
+
+    def test_the_thresholds_are_applied_exactly_at_the_limit(self):
+        def stats(unknown, top=100.0, heaviest=()):
+            return {"top_level_seconds": top, "unknown_seconds": float(unknown), "heaviest_unknown": [{"name": "TestX", "seconds": s} for s in heaviest]}
+        for unknown, warns, enforces in ((0, False, False), (9, False, False), (9.99, False, False), (10, True, False), (11, True, False),
+                                         (19, True, False), (19.99, True, False), (20, True, True), (21, True, True), (100, True, True)):
+            with self.subTest(unknown=unknown):
+                self.assertEqual((shards.freshness_warns(stats(unknown)), shards.unknown_at_least(stats(unknown), shards.ENFORCE_UNKNOWN_PERCENT)),
+                                 (warns, enforces))
+        self.assertEqual((shards.WARN_UNKNOWN_PERCENT, shards.ENFORCE_UNKNOWN_PERCENT, shards.WARN_UNKNOWN_TEST_SECONDS), (10, 20, 120))
+        for seconds, warns in ((119.9, False), (120.0, True), (120.1, True), (500.0, True)):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(shards.freshness_warns(stats(1, top=1000.0, heaviest=[seconds])), warns)
+        self.assertFalse(shards.freshness_warns(stats(0, top=0.0)), "no measured time is not a stale share")
+        self.assertFalse(shards.unknown_at_least(stats(0, top=0.0), 20))
+
+    def test_a_single_heavy_test_without_a_weight_warns_by_itself(self):
+        # 125 s without a weight among 1600 s of weighted time: 7%, under the share limit, over the per-test limit.
+        reports = self.stale_run(["TestSpec0"], seconds=200.0, heavy={"TestSpec0": 125.0})
+        stats = shards.freshness(run_set_of(reports))
+        self.assertLess(stats["groups"]["spec"]["unknown_percent"], shards.WARN_UNKNOWN_PERCENT)
+        lines = shards.freshness_annotations(stats)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::warning title=Go shard weights are stale::spec: 7.2% of the measured top-level test time"), lines[0])
+        self.assertIn("TestSpec0 125 s", lines[0])
+        self.assertIn("make ci-go-weights-refresh", lines[0])
+
+    def test_a_fresh_run_has_nothing_to_say(self):
+        stats = shards.freshness(run_set_of(self.stale_run([])))
+        self.assertEqual(shards.freshness_annotations(stats), [])
+
+    def test_a_name_that_could_start_a_workflow_command_is_refused(self):
+        hostile = "TestEvil\n::error::injected"
+        run_set = {"groups": {"spec": {"total": 3, "manifest": {"unknown": [hostile], "discovered": [hostile], "totals_ms": [1, 1, 1]},
+                                       "reports": [{"tests": [{"name": hostile, "elapsed_seconds": 500.0}]}, {"tests": []}, {"tests": []}]}}}
+        with self.assertRaisesRegex(ValueError, "^invalid top-level test name$"):
+            shards.freshness(run_set)
+
+    def test_the_warning_lines_are_single_workflow_commands(self):
+        stats = shards.freshness(run_set_of(self.stale_run(["TestSpec0", "TestSpec1", "TestSpec2"])))
+        lines = shards.freshness_annotations(stats)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].count("\n"), 0)
+        self.assertEqual(lines[0].count("::"), 2, "only the command's own two :: markers")
+        self.assertTrue(re.fullmatch(r"::warning title=Go shard weights are stale::spec: [0-9.]+% of the measured .*", lines[0]), lines[0])
+
+
+class StaleWeightsGuardCliTests(unittest.TestCase):
+    """verify-run only warns (every run, PRs included); enforce-freshness is the main-only failure."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.config = self.root / "config.json"
+        configuration = shards.load_config()
+        configuration["groups"]["spec"]["shards"] = 3
+        configuration["groups"]["cmd"]["shards"] = 2
+        shards.write_json(self.config, configuration)
+        self.identity = run_identity("700")
+        self.inventory = {"spec": [SPEC], "cmd": [CMD], "rest": ["example/other"]}
+        patcher = patch.object(shards, "package_inventory", return_value=self.inventory)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        identity_patch = patch.object(shards, "identity", return_value=self.identity)
+        identity_patch.start()
+        self.addCleanup(identity_patch.stop)
+
+    def verify(self, unknown, name="artifacts", seconds=10.0):
+        """Verify a run planned without weights for `unknown` spec tests: (exit code, stdout, stderr, summary path)."""
+        measured = {SPEC: {n: 1000 for n in SPEC_NAMES if n not in unknown}, CMD: {n: 1000 for n in CMD_NAMES}}
+        weights = self.root / (name + "-weights.json")
+        shards.write_json(weights, {"schema_version": 1, "unit": "milliseconds", "sources": [{k: v for k, v in self.identity.items() if k in shards.PROVENANCE}],
+                                    "weights": measured})
+        write_run(self.root / name, run_id="700", measured=measured, elapsed={n: seconds for n in SPEC_NAMES},
+                  config_hash=shards.file_hash(self.config), weights_hash=shards.file_hash(weights))
+        summary = self.root / (name + "-summary.json")
+        code, out, err = cli("verify-run", self.root / name, "--config", self.config, "--weights", weights, "--output", summary)
+        return code, out, err, summary
+
+    def test_a_fresh_run_passes_both(self):
+        code, out, err, summary = self.verify([])
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertNotIn("::warning", out)
+        self.assertIn("Go spec weights: 0.0% of the measured top-level test time had no committed weight", out)
+        self.assertEqual(cli("enforce-freshness", summary), (0, "", ""))
+
+    def test_between_the_limits_it_warns_and_still_passes(self):
+        # One of nine equal tests (11.1%) has no weight: over 10%, under 20%.
+        code, out, err, summary = self.verify(["TestSpec0"])
+        self.assertEqual((code, err), (0, ""))
+        warnings = [line for line in out.splitlines() if line.startswith("::warning")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("spec: 11.1%", warnings[0])
+        self.assertEqual(cli("enforce-freshness", summary), (0, "", ""))
+
+    def test_a_run_that_is_far_too_stale_still_does_not_fail_verify_run(self):
+        # Staleness is not any one run's fault, so verify-run (which PRs run too) never fails for it ...
+        code, out, err, summary = self.verify(SPEC_NAMES[:5])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("::warning title=Go shard weights are stale::spec: 55.6%", out)
+        # ... only the separate step that main pushes run does, naming the group, share, limit and the refresh command.
+        code, out, err = cli("enforce-freshness", summary)
+        self.assertEqual(code, 1)
+        self.assertIn("spec 55.6%", err)
+        self.assertIn("limit 20%", err)
+        self.assertIn("make ci-go-weights-refresh", err)
+        self.assertEqual(out.count("::error title=Go shard weights are stale::"), 1)
+        self.assertNotIn("cmd 0.0%", err)
+
+    def test_the_failure_boundary_through_the_real_summary(self):
+        # Two of nine (22.2%) fail; one of nine (11.1%) does not.
+        self.assertEqual(cli("enforce-freshness", self.verify(["TestSpec0", "TestSpec1"], name="two")[3])[0], 1)
+        self.assertEqual(cli("enforce-freshness", self.verify(["TestSpec0"], name="one")[3])[0], 0)
+
+    def test_the_boundary_is_exact(self):
+        summary = self.root / "summary.json"
+        for unknown, want in ((19.0, 0), (19.99, 0), (20.0, 1), (20.01, 1)):
+            shards.write_json(summary, {"freshness": {"groups": {"spec": {"top_level_seconds": 100.0, "unknown_seconds": unknown}}}})
+            with self.subTest(unknown=unknown):
+                self.assertEqual(cli("enforce-freshness", summary)[0], want)
+
+    def test_a_summary_that_cannot_be_read_fails_closed_with_its_own_exit_code(self):
+        summary = self.root / "summary.json"
+        for label, value in {"no freshness at all": {"samples": []}, "not an object": [], "no groups": {"freshness": {}},
+                             "a number that is a string": {"freshness": {"groups": {"spec": {"top_level_seconds": "100", "unknown_seconds": 1.0}}}},
+                             "a bool": {"freshness": {"groups": {"spec": {"top_level_seconds": 100.0, "unknown_seconds": True}}}},
+                             "a negative number": {"freshness": {"groups": {"spec": {"top_level_seconds": 100.0, "unknown_seconds": -1.0}}}},
+                             "a group that is not an object": {"freshness": {"groups": {"spec": 5}}}}.items():
+            shards.write_json(summary, value)
+            with self.subTest(label):
+                code, out, err = cli("enforce-freshness", summary)
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("Go CI evidence rejected: "), err)
+        code, out, err = cli("enforce-freshness", self.root / "missing.json")
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.startswith("Go CI evidence rejected: "))
+
+    def test_no_weighted_group_means_nothing_to_enforce(self):
+        summary = self.root / "summary.json"
+        shards.write_json(summary, {"freshness": {"groups": {}}})
+        self.assertEqual(cli("enforce-freshness", summary), (0, "", ""))
+
+    def test_verify_run_still_rejects_what_it_rejected(self):
+        # The guard is added to the same function: an incomplete run is still refused, with the same exit code.
+        self.verify([], name="gone")
+        shutil.rmtree(self.root / "gone" / "spec-3-of-3")
+        code, out, err = cli("verify-run", self.root / "gone", "--config", self.config,
+                             "--weights", self.root / "gone-weights.json", "--output", self.root / "never.json")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("missing spec-3-of-3", err)
+        self.assertFalse((self.root / "never.json").exists())
+
+
+# Real captures (2026-12-03) of `gh api repos/kjelly/pilot/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed`,
+# reduced to the fields select_runs reads; and of `gh api --paginate --slurp .../actions/runs/47070730250/artifacts`, reduced to
+# name and expired. Nothing was changed. The two failures are real runs: the second is main at the base commit of issue #453,
+# whose spec-1-of-2 shard hit the 45m go test timeout.
+REAL_RUN_FIELDS = {"head_repository": {"full_name": "kjelly/pilot"}, "repository": {"full_name": "kjelly/pilot"},
+                   "event": "push", "head_branch": "main", "status": "completed", "path": ".github/workflows/ci.yml", "run_attempt": 1}
+REAL_RUNS = [{**REAL_RUN_FIELDS, "id": i, "conclusion": c, "head_sha": s, "created_at": t} for i, c, s, t in (
+    (47088937739, "failure", "fca418ef9faf978a102f6529f1b5131a294b9483", "2026-12-03T10:43:46Z"),
+    (47070730250, "success", "f3831e04d59d4e847b4902d42ec467a190dcb135", "2026-12-03T08:53:52Z"),
+    (47033685975, "success", "97ce59276f5423a88cbd3d79db6101051ced334a", "2026-12-03T04:14:01Z"),
+    (46806710035, "success", "e09f5c3bbb3e5541492f9f195cd6e6f8f2d49aca", "2026-12-02T04:00:29Z"),
+    (46773637723, "success", "07ba81213604185ad1d417668ec0abd00aaaf42f", "2026-12-01T23:51:15Z"),
+    (46749755606, "success", "c77384187b7654d7e8faed3388d580e2d31e68c1", "2026-12-01T21:31:14Z"),
+    (46733220135, "failure", "fb5758e99448015358e768fb4b49e999ac2d9c6e", "2026-12-01T20:02:48Z"))]
+REAL_ARTIFACT_LISTING_47070730250 = [{"total_count": 7, "artifacts": [{"name": name, "expired": False} for name in (
+    "kjelly~pilot~K2VYH1.dockerbuild", "go-shards-summary-1", "go-shard-1-spec-1-of-2", "go-shard-1-cmd-2-of-2",
+    "go-shard-1-spec-2-of-2", "go-shard-1-cmd-1-of-2", "go-shard-1-rest")]}]
+
+
+class SelectRunsTests(unittest.TestCase):
+    """Only a successful push of this workflow on main of this repository may feed the weights: they decide how everyone's CI is partitioned."""
+
+    def select(self, runs, **kwargs):
+        return shards.select_runs({"workflow_runs": runs}, **kwargs)
+
+    def test_the_real_listing_gives_the_successful_pushes_newest_first(self):
+        selected = self.select(REAL_RUNS)
+        self.assertEqual([run["id"] for run in selected], [47070730250, 47033685975, 46806710035, 46773637723, 46749755606])
+        self.assertEqual(selected[0], {"id": 47070730250, "attempt": 1, "sha": "f3831e04d59d4e847b4902d42ec467a190dcb135", "created_at": "2026-12-03T08:53:52Z"})
+
+    def test_order_does_not_depend_on_the_listing_order(self):
+        self.assertEqual(self.select(list(reversed(REAL_RUNS))), self.select(REAL_RUNS))
+
+    def test_only_narrows_the_choice(self):
+        self.assertEqual([r["id"] for r in self.select(REAL_RUNS, only={46749755606, 47033685975})], [47033685975, 46749755606])
+        self.assertEqual(self.select(REAL_RUNS, only={47088937739}), [], "a failed run stays out even when asked for")
+        self.assertEqual(self.select(REAL_RUNS, only=set()), [])
+
+    def test_a_run_a_pull_request_or_fork_or_failure_can_cause_is_never_selected(self):
+        good = REAL_RUNS[1]
+        self.assertEqual([r["id"] for r in self.select([good])], [good["id"]], "the control: this entry is selected as it is")
+        for label, change in {
+            "a pull request": {"event": "pull_request"},
+            "a merge group": {"event": "merge_group"},
+            "a manual run": {"event": "workflow_dispatch"},
+            "a schedule": {"event": "schedule"},
+            "another branch": {"head_branch": "issue/453-spec-shard-weights-and-count"},
+            "a branch named like main": {"head_branch": "main-x"},
+            "a failure": {"conclusion": "failure"},
+            "a cancellation": {"conclusion": "cancelled"},
+            "a run still going": {"status": "in_progress", "conclusion": None},
+            "success without being completed": {"status": "queued"},
+            "no conclusion": {"conclusion": None},
+            "another workflow": {"path": ".github/workflows/release.yml"},
+            "a workflow of the same name elsewhere": {"path": "ci.yml"},
+            "a fork head": {"head_repository": {"full_name": "someone/pilot"}},
+            "a head with no repository": {"head_repository": None},
+            "another repository": {"repository": {"full_name": "someone/pilot"}},
+            "a sha that is not a commit id": {"head_sha": "main"},
+            "an id that is text": {"id": "47070730250"},
+            "an id that is a bool": {"id": True},
+            "an attempt of zero": {"run_attempt": 0},
+            "no creation time": {"created_at": None},
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.select([{**good, **change}]), [])
+
+    def test_the_repository_is_a_parameter_not_an_assumption(self):
+        self.assertEqual(self.select(REAL_RUNS, repository="someone/pilot"), [])
+
+    def test_a_run_listed_twice_counts_once_and_a_tie_goes_to_the_larger_id(self):
+        a, b = {**REAL_RUNS[1]}, {**REAL_RUNS[2], "created_at": REAL_RUNS[1]["created_at"]}
+        self.assertEqual([r["id"] for r in self.select([a, a, b])], [47070730250, 47033685975])
+
+    def test_a_listing_that_is_not_one_is_refused(self):
+        for listing in ([], {}, {"workflow_runs": {}}, {"workflow_runs": [1]}, {"workflow_runs": [None]}, "x", None):
+            with self.subTest(listing=listing), self.assertRaises(ValueError):
+                shards.select_runs(listing)
+
+
+class ShardArtifactNamesTests(unittest.TestCase):
+    def test_the_real_listing_gives_the_spec_and_cmd_shards_of_the_attempt(self):
+        self.assertEqual(shards.shard_artifact_names(REAL_ARTIFACT_LISTING_47070730250, 1),
+                         ["go-shard-1-cmd-1-of-2", "go-shard-1-cmd-2-of-2", "go-shard-1-spec-1-of-2", "go-shard-1-spec-2-of-2"])
+        self.assertEqual(shards.shard_artifact_names(REAL_ARTIFACT_LISTING_47070730250, 2), [], "another attempt's artifacts are not this one's")
+
+    def test_an_expired_artifact_is_gone(self):
+        pages = [{"total_count": 2, "artifacts": [{"name": "go-shard-1-spec-1-of-3", "expired": True}, {"name": "go-shard-1-spec-2-of-3", "expired": False}]}]
+        self.assertEqual(shards.shard_artifact_names(pages, 1), ["go-shard-1-spec-2-of-3"])
+
+    def test_only_names_of_the_exact_shape_are_ever_downloaded(self):
+        noise = ["go-shard-1-spec-1-of-3/../../x", "go-shard-1-spec-1-of-3\n::error::x", "go-shard-1-spec-1-of-3 ", "go-shard-1-../spec", "go-shard-1-specs",
+                 "go-shard-1-spec-0-of-3", "go-shard-1-spec-1-of-0", "go-shard-1-rest", "go-shard-1-", "go-shard-01-spec-1-of-3", "-n", "../go-shard-1-spec"]
+        pages = [{"total_count": len(noise) + 1, "artifacts": [{"name": n, "expired": False} for n in [*noise, "go-shard-1-spec"]]}]
+        self.assertEqual(shards.shard_artifact_names(pages, 1), ["go-shard-1-spec"])
+
+    def test_an_incomplete_listing_is_refused(self):
+        pages = [{"total_count": 9, "artifacts": REAL_ARTIFACT_LISTING_47070730250[0]["artifacts"]}]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            shards.shard_artifact_names(pages, 1)
+        for bad in ([], {}, [{"total_count": 1}], [{"total_count": 1, "artifacts": [{"name": 1}]}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shards.shard_artifact_names(bad, 1)
+
+
+FAKE_GH = """#!__PYTHON__
+import json, os, shutil, sys, time
+fix = os.environ["FAKE_GH_DIR"]
+args = sys.argv[1:]
+with open(os.path.join(fix, "calls.log"), "a") as log:
+    log.write(json.dumps(args) + "\\n")
+behavior = json.load(open(os.path.join(fix, "behavior.json")))
+def serve(name):
+    path = os.path.join(fix, name)
+    if not os.path.exists(path):
+        sys.stderr.write("gh: HTTP 404 (" + name + ")\\n")
+        sys.exit(1)
+    sys.stdout.write(open(path).read())
+if args[0] == "api":
+    url = args[-1]
+    if "/actions/workflows/" in url:
+        mode = behavior.get("listing", "ok")
+        if mode == "fail":
+            sys.stderr.write("gh: HTTP 502: Bad Gateway\\n::error::injected\\n")
+            sys.exit(1)
+        if mode == "hang":
+            time.sleep(60)
+        serve("runs.json")
+    else:
+        serve("artifacts-" + url.split("/runs/")[1].split("/")[0] + ".json")
+elif args[:2] == ["run", "download"]:
+    run, name, dest = args[2], args[args.index("-n") + 1], args[args.index("-D") + 1]
+    mode = behavior.get("download", {}).get(run, "ok")
+    if mode == "fail":
+        sys.stderr.write("gh: HTTP 500\\n")
+        sys.exit(1)
+    if mode == "hang":
+        time.sleep(60)
+    if mode == "short":
+        os.makedirs(dest)
+        sys.exit(0)
+    source = os.path.join(fix, "dl", run, name)
+    if not os.path.isdir(source):
+        sys.stderr.write("no artifact matches any of the names or patterns provided\\n")
+        sys.exit(1)
+    shutil.copytree(source, dest)
+else:
+    sys.stderr.write("unexpected gh call\\n")
+    sys.exit(3)
+"""
+
+
+class FakeGh:
+    """A gh that answers from files: the runs listing, each run's artifact listing and downloads; every call is logged."""
+
+    def __init__(self, root):
+        self.dir = Path(root) / "gh-fixture"
+        (self.dir / "dl").mkdir(parents=True)
+        self.bin = Path(root) / "bin"
+        self.bin.mkdir()
+        self.path = self.bin / "gh"
+        self.path.write_text(FAKE_GH.replace("__PYTHON__", sys.executable))
+        self.path.chmod(0o755)
+        self.runs = []
+        self.behavior = {"listing": "ok", "download": {}}
+
+    def sha(self, run_id):
+        return f"{run_id:040x}"
+
+    def add(self, run_id, created, attempt=1, artifacts="listed", elapsed=None, belongs_to=None, **change):
+        """A run of the listing. artifacts: listed, expired (listed as expired) or none (no shard artifact at all)."""
+        entry = {**REAL_RUN_FIELDS, "id": run_id, "conclusion": "success", "head_sha": self.sha(run_id), "created_at": created, "run_attempt": attempt, **change}
+        self.runs.append(entry)
+        names = [f"go-shard-{attempt}-{shard}" for shard in ("spec-1-of-3", "spec-2-of-3", "spec-3-of-3", "cmd-1-of-2", "cmd-2-of-2", "rest")]
+        listed = [{"name": "owner~repo~ABCDEF.dockerbuild", "expired": False}, {"name": f"go-shards-summary-{attempt}", "expired": False}]
+        if artifacts != "none":
+            listed += [{"name": name, "expired": artifacts == "expired"} for name in names]
+            sha = self.sha(belongs_to or run_id)
+            write_run(self.dir / "dl" / str(run_id), run_id=str(belongs_to or run_id), attempt=str(attempt), revision=sha, tree=sha,
+                      elapsed=elapsed, prefix=f"go-shard-{attempt}-")
+        (self.dir / f"artifacts-{run_id}.json").write_text(json.dumps([{"total_count": len(listed), "artifacts": listed}]))
+
+    def publish(self):
+        (self.dir / "runs.json").write_text(json.dumps({"total_count": len(self.runs), "workflow_runs": self.runs}))
+        (self.dir / "behavior.json").write_text(json.dumps(self.behavior))
+
+    def calls(self):
+        log = self.dir / "calls.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+class RefreshWeightsTests(unittest.TestCase):
+    """The refresh path end to end against a fake gh: selection, bounded downloads, verification, and what a failure leaves behind."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.gh = FakeGh(self.root)
+        env = patch.dict(os.environ, {"FAKE_GH_DIR": str(self.gh.dir)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.output = self.root / "weights.json"
+        self.output.write_text("previous weights\n")
+        self.log = []
+
+    def refresh(self, **kwargs):
+        self.gh.publish()
+        kwargs.setdefault("gh", str(self.gh.path))
+        return shards.refresh_weights(self.root / "downloads", self.output, log=self.log.append, **kwargs)
+
+    def add_runs(self, count=6, **kwargs):
+        for number in range(count):
+            self.gh.add(1000 + number, f"2026-12-01T{number:02d}:00:00Z", **kwargs)
+
+    def downloads(self):
+        return [call for call in self.gh.calls() if call[:2] == ["run", "download"]]
+
+    def touched_runs(self):
+        """The run ids gh was asked about, from artifact listings and downloads."""
+        return {call[2] for call in self.downloads()} | {call[-1].split("/runs/")[1].split("/")[0] for call in self.gh.calls() if call[0] == "api" and "/runs/" in call[-1]}
+
+    def test_the_newest_usable_runs_become_the_weights(self):
+        self.add_runs(6)
+        summary = self.refresh(runs=5, minimum=3)
+        self.assertEqual([run["id"] for run in summary["runs"]], [1005, 1004, 1003, 1002, 1001])
+        value = shards.read_json(self.output)
+        self.assertEqual([s["run_id"] for s in value["sources"]], ["1001", "1002", "1003", "1004", "1005"])
+        self.assertEqual(shards.load_weights(self.output), value["weights"])
+        self.assertEqual(summary["tests"], {CMD: 6, SPEC: 9})
+        self.assertEqual(summary["sha256"], shards.file_hash(self.output))
+        self.assertEqual(sorted(p.name for p in (self.root / "downloads").iterdir()), ["1001", "1002", "1003", "1004", "1005"])
+        self.assertTrue(any("used run 1005 attempt 1" in line for line in self.log))
+        self.assertFalse(self.log[-1].startswith("::"))
+
+    def test_every_gh_call_is_one_of_three_bounded_shapes_and_only_spec_and_cmd_are_downloaded(self):
+        self.add_runs(3)
+        self.refresh(runs=3, minimum=3)
+        calls = self.gh.calls()
+        self.assertEqual(calls[0], ["api", "repos/kjelly/pilot/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100"])
+        for call in calls[1:]:
+            self.assertIn(call[:3] if call[0] == "api" else call[:2], (["api", "--paginate", "--slurp"], ["run", "download"]), call)
+        names = sorted({call[call.index("-n") + 1] for call in self.downloads()})
+        self.assertEqual(names, ["go-shard-1-cmd-1-of-2", "go-shard-1-cmd-2-of-2", "go-shard-1-spec-1-of-3", "go-shard-1-spec-2-of-3", "go-shard-1-spec-3-of-3"])
+        for call in self.downloads():
+            self.assertEqual(call[call.index("-R") + 1], "kjelly/pilot")
+
+    def test_runs_an_outsider_can_cause_are_never_fetched(self):
+        self.add_runs(4)
+        self.gh.add(9001, "2026-12-09T00:00:00Z", event="pull_request", head_branch="issue/x")
+        self.gh.add(9002, "2026-12-09T01:00:00Z", head_repository={"full_name": "someone/pilot"})
+        self.gh.add(9003, "2026-12-09T02:00:00Z", conclusion="failure")
+        self.gh.add(9004, "2026-12-09T03:00:00Z", head_branch="not-main")
+        summary = self.refresh(runs=4, minimum=3)
+        self.assertEqual([run["id"] for run in summary["runs"]], [1003, 1002, 1001, 1000])
+        self.assertEqual(self.touched_runs() & {"9001", "9002", "9003", "9004"}, set(),
+                         "no listing or download may ever be made for an ineligible run")
+
+    def test_an_expired_run_is_skipped_and_the_next_one_is_used(self):
+        self.add_runs(5)
+        self.gh.add(1100, "2026-12-02T00:00:00Z", artifacts="expired")
+        self.gh.add(1101, "2026-12-02T01:00:00Z", artifacts="none")
+        summary = self.refresh(runs=5, minimum=3)
+        self.assertEqual([run["id"] for run in summary["runs"]], [1004, 1003, 1002, 1001, 1000])
+        self.assertEqual(summary["skipped"], ["run 1101: no unexpired Go shard artifacts of attempt 1", "run 1100: no unexpired Go shard artifacts of attempt 1"])
+
+    def test_fewer_than_the_minimum_is_an_explicit_failure_that_leaves_the_weights_alone(self):
+        self.add_runs(2)
+        self.gh.add(1100, "2026-12-02T00:00:00Z", artifacts="expired")
+        with self.assertRaisesRegex(shards.RefreshError, r"^only 2 usable runs, at least 3 are required; run 1100: no unexpired"):
+            self.refresh(runs=5, minimum=3)
+        self.assertEqual(self.output.read_text(), "previous weights\n")
+        self.assertEqual(list(self.root.glob("weights.json.tmp")), [])
+
+    def test_fewer_than_the_wanted_runs_is_fine_down_to_the_minimum(self):
+        self.add_runs(3)
+        self.assertEqual(len(self.refresh(runs=5, minimum=3)["runs"]), 3)
+
+    def test_no_run_at_all(self):
+        self.gh.runs = []
+        with self.assertRaisesRegex(shards.RefreshError, "^only 0 usable runs, at least 3 are required$"):
+            self.refresh()
+        self.assertEqual(self.output.read_text(), "previous weights\n")
+
+    def test_the_scan_limit_bounds_how_many_runs_are_tried(self):
+        self.add_runs(4, artifacts="expired")
+        for number in range(3):
+            self.gh.add(2000 + number, f"2026-11-01T0{number}:00:00Z")
+        with self.assertRaisesRegex(shards.RefreshError, "^only 0 usable runs"):
+            self.refresh(runs=3, minimum=3, scan=4)
+        self.assertEqual(self.touched_runs(), {"1000", "1001", "1002", "1003"}, "the older runs are never tried")
+        self.assertFalse(self.downloads())
+
+    def test_evidence_of_another_run_is_not_used(self):
+        self.add_runs(4)
+        self.gh.add(1100, "2026-12-02T00:00:00Z", belongs_to=555)
+        summary = self.refresh(runs=4, minimum=3)
+        self.assertEqual([run["id"] for run in summary["runs"]], [1003, 1002, 1001, 1000])
+        self.assertEqual(summary["skipped"], ["run 1100: the artifacts do not belong to the run they were downloaded from"])
+
+    def test_evidence_that_does_not_verify_is_skipped_and_never_echoes_what_it_found(self):
+        self.add_runs(4)
+        self.gh.add(1100, "2026-12-02T00:00:00Z")
+        target = self.gh.dir / "dl" / "1100" / "go-shard-1-spec-2-of-3"
+        # A test that started and never finished, with a name that tries to start a workflow command.
+        with (target / "events.jsonl").open("a") as stream:
+            stream.write(json.dumps({"Action": "run", "Package": SPEC, "Test": "TestEvil\n::error::injected"}) + "\n")
+        summary = self.refresh(runs=4, minimum=3)
+        self.assertEqual([run["id"] for run in summary["runs"]], [1003, 1002, 1001, 1000])
+        self.assertEqual(len(summary["skipped"]), 1)
+        self.assertNotIn("\n", summary["skipped"][0])
+        self.assertFalse([line for line in self.log if line.startswith("::")], self.log)
+
+    def test_a_short_download_stops_the_refresh(self):
+        self.add_runs(4)
+        self.gh.behavior["download"]["1003"] = "short"
+        with self.assertRaisesRegex(shards.RefreshError, "^short download of run 1003"):
+            self.refresh(runs=3, minimum=3)
+        self.assertEqual(self.output.read_text(), "previous weights\n")
+
+    def test_a_failing_download_stops_the_refresh_with_gh_s_reason(self):
+        self.add_runs(4)
+        self.gh.behavior["download"]["1002"] = "fail"
+        with self.assertRaisesRegex(shards.RefreshError, "^gh run failed with exit code 1: gh: HTTP 500$"):
+            self.refresh(runs=4, minimum=3)
+        self.assertEqual(self.output.read_text(), "previous weights\n")
+
+    def test_a_failing_listing_stops_the_refresh_and_what_gh_says_is_one_sanitized_line(self):
+        self.gh.behavior["listing"] = "fail"
+        with self.assertRaises(shards.RefreshError) as caught:
+            self.refresh()
+        self.assertEqual(str(caught.exception), "gh api failed with exit code 1: gh: HTTP 502: Bad Gateway?::error::injected")
+        self.assertNotIn("\n", str(caught.exception))
+        self.assertFalse(self.gh.calls()[1:], "nothing is fetched after the listing failed")
+
+    def test_a_gh_that_hangs_is_killed_at_its_time_bound(self):
+        self.gh.behavior["listing"] = "hang"
+        started = time.monotonic()
+        with self.assertRaisesRegex(shards.RefreshError, "^gh api did not answer within 1 s$"):
+            self.refresh(seconds=1)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(self.output.read_text(), "previous weights\n")
+
+    def test_a_download_that_hangs_is_killed_at_its_time_bound(self):
+        self.add_runs(3)
+        self.gh.behavior["download"]["1002"] = "hang"
+        started = time.monotonic()
+        with self.assertRaisesRegex(shards.RefreshError, "^gh run did not answer within 3 s$"):
+            self.refresh(runs=3, minimum=3, seconds=3)
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_a_missing_gh_is_a_clear_failure(self):
+        with self.assertRaisesRegex(shards.RefreshError, "^cannot run "):
+            self.refresh(gh=str(self.root / "no-such-gh"))
+
+    def test_the_downloads_of_an_earlier_refresh_are_not_mixed_in(self):
+        self.add_runs(3)
+        stale = self.root / "downloads" / "1002" / "left-over"
+        stale.mkdir(parents=True)
+        self.refresh(runs=3, minimum=3)
+        self.assertFalse(stale.exists())
+
+    def test_only_reproduces_a_refresh_from_the_runs_it_names(self):
+        self.add_runs(6)
+        summary = self.refresh(runs=3, minimum=3, only={1001, 1003, 1005})
+        self.assertEqual([run["id"] for run in summary["runs"]], [1005, 1003, 1001])
+
+    def test_limits_that_make_no_sense_are_refused_before_any_call(self):
+        for runs, minimum, scan in ((2, 3, 30), (5, 0, 30), (5, 3, 4)):
+            with self.subTest(runs=runs, minimum=minimum, scan=scan), self.assertRaisesRegex(ValueError, "invalid refresh limits"):
+                self.refresh(runs=runs, minimum=minimum, scan=scan)
+        self.assertEqual(self.gh.calls(), [])
+
+    def test_the_command_line(self):
+        self.add_runs(3)
+        self.gh.publish()
+        directory = self.root / "cli-downloads"
+        path = str(self.gh.bin) + os.pathsep + os.environ["PATH"]
+        with patch.dict(os.environ, {"PATH": path}):
+            code, out, err = cli("refresh-weights", "--runs", "3", "--min-runs", "3", "--directory", directory, "--output", self.output)
+            self.assertEqual((code, err), (0, ""), err)
+            self.assertIn("refresh-weights: wrote ", out)
+            self.assertEqual(len(shards.read_json(self.output)["sources"]), 3)
+            self.gh.behavior["listing"] = "fail"
+            self.gh.publish()
+            before = self.output.read_bytes()
+            code, out, err = cli("refresh-weights", "--runs", "3", "--min-runs", "3", "--directory", directory, "--output", self.output)
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "refresh-weights: failed: gh api failed with exit code 1: gh: HTTP 502: Bad Gateway?::error::injected\n")
+        self.assertEqual(self.output.read_bytes(), before)
+
+    def test_the_make_target_passes_its_limits_through(self):
+        done = subprocess.run(["make", "--no-print-directory", "-n", "ci-go-weights-refresh", "GO_WEIGHTS_RUNS=7", "GO_WEIGHTS_MIN_RUNS=4"],
+                              cwd=shards.ROOT, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "python3 scripts/ci-go-test-shards.py refresh-weights --runs 7 --min-runs 4")
+        default = subprocess.run(["make", "--no-print-directory", "-n", "ci-go-weights-refresh"], cwd=shards.ROOT, capture_output=True, text=True)
+        self.assertEqual(default.stdout.strip(), "python3 scripts/ci-go-test-shards.py refresh-weights --runs 5 --min-runs 3")
+
+
+# The planned-budget invariant (AGENTS.md 5.7: the shard count in scripts/ci-go-test-shards.json and the -timeout in
+# the Makefile are one decision recorded in two places). It runs the REAL partition() over the committed weights, so it
+# says what the committed numbers plan, not what a copy of the algorithm would. Honest limit: it passes on the base
+# commit as well, because the stale weights underestimate: they know 539 of the 752 spec tests and plan 895 s for them
+# at two shards (33% of the timeout; 1002 s per shard once the unknown tests are planned at 1000 ms), while the real
+# shards of main run 47070730250 ran 2617 s and 2319 s. So it locks the shard-count decision made with fresh weights;
+# it is not the regression test of the stale-weights root cause (the guard tests above are). It also covers a group
+# set back to one shard: nothing is partitioned then, but the whole group has to fit the same budget.
+PLANNED_SHARE_OF_TIMEOUT = 0.75
+
+
+def go_test_timeout_seconds(makefile):
+    found = re.findall(r"^\t.*\bgo test -race -count=1 -timeout ([0-9]+)m\b", makefile, re.M)
+    if len(found) != 1:
+        raise AssertionError(f"expected exactly one `go test -race -count=1 -timeout <N>m` recipe line in the Makefile, found {found}")
+    return int(found[0]) * 60
+
+
+def planned_budget_problems(configuration, measured, timeout_seconds, share=PLANNED_SHARE_OF_TIMEOUT):
+    problems = []
+    for group in shards.WEIGHT_GROUPS:
+        package = shards.PACKAGES[group]
+        plan = shards.partition(sorted(measured[package]), configuration["groups"][group]["shards"], measured[package])
+        worst = max(plan["totals_ms"]) / 1000
+        if worst > share * timeout_seconds:
+            problems.append(f"{group}: the largest planned shard is {worst:.0f} s, {100 * worst / timeout_seconds:.0f}% of the {timeout_seconds} s "
+                            f"go test timeout (limit {100 * share:.0f}%)")
+    return problems
+
+
+class PlannedBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.configuration = shards.load_config()
+        self.measured = shards.load_weights(shards.WEIGHTS)
+        self.timeout = go_test_timeout_seconds((shards.ROOT / "Makefile").read_text())
+
+    def test_the_committed_decision_fits_the_timeout(self):
+        self.assertEqual(self.timeout, 45 * 60)
+        self.assertEqual(planned_budget_problems(self.configuration, self.measured, self.timeout), [])
+
+    def test_it_uses_the_real_partition(self):
+        with patch.object(shards, "partition", wraps=shards.partition) as real:
+            planned_budget_problems(self.configuration, self.measured, self.timeout)
+        self.assertEqual([call.args[1] for call in real.call_args_list], [self.configuration["groups"][g]["shards"] for g in shards.WEIGHT_GROUPS])
+
+    def test_fewer_shards_than_the_weights_need_are_caught(self):
+        for group, count in (("spec", 2), ("spec", 1), ("cmd", 1)):
+            configuration = copy.deepcopy(self.configuration)
+            configuration["groups"][group]["shards"] = count
+            with self.subTest(group=group, shards=count):
+                problems = planned_budget_problems(configuration, self.measured, self.timeout)
+                self.assertEqual([p.split(":")[0] for p in problems], [group])
+                self.assertIn("the largest planned shard is", problems[0])
+
+    def test_a_shorter_timeout_is_caught(self):
+        problems = planned_budget_problems(self.configuration, self.measured, 30 * 60)
+        self.assertEqual([p.split(":")[0] for p in problems], ["spec"])
+
+    def test_a_weight_that_grew_is_caught(self):
+        grown = copy.deepcopy(self.measured)
+        grown[SPEC]["TestWazuhSelectionTaskGraph"] += 1_300_000
+        self.assertEqual([p.split(":")[0] for p in planned_budget_problems(self.configuration, grown, self.timeout)], ["spec"])
+        self.assertEqual(planned_budget_problems(self.configuration, self.measured, self.timeout), [], "the copy was what changed")
+
+    def test_the_makefile_recipe_is_found_and_a_missing_one_is_not_guessed(self):
+        self.assertEqual(go_test_timeout_seconds("\tgo test -race -count=1 -timeout 50m ./...\n"), 3000)
+        for text in ("", "\tgo test -count=1 -timeout 45m ./...\n", "\tgo test -race -count=1 -timeout 45m a\n\tgo test -race -count=1 -timeout 30m b\n"):
+            with self.subTest(text=text), self.assertRaises(AssertionError):
+                go_test_timeout_seconds(text)
 
 
 if __name__ == "__main__":
