@@ -147,7 +147,7 @@ ci-go-runtime-test: ## Verify Go CI evidence against small real race binaries
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_ci_go_test_shards_runtime.py'
 
 .PHONY: skill-test
-skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI runs this); SKILL_SUITES="a b" on the command line runs only those suites
+skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI coverage: .agents/skills/_shared/local-validation.md); SKILL_SUITES="a b" on the command line runs only those suites
 	@set -f; \
 	if [ "$(origin SKILL_SUITES)" = "environment" ] || [ "$(origin SKILL_SUITES)" = "environment override" ]; then \
 	  echo "skill-test: SKILL_SUITES is set in the environment; pass it on the command line: make skill-test SKILL_SUITES=\"a b\"" >&2; exit 2; \
