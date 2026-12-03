@@ -143,7 +143,10 @@ definitions shipped beside it; there is no personal installation. Codex invocati
   `target_reuse` does not change that verdict: it survives a pure non-execution import (chained reuse) and not a runtime file.
 - **Cost.** The full Go suite takes about 45 minutes in CI. Reviewers run the
   packages the diff touches (and `make skill-test` for `.agents/skills` changes)
-  locally and rely on the `Go test` check for the whole suite.
+  locally and rely on the `Go test` check for the whole suite. That `make skill-test` is
+  the plain command on this skill's own candidate, every suite: it ignores the
+  `SKILL_SUITES` narrowing that `local_test_plan.py` plans for `issue-to-pr` and `pr-ready`
+  (`.agents/skills/_shared/local-validation.md`).
 - **Single-item completion.** After the selected PR is handled, stop. A later
   invocation must fetch fresh base/HEAD and obtain a new independent review.
 - **Merge train (kjelly/pilot#307).** The actor never merges. On a MERGE decision it
