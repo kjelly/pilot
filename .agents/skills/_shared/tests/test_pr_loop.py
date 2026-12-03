@@ -2813,7 +2813,8 @@ class DocumentationTests(unittest.TestCase):
                 "never kills or renames a window or a session", "still that pane on the same tmux server",
                 "adds a window to the session named for the checkout when that exists", "glob pattern",
                 # the fast-forward: what it fetches and merges, what it leaves alone, what refuses it, and that it is startup only
-                "strictly behind", "fast-forwarded by the runner, at startup only", "by its SHA", "git merge --ff-only",
+                "strictly behind", "fast-forwarded by the runner, at startup only when the run is given PR numbers", "by its SHA",
+                "git merge --ff-only",
                 "hooks and automatic maintenance switched off", "ORIG_HEAD", "does not move a submodule",
                 "write into an ignored path", "is a partial clone", "Apart from the fast-forward at startup",
                 # the switch from another branch: when, what it runs, what it never does, what refuses it, how to go back
@@ -2827,7 +2828,7 @@ class DocumentationTests(unittest.TestCase):
                 "It is not `git clean`", "reads no GitHub (no `gh` call)", "`--yes` is the confirmation: nothing asks again",
                 "`--include-busy` and `--remove-task-dirs` without `--yes` are still a listing",
                 "`--yes`, `--include-busy` and `--remove-task-dirs` without `--clean` are errors",
-                "never builds the checkout the way a run does", "`<PR>-draft` or `<PR>-ready`",
+                "never builds the checkout the way a run does", "`<PR>-draft`, `<PR>-ready` or `<N>-issue`",
                 "its start command is `exec <absolute path>`", "the real paths are equal",
                 "at least a second apart", "Busy panes are closed only with `--include-busy`",
                 "each with `kill-pane` on its ID and never a window or a session",
@@ -9415,6 +9416,16 @@ class CheckoutReuseTests(ReuseCase):
     def a_process_above_the_command(self):
         return self.agent(pid=os.getpid()).pane, "the command runs below this pane's process", self.reuse()
 
+    def an_issue_agent_of_the_batch(self):
+        """The `<N>-issue` window an Issue run (`--issue`) left. Its number is an Issue's, here the one of a PR of the batch: it is
+        refused for what it is, not for an agent that 'cannot be found' (the issue agent of this run: there is none)."""
+        return self.agent(7, "issue").pane, \
+            "it is the Issue agent of Issue #7, and --reuse-idle-agents reuses only draft and ready agents", self.reuse()
+
+    def an_idle_ready_agent_of_the_batch(self):
+        self.agent(7, "ready")
+        return self.reuse(ready=self.claude), ["7-ready"]
+
     def cases(self):
         """`(name, what must stop, what must pass beside it)`: a trigger returns `(the pane the refusal names, why, the reuse, and
         the session the refusal names unless it is the runner's)`; a control returns `(the reuse, the windows reserved)`."""
@@ -9441,6 +9452,7 @@ class CheckoutReuseTests(ReuseCase):
             ("a session of the older names", self.the_older_names, self.a_runner_shaped_window),
             ("another checkout's session", self.another_checkouts_session, self.a_runner_shaped_window),
             ("a window named for no agent", self.a_window_named_for_no_agent, self.a_runner_shaped_window),
+            ("the Issue agent of an earlier Issue run", self.an_issue_agent_of_the_batch, self.an_idle_ready_agent_of_the_batch),
             ("started in a sibling directory, now in the checkout", self.started_in_a_sibling, self.a_runner_shaped_window),
             ("started below the checkout", self.started_below, self.a_runner_shaped_window),
             ("the pane the command runs in", self.the_pane_the_command_runs_in, self.another_pane_of_the_server),
@@ -10201,6 +10213,14 @@ class ReuseProgramTests(unittest.TestCase):
                         proc.stderr)
         self.assertEqual(([], []), (self.env.tmux_calls(), self.env.gh_calls()))
 
+    def test_the_flag_is_a_wrong_command_line_with_issue_and_asks_nothing_of_tmux_or_github(self):
+        proc = subprocess.run([sys.executable, "-B", str(self.SCRIPT), "--issue", "11", "--reuse-idle-agents"], capture_output=True,
+                              text=True, timeout=60, cwd=self.top)
+        self.assertEqual((2, ""), (proc.returncode, proc.stdout))
+        self.assertIn("pr_loop.py: error: --reuse-idle-agents does not go with --issue: an Issue run starts its own agents",
+                      proc.stderr)
+        self.assertEqual(([], []), (self.env.tmux_calls(), self.env.gh_calls()))
+
     def test_the_help_names_the_flag_and_says_what_it_adopts_and_what_it_does_not(self):
         done = subprocess.run([sys.executable, "-B", str(self.SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
         text = " ".join(done.stdout.split())
@@ -10208,5 +10228,6 @@ class ReuseProgramTests(unittest.TestCase):
         for phrase in ("use the idle agents an earlier run left instead of refusing to start because of them",
                        "any other live pane in the checkout still refuses the run",
                        "when its screen must also be the screen it was judged idle on",
-                       "a pane that is not used stays open (--clean closes it)", "not with --clean, and no effect with --dry-run"):
+                       "a pane that is not used stays open (--clean closes it)", "not with --issue (an Issue run starts its own agents)",
+                       "not with --clean, and no effect with --dry-run"):
             self.assertIn(phrase, text)

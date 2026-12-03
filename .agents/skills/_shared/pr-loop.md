@@ -6,6 +6,7 @@ Run the standalone PR loop in the checkout the agents should work in:
 python3 scripts/pr_loop.py 371 372 --repo kjelly/pilot
 ```
 
+It takes PR numbers, as here, or Issues (`--issue 371 --issue 372`, see "Issues" below), not both.
 The agents start in that checkout of yours, not in a clone the runner makes.
 `--checkout DIR` names it and defaults to the root of the git work tree that
 contains the current directory; `DIR` must be the root of its work tree, not a
@@ -24,8 +25,9 @@ live agent pane of an earlier run is still in the checkout (see below), unless
 `--reuse-idle-agents` (the last section) can use that pane.
 
 A checkout that is strictly behind the tip of `origin` is fast-forwarded by the
-runner, at startup only (never again while a batch runs, when the merge train
-moves `origin`). It fetches exactly the commit `origin` reported, by its SHA, into
+runner, at startup only when the run is given PR numbers (never again while a batch
+of PRs runs, when the merge train moves `origin`; a run given Issues does it again
+before every Issue after the first, see "Issues" below). It fetches exactly the commit `origin` reported, by its SHA, into
 `refs/remotes/origin/<branch>` as `git pull` does (no tags, no submodules, no
 pruning, no automatic maintenance, no `FETCH_HEAD`), so a push to `origin` a
 moment later cannot change what lands; then it runs `git merge --ff-only` of that
@@ -68,8 +70,9 @@ The runner uses the Python 3 standard library. Install `git`, authenticated
 The target repository's default branch must contain Pilot's PR skills, the
 result helper (`.agents/skills/_shared/scripts/pr_loop_result.py`) and the Ready
 signal module (`.agents/skills/_shared/scripts/ready_signal.py`); the runner checks
-both and refuses a default branch that lacks either. The merge train consumer must
-be running.
+both and refuses a default branch that lacks either. A run given Issues also needs
+the Issue phase in that helper and in the Issue skill (see "Issues" below). The
+merge train consumer must be running.
 
 The runner starts agents automatically in the checkout, which it has verified to
 be on the default branch of `origin` at its tip (fast-forwarded to it, when it was
@@ -88,8 +91,8 @@ digits, `_` and `-` replaced by `-`, leading and trailing `-` removed, cut to at
 most 24 characters (`checkout` when nothing is left), then the first 8 hex
 digits of the SHA-256 of the checkout's full path. The name is the same on every run in that checkout and
 differs between checkouts, also between two with the same directory name. Each
-agent has one window, named `<PR>-<phase>` (for example `371-draft`). At the
-start the runner prints `Agents run as windows of tmux session <session>; watch
+agent has one window, named `<PR>-<phase>` (for example `371-draft`), or `<N>-issue` for
+the agent of Issue N. At the start the runner prints `Agents run as windows of tmux session <session>; watch
 them read-only with: tmux attach -r -t <session>`, and for each agent `PR #N
 <phase> agent: %<id> in window <PR>-<phase> of tmux session <session>`; a dry
 run prints `would start the agents in tmux session <session>` and calls no tmux.
@@ -115,8 +118,8 @@ display names, not secrets, and they appear for a moment in the arguments of the
 tmux command: do not add a name that carries a secret, or a pattern that matches
 one, to `update-environment`. The session handling was verified on tmux 3.8 only.
 
-Apart from the fast-forward at startup, a run never deletes, resets, cleans or
-stashes anything in the checkout, and it deletes no task file (only `--clean
+Apart from the fast-forward at startup (and, in a run given Issues, the ones between
+Issues), a run never deletes, resets, cleans or stashes anything in the checkout, and it deletes no task file (only `--clean
 --remove-task-dirs --yes`, below, removes task directories). It never kills or
 renames a window or a session. It adds a window to the session named for the
 checkout when that exists, also one an earlier run left, and a run closes only
@@ -302,6 +305,142 @@ exhausted wait stops the runner without sending a command and keeps the
 agent windows open. The runner reads the finished agent's result before it
 moves on, and stops on a blocker even when GitHub already shows the next phase.
 
+## Issues: `--issue N`
+
+```bash
+python3 scripts/pr_loop.py --issue 371 --issue 372 --repo kjelly/pilot
+```
+
+A run is given PR numbers or Issues, never both (`PR numbers and --issue go in
+separate runs`). `--issue` is repeated, each number positive and listed once, and
+`--clean` takes none. For each Issue, in the order given, the runner starts the
+Issue skill (`issue-to-pr`), waits for the one result it publishes, drives the PR the
+skill hands over to merge exactly as it drives a PR given on the command line, and
+only then starts the next Issue. Nothing runs in parallel in one checkout: run
+another runner in another checkout for that (the Issue claim of `issue-to-pr` keeps
+two of them off the same Issue).
+
+- `--issue-agent` (default `claude`) and `--issue-command` (default `/issue-to-pr
+  {issue}`; one printable line that holds `{issue}`) choose the agent and its prompt.
+  The only thing put into the prompt is the Issue's number, as an integer, and
+  `--pr-loop-task=<path>` after it; no text of an Issue reaches a command line.
+- `--issue-timeout` (default 43200 seconds, 12 hours) is how long the runner waits for
+  one Issue agent's result: the skill analyses, fixes, has the change reviewed, runs
+  the repository's evidence runs and waits for CI before it reports. The PR phases
+  that follow use `--phase-timeout` as before.
+- The agent runs in a window `<N>-issue`; the runner prints `Issue #N issue agent:
+  %<id> in window <N>-issue of tmux session <session>`. The checkout is verified as
+  before every dispatch, and the agent of an Issue (or of a merged PR) is closed once
+  the next agent exists and before that one is given its task, so two agents never
+  write in the checkout together.
+- The task is `<checkout>/.pr-loop/<nonce>/task.json` with the repository, the Issue,
+  the nonce, `base_branch` (the default branch the checkout is on) and `base_sha` (the
+  commit it is at). The skill binds it first
+  (`pr_loop_result.py --check ... --phase issue --issue N`) and publishes one
+  `result.json` beside it, last, with `pr_loop_result.py --phase issue`: its outcome
+  (the statuses of the skill's report), a reason, the PR it hands over with that PR's
+  HEAD, and, when it handled an umbrella, the umbrella and its sub-issues. The helper
+  is the one definition of a valid result, and the runner checks what it reads with it.
+
+**Finished** is the result file, and then the agent back at its prompt or gone. A
+result published while the agent is still writing its report is waited for (up to
+`--phase-timeout`). An agent at its prompt with no result is not finished: it may be
+asking something or working in a way its screen does not show, and the wait for it
+ends at `--issue-timeout`. An agent that has exited (its pane is dead, or a shell
+runs in it) on two reads in a row without a result is a stop, `the Issue agent
+exited before publishing a result`; one that exits after publishing is fine.
+
+**The outcomes** fall into three groups, defined once in `pr_loop_result.py`:
+
+- Hand a PR over: `READY_FOR_REVIEW`, `READY_UNVERIFIED`, `DRAFT_PR_CREATED`,
+  `DRAFT_CI_BLOCKED`, `DRAFT_PENDING`. The result names the PR and its HEAD, and the
+  runner checks them (next paragraph) and then runs `run_pr` on that PR, which goes by
+  what GitHub shows of it: a Draft gets the Draft agent, a signed Ready PR the Ready
+  agent, an unsigned Ready PR (`READY_UNVERIFIED`) stops it, as for any PR. After
+  `READY_FOR_REVIEW` the runner reads the PR up to 3 times, `--poll-interval` apart, while
+  GitHub still shows the signal the skill just wrote as not valid yet.
+- No PR to drive: `INVALID`, `NEEDS_DECISION`, `EXISTING_WORK`, `CLOSED`, `EXISTING_PR`.
+  The runner records it (with the skill's reason, and the PR `EXISTING_PR` names, which
+  it never drives) and goes on with the next Issue.
+- Stop: `BLOCKED`. The batch stops with the Issue agent's window open.
+
+**The PR is checked before anything is dispatched for it.** Each of these is a stop
+that names the Issue and the reason, with the agent's window kept: the PR URL is this
+repository's pull request on its host; the PR is not from a fork; its base is
+`base_branch` of the task; its branch is named `issue/<N>-...` (`issue/<U>-...` when
+the skill handled umbrella U); GitHub shows it at the HEAD the skill reported; the
+checkout has that branch (a name git accepts) at that commit; and `base_sha` is in the
+history of that commit. A result that is not this task's (another repository, Issue,
+nonce or phase), not valid, not JSON or larger than 4096 bytes is a stop too, with the
+same words as for a PR phase's result. The branch name is the one `issue-to-pr` gives
+a branch (`issue/N-short-slug`): a PR from a branch of another name is refused.
+
+**Between two Issues** the runner fast-forwards the checkout's default branch to
+origin's tip again, with the startup's own fetch, `git merge --ff-only` and refusals
+(after verifying that the checkout is back on the branch and commit the run is at,
+clean, with nothing in progress, and that origin still calls the same branch the
+default), so that the task of the next Issue records, and the skills it runs come
+from, what the merge train merged. It prints `Fast-forwarded <branch> from <L12> to
+<T12>, origin's tip` when it moved. After a merged PR the tip must also contain that PR's
+final HEAD (the merge train merges with merge commits); GitHub may say merged a moment
+before origin shows it, so the runner reads the tip again up to 3 times, `--poll-interval`
+apart, and then stops before starting the next Issue. That HEAD is taken from the
+response in which GitHub showed the PR merged and is not read again afterwards, so a
+GitHub read failure after the merge does not skip the check. A tip that no longer
+carries the Issue phase is refused like at startup.
+
+**Umbrellas.** When the skill handled an umbrella (`issue-batch-planner`'s umbrella
+and its open sub-issues are one work item), its result names the umbrella and each
+sub-issue. Every later Issue of the batch that is the umbrella or one of them is
+reported as covered and not run.
+
+**The summary** is printed when the run ends, and also when it stops or is interrupted,
+one line for each Issue:
+
+```text
+Issues:
+  Issue #<N>: PR #<P> merged
+  Issue #<N>: skipped <OUTCOME>: <reason>
+  Issue #<N>: covered by umbrella #<U>
+  Issue #<N>: stopped: <reason>
+  Issue #<N>: not started
+```
+
+The exit status is 0 when every Issue was merged, skipped or covered, and 1 with
+`pr-loop: Issue #N: <reason>` on stderr at the first stop. `--dry-run` reads nothing from
+GitHub and starts nothing: for each Issue it prints `Issue #<N>: would run <command> in
+window <N>-issue (up to <T> s), then drive its PR to merge`, with more than one Issue
+`before every Issue after the first, the checkout's default branch is fast-forwarded to
+origin's tip`, and then inspects the checkout as above, refusing what a run refuses.
+
+A run given Issues refuses to start, before it reads GitHub or starts an agent, when
+the tip of origin's default branch does not carry the Issue phase: its
+`pr_loop_result.py` and the Issue skill's `SKILL.md` (which says so in the item about
+`--pr-loop-task`) must both say `pr-loop-issue-phase-v1`. A change that adds the Issue
+phase has to be merged before the first real batch of Issues, since the skills run from
+the checkout of origin's default branch.
+
+`--clean` knows the new windows and tasks: a window `<N>-issue` is the runner's like the
+others, and a task directory of an Issue is listed as `Issue #<n> issue`, with the
+outcome of its result, and removed under the same rules.
+
+Limits (kjelly/pilot#487):
+
+- The integration with `--reuse-idle-agents` (#461) is not done: `--issue` together with
+  `--reuse-idle-agents` is an error (status 2). The `<N>-issue` windows are started and
+  closed as described here, and what #461 does with idle agents is not applied to them. A
+  run given PR numbers with `--reuse-idle-agents` that finds a `<N>-issue` pane an Issue
+  run left refuses, saying it is an Issue agent: only draft and ready agents are reused.
+- The agent of an Issue whose PR was handed over is closed once the next agent exists or
+  the run ends, like the agents of a merged PR, also when the run stops on that PR. The
+  agent of a stop on the Issue itself (`BLOCKED`, a timeout, a result that is invalid or
+  not this task's, a PR that is not the Issue's) stays open.
+- Only a branch named `issue/<N>-...` is accepted, and only a merge commit puts a merged
+  PR's HEAD in origin's tip; a PR merged some other way, by hand with a squash say, stops
+  the run before the next Issue, with the reason.
+- The runner checks what GitHub, git and the skill's result say; it does not check that
+  the skill did good work. Everything the PR phases check stays with those phases.
+
 ## `--clean`: list and close what an earlier run left
 
 A run that stops (a blocker, a timeout, a `WAITING` result, Ctrl-C) keeps its
@@ -346,7 +485,7 @@ A pane is listed as the runner's only when ALL of these hold on one row of
 
 1. its session is exactly the one named for the checkout (not one whose name
    starts with it, and not the grouped twin of it that has no windows of its own);
-2. its window is named `<PR>-draft` or `<PR>-ready`;
+2. its window is named `<PR>-draft`, `<PR>-ready` or `<N>-issue`;
 3. it was started in the checkout itself: the real paths are equal (a
    subdirectory, or a sibling whose name starts the same, does not count);
 4. its start command is `exec <absolute path>`, which is how the runner starts
@@ -413,8 +552,9 @@ closed with `--yes`, with that said on its line.
 ### Task directories
 
 Every directory named like a nonce (32 hex digits) under the checkout's task
-directory is listed, oldest first, with its PR and phase, its age (the time of its
-`task.json`) and the result the skill published (`none` when there is none).
+directory is listed, oldest first, with what it names (its PR and phase, or `Issue
+#<n> issue` for a run given Issues), its age (the time of its `task.json`) and the
+result the skill published (`none` when there is none).
 Task directories are evidence of what was dispatched and are kept unless
 `--remove-task-dirs` is given with `--yes`. A directory is then removed only when
 ALL of these hold: the lock is held by this run; after the pane step no live pane
@@ -489,8 +629,8 @@ python3 scripts/pr_loop.py 371 372 --repo kjelly/pilot --reuse-idle-agents
 
 It is off by default, and without it nothing in this section happens: a live
 agent pane in the checkout refuses the run, exactly as above, and no pane is
-adopted. It goes with a run: `--clean --reuse-idle-agents` is an error (status 2),
-and with `--dry-run` it has no effect (a dry run reads no tmux).
+adopted. It goes with a run: `--clean --reuse-idle-agents` is an error (status 2), and so is
+`--issue --reuse-idle-agents` (an Issue run does not reuse agents), and with `--dry-run` it has no effect (a dry run reads no tmux).
 
 ### What is adopted, and on what conditions
 
