@@ -1770,6 +1770,8 @@ candidate**（`883d4304`，tree `49ae74f9`）與 BASE（`07ba8121`，只在 `git
 （`i491-mgr`、`i491-rcv`、`i491-r90`／`r92`／`r95`／`r2608`；Ubuntu 24.04.4、kernel 6.8.0-124、Python 3.12.3）上執行。
 數字取自當時的終端輸出，**不是** pilot 的機器記錄。**這個 candidate 上沒有任何 arm 失敗**；每個 arm 的「判定」都是對照該 arm 的
 oracle（有效狀態、nonce 告警送達、spec verdict、真實 rc 與訊息），不是只看 rc。raw 輸出放在 scratch，已依 AGENTS.md §6 不入庫；本 record 的路徑一律寫成 `<scratch>`。
+「在 `883d4304` 上的後續 target 驗證」小節（T1–T6：enable、legacy 遷移、disable、無保留狀態的對照、重播）是在同一個 candidate、同一組 mgr／rcv 上之後補跑的，
+同樣不在 `topology test` 的 closure 內；mgr 的 rsyslog 是 9.5（archive 已不發布，見下）。
 
 縮寫（4.14.1 → 4.14.9 的版本交易）：
 
@@ -1789,7 +1791,7 @@ oracle（有效狀態、nonce 告警送達、spec verdict、真實 rc 與訊息�
 | P1-A fresh chain | 上方機器記錄：L1 pass；L3 `--check --diff` mgr ok=68 changed=2、rcv ok=146 changed=24；L4 apply mgr ok=170 changed=24、rcv ok=181 changed=26；L5 verify manager 12/0/0、log-server 13/0/0、wazuh-alert-delivery 1/0/0；L6 mgr ok=134 changed=0、rcv ok=151 changed=0；redaction 0 hits | PASS |
 | P1-B 版本交易，rsyslog 8.2312.0-3ubuntu9.5（9.5） | VM 先以 pool 的 `.deb` 裝 9.5（archive 現在只發布 9.6，`apt` 已點名不到 9.5；rsyslog、apparmor 24.04.9、libapparmor1 24.04.9 的 sha256 前 16 碼為 `76c3d5c139b89805`／`59af23f557d66603`／`75b570d7517e24c3`，`dpkg --verify` rc=0）。**BASE** 對同一台跑 UPGRADE：rc=2 10 s（ok=43 changed=1 failed=1 rescued=1），`actual native reader queue engine has not been qualified`（重現 issue 症狀；之後 3 個 container 仍是 4.14.1 且 Up、writer/journal 為空、rsyslog 未動）。**candidate** UPGRADE：rc=0 358 s（ok=45 changed=1）；再跑一次 UPGRADE 作冪等：rc=0 37 s（ok=121 changed=0）；MGR-SPEC 12/0/0、NONCE 1/0/0；writer-inspect `{"journals": [], "writer": null}`、C12 版本 4.14.9、probe 殘留 0。logger：只有 `authenticated indexer API probe rc=7`（health 等待期間 indexer 尚未回應，重試後通過），沒有其他 `Refused`。probe 擷取見下列「probe 擷取」 | PASS |
 | P1-C，rsyslog 9.2（8.2312.0-3ubuntu9.2，golden image 原樣） | candidate UPGRADE rc=0 387 s（ok=45 changed=1）；再跑一次 rc=0 34 s（ok=121 changed=0）；MGR-SPEC 12/0/0、NONCE 1/0/0；logger 同上（只有 `rc=7` 重試）；probe 擷取見下 | PASS |
-| P1-D legacy migration | 用 BASE tree 在乾淨 VM 部署（rc=0 259 s：mgr ok=171 changed=24、rcv ok=198 changed=26；NONCE 1/0/0）；同一批 VM 再以 candidate 部署：第 1 次 rc=0 81 s，mgr ok=134 changed=1、rcv ok=151 changed=0；第 2 次 rc=0 74 s，兩台 changed=0；NONCE 1/0/0、MGR-SPEC 12/0/0 | PASS |
+| P1-D BASE → candidate（host reader 路徑上的升級；**不是** legacy 遷移，真正的 legacy 遷移見下方 T2） | 用 BASE tree 在乾淨 VM 部署（rc=0 259 s：mgr ok=171 changed=24、rcv ok=198 changed=26；NONCE 1/0/0）；同一批 VM 再以 candidate 部署：第 1 次 rc=0 81 s，mgr ok=134 changed=1、rcv ok=151 changed=0；第 2 次 rc=0 74 s，兩台 changed=0；NONCE 1/0/0、MGR-SPEC 12/0/0。BASE 本身已經是 host reader（沒有 UDP `<syslog_output>` block），所以這一列只證明兩個版本的 host reader 之間的升級 | PASS（只涵蓋它所述的範圍） |
 | K 舊 v1 journal 復原 | BASE tree 的 UPGRADE 在 stack 已停止時被 SIGKILL（子程序 rc=137，ansible rc=2 270 s；BASE 自己收尾時 `unfinished component journal prevents writer release`），留下 v1 journal：writer-inspect `{"journals": [{"component": "central", "owner": "<owner>", "phase": "stopping"}], "writer": {"component": "central", "mode": "apply", "owner": "<owner>"}}`、3 個 container Exited、rsyslog active；journal 的 `reader.mode=enabled`、`reader.phase=producer-stop-intent`、engine 沒有 `schema` 欄位，`reader.checker_sha256` 的前 12 碼 `b6930f26a275` 等於主機上 heartbeat helper 的前 12 碼。candidate：(a) 一般 UPGRADE rc=2 2 s，`another Wazuh writer owns this host; inspect and explicitly resume if interrupted`（設計上的拒絕，不是缺陷）；(b) RECOVER rc=0 40 s（ok=32 changed=2）：3 個 container 回到 4.14.1 且 Up、writer-inspect `{"journals": [], "writer": null}`、C12 版本 4.14.1、MGR-SPEC 12/0/0、NONCE 1/0/0。前一個 candidate `9886b757` 在這個情境被 `reader inspection helper differs from tracked source` 拒絕（heartbeat helper 的位元組與 BASE 不同）；`883d4304` 把該 helper 還原成 BASE 的位元組，並以 `TestRegression_WazuhJournalPinnedHelpersKeepTheirBytes` 鎖住（class kjelly/pilot#502） | PASS（先前的 FAIL 已被 `883d4304` 修正） |
 | 乾淨取樣（clean2，無注入、有 logger） | 從 9.2、4.14.1 的乾淨 VM 跑 UPGRADE：rc=0 349 s（ok=45 changed=1）；MGR-SPEC 12/0/0、NONCE 1/0/0；writer-inspect 為空、C12 版本 4.14.9、probe 殘留 0；logger 只有 `authenticated indexer API probe rc=7` | PASS |
 | F probe 被 SIGKILL（完整鏈，mgr） | UPGRADE 的 coordinator 在 probe 存在時被 SIGKILL（子程序 rc=137，ansible rc=2 11 s）：殘留 `pilot-wazuh-probe-<id>-1.service`（loaded active running，1 個 probe rsyslogd）；production rsyslog 的 MainPID 不變、3 個 container 不受影響、writer-inspect 為空。下一次 UPGRADE 在 unit 還活著時：rc=2 10 s，`unknown additional native reader invocation`（fail closed）。unit 到期（`RuntimeMaxSec=300`）後再跑 UPGRADE：rc=0 333 s（ok=45 changed=1），MGR-SPEC 12/0/0、NONCE 1/0/0、殘留目錄與 unit 皆為 0。runbook 4.1 現在寫明這最多 300 秒的拒絕期 | PASS（無損、fail closed、自行恢復） |
@@ -1797,14 +1799,17 @@ oracle（有效狀態、nonce 告警送達、spec verdict、真實 rc 與訊息�
 | J2'（hold 擋住交易中的 SRU，mgr，9.2） | 先在 mgr 逐字執行 runbook 4.3 的前區塊（rc=0；記錄 `unit unattended-upgrades.service`；hold 三個套件）。UPGRADE 進行中，watcher 在 stack 停止時把 coordinator SIGSTOP，嘗試 `apt-get install -y rsyslog=8.2312.0-3ubuntu9.6`：`E: Held packages were changed and -y was used without --allow-change-held-packages`，rsyslog 維持 9.2（`hi`）、當時 MainPID 不變；SIGCONT 後 UPGRADE rc=0 364 s（ok=45 changed=1）；之後 writer-inspect `{"journals": [], "writer": null}`、C12 版本 4.14.9、三個套件仍是 `hi`、MGR-SPEC 12/0/0、NONCE 1/0/0（交易本身會重新啟動 production rsyslog，所以結束後 MainPID 與交易前不同）。再逐字執行後區塊：rc=0，`released; /root/pilot-wazuh-hold-record removed`，hold 數 0、套件回到 `ii`、`unattended-upgrades.service` 重新 enabled、記錄檔已移除 | PASS |
 | L runbook 4.3 hold 序列（在 r90，逐字執行 candidate 的兩個區塊，每個子情境之前都還原到 `pristine-3ubuntu9`） | 見下一個表 | PASS（全部子情境符合 runbook 的敘述） |
 
-**probe 擷取（P1-B 9.5 與 P1-C 9.2 各一次，同一條 UPGRADE 內，`<scratch>` 下的 `watch.jsonl`／`sniff.json`）。** 兩個 probe unit（`pilot-wazuh-probe-<id>-1.service`、`-2.service`，各被觀察到一次）；
+**probe 擷取（P1-B 9.5 與 P1-C 9.2 各一次，同一條 UPGRADE 內；用 operator 的臨時觀察程式：每秒輪詢 probe unit 與其程序狀態，並以 loopback 抓封包統計；`883d4304` 之後的 T3、T4a、T5(a) 又各擷取一次，觀察相同）。** 兩個 probe unit（`pilot-wazuh-probe-<id>-1.service`、`-2.service`，各被觀察到一次）；
 unit 內 rsyslogd 的 `Uid`／`Gid` 皆為 102（`syslog`），AppArmor 模式 `rsyslogd (enforce)`。檔案屬性：`/var/spool/rsyslog` `syslog:adm 700`、
 `/etc/rsyslog.d` `root:root 755`；probe 目錄 `/var/spool/rsyslog/pilot-wazuh-probe-<id>` `syslog:syslog 700`，其下 `src`、`src/alerts` 為 `root:root 755`、
 `src/alerts/alerts.json` 為 `root:root 644`，`state` 為 `syslog:syslog 700`、state 檔為 `syslog:syslog 600`；設定目錄 `/etc/rsyslog.d/pilot-wazuh-probe-<id>` `root:root 755`、`probe.conf` `root:root 644`。
 loopback sniffer：只有一個埠有被接受的連線，**1 條連線、3798 bytes payload**（9.2、9.5 相同；上限為 4 條連線／102912 bytes）。結束後兩個根目錄
 （`/var/spool/rsyslog`、`/etc/rsyslog.d`）與 transient unit 的殘留皆為 0，production rsyslog 與 `syslog.socket` 為 `active`，`rsyslogd -N1` 通過。
-AppArmor `DENIED`（kernel log 的總數，擷取前→後）：9.2 為 3→12、9.5 為 6→15，各新增 9 行，皆為 `profile="rsyslogd"`、`comm="in:imfile"`、open `/`、`/var/`、`/var/spool/`、
-`requested_mask="r"`。**歸屬只做了一部分**：擷取只印出前 5 行，其中兩組（各 3 行）與兩個 probe unit 的觀察時間相差不到 0.2 s，pid 不同；第三組 3 行沒有逐行檢視，不能斷言是 probe 還是 production reader 重新啟動。
+AppArmor `DENIED`（kernel log 的總數，擷取前→後）：9.2 為 3→12、9.5 為 6→15，各新增 9 行；T3、T4a 為 3→9（各新增 6 行）、T5(a) 為 30→39（新增 9 行），沒有 probe 的 T4b 為 3→3。
+P1-B／P1-C 當時只印出前 5 行，第三組 3 行沒有逐行檢視；**歸屬後來在 `883d4304` 上補做**（T2、T6 讀完整的 kernel log，逐行看 `name=` 與 `pid=`）：
+每個 probe unit 的 rsyslogd 各 3 行（pid 與 unit 一一對應；`profile="rsyslogd"`、`comm="in:imfile"`、open `/`、`/var/`、`/var/spool/`、`requested_mask="r"`）；
+production reader 的 rsyslogd 每次（重）啟動 3 行（pid 等於當時 production rsyslog 的 MainPID；`profile="rsyslogd"`、`comm="in:imfile"`、open `/`、`/var/`、`/var/lib/`）。
+所以每個 probe 的 +3×2 之外，9 行裡多出來的那一組 3 行是 production reader 的重新啟動；P1-B、P1-C、T5(a) 的 +9 是由這個機制推得（那幾次沒有逐行核對），T3、T4a 的 +6 恰為兩個 probe。
 
 **L 的子情境（r90；`unattended-upgrades.service` enabled，golden image 的兩個 apt-daily 計時器本來就是 disabled、無 hold；前區塊的 sha256 前 16 碼 `3d3cd8b54825fdb1`，後區塊 `496a7a08c126fdd3`，與 candidate 的 runbook 逐字相同）：**
 
@@ -1821,6 +1826,50 @@ AppArmor `DENIED`（kernel log 的總數，擷取前→後）：9.2 為 3→12�
 | (6c) 後區塊，正常路徑 | 見 L1b（無原有 hold）、L4（`dash` 保留）、L8：L8 先 `systemctl enable --now apt-daily.timer`，前區塊記錄 `unit unattended-upgrades.service` 與 `unit apt-daily.timer`，後區塊 rc=0 後兩者重新 enabled、`apt-daily-upgrade.timer` 仍 disabled、無 hold、無記錄檔 | PASS |
 | (7) 真實 `writer-inspect` | 交易完成後（P1-B／P1-C／clean2／K 的 RECOVER 之後／J2'）：`{"journals": [], "writer": null}`。殘留 journal（K：BASE 的 UPGRADE 被 SIGKILL、RECOVER 之前）：`{"journals": [{"component": "central", "owner": "<owner>", "phase": "stopping"}], "writer": {"component": "central", "mode": "apply", "owner": "<owner>"}}`。F（coordinator 在 probe 階段被殺、journal 尚未建立）：`{"journals": [], "writer": null}` | PASS |
 | 還原 | L 結束後 r90 還原到 `pristine-3ubuntu9`：hold 0、`unattended-upgrades.service` enabled、兩個 apt-daily 計時器 disabled、套件 `ii`、無記錄檔；mgr 上的 J2' 已執行後區塊 | PASS |
+
+### 在 candidate `883d4304`（tree `49ae74f9`）上的後續 target 驗證：enable、legacy 遷移、disable、重播（T1–T6）
+
+對應 Issue 的驗收：enable、disable、版本升級、rollback／replay，以及一次真實的 legacy 遷移並通過 wazuh-alert-delivery 的跨主機 nonce row。全部在同一組 mgr／rcv 上、同一份凍結 candidate 的 `git archive` 複本
+（tree `49ae74f9`，已核對）；每個 arm 之前 mgr 都已安裝 exception logger，mgr 的 rsyslog 是 8.2312.0-3ubuntu9.5（pool 的 `.deb`，套件與 sha256 前綴同 P1-B）。
+
+**拓樸。** scratch 的拓樸檔是 `docs/topologies/wazuh-alert-delivery-topology.yaml` 的複本；兩者 `diff` 只有第一行註解與兩個 node 名稱（含 `wire` 欄位裡引用它們的字串）不同，其餘欄位逐行相同：
+mgr＝`ubuntu-24.04`、4 vCPU、9216 MiB、60 GiB、groups `docker`、`wazuh-manager`；rcv＝`ubuntu-24.04`、2 vCPU、2304 MiB、24 GiB、groups `log-server`、`audit-log-forwarding`；兩台 `ssh_user: root`。
+
+縮寫（本小節）：
+
+- CHAIN = `ansible-playbook -i <rendered inventory> playbooks/test/wazuh-alert-delivery.yml -e stage=sandbox`（docker → log-server → wazuh-manager → challenge fixture；與 P1-A 同一個 playbook，但由 operator 直接執行，不是 `topology test`）
+- APPLY = `ansible-playbook -i <inventory> playbooks/apply/wazuh-manager-apply.yml -e stage=sandbox`；版本交易之後的 APPLY 要另帶 `-e wazuh_version=4.14.9`（見「Not covered / limits」的 harness 事件）
+- NOLOG inventory = 只有 mgr、沒有 `log-server` 群組的 inventory（forwarding 目的地自動推導為空，即停用；playbook 說明的停用方式）
+- BLOCK = 在 rcv 以 nft 讓 forward 埠 `reject with tcp reset`（只改 rcv、用自己的 table，結束後刪除；不改 mgr 或產品）
+- INJECT = `pilot-wazuh-delivery inject <nonce>` 在 mgr 的 alerts.json 產生一則真實告警（沒有 receiver 的挑戰），再於 rcv 的落地檔數含該 nonce 的記錄；mgr 端 alerts.json 的來源記錄恆為 1 筆
+- 「保留的資料」只記存在與否、owner、mode、大小，不讀內容
+
+| Arm | 做法與結果（真實輸出） | 判定 |
+|---|---|---|
+| T1 ENABLE，rsyslog 9.5 | 乾淨 VM（`clean` 快照）→ 手裝 9.5 的三個 `.deb` → 安裝 logger → CHAIN：rc=0 228 s（mgr ok=171 changed=25、rcv ok=198 changed=26）；再跑一次 CHAIN：rc=0 79 s（兩台 changed=0）。MGR-SPEC 12/0/0；NONCE 1/0/0；writer-inspect `{"journals": [], "writer": null}`。有效狀態：rsyslog 仍是 9.5、production rsyslogd 已映射 `imfile.so`、reader 設定檔與 spool 存在；cursor 檔 `syslog:syslog` 600、157 bytes、沒有 queue 檔（沒有未送達的告警）。enable 是一般 apply，不經版本交易的資格化 | PASS |
+| T2 LEGACY 遷移（F2） | **方法：真的由 legacy playbook 寫入 legacy block，不是手動植入。** 用 `1500721c`（把 UDP `<syslog_output>` 改成 host rsyslog 的 #211 變更）的父 commit `613c3616` 的 `git archive` 複本，經 scratch wrapper（依序 import 當時的 docker、log-server、wazuh-manager 三支 apply；wrapper 不入庫）在乾淨 VM 部署：rc=0 153 s（mgr ok=57 changed=11、rcv ok=78 changed=8）。**前**：host 的 manager 設定與 manager container 內 live `ossec.conf` 的 `wazuh-manager-apply.yml siem forward` marker 行各 2 條（BEGIN／END，即 1 個 block）、live `<syslog_output>` block 1 個、`wazuh-csyslogd` 在跑；reader 不存在（沒有 `31-pilot-wazuh.conf`、沒有 reader 設定目錄與 spool、`imfile.so` 未映射、transaction coordinator 未安裝）。再對同一批 VM 跑 candidate CHAIN：rc=0 117 s（mgr ok=145 changed=17、rcv ok=199 changed=22）。**後**：marker 行 host 0、live 0；live `<syslog_output>` 0；`wazuh-csyslogd` not running；reader 設定檔存在、`imfile.so` 已映射、cursor 檔 `syslog:syslog` 600 157 bytes。再跑一次 CHAIN：rc=0 74 s（兩台 changed=0）。**NONCE 1/0/0**（跨主機 nonce row）；MGR-SPEC 12/0/0；writer-inspect 空；C12 版本 4.14.1；logger 只有 stdlib 內部的 `KeyError`，沒有 `Refused` | PASS |
+| T3 DISABLE（F1），保留 cursor | 自 T1 的狀態（enabled、NONCE 已證明告警在流動；停用當下沒有排隊中的告警，所以 queue 為空，排隊中的情況見 T6）。APPLY（NOLOG）：rc=0 25 s（ok=67 changed=3）：reader 設定檔移除、production rsyslog 重新啟動且不再映射 `imfile.so`、**cursor 保留**（`state/` 與 cursor 檔 `syslog:syslog` 700／600、157 bytes，檔名與停用前相同）；再跑一次 APPLY：rc=0 27 s、changed=0。MGR-SPEC **11/1**，唯一失敗是 C11（`pilot-wazuh-delivery local` 回 `forwarding is disabled`；spec 對沒有 forwarding 的 manager，C10／C11 不適用，驗收範圍是 C1–C9、C12，所以這是預期結果）。**版本交易（UPGRADE，NOLOG）：** rc=0 384 s（ok=32 changed=1）；admission 把「已停用且保留 cursor」的 reader 納入資格化並**啟動 probe**：兩個 probe unit、loopback 1 條連線 3798 bytes、AppArmor `DENIED` 3→9、殘留 0；之後 writer-inspect `{"journals": [], "writer": null}`、C12 版本 4.14.9、reader 仍停用（未映射 `imfile.so`）、cursor 檔不變；MGR-SPEC 仍是 11/1（只有 C11）。**再啟用**（APPLY，含 log-server 的 inventory）：rc=0 36 s（ok=122 changed=3）；NONCE **1/0/0**；再跑一次 APPLY：rc=0 32 s、changed=0；MGR-SPEC **12/0/0** | PASS |
+| T4a 停用、只剩空的 `state/` | 自 T3 停用後、版本交易前的快照；刪掉 cursor 檔，留下空的 `state/`；UPGRADE（NOLOG）：rc=0 370 s（ok=32 changed=1）；**probe 仍啟動**（兩個 probe unit、1 條連線 3798 bytes、`DENIED` 3→9）。資格化的條件是 spool 裡有 `state/` 目錄，不是 cursor 檔存在（見「發現」4） | PASS（行為與程式一致；語意見發現 4） |
+| T4b 停用、沒有保留資料（負向對照） | 同一個快照；連 `state/` 也刪掉（spool 只剩空的 reader 目錄）；UPGRADE（NOLOG）：rc=0 396 s（ok=32 changed=1）；**沒有 probe**：沒有 probe unit、loopback 沒有任何連線、`DENIED` 3→3、殘留 0；production rsyslog 沒被動、`rsyslogd -N1` 通過；writer-inspect 空、C12 版本 4.14.9；MGR-SPEC 11/1（C11）。與 T3 對照：資格化只在有保留資料時才啟動 probe | PASS |
+| T5 重播（F3），receiver 不可達期間的告警 | 見下方「T5 的 oracle」：(b) reader 停止／啟動：保留 queue → count 2、刪掉 queue 檔的負向對照 → count 0；(a) 版本交易（UPGRADE，receiver 整段不可達，9.5）：rc=0 336 s（ok=45 changed=1）、probe 有跑，restore 後 count 1；NONCE 1/0/0、MGR-SPEC 12/0/0 | PASS（有限制，見下與「Not covered / limits」） |
+| T6 DISABLE 時有排隊中的告警，再經版本交易後再啟用 | 自 T2 結束的狀態（enabled、4.14.1）。BLOCK → 重啟 rsyslog（新實例，沒有既有連線）→ INJECT 目標 nonce：rcv 計數 0、20 s 內有 18 行 `cannot connect` 重試。**停用**（APPLY，NOLOG；receiver 仍被 BLOCK）：rc=0 20 s（ok=67 changed=3）；停用後保留：`state/` 與 cursor 檔（`syslog:syslog` 700／600、157 bytes）、**queue 檔** `wazuh_alerts.00000001`（1558 bytes）與 `wazuh_alerts.qi`（565 bytes，`syslog:syslog` 600）；再跑一次 APPLY：rc=0 17 s、changed=0，保留的檔案相同；restore receiver 後 30 s 計數仍是 0（停用的 reader 不送）。**版本交易**（UPGRADE，NOLOG，receiver 已恢復但 reader 停用）：rc=0 303 s（ok=32 changed=1）；admission 因保留 cursor 與 queue 而啟動 probe（兩個 probe unit、1 條連線 3798 bytes、`DENIED` 6→12 即 +6、殘留 0）；之後 writer-inspect 空、C12 版本 4.14.9、reader 仍停用、queue 與 cursor 檔的名稱／owner／mode／大小與交易前相同、rcv 計數 0。**再啟用**（APPLY，含 log-server 的 inventory，帶 `-e wazuh_version=4.14.9`）：rc=0 35 s（ok=122 changed=3）；reader 恢復映射 `imfile.so`；**保留的告警在 10 s 內送達：rcv 計數 0 → 1，之後 60 s 維持 1**；再跑一次 APPLY：rc=0 32 s、changed=0；NONCE 1/0/0；MGR-SPEC 12/0/0；writer-inspect 空。logger 的 `Refused` 只有 `rc=7` 重試與下面 harness 事件的那一次拒絕 | PASS |
+
+**T5 的 oracle。** 判斷用 rcv 落地檔中含目標 nonce 的記錄數；每個結果都先確認 mgr 的 alerts.json 只有 1 筆來源記錄、receiver 不可達期間 rcv 計數為 0（告警在 sender 排隊、沒有送達）。
+**起點必須是新的 reader 實例**：BLOCK 之後才重啟 rsyslog，沒有既有的 TCP 連線。第一次嘗試是在 BLOCK 之前已建立連線的 reader 上做，BLOCK 後的第一則告警沒有排進 queue、也沒有送達
+（count 0，reader 停止時沒有 queue 檔），這無法區分「重播失敗」與「根本沒排進 queue」，所以那一次**作廢**（見限制）。
+停止 reader 時要同時停 `syslog.socket` 與 `rsyslog.service`，否則 socket 會把 rsyslog 重新啟動。
+
+| 情境（都是新實例、BLOCK、INJECT 一則目標 nonce） | 停止時的 spool | restore 後 rcv 計數 |
+|---|---|---|
+| 對照：沒有 stop/start | —（queue 在記憶體） | 2（10 s 內，之後 70 s 不變） |
+| (b) keep：停止、不動 queue 檔、啟動（receiver 仍不可達）、restore | `wazuh_alerts.00000001` 1558 bytes、`wazuh_alerts.qi` 565 bytes（`syslog:syslog` 600）、cursor 157 bytes | 2（10 s 內，之後 70 s 不變）；啟動後、restore 前為 0 |
+| (b) drop（負向對照）：停止、**刪掉 queue 檔**、啟動、restore | 同上（刪除前確認 2 個檔案存在；刪除後 0 個） | **0**（70 s 內都是 0） |
+| (a) 版本交易：UPGRADE 整段 receiver 不可達 | 交易結束時 reader 已恢復，spool 有 `wazuh_alerts.00000001` 3028 bytes 與 `.qi` 565 bytes；日誌有 60 行 `cannot connect` 重試；交易結束時 rcv 計數 0 | 1（10 s 內，之後 60 s 不變） |
+| T6：停用 → 版本交易 → 再啟用 | 見 T6 | 1（10 s 內，之後 60 s 不變） |
+
+這組結果證明：(1) 排隊中的告警在 reader 停止／啟動、版本交易、停用再啟用之後都會被送達；(2) queue 檔是承載這個保證的東西：刪掉它，告警就收不到，oracle 看得到遺失。
+**不證明 exactly-once。** 新實例的對照與 (b) keep 都是 2，(a) 與 T6 都是 1，這個差異沒有查明；重複與 spec 寫的「TCP 沒有接收端落盤確認且 reconnect 可能重複最後一筆」、reader 設定的 `ResendLastMSGOnReconnect="on"` 一致，
+但沒有做關閉該選項的對照，所以是推論。
 
 ### 在前一個 candidate `9886b757`（tree `667a5507`）上執行、**沒有**在 `883d4304` 重跑的 arm
 
@@ -1856,27 +1905,37 @@ G、H 是直接驅動 `RsyslogProbe`，與 `883d4304` 的差異只有 `wazuh-tra
 - **F** 的行為沒有改，runbook 4.1 現在寫明「最多 300 秒的拒絕期」（見上表 F）。
 - 前一份 record 的「本 candidate 沒有為它們改任何程式」不再適用：`883d4304` 修了 K（還原 helper 位元組與新增鎖），其餘項目是 runbook 敘述或另案追蹤。
 
-### 發現（需要 Root／維護者決策的項目）
+### 發現與處理
 
-1. **沒有 blocker：** `883d4304` 上沒有 arm 失敗；logger 涵蓋的 UPGRADE／RECOVER 中，`Refused` 只有預期的（`rc=7` 重試、K 的 BASE 收尾、E 的注入鏈）。
-2. **runbook 4.3 前區塊的 `fuser` 檢查比實際的 dpkg 鎖更保守**（L5b）：只要有程序把 `/var/lib/dpkg/lock-frontend` 開著（沒有 flock），`fuser` 就回報 0、前區塊拒絕。方向是安全的（寧可拒絕），
-   但操作者可能被不持鎖的程序擋住；是否要在 runbook 註明或改用 `flock -n`，需要決策（本次沒有改 runbook）。
-3. **AppArmor `DENIED` 的歸屬只做了一部分**（見上；runbook 4.1 已寫「每次 probe 啟動有 3 行」，與這次的觀察相符，但第三組 3 行沒有歸屬）。
-4. **K 的復原需要明確的 resume 旗標**（`wazuh_recover=true`、`wazuh_writer_resume_owner`、`wazuh_confirm_previous_operation_stopped=true`）；一般 UPGRADE 會以 `another Wazuh writer owns this host; inspect and explicitly resume if interrupted` 拒絕。這是設計，列出來是因為 spec／runbook 的使用者需要知道。
-5. **rsyslog 9.5 已經不在 Ubuntu archive**（現行為 9.6）：任何要重跑 P1-B 的人必須用 pool 的 `.deb`（見上表的 sha256 前綴），或改用別的 SRU 版本；runbook／spec 若有寫死 9.5 要留意。
-6. **harness 事件（不是產品問題）：** K 的第一次 BASE UPGRADE 嘗試卡住約 10 分鐘，原因是 VM 還原之前建立的 ssh ControlMaster 仍在，ansible 卡在失效連線上；已殺掉並清除 ControlMaster、還原後整個 K 重跑，被丟棄的那一次沒有納入任何結果。
+前一份 record 的發現 3（AppArmor 歸屬）與發現 4（K 需要明確的 resume 旗標）已過時：歸屬已在 `883d4304` 上補做（見上方「probe 擷取」），runbook（`a41d4506`）也已寫明三個 recovery 旗標與一般 UPGRADE 在 journal 殘留時的拒絕訊息，不再列為待決。發現 5（9.5 不在 archive）與 6（harness 事件）不是產品決策項目，移到「Not covered / limits」。下列是這一輪的發現與處理結果：
+
+1. **沒有 blocker：** `883d4304` 上沒有 arm 失敗（含 T1–T6）；logger 涵蓋的 UPGRADE／RECOVER／CHAIN 中，`Refused` 只有預期的（`rc=7` 重試、K 的 BASE 收尾、E 的注入鏈），T2 的 logger 只有 `KeyError`。
+2. **runbook 4.3 前區塊的 dpkg 鎖檢查用 `fuser`，是否改用 `flock -n` 需要決策**（L5b）：只要有程序把 `/var/lib/dpkg/lock-frontend` 開著（沒有 flock），`fuser` 就回報 0、前區塊拒絕；`flock -n` 對同一情況回 0（沒有持鎖）。runbook 已寫明目前是保守的方向（`a41d4506`），所以剩下的只是取捨：維持保守（可能被不持鎖的程序擋住），或改成只在真的持鎖時拒絕。**決定：維持 `fuser`**（寧可拒絕；被擋住時操作者等那個程序結束再重試），runbook 不改。
+3. **runbook 4.1 的 AppArmor `DENIED` 說明少了一組：** 它寫的是每次 probe 啟動約 3 行（open `/`、`/var/`、`/var/spool/`）；實測 production reader 的 rsyslogd 每次（重）啟動另有 3 行，open `/`、`/var/`、`/var/lib/`（T2、T6 逐行讀 kernel log，pid 等於 production rsyslog 的 MainPID）。不影響結果（兩者都是 `requested_mask="r"` 的被拒絕讀取，服務與 probe 都照常完成），但文字與觀察不完全一致。**已處理：** runbook 4.1 改寫成兩組各自的路徑，並寫明 reader 啟用時一次版本交易約 +9 行、停用時 +6 行（與 T3、T4a、T6 相符）。
+4. **空的 `state/` 目錄也算「保留 cursor」**（T4a／T4b）：停用 reader 的資格化以 spool 裡有沒有 `state/` 目錄為準（`cursor_present`），不看 cursor 檔或 queue 檔是否存在；spec 寫的是「已停用且有保留的 cursor 或 queue」。空 `state/`（沒有任何 cursor 檔）仍啟動 probe（T4a），只有 `state/` 也不存在才不啟動（T4b）。方向是保守的（多跑一次 probe，不是漏掉資格化）。**決定：維持程式行為**（改程式或 spec 會形成新的 candidate，而這個方向不會漏掉資格化）；runbook 4.2 寫明「保留 cursor」以 `state/` 目錄是否存在判斷，spec 的「保留的 cursor 或 queue」不改。
 
 ## Not covered / limits (fill in)
 
-- **機器記錄只涵蓋 P1-A。** P1-B、P1-C、P1-D、K、F、E、clean2、J2'、L 都是鏈之外的臨時腳本（不在 `topology test` 的 closure 內），沒有 pilot 產生的
+- **機器記錄只涵蓋 P1-A。** P1-B、P1-C、P1-D、K、F、E、clean2、J2'、L，以及 T1–T6 都是鏈之外的臨時腳本（不在 `topology test` 的 closure 內），沒有 pilot 產生的
   recap／hash 記錄；上表數字是當時終端輸出的轉錄。reviewer 不能用 record 的 `closure.files[]` 證明這些 arm 跑的是同一份檔案；它們使用的是凍結 candidate 的
-  `git archive` 複本（tree `49ae74f9`，已核對）與 BASE（`07ba8121`）的 `git archive` 複本，工作樹本身沒有被改動。
+  `git archive` 複本（tree `49ae74f9`，已核對）與 BASE（`07ba8121`）的 `git archive` 複本，T2 另用 `613c3616` 的 `git archive` 複本（該檔 `wazuh-manager-apply.yml` 的 sha256 前 16 碼 `c30329e3655c8e02`，與 `git show` 相同），工作樹本身沒有被改動。
 - **G、H、I、J1 沒有在 `883d4304` 重跑**，結果屬於 `9886b757`（見上方獨立小節與完整檔案差異）。G、H、I 的 probe 層級行為在這兩個 candidate 之間只差註解行，
   但這是推論；I(b) 的竄改還原方式有污染問題，改用快照還原後沒有在 `883d4304` 重做；J1 是未修的已知問題（#493）。
 - **前一個 candidate 的失敗狀態快照已不存在。** `9886b757` 時 mgr 的 f-after2 失敗狀態曾以 VM 快照保留，之後為了在 `883d4304` 重建 mgr／rcv 已回收；該失敗的原因已歸因於 I 的污染（#503），
-  P1-B 第 1 次嘗試（#504）的內層原因從未取得，現在也無從取得。
-- **P1-B 第 1 次嘗試（#504）在 `883d4304` 沒有重現，但這不證明它已修正**；樣本是 5 次 rc=0 的 UPGRADE。
+  P1-B 第 1 次嘗試（#504）的內層原因從未取得，現在也無從取得。**f-after2 的歸因是由機制推得**：I(b) 就地改寫 mapped 的 `imfile.so` → production rsyslog SEGV → `Reader.pause` 拒絕，
+  這條因果鏈依 `9886b757` 當時的觀察與程式路徑；`883d4304` 上沒有重新注入 SEGV（也不就地改寫任何 `.so`），所以沒有在這個 candidate 上量測。
+- **P1-B 第 1 次嘗試（#504）在 `883d4304` 沒有重現，但這不證明它已修正**；樣本是 5 次 rc=0 的 UPGRADE（`883d4304` 之後 T3、T4a、T4b、T5(a)、T6 又各有一次 rc=0 的 UPGRADE，同樣不證明）。
+- **重播 oracle（T5、T6）的限制。** (1) 只用 TCP（預設傳輸）；RELP（有接收端確認）沒有在 target 上跑。(2) oracle 是 rcv 落地檔中含目標 nonce 的記錄數：它證明「receiver 不可達期間排進 queue 的告警，在
+  reader 停止／啟動、版本交易或停用再啟用之後仍被送達」，並以「刪掉 queue 檔就收不到」的負向對照證明它看得到遺失；**不證明 exactly-once**：新實例的對照（沒有 stop/start）與 stop/start 都得到 count 2（一筆重複），
+  版本交易內的 T5(a) 得到 1（原因沒有查）。重複與 spec 寫的「TCP reconnect 可能重複最後一筆」、reader 設定的 `ResendLastMSGOnReconnect="on"` 一致；沒有做關閉該選項的對照，這是推論。
+  (3) 從**已建立的 TCP 連線**開始、receiver 被 BLOCK 之後的第一則告警會遺失（第一次嘗試：count 0、reader 停止時沒有 queue 檔），這屬於 TCP 沒有接收端確認的範圍（spec 已寫明），不是 candidate 的行為；
+  該次嘗試作廢，改用「BLOCK 之後才重啟 rsyslog 的新實例」。(4) 只有單一告警、單一次 receiver 中斷；沒有量測順序、queue 滿、長時間中斷、SIGKILL rsyslog。
+  (5) **沒有 sound oracle 的部分：** E（rollback）期間排隊的告警在復原後是否被重送——T5(a) 是交易**成功**的路徑，E 仍只有新的 nonce 告警送達。
 - **E（rollback）只以新的 nonce 告警送達判斷服務可用**，沒有保留 queue 的重播 oracle（沒有證明被 rollback 的交易期間排隊的告警在復原後被重送）。
+- **disable 的涵蓋。** T3 保留的只有 cursor（停用時 queue 為空）、T6 同時保留 cursor 與 queue；queue 單獨存在（沒有 `state/`）沒有在 target 上跑（程式的判斷是 `cursor_present` 或 `queue_present`）。
+  T3、T6 的停用都以「沒有 `log-server` 群組的 inventory」驅動（playbook 說明的停用方式，forwarding 目的地推導為空）；明確傳空的 `siem_forward_host` 沒有另外跑。
+- **legacy 遷移（T2）只有一種 legacy 狀態：** `613c3616` 寫入的一個 `<syslog_output>` block、rsyslog 9.5、Wazuh 4.14.1、mgr 上原本沒有任何 pilot 的 rsyslog 設定；沒有測 rsyslog 已有其他 forwarding 設定的主機，也沒有測 legacy block 被操作者手改的變體。
+  部署 legacy tree 用的 wrapper 是 scratch 檔（不入庫），內容只是把當時的 `docker-apply.yml`、`log-server-apply.yml`、`wazuh-manager-apply.yml` 依序 import。
 - **沒有自然發生的 SRU。** J2'、J1 都是 watcher 在交易途中強制安裝；rsyslog 9.6 只做過靜態檢查與（在 `9886b757` 上）直接 probe，沒有以 9.6 做完整版本交易
   （完整交易是 9.5 與 9.2）。
 - **8.2610 只在 `9886b757` 的 r2608 上做 probe 層級的拒絕**，沒有完整鏈；也沒有嘗試資格化新系列（runbook 4.4 的流程未執行）。
@@ -1885,6 +1944,14 @@ G、H 是直接驅動 `RsyslogProbe`，與 `883d4304` 的差異只有 `wazuh-tra
   `apt-daily-upgrade.timer` 沒有在 enabled 的情況下測過。dpkg lock 只測了 flock 與「開著檔案」兩種持有者，沒有測真實的 `apt-get`／`unattended-upgrade` 持鎖；
   `apt-daily.service` active 只測了剛啟動的 `activating`。EL／其他發行版沒有跑。
 - **只有一個 golden image、一台 mgr＋一台 rcv；** 沒有 EL 主機、沒有多 replica、沒有 production 資料量；Docker 映像為 4.14.1 → 4.14.9；
-  P1-B 的 9.5 與 AppArmor 24.04.9 是從 pool 手動安裝，不是自然升級到的狀態。
-- **AppArmor `DENIED` 歸屬不完整**（見上）；沒有評估是否需要放行（runbook 已寫明它們不影響結果）。
-- **raw 輸出與 VM：** raw 輸出放在 scratch，未入庫。i491-mgr／i491-rcv 保留 `clean`、`cand-deployed` 兩個快照（`base-deployed`、`cand-9.5` 已刪除）；i491-r90／r92／r95／r2608 的快照未動（r90 目前還原在 `pristine-3ubuntu9`）。
+  T1–T6 的 mgr 是 rsyslog 9.5（9.2 只有 P1-C 與 clean2）。9.5 與 AppArmor 24.04.9 是從 pool 的 `.deb` 手動安裝，不是自然升級到的狀態；archive 現在只發布 9.6，
+  任何要重跑 9.5 的人必須用 pool 的 `.deb`（見 P1-B 的 sha256 前綴）。spec／runbook 沒有寫死 9.5。
+- **AppArmor `DENIED` 歸屬已補做（見「probe 擷取」）**，但 P1-B、P1-C、T5(a) 的 +9 行是由機制推得、沒有逐行核對；沒有評估是否需要放行（runbook 已寫明它們不影響結果）。
+- **harness 事件（不是產品問題）。** K 的第一次 BASE UPGRADE 嘗試卡住約 10 分鐘，原因是 VM 還原之前建立的 ssh ControlMaster 仍在，ansible 卡在失效連線上；已殺掉並清除 ControlMaster、還原後整個 K 重跑，被丟棄的那一次沒有納入任何結果。
+  T5(a)、T6 各有一次 operator 腳本的參數錯誤（rc=2、rc=1，各在 1 s 內結束，沒有改變 mgr／rcv 的任何狀態），重跑後才取得上表的結果。
+  T6 的第一次再啟用漏帶 `-e wazuh_version=4.14.9`：版本交易之後的 APPLY 以預設版本 4.14.1 執行，coordinator 在任何變更之前以 `only explicit central 4.14.1 -> 4.14.9 upgrade is supported` 拒絕
+  （APPLY rc=2 15 s，第二次 rc=2 8 s，ok=43 changed=0；NONCE 的 fixture 也因 forwarding 仍停用而 rc=2；writer-inspect 空，spool 與 queue 檔不變，logger 的 `Refused` 就是這一句）；補上旗標後重跑得到上表的結果。
+  這是預期的拒絕（不做隱含降級），不是產品問題；T3 的再啟用一開始就帶了這個旗標。
+  T4a 一開始假設「只刪 cursor 檔」等於沒有保留資料，結果 probe 仍然執行（見發現 4），才加做 T4b。
+- **raw 輸出與 VM：** raw 輸出放在 scratch，未入庫。i491-mgr／i491-rcv 保留原有的 `clean`、`cand-deployed` 快照，以及這一輪新增的 `a1-95-enabled`（兩台）與 `a3-disabled`（mgr）；
+  mgr／rcv 目前停在 T6 結束的狀態（enabled、Wazuh 4.14.9、rsyslog 9.5）。i491-r90／r92／r95／r2608 的快照未動（r90 目前還原在 `pristine-3ubuntu9`）。
