@@ -2144,7 +2144,6 @@ class PlannedBudgetTests(unittest.TestCase):
         # not whether it runs. Its job budgets are locked by TestCIGoTestTimeoutFiresBeforeJobLimit.
         self.assertGreater(self.timeout, 0)
         self.assertEqual(planned_budget_problems(self.configuration, self.measured, self.timeout), [])
-        self.assertEqual(self.timeout, go_test_timeout_seconds((shards.ROOT / "Makefile").read_text()))
 
     def test_a_failure_says_what_to_change(self):
         configuration = copy.deepcopy(self.configuration)

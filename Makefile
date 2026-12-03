@@ -147,11 +147,12 @@ ci-go-runtime-test: ## Verify Go CI evidence against small real race binaries
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_ci_go_test_shards_runtime.py'
 
 # Re-measure scripts/ci-go-test-weights.json from the shard artifacts of the newest completed ci.yml push runs of
-# kjelly/pilot's main. A run counts when its spec and cmd shards all passed and the set is whole, whatever the run's
-# own conclusion: a run that went red only because enforce-freshness failed is exactly the run to refresh from, and a
-# run with a failed or missing shard is skipped and said so. Artifacts expire after 7 days, so run this while they
-# exist. Needs an authenticated gh. Run it whenever the Go test summary warns "Go shard weights are stale" or the
-# "Enforce fresh Go shard weights (main only)" step fails; see TESTING.md 1.1 for the whole procedure.
+# kjelly/pilot's main. A run counts when its spec and cmd shards all passed and the set is whole, whether the run ended
+# success or failure (a cancelled, timed out or skipped run never counts): a run that went red only because
+# enforce-freshness failed is exactly the run to refresh from, and a run with a failed or missing shard is skipped and
+# said so. Artifacts expire after 7 days, so run this while they exist. Needs an authenticated gh. Run it whenever the
+# Go test summary warns "Go shard weights are stale" or the "Enforce fresh Go shard weights (main only)" step fails; see
+# TESTING.md 1.1 for the whole procedure.
 GO_WEIGHTS_RUNS ?= 5
 GO_WEIGHTS_MIN_RUNS ?= 3
 .PHONY: ci-go-weights-refresh
