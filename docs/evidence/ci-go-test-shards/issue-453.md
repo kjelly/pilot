@@ -24,7 +24,8 @@ workflow 接線，證據是下面的測試、真實 CI 報告上的重算與負�
    報告，吃不了 CI 每次 run 都會產生的 shard 報告。
 2. 沒有任何東西會在權重過期時發出聲音：未知權重的測試一律以 1000 ms 估算，spec 實測時間
    在 5 次 `main` run 約 3,600–5,400 秒，估算卻遠小於實際。
-3. spec 在 2 個 shard 下，最重的 shard 達 `go test -timeout 45m`（2700 s）的 96.3%。
+3. 規劃上，spec 在 2 個 shard 下，最重的 shard 達 `go test -timeout 45m`（2700 s）的 96.3%（用 committed weights
+   與 `partition()` 算出；Issue 留言量到的實測是 2582.6 s，95.7%）。
 
 修正：`weights` 改為接受「完整 run 的 shard 報告集合」（`complete_run_set` 驗證，多個 run 取每個
 test 的中位數）、新增 `refresh-weights`（從 `main` 最近的 push run 取 artifact，驗證後原子寫檔）、
@@ -43,8 +44,8 @@ test 的中位數）、新增 `refresh-weights`（從 `main` 最近的 push run 
 
 ### 未知權重占比（U = 實測 top-level 時間中，沒有 committed weight 的比例）
 
-對 13 個 `main` push run 的 shard 報告重算（只計 top-level test；spec 欄位只看兩個 shard 報告都在的 run，
-只有單一 shard 報告的 run 不列入判斷）：
+對 10 個有 shard 報告的 `main` push run 重算（只計 top-level test；spec 欄位只看兩個 shard 報告都在的 7 個 run，
+只有單一 shard 報告的 run 不列入判斷，cmd 欄位用全部 10 個）：
 
 | 權重 | spec U | cmd U |
 |---|---:|---:|
