@@ -130,8 +130,12 @@ restart.
   Ubuntu 套件出貨的檔案：由該套件擁有、沒有被別的套件 divert、root 擁有、不可被他人寫入、單一 hard link、內容 md5 與套件的
   checksum 清單相符，且 `dpkg --verify` 沒有回報它們。
 - admission 另外跑一次行為 probe（約十秒）：用一個私有的 rsyslogd 實際驗證「寫入 queue、停止、再啟動後每筆訊息恰好重播一次、
-  cursor 不變」。probe 不碰 production reader 的 process、spool 與 port；中途被中斷時 unit 的 `RuntimeMaxSec` 會把它收掉，下一次 probe
-  會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以 `pilot-wazuh-probe-` 開頭的目錄與殘留 unit）。
+  cursor 不變」。probe 不碰 production reader 的 process、spool 與 port；中途被中斷（例如 coordinator 被 SIGKILL）時，殘留的 probe transient unit 最多再存活
+  `RuntimeMaxSec=300` 秒，這段期間下一次 admission 以 `unknown additional native reader invocation` 拒絕（fail closed，不停機、不改任何東西），
+  等幾分鐘再重試即可；unit 結束後，下一次 admission 的 sweep 會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以
+  `pilot-wazuh-probe-` 開頭的目錄）。
+- 每次 probe 啟動，kernel log 會有 3 行 AppArmor `DENIED`（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
+  production reader 也有同類的行；它們不影響 probe 或 reader 的結果，不需要處理。
 - probe 的權限邊界：coordinator 以 root 執行，但 `/var/spool/rsyslog` 與交出之後的 probe 私有目錄屬於私有 rsyslogd 降權後的 `syslog` 帳號，
   那個帳號隨時能改名、替換（symlink、FIFO、它自己的目錄）或刪除那裡的任何名稱。所以 probe 只做三件事：(1) 設定檔放在 root 控制的
   `/etc/rsyslog.d/pilot-wazuh-probe-<id>/probe.conf`，`-N1` 與兩次啟動（都以 root 讀設定，之後才降權）只讀它，而且在任何指令、
@@ -148,7 +152,7 @@ restart.
   或讓 coordinator 卡住或耗盡資源。
 - FIM 可能會看到 probe：manager 本身跑在容器裡，它自己的 syscheck 看不到主機的 `/etc`；但同一台主機若也套用了 `wazuh-fim`
   （`wazuh_fim_directories` 預設含 `/etc`，開 who-data），主機的 FIM 會看到 `/etc/rsyslog.d`。每次 admission 都會在 `/etc/rsyslog.d` 下建立
-  `pilot-wazuh-probe-<id>/probe.conf`，並在 probe 結束時移除（被中斷時由下一次 admission 的 sweep 移除），所以在這種主機上每次 admission 會
+  `pilot-wazuh-probe-<id>/probe.conf`，並在 probe 結束時移除（被中斷時，殘留 unit 結束後由下一次 admission 的 sweep 移除），所以在這種主機上每次 admission 會
   留下成對的新增與刪除事件。這是預期的，不是設定被竄改；名稱前綴 `pilot-wazuh-probe-` 可用來辨認。
 
 ### 4.2 什麼時候會資格化
@@ -169,10 +173,46 @@ restart.
 - **交易進行中**：admission 記錄了當時 build 的 identity。交易途中 build 改變（常見原因是 unattended-upgrades 在交易期間
   安裝了更新）時，下一個 boundary 以 `native reader software/engine changed before an effect`（rsyslog）或
   `reader prestart execution/input authority changed`（apparmor／dash／unit）fail closed，不會自動重新資格化。處置：
-  把套件還原成 admission 時的版本（journal 的 engine 記錄含 admission 時的套件版本），再用 recovery 入口續行；之後用新的 owner 重試。
+  沒有 hold 時，交易途中換版之後**沒有可靠的續行路徑**：apt 通常已經點名不到被取代的版本；即使用快取的 `.deb` 裝回 admission 時的版本，
+  prestart 成員的 inode 與 ctime 已經改變，recovery 入口仍以 `reader prestart execution/input authority changed` 拒絕（在拋棄式 target 上實跑過）。
+  已經發生時，保留 journal 與 `/var/backups/pilot/wazuh` 的備份，不要手動改 journal，回報並人工處理（kjelly/pilot#493 追蹤）。
+  可靠的作法是下面的預防。
 - **預防**：版本交易期間，以 apt 的 hold 機制 hold `rsyslog`、`apparmor`、`dash` 三個套件，並暫停 unattended-upgrades 與
-  apt-daily 計時器，交易結束後再解除。套件資格化接受被 hold 的狀態（`hi`）。這些操作的具體指令與其在目標主機的實跑紀錄
-  尚未寫進本 runbook；依 AGENTS.md §1，實跑確認後才補上。
+  apt-daily 計時器，交易結束後再解除。套件資格化接受被 hold 的狀態（`hi`）。下面兩個區塊在拋棄式 Ubuntu 24.04.4 target 上
+  逐字執行過（結果摘要在 [current evidence](../evidence/wazuh-manager/LATEST.md) 的 `issue-491.md`「Failure paths and arms」L 列）。
+
+  交易前：先記錄現況（解除時只還原這份記錄），確認沒有 apt 正在安裝，再 hold 並暫停。`apt-daily.service`、
+  `apt-daily-upgrade.service` 為 `active` 或 dpkg lock 被持有時，等它結束再開始；實跑時前兩者為 `inactive`、lock 未被持有：
+
+  ```bash
+  # 1. record what is there now (the release step restores only this record)
+  held_before=$(apt-mark showhold)
+  units_before=$(for u in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+    systemctl is-enabled --quiet "$u" && echo "$u"; done)
+  printf 'held_before=[%s]\nunits_before=[%s]\n' "$(echo $held_before)" "$(echo $units_before)"
+  # 2. nothing may be installing right now
+  systemctl is-active apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
+  fuser /var/lib/dpkg/lock-frontend 2>&1 || echo "dpkg lock: not held"
+  # 3. hold the three governed packages and pause the unattended installers
+  apt-mark hold rsyslog apparmor dash
+  systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer
+  ```
+
+  交易後（`held_before`、`units_before` 要沿用交易前那個 shell 的值）：只解除交易前記錄中原本沒有的 hold，只重新啟用記錄中原本啟用的 unit：
+
+  ```bash
+  for p in rsyslog apparmor dash; do
+    printf '%s\n' "$held_before" | grep -qx "$p" || apt-mark unhold "$p"
+  done
+  [ -z "$units_before" ] || systemctl enable --now $units_before
+  ```
+
+  實跑結果：交易前 `held_before=[]`、`units_before=[unattended-upgrades.service]`（該 image 的兩個 apt-daily 計時器本來就是 disabled），
+  三個套件顯示 `hi`；hold 期間 `apt-get -y install rsyslog=<較新版>` 以
+  `E: Held packages were changed and -y was used without --allow-change-held-packages` 失敗，rsyslog 版本與 MainPID 不變，
+  交易照常完成；套件資格化回 `ok: true`。解除後 hold 數為 0，只有 `unattended-upgrades.service` 被重新啟用。交易前已經 hold 了
+  `dash` 時（`held_before=[dash]`），解除後 `dash` 仍被 hold。沒有 hold 時，交易途中安裝的更新會讓交易 fail closed，而且事後把套件
+  裝回去再用 recovery 入口續行並不可靠（prestart 成員的 inode 與 ctime 已改變），所以預防比事後處置可靠。
 
 ### 4.4 要資格化一個新系列
 
