@@ -1374,6 +1374,18 @@ class AutoDraftConflictTests(AutoDraftCase):
         self.assertIn("PR #7: converted to Draft by the guarded actor", self.told)
         self.assertIn("PR #7: merged", self.told)
 
+    def test_a_pr_that_is_ready_again_at_a_new_head_after_the_actor_drafted_it_gets_a_ready_agent(self):
+        # The actor drafted the PR; by the next read the base is aligned and the PR is Ready at a NEW HEAD with no conflict
+        # (pr-ready ran elsewhere, or a person did). The run has no dispatch, so it is no longer occupied with the Ready phase
+        # it left: the Ready agent is dispatched for that HEAD instead of the run waiting the phase out.
+        items = ["ready"] * 3 + [lambda: setattr(self.world, "conflict", False)] + [("ready", NEW)] * 3 + [("merged", NEW)] * 2
+        self.run_batch(items)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual([NEW], [record.head for record in self.fleet.tasks])
+        self.assertEqual(1, len(self.actor_calls))
+        self.assertIn("PR #7: converted to Draft by the guarded actor", self.told)
+        self.assertIn("PR #7: merged", self.told)
+
     def test_a_pr_that_is_not_conflicting_gets_the_ready_agent_and_no_actor(self):
         self.conflict = False
         self.run_batch(["ready"] * 3 + ["merged"] * 2)
@@ -1483,12 +1495,52 @@ class AutoDraftPendingTests(AutoDraftCase):
         message = self.stops("it reported ERROR", ["ready"] * 5)
         self.assertEqual(self.refusal("ERROR: PR state/HEAD/Base changed immediately before action"), message)
 
+    def agent_confirms_a_draft_once(self, evidence):
+        """The first Ready agent confirms a Draft it could not execute; a later one, given a task for another HEAD, says nothing."""
+        self.agent_confirms_a_draft(evidence)
+        publish = self.fleet.on_submit["ready"]
+        self.fleet.on_submit["ready"] = lambda: publish() if self.roles().count("ready") == 1 else None
+
     def test_a_pr_that_changed_since_the_agent_judged_it_is_left_alone(self):
-        self.agent_confirms_a_draft(self.evidence_path())
-        self.run_batch(["ready"] * 4 + [("ready", NEW)] + [("merged", NEW)] * 2)
+        # The runner runs no actor, and it does not wait the phase out either: the PR is Ready again at a NEW HEAD with a valid
+        # signal, which is what a restarted runner would dispatch, so a Ready agent is given a task for that HEAD.
+        self.agent_confirms_a_draft_once(self.evidence_path())
+        self.run_batch(["ready"] * 4 + [("ready", NEW)] * 4 + [("merged", NEW)] * 2)
         self.assertEqual([], self.actor_calls)
+        self.assertEqual(["ready", "ready"], self.roles())
+        self.assertEqual([HEAD, NEW], [record.head for record in self.fleet.tasks], "the second task is bound to the NEW HEAD")
         self.assertIn("PR #7: merged", self.told)
         self.assertTrue(any("has a new HEAD since the agent judged it" in line for line in self.told))
+
+    def test_a_new_ready_head_after_the_declined_actor_counts_against_max_actions(self):
+        self.agent_confirms_a_draft_once(self.evidence_path())
+        message = self.stops("maximum agent dispatches reached", ["ready"] * 4 + [("ready", NEW)] * 4, phase=("ready", NEW),
+                             max_actions=1)
+        self.assertEqual("PR #7: maximum agent dispatches reached", message)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual([], self.actor_calls)
+
+    def test_a_new_ready_head_without_a_valid_signal_after_the_declined_actor_is_the_unverified_stop(self):
+        self.agent_confirms_a_draft_once(self.evidence_path())
+        message = self.stops("is Ready without a valid", ["ready"] * 4 + [("unverified", NEW)] * 4, phase=("unverified", NEW))
+        self.assertIn(f"HEAD {NEW[:12]}", message)
+        self.assertEqual(["ready"], self.roles(), "nothing is dispatched for a Ready PR without a signal")
+
+    def test_a_lagging_read_of_the_old_head_does_not_change_what_a_draft_gets(self):
+        # Not discriminating (it passes without the fix too): after the actor drafted the PR, one read still shows the old
+        # Ready HEAD and then Draft is seen, so the Draft agent follows the Ready one in both versions.
+        self.agent_confirms_a_draft(self.evidence_path())
+        self.run_batch(["ready"] * 5 + ["ready", "draft", "draft", "draft"] + ["merged"] * 2)
+        self.assertEqual(["ready", "draft"], self.roles())
+        self.assertEqual(1, len(self.actor_calls))
+
+    def test_the_switch_is_inert_when_a_new_ready_head_follows_the_declined_actor(self):
+        # With --no-auto-draft the pending Draft is the plain stop of the agent's result; no hand-off, nothing to re-read.
+        self.agent_confirms_a_draft_once(self.evidence_path())
+        self.stops(re.escape(f"PR #7 WAITING (person) at {HEAD[:12]}: synthetic reason"),
+                   ["ready"] * 4 + [("ready", NEW)] * 4, phase=("ready", NEW), auto_draft=False)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual([], self.actor_calls)
 
     def test_a_pr_that_is_no_longer_ready_is_left_alone(self):
         self.agent_confirms_a_draft(self.evidence_path())
@@ -1949,6 +2001,64 @@ class BlockedWaitTests(RunPRCase):
         self.run_batch(["draft"] * 3 + [("ready", NEW)] * 4 + [("merged", NEW)] * 2, blocked_wait=True)
         self.assertEqual(0, self.check_calls, "the report judges a HEAD the PR no longer has")
         self.assertEqual(["draft", "ready"], self.roles())
+
+    # -- what belongs to one dispatch ends with it ------------------------------------------------------------------------
+    # Two Draft rounds on one PR, the Ready agent between them: the first round's agent reports and the run goes on once the PR
+    # is Ready, the second round's agent reports again. Each Draft dispatch has its own quiet window and tells its own news.
+    TWO_ROUNDS = ["draft"] * 4 + ["ready"] * 4 + ["draft"] * 3 + ["draft"] * 3 + ["ready"] * 4 + ["merged"] * 2
+
+    def two_rounds(self, answers, items=None, **overrides):
+        self.agent_reports()
+        self.answers = answers
+        values = dict(blocked_wait=True, blocked_quiet=30, phase_timeout=1000)
+        values.update(overrides)
+        self.run_batch(self.TWO_ROUNDS if items is None else items, **values)
+
+    def test_a_second_draft_round_has_its_own_quiet_window_and_tells_its_own_news(self):
+        # Idle in both rounds. Round 2 was dispatched at 1060; its window starts at its own first idle poll, not at round 1's.
+        self.agent_reports()
+        self.answers = [[]]
+        with self.assertRaisesRegex(pr_loop.Stop, re.escape(self.REPORT)):
+            self.run_batch(["draft"] * 4 + ["ready"] * 4 + ["draft"] * 8, phase="draft", blocked_wait=True, blocked_quiet=30,
+                           phase_timeout=1000)
+        self.assertEqual(["draft", "ready", "draft"], self.roles())
+        self.assertEqual(1060.0, self.fleet.submit_times[-1], "the second Draft dispatch")
+        self.assertEqual(1100.0, self.clock.now, "its first idle poll at 1070 starts a 30 second window; with round 1's "
+                                                 "idle time (1020) the run stopped at 1070")
+        self.assertEqual(2, len(self.waiting()), "each Draft dispatch tells that nothing is running; the second is not silent")
+
+    def test_two_rounds_with_ci_that_registers_late_in_the_second_complete(self):
+        self.two_rounds([[], [], self.PENDING])
+        self.assertEqual(["draft", "ready", "draft", "ready"], self.roles())
+        self.assertIn("PR #7: merged", self.told)
+
+    def test_a_second_round_that_reports_a_new_head_restarts_the_quiet_window(self):
+        self.agent_reports()
+        self.answers = [[]]
+        publish = self.fleet.on_submit["draft"]
+        def second_round_at_the_new_head():
+            record = [t for t in self.fleet.tasks if t.phase == "draft"][-1]
+            if len([t for t in self.fleet.tasks if t.phase == "draft"]) == 1:
+                publish()
+            else:
+                write_result(record.path, record.task, outcome="DRAFT-BLOCKED", head=NEW, reason="synthetic reason")
+        self.fleet.on_submit["draft"] = second_round_at_the_new_head
+        items = ["draft"] * 4 + ["ready"] * 4 + [("draft", NEW)] * 8
+        with self.assertRaisesRegex(pr_loop.Stop, re.escape(f"PR #7 DRAFT-BLOCKED at {NEW[:12]}: synthetic reason")):
+            self.run_batch(items, phase=("draft", NEW), blocked_wait=True, blocked_quiet=30, phase_timeout=1000)
+        self.assertEqual(["draft", "ready", "draft"], self.roles())
+        self.assertGreaterEqual(self.clock.now - self.fleet.submit_times[-1], 30)
+
+    def test_a_check_running_at_the_end_of_two_rounds_is_told_once_per_round(self):
+        self.two_rounds([self.PENDING])
+        self.assertEqual(["draft", "ready", "draft", "ready"], self.roles())
+        self.assertEqual(2, len([line for line in self.waiting() if "still running" in line]), "once per Draft dispatch")
+
+    def test_no_blocked_wait_stops_in_the_first_round_of_the_same_script(self):
+        with self.assertRaisesRegex(pr_loop.Stop, re.escape(self.REPORT)):
+            self.two_rounds([[], [], self.PENDING], blocked_wait=False)
+        self.assertEqual(["draft"], self.roles())
+        self.assertEqual(0, self.check_calls)
 
     def test_the_result_check_raises_blocked_for_a_draft_blocker_only(self):
         path = Path(self.temp.name) / "task.json"

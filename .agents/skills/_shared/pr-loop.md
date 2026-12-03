@@ -238,6 +238,18 @@ gate says `DRAFT`:
   file is made and the actor judges exactly what the runner read), the checkout as
   `--worktree`. Any other answer than `DRAFT-BLOCKED` stops the run, in
   the words of the agent's result and of the actor's report.
+- **When the PR has moved on after one of these two hand-offs** (the actor was not run
+  because the PR is no longer Ready at the HEAD the agent judged, or it converted the
+  PR and the PR is already Ready again): the run holds no dispatch then, so it reads the
+  PR as it would when it starts. A Draft gets the Draft agent. A Ready PR at a new HEAD
+  with a valid signal gets a Ready agent for that HEAD, bound to the HEAD read when the
+  phase was believed and counted by `--max-actions` (the stop `maximum agent dispatches
+  reached` when the budget is used up); one Ready without a valid signal is the
+  existing stop, and the merge train and a merge are what they always were. The run does
+  not wait out `--phase-timeout` on the phase it left. If GitHub's reads lag and still
+  show the old HEAD Ready, the Ready agent is dispatched for it and the run ends in the
+  usual retryable stop (`GitHub state changed before dispatch`) when the read changes;
+  nothing is written for that.
 
 The actor judges the live gate again, posts the reasons before it converts, reads the
 PR back and takes the Ready signal off, as it does when an agent runs it. The runner
@@ -262,7 +274,9 @@ runner therefore reads only GitHub:
 - It keeps waiting while a check of the PR's HEAD is queued or running (`gh pr checks`,
   bucket `pending`), or was less than `--blocked-quiet` seconds ago (default 900:
   between two attempts at a check, and between the last check going green and the gate
-  marking the PR Ready, nothing runs for a few minutes). A check that never ends is
+  marking the PR Ready, nothing runs for a few minutes). The window belongs to one Draft
+  dispatch: a later Draft round (the PR went Ready and came back) starts its own, and
+  tells its own news. A check that never ends is
   bounded by the phase timeout, and the stop says what the agent had reported
   (`timed out in draft, waiting past the Draft agent's report: ...`).
 - When the PR turns Ready with a valid signal at its HEAD (or is in the merge train, or

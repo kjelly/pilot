@@ -187,6 +187,19 @@ class Blocked(Stop):
         self.head, self.reason = head, reason
 
 
+class Dispatch:
+    """One task given to one agent, from the moment it is submitted until the run hands over from that phase or the runner
+    takes the PR back (`Batch.run_pr`). What belongs to a dispatch lives here and nowhere else, so that it ends with it: the
+    task (`task_path`, `task`), how many polls found the agent gone (`exited`) and the state of `Batch.blocked_wait`
+    (`idle_since`: when the checks were first seen idle, None while one runs; `said`: the last thing told, so a change is
+    told once)."""
+    __slots__ = ("role", "agent", "task_path", "task", "exited", "idle_since", "said")
+
+    def __init__(self, role, agent, task_path, task):
+        self.role, self.agent, self.task_path, self.task = role, agent, task_path, task
+        self.exited, self.idle_since, self.said = 0, None, None
+
+
 class ForwardInterrupted(KeyboardInterrupt):
     """Ctrl-C while the startup fast-forward was under way, or after it began: `text` says what to check."""
 
@@ -2254,7 +2267,10 @@ class Batch:
         """The Ready agent confirmed a Draft and could not run the guarded actor (`DraftPending`). The runner runs it on a
         copy of the evidence the agent named: the actor judges the live gate again, so a PR that is no longer the one the agent
         judged is left as it is. Returns when the PR is a Draft or has moved on; a Stop, in the words of the agent's result and
-        of the actor's report, when the actor does not convert it."""
+        of the actor's report, when the actor does not convert it. The caller has dropped the dispatch by then, so a PR that
+        has moved on is read like one the run has not seen: a Draft gets the Draft agent, a Ready PR at a new HEAD with a valid
+        signal gets a Ready agent for that HEAD (counted by `--max-actions`), one without a valid signal is a Stop, and the
+        merge train and a merge are what they always were."""
         view, phase, _ = self.read(number)
         if phase != "ready" or head_of(view) != pending.head:
             tell(f"PR #{number}: the PR is {phase} or has a new HEAD since the agent judged it; the runner does not run the actor")
@@ -2283,34 +2299,33 @@ class Batch:
                 tell(f"PR #{number}: GitHub read of the checks failed ({attempt}/{READ_ATTEMPTS}): {exc}")
                 time.sleep(self.args.poll_interval)
 
-    def blocked_wait(self, number, blocked, idle_since, said):
+    def blocked_wait(self, number, blocked, dispatch):
         """The Draft agent reported `DRAFT-BLOCKED` at the PR's current HEAD (`Blocked`), and the PR may still recover without
         it: the agent can be re-running a check that timed out (an infrastructure failure, not the PR's), with a gate waiting
         to mark the PR Ready once it passes, and a result is written once and cannot say so. A PR whose HEAD has a check
         running, or that was seen running one less than `--blocked-quiet` seconds ago, is waited for, up to the phase timeout
         like any Draft; the caller then reads the next state of the PR as always, and a PR that turns Ready with a valid signal
         is dispatched. When nothing runs for `--blocked-quiet` seconds, or GitHub cannot be read, this raises `blocked` itself:
-        the run stops on the agent's report, as it did before. Returns `(idle_since, said)`, the state the next call takes: the
-        time the checks were first seen idle (None while one runs) and the last thing said, so that a change is told once."""
+        the run stops on the agent's report, as it did before. The state it keeps (when the checks were first seen idle, and the
+        last thing said) lives on the `dispatch`: every Draft dispatch starts its own quiet window and tells its own news."""
         running = self.checks_running(number)
         if running is None:
             raise blocked
         now = time.monotonic()
         if running:
-            idle_since = None
-        elif idle_since is None:
-            idle_since = now
-        if said != running:
-            said = running
+            dispatch.idle_since = None
+        elif dispatch.idle_since is None:
+            dispatch.idle_since = now
+        if dispatch.said != running:
+            dispatch.said = running
             tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}); "
                  + ("a check of this HEAD is still running, so the runner waits for the PR to become Ready with a valid signal"
                     if running else f"no check of this HEAD is running, so the runner waits up to {self.args.blocked_quiet:g} "
                                     "seconds for something to change")
                  + " (--no-blocked-wait stops at once)")
-        if idle_since is not None and now - idle_since >= self.args.blocked_quiet:
+        if dispatch.idle_since is not None and now - dispatch.idle_since >= self.args.blocked_quiet:
             tell(f"PR #{number}: nothing changed in {self.args.blocked_quiet:g} seconds; stopping on the Draft agent's report")
             raise blocked
-        return idle_since, said
 
     def read(self, number):
         """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried; a Stop (a PR that
@@ -2326,15 +2341,19 @@ class Batch:
 
     def run_pr(self, number):
         agents = {}
-        active = None
-        current, task_path, task = None, None, None
+        active = None  # the `Dispatch` under way, or None: everything that belongs to one dispatch lives on it
+        current = None  # the phase the run is occupied with: the one `active` is working on, or the merge train
         candidate, seen = None, 0
-        actions, exited = 0, 0
-        idle_since, said = None, None  # `blocked_wait`'s state: when the checks were first seen idle, and what was last said
+        actions = 0  # run-wide on purpose, like `agents`: `--max-actions` counts per PR, and an idle agent is reused
         deadline = time.monotonic() + self.args.phase_timeout
         while True:
             stuck = None  # the DRAFT-BLOCKED report this poll is waiting past, if it is
             view, phase, detail = self.read(number)
+            if active is None and current != "queued":
+                # With no dispatch running no phase is occupied (the merge train is the one phase that has no agent). A PR
+                # the runner took back from an agent (`draft_pending`, `draft_conflict`) is then read like a new one: its
+                # next phase is believed over STABLE_POLLS reads and dispatched, not mistaken for the one that was left.
+                current = None
             if self.args.dry_run:
                 note = " (conflicts with its base: a run converts it to Draft first)" \
                     if phase == "ready" and self.args.auto_draft and conflicting(view) else ""
@@ -2352,16 +2371,16 @@ class Batch:
                 candidate, seen = None, 0
                 if active is not None and phase != "queued":
                     try:
-                        check_result(task_path, task, head_of(view))
+                        check_result(active.task_path, active.task, head_of(view))
                     except Blocked as blocked:
                         if not self.args.blocked_wait:
                             raise
                         stuck = blocked
-                        idle_since, said = self.blocked_wait(number, blocked, idle_since, said)
+                        self.blocked_wait(number, blocked, active)
                     except DraftPending as pending:
                         if not self.args.auto_draft:
                             raise
-                        role, agent = active
+                        role, agent = active.role, active.agent
                         tell(f"PR #{number}: the {role} agent confirmed a Draft it could not execute; waiting for it in "
                              f"{agent.pane} to return to its prompt, then the runner runs the guarded actor")
                         if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
@@ -2370,9 +2389,9 @@ class Batch:
                         self.draft_pending(number, pending)
                         deadline = time.monotonic() + self.args.phase_timeout
                         continue
-                    dead, _, foreground = active[1].status()
-                    exited = exited + 1 if dead or foreground in SHELLS else 0
-                    if exited >= 2:
+                    dead, _, foreground = active.agent.status()
+                    active.exited = active.exited + 1 if dead or foreground in SHELLS else 0
+                    if active.exited >= 2:
                         if stuck is not None:
                             raise stuck  # nobody is left to mark the PR Ready: stop on what the agent reported
                         raise Stop(f"{phase} agent exited before GitHub confirmed a state change{unsigned}")
@@ -2384,7 +2403,7 @@ class Batch:
                 if current == "queued" and phase in ("ready", "unverified"):
                     raise Stop("left the merge train while still Ready; inspect the PR conversation")
                 if phase != "queued" and active is not None:
-                    role, agent = active
+                    role, agent = active.role, active.agent
                     tell(f"PR #{number}: waiting for the {role} agent in {agent.pane} to return to its prompt")
                     if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
                         self.finished.append(agents.pop(role))
@@ -2392,7 +2411,7 @@ class Batch:
                     # the next phase (a gate can mark the PR Ready and then report a blocker): read the result
                     # against a fresh HEAD before another role starts or the PR is reported done.
                     try:
-                        check_result(task_path, task, head_of(self.read(number)[0]))
+                        check_result(active.task_path, active.task, head_of(self.read(number)[0]))
                     except Blocked as blocked:
                         # The PR recovered after the agent's report: GitHub shows it Ready with a valid signal at this HEAD
                         # (`observe` read it), in the merge train or merged, and the guarded gate, not the agent's report,
@@ -2448,7 +2467,7 @@ class Batch:
                     prompt = getattr(self.args, phase + "_command").replace("{pr}", str(number))
                     actions += 1
                     agent.submit(prompt + " --pr-loop-task=" + json.dumps(str(task_path), ensure_ascii=False), expect)
-                    active, exited = (phase, agent), 0
+                    active = Dispatch(phase, agent, task_path, task)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if stuck is not None:
