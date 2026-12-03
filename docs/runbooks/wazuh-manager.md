@@ -134,8 +134,9 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
   `RuntimeMaxSec=300` 秒，這段期間下一次 admission 以 `unknown additional native reader invocation` 拒絕（fail closed：不停機、不碰 Wazuh stack 與 reader；playbook 仍會先冪等地重新複製 coordinator 與 helper 檔案），
   等幾分鐘再重試即可；unit 結束後，下一次 admission 的 sweep 會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以
   `pilot-wazuh-probe-` 開頭的目錄）。
-- probe 執行時 kernel log 會出現 AppArmor `DENIED` 行，每次 rsyslogd 啟動約 3 行（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
-  production reader 也有同類的行；它們不影響 probe 或 reader 的結果，不需要處理。
+- probe 執行時 kernel log 會出現 AppArmor `DENIED` 行，每個 probe rsyslogd 啟動約 3 行（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
+  production reader 每次（重新）啟動也有 3 行（同樣的 profile 與 comm，open `/`、`/var/`、`/var/lib/`，pid 是 production rsyslog 的 MainPID），
+  所以 reader 已啟用時，一次版本交易通常多出 9 行（兩個 probe 加上 production reader 的重新啟動）；reader 已停用時沒有 imfile，只有兩個 probe 的 6 行。它們不影響 probe 或 reader 的結果，不需要處理。
 - probe 的權限邊界：coordinator 以 root 執行，但 `/var/spool/rsyslog` 與交出之後的 probe 私有目錄屬於私有 rsyslogd 降權後的 `syslog` 帳號，
   那個帳號隨時能改名、替換（symlink、FIFO、它自己的目錄）或刪除那裡的任何名稱。所以 probe 只做三件事：(1) 設定檔放在 root 控制的
   `/etc/rsyslog.d/pilot-wazuh-probe-<id>/probe.conf`，`-N1` 與兩次啟動（都以 root 讀設定，之後才降權）只讀它，而且在任何指令、
@@ -163,6 +164,9 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
 | 已停用、沒有保留 cursor／queue | 不資格化 | 同上；一般 enable／migration 路徑維持原樣 |
 | 已停用、保留 cursor 或 queue | 資格化 | 日後重播這些資料的是這個 build |
 | 已啟用 | 資格化 | 同上，另要求 live process 映射的 `imfile.so` 與磁碟上的一致 |
+
+「保留 cursor」以 reader spool 裡的 `state/` 目錄是否存在判斷，不看裡面有沒有 cursor 檔：只刪掉 cursor 檔、留下空的 `state/`，
+版本交易仍會跑 probe（保守的方向：多跑一次 probe，不會漏掉資格化）；`state/` 與 queue 檔（spool 裡名稱以 `wazuh_alerts` 開頭的檔案）都不存在時才不資格化。
 
 `--check`／preview 只做靜態檢查（系列與套件完整性），不啟動 probe，也不改變 Wazuh stack、reader 或套件（preview 仍可能建立 writer／lock 與執行 metadata，見 spec）；probe 只在真正的 admission 執行一次。
 
