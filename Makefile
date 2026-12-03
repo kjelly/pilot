@@ -160,7 +160,7 @@ ci-go-weights-refresh: ## Rewrite scripts/ci-go-test-weights.json from the last 
 	python3 scripts/ci-go-test-shards.py refresh-weights --runs $(GO_WEIGHTS_RUNS) --min-runs $(GO_WEIGHTS_MIN_RUNS)
 
 .PHONY: skill-test
-skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI runs this); SKILL_SUITES="a b" on the command line runs only those suites
+skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI coverage: .agents/skills/_shared/local-validation.md); SKILL_SUITES="a b" on the command line runs only those suites
 	@set -f; \
 	if [ "$(origin SKILL_SUITES)" = "environment" ] || [ "$(origin SKILL_SUITES)" = "environment override" ]; then \
 	  echo "skill-test: SKILL_SUITES is set in the environment; pass it on the command line: make skill-test SKILL_SUITES=\"a b\"" >&2; exit 2; \
