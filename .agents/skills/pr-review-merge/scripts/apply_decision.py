@@ -9,6 +9,10 @@ PR's CI on an aligned HEAD. WAITING keeps the PR Ready; one that only a person c
 (CI or GitHub still settling, or evidence and review gaps the next `pr-review-merge` run can supply)
 stays listable, and DRAFT, ENQUEUED and such a WAITING remove a stale label again.
 
+`--draft-only` (the flag scripts/pr_loop.py gives it) limits the actor to the Draft: with it, `--execute` writes to the PR
+only when the live gate decides DRAFT. Any other decision writes nothing (no queue label, no needs-person hand-off, no
+comment) and is reported as a dry run is: `DRY_RUN_MERGE`, or the WAITING outcome as it is. Without the flag nothing changes.
+
 The actor acts only on a PR that reached Ready through a verified Draft -> Ready step: `review_gate.ready_signal_gate`
 reads the PR's Ready signal (the label and marker comment, naming the verified HEAD and Ready transition, that
 pr-ready and mark_ready.py write after their post-Ready verification) after the gate and again on the view
@@ -243,18 +247,18 @@ def _waiting_handoff(repo: Repo, number: int, gate: dict[str, Any], out: dict[st
 
 
 def perform(repo: Repo, number: int, evidence: dict[str, Any], method: str, execute: bool, *,
-            worktree: Any = None, secret_files: Sequence[Any] = (),
+            worktree: Any = None, secret_files: Sequence[Any] = (), draft_only: bool = False,
             sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     if execute:
         with repo_mutation_lock(repo):
-            return _perform_locked(repo, number, evidence, method, execute,
-                                   worktree=worktree, secret_files=secret_files, sleep=sleep)
+            return _perform_locked(repo, number, evidence, method, execute, worktree=worktree,
+                                   secret_files=secret_files, draft_only=draft_only, sleep=sleep)
     return _perform_locked(repo, number, evidence, method, execute, worktree=worktree,
-                           secret_files=secret_files, sleep=sleep)
+                           secret_files=secret_files, draft_only=draft_only, sleep=sleep)
 
 
 def _perform_locked(repo: Repo, number: int, evidence: dict[str, Any], method: str, execute: bool, *,
-                    worktree: Any = None, secret_files: Sequence[Any] = (),
+                    worktree: Any = None, secret_files: Sequence[Any] = (), draft_only: bool = False,
                     sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     # This runs only in Root Agent; one invocation per PR at a time, with serial merges. The gate is
     # re-run here with the same worktree: a MERGE needs the secret scan of every commit to be clean.
@@ -263,6 +267,15 @@ def _perform_locked(repo: Repo, number: int, evidence: dict[str, Any], method: s
            "outcome": gate["decision"], "verified_remote_state": None}
     if gate["decision"] == "WAITING":
         out["wait_kind"] = gate.get("wait_kind")
+    if draft_only:
+        out["draft_only"] = True
+        # The one decision `--draft-only` acts on is DRAFT. Any other decision is handled as a dry run, which writes
+        # nothing and reports what a dry run reports (`DRY_RUN_MERGE`, or the WAITING outcome as it is): no queue
+        # label and no `merge_train.enqueue`, no `needs-person` comment or label (or release of one), nothing. This is
+        # decided here, once, before the first branch below that can write, and not by the method or by anything
+        # `enqueue` does later: the restriction must hold whatever those do.
+        if gate["decision"] != "DRAFT":
+            execute = False
     # Nothing is written to a PR that did not get to Ready through pr-ready's verification, whatever the gate
     # decided: not the Draft conversion, not the comment, not the hand-off, not the queue. A WAITING gate and a
     # dry run are looked at here; a decision that is about to be acted on is looked at inside the `try` below, once
@@ -363,6 +376,11 @@ def main() -> int:
     parser.add_argument("--method", choices=["squash", "merge", "rebase"], default="merge")
     parser.add_argument("--execute", action="store_true",
                         help="Actually post comments and convert to Draft, or queue for the merge train")
+    parser.add_argument("--draft-only", action="store_true",
+                        help="With --execute, write to the PR only when the live gate decides DRAFT (the comment, the Draft "
+                             "conversion and the releases that follow it). Any other decision writes nothing: no queue label, "
+                             "no needs-person hand-off, no comment; it is reported as a dry run is (DRY_RUN_MERGE, or WAITING "
+                             "as it is). For a caller (scripts/pr_loop.py) that may send a PR back to Draft and nothing else")
     parser.add_argument("--pr-loop-task", type=Path, help="Optional pr-loop task.json (scripts/pr_loop.py); the terminal outcome is written to result.json beside it")
     args = parser.parse_args()
     task = None
@@ -377,7 +395,7 @@ def main() -> int:
             from pr_loop_result import load_task, publish_gate_result
             task = load_task(args.pr_loop_task, f"{repo.owner}/{repo.name}", args.pr, "ready")
         result = perform(repo, args.pr, load_evidence(args.evidence), args.method, args.execute,
-                         worktree=args.worktree, secret_files=args.secret_file)
+                         worktree=args.worktree, secret_files=args.secret_file, draft_only=args.draft_only)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if task is not None:
             publish_gate_result(args.pr_loop_task, task, result)

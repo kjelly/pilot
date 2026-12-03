@@ -848,6 +848,11 @@
           example -e @.vault/main.yaml), or retain the legacy roster field.
       tags: [always]
 
+    # With pilot_identity_hbac_engine=go the roster's HBAC rules, services and lockdown are
+    # not in ipa_hbac_rules (Go's stage writes them), so a roster that is only HBAC (an
+    # admin break-glass rule and disable_allow_all) would look empty here although the run
+    # has work. Its own hbac section counts then, the way ipa_hbac_rules counts it in an
+    # Ansible-engine run. The Ansible engine's run reads the lists as before.
     - name: "Gate: roster supplies at least one data list (catches the wrong -e file)"
       ansible.builtin.assert:
         that:
@@ -857,9 +862,14 @@
             or (ipa_hbac_rules | length > 0)
             or (ipa_sudo_rules | length > 0)
             or (pilot_compiled_auth_policy_hosts | default([]) | length > 0)
+            or ((pilot_identity_hbac_engine | default('ansible')) == 'go'
+                and (((freeipa_roster.hbac | default({}, true)).get('rules', []) | default([], true) | length > 0)
+                     or ((freeipa_roster.hbac | default({}, true)).get('services', []) | default([], true) | length > 0)
+                     or ((freeipa_roster.hbac | default({}, true)).get('disable_allow_all', false) | bool)))
         fail_msg: >-
           ipa_users/ipa_groups/ipa_hostgroups/ipa_hbac_rules/ipa_sudo_rules/
-          pilot_compiled_auth_policy_hosts are all empty, so this apply
+          pilot_compiled_auth_policy_hosts (and, with pilot_identity_hbac_engine=go,
+          the roster's hbac.rules/hbac.services/hbac.disable_allow_all) are all empty, so this apply
           would do nothing but still report success (every loop below
           simply skips). This is virtually always a sign the wrong -e file
           was passed — e.g. a group_vars file that only sets
@@ -963,6 +973,36 @@
           default) or defer, and defer is only for a run with pilot_identity_hbac_engine=go,
           which the Go HBAC stage and a `--tags client-cache` run follow: a deferral with
           nothing after it leaves the authorization cache obligation unsettled.
+      tags: [always]
+
+    # In go mode the roster's HBAC is switched off by set_fact above (ipa_hbac_services,
+    # ipa_hbac_disable_allow_all, ipa_hbac_rules and ipa_hbac_rules_absent are emptied), and
+    # an extra var outranks set_fact: an `-e` or a vault-file value for one of them would
+    # survive the switch, and the playbook and the Go HBAC stage would write the same
+    # rules in one run. A value is roster-style when it is not what the switch leaves: the
+    # lockdown on, a service, an absent rule, or a rule list that is not exactly the rules
+    # `pilot access` compiles (pilot_compiled_grant_hbac_rules, which stay with this play).
+    # The engine is read inside `that`, not in `when`: the condition is on the variable the
+    # offending values are about, not on whether to look.
+    - name: "Gate: with the HBAC engine go the roster's HBAC belongs to the Go stage, not to an -e or vault value"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (pilot_identity_hbac_engine | default('ansible')) != 'go'
+            or (hbac_go_roster_style_vars | length == 0)
+        fail_msg: >-
+          pilot_identity_hbac_engine=go makes the roster's HBAC (hbac.rules, hbac.services,
+          hbac.disable_allow_all) the Go stage's, which runs after this playbook, but this run was
+          also handed a value for {{ hbac_go_roster_style_vars | join(', ') }} (an -e or a vault-file
+          variable, which outranks the switch): the playbook and the Go stage would both write
+          the roster's HBAC. Declare the HBAC in the roster, where the Go stage reads it, and do
+          not pass these variables to a run of `pilot reconcile --engine golang --scope full`.
+      vars:
+        hbac_go_roster_style_vars: >-
+          {{ (['ipa_hbac_disable_allow_all'] if (ipa_hbac_disable_allow_all | default(false) | bool) else [])
+             + (['ipa_hbac_services'] if (ipa_hbac_services | default([]) | length > 0) else [])
+             + (['ipa_hbac_rules'] if ((ipa_hbac_rules | default([])) != (pilot_compiled_grant_hbac_rules | default([]))) else [])
+             + (['ipa_hbac_rules_absent'] if (ipa_hbac_rules_absent | default([]) | length > 0) else []) }}
       tags: [always]
 
   tasks:

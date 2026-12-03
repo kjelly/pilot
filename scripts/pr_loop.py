@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Pilot's Draft/Ready PR skills in order using managed tmux panes.
+"""Run Pilot's Issue, Draft and Ready skills in order using managed tmux panes.
 
 The agents start in YOUR checkout, not in a clone of their own: the root of the git work tree the runner is started
 in, or the directory named by --checkout. Start the agents there once yourself, so that they already trust it: the
@@ -11,9 +11,10 @@ default branch strictly behind is fast-forwarded to exactly the tip origin repor
 one local `git fetch .` that moves the branch to it (git refuses anything but a fast-forward) and one `git switch`
 (or, on the default branch itself, one `git merge --ff-only`), with hooks and automatic maintenance off; a checkout
 that is ahead, diverged, detached, without a commit, a partial clone, or whose update would touch a submodule or an
-ignored file is refused instead. Apart from that a run never deletes, resets, cleans or stashes anything in it, and the
-branch it leaves keeps its commits; the task files it writes stay under the checkout's task directory (ignored by git),
-and the agent windows it started stay open when it stops: `--clean` lists them, and closes them on request (below).
+ignored file is refused instead. A run given Issues does the same fast-forward again before every Issue after the first
+(below). Apart from those a run never deletes, resets, cleans or stashes anything in it, and the branch it leaves keeps its
+commits; the task files it writes stay under the checkout's task directory (ignored by git), and the agent windows it started
+stay open when it stops: `--clean` lists them, and closes them on request (below).
 
 The agents run as windows (one per agent, named `<PR>-<phase>`) of ONE tmux session of the runner's own, never of one of
 yours: `pilot-pr-<directory name>-<8 hex>`, where the directory name is the checkout's, cut down to letters, digits, `_`
@@ -29,8 +30,8 @@ stay where they are until `--clean --yes` closes them. The session ends with its
 it is detached then (tmux's default).
 
 `--clean` is for what a stopped or interrupted run left. It lists the panes that are provably the runner's (all of: the
-session named for the checkout, a window named `<PR>-draft` or `<PR>-ready`, started in the checkout itself with the
-command `exec <absolute path>`), each dead, idle or busy, and the task directories; a pane that is not provably the
+session named for the checkout, a window named `<PR>-draft`, `<PR>-ready` or `<N>-issue`, started in the checkout itself with
+the command `exec <absolute path>`), each dead, idle or busy, and the task directories; a pane that is not provably the
 runner's (another session, another window, a split of yours) is listed only when the next run would refuse because of
 it, and is left alone. It changes nothing, reads no GitHub and starts no agent. `--clean --yes` takes the checkout's
 lock and closes the dead and idle panes, one at a time with `kill-pane`, each after checking it again on the same tmux
@@ -64,6 +65,33 @@ current HEAD and for its latest Ready transition (`ready_signal.assess`): proof 
 Ready PR without one is `unverified` and is never acted on; the runner carries a signal across nothing (neither a
 base import nor an evidence-only commit; the merge-train integration commit is the train's business) and writes
 nothing to GitHub.
+
+The one thing the runner writes to GitHub is a Draft, through the Ready skill's guarded actor (apply_decision.py --execute,
+never `gh` directly) and only when that actor's own live gate says DRAFT: for a Ready PR that GitHub reports as conflicting
+with its base, and for a Ready agent that confirmed a Draft and could not run the actor (it publishes `draft_evidence`, the
+path of the evidence it gave the actor, in its WAITING result). The actor is always run with `--draft-only`: it writes to
+the PR only when its own live gate decides DRAFT, and for any other decision (a merge, an enqueue, a hand-off) it writes
+nothing. `--no-auto-draft` turns both off.
+
+A Draft agent's result is written once, so a `DRAFT-BLOCKED` it reports cannot be taken back when the agent then recovers
+(a check that timed out on the CI runner and is re-run, with a gate waiting to mark the PR Ready once it passes). The runner
+reads only GitHub for that: after the report it keeps waiting while a check of the PR's HEAD is running (or was less than
+`--blocked-quiet` seconds ago), up to the phase timeout, and goes on when the PR turns Ready with a valid signal, in the
+merge train or merged; when nothing runs for `--blocked-quiet` seconds, the agent has exited or GitHub cannot be read, it
+stops on the agent's report as before. `--no-blocked-wait` stops at once. It writes nothing to GitHub either way.
+
+A run is given PR numbers, or Issues (`--issue N`, repeated; the two do not mix). For an Issue the runner starts its skill
+(issue-to-pr, `--issue-command`, in a window `<N>-issue`) with a task and waits for the one result the skill publishes
+(`--issue-timeout`), and the PR the skill hands over (if it does) is driven to merge exactly as a PR given on the command
+line is; only then does the next Issue start, from origin's tip, which the runner fast-forwards the checkout to first. The
+skill's outcomes are three kinds: a handed-over PR (READY_FOR_REVIEW, READY_UNVERIFIED, DRAFT_PR_CREATED, DRAFT_CI_BLOCKED,
+DRAFT_PENDING) is checked against this run (this repository's, not a fork, on the branch the task started from, a branch
+named `issue/<N>-`, at the reported HEAD, in this checkout, containing the commit the Issue started from) and then driven; an
+outcome with nothing to drive (INVALID, NEEDS_DECISION, EXISTING_PR, EXISTING_WORK, CLOSED) is recorded and the batch goes
+on; BLOCKED, a timeout, an agent that exits, a result that is not this task's or not valid, or a PR that is not the Issue's
+stops the batch, with the windows open. An Issue that an umbrella handled for an earlier one is reported as covered. Every
+Issue gets a line in the summary, which a stop prints too. The default branch of origin must carry the Issue phase
+(`pr_loop_result.py`) and the skill's support for it (`.agents/skills/issue-to-pr/SKILL.md`), or the runner refuses to start.
 """
 from __future__ import annotations
 
@@ -94,10 +122,11 @@ sys.path[:0] = [str(SKILLS / skill / "scripts") for skill in ("pr-review-merge",
 import bounded_run  # the one way this runner starts a command (tests/test_bounded_run_lint.py)
 from checkout_preflight import (HEX, GitError, check_checked_out_elsewhere, check_dirty, check_ignored_collisions,
                                 check_in_progress)
-from gh_runtime import GitHubError, Repo, issue_comments, pr_view, timeline_events, viewer_login
+from gh_runtime import GitHubError, Repo, issue_comments, pr_checks, pr_view, timeline_events, viewer_login
 from list_ready import QUEUE_LABEL
 from needs_person import LABEL as PERSON_LABEL, latest_marker
-from pr_loop_result import NONCE, OUTCOMES, SHA, TASK_DIR
+from pr_loop_result import (ISSUE_PHASE, ISSUE_PHASE_MARKER, NONCE, OUTCOMES, PHASE_OUTCOMES, SHA, TASK_DIR, issue_group,
+                            issue_result_problem, valid_evidence_path)
 import ready_signal  # only LABEL, assess and SignalError: this runner reads the signal, it never writes one
 
 
@@ -110,6 +139,15 @@ READ_ATTEMPTS = 3
 # finding, runs the checks and waits for CI took about two and a half hours in a real run, and 7200 seconds gave up on an agent
 # that was still working.
 PHASE_TIMEOUT = 14400
+# What `--blocked-quiet` defaults to, in seconds: how long a PR may show no sign of recovery (no check of its HEAD running,
+# still a Draft) after its Draft agent reported DRAFT-BLOCKED before the run stops on that report. Fifteen minutes, because
+# between two attempts at a failed check (an agent re-runs it, sees it fail, runs it again) and between the last check
+# going green and the gate marking the PR Ready, nothing is running on GitHub for a few minutes.
+BLOCKED_QUIET = 900
+# What `--issue-timeout` defaults to, in seconds: the wait for ONE Issue agent's result. Twelve hours, because a run of
+# issue-to-pr covers the analysis, the fix, the independent review, the repository's own evidence runs (target runs included)
+# and CI before it reports, so it takes longer than any phase of a PR.
+ISSUE_TIMEOUT = 43200
 
 # What `--checkout` defaults to, in the words of its help text and of `.agents/skills/_shared/pr-loop.md`.
 CHECKOUT_DEFAULT = "the root of the git work tree that contains the current directory"
@@ -135,10 +173,50 @@ GIT_CHANGES = {"fetch": 600, "merge": 120, "switch": 120}
 KILL_AFTER = 30
 DRAIN = 5
 POLL = 1
+# The guarded actor of the Ready skill, which the runner runs itself, and only for a Draft (see `Batch.draft_conflict` and
+# `Batch.draft_pending`), and how long one run of it may take (it holds the repository's mutation lock and reads the PR back up
+# to six times, five seconds apart, after each write), in seconds; and the most the runner reads of an evidence file an agent
+# named, in bytes. Module constants.
+ACTOR = SKILLS / "pr-review-merge" / "scripts" / "apply_decision.py"
+ACTOR_TIMEOUT = 600
+EVIDENCE_LIMIT = 1 << 20
 
 
 class Stop(RuntimeError):
     pass
+
+
+class DraftPending(Stop):
+    """A Ready-phase `WAITING` result that carries `draft_evidence`: the agent confirmed a Draft and could not run the guarded
+    actor (the approval of its own sandbox refused it). `evidence` is the path it named and `head` the HEAD it judged. A Stop,
+    so that a caller that does not handle it stops with the same words as for any other `WAITING` result."""
+
+    def __init__(self, message, evidence, head):
+        super().__init__(message)
+        self.evidence, self.head = evidence, head
+
+
+class Blocked(Stop):
+    """A Draft-phase `DRAFT-BLOCKED` result at the PR's current HEAD: the agent could not finish and said why (`reason`).
+    A Stop, so that a caller that does not handle it stops with the same words as for any other result; `Batch.run_pr` waits
+    a while for the PR to recover (`Batch.blocked_wait`) unless `--no-blocked-wait` says not to."""
+
+    def __init__(self, message, head, reason):
+        super().__init__(message)
+        self.head, self.reason = head, reason
+
+
+class Dispatch:
+    """One task given to one agent, from the moment it is submitted until the run hands over from that phase or the runner
+    takes the PR back (`Batch.run_pr`). What belongs to a dispatch lives here and nowhere else, so that it ends with it: the
+    task (`task_path`, `task`), how many polls found the agent gone (`exited`) and the state of `Batch.blocked_wait`
+    (`idle_since`: when the checks were first seen idle, None while one runs; `said`: the last thing told, so a change is
+    told once)."""
+    __slots__ = ("role", "agent", "task_path", "task", "exited", "idle_since", "said")
+
+    def __init__(self, role, agent, task_path, task):
+        self.role, self.agent, self.task_path, self.task = role, agent, task_path, task
+        self.exited, self.idle_since, self.said = 0, None, None
 
 
 class ForwardInterrupted(KeyboardInterrupt):
@@ -405,8 +483,8 @@ LIST_FORMAT = "|".join(("#{pane_id}", "#{window_id}", "#{pane_dead}", "#{pane_in
                         "#{start_time}", *(f"#{{q:{name}}}" for name in LIST_TEXT)))
 _SHAPES = (re.compile(r"%[0-9]+"), re.compile(r"@[0-9]+"), re.compile(r"[01]"), re.compile(r"[01]"), re.compile(r"[0-9]*"),
            re.compile(r"[0-9]+"), re.compile(r"[0-9]+"))
-# The windows the runner names for its agents: `<PR>-draft` and `<PR>-ready`.
-AGENT_WINDOW = re.compile(r"[1-9][0-9]*-(?:draft|ready)")
+# The windows the runner names for its agents: `<PR>-draft`, `<PR>-ready` and (Issue mode) `<N>-issue`.
+AGENT_WINDOW = re.compile(r"[1-9][0-9]*-(?:draft|ready|issue)")
 
 
 class Pane(NamedTuple):
@@ -520,8 +598,9 @@ def started_with(shown):
 
 
 def agent_role(window):
-    """`(PR number, phase)` of a window named for an agent, `<PR>-draft` or `<PR>-ready` (AGENT_WINDOW), else None. The one
-    place that reads such a name."""
+    """`(number, phase)` of a window named for an agent (AGENT_WINDOW), else None: `(PR number, "draft")` for `<PR>-draft`,
+    `(PR number, "ready")` for `<PR>-ready`, and `(Issue number, ISSUE_PHASE)` for the `<N>-issue` window of an Issue run (the
+    number is an Issue's there, not a PR's). The one place that reads such a name."""
     if AGENT_WINDOW.fullmatch(window) is None:
         return None
     number, phase = window.split("-")
@@ -537,9 +616,10 @@ def agent_path(executable):
 
 def runners_own(pane, top, session):
     """Whether `pane` is one this runner started for the checkout `top`: all of them on one row of the listing. Its session
-    is exactly `session`, its window is named `<PR>-draft` or `<PR>-ready`, it was started in `top` itself (not below it, not
-    a sibling whose name starts the same: the real paths are equal), and with the command `exec <absolute path>`, which is
-    how the runner starts every agent and not how a pane you open is started. The tmux server comes from the same row."""
+    is exactly `session`, its window is named `<PR>-draft`, `<PR>-ready` or `<N>-issue` (`agent_role`), it was started in `top`
+    itself (not below it, not a sibling whose name starts the same: the real paths are equal), and with the command `exec
+    <absolute path>`, which is how the runner starts every agent and not how a pane you open is started. The tmux server comes
+    from the same row."""
     return pane.session == session and agent_role(pane.window) is not None and \
         bool(pane.start_path) and os.path.realpath(pane.start_path) == os.path.realpath(top) and \
         started_with(pane.start_command) is not None
@@ -581,20 +661,38 @@ def printable(text):
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
+def write_task(top, build):
+    """Make the task file of a new nonce in the task directory of the checkout `top`, holding `build(nonce)` (a task is
+    created once and never rewritten), and return `(path, task)`. The one place that writes a task."""
+    nonce = uuid.uuid4().hex
+    base = top / TASK_DIR
+    base.mkdir(mode=0o700, exist_ok=True)
+    directory = base / nonce
+    directory.mkdir(mode=0o700)
+    task = build(nonce)
+    path = directory / "task.json"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(task))
+    return path, task
+
+
 class Checkout:
     """The operator's own checkout, inspected once at startup and verified again before every dispatch. Everything
     here READS it, except three things: the lock file in its git directory; only when git does not ignore the task and
     evidence directories yet, two lines appended to its git exclude file; and, only when the checkout is strictly
     behind origin's tip or on another branch, the fast-forward and switch to exactly that tip: the objects and the remote-tracking ref
     `git fetch` writes, the default branch that `git merge --ff-only` (on it) or a local `git fetch .` (from another
-    branch) moves, and the index, work tree and HEAD that the merge or `git switch` change. `dry_run` inspects without any
-    of them (and without tmux); a refusal is a Stop. `reuse` (a `Reuse`, only with `--reuse-idle-agents`) makes the first
-    step, the look at the panes an earlier run left, `reserve_panes` instead of `check_panes`: the panes it accepts are kept
-    in `reserved` for the dispatch to adopt."""
+    branch) moves, and the index, work tree and HEAD that the merge or `git switch` change; a run given Issues does that
+    fast-forward again between two Issues (`refresh`). `dry_run` inspects without any of them (and without tmux); a refusal is
+    a Stop. `reuse` (a `Reuse`, only with `--reuse-idle-agents`) makes the first step, the look at the panes an earlier run
+    left, `reserve_panes` instead of `check_panes`: the panes it accepts are kept in `reserved` for the dispatch to adopt."""
 
-    def __init__(self, repo, directory=None, *, dry_run=False, reuse=None):
+    def __init__(self, repo, directory=None, *, dry_run=False, reuse=None, issue_mode=False):
         self.repo, self.dry_run, self.lock_fd, self.would_add = repo, dry_run, None, []
         self.reuse, self.reserved = reuse, {}
+        # Issue mode (`--issue`): the tip must also carry what the Issue phase needs (`check_issue_support`), and the checkout is
+        # fast-forwarded again between two Issues (`refresh`; `refreshed` lists each of those: `(from, to)`).
+        self.issue_mode, self.refreshed = issue_mode, []
         # What the fast-forward is doing or did: `forwarding` is set before the fetch starts, `forwarded` when the merge
         # has landed on the tip, `would_forward` is what a dry run found: `(local, tip, whether the tip is in the checkout)`.
         self.forwarding = self.forwarded = self.would_forward = None
@@ -738,8 +836,9 @@ class Checkout:
     def check_tip(self, branch, tip):
         """The skills run from this checkout, so it must be origin's default branch AT origin's tip, or strictly behind it:
         then (a real run) it is fast-forwarded to that tip, see `forward`. Ahead, diverged and without a commit are
-        refused. Checked at startup only: the merge train moves origin during a batch, and that must not refuse the next
-        PR, nor update the checkout between two of them."""
+        refused. In a run given PR numbers it is checked at startup only: the merge train moves origin during a batch, and that
+        must not refuse the next PR, nor update the checkout between two of them. A run given Issues asks again between two of
+        them (`refresh`), because the next Issue starts from what the last one merged."""
         local = git(self.path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
                     ok=(0, 1)).stdout.strip()
         if local == tip:
@@ -789,6 +888,20 @@ class Checkout:
             if git(self.path, "cat-file", "-e", f"{tip}:{where}", ok=(0, 128), env={"GIT_NO_LAZY_FETCH": "1"}).returncode != 0:
                 raise Stop(f"origin's default branch {branch} at {tip[:12]} lacks {where}; "
                            "the skills it hosts could not report or sign")
+        if self.issue_mode:
+            self.check_issue_support(branch, tip)
+
+    def check_issue_support(self, branch, tip):
+        """Issue mode only: the tip must say that it can run the Issue phase, in the two files the phase needs (each carries
+        `ISSUE_PHASE_MARKER`): the result helper, which the Issue skill publishes through, and the Issue skill's own SKILL.md,
+        which is where it learns of `--pr-loop-task`. A default branch that predates either would start an agent that cannot
+        report, and the run would wait for `--issue-timeout`. Read on the tip itself, like the two helpers."""
+        for where, what in ((".agents/skills/_shared/scripts/pr_loop_result.py", "the issue phase of the result helper"),
+                            (".agents/skills/issue-to-pr/SKILL.md", "the Issue skill's support for --pr-loop-task")):
+            found = git(self.path, "cat-file", "-p", f"{tip}:{where}", ok=(0, 128), env={"GIT_NO_LAZY_FETCH": "1"})
+            if found.returncode != 0 or ISSUE_PHASE_MARKER not in found.stdout:
+                raise Stop(f"origin's default branch {branch} at {tip[:12]} lacks {what} ({where} does not say "
+                           f"{ISSUE_PHASE_MARKER}); an Issue agent could not report, or the runner could not read it")
 
     def check_forward(self, branch, base, tip, doing=None):
         """What must hold before the work tree at commit `base` becomes `tip`'s (which is in the checkout): the two helpers
@@ -1055,8 +1168,9 @@ class Checkout:
                 target = self.would_switch[2] if self.would_switch else branch
                 tell(f"would fetch origin's {target} at {tip[:12]} and fast-forward {target} from {local[:12]} to it")
                 if not known:
-                    unchecked = (f"; whether origin's {target} at {tip[:12]} is a fast-forward of {target}, has the two "
-                                 f"helpers{', moves no submodule' * bool(self.would_switch)} and leaves ignored files "
+                    helpers = "the two helpers" + (" and the Issue phase's support" if self.issue_mode else "")
+                    unchecked = (f"; whether origin's {target} at {tip[:12]} is a fast-forward of {target}, has "
+                                 f"{helpers}{', moves no submodule' * bool(self.would_switch)} and leaves ignored files "
                                  f"alone, because {tip[:12]} is not in the checkout and a dry run does not fetch it")
             if self.would_switch:
                 other, sha, target = self.would_switch
@@ -1074,7 +1188,8 @@ class Checkout:
         """Before every dispatch: back on the branch and commit the run started on (the default branch at the tip after the
         startup fast-forward or switch, when there was one), clean, no git operation in progress. The tip of origin is
         not read again, the checkout is not fast-forwarded again and not switched back: origin moves while a batch runs,
-        and a skill that leaves another branch stops the run."""
+        and a skill that leaves another branch stops the run. (`refresh`, which an Issue run calls between two Issues, is the
+        one thing that moves the checkout again, and it begins with this.)"""
         suffix = "; nothing was dispatched"
         self.check_operation(suffix)
         ref, sha = self.current()
@@ -1086,17 +1201,61 @@ class Checkout:
         self.check_clean(suffix)
 
     def task(self, repo, number, phase, head):
-        nonce = uuid.uuid4().hex
-        base = self.path / TASK_DIR
-        base.mkdir(mode=0o700, exist_ok=True)
-        directory = base / nonce
-        directory.mkdir(mode=0o700)
-        task = dict(version=1, repo=f"{repo.owner}/{repo.name}", pr=number, phase=phase,
-                    nonce=nonce, start_head=head)
-        path = directory / "task.json"
-        with path.open("x", encoding="utf-8") as stream:
-            stream.write(json.dumps(task))
-        return path, task
+        return write_task(self.path, lambda nonce: dict(version=1, repo=f"{repo.owner}/{repo.name}", pr=number, phase=phase,
+                                                        nonce=nonce, start_head=head))
+
+    def issue_task(self, repo, issue):
+        """The task of an Issue run (`pr_loop_result.ISSUE_TASK_KEYS`): the repository, the Issue, and the branch and commit
+        the checkout is on, which the Issue's PR must have started from (`Batch.check_issue_pr`). Nothing of the Issue's text
+        is in it."""
+        return write_task(self.path, lambda nonce: dict(version=1, repo=f"{repo.owner}/{repo.name}", issue=issue,
+                                                        phase=ISSUE_PHASE, nonce=nonce,
+                                                        base_branch=self.branch.removeprefix("refs/heads/"),
+                                                        base_sha=self.head))
+
+    def refresh(self):
+        """Issue mode, between two Issues: put the checkout at origin's tip again, with the startup fast-forward's own checks and
+        refusals (`check_tip`: fetch of exactly the tip by its SHA, `git merge --ff-only`, nothing but a checkout strictly
+        behind the tip is moved, the two helpers and the Issue phase's support on the tip, no submodule, no ignored path), after
+        `verify` (back on the branch and commit the run is at, clean, nothing in progress). The merge train moved origin since
+        the last Issue, and the next one must start from what it merged: the task records this commit, and the skills the agents
+        run come from this tree. A refusal, or a default branch that origin now calls something else, is a Stop."""
+        self.verify()
+        branch, tip = self.origin_head()
+        if f"refs/heads/{branch}" != self.branch:
+            raise Stop(f"origin's default branch is now {printable(branch)}, not {self.branch.removeprefix('refs/heads/')}, "
+                       f"which this run's checkout {self.path} is on; start the runner again")
+        startup, self.forwarded, self.forwarding = self.forwarded, None, None
+        try:
+            self.check_tip(branch, tip)
+        except KeyboardInterrupt as exc:
+            if isinstance(exc, ForwardInterrupted) or not self.forwarding:
+                raise
+            was, local, target = self.forwarding
+            raise ForwardInterrupted(f"Interrupted while fast-forwarding {was} in {self.path} (from {local[:12]} to "
+                                     f"{target[:12]}); check it with git status before the next run. The task files under "
+                                     f"{self.path / TASK_DIR} and any agent window still open in tmux session {self.session} "
+                                     "were kept.") from None
+        else:
+            if self.forwarded:
+                self.refreshed.append(self.forwarded)
+            self.head = tip
+        finally:
+            self.forwarded = startup
+
+    def contains(self, sha, of=None):
+        """Whether the commit `sha` is in the history of the commit `of` (default: the one the checkout is at, `self.head`).
+        False also when the checkout does not have `sha` (yet): it is never fetched."""
+        done = git(self.path, "merge-base", "--is-ancestor", sha, of or self.head, ok=(0, 1, 128),
+                   env={"GIT_NO_LAZY_FETCH": "1"})
+        return done.returncode == 0
+
+    def local_branch(self, name):
+        """The commit the local branch `name` is at in this checkout, or None when there is no such branch (or `name` is not a
+        valid branch name: it comes from GitHub, and is judged by git before it is used)."""
+        if git(self.path, "check-ref-format", f"refs/heads/{name}", ok=(0, 1)).returncode != 0:
+            return None
+        return git(self.path, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", ok=(0, 1)).stdout.strip() or None
 
     def finish(self):
         """The run is over: say what it left where. It deletes nothing; the lock goes with the process."""
@@ -1112,8 +1271,10 @@ class Checkout:
             changed = (f"The runner changed {self.path} only by fast-forwarding {branch} from "
                        f"{self.forwarded[0][:12]} to {self.forwarded[1][:12]} at the start; nothing else in it was deleted "
                        "or reset.")
+        between = (f" Between Issues it fast-forwarded {branch} {len(self.refreshed)} time(s), from "
+                   f"{self.refreshed[0][0][:12]} to {self.refreshed[-1][1][:12]}.") if self.refreshed else ""
         tell(f"Kept: the task files under {self.path / TASK_DIR} and any agent window still open in tmux session "
-             f"{self.session}; close the agents still running in {self.path} before the next run. {changed}")
+             f"{self.session}; close the agents still running in {self.path} before the next run. {changed}{between}")
 
 
 PROMPT = re.compile(r"^(?:[›❯](?:\s.*)?|>)$")
@@ -1235,7 +1396,8 @@ class Agent:
             raise Stop("tmux did not return a pane ID")
         # The pane, and the tmux server that made it: a pane ID means this pane only on that server.
         self.pane, self.server = made[1], (made[2], made[3])
-        tell(f"PR #{number} {phase} agent: {self.pane} in window {self.window} of tmux session {self.session}")
+        tell(f"{'Issue' if phase == ISSUE_PHASE else 'PR'} #{number} {phase} agent: {self.pane} in window {self.window} of "
+             f"tmux session {self.session}")
         command("tmux", "set-option", "-w", "-t", self.pane, "remain-on-exit", "on")
 
     def start(self, directory, shell_command):
@@ -1362,14 +1524,45 @@ def check_result(path, task, head):
     if not isinstance(report, dict) or any(report.get(key) != value for key, value in task.items()):
         raise Stop("skill result does not belong to this dispatch")
     judged, outcome, reason = report.get("head_sha"), report.get("outcome"), report.get("reason")
+    evidence = report.get("draft_evidence")
     if not isinstance(judged, str) or not SHA.fullmatch(judged) or \
        not isinstance(outcome, str) or outcome not in OUTCOMES[task["phase"]] or \
-       not isinstance(reason, str) or (reason and not reason.isprintable()):
+       not isinstance(reason, str) or (reason and not reason.isprintable()) or \
+       (evidence is not None and (outcome != "WAITING" or not valid_evidence_path(evidence))):
         raise Stop("invalid skill result")
     if judged.lower() == head and outcome not in ("READY", "DRAFT", "ENQUEUED", "MERGED"):
         kind = report.get("wait_kind")
         detail = f" ({kind})" if kind in ("person", "transient") else ""
-        raise Stop(f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}")
+        message = f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}"
+        if evidence is not None:
+            raise DraftPending(message, evidence, head)
+        if outcome == "DRAFT-BLOCKED":
+            raise Blocked(message, head, reason)
+        raise Stop(message)
+
+
+def check_issue_result(path, task):
+    """The result an Issue agent published beside its task: None while there is none, the report (a dict) when it is a valid
+    one for this task, else a Stop. What a valid result is lives in `pr_loop_result.issue_result_problem`, the function the
+    skill's helper checks it with before it publishes, so the two cannot disagree. A result of another dispatch (another
+    repository, Issue or nonce, or a PR phase's: its keys are another set) is refused as it is by `check_result`."""
+    result = path.with_name("result.json")
+    if not result.exists():
+        return None
+    with result.open("rb") as stream:
+        data = stream.read(READ_LIMIT)
+    if len(data) > READ_LIMIT - 1:
+        raise Stop("skill result exceeded the size limit")
+    try:
+        report = json.loads(data)
+    except ValueError:
+        raise Stop("skill result is not valid JSON") from None
+    if not isinstance(report, dict) or any(report.get(key) != value for key, value in task.items()):
+        raise Stop("skill result does not belong to this dispatch")
+    problem = issue_result_problem(report)
+    if problem:
+        raise Stop(f"invalid skill result: {printable(problem)[:200]}")
+    return report
 
 
 # ---- `--clean`: what a stopped or interrupted run left -----------------------------------------------------------------
@@ -1638,6 +1831,17 @@ def read_small(dir_fd, name):
         os.close(fd)
 
 
+def task_subject(task):
+    """What a task names, as the listing of `--clean` says it: `PR #N <phase>` for a task of a PR phase, `Issue #N issue` for
+    one of the Issue phase; None for anything else (a task of no phase this runner writes)."""
+    phase = task.get("phase")
+    if phase == ISSUE_PHASE and type(task.get("issue")) is int:
+        return f"Issue #{task['issue']} {phase}"
+    if isinstance(phase, str) and phase in OUTCOMES and type(task.get("pr")) is int:
+        return f"PR #{task['pr']} {phase}"
+    return None
+
+
 def read_task_directory(fd, nonce):
     """The TaskDir of the directory `nonce`, opened as `fd` (read through descriptors: nothing here follows a symlink). `problem`
     is why it must not be removed, the first of: it is not the user's, `task.json` is missing, unreadable or another task's,
@@ -1650,12 +1854,12 @@ def read_task_directory(fd, nonce):
     try:
         data, stamp = read_small(fd, "task.json")
         task = json.loads(data) if len(data) < READ_LIMIT else None
-        if not isinstance(task, dict) or task.get("nonce") != nonce or type(task.get("pr")) is not int or \
-           task.get("phase") not in OUTCOMES:
+        named = task_subject(task) if isinstance(task, dict) and task.get("nonce") == nonce else None
+        if named is None:
             subject = "task.json is not this directory's task"
             problems.append("its task.json is not this directory's task")
         else:
-            subject = f"PR #{task['pr']} {task['phase']}"
+            subject = named
     except FileNotFoundError:
         subject = "no task.json"
         problems.append("it has no task.json")
@@ -1667,7 +1871,8 @@ def read_task_directory(fd, nonce):
         data, _ = read_small(fd, "result.json")
         report = json.loads(data) if len(data) < READ_LIMIT else None
         outcome = report.get("outcome") if isinstance(report, dict) else None
-        result = outcome if isinstance(task, dict) and outcome in OUTCOMES.get(task.get("phase"), ()) else "unreadable"
+        phase = task.get("phase") if isinstance(task, dict) else None
+        result = outcome if isinstance(phase, str) and outcome in PHASE_OUTCOMES.get(phase, ()) else "unreadable"
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -1931,6 +2136,97 @@ class Clean:
         return removed
 
 
+def conflicting(view):
+    """GitHub says the PR cannot be merged into its base as it stands."""
+    return view.get("mergeable") == "CONFLICTING" or view.get("mergeStateStatus") == "DIRTY"
+
+
+def read_evidence(path):
+    """The evidence file an agent named, as the JSON object it holds, read once through one descriptor: a regular file that
+    is not a symlink, owned by the user the runner runs as, at most EVIDENCE_LIMIT bytes. A Stop says what is wrong. The
+    guarded actor judges its content again; this only decides whether the runner may hand it over."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Stop(f"cannot open {printable(path)}: {exc.strerror}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > EVIDENCE_LIMIT:
+            raise Stop(f"{printable(path)} is not a regular file of yours of at most {EVIDENCE_LIMIT} bytes")
+        data = os.read(fd, EVIDENCE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    try:
+        evidence = json.loads(data)
+    except ValueError:
+        raise Stop(f"{printable(path)} is not JSON") from None
+    if not isinstance(evidence, dict):
+        raise Stop(f"{printable(path)} is not a JSON object")
+    return evidence
+
+
+def run_actor(repo, number, evidence, directory):
+    """One `apply_decision.py --execute --draft-only` of the Ready skill on `evidence` (a dict), with the checkout `directory`
+    as its worktree, and the report it prints. The evidence goes in on the actor's standard input (`--evidence /dev/stdin`,
+    which the actor reads once): no file is made and none is left, and what the actor judges is exactly what the runner read.
+    The actor judges the live gate again and, because of `--draft-only`, writes to the PR only when that gate decides DRAFT: a
+    gate that decides anything else (a MERGE included: no queue label) writes nothing and is reported as a dry run is
+    (`DRY_RUN_MERGE`, or `WAITING`). It reads the PR back before it reports a Draft. A run that prints no report is an ERROR
+    report."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    done = run([sys.executable, "-s", "-B", str(ACTOR), "--repo", repo.raw, "--pr", str(number), "--evidence", "/dev/stdin",
+                "--worktree", str(directory), "--execute", "--draft-only"], cwd=directory, env=env, data=json.dumps(evidence),
+               timeout=ACTOR_TIMEOUT)
+    try:
+        report = json.loads(done.stdout)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict) or not isinstance(report.get("outcome"), str):
+        return {"outcome": "ERROR", "error": f"the actor exited {done.returncode} without a report: "
+                                             f"{done.stderr.strip()[:300]}"}
+    return report
+
+
+def actor_said(report):
+    """What the actor's report says, in one line: its outcome and its error, or the first reason of its gate."""
+    gate = report.get("gate") if isinstance(report.get("gate"), dict) else {}
+    reasons = gate.get("reasons") if isinstance(gate.get("reasons"), list) else []
+    text = report.get("error") or (reasons[0] if reasons else "")
+    return f"{report['outcome']}: {printable(str(text))[:300]}"
+
+
+class IssueOutcome(NamedTuple):
+    """What one Issue came to: its line in the summary, the HEAD of the PR that was merged (the HEAD of the view in which GitHub
+    said MERGED; None only when the Issue handed over no PR, never for a merged PR whose HEAD is unknown), and the umbrella
+    the skill handled with its sub-issues (None and an empty list outside umbrella mode)."""
+    line: str
+    merged_head: object
+    umbrella: object
+    members: list
+
+
+# What the summary of an Issue run says of an Issue (`Batch.say_summary`), one function for each way it can end, so that the
+# lines are written once and `.agents/skills/_shared/pr-loop.md` can be held to them.
+NOT_STARTED = "not started"
+
+
+def merged_line(pr):
+    return f"PR #{pr} merged"
+
+
+def skipped_line(outcome, reason, pr=None):
+    return f"skipped {outcome}: {printable(reason)}" + (f"; PR #{pr} is not driven" if pr else "")
+
+
+def covered_line(umbrella):
+    return f"covered by umbrella #{umbrella}"
+
+
+def stopped_line(reason):
+    return f"stopped: {reason}"
+
+
 # ---- `--reuse-idle-agents`: the agents an earlier run left ---------------------------------------------------------------
 
 class Reuse(NamedTuple):
@@ -1949,6 +2245,8 @@ def unfit(row, panes, top, session, reuse):
     if not runners_own(row, top, session):
         return "it is not provably the runner's"
     number, phase = agent_role(row.window)
+    if phase == ISSUE_PHASE:
+        return f"it is the Issue agent of Issue #{number}, and --reuse-idle-agents reuses only draft and ready agents"
     wanted = reuse.paths.get(phase)
     if wanted is None:
         return f"the {phase} agent of this run cannot be found, so it cannot be told whether the pane runs it"
@@ -2021,6 +2319,17 @@ class Batch:
         # With `--reuse-idle-agents`: what a pane is adopted against, and the agents adopted that have not been given a task yet,
         # each with the row it was reserved as (`adopt`, `prove_idle`).
         self.reuse, self.unproven = None, {}
+        # Issue mode: the line of the summary for each Issue, in the order they were given (`run_issues`).
+        self.status = {}
+
+    @property
+    def issues(self):
+        """The Issues of an Issue run, as given (`--issue`); empty in a run given PR numbers."""
+        return list(getattr(self.args, "issue", None) or [])
+
+    def checkout_options(self):
+        """What a `Checkout` is told beyond the usual: that the run is given Issues, and so needs more of the default branch."""
+        return {"issue_mode": True} if self.issues else {}
 
     def account(self):
         """The login `gh` runs as: asked once per Batch, a login does not change while the runner works."""
@@ -2031,16 +2340,21 @@ class Batch:
     def run(self):
         if self.args.dry_run:
             return self.dry_run()
+        if self.args.reuse_idle_agents and self.issues:
+            raise Stop("--reuse-idle-agents does not go with --issue: an Issue run starts its own agents")
         if self.args.reuse_idle_agents:
             self.reuse = Reuse(tuple(self.args.pr), {phase: agent_path(getattr(self.args, phase + "_agent"))
                                                       for phase in ("draft", "ready")})
         # The checkout is inspected before the first PR is read and before an agent is started: a refusal costs nothing.
-        self.checkout = Checkout(self.repo, self.args.checkout, reuse=self.reuse)
+        self.checkout = Checkout(self.repo, self.args.checkout, reuse=self.reuse, **self.checkout_options())
         self.checkout.announce()
         interrupted = False
         try:
-            for number in self.args.pr:
-                self.drive(number)
+            if self.issues:
+                self.run_issues()
+            else:
+                for number in self.args.pr:
+                    self.drive(number)
         except KeyboardInterrupt:
             interrupted = True  # main says what was kept
             raise
@@ -2048,6 +2362,7 @@ class Batch:
             self.release_finished()
             if not interrupted:
                 self.checkout.finish()
+            self.say_summary()
 
     def close_finished(self):
         """Close the agents the runner is done with, each one once, in the order they finished. A failure is a Stop;
@@ -2100,9 +2415,11 @@ class Batch:
         tmux, nothing written. A refusal is reported after the phases, so that one run shows both."""
         refusal, checkout = None, None
         try:
-            checkout = Checkout(self.repo, self.args.checkout, dry_run=True)
+            checkout = Checkout(self.repo, self.args.checkout, dry_run=True, **self.checkout_options())
         except Stop as exc:
             refusal = exc
+        if self.issues:
+            self.dry_issues()
         for number in self.args.pr:
             self.drive(number)
         if refusal is not None:
@@ -2111,9 +2428,95 @@ class Batch:
 
     def drive(self, number):
         try:
-            self.run_pr(number)
+            return self.run_pr(number)
         except (Stop, GitHubError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise Stop(f"PR #{number}: {exc}") from exc
+
+    def draft_conflict(self, number):
+        """A Ready PR that GitHub reports as conflicting with its base needs no review to be sent back: the Ready skill's gate
+        decides DRAFT before it looks at any evidence (`review_gate.train_alignment`), so dispatching the agent only costs a
+        round, and, where the approval of the agent's sandbox refuses the actor, ends in a stop. The runner runs the guarded
+        actor itself. True when the PR is a Draft now; False (the PR changed, a fresh read says otherwise, the actor does not
+        decide DRAFT) and the Ready agent is dispatched as it always was."""
+        view, phase, _ = self.read(number)
+        if phase != "ready" or not conflicting(view):
+            return False
+        head = head_of(view)
+        tell(f"PR #{number}: Ready, and GitHub reports a merge conflict with {printable(str(view.get('baseRefName', 'its base')))}; "
+             "the runner converts it to Draft with the guarded actor, for pr-ready to integrate the base")
+        report = run_actor(self.repo, number, {
+            "observed_head": head, "observed_base": view.get("baseRefOid"),
+            "summary": "Operational base-alignment gate only: GitHub reports a merge conflict; scripts/pr_loop.py found no "
+                       "review to save and ran none."}, self.checkout.path)
+        if report["outcome"] == "DRAFT-BLOCKED":
+            tell(f"PR #{number}: converted to Draft by the guarded actor")
+            return True
+        tell(f"PR #{number}: the guarded actor did not convert it to Draft ({actor_said(report)}); dispatching the Ready agent")
+        return False
+
+    def draft_pending(self, number, pending):
+        """The Ready agent confirmed a Draft and could not run the guarded actor (`DraftPending`). The runner runs it on a
+        copy of the evidence the agent named: the actor judges the live gate again, so a PR that is no longer the one the agent
+        judged is left as it is. Returns when the PR is a Draft or has moved on; a Stop, in the words of the agent's result and
+        of the actor's report, when the actor does not convert it. The caller has dropped the dispatch by then, so a PR that
+        has moved on is read like one the run has not seen: a Draft gets the Draft agent, a Ready PR at a new HEAD with a valid
+        signal gets a Ready agent for that HEAD (counted by `--max-actions`), one without a valid signal is a Stop, and the
+        merge train and a merge are what they always were."""
+        view, phase, _ = self.read(number)
+        if phase != "ready" or head_of(view) != pending.head:
+            tell(f"PR #{number}: the PR is {phase} or has a new HEAD since the agent judged it; the runner does not run the actor")
+            return
+        self.checkout.verify()
+        try:
+            evidence = read_evidence(pending.evidence)
+        except Stop as exc:
+            raise Stop(f"{pending}; the runner cannot use the evidence the agent named: {exc}") from None
+        tell(f"PR #{number}: running the guarded actor on the evidence the agent named, for the Draft it confirmed")
+        report = run_actor(self.repo, number, evidence, self.checkout.path)
+        if report["outcome"] != "DRAFT-BLOCKED":
+            raise Stop(f"{pending}; the runner ran the guarded actor on the agent's evidence and it reported {actor_said(report)}")
+        tell(f"PR #{number}: converted to Draft by the guarded actor")
+
+    def checks_running(self, number):
+        """True when a check of the PR's HEAD is queued or running (`gh pr checks` bucket `pending`), False when none is, None
+        when GitHub cannot be read (the reads are retried like `read`)."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                return any(check.get("bucket") == "pending" for check in pr_checks(self.repo, number))
+            except GitHubError as exc:
+                if attempt == READ_ATTEMPTS:
+                    tell(f"PR #{number}: cannot read the PR's checks ({exc})")
+                    return None
+                tell(f"PR #{number}: GitHub read of the checks failed ({attempt}/{READ_ATTEMPTS}): {exc}")
+                time.sleep(self.args.poll_interval)
+
+    def blocked_wait(self, number, blocked, dispatch):
+        """The Draft agent reported `DRAFT-BLOCKED` at the PR's current HEAD (`Blocked`), and the PR may still recover without
+        it: the agent can be re-running a check that timed out (an infrastructure failure, not the PR's), with a gate waiting
+        to mark the PR Ready once it passes, and a result is written once and cannot say so. A PR whose HEAD has a check
+        running, or that was seen running one less than `--blocked-quiet` seconds ago, is waited for, up to the phase timeout
+        like any Draft; the caller then reads the next state of the PR as always, and a PR that turns Ready with a valid signal
+        is dispatched. When nothing runs for `--blocked-quiet` seconds, or GitHub cannot be read, this raises `blocked` itself:
+        the run stops on the agent's report, as it did before. The state it keeps (when the checks were first seen idle, and the
+        last thing said) lives on the `dispatch`: every Draft dispatch starts its own quiet window and tells its own news."""
+        running = self.checks_running(number)
+        if running is None:
+            raise blocked
+        now = time.monotonic()
+        if running:
+            dispatch.idle_since = None
+        elif dispatch.idle_since is None:
+            dispatch.idle_since = now
+        if dispatch.said != running:
+            dispatch.said = running
+            tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}); "
+                 + ("a check of this HEAD is still running, so the runner waits for the PR to become Ready with a valid signal"
+                    if running else f"no check of this HEAD is running, so the runner waits up to {self.args.blocked_quiet:g} "
+                                    "seconds for something to change")
+                 + " (--no-blocked-wait stops at once)")
+        if dispatch.idle_since is not None and now - dispatch.idle_since >= self.args.blocked_quiet:
+            tell(f"PR #{number}: nothing changed in {self.args.blocked_quiet:g} seconds; stopping on the Draft agent's report")
+            raise blocked
 
     def read(self, number):
         """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried; a Stop (a PR that
@@ -2128,16 +2531,27 @@ class Batch:
                 time.sleep(self.args.poll_interval)
 
     def run_pr(self, number):
+        """Drive one PR to merge. Returns the view GitHub answered in the observation that said MERGED (None for `--dry-run`,
+        which drives nothing), so that a caller that needs the merged HEAD takes it from that answer and never reads the PR
+        again afterwards."""
         agents = {}
-        active = None
-        current, task_path, task = None, None, None
+        active = None  # the `Dispatch` under way, or None: everything that belongs to one dispatch lives on it
+        current = None  # the phase the run is occupied with: the one `active` is working on, or the merge train
         candidate, seen = None, 0
-        actions, exited = 0, 0
+        actions = 0  # run-wide on purpose, like `agents`: `--max-actions` counts per PR, and an idle agent is reused
         deadline = time.monotonic() + self.args.phase_timeout
         while True:
+            stuck = None  # the DRAFT-BLOCKED report this poll is waiting past, if it is
             view, phase, detail = self.read(number)
+            if active is None and current != "queued":
+                # With no dispatch running no phase is occupied (the merge train is the one phase that has no agent). A PR
+                # the runner took back from an agent (`draft_pending`, `draft_conflict`) is then read like a new one: its
+                # next phase is believed over STABLE_POLLS reads and dispatched, not mistaken for the one that was left.
+                current = None
             if self.args.dry_run:
-                tell(f"PR #{number}: {phase}" + (f" ({detail})" if phase == "unverified" else ""))
+                note = " (conflicts with its base: a run converts it to Draft first)" \
+                    if phase == "ready" and self.args.auto_draft and conflicting(view) else ""
+                tell(f"PR #{number}: {phase}" + (f" ({detail})" if phase == "unverified" else "") + note)
                 return
             # What a timeout says about a PR that was Ready without a signal when it ran out (the signal's author may be
             # another account than this runner's: the reason is in `detail`).
@@ -2150,10 +2564,30 @@ class Batch:
             if phase == current:
                 candidate, seen = None, 0
                 if active is not None and phase != "queued":
-                    check_result(task_path, task, head_of(view))
-                    dead, _, foreground = active[1].status()
-                    exited = exited + 1 if dead or foreground in SHELLS else 0
-                    if exited >= 2:
+                    try:
+                        check_result(active.task_path, active.task, head_of(view))
+                    except Blocked as blocked:
+                        if not self.args.blocked_wait:
+                            raise
+                        stuck = blocked
+                        self.blocked_wait(number, blocked, active)
+                    except DraftPending as pending:
+                        if not self.args.auto_draft:
+                            raise
+                        role, agent = active.role, active.agent
+                        tell(f"PR #{number}: the {role} agent confirmed a Draft it could not execute; waiting for it in "
+                             f"{agent.pane} to return to its prompt, then the runner runs the guarded actor")
+                        if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
+                            self.finished.append(agents.pop(role))
+                        active = None
+                        self.draft_pending(number, pending)
+                        deadline = time.monotonic() + self.args.phase_timeout
+                        continue
+                    dead, _, foreground = active.agent.status()
+                    active.exited = active.exited + 1 if dead or foreground in SHELLS else 0
+                    if active.exited >= 2:
+                        if stuck is not None:
+                            raise stuck  # nobody is left to mark the PR Ready: stop on what the agent reported
                         raise Stop(f"{phase} agent exited before GitHub confirmed a state change{unsigned}")
             else:
                 seen = seen + 1 if phase == candidate else 1
@@ -2163,14 +2597,24 @@ class Batch:
                 if current == "queued" and phase in ("ready", "unverified"):
                     raise Stop("left the merge train while still Ready; inspect the PR conversation")
                 if phase != "queued" and active is not None:
-                    role, agent = active
+                    role, agent = active.role, active.agent
                     tell(f"PR #{number}: waiting for the {role} agent in {agent.pane} to return to its prompt")
                     if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
                         self.finished.append(agents.pop(role))
                     # The agent publishes its result before it returns to its prompt, and GitHub may already show
                     # the next phase (a gate can mark the PR Ready and then report a blocker): read the result
                     # against a fresh HEAD before another role starts or the PR is reported done.
-                    check_result(task_path, task, head_of(self.read(number)[0]))
+                    try:
+                        check_result(active.task_path, active.task, head_of(self.read(number)[0]))
+                    except Blocked as blocked:
+                        # The PR recovered after the agent's report: GitHub shows it Ready with a valid signal at this HEAD
+                        # (`observe` read it), in the merge train or merged, and the guarded gate, not the agent's report,
+                        # is what says so.
+                        if not (self.args.blocked_wait and phase in ("ready", "queued", "merged")):
+                            raise
+                        tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}) at {blocked.head[:12]}, "
+                             f"but GitHub now shows the PR {phase}"
+                             + (" with a valid Ready signal" if phase == "ready" else "") + "; the runner goes on")
                     active = None
                 if phase == "unverified":
                     raise Stop(f"PR #{number} is Ready without a valid {ready_signal.LABEL} signal at HEAD "
@@ -2179,7 +2623,7 @@ class Batch:
                 if phase == "merged":
                     self.finished.extend(agents.values())
                     tell(f"PR #{number}: merged")
-                    return
+                    return view
                 deadline = time.monotonic() + self.args.phase_timeout
                 current = phase
                 if phase == "queued":
@@ -2189,6 +2633,9 @@ class Batch:
                         raise Stop("maximum agent dispatches reached")
                     check_pr_url(view, self.repo)
                     self.checkout.verify()
+                    if phase == "ready" and self.args.auto_draft and conflicting(view) and self.draft_conflict(number):
+                        deadline = time.monotonic() + self.args.phase_timeout
+                        continue
                     agent, replaced = agents.get(phase), None
                     if agent is not None and agent.status()[0]:
                         agent, replaced = None, agent
@@ -2214,11 +2661,188 @@ class Batch:
                     prompt = getattr(self.args, phase + "_command").replace("{pr}", str(number))
                     actions += 1
                     agent.submit(prompt + " --pr-loop-task=" + json.dumps(str(task_path), ensure_ascii=False), expect)
-                    active, exited = (phase, agent), 0
+                    active = Dispatch(phase, agent, task_path, task)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if stuck is not None:
+                    raise Stop(f"timed out in {phase}{unsigned}, waiting past the Draft agent's report: {stuck}")
                 raise Stop(f"timed out in {phase}{unsigned}")
             time.sleep(min(self.args.poll_interval, remaining))
+
+    # ---- Issue mode (`--issue N ...`): each Issue is run by its skill, and the PR it hands over is driven to merge ------------
+    #
+    # One Issue at a time: its agent (`<N>-issue`, the Issue skill) is given a task and publishes one result; a result that
+    # hands over a PR is checked against what this run did (`check_issue_pr`) and then driven by `run_pr` from what GitHub says
+    # of the PR, until it is merged (the PR's merged HEAD is the one in the view `run_pr` returns, never read again); only then
+    # does the next Issue start, from origin's tip (`Checkout.refresh`).
+    # `pr_loop_result.issue_group` says what each outcome means: `handoff` goes on to the PR, `skip` is recorded and the batch
+    # goes on, `stop` (BLOCKED) stops it, with the windows open.
+
+    def dry_issues(self):
+        """What a run would do for each Issue, one line each. Nothing is started, read or written."""
+        for number in self.issues:
+            command = printable(self.args.issue_command.replace("{issue}", str(number)))
+            tell(f"Issue #{number}: would run {command} in window {number}-{ISSUE_PHASE} (up to {self.args.issue_timeout:g} s), "
+                 "then drive its PR to merge")
+        if len(self.issues) > 1:
+            tell("before every Issue after the first, the checkout's default branch is fast-forwarded to origin's tip")
+
+    def say_summary(self):
+        """Issue mode: one line for each Issue, however the run ended."""
+        if self.status:
+            tell("Issues:")
+            for number, line in self.status.items():
+                tell(f"  Issue #{number}: {line}")
+
+    def run_issues(self):
+        """Every Issue, in order, one after the other: the first from where the checkout is, each of the others after the
+        checkout is at origin's tip again (and, when the Issue before was merged, after that tip contains the PR). An Issue
+        that an umbrella handled for an earlier one (the skill's result names the umbrella and its sub-issues) is reported as
+        covered and is not run. The first Stop ends the run; `status` says what became of each Issue."""
+        issues = self.issues
+        self.status = {number: NOT_STARTED for number in issues}
+        covered, began, merged = {}, False, None
+        for number in issues:
+            if number in covered:
+                self.status[number] = covered_line(covered[number])
+                tell(f"Issue #{number}: {self.status[number]}")
+                continue
+            try:
+                outcome = self.drive_issue(number, refresh=began, merged=merged)
+            except BaseException as exc:
+                self.status[number] = "interrupted" if isinstance(exc, KeyboardInterrupt) else \
+                    stopped_line(str(exc).removeprefix(f"Issue #{number}: "))
+                raise
+            began, merged = True, outcome.merged_head
+            self.status[number] = outcome.line
+            if outcome.umbrella is not None:
+                covered.update({other: outcome.umbrella for other in [outcome.umbrella, *outcome.members] if other != number})
+
+    def drive_issue(self, number, *, refresh, merged):
+        try:
+            if refresh:
+                self.refresh_checkout(merged)
+            return self.run_issue(number)
+        except (Stop, GitHubError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise Stop(f"Issue #{number}: {exc}") from exc
+
+    def refresh_checkout(self, merged):
+        """Before an Issue that is not the first: the checkout at origin's tip again. When the Issue before was merged (`merged`
+        is the HEAD of the view in which GitHub said the PR was MERGED), the tip must also contain that HEAD; `merged` is None
+        only when the Issue before handed over no PR (it was skipped), never for a PR that was merged with an unknown HEAD.
+        GitHub may say `merged` a moment before `git ls-remote` shows the merge, so the tip is read again, up to
+        READ_ATTEMPTS times, `--poll-interval` apart, before the run stops.
+        The merge train merges with merge commits, which is what makes the HEAD part of the tip."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            self.checkout.refresh()
+            if merged is None or self.checkout.contains(merged):
+                return
+            said = (f"origin's default branch is at {self.checkout.head[:12]}, which does not contain {merged[:12]}, the HEAD of "
+                    "the PR that was just merged")
+            if attempt == READ_ATTEMPTS:
+                raise Stop(f"{said}, after {READ_ATTEMPTS} reads; nothing was dispatched")
+            tell(f"{said} ({attempt}/{READ_ATTEMPTS}); reading it again")
+            time.sleep(self.args.poll_interval)
+
+    def run_issue(self, number):
+        """One Issue: its agent, its result, and the PR it handed over driven to merge. The IssueOutcome; a Stop (the
+        result is BLOCKED or not what it must be, the PR is not the one this run's agent made, the agent exited or ran out
+        of time, or the PR does not get merged) leaves the agent's window open."""
+        args = self.args
+        self.checkout.verify()
+        agent = Agent(args.issue_agent, self.checkout, number, ISSUE_PHASE)
+        # The new agent comes first, as in `run_pr`; then what is done with is closed, so that two agents never write in the
+        # checkout together (the Issue agent of an earlier Issue, the PR agents of its merged PR).
+        self.close_finished()
+        agent.wait_for_prompt(args.startup_timeout)
+        task_path, task = self.checkout.issue_task(self.repo, number)
+        agent.submit(args.issue_command.replace("{issue}", str(number)) + " --pr-loop-task="
+                     + json.dumps(str(task_path), ensure_ascii=False))
+        result = self.wait_for_issue_result(number, agent, task_path, task)
+        outcome, pr, reason = result["outcome"], result["pr"], printable(result["reason"])
+        umbrella, members = result["umbrella"], result["members"]
+        group = issue_group(outcome)
+        if group == "stop":
+            raise Stop(f"the Issue agent reported {outcome}" + (f" (PR #{pr})" if pr else "") + f": {reason}")
+        if group == "skip":
+            self.finished.append(agent)
+            line = skipped_line(outcome, reason, pr)
+            tell(f"Issue #{number}: {line}")
+            return IssueOutcome(line, None, umbrella, members)
+        self.check_issue_pr(number, task, result)
+        if outcome == "READY_FOR_REVIEW":
+            self.wait_for_signal(pr)
+        tell(f"Issue #{number}: {outcome} ({reason}); driving PR #{pr} to merge")
+        self.finished.append(agent)
+        # The HEAD the PR was merged at is taken from the view in which GitHub said MERGED, not from a later read (which can
+        # fail): the next Issue's checkout must contain it. A view without a valid HEAD is a Stop: the next Issue is not started.
+        merged = head_of(self.drive(pr))
+        return IssueOutcome(merged_line(pr), merged, umbrella, members)
+
+    def wait_for_issue_result(self, number, agent, task_path, task):
+        """The agent's result, once it is published and the agent has returned to its prompt (or exited). What counts is the
+        result file: an agent at its prompt without one is not finished (it is asked something, or it works in a way the screen
+        does not show), and the wait for it ends only at `--issue-timeout`; an agent that has exited (its pane is dead, or a shell
+        runs in it) on two reads in a row without a result is a Stop."""
+        args = self.args
+        deadline = time.monotonic() + args.issue_timeout
+        exited = 0
+        while True:
+            result = check_issue_result(task_path, task)
+            if result is not None:
+                break
+            dead, _, foreground = agent.status()
+            exited = exited + 1 if dead or foreground in SHELLS else 0
+            if exited >= 2:
+                raise Stop("the Issue agent exited before publishing a result")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Stop(f"timed out after {args.issue_timeout:g} seconds waiting for the Issue agent's result")
+            time.sleep(min(args.poll_interval, remaining))
+        tell(f"Issue #{number}: the agent published {result['outcome']}; waiting for it in {agent.pane} to return to its prompt")
+        agent.wait_for_prompt(args.phase_timeout, allow_exit=True)
+        return result
+
+    def check_issue_pr(self, number, task, result):
+        """The PR an Issue agent handed over must be the one this run's Issue produced, in this checkout, before `run_pr` acts
+        on it. Each of these is a Stop, and nothing is dispatched: the PR is this repository's pull request (not another host
+        or repository, not a fork); it targets the branch the Issue task started from; its branch is named for the Issue
+        (`issue/<N>-`, or the umbrella's number when the skill handled an umbrella); it is at the HEAD the agent reported; the
+        checkout has that branch at that very commit; and the commit the checkout started the Issue from is in its history."""
+        pr, head = result["pr"], result["head_sha"]
+        view = self.read(pr)[0]
+        check_pr_url(view, self.repo)
+        if view.get("isCrossRepository") is not False:
+            raise Stop(f"PR #{pr} is not from a branch of {repo_identity(self.repo)}; nothing was dispatched for it")
+        if view.get("baseRefName") != task["base_branch"]:
+            raise Stop(f"PR #{pr} targets {printable(str(view.get('baseRefName')))}, not {task['base_branch']}, the branch this "
+                       "Issue started from; nothing was dispatched for it")
+        name, prefix = view.get("headRefName"), f"issue/{result['umbrella'] or number}-"
+        if not isinstance(name, str) or not name.startswith(prefix):
+            raise Stop(f"PR #{pr} is from the branch {printable(str(name))}, which is not named {prefix}...; the Issue agent's "
+                       "PR is not one this run made for this Issue; nothing was dispatched for it")
+        if head_of(view) != head:
+            raise Stop(f"PR #{pr} is at HEAD {head_of(view)[:12]}, not at {head[:12]}, where the Issue agent reported it; "
+                       "nothing was dispatched for it")
+        local = self.checkout.local_branch(name)
+        if local != head:
+            raise Stop(f"the branch {printable(name)} is " + (f"at {local[:12]}" if local else "not") + f" in {self.checkout.path}"
+                       f", not at {head[:12]}: the PR was not made in this run's checkout; nothing was dispatched for it")
+        if not self.checkout.contains(task["base_sha"], head):
+            raise Stop(f"PR #{pr}'s HEAD {head[:12]} does not contain {task['base_sha'][:12]}, the commit the Issue started "
+                       "from; nothing was dispatched for it")
+
+    def wait_for_signal(self, pr):
+        """The Issue agent reported READY_FOR_REVIEW: it wrote the Ready signal (a comment, then a label) a moment ago, and GitHub
+        may not show it yet. Read the PR again, up to READ_ATTEMPTS times, `--poll-interval` apart, until it is not `unverified`
+        before `run_pr` judges it: `run_pr` stops on a Ready PR without a valid signal, and does so for good."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            _, phase, detail = self.read(pr)
+            if phase != "unverified" or attempt == READ_ATTEMPTS:
+                return
+            tell(f"PR #{pr}: GitHub does not show a valid Ready signal yet ({detail}); reading it again "
+                 f"({attempt}/{READ_ATTEMPTS})")
+            time.sleep(self.args.poll_interval)
 
 
 def seconds(value):
@@ -2231,16 +2855,36 @@ def seconds(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pr", metavar="PR", type=int, nargs="*")
+    parser.add_argument("--issue", metavar="N", type=int, action="append",
+                        help="an Issue to run with its skill (issue-to-pr) and whose PR to drive to merge, one after the other "
+                             "(repeat it; instead of PR numbers, not with them): the next Issue starts when the PR of this one "
+                             "is merged (or the Issue ended with no PR), from origin's tip")
     parser.add_argument("--repo", default="kjelly/pilot", help="GitHub repository (default: kjelly/pilot)")
     parser.add_argument("--draft-agent", default="claude")
     parser.add_argument("--ready-agent", default="codex")
     parser.add_argument("--draft-command", default="/pr-ready {pr}")
     parser.add_argument("--ready-command", default="$pr-review-merge {pr}")
+    parser.add_argument("--issue-agent", default="claude", help="the agent that runs an Issue (default: claude)")
+    parser.add_argument("--issue-command", default="/issue-to-pr {issue}",
+                        help="the prompt of an Issue's agent, which must contain {issue} (default: /issue-to-pr {issue})")
+    parser.add_argument("--issue-timeout", type=seconds, default=ISSUE_TIMEOUT,
+                        help=f"seconds waiting for an Issue agent's result (default: {ISSUE_TIMEOUT})")
     parser.add_argument("--phase-timeout", type=seconds, default=PHASE_TIMEOUT,
                         help=f"seconds waiting per phase (default: {PHASE_TIMEOUT})")
     parser.add_argument("--startup-timeout", type=seconds, default=60, help="seconds waiting for a newly started agent's prompt (default: 60)")
     parser.add_argument("--poll-interval", type=seconds, default=10, help="seconds between GitHub reads (default: 10)")
     parser.add_argument("--max-actions", type=int, default=20, help="maximum dispatches per PR (default: 20)")
+    parser.add_argument("--no-auto-draft", dest="auto_draft", action="store_false",
+                        help="do not run the Ready skill's guarded actor yourself to convert a Ready PR to Draft: neither one "
+                             "GitHub reports as conflicting with its base, nor one whose agent confirmed a Draft and could "
+                             "not execute it (the default does both; the actor runs with --draft-only, so it never merges or queues)")
+    parser.add_argument("--no-blocked-wait", dest="blocked_wait", action="store_false",
+                        help="stop at once when the Draft agent reports DRAFT-BLOCKED (the default waits while a check of "
+                             "the PR's HEAD is running, or was less than --blocked-quiet seconds ago, for the PR to become "
+                             "Ready with a valid signal: a check that timed out and was re-run, say)")
+    parser.add_argument("--blocked-quiet", type=seconds, default=BLOCKED_QUIET,
+                        help=f"seconds a PR whose Draft agent reported DRAFT-BLOCKED may show no sign of recovery (no check "
+                             f"of its HEAD running, still a Draft) before the run stops on that report (default: {BLOCKED_QUIET})")
     parser.add_argument("--checkout", metavar="DIR",
                         help="the checkout the agents start in: the ROOT of a git work tree that is clean, on origin's "
                              "default branch at or strictly behind origin's tip (the runner fast-forwards it), or on a "
@@ -2254,8 +2898,8 @@ def main():
                              "exactly this run's agent for that phase and idle (by --clean's strict read, also right before "
                              "the task is pasted, when its screen must also be the screen it was judged idle on), is given "
                              "the next task; any other live pane in the checkout still refuses "
-                             "the run, and a pane that is not used stays open (--clean closes it); not with --clean, and no "
-                             "effect with --dry-run")
+                             "the run, and a pane that is not used stays open (--clean closes it); not with --issue (an Issue "
+                             "run starts its own agents), not with --clean, and no effect with --dry-run")
     parser.add_argument("--clean", action="store_true",
                         help="list what earlier runs left in the checkout: the agent panes that are provably this runner's "
                              "(dead, idle or busy), the task directories, and the panes that would stop the next run; it "
@@ -2272,18 +2916,30 @@ def main():
     if args.clean:
         if args.pr or args.dry_run:
             parser.error("--clean takes no PR numbers and no --dry-run: without --yes it only lists")
+        if args.issue:
+            parser.error("--clean takes no --issue: it lists what a run left, whichever Issues or PRs it was given")
         if args.reuse_idle_agents:
             parser.error("--reuse-idle-agents goes with a run, not with --clean: --clean closes what an earlier run left, "
                          "--reuse-idle-agents uses it")
     else:
-        if not args.pr:
+        if args.issue and args.pr:
+            parser.error("PR numbers and --issue go in separate runs")
+        if args.issue and args.reuse_idle_agents:
+            parser.error("--reuse-idle-agents does not go with --issue: an Issue run starts its own agents and does not adopt the "
+                         "ones an earlier run left (reusing them in the Issue phase is not built)")
+        if not args.pr and not args.issue:
             parser.error("the following arguments are required: PR")
         if args.yes or args.include_busy or args.remove_task_dirs:
             parser.error("--yes, --include-busy and --remove-task-dirs go with --clean")
         if any(n <= 0 for n in args.pr) or len(set(args.pr)) != len(args.pr) or args.max_actions <= 0:
             parser.error("PR numbers must be positive and unique, and --max-actions must be positive")
-        if any(not template.strip() or not template.isprintable() for template in (args.draft_command, args.ready_command)):
+        if any(n <= 0 for n in args.issue or ()) or len(set(args.issue or ())) != len(args.issue or ()):
+            parser.error("--issue numbers must be positive and unique")
+        if any(not template.strip() or not template.isprintable()
+               for template in (args.draft_command, args.ready_command, args.issue_command)):
             parser.error("agent commands must be nonempty single lines")
+        if "{issue}" not in args.issue_command:
+            parser.error("--issue-command must contain {issue}, where the Issue number goes")
     os.environ.setdefault("GH_PROMPT_DISABLED", "1")
     batch = None
     try:
