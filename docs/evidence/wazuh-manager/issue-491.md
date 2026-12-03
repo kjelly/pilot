@@ -1772,7 +1772,7 @@ candidate**（`883d4304`，tree `49ae74f9`）與 BASE（`07ba8121`，只在 `git
 oracle（有效狀態、nonce 告警送達、spec verdict、真實 rc 與訊息），不是只看 rc。raw 輸出放在 scratch，已依 AGENTS.md §6 不入庫；本 record 的路徑一律寫成 `<scratch>`。
 「在 `883d4304` 上的後續 target 驗證」小節（T1–T6：enable、legacy 遷移、disable、無保留狀態的對照、重播）是在同一個 candidate、同一組 mgr／rcv 上之後補跑的，
 同樣不在 `topology test` 的 closure 內；mgr 的 rsyslog 是 9.5（archive 已不發布，見下）。
-各 arm 的 mgr rsyslog build：**9.5** 為 P1-B 與 T1–T6；**9.2**（golden image 原樣）為 P1-A、P1-C、P1-D、K、clean2、F、E、J2'（各 arm 結束時的套件列表）。
+各 arm 的 mgr rsyslog build：**9.5** 為 P1-B 與 T1–T6；**9.2**（golden image 原樣）為 P1-A、P1-C、P1-D、K、clean2、F、E、J2'（P1-A 依機器記錄 Target 表的 golden image，其餘依各 arm 結束時的套件列表）。
 
 縮寫（4.14.1 → 4.14.9 的版本交易）：
 
@@ -1945,8 +1945,9 @@ G、H 是直接驅動 `RsyslogProbe`，與 `883d4304` 的差異只有 `wazuh-tra
   `apt-daily-upgrade.timer` 沒有在 enabled 的情況下測過。dpkg lock 只測了 flock 與「開著檔案」兩種持有者，沒有測真實的 `apt-get`／`unattended-upgrade` 持鎖；
   `apt-daily.service` active 只測了剛啟動的 `activating`。EL／其他發行版沒有跑。
 - **只有一個 golden image、一台 mgr＋一台 rcv；** 沒有 EL 主機、沒有多 replica、沒有 production 資料量；Docker 映像為 4.14.1 → 4.14.9；
-  mgr 的 rsyslog：9.5 只有 P1-B 與 T1–T6，其餘 mgr arm 都是 9.2（見範圍聲明）。所以 **rollback（E）、v1 journal recovery（K）、probe 被殺（F）只在 9.2 上跑過**，沒有在 9.5 上跑；
-  這三條路徑比對的是交易邊界與 boundary identity（`RsyslogBuild.same()`），不依 build 而異，但這是推論。9.5 與 AppArmor 24.04.9 是從 pool 的 `.deb` 手動安裝，不是自然升級到的狀態；archive 現在只發布 9.6，
+  mgr 的 rsyslog：在 `883d4304` 上，9.5 只有 P1-B 與 T1–T6，其餘 mgr arm 都是 9.2（見範圍聲明；前一個 candidate 的 J1、J2 另見該小節）。所以 **rollback（E）、v1 journal recovery（K）、probe 被殺（F）只在 9.2 上跑過**，沒有在 9.5 上跑；
+  E、K 的邊界比對走 `RsyslogBuild.same()`（journal 記錄的 identity 與現在觀察到的是否相等），F 的拒絕走 reader 以外 rsyslogd 的 process 掃描與 probe 的 sweep；三者都沒有依 build 分支，
+  但這是從程式推得，沒有在 9.5 上量測。K 在 9.5 上也構造不出來：BASE 拒絕 9.5，寫不出 v1 journal。9.5 與 AppArmor 24.04.9 是從 pool 的 `.deb` 手動安裝，不是自然升級到的狀態；archive 現在只發布 9.6，
   任何要重跑 9.5 的人必須用 pool 的 `.deb`（見 P1-B 的 sha256 前綴）。spec／runbook 沒有寫死 9.5。
 - **AppArmor `DENIED` 歸屬已補做（見「probe 擷取」）**，但 P1-B、P1-C、T5(a) 的 +9 行是由機制推得、沒有逐行核對；沒有評估是否需要放行（runbook 已寫明它們不影響結果）。
 - **harness 事件（不是產品問題）。** K 的第一次 BASE UPGRADE 嘗試卡住約 10 分鐘，原因是 VM 還原之前建立的 ssh ControlMaster 仍在，ansible 卡在失效連線上；已殺掉並清除 ControlMaster、還原後整個 K 重跑，被丟棄的那一次沒有納入任何結果。
