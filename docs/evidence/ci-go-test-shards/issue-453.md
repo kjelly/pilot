@@ -107,7 +107,12 @@ source）、F5b（20% 強制門檻同時適用於 cmd）、F5c（`gh_call` 在 C
 
 ## GitHub CI 實測（本 PR 的 run，HEAD `adc29c7c`）
 
-本 PR 的 `pull_request` run 結論為成功：6 個 Go job（`spec-1-of-3`、`spec-2-of-3`、`spec-3-of-3`、`cmd-1-of-2`、
+來源是 `ci.yml` 的 `pull_request` run 47153285780（attempt 1）。它測的是 merge ref `b477375d`，也就是
+`adc29c7c` 併入當時的 `main`（`4e8c2601`，比 base 多 2 個 commit：`Makefile` 與 `cmd/pilot/cmd/ci_make_help_claims_test.go`）
+的結果，所以 tree 不等於上面的 tested tree；程式、測試、設定與 workflow 在 `45f55e37` 之後沒有再改動
+（之後的 commit 只動 `docs/evidence/ci-go-test-shards/`）。
+
+該 run 結論為成功：6 個 Go job（`spec-1-of-3`、`spec-2-of-3`、`spec-3-of-3`、`cmd-1-of-2`、
 `cmd-2-of-2`、`rest`）與 `Verify Go shard execution` 都通過；run 的 `go-shards-summary` 與各 shard 的 `events.jsonl`
 是這節數字的來源（只引用數字，不附檔案）。
 
@@ -121,18 +126,20 @@ source）、F5b（20% 強制門檻同時適用於 cmd）、F5c（`gh_call` 在 C
 
 - 未知權重占比：spec 0.0%（752 個測試都有權重），cmd 0.02%（5 個測試沒有權重，都是權重來源 run 之後才新增的 CI 測試——一個來自本 PR，四個來自較新的 `main`，因為
   `pull_request` run 測的是併入當時 `main` 的 merge ref——合計 0.59 s）。
-  兩者都遠低於 10% 警告門檻，沒有 `::warning`。
+  兩者都遠低於 10% 警告門檻，沒有 `Go shard weights are stale` 的警告（job 上另有一則與本變更無關的 GitHub
+  Node.js 20 deprecation 提示）。
 - spec 套件 `Elapsed` 最大值 1409.8 s，是 `-timeout` 的 52.2%；base 的 2 個 shard 在同類 `main` run 上量到 2696.8 s
   （run 47033685975）與 2582.6 s（Issue 留言的 run）。
-- 實測比規劃低（spec 規劃每個 shard 1732.6 s，實測 1087–1410 s）：權重取自兩個重測試被排在同一個 shard、彼此競爭
-  CPU 的 run，偏保守，下一次更新權重時會縮小。spec 三個 shard 的實測仍有 1.3 倍的落差（1087.5 s 對 1409.8 s），
+- 實測比規劃低（spec 規劃每個 shard 1732.6 s，實測 1087–1410 s）：五個權重來源 run 裡，`TestWazuhSelectionTaskGraph`
+  與 `TestWazuhPreviewToolsBehavior` 都在同一個 spec shard，這次被分到不同 shard（事實）；推測是兩者同時跑時互相競爭
+  CPU，讓權重偏保守，下一次更新權重時會縮小（推論，沒有直接量測，runner 速度等其他因素也可能有影響）。spec 三個 shard 的實測仍有 1.3 倍的落差（1087.5 s 對 1409.8 s），
   這是單一 run 的觀察，不調整分片。
 - job 的牆鐘時間：spec 約 19.5／20.4／25.2 分鐘，cmd 約 24.0／25.5 分鐘，rest 約 13.8 分鐘；
   `Verify Go shard execution` 約 40 秒。
 
 ## 未涵蓋範圍與解讀限制
 
-- **只有一次 3-shard 的 CI 實測。** 下面的「GitHub CI 實測」是本 PR 的單一 run，不是統計結論；shard 之間
+- **只有一次 3-shard 的 CI 實測。** 上面的「GitHub CI 實測」是本 PR 的單一 run，不是統計結論；shard 之間
   的實測時間仍有落差（見該節），要等 `main` 上累積更多 run 才看得出常態。`enforce-freshness` step 依設計只在
   `main` push 執行，PR 上被跳過，所以它在真實 `main` run 上的行為要等合併後的第一次 `main` run 才能觀察。
 - lint receipt 以 `--new-from-rev=<base>` 限縮：整包 `golangci-lint` 在本機 v2.15.0（CI 釘 v2.12.1）
