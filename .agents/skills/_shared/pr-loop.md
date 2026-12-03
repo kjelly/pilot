@@ -424,9 +424,11 @@ outcome of its result, and removed under the same rules.
 
 Limits (kjelly/pilot#487):
 
-- The integration with `--reuse-idle-agents` (#461) is not done: the `<N>-issue` windows
-  are started and closed as described here, and what #461 does with idle agents is not
-  applied to them.
+- The integration with `--reuse-idle-agents` (#461) is not done: `--issue` together with
+  `--reuse-idle-agents` is an error (status 2). The `<N>-issue` windows are started and
+  closed as described here, and what #461 does with idle agents is not applied to them. A
+  run given PR numbers with `--reuse-idle-agents` that finds a `<N>-issue` pane an Issue
+  run left refuses, saying it is an Issue agent: only draft and ready agents are reused.
 - The agent of an Issue whose PR was handed over is closed once the next agent exists or
   the run ends, like the agents of a merged PR, also when the run stops on that PR. The
   agent of a stop on the Issue itself (`BLOCKED`, a timeout, a result that is invalid or
@@ -625,8 +627,8 @@ python3 scripts/pr_loop.py 371 372 --repo kjelly/pilot --reuse-idle-agents
 
 It is off by default, and without it nothing in this section happens: a live
 agent pane in the checkout refuses the run, exactly as above, and no pane is
-adopted. It goes with a run: `--clean --reuse-idle-agents` is an error (status 2),
-and with `--dry-run` it has no effect (a dry run reads no tmux).
+adopted. It goes with a run: `--clean --reuse-idle-agents` is an error (status 2), and so is
+`--issue --reuse-idle-agents` (an Issue run does not reuse agents), and with `--dry-run` it has no effect (a dry run reads no tmux).
 
 ### What is adopted, and on what conditions
 

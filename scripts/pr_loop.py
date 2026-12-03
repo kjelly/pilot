@@ -598,8 +598,9 @@ def started_with(shown):
 
 
 def agent_role(window):
-    """`(PR number, phase)` of a window named for an agent, `<PR>-draft` or `<PR>-ready` (AGENT_WINDOW), else None. The one
-    place that reads such a name."""
+    """`(number, phase)` of a window named for an agent (AGENT_WINDOW), else None: `(PR number, "draft")` for `<PR>-draft`,
+    `(PR number, "ready")` for `<PR>-ready`, and `(Issue number, ISSUE_PHASE)` for the `<N>-issue` window of an Issue run (the
+    number is an Issue's there, not a PR's). The one place that reads such a name."""
     if AGENT_WINDOW.fullmatch(window) is None:
         return None
     number, phase = window.split("-")
@@ -2243,6 +2244,8 @@ def unfit(row, panes, top, session, reuse):
     if not runners_own(row, top, session):
         return "it is not provably the runner's"
     number, phase = agent_role(row.window)
+    if phase == ISSUE_PHASE:
+        return f"it is the Issue agent of Issue #{number}, and --reuse-idle-agents reuses only draft and ready agents"
     wanted = reuse.paths.get(phase)
     if wanted is None:
         return f"the {phase} agent of this run cannot be found, so it cannot be told whether the pane runs it"
@@ -2336,6 +2339,8 @@ class Batch:
     def run(self):
         if self.args.dry_run:
             return self.dry_run()
+        if self.args.reuse_idle_agents and self.issues:
+            raise Stop("--reuse-idle-agents does not go with --issue: an Issue run starts its own agents")
         if self.args.reuse_idle_agents:
             self.reuse = Reuse(tuple(self.args.pr), {phase: agent_path(getattr(self.args, phase + "_agent"))
                                                       for phase in ("draft", "ready")})
@@ -2890,8 +2895,8 @@ def main():
                              "exactly this run's agent for that phase and idle (by --clean's strict read, also right before "
                              "the task is pasted, when its screen must also be the screen it was judged idle on), is given "
                              "the next task; any other live pane in the checkout still refuses "
-                             "the run, and a pane that is not used stays open (--clean closes it); not with --clean, and no "
-                             "effect with --dry-run")
+                             "the run, and a pane that is not used stays open (--clean closes it); not with --issue (an Issue "
+                             "run starts its own agents), not with --clean, and no effect with --dry-run")
     parser.add_argument("--clean", action="store_true",
                         help="list what earlier runs left in the checkout: the agent panes that are provably this runner's "
                              "(dead, idle or busy), the task directories, and the panes that would stop the next run; it "
@@ -2916,6 +2921,9 @@ def main():
     else:
         if args.issue and args.pr:
             parser.error("PR numbers and --issue go in separate runs")
+        if args.issue and args.reuse_idle_agents:
+            parser.error("--reuse-idle-agents does not go with --issue: an Issue run starts its own agents and does not adopt the "
+                         "ones an earlier run left (reusing them in the Issue phase is not built)")
         if not args.pr and not args.issue:
             parser.error("the following arguments are required: PR")
         if args.yes or args.include_busy or args.remove_task_dirs:

@@ -59,7 +59,8 @@ class IssueCase(unittest.TestCase):
         values = dict(pr=[], issue=[11], dry_run=False, checkout=str(self.env.checkout), phase_timeout=100, startup_timeout=60,
                       max_actions=20, poll_interval=10, ready_agent="codex", draft_agent="claude", issue_agent="claude",
                       auto_draft=True, blocked_wait=False, blocked_quiet=60, ready_command="$pr-review-merge {pr}",
-                      draft_command="/pr-ready {pr}", issue_command="/issue-to-pr {issue}", issue_timeout=1000)
+                      draft_command="/pr-ready {pr}", issue_command="/issue-to-pr {issue}", issue_timeout=1000,
+                      reuse_idle_agents=False)
         values.update(overrides)
         return SimpleNamespace(**values)
 
@@ -245,6 +246,29 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("--clean takes no --issue", self.refused("--clean", "--issue", "11"))
         self.assertIn("--clean takes no PR numbers and no --dry-run: without --yes it only lists",
                       self.refused("--clean", "7"))
+
+    def test_the_reuse_of_idle_agents_does_not_go_with_issues_and_does_with_prs(self):
+        for argv in (("--issue", "11", "--reuse-idle-agents"), ("--reuse-idle-agents", "--issue", "11", "--issue", "12")):
+            with self.subTest(argv=argv):
+                err = self.refused(*argv)
+                self.assertIn("--reuse-idle-agents does not go with --issue", err)
+                self.assertIn("does not adopt the ones an earlier run left", err)
+        status, err, args = self.run_main("7", "--reuse-idle-agents")  # the control: the flag is fine in a PR run
+        self.assertEqual((0, "", True), (status, err, args.reuse_idle_agents))
+
+    def test_clean_takes_neither_issues_nor_the_reuse_of_agents_and_says_which(self):
+        self.assertIn("--clean takes no --issue", self.refused("--clean", "--issue", "11"))
+        self.assertIn("--reuse-idle-agents goes with a run, not with --clean", self.refused("--clean", "--reuse-idle-agents"))
+        err = self.refused("--clean", "--issue", "11", "--reuse-idle-agents")
+        self.assertIn("--clean takes no --issue", err, "the first wrong thing is the one said")
+
+    def test_a_batch_given_issues_and_the_reuse_of_agents_stops_before_anything_is_read_or_written(self):
+        # The command line refuses the pair; a Batch built some other way must not adopt in an Issue run either.
+        batch = pr_loop.Batch(pr_loop.Repo.parse("acme/demo"),
+                              SimpleNamespace(pr=[], issue=[11], dry_run=False, reuse_idle_agents=True))
+        with self.assertRaisesRegex(pr_loop.Stop, "--reuse-idle-agents does not go with --issue"):
+            batch.run()
+        self.assertIsNone(batch.checkout, "refused before the checkout was inspected")
 
     def test_help_names_the_new_flags(self):
         done = subprocess.run([sys.executable, "-B", str(SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
