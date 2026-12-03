@@ -33,6 +33,7 @@ NONCE_DIR = "pr-loop task nonce does not match its directory"
 TOO_LARGE = "pr-loop task is too large"
 BAD_RESULT = "invalid pr-loop result outcome or HEAD"
 BAD_WAIT = "invalid pr-loop waiting hand-off"
+BAD_EVIDENCE = "invalid pr-loop Draft evidence: only a WAITING result carries the absolute path of the evidence file"
 DIFFERENT = "this pr-loop task already has a different result"
 RESULT_KEYS = {"version", "repo", "pr", "phase", "nonce", "start_head",
                "head_sha", "outcome", "reason", "wait_kind", "person_handoff"}
@@ -306,6 +307,36 @@ class WriteResultTests(TaskCase):
         self.assertTrue(raw.endswith("}\n") and raw.count("\n") == 1, "one JSON line")
         self.assertEqual(["result.json", "task.json"], sorted(p.name for p in self.path.parent.iterdir()),
                          "no temporary file is left next to the task")
+
+    def test_draft_evidence_is_an_extra_key_of_a_waiting_result_only(self):
+        # The one key a result gains: absent otherwise (the test above pins the exact keys), so a result without it is
+        # byte for byte what it always was, and the runner reads it as a Draft the agent could not execute.
+        self.write(outcome="WAITING", reason="the actor was refused", wait_kind="person", draft_evidence="/tmp/state/review.json")
+        result = self.result_of(self.path)
+        self.assertEqual(RESULT_KEYS | {"draft_evidence"}, set(result))
+        self.assertEqual("/tmp/state/review.json", result["draft_evidence"])
+        self.assertEqual(("WAITING", "person", False), (result["outcome"], result["wait_kind"], result["person_handoff"]))
+
+    def test_draft_evidence_that_the_runner_could_not_read_is_refused_before_anything_is_written(self):
+        for name, kwargs in (("a relative path", dict(outcome="WAITING", draft_evidence="state/review.json")),
+                             ("a path with a newline", dict(outcome="WAITING", draft_evidence="/tmp/a\nb")),
+                             ("a path of 1025 characters", dict(outcome="WAITING", draft_evidence="/" + "x" * 1024)),
+                             ("a Ready outcome that is not waiting", dict(outcome="ERROR", draft_evidence="/tmp/review.json")),
+                             ("a Draft", dict(outcome="DRAFT", draft_evidence="/tmp/review.json")),
+                             ("a merge", dict(outcome="ENQUEUED", draft_evidence="/tmp/review.json"))):
+            with self.subTest(name):
+                self.assert_refused(BAD_EVIDENCE, **kwargs)
+        # Controls: the longest accepted path, and an empty value (which is no evidence at all).
+        self.write(outcome="WAITING", draft_evidence="/" + "x" * 1023)
+        self.assertEqual("/" + "x" * 1023, self.result_of(self.path)["draft_evidence"])
+        self.path.with_name("result.json").unlink()
+        self.write(outcome="WAITING", draft_evidence="")
+        self.assertNotIn("draft_evidence", self.result_of(self.path))
+
+    def test_a_result_of_4096_bytes_still_fits_the_longest_evidence_path_and_reason(self):
+        self.write(outcome="WAITING", reason="é" * 600, draft_evidence="/" + "é" * 1023)
+        self.assertLessEqual(len(self.path.with_name("result.json").read_bytes()), 4096,
+                             "the runner reads at most 4096 bytes of a result")
 
     def test_an_outcome_of_the_other_phase_is_refused(self):
         for outcome in ("READY", "WAIT-INTERRUPTED", "DRAFT-BLOCKED"):  # draft-phase (or gate) words
@@ -599,6 +630,20 @@ class CommandLineTests(TaskCase):
         self.assertEqual((0, "", ""), (proc.returncode, proc.stdout, proc.stderr))
         self.assertEqual(dict(task_body(), head_sha="b" * 40, outcome="WAITING", reason="needs a decision",
                               wait_kind="person", person_handoff=True), self.result_of(self.path))
+
+    def test_draft_evidence_goes_through_the_command_line_for_a_waiting_result_only(self):
+        proc = self.run_cli(self.path, "--draft-evidence", "/tmp/state/review.json", outcome="WAITING",
+                            reason="the actor was refused", head="b" * 40)
+        self.assertEqual((0, "", ""), (proc.returncode, proc.stdout, proc.stderr))
+        self.assertEqual(dict(task_body(), head_sha="b" * 40, outcome="WAITING", reason="the actor was refused", wait_kind="",
+                              person_handoff=False, draft_evidence="/tmp/state/review.json"), self.result_of(self.path))
+        other = self.task_file(task_body(nonce="4" * 32))
+        for evidence, outcome in (("/tmp/state/review.json", "ERROR"), ("review.json", "WAITING")):
+            with self.subTest(evidence=evidence, outcome=outcome):
+                proc = self.run_cli(other, "--draft-evidence", evidence, outcome=outcome)
+                self.assertEqual(2, proc.returncode)
+                self.assertEqual(f"pr-loop result: {BAD_EVIDENCE}\n", proc.stderr)
+                self.assertFalse(self.result_exists(other))
 
     def test_the_draft_phase_vocabulary(self):
         path = self.task_file(task_body(phase="draft", nonce="2" * 32))

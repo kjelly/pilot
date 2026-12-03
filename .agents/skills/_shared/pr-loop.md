@@ -214,6 +214,85 @@ Draft and run pr-ready on it, then start the runner again (a person can also sig
 it by hand, see the "Ready signal" section of
 [`.agents/skills/pr-ready/README.md`](../pr-ready/README.md)).
 
+The one thing the runner writes to GitHub is a Draft, through the Ready skill's
+guarded actor (`.agents/skills/pr-review-merge/scripts/apply_decision.py --execute
+--draft-only`, never `gh` directly), in two cases, and only when the actor's own live
+gate says `DRAFT`:
+
+- **A Ready PR that GitHub reports as conflicting with its base** (`mergeable:
+  CONFLICTING` or `mergeStateStatus: DIRTY`, read again right before). The gate
+  decides `DRAFT` for a conflict before it reads any review evidence, so the runner
+  runs the actor with evidence it builds itself and gives it on the actor's standard
+  input (the observed HEAD and Base and a line saying no review was run; no file is
+  made) instead of dispatching a Ready agent to find that out. When the actor does not answer `DRAFT-BLOCKED` the Ready agent is
+  dispatched as before.
+- **A Ready agent that confirmed a Draft and could not run the actor**: the approval
+  of the agent's own sandbox refused the call (nothing was commented or converted).
+  The agent then publishes `WAITING` with `draft_evidence`, the absolute path of the
+  evidence file it gave the actor (`pr_loop_result.py --draft-evidence`, only with
+  `--outcome WAITING`). Once the agent is back at its prompt the runner re-reads the PR
+  (it must still be Ready with a valid signal at the HEAD the agent judged),
+  checks the checkout as before a dispatch, reads the file through one descriptor
+  (a regular file, not a symlink, owned by you, at most 1 MiB, a JSON object) and runs
+  the actor with that content on its standard input (`--evidence /dev/stdin`, so no
+  file is made and the actor judges exactly what the runner read), the checkout as
+  `--worktree`. Any other answer than `DRAFT-BLOCKED` stops the run, in
+  the words of the agent's result and of the actor's report.
+- **When the PR has moved on after one of these two hand-offs** (the actor was not run
+  because the PR is no longer Ready at the HEAD the agent judged, or it converted the
+  PR and the PR is already Ready again): the run holds no dispatch then, so it reads the
+  PR as it would when it starts. A Draft gets the Draft agent. A Ready PR at a new HEAD
+  with a valid signal gets a Ready agent for that HEAD, bound to the HEAD read when the
+  phase was believed and counted by `--max-actions` (the stop `maximum agent dispatches
+  reached` when the budget is used up); one Ready without a valid signal is the
+  existing stop, and the merge train and a merge are what they always were. The run does
+  not wait out `--phase-timeout` on the phase it left. If GitHub's reads lag and still
+  show the old HEAD Ready, the Ready agent is dispatched for it and the run ends in the
+  usual retryable stop (`GitHub state changed before dispatch`) when the read changes;
+  nothing is written for that.
+
+The actor judges the live gate again, posts the reasons before it converts, reads the
+PR back and takes the Ready signal off, as it does when an agent runs it. The runner
+passes `--draft-only`, so the actor writes to the PR only when its own live gate
+decides `DRAFT`: when that gate decides anything else (a `MERGE`, because a re-run check
+turned green or the agent's evidence is PASS-shaped, included) it writes nothing at all
+(no queue label, no `needs-person` comment or label) and reports what a dry run reports
+(`DRY_RUN_MERGE`, or `WAITING`), which the runner treats as "not converted". The
+runner never merges or enqueues. This moves the Draft conversion of these two
+cases from the agent's approval to your own process: `--no-auto-draft` switches both
+off, and the runner then stops on such a PR as before. `--dry-run` says `a run converts
+it to Draft first` for a conflicting Ready PR.
+
+**A `DRAFT-BLOCKED` the Draft agent may recover from.** A Draft agent's result is written
+once and cannot be taken back, so an agent that reports `DRAFT-BLOCKED` and then recovers
+would leave the run stopped on a PR that is about to be Ready. The case that happened
+(kjelly/pilot#388): a required check timed out on the CI runner, the agent re-ran only
+that job (twice), and a gate waited to mark the PR Ready once it passed; the run had
+already stopped on the report, and a person started it again. After such a report the
+runner therefore reads only GitHub:
+
+- It keeps waiting while a check of the PR's HEAD is queued or running (`gh pr checks`,
+  bucket `pending`), or was less than `--blocked-quiet` seconds ago (default 900:
+  between two attempts at a check, and between the last check going green and the gate
+  marking the PR Ready, nothing runs for a few minutes). The window belongs to one Draft
+  dispatch: a later Draft round (the PR went Ready and came back) starts its own, and
+  tells its own news. A check that never ends is
+  bounded by the phase timeout, and the stop says what the agent had reported
+  (`timed out in draft, waiting past the Draft agent's report: ...`).
+- When the PR turns Ready with a valid signal at its HEAD (or is in the merge train, or
+  merged), the run goes on from there and dispatches the Ready agent as for any Ready
+  PR. The signal the guarded gate wrote says the PR is ready, not the agent's earlier
+  report. A PR that is Ready without a valid signal is not a recovery.
+- When nothing runs for `--blocked-quiet` seconds, the agent has exited, or the checks
+  cannot be read (retried like any GitHub read), the run stops on the agent's report in
+  the agent's words, as before. The cost is that a PR that really is blocked (it needs a
+  person, say) stops the run up to `--blocked-quiet` seconds later than it did.
+
+`--no-blocked-wait` stops at once, as before. The runner writes nothing to GitHub for
+this and does not re-run, cancel or judge a check: whether a failed check is the PR's own
+is for the agent, which re-runs it (the Ready signal it ends with is bound to the HEAD
+and verified by the gate).
+
 The runner acts on a state only after reading it twice in a row, and retries a
 failed GitHub read twice before it stops, so one lagging or failing read neither
 dispatches an agent nor ends the run. An agent that is still working when

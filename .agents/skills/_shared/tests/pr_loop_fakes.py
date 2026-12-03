@@ -576,6 +576,10 @@ if args[:2] == ["pr", "view"]:
     if "exit" in step:
         done(step["exit"], err=step.get("stderr", "fake gh: injected failure"))
     done(0, json.dumps(step["view"]))
+if args[:2] == ["pr", "checks"]:
+    # `gh pr checks --json` prints the checks of the PR's HEAD, one object per check; its exit status is 8 while one is pending.
+    checks = state.get("checks", [])
+    done(8 if any(check.get("bucket") == "pending" for check in checks) else 0, json.dumps(checks))
 if args[:1] == ["api"] and args[-1] == "user":
     done(0, json.dumps({"login": state["login"]}))
 if args[:1] == ["api"] and args[-1].split("?")[0].endswith("/timeline") and "--slurp" in args:

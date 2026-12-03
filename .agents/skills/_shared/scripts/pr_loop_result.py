@@ -26,6 +26,16 @@ NONCE = re.compile(r"[0-9a-f]{32}")
 # Remove it when no driver does.
 LEGACY_TASK_DIR, LEGACY_TASK_PREFIX = ".tmux-ai-pr", "tmux-ai-pr-"
 LAYOUT = f"expected the absolute path of <checkout>/{TASK_DIR}/<nonce>/task.json"
+# A `WAITING` result may carry `draft_evidence`: the absolute path of the review evidence the guarded actor was given, for a
+# Draft the Ready skill confirmed and could not execute (the approval of the agent's own sandbox refused the actor). The
+# runner (scripts/pr_loop.py) then runs the actor itself (`--execute --draft-only`) on the content of that file, given on
+# the actor's standard input; the actor judges the live gate again and converts to Draft only when it still says DRAFT,
+# and writes nothing for any other decision. The path is data, never a command: this is its only shape check.
+EVIDENCE_PATH_MAX = 1024
+
+
+def valid_evidence_path(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= EVIDENCE_PATH_MAX and value.isprintable() and os.path.isabs(value)
 
 
 def load_task(path: Path, repo: str, pr: int, phase: str) -> dict[str, Any]:
@@ -55,16 +65,21 @@ def load_task(path: Path, repo: str, pr: int, phase: str) -> dict[str, Any]:
 
 
 def write_result(path: Path, task: dict[str, Any], *, outcome: str, head: str,
-                 reason: str, wait_kind: str = "", person_handoff: bool = False) -> None:
+                 reason: str, wait_kind: str = "", person_handoff: bool = False, draft_evidence: str = "") -> None:
     if outcome not in OUTCOMES[task["phase"]] or not SHA.fullmatch(head):
         raise ValueError("invalid pr-loop result outcome or HEAD")
+    if draft_evidence and (outcome != "WAITING" or not valid_evidence_path(draft_evidence)):
+        raise ValueError("invalid pr-loop Draft evidence: only a WAITING result carries the absolute path of the evidence file")
     if wait_kind not in ("", "person", "transient") or \
        (outcome != "WAITING" and (wait_kind or person_handoff)) or \
        (person_handoff and wait_kind != "person"):
         raise ValueError("invalid pr-loop waiting hand-off")
     clean = " ".join("".join(char if char.isprintable() else " " for char in reason).split())
-    data = json.dumps({**task, "head_sha": head.lower(), "outcome": outcome, "reason": clean[:600],
-                       "wait_kind": wait_kind, "person_handoff": person_handoff}, ensure_ascii=False) + "\n"
+    record = {**task, "head_sha": head.lower(), "outcome": outcome, "reason": clean[:600],
+              "wait_kind": wait_kind, "person_handoff": person_handoff}
+    if draft_evidence:  # absent otherwise: a result without it is byte for byte what it always was
+        record["draft_evidence"] = draft_evidence
+    data = json.dumps(record, ensure_ascii=False) + "\n"
     target = path.with_name("result.json")
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as temporary:
         temporary.write(data)
@@ -107,11 +122,15 @@ def main() -> int:
     parser.add_argument("--reason", required=True)
     parser.add_argument("--wait-kind", choices=("person", "transient"), default="")
     parser.add_argument("--person-handoff", action="store_true")
+    parser.add_argument("--draft-evidence", default="", metavar="FILE",
+                        help="with --outcome WAITING: the absolute path of the evidence file for a Draft you confirmed and "
+                             "could not execute; the runner runs the guarded actor on it")
     args = parser.parse_args()
     try:
         task = load_task(args.task, args.repo, args.pr, args.phase)
         write_result(args.task, task, outcome=args.outcome, head=args.head, reason=args.reason,
-                     wait_kind=args.wait_kind, person_handoff=args.person_handoff)
+                     wait_kind=args.wait_kind, person_handoff=args.person_handoff,
+                     draft_evidence=args.draft_evidence)
         return 0
     except (OSError, ValueError) as exc:
         parser.exit(2, f"pr-loop result: {exc}\n")
