@@ -1,14 +1,13 @@
 # Go CI 分片最新驗收
 
-目前狀態：**本機驗收通過，GitHub CI 實測待補**（2026-12-04 UTC）。正式配置 spec 3 + cmd 2 + rest 1；
+目前狀態：**驗收通過**（2026-12-04 UTC）。正式配置 spec 3 + cmd 2 + rest 1；
 shard 權重改由 `main` run 的 shard 報告重新產生，權重過期時 PR 會警告、`main` 會失敗。
 
 最新 candidate：`45f55e37a71038ceaf65fca82e321388b3173bd2`（Issue #453）；
 tree：`d9d9cb49a8e000b8c2fcb388ec5b7a52e76a9d1f`。
-本機 receipt 八項（分片工具單元測試、真實 race binary 執行測試、CI 一致性 regression、lint、static analysis
-等）皆通過；spec 在 3 個 shard 下的規劃最大 shard 為 `go test -timeout 45m` 的 64.2%（2 個 shard 為 96.3%）。
-3 個 shard 還沒有在真實 GitHub CI 上跑過，實測數字等該 PR 的 CI run 之後補在
-[Issue #453 驗收紀錄](issue-453.md)。
+本機 receipt 八項皆通過；本 PR 的 GitHub CI run 也通過：6 個 Go job 與 `Verify Go shard execution` 成功，
+spec 3 個 shard 的 package `Elapsed` 最大 1409.8 s（`go test -timeout 45m` 的 52.2%；base 的 2 個 shard 曾量到
+2696.8 s），未知權重占比 spec 0.0%、cmd 0.02%。這是單一 run；`main` 上的 `enforce-freshness` step 要合併後才會第一次執行。
 
 候選、實測數據、負向對照與限制見 [Issue #453 驗收紀錄](issue-453.md)。
 
