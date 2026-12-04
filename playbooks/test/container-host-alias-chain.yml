@@ -36,6 +36,8 @@
 # thanos_query_target_host) are deliberately NOT set here: the point is the
 # default the roles derive from the inventory, which is the node's own address.
 #
+# prometheus_site_label is required (prometheus.md section 1.5: no default); it
+# is not a secret, pass it with -e.
 # Secrets come only from a private extra-vars file (names only, no values):
 #   thanos_aws_access_key_id, thanos_aws_secret_access_key   prometheus, thanos-query
 #   restic_aws_access_key_id, restic_aws_secret_access_key   seaweedfs-s3: signed mode,
@@ -48,7 +50,7 @@
 #       --verify docs/verification/prometheus.md=prometheus \
 #       --verify docs/verification/thanos-query.md=thanos-query \
 #       --verify docs/verification/log-shipping.md=log-server \
-#       -- -e @~/.vault/<sandbox>.yaml
+#       -- -e prometheus_site_label=site-a -e @~/.vault/<sandbox>.yaml
 #
 # Not covered here: the chain does not prove the second apply of every role is
 # changed=0 on a host whose resolv.conf is still the stub (that is the
