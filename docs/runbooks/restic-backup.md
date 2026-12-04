@@ -304,6 +304,7 @@ restic 的快照是累加的，不是覆寫的，這也是選它而非單純 `ta
 1. 第一次套用 v1.6 時，沒有設定 `restic_backup_timer_enabled` 的主機會輸出
    `WARN(restic_legacy_timer_untouched)`：舊 timer 被**保留不動**（它改跑 backup-only 腳本），沒有被移除。
    同時 `docs/verification/restic-backup.md` 的 C8／C9 會對這台主機 fail——這是刻意的，讓「舊 timer 還在、意圖未宣告」的狀態可見。
+   C8／C9 輸出 `1` 是「已讀到 timer 的狀態、與意圖不同」；輸出 `2` 是讀不到狀態（`systemctl show` 失敗）、值不在白名單，或 `RESTIC_TIMER_ENABLED` 不是 `true`／`false`，這兩種都是 FAIL。
 2. 決定每台主機的意圖：要保留排程就設 `restic_backup_timer_enabled: true`，不要就設 `false`（會移除既有 timer）。
    值必須是布林，打錯字（例如 `ture`）會在任何變更之前被 gate 擋下，不會被當成 `false` 而移除 timer。
 3. 指定 maintainer。沒有時，只要有任何 member 在跑 timer，apply 就輸出 `WARN(restic_no_maintainer)`。

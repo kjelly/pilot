@@ -29,7 +29,9 @@ import (
 // unit file exists in FAKE_UNIT_DIR (which is where the playbooks render it);
 // enabled/active are flag files in FAKE_SYSTEMCTL_DIR and every call is
 // appended to calls.log. FAKE_SYSTEMCTL_FAIL="action:unit,..." makes that call
-// fail; FAKE_SYSTEMCTL_SHOW_FAIL makes `show` fail.
+// fail; FAKE_SYSTEMCTL_SHOW_FAIL makes `show` fail (rc 1, stdout empty, one
+// stderr line: the shape of the real native query failure in
+// testdata/restic-timer-systemctl/query-failure-a, whose text it does not copy).
 //
 // Opt-in extensions (the decommission tests; every one is inert unless set, so
 // the apply tests behave as before):
@@ -108,6 +110,14 @@ if cmd == "show":
                 "SubState": "dead", "UnitFileState": ""}
     if runtime.exists():
         full["ActiveState"], full["SubState"] = runtime.read_text().split()[:2]
+    if "--value" in args:
+        # Real captures (vm-target Ubuntu 24.04.4, systemd 255; identical on AlmaLinux
+        # 9.8, systemd 252; testdata/restic-timer-systemctl): with --value every
+        # requested property is printed as a bare value on its own line, an absent
+        # unit's UnitFileState being one empty line, and the rc is 0 for any state.
+        for key in props:
+            print(full.get(key, ""))
+        sys.exit(0)
     for key in (props or list(full)):
         print("%s=%s" % (key, full.get(key, "")))
     sys.exit(0)

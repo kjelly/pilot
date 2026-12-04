@@ -100,33 +100,49 @@
 | C2  | file     | 機密/設定檔 `/etc/pilot/restic-env` 存在                       | 0        | test -f /etc/pilot/restic-env; echo $? |
 | C3  | file     | `/etc/pilot/restic-env` 權限為 `0600`（內含 S3 credentials 與 repository 密碼）| 600 | stat -c '%a' /etc/pilot/restic-env |
 | C4  | config   | repository 可連線且已初始化（`restic snapshots` 執行成功）      | 0        | sh -c '. /etc/pilot/restic-env && restic snapshots >/dev/null 2>&1; echo $?' |
-| C5  | data     | 至少已有一筆快照（僅在 timer 已啟用時要求，未啟用視為不適用）                  | 0        | sh -c '. /etc/pilot/restic-env; if [ "${RESTIC_TIMER_ENABLED:-false}" != true ]; then echo 0; elif restic snapshots --retry-lock 120s --json 2>/dev/null | grep -q short_id; then echo 0; else echo 1; fi' |
-| C6  | data     | `restic check` 完整性驗證通過（僅在 timer 已啟用時要求，未啟用視為不適用）                                  | 0        | sh -c '. /etc/pilot/restic-env; if [ "${RESTIC_TIMER_ENABLED:-false}" != true ]; then echo 0; else restic check --retry-lock 120s >/dev/null 2>&1; echo $?; fi' |
+| C5  | data     | 至少已有一筆快照（僅在 timer 已啟用時要求，未啟用視為不適用）                  | 0        | sh -c '. /etc/pilot/restic-env; case "${RESTIC_TIMER_ENABLED-false}" in false) echo 0;; true) if restic snapshots --retry-lock 120s --json 2>/dev/null | grep -q short_id; then echo 0; else echo 1; fi;; *) echo 2;; esac' |
+| C6  | data     | `restic check` 完整性驗證通過（僅在 timer 已啟用時要求，未啟用視為不適用）                                  | 0        | sh -c '. /etc/pilot/restic-env; case "${RESTIC_TIMER_ENABLED-false}" in false) echo 0;; true) restic check --retry-lock 120s >/dev/null 2>&1; echo $?;; *) echo 2;; esac' |
 | C7  | config   | client 備份腳本不含 `restic forget`／`restic prune`（保留與修剪由 maintainer 負責）                        | 0        | test -f /usr/local/bin/pilot-restic-backup.sh && ! grep -vE '^[[:space:]]*#' /usr/local/bin/pilot-restic-backup.sh | grep -Eq 'restic[[:space:]]+(forget|prune)'; echo $? |
-| C8  | service  | `restic-backup.timer` 的 enabled 狀態與宣告的意圖一致（宣告啟用時必須 enabled，否則必須不是 enabled）                              | 0        | sh -c '. /etc/pilot/restic-env; if systemctl is-enabled restic-backup.timer >/dev/null 2>&1; then t=0; else t=1; fi; if [ "${RESTIC_TIMER_ENABLED:-false}" = true ]; then echo $t; else echo $((1 - t)); fi' |
-| C9  | service  | `restic-backup.timer` 的 active 狀態與宣告的意圖一致（宣告啟用時必須 active，否則必須不是 active）                               | 0        | sh -c '. /etc/pilot/restic-env; if systemctl is-active restic-backup.timer >/dev/null 2>&1; then t=0; else t=1; fi; if [ "${RESTIC_TIMER_ENABLED:-false}" = true ]; then echo $t; else echo $((1 - t)); fi' |
+| C8  | service  | `restic-backup.timer` 的 enabled 狀態與宣告的意圖一致（宣告啟用時必須 enabled，否則必須不是 enabled）                              | 0        | sh -c '. /etc/pilot/restic-env; if u=$(systemctl show --property=UnitFileState --value restic-backup.timer 2>/dev/null) && l=$(systemctl show --property=LoadState --value restic-backup.timer 2>/dev/null); then :; else echo 2; exit 0; fi; case "$u" in enabled) t=0;; disabled) t=1;; masked) t=1;; "") if [ "$l" = not-found ]; then t=1; else echo 2; exit 0; fi;; *) echo 2; exit 0;; esac; case "${RESTIC_TIMER_ENABLED-false}" in true) w=0;; false) w=1;; *) echo 2; exit 0;; esac; if [ "$t" = "$w" ]; then echo 0; else echo 1; fi' |
+| C9  | service  | `restic-backup.timer` 的 active 狀態與宣告的意圖一致（宣告啟用時必須 active，否則必須不是 active）                               | 0        | sh -c '. /etc/pilot/restic-env; if a=$(systemctl show --property=ActiveState --value restic-backup.timer 2>/dev/null); then :; else echo 2; exit 0; fi; case "$a" in active) t=0;; inactive) t=1;; failed) t=1;; *) echo 2; exit 0;; esac; case "${RESTIC_TIMER_ENABLED-false}" in true) w=0;; false) w=1;; *) echo 2; exit 0;; esac; if [ "$t" = "$w" ]; then echo 0; else echo 1; fi' |
 | C10 | register | `/etc/hosts` 已 pin `s3-backup-server` 別名（僅當使用預設 repository、`restic_s3_target_host` 有填時適用，見 §5）| 0 | getent hosts s3-backup-server >/dev/null 2>&1; echo $? |
 | C11 | config   | client 備份腳本的 `restic backup` 帶 `--host`（固定主機身分，供 maintainer 的 `forget --host` 對應；不含註解行） | 0 | grep -vE '^[[:space:]]*#' /usr/local/bin/pilot-restic-backup.sh | grep -Eq 'restic backup .*--host'; echo $? |
 | C12 | file     | `restic-backup.service` 存在（不論 timer 是否啟用都安裝，供手動 `systemctl start`） | 0 | test -f /etc/systemd/system/restic-backup.service; echo $? |
 
 > C1–C12 全部用**正邏輯 rc**或單一整數輸出：多數 row 以 `...; echo $?` 讓外層指令恆回 0
 > （見 `verification-spec-template.md` 陷阱 1）；C5/C6/C8/C9 用 `sh -c` 先 source env 檔，再依
-> `RESTIC_TIMER_ENABLED` 分支輸出單一整數。C5、C7、C11 含字面 `|`，依模板約定用多欄位讓
+> `RESTIC_TIMER_ENABLED` 的值（`case`）輸出單一整數。C5、C7、C11 含字面 `|`，依模板約定用多欄位讓
 > parser 把 pipeline 接回同一個 Command，不用 `\|` 跳脫。
 > C7 用 `test -f … && ! grep … | grep …` 避免腳本不存在時「沒有違規行」造成假通過；C11 排除註解行，
 > 避免註解裡的 `restic backup --host` 讓它誤過。
 > C3 是**數字 expected**（`600`），不是字串 `~0600`——比照模板「涉及檔案權限
 > 的 row 寫出數字」的規則；`stat -c '%a'` 本身輸出就是不帶前導 0 的十進位
 > 字串（`600`，不是 `0600`）。
-> C9 用 `systemctl is-active` 的**數字 rc**而非 `~active`（`active` 是
-> `inactive` 的子字串，見模板陷阱 3）。對 `.timer` unit，`is-active` 在
-> timer 被 `systemctl start` 後立刻回 `active (waiting)`，不需要等到下一次
-> `OnCalendar` 觸發。
+> C8/C9 的輸出只有三種單一整數，Expected 一律 `0`：`0` = 已讀到狀態、且與宣告的意圖相同；`1` = 已讀到狀態、
+> 但與意圖不同；`2` = 其他所有情況（`systemctl` 查詢失敗、值不在白名單、`RESTIC_TIMER_ENABLED` 不是 `true`／`false`）。
+> 未知結果任何時候都不會變成 `0`。row 用 `systemctl show --property=<X> --value restic-backup.timer` 讀狀態，
+> 不用 `is-enabled`／`is-active` 的 rc：本次真實擷取（vm-target，Ubuntu 24.04.4 systemd 255；AlmaLinux 9.8
+> systemd 252 的 `show --value` 逐行相同）顯示，`show --value` 對任何 unit 狀態（含不存在、masked）rc 都是 0，
+> 只有查詢本身失敗（連不上 bus）才是非 0；而 `is-enabled` 的 rc 分不出「disabled」與「連不上 bus」（兩者都是 rc 1，
+> 且 252 與 255 對不存在的 unit 的 rc 不同：1 與 4），`is-active` 也分不出「inactive」與錯誤。把非 0 rc 當成「不是
+> enabled／active」再反轉，會讓查詢失敗在「意圖為 false 或未宣告」時變成 PASS（舊 row 的缺陷）。
+> C8 讀 `UnitFileState`，白名單：`enabled`（已啟用）、`disabled` 與 `masked`（未啟用；masked 的 unit 不會被啟動，
+> 視為 not enabled）；`UnitFileState` 為空時，要再讀到 `LoadState=not-found` 才算「沒有這個 unit」（未啟用），
+> 空值但 unit 已載入則是 `2`。`enabled-runtime`、`static`、`linked`、`alias`、`indirect`、`generated`、`transient`、
+> `bad`（unit 檔被刪、尚未 `daemon-reload`）等一律是 `2`。C9 讀 `ActiveState`，白名單：`active`（啟用中）、`inactive`
+> 與 `failed`（都不在運作，`failed` 視為 not active；砍掉 unit 檔再 `daemon-reload` 後的 ghost 是 `not-found` +
+> `failed`）；`activating`、`deactivating`、`reloading` 等是 `2`。判定與 apply Step 0 一致
+> （`UnitFileState=enabled`、`ActiveState=active`）。`RESTIC_TIMER_ENABLED` 未設定視同 `false`（apply 在意圖未宣告時
+> 也寫入 `false`），空字串或 `True`、`yes` 等不是 `true`／`false` 的值是 `2`，不會被當成「不適用」。
+> C5/C6 同樣用 `case`：`false` 輸出 `0`（不適用），`true` 才執行檢查，其他值輸出 `2`。
+> 對 `.timer` unit，`ActiveState=active` 在 timer 被 `systemctl start` 後立刻成立（`active (waiting)`），不需要等到
+> 下一次 `OnCalendar` 觸發。
 > Apply **不會**在 playbook 執行期間同步建立 snapshot，timer 也預設不安裝（v1.6）。
 > C5/C6 只在宣告啟用 timer（`RESTIC_TIMER_ENABLED=true`）時要求；啟用後要在下一個 timer 排程
 > 窗口結束後驗證，新 repository 在首次 timer run 前沒有快照而讓 C5/C6 fail 是預期狀態，不是 apply 失敗。
 > C8/C9 兩個方向都比對：宣告啟用時 timer 必須 enabled/active；沒有宣告啟用時，timer 必須**不是**
 > enabled/active——這讓「v1.5 以前留下的舊 timer、意圖卻未宣告」的主機在 verify 裡可見，而不是靜默沿用。
+> 讀不到狀態時不論意圖為何都不是 PASS（輸出 `2`）。
 > C1 用 `command -v restic`（查 `$PATH` 是否有這個執行檔）而不是
 > `dpkg -s restic`——後者在 EL 系（AlmaLinux/RHEL/Rocky）上因為沒有 `dpkg`
 > 指令會直接以 rc=127 misreport 成「沒裝」，即使套件（EPEL 的 `restic.rpm`）
@@ -152,7 +168,8 @@
   - C5 fail → C4 通過但備份從沒真的跑成功；看 `journalctl -u restic-backup.service`
   - C6 fail → repository 資料損毀（罕見；需要人工介入，`restic check --read-data` 進一步定位）
   - C7 fail → client 備份腳本含 `restic forget`／`restic prune`（被手動改過，或仍是 v1.5 以前的舊腳本；重跑 apply）。這會重現 #473，優先處理
-  - C8/C9 fail → timer 的實際狀態與宣告的意圖（`RESTIC_TIMER_ENABLED`）不一致：宣告啟用卻沒裝好或被停用；或沒有宣告啟用卻仍有 enabled/active 的 timer（常見於 v1.5 以前升級的主機，見 §5）。`systemctl status restic-backup.timer`
+  - C8/C9 fail → 輸出 `1`：timer 的實際狀態與宣告的意圖（`RESTIC_TIMER_ENABLED`）不一致：宣告啟用卻沒裝好或被停用；或沒有宣告啟用卻仍有 enabled/active 的 timer（常見於 v1.5 以前升級的主機，見 §5）。輸出 `2`：讀不到狀態（`systemctl show` 失敗，例如連不上 bus）、值不在白名單（見 §2 說明），或 `RESTIC_TIMER_ENABLED` 不是 `true`／`false`；先在主機上跑 `systemctl show --property=UnitFileState,LoadState,ActiveState restic-backup.timer` 與 `grep RESTIC_TIMER_ENABLED /etc/pilot/restic-env`。`systemctl status restic-backup.timer`
+  - C5/C6 輸出 `2` → `RESTIC_TIMER_ENABLED` 不是 `true`／`false`；重跑 apply 重寫 env 檔
   - C10 fail → 見 §5，需先確認 `restic_s3_target_host` 是否有填
   - C11/C12 fail → 腳本不是 v1.6 的 backup-only 版本，或 `restic-backup.service` 沒渲染；重跑 apply
 
@@ -164,8 +181,8 @@
 | C4, C5, C6 | v1.4 起 apply **不會**在套用期間同步觸發第一次備份（避免共用同一個 repository 的多台主機在 apply 當下互搶 lock）；剛 apply 完、timer 還沒到下一個排程窗口（`RandomizedDelaySec` 錯峰後）的主機上，這三條 row 會合理 fail——這是預期的 eventually-consistent 狀態，不是 apply 失敗。等 timer 至少觸發一次後重新 `pilot verify` 即可轉 pass；vm-target 測試想立即驗證可手動 `systemctl start restic-backup.service` | 所有環境 | 無（設計如此，非暫時偏差） |
 | — | `restic_backup_paths` 預設只有 `/etc`；這是通用、對任何主機都安全的最小備份範圍（設定檔），**不是**針對本專案各軟體資料的完整備份。要備份 FreeIPA/Keycloak/log-server/Wazuh 的實際資料，必須在該主機的 `host_vars` 補上對應路徑與（需要的話）`restic_backup_pre_hook`，見 §1.5 與 `group_vars/restic-backup.example.yml` 的範例——這些範例路徑/指令**未在本 repo 的 vm-target 沙盒實測**（沙盒測的是通用骨架本身，見 `docs/runbooks/restic-backup.md` §2），套用到正式主機前建議先在 staging 跑過一次確認 | 所有環境 | 無（設計如此的範圍界定） |
 | — | `restic check`（C6）只做 metadata/tree 完整性檢查，不加 `--read-data`（會把整個 repository 內容重新讀一次驗 checksum，資料量大時非常耗時），日常排程/verify 不適合每次都做 | 所有環境 | 建議另外排一個較低頻率（如每月）的 `--read-data` 全量檢查，不在本 spec 範圍 |
-| C5, C6 | v1.6 起這兩列只在 `RESTIC_TIMER_ENABLED=true`（`restic_backup_timer_enabled: true`）時要求；未啟用排程的主機視為不適用而直接通過——該主機本來就不宣稱自己有排程備份 | timer 未啟用的主機 | 無（設計如此）|
-| C8, C9 | 比對「timer 實際狀態」與「宣告的意圖」兩個方向。從 v1.5 以前升級、仍有 enabled 的舊 timer 而變數未設定的主機，這兩列會 fail——這是刻意的：apply 對這種主機只警告並保留不動（`WARN(restic_legacy_timer_untouched)`），不靜默移除（避免升級後無聲失去備份），也不讓全站部署中斷；操作者要明確設 `restic_backup_timer_enabled: true`（保留）或 `false`（移除） | 從 v1.5 以前升級的主機 | 升級後第一次明確設定前 |
+| C5, C6 | v1.6 起這兩列只在 `RESTIC_TIMER_ENABLED=true`（`restic_backup_timer_enabled: true`）時要求；`false`（或未設定）的主機視為不適用而直接通過——該主機本來就不宣稱自己有排程備份；值不是 `true`／`false` 時是 `2`（FAIL），不當成不適用 | timer 未啟用的主機 | 無（設計如此）|
+| C8, C9 | 比對「timer 實際狀態」與「宣告的意圖」兩個方向，讀不到狀態時輸出 `2`（不論意圖）。`masked` 視為 not enabled、`failed` 視為 not active（Root 決策）；`enabled-runtime`、`static` 等白名單外的值是 `2`。從 v1.5 以前升級、仍有 enabled 的舊 timer 而變數未設定的主機，這兩列會 fail——這是刻意的：apply 對這種主機只警告並保留不動（`WARN(restic_legacy_timer_untouched)`），不靜默移除（避免升級後無聲失去備份），也不讓全站部署中斷；操作者要明確設 `restic_backup_timer_enabled: true`（保留）或 `false`（移除） | 從 v1.5 以前升級的主機 | 升級後第一次明確設定前 |
 | — | v1.6 起 client 不再執行 forget/prune。有任一 member 啟用 timer、inventory 卻沒有 `restic-maintainer` 主機時，repository 不會有人修剪、會持續成長；apply 只輸出 `WARN(restic_no_maintainer)`，不失敗（使用者決策） | 所有環境 | 無（設計如此）|
 | — | v1.6 以前記錄的快照，host 欄位是 OS hostname，與 v1.6 起固定的 `--host <inventory 名稱>` 不同時，maintainer 的 `forget --host` 比對不到那些舊快照（遷移方式待實測，見 `restic-maintenance.md` §5）| 從 v1.5 以前升級的 repository | 遷移方式確定前 |
 
@@ -271,3 +288,4 @@ restic_backup_timer_enabled: true
 | 2026-08-24 | v1.4 | apply 不再於套用期間同步觸發第一次備份（移除舊的「Run one backup now if needed」task），避免多主機共用同一個 repository 時 apply 期間互搶 lock；timer 改以 `RandomizedDelaySec=1h` 錯峰、預設不 `Persistent`；`restic backup`/`forget`/`snapshots` 一律帶 `--retry-lock` | sre |
 | 2026-08-24 | v1.5 | 補完 v1.4 遺漏的 bookkeeping：`contracts/restic-backup.yaml` 與 `tag_coverage_test.go` 加上 C4/C5/C6 的 `verifyOnly` traceability exemption（移除觸發 task 後這三條 row 沒有對應 tagged task，CI 的 tag-coverage/contract-fixture 測試因此開始 FAIL）；§6 對應表與 §7.1 SOP 註解更新成反映新設計（不再描述已移除的同步觸發行為），§5 補上對應例外列 | sre |
 | 2026-12-01 | v1.6 | **playbook 已實作並通過本機行為測試（真實 restic、真實 ansible、假 `systemctl`）；目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`**（kjelly/pilot#473、#360、#399；需求與決策見 `docs/superpowers/specs/2026-12-01-restic-repository-scope-and-maintenance-spec.md`）：(1) client 備份腳本不再執行 `restic forget --prune`（原本沒有 `--host`，共用 repository 時每台主機用自己的保留數修剪全部主機的快照），`restic backup` 固定帶 `--host <inventory 名稱>`；保留與修剪改由新 component `restic-maintenance`（`docs/verification/restic-maintenance.md`）負責；(2) 備份 timer 預設不安裝，需明確 `restic_backup_timer_enabled: true`，明確 `false` 移除既有 timer，未設定而既有 timer 啟用時警告並保留；(3) C5/C6 只在宣告啟用 timer 時要求；C7 改為「client 腳本不含 forget/prune」；C8/C9 改為兩個方向比對「宣告的意圖」與「實際狀態」；新增 C11（`--host`）、C12（service unit）；(4) env 檔新增 `RESTIC_TIMER_ENABLED`、移除 `RESTIC_RETENTION_*`；(5) 沒有 maintainer 時只警告；(6) #360：env 檔每個值改用 `quote` filter 寫成 shell 安全的字串；(7) #399：rescue 只還原這次 run 改過的東西，不再無條件停用 timer 與刪除 env 檔 | pilot |
+| 2026-12-04 | v1.6.1 | C8/C9 改讀 `systemctl show --property=<X> --value`（C8 讀 `UnitFileState` 並以 `LoadState` 區分「沒有這個 unit」與「值為空」，C9 讀 `ActiveState`），輸出 `0`（與意圖相同）／`1`（不同）／`2`（讀不到、值不在白名單、意圖不是 `true`／`false`），未知結果不會是 `0`；修正 merge gate 抓到的缺陷（舊 row 把 `is-enabled`／`is-active` 的所有非 0 rc 當成「不是 enabled／active」，意圖為 `false` 或未宣告時再以 `$((1 - t))` 反轉，所以 `systemctl` 查詢失敗會 PASS，遷移中仍有 enabled 舊 timer 的主機也會 PASS）。C5/C6 同 class 一併收斂：意圖不是 `true`／`false` 時輸出 `2`，不再當成「不適用」。`masked` 視為 not enabled、`failed` 視為 not active。row 數與 ID 不變。測試：`internal/spec/restic_backup_timer_rows_test.go` 以真實 shell（dash 與 POSIX 模式的 bash）執行 spec 裡的真實 row，回放 `internal/spec/testdata/restic-timer-systemctl/` 的真實擷取（含兩種 `systemctl` 查詢失敗），白名單外的狀態與意圖亂值為合成輸入（README 列出）；整合測試跑 production apply 之後的 env 檔與舊 timer。class 掃描：全 repo `echo $((1 - ` 只有 C8/C9；`restic-maintenance.md` C7/C8、`host-monitoring.md` C7 是正邏輯 `…; echo $?`，無此缺陷；`wazuh-fim-agent-skew-hotfix.md` C1/C2、`freeipa-server.md` 的 `! systemctl is-active --quiet named…` 是既存的同 class row，不在這個變更內 | pilot |
