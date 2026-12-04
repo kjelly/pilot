@@ -1953,11 +1953,12 @@ Scanned every captured step output for 3 secret-named value(s) (`<private-extra-
 
 ## Not covered / limits (fill in)
 
-- **AC(c) 的 Sidecar 上傳 block、Store Gateway 經 Query 讀歷史資料沒有被執行**：新節點約 3 小時內沒有已上傳的 block（`thanos-query.md` C13、`prometheus.md` C22 為已文件化的預期失敗）。本 run 證明的是：容器內能解析 alias、經 S3 簽章能到達 S3（`thanos tools bucket ls` 在 Compactor container 內、Watchdog 經 Alertmanager）、不可達時 verify 明確 FAIL；沒有證明寫入路徑或歷史查詢。
-- 資料保留只對 SeaweedFS 做了標記實測；Prometheus TSDB、Thanos store／compact 目錄與 Promtail positions 是 bind mount，保留由配置推論，未實測。
+- **AC(c) 的 Sidecar 上傳 block、Store Gateway 經 Query 讀歷史資料沒有被執行**：新節點約 3 小時內沒有已上傳的 block（`thanos-query.md` C13、`prometheus.md` C22 為已文件化的預期失敗）。本 run 證明的是：容器內能解析 alias、經 S3 簽章能到達 S3（`thanos tools bucket ls` 在 Compactor container 內、Watchdog 經 Alertmanager）、不可達時 verify 明確 FAIL；沒有證明寫入路徑或歷史查詢；後續補驗由 #516 追蹤。
+- 資料保留：Prometheus 與 SeaweedFS 的 host 資料目錄各以標記檔實測保留（SeaweedFS 另有 `*.dat`、`*.idx`）；Thanos store／compact 目錄與 Promtail positions 是 bind mount，保留由配置推論，未實測。
+- 「stock Ubuntu 的 systemd-resolved stub 會遮蔽缺陷」是依機制與 fixture 前提的推論：沒有保留 stub 以 BASE 部署做對照 arm，證據是 stub 換成直接列上游 nameserver 之後 BASE 失敗。
 - `--check --diff`（L3）對容器重建一律顯示 changed=0，不能當作升級重建的預覽。
 - deploy 階段的 gate 只檢查 IP 字面格式（字元集、嚴格 IPv4／IPv6、非全零），不檢查可達性；loopback 依設計被接受（單機部署的既有用法）。
 - prometheus 與 thanos-query 是人工在同一台 VM 上驗證，不在 chain 的機器記錄範圍內；chain 的 `--verify` 只涵蓋 log-shipping。
 - fixture 把 `/etc/resolv.conf` 的 stub symlink 換成直接列出上游 nameserver 的 regular file，並在名稱無法解析時寫入 `127.0.1.1`，只適用拋棄式目標；seed log 只讓 Promtail 的 `/ready` 不再回 500，不替 alias 作證（C6／C9 用每次唯一的 nonce，經 audit-log-forwarding 轉入，seed 無法讓它們通過）。
 - 只有單節點 Ubuntu 24.04 加 SeaweedFS；未涵蓋 EL 主機、IPv6 alias、多節點、`community.docker` 版本矩陣（CI 未 pin）、ansible-core 2.19.x 以外的版本。Docker runtime harness（`make container-host-alias-test`）使用 fake S3 與 fake Loki。
-- 上方 Redaction 段的「not scanned: inline extra-vars」只涉及 `thanos_s3_target_host={{ ansible_host }}` 與 `prometheus_site_label=site-a`，都不是秘密；秘密值只存在私有 extra-vars 檔，三個秘密名稱的值已掃描、未出現在任何步驟輸出。
+- 上方 Redaction 段的「not scanned: inline extra-vars」只涉及 `thanos_s3_target_host={{ ansible_host }}` 與 `prometheus_site_label=site-a`，都不是秘密；秘密值只存在私有 extra-vars 檔，三個秘密名稱的值已掃描、未出現在 pilot 機器記錄的步驟輸出中（手動執行的 verify 與 ansible-playbook 輸出不在 pilot 的掃描範圍）。
