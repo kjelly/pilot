@@ -1,6 +1,6 @@
 # Verification Spec — prometheus (per-site Prometheus + Thanos Sidecar)
 
-> 版本：v1.16
+> 版本：v1.17（2026-12-04：S3 與 Alertmanager 別名也寫進容器的 `/etc/hosts`，新增 C25 檢查告警真的送到 Alertmanager，見 §1.5、§6）
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `seaweedfs-s3.md`/
 > `keycloak.md` 的 docker container 模式）
 > 維護者：sre
@@ -49,18 +49,18 @@
 | 變數名稱 | 說明/用途 | 是否必填 | 預設值 |
 |---------|----------|---------|--------|
 | `prometheus_site_label` | 這個站台的識別名稱，以 JSON 字串（雙引號）寫進 Prometheus `global.external_labels.site`；`thanos-query.md` 的全局查詢靠這個欄位分辨資料來源站台 | 是 | 無（空字串會被 gate 擋下） |
-| `thanos_s3_target_host` | 備份目的地 SeaweedFS S3 gateway（或其他 S3 endpoint）的 IP/FQDN；套用時 pin 進 `/etc/hosts` 的 `thanos_s3_alias` 別名 | 否（見下方 escape hatch） | 空字串 |
-| `thanos_s3_alias` | 上面那個 IP 對應的 `/etc/hosts` 別名，Thanos objstore 設定一律指向這個別名 | 否 | `thanos-s3-backend` |
+| `thanos_s3_target_host` | 備份目的地 SeaweedFS S3 gateway（或其他 S3 endpoint）的 IP/FQDN；套用時解析成 IP，pin 進主機 `/etc/hosts` 的 `thanos_s3_alias` 別名，並以 `etc_hosts` 寫進 `pilot-thanos-sidecar` 容器（見下方「別名與容器」） | 否（見下方 escape hatch） | 空字串 |
+| `thanos_s3_alias` | 上面那個 IP 對應的別名，Thanos objstore 設定一律指向這個別名；主機的 `/etc/hosts` 與 Sidecar 容器的 `/etc/hosts` 都有這一筆 | 否 | `thanos-s3-backend` |
 | `thanos_s3_port` | S3 gateway port | 否 | `8333` |
 | `thanos_s3_bucket` | 存放 metrics TSDB blocks 的 bucket 名稱；**必須跟 `thanos-query.md` 那台用同一個值**，否則中央讀不到這一站上傳的資料 | 否 | `pilot-thanos-metrics` |
-| `thanos_s3_endpoint` | 完整覆寫 S3 endpoint（`host:port`），跳過 `thanos_s3_alias` 的 `/etc/hosts` pin，改指向外部/獨立 S3 | 否 | `"{{ thanos_s3_alias }}:{{ thanos_s3_port }}"` |
+| `thanos_s3_endpoint` | 完整覆寫 S3 endpoint（`host:port`），改指向外部/獨立 S3。`host` 部分不是 `thanos_s3_alias` 時視為外部 S3：容器不加別名對應，行為與以前相同（主機 `/etc/hosts` 的 pin 仍照 `thanos_s3_target_host` 有沒有填處理） | 否 | `"{{ thanos_s3_alias }}:{{ thanos_s3_port }}"` |
 | `thanos_aws_access_key_id` | S3 access key；一律用 vault 帶入，不進版控（拋棄式沙盒測試除外） | 是 | 無 |
 | `thanos_aws_secret_access_key` | S3 secret key | 是 | 無 |
 | `prometheus_scrape_interval` | 全域 scrape 間隔。host-health 規則啟用時必須是單一 Prometheus duration（例如 `15s`，不接受 `1m30s`），且 `login_probe_stale_seconds` ≥ 3 × 此值，playbook 會擋 | 否 | `15s` |
 | `prometheus_retention_time` | 本機 TSDB 保留時間。長期保存在 S3（保留期限由 `thanos-query.md` 的 Compactor 決定），本機這份只是 Thanos Sidecar 的上傳緩衝：S3 中斷超過這個時間，中斷期間的資料就會遺失 | 否 | `24h` |
 | `prometheus_scrape_configs` | 完整覆寫 `scrape_configs:` 區塊內容（多行字串，可依主機覆寫成不同的 scrape job） | 否 | 只 scrape 自己（`localhost:9090`） |
-| `alertmanager_target_host` | 中央 Alertmanager 主機的 IP/FQDN；套用時 pin 進 `/etc/hosts` 的 `alertmanager_alias` 別名，並把 `alerting.alertmanagers` 區塊寫進 `prometheus.yml` | 否（見下方 escape hatch） | 空字串 |
-| `alertmanager_alias` | 上面那個 IP 對應的 `/etc/hosts` 別名；`prometheus.yml` 的 `alerting.alertmanagers` 指向這個固定別名 | 否 | `alertmanager-backend` |
+| `alertmanager_target_host` | 中央 Alertmanager 主機的 IP/FQDN；套用時解析成 IP，pin 進主機 `/etc/hosts` 的 `alertmanager_alias` 別名，以 `etc_hosts` 寫進 `pilot-prometheus` 容器（見下方「別名與容器」），並把 `alerting.alertmanagers` 區塊寫進 `prometheus.yml` | 否（見下方 escape hatch） | 空字串 |
+| `alertmanager_alias` | 上面那個 IP 對應的別名；`prometheus.yml` 的 `alerting.alertmanagers` 指向這個固定別名；主機的 `/etc/hosts` 與 `pilot-prometheus` 容器的 `/etc/hosts` 都有這一筆 | 否 | `alertmanager-backend` |
 | `alertmanager_port` | Alertmanager API port | 否 | `9093` |
 | `prometheus_alert_rules_file` | 站台 alert rules YAML 檔案路徑（相對於 `playbooks/apply/`）；檔案內容**不會**經過 Jinja 處理，所以 Prometheus 的 `{{ $labels.X }}` template 語法會原封不動保留。覆寫方式：`-e prometheus_alert_rules_file=host_vars/mysite-alerts.yml` | 否 | `files/pilot-alert-rules-seed.yml`（Watchdog canary + PrometheusDown + HostDown；另有 SSH session recording 的 `PilotRecordingIncomplete`、`PilotSessionStoreIngestErrors`、`PilotRecordingDeniedConnects`、`PilotSessionStoreMetricsStale`，只在 gateway/store 主機的 node_exporter textfile 有對應 series 時才可能觸發） |
 | `node_exporter_targets` | 要 scrape 的 node_exporter target 清單（`host:port` 字串陣列）；留空時自動展開這份 inventory 的 `host-monitoring` group（見 `docs/verification/host-monitoring.md`）所有主機的 9100 port | 否 | 空陣列（自動偵測） |
@@ -83,6 +83,24 @@
 | `login_probe_alert_keep_firing_for` | 所有 login-probe 告警與 `HostMetricsMissing` 的 `keep_firing_for:`，避免單輪恢復（或 probe 單輪失敗、重啟）造成 resolve/re-fire 抖動。啟用 host-health 規則時最多 5m，playbook 會擋；它也決定資料缺口變成主機掛掉後，`HostDown` 還被抑制多久（預設約 8m，見 `alertmanager.md` §1.7） | 否 | `5m` |
 | `login_probe_stale_seconds` | `PilotLoginProbeStale`：probe textfile 的寫入時間戳在此秒數內沒有變化（`changes()`，不依賴探測主機時鐘；daemon 每 15 秒寫一次）。必須 ≥ 3 × `prometheus_scrape_interval`（playbook 會擋），否則健康的 probe 會被當成停擺 | 否 | `180` |
 
+> **別名與容器（kjelly/pilot#506）**：兩個別名一開始只 pin 進**主機**的 `/etc/hosts`，
+> 但 `pilot-prometheus`、`pilot-thanos-sidecar` 是接在使用者自訂 bridge `pilot-metrics`
+> 上的容器，名稱解析走 Docker 內建 DNS（`127.0.0.11`），讀不到主機的 `/etc/hosts`。
+> 主機的 `/etc/resolv.conf` 是 systemd-resolved 的 stub（`127.0.0.53`）時，resolved 會替
+> 容器回答主機 `/etc/hosts` 的項目，所以預設的 Ubuntu 看不出問題；主機的
+> `/etc/resolv.conf` 直接列出 nameserver 時（`freeipa-dns-client` 在 Debian/Ubuntu 會這樣
+> 覆寫它，EL 由 NetworkManager 管理），容器內解析不到別名：Sidecar 的 block 上傳失敗、
+> Prometheus 的告警送不出去（只在 Prometheus 的 log 與
+> `prometheus_notifications_errors_total` 留下紀錄，C3/C4/C10–C12 全部照樣 pass）。
+> playbook 因此把解析出的 IP 以 `etc_hosts` 寫進需要它的容器：`pilot-prometheus` 取
+> `alertmanager_alias`，`pilot-thanos-sidecar` 取 `thanos_s3_alias`（只有 `thanos_s3_endpoint`
+> 的 host 部分等於 `thanos_s3_alias` 時；外部 endpoint 不加）。alias 模式的判斷
+> 只有一個定義，同時用在 S3 destination gate、建立 bucket 的步驟與 `etc_hosts`，取代以前
+> 的子字串比對。解析出來不是 IP（inventory 的 `ansible_host` 是主機名稱）時，playbook 在動任何
+> 容器之前失敗並指名變數與別名。C9 與 C25 走容器自己的名稱解析（C9 在容器內跑
+> `thanos tools bucket ls`，C25 看 Alertmanager 是否真的收到這一站的 Watchdog），主機本身
+> 解析得到別名不能讓它們通過。
+>
 > **為何 `prometheus_site_label` 是必填、跟 `wazuh_manager_host` 不一樣**：
 > `wazuh_manager_host`/`siem_forward_host` 空著時還有「純本機」意義（本機
 > FIM/稽核規則照常生效，只是不轉送）；`prometheus_site_label` 空著卻沒有
@@ -167,7 +185,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | C6  | http          | Thanos Sidecar `/-/ready`（10902）回 200                     | ~200 | curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:10902/-/ready |
 | C7  | metrics       | Prometheus 自我 scrape 成功（`up{job="prometheus"}==1`）       | ~"1"] | curl -fsS 'http://127.0.0.1:9090/api/v1/query?query=up' | grep -o '"value":\[[0-9.]*,"1"\]' |
 | C8  | config        | `prometheus.yml` 的 `global.external_labels.site` 是非空、加了雙引號的字串（不是 scrape job 裡的 `site` label） | 0 | sh -c 'site=$(awk "/^global:/{g=1;next} /^[^[:space:]]/{g=0} g&&/^  external_labels:/{e=1;next} g&&/^  [^[:space:]]/{e=0} g&&e&&/^    site:/{sub(/^    site:[[:space:]]*/,\"\");print;exit}" /etc/pilot/prometheus/prometheus.yml); case $site in \"?*\") ;; *) exit 1;; esac' |
-| C9  | object-storage | Thanos Sidecar 可讀取 object storage bucket（`thanos tools bucket ls`） | 0 | sh -c 'docker exec pilot-thanos-sidecar thanos tools bucket ls --objstore.config-file=/etc/thanos/objstore.yml >/dev/null 2>&1' |
+| C9  | object-storage | Thanos Sidecar 可讀取 object storage bucket（在 `pilot-thanos-sidecar` 容器內跑 `thanos tools bucket ls`，走容器自己的名稱解析） | 0 | sh -c 'docker exec pilot-thanos-sidecar thanos tools bucket ls --objstore.config-file=/etc/thanos/objstore.yml >/dev/null 2>&1' |
 | C10 | config        | `alert-rules.yml` 存在且語法有效（`promtool check rules`）       | 0 | sh -c 'docker exec pilot-prometheus promtool check rules /etc/prometheus/alert-rules.yml >/dev/null 2>&1' |
 | C11 | config        | `prometheus.yml` 含 `alerting.alertmanagers` 區塊（僅在 `alertmanager_target_host` 有設時 render） | 0 | sh -c 'grep -qE "^[[:space:]]*alerting:" /etc/pilot/prometheus/prometheus.yml' |
 | C12 | http          | Prometheus 已載入 rules（`/api/v1/rules` 回含 `"name":` 的 group/rules 列表） | 0 | sh -c 'curl -fsS http://127.0.0.1:9090/api/v1/rules | grep -q "\"name\":"' |
@@ -183,6 +201,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | C22 | object-storage | object storage 裡有這一站（`global.external_labels.site`）6 小時內的 block（Sidecar 真的在上傳，不只是讀得到 bucket） | 0 | sh -c 'site=$(awk "/^global:/{g=1;next} /^[^[:space:]]/{g=0} g&&/^  external_labels:/{e=1;next} g&&/^  [^[:space:]]/{e=0} g&&e&&/^    site:/{sub(/^    site:[[:space:]]*/,\"\");print;exit}" /etc/pilot/prometheus/prometheus.yml); case $site in \"?*\") ;; *) exit 1;; esac; since=$(date -u -d "-6 hours" +%Y-%m-%dT%H:%M:%SZ); docker exec pilot-thanos-sidecar thanos tools bucket inspect --objstore.config-file=/etc/thanos/objstore.yml --output=tsv --selector="site=$site" 2>/dev/null | awk -F "\t" -v since="$since" "NR>1 && \$3 >= since {f=1} END {exit !f}"' |
 | C23 | config        | `host-health-alert-rules.yml`（issue #11：I/O stall、磁碟延遲、監控資料缺口、login probe 告警，門檻由 §1.5 變數渲染）存在且語法有效（`promtool check rules`）；`prometheus_host_health_alert_rules_enabled=false` 時檔案不存在且 `prometheus.yml` 不引用它也算通過 | 0 | sh -c 'if [ -f /etc/pilot/prometheus/host-health-alert-rules.yml ]; then docker exec pilot-prometheus promtool check rules /etc/prometheus/host-health-alert-rules.yml >/dev/null 2>&1; elif grep -q host-health-alert-rules /etc/pilot/prometheus/prometheus.yml; then exit 1; fi' |
 | C24 | http          | Prometheus 已載入 host-health 與 login probe 規則（`/api/v1/rules` 含 `HostIOStall`、`HostDiskLatencyHigh`、`HostMetricsMissing`、`PilotLoginProbeAccountDenied`、`PilotLoginProbeStale`）；停用時同 C23 判斷 | 0 | sh -c 'if [ ! -f /etc/pilot/prometheus/host-health-alert-rules.yml ]; then exit 0; fi; r=$(curl -fsS http://127.0.0.1:9090/api/v1/rules) || exit 1; for n in HostIOStall HostDiskLatencyHigh HostMetricsMissing PilotLoginProbeAccountDenied PilotLoginProbeStale; do case "$r" in *"\"name\":\"$n\""*) ;; *) exit 1;; esac; done' |
+| C25 | alerting | 這一站 Prometheus 的告警真的送到 Alertmanager：`pilot-prometheus` 回報的 Alertmanager（`/api/v1/alertmanagers`）的 `/api/v2/alerts` 查得到 `alertname="Watchdog"`、`site` 等於這一站 `global.external_labels.site` 的告警（容器解析不到 `alertmanager_alias` 時送不出去，C11 只 grep 設定檔，C12 只看 rules 載入） | 0 | sh -c 'site=$(awk "/^global:/{g=1;next} /^[^[:space:]]/{g=0} g&&/^  external_labels:/{e=1;next} g&&/^  [^[:space:]]/{e=0} g&&e&&/^    site:/{sub(/^    site:[[:space:]]*/,\"\");print;exit}" /etc/pilot/prometheus/prometheus.yml); case $site in \"?*\") ;; *) echo 1; exit;; esac; u=$(curl -fsS --max-time 5 http://127.0.0.1:9090/api/v1/alertmanagers | grep -oE "\"url\":\"[^\"]*\"" | head -n1 | cut -d\" -f4); [ -n "$u" ] && curl -fsS --max-time 8 "$u" | grep -oE "\"labels\":\{[^}]*\}" | grep -F "\"alertname\":\"Watchdog\"" | grep -qF "\"site\":$site" && echo 0 || echo 1' |
 
 > C7 只驗證「Prometheus 有沒有成功 scrape 到至少一個 target」，不綁定
 > 特定 job 名稱字面值以外的東西——`up` 查詢不加 label matcher，因為
@@ -193,7 +212,11 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 > block 上傳週期跟 `--storage.tsdb.min-block-duration` 掛鉤，等一個真實
 > block 週期才能驗證「有沒有真的上傳過東西」不切實際）——這條只驗證
 > 「object storage 這一段的連線/認證是通的」，「有沒有真的搬過資料」交給
-> `thanos-query.md` C10（全局查詢帶 site label）間接證明。
+> `thanos-query.md` C10（全局查詢帶 site label）間接證明。指令在容器內
+> 執行，名稱解析走容器自己的 `/etc/hosts` 與 Docker 內建 DNS，所以 S3 別名只 pin 在
+> 主機 `/etc/hosts`、容器沒有 `etc_hosts` 時，在主機 `/etc/resolv.conf` 直接列
+> nameserver 的環境這一行會 FAIL（`no such host`）；在 systemd-resolved stub 的環境
+> 它仍會 PASS，那種環境不能拿來證明容器端的別名設定（見 §1.5「別名與容器」）。
 > C14 的 URL 對 `{`/`}` 做了 percent-encoding（`%7B`/`%7D`）——curl 會把未
 > 轉義的 `{...}` 當成自己的 URL globbing 語法解析，直接對這個 endpoint 測
 > 過，不轉義會是 `400`（curl 端錯誤，連 Prometheus 都沒真的收到請求）。
@@ -238,6 +261,21 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 > 才會有非零 series，`dcgm-exporter` group 混編非 GPU 候選主機時，那些主機
 > 的 target 只會停在 `up=0`、抓不到任何 series，不影響本行判定（本行只要求
 > group 裡「至少一筆」）。
+> C25 驗證的是告警的**實際送達**：Prometheus 把告警送去 `alerting.alertmanagers`
+> 的目標，名稱由 `pilot-prometheus` 容器解析，容器內解析不到時 Prometheus 只記
+> `Error sending alert` 並累加 `prometheus_notifications_errors_total`，C11（grep 設定檔）、
+> C12（rules 已載入）、C10（rules 語法）都仍然 pass。本行先問 Prometheus 實際使用的
+> Alertmanager 位址（`/api/v1/alertmanagers` 的 `url`，跟著 `alertmanager_alias`/
+> `alertmanager_port` 的覆寫走），再向那個 Alertmanager 的 `/api/v2/alerts` 查
+> `alertname="Watchdog"` 且 `site` 等於這一站 `external_labels.site` 的告警（site 的讀法同 C8/C22）。
+> 這個告警只可能是這一站的 Prometheus 送來的（`site` 是 Prometheus 自己加的外部標籤），
+> 所以 PASS 代表容器解析到了別名、Alertmanager 也收下了。查詢從主機發出，主機能不能解析
+> `alertmanager_alias` 只影響這一行能不能查，不影響它證明的事（送達與否看的是
+> Alertmanager 收到什麼）。Watchdog 是 seed rules 裡永遠 firing 的告警；覆寫
+> `prometheus_alert_rules_file` 而沒有保留 Watchdog 時，本行預期 fail（見 §5）。
+> `/api/v1/alertmanagers` 與 Alertmanager `/api/v2/alerts` 的輸出格式取自 prom/prometheus
+> v2.53.0、prom/alertmanager v0.27.0 的實際回應（labels 依字母序輸出，`site` 是 Prometheus
+> 附加的 external label）。
 > C20 驗證的是 container 實際讀到的設定，不是主機上的檔案：`prometheus.yml`
 > 是單檔 bind mount，`copy` 用 rename 換掉檔案後主機路徑指向新的 inode，
 > 沒有重啟的 container 仍然讀舊的那份，`/-/reload` 也只會重讀舊檔。C8/C11/
@@ -261,7 +299,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 
 - 工具：`pilot verify docs/verification/prometheus.md -i <inventory> -l prometheus`
 - 輸出格式：`.verification/prometheus-<UTC>.{ndjson,md}`
-- 預期 row 數：24
+- 預期 row 數：25
 - 最新 actual-run evidence：login-probe topology 的 candidate run（有 seaweedfs-s3、Alertmanager 與
   login probe），candidate、run ID 與 row 結果見 `docs/runbooks/login-probe.md` §0.5，目前有效的
   evidence record 由那裡連結。這裡刻意不寫 candidate 與 run ID：evidence-only commit 不改 spec，
@@ -280,14 +318,14 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 
 ## 4. PASS / FAIL 規則
 
-- C1–C24 全部 `status=pass` → **PASS**：這一站的 Prometheus + Thanos Sidecar 已就緒，本機監控、上傳鏈路（C21/C22 證明 block 真的進了 object storage）、alerting 評估鏈路、node-exporter/dcgm-exporter scrape 鏈路、pilot_host canonical identity 與 host-health/login-probe 規則都通
+- C1–C25 全部 `status=pass` → **PASS**：這一站的 Prometheus + Thanos Sidecar 已就緒，本機監控、上傳鏈路（C21/C22 證明 block 真的進了 object storage）、alerting 評估與送達鏈路（C25 證明 Alertmanager 收到這一站的告警）、node-exporter/dcgm-exporter scrape 鏈路、pilot_host canonical identity 與 host-health/login-probe 規則都通
 - 任一 fail → **FAIL**，常見修法：
   - C1/C2 fail → container 沒起；`docker ps -a` / `docker logs pilot-prometheus` / `docker logs pilot-thanos-sidecar`
   - C3/C4 fail → Prometheus 還沒 ready 或設定檔有誤；`docker logs pilot-prometheus`
   - C5/C6 fail → Sidecar 連不到 Prometheus（`--prometheus.url` 錯）或連不到 object storage；`docker logs pilot-thanos-sidecar`
   - C7 fail → scrape 設定有誤或 target 打不到；檢查 `prometheus_scrape_configs`
   - C8 fail → `prometheus_site_label` 沒有渲染進 `global.external_labels.site`，或不是加了雙引號的字串（舊版 playbook 渲染的設定檔，重跑 apply）
-  - C9 fail → S3 憑證/bucket 有誤，或 bucket 尚未預先建立（見 §5）
+  - C9 fail → S3 憑證/bucket 有誤，或 bucket 尚未預先建立（見 §5）；`docker exec pilot-thanos-sidecar cat /etc/hosts` 沒有 `thanos_s3_alias` 對應的 IP 時（容器是在加入 `etc_hosts` 之前建立的）重跑 apply，apply 會重建容器
   - C10 fail → `prometheus_alert_rules` 語法有誤；`docker exec pilot-prometheus cat /etc/prometheus/alert-rules.yml` 看內容
   - C11 fail → 預期 fail 見 §5（Alertmanager 尚未部署）；若非預期則檢查 `alertmanager_target_host` 是否帶入
   - C12 fail → Prometheus 還沒完成 rules reload；`docker logs pilot-prometheus | grep -i rule`
@@ -305,6 +343,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
   - C19 fail（但 C17 pass）→ 該 target 是真的容器活著但沒有真實 GPU 裝置傳進去；檢查 `dcgm-exporter.md` C6（GPU 裝置真的傳進容器）是否 pass
   - C21 fail → Sidecar 不能寫 `/prometheus`：`docker inspect pilot-thanos-sidecar` 看 volume 是否還是 `:ro`、`User` 是否為 `65534:65534`；`docker logs pilot-thanos-sidecar | grep upload` 會看到 `mkdir /prometheus/thanos` 失敗
   - C22 fail（C21 pass）→ 全新主機第一個 block 要等大約 3 小時才會產生（見 §5）；超過這個時間仍 fail，`docker logs pilot-thanos-sidecar | grep -i upload` 看上傳錯誤，並檢查 C9（S3 憑證/bucket）
+  - C25 fail（C11、C12 pass）→ 告警沒送到 Alertmanager：`docker exec pilot-prometheus cat /etc/hosts` 應有 `alertmanager_alias` 對應的 IP（沒有時重跑 apply 重建容器）；`docker logs pilot-prometheus 2>&1 | grep -i 'sending alert'` 看送出的錯誤；Alertmanager 本身是否在跑（`alertmanager.md` C1–C6）；全新套用後第一分鐘內見 §5
   - C20 fail → container 還在讀舊的 `prometheus.yml`（`stat -c %i` 主機檔案跟 `docker exec pilot-prometheus stat -c %i /etc/prometheus/prometheus.yml` 不同）；重跑 apply 會偵測到並重啟 container，`/-/reload` 無效
 
 ## 5. 例外與已知偏差
@@ -319,6 +358,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | C16, C17 | inventory 沒有 `dcgm-exporter` group 主機、且未明確帶 `dcgm_exporter_targets` 時，這兩行預期 fail（apply playbook 不會 render dcgm-exporter scrape job）；`dcgm-exporter` group 若混編沒有真實 GPU 的候選主機，那些主機的 target 會長期呈現 `up=0`，這也是預期行為（desired-state 語意，不做瞬時 port probe 排除，見 §1.5） | 尚未部署 `dcgm-exporter` 的環境，或 `dcgm-exporter` group 混編非 GPU 候選主機 | 無（後者是常態設計，不會解除；前者直到至少一台 `dcgm-exporter.md` PASS 為止） |
 | C18 | 同 C16/C17，或本次套用明確帶了 `dcgm_exporter_targets` override（該情況下 C16/C17 仍可能 PASS，但 C18 預期 fail——explicit override 沒有 inventory hostname 映射） | 尚未部署 `dcgm-exporter` 的環境，或使用 `dcgm_exporter_targets` override 的環境 | 直到 auto-discovery 情境下至少一台 `dcgm-exporter.md` PASS 為止 |
 | C19 | 同 C16/C17 的前提；另外即使 C17 PASS（exporter process 活著、認證通過），若該主機實際沒有 GPU 裝置傳進容器（`dcgm-exporter.md` C6 fail 的情境），本行預期 fail——`up==1` 不保證有真實 GPU series | 尚未部署 `dcgm-exporter` 的環境，或 exporter 容器沒有真實 GPU 裝置的環境 | 直到至少一台真實 GPU 主機的 `dcgm-exporter.md` C1–C9 全數 PASS 為止 |
+| C25 | `alertmanager_target_host` 未填或中央 Alertmanager 尚未套用完成時（同 C11）、覆寫了 `prometheus_alert_rules_file` 而沒有保留永遠 firing 的 `Watchdog` 時，本行預期 fail。全新套用或重建容器後，Prometheus 第一次送出的告警常在 Alertmanager 探索完成之前被丟棄，下一次重送在一分鐘後，Watchdog 約一到兩分鐘後才出現在 Alertmanager；Watchdog 在 Alertmanager 的有效期限只有數分鐘（Prometheus 每分鐘重送），Prometheus 停止送出幾分鐘後本行會回到 fail | Alertmanager 尚未部署的環境、覆寫了 seed rules 的環境、剛套用的主機 | 直到 `alertmanager.md` PASS 為止；後兩者套用後約兩分鐘 |
 
 ## 6. 變更紀錄
 
@@ -341,3 +381,4 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | 2026-10-16 | v1.14 | PR #80 第七輪 review：`host_metrics_missing_success_window` 預設改為 140s，兩道 gate 改為「時間窗 + 15s ≤ `host_metrics_missing_for`」與「probe 主機的 interval + total_timeout + 15s + 一次 scrape ≤ 時間窗」。row 未變 | sre |
 | 2026-10-16 | v1.15 | PR #80 第八輪 review：`host_metrics_missing_success_window` 預設改為 150s，probe 間隔 gate 改為 interval + timeout + 15s + 2 × scrape，`login-probe-apply.yml` 也檢查；`host_metrics_missing_for` 上限改為 9m；§3 改為指向 runbook §0.5 | sre |
 | 2026-10-20 | v1.16 | #123：probe-round bound 改為嚴格小於時間窗，keep_firing_for 上限 5m；時間參數必須持久化於 inventory。row 未變 | sre |
+| 2026-12-04 | v1.17 | kjelly/pilot#506：S3 別名（`thanos_s3_alias`）與 Alertmanager 別名（`alertmanager_alias`）只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 `pilot-thanos-sidecar`、`pilot-prometheus` 用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理），Sidecar 的 block 上傳失敗、Prometheus 的告警送不出去，而 C3–C6 只看容器與 HTTP health、C11/C12 只看設定檔與 rules 載入，抓不到。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進兩個容器（外部 endpoint 不變），alias 模式由一個判斷決定（取代 `thanos_s3_alias in thanos_s3_endpoint` 的子字串比對）；新增 C25（Alertmanager 收到這一站的 Watchdog），C9 的說明改寫成容器內解析。既有 row 的 Command/Expected 不變 | pilot |

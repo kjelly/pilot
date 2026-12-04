@@ -250,6 +250,18 @@
         thanos_s3_endpoint: "{{ thanos_s3_endpoint | default(thanos_s3_alias ~ ':' ~ thanos_s3_port) }}"
       tags: [always]
 
+    # The S3 endpoint is "the alias" when its host part IS the alias: that is
+    # the case where the alias must resolve (host /etc/hosts pin, plus the
+    # etc_hosts of every container that reads objstore.yml, issue #506). A
+    # substring test (`alias in endpoint`) also matched
+    # thanos-s3-backend.example.net:443 and demanded a target host for an
+    # endpoint no pin can serve. thanos-query-apply.yml carries the same
+    # definition (TestRegression_S3AliasModeIsOneDefinition keeps them equal).
+    - name: "Is the S3 endpoint the pinned alias? (decides the destination gate, the bucket step and the containers' etc_hosts)"
+      ansible.builtin.set_fact:
+        thanos_s3_alias_mode: "{{ (thanos_s3_endpoint | string | split(':') | first | lower) == (thanos_s3_alias | string | lower) }}"
+      tags: [always]
+
     # Auto-fallback for the common single-inventory case: if the caller left
     # alertmanager_target_host genuinely unset (no -e/group_vars/host_vars)
     # and this inventory happens to define an alertmanager group, use that
@@ -554,10 +566,10 @@
       tags: [always]
       ansible.builtin.assert:
         that:
-          - (thanos_s3_target_host | default('', true) | length > 0) or (thanos_s3_alias not in thanos_s3_endpoint)
+          - (thanos_s3_target_host | default('', true) | length > 0) or not (thanos_s3_alias_mode | bool)
         fail_msg: >-
           thanos_s3_target_host is empty AND thanos_s3_endpoint still uses
-          the default thanos-s3-backend alias — Thanos would have no
+          the {{ thanos_s3_alias }} alias — Thanos would have no
           reachable object storage. Either pass -e thanos_s3_target_host=<S3
           IP/FQDN> (default SeaweedFS S3 gateway target), or override
           -e thanos_s3_endpoint=... to a fully externally-resolvable
@@ -992,11 +1004,46 @@
       tags: [always]
 
   tasks:
-    - name: "Resolve thanos_s3_target_host for the /etc/hosts pin"
-      ansible.builtin.include_tasks: tasks/resolve-hosts-alias-target.yml
+    # The host's /etc/hosts is invisible to a container on a user-defined
+    # bridge: Docker's embedded DNS answers from the daemon's own resolver
+    # (the host's resolv.conf) and never reads the host file, so an alias
+    # pinned only there resolves for the host (spec C10, C11) and fails inside
+    # pilot-thanos-sidecar and pilot-prometheus (issue #506; a systemd-resolved
+    # stub host hides it, because the stub reads the host file). Each container
+    # that reads an alias therefore gets its own etc_hosts entry. The resolve
+    # includes and the facts below run under any --tags (the containers' tags
+    # differ from the pins'), and each mapping is computed right after its own
+    # include, because the next include overwrites hosts_alias_resolved_ip.
+    - name: "Resolve thanos_s3_target_host for the /etc/hosts pin and the containers' etc_hosts"
+      ansible.builtin.include_tasks:
+        file: tasks/resolve-hosts-alias-target.yml
+        apply:
+          tags: [always]
       vars:
         hosts_alias_target_host: "{{ thanos_s3_target_host | default('', true) }}"
       when: thanos_s3_target_host | default('', true) | length > 0
+      tags: [always]
+
+    - name: "Gate: the S3 alias target resolved to an IP address (a container's etc_hosts only takes an address)"
+      ansible.builtin.assert:
+        that:
+          - hosts_alias_resolved_ip | default('') | string is regex('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$|^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$')
+        fail_msg: >-
+          thanos_s3_target_host={{ thanos_s3_target_host | default('') }} resolved to
+          {{ hosts_alias_resolved_ip | default('') | to_json }}, which is not an IP address.
+          The containers that read {{ thanos_s3_alias }} get it through etc_hosts, which only
+          takes an address; pass an IP, or an FQDN this inventory or the system
+          resolver can resolve to one.
+      when: (thanos_s3_alias_mode | bool) and (thanos_s3_target_host | default('', true) | length > 0)
+      tags: [always]
+
+    - name: "Container etc_hosts for the S3 alias (empty unless the endpoint is the alias)"
+      ansible.builtin.set_fact:
+        thanos_s3_etc_hosts: >-
+          {{ {thanos_s3_alias: hosts_alias_resolved_ip}
+             if ((thanos_s3_alias_mode | bool) and (thanos_s3_target_host | default('', true) | length > 0))
+             else {} }}
+      tags: [always]
 
     - name: "Pin {{ thanos_s3_alias }} -> {{ thanos_s3_target_host | default('', true) }} in /etc/hosts"
       ansible.builtin.lineinfile:
@@ -1006,11 +1053,36 @@
         state: present
       when: thanos_s3_target_host | default('', true) | length > 0
 
-    - name: "Resolve alertmanager_target_host for the /etc/hosts pin"
-      ansible.builtin.include_tasks: tasks/resolve-hosts-alias-target.yml
+    - name: "Resolve alertmanager_target_host for the /etc/hosts pin and the containers' etc_hosts"
+      ansible.builtin.include_tasks:
+        file: tasks/resolve-hosts-alias-target.yml
+        apply:
+          tags: [always]
       vars:
         hosts_alias_target_host: "{{ alertmanager_target_host | default('', true) }}"
       when: alertmanager_target_host | default('', true) | length > 0
+      tags: [always]
+
+    - name: "Gate: the Alertmanager alias target resolved to an IP address (a container's etc_hosts only takes an address)"
+      ansible.builtin.assert:
+        that:
+          - hosts_alias_resolved_ip | default('') | string is regex('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$|^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$')
+        fail_msg: >-
+          alertmanager_target_host={{ alertmanager_target_host | default('') }} resolved to
+          {{ hosts_alias_resolved_ip | default('') | to_json }}, which is not an IP address.
+          pilot-prometheus reaches {{ alertmanager_alias }} through etc_hosts, which only
+          takes an address; pass an IP, or an FQDN this inventory or the system
+          resolver can resolve to one.
+      when: alertmanager_target_host | default('', true) | length > 0
+      tags: [always]
+
+    - name: "Container etc_hosts for the Alertmanager alias (empty when no Alertmanager target is set)"
+      ansible.builtin.set_fact:
+        alertmanager_etc_hosts: >-
+          {{ {alertmanager_alias: hosts_alias_resolved_ip}
+             if (alertmanager_target_host | default('', true) | length > 0)
+             else {} }}
+      tags: [always]
 
     - name: "Pin {{ alertmanager_alias }} -> {{ alertmanager_target_host | default('', true) }} in /etc/hosts"
       ansible.builtin.lineinfile:
@@ -1078,7 +1150,7 @@
         # read as other YAML types, and spec C8/C22 pass the quoted value
         # to `thanos tools bucket inspect --selector` as is.
         - name: "Render prometheus.yml (with alerting.alertmanagers)"
-          tags: [C8, C11, C13, C15, C16, C18, C23, C24, ext-target, ext-target-C3, host-meta, host-meta-C1, host-meta-C2, host-meta-C3, host-meta-C4, host-meta-C5, host-meta-C9]
+          tags: [C8, C11, C13, C15, C16, C18, C23, C24, C25, ext-target, ext-target-C3, host-meta, host-meta-C1, host-meta-C2, host-meta-C3, host-meta-C4, host-meta-C5, host-meta-C9]
           ansible.builtin.copy:
             dest: "{{ prometheus_config_dir }}/prometheus.yml"
             mode: "0644"
@@ -1103,7 +1175,7 @@
           when: alertmanager_target_host | default('', true) | length > 0
 
         - name: "Render prometheus.yml (without alerting — alertmanager_target_host empty)"
-          tags: [C8, C13, C15, C16, C18, C23, C24, ext-target, ext-target-C3, host-meta, host-meta-C1, host-meta-C2, host-meta-C3, host-meta-C4, host-meta-C5, host-meta-C9]
+          tags: [C8, C13, C15, C16, C18, C23, C24, C25, ext-target, ext-target-C3, host-meta, host-meta-C1, host-meta-C2, host-meta-C3, host-meta-C4, host-meta-C5, host-meta-C9]
           ansible.builtin.copy:
             dest: "{{ prometheus_config_dir }}/prometheus.yml"
             mode: "0644"
@@ -1331,7 +1403,7 @@
         # (see internal/spec/delegate_to_empty_group_regression_test.go).
         - name: "Step: Ensure Thanos S3 bucket exists on the SeaweedFS host (idempotent)"  # noqa run-once[task]
           when: >-
-            thanos_s3_alias in thanos_s3_endpoint
+            (thanos_s3_alias_mode | bool)
             and (groups.get('seaweedfs-s3', []) | length > 0)
             and ((groups.get('seaweedfs-s3', []) + [inventory_hostname]) | first) not in (pilot_deferred_hosts | default([]))
           run_once: true
@@ -1422,13 +1494,18 @@
         # an Alertmanager configured a prometheus.yml change never
         # restarted the container).
         - name: "Prometheus — run pilot-prometheus container"
-          tags: [C1, C3, C4, C7, C8, C12, C20, C23, C24]
+          tags: [C1, C3, C4, C7, C8, C12, C20, C23, C24, C25]
           community.docker.docker_container:
             name: pilot-prometheus
             # Disabling optional rules must remove their old single-file
             # mounts before Docker tries to restart with absent sources.
+            # etc_hosts is strict for the same reason: with the default, an
+            # entry that is no longer wanted (the Alertmanager target
+            # cleared or moved) stays in the container's /etc/hosts.
             comparisons:
               volumes: strict
+              etc_hosts: strict
+            etc_hosts: "{{ alertmanager_etc_hosts }}"
             image: "prom/prometheus:{{ prometheus_version }}"
             state: started
             restart_policy: unless-stopped
@@ -1483,7 +1560,7 @@
               - "9090:9090"
 
         - name: "Wait for Prometheus to become ready"
-          tags: [C1, C3, C4, C7, C8, C12, C20, C23, C24]
+          tags: [C1, C3, C4, C7, C8, C12, C20, C23, C24, C25]
           ansible.builtin.uri:
             url: "http://127.0.0.1:9090/-/ready"
             status_code: 200
@@ -1567,6 +1644,11 @@
             user: "65534:65534"
             state: started
             restart_policy: unless-stopped
+            # The S3 alias must resolve inside this container (issue #506);
+            # strict, so leaving the alias endpoint drops the old entry.
+            comparisons:
+              etc_hosts: strict
+            etc_hosts: "{{ thanos_s3_etc_hosts }}"
             restart: >-
               {{ (objstore_yml_result | default({})) is changed
                  or container_mount_drift_stale | default(false) | bool }}

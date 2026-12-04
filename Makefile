@@ -250,6 +250,11 @@ freeipa-server-pool-test: ## Include tasks/freeipa-server-pool.yml twice on one 
 
 .PHONY: freeipa-server-pool-test
 
+container-host-alias-test: ## Run the Prometheus sidecar, pilot-prometheus, Thanos Store/Compactor and Promtail containers against real Docker (issue 506: an alias pinned only in the host /etc/hosts is invisible to a container on a user-defined bridge) with a resolver-independent alias, plus the alias-mode and IP-literal gates in real Ansible, with mandatory Docker and Ansible.
+	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 20m -run '^(TestRegression_ContainerHostAlias|TestRegression_AliasModeFollowsTheEndpointHost$$|TestRegression_S3AliasModeIsOneDefinition$$|TestRegression_S3DestinationGateFollowsTheAliasMode$$|TestRegression_ContainerAliasTargetMustBeAnIPLiteral$$)' ./internal/spec/
+
+.PHONY: container-host-alias-test
+
 site-day2-roles-test: ## Run the real freeipa-server-replica pre_tasks (G-ip, G-pool and G-resolve gates and its serial: 1, issue 362) and its rsyslog-follows-the-hostname probe and restart (round-32 F3, issue 343), and ask real ansible-playbook which tasks the site.yml tags of the two imported day-2 roles select, with mandatory real Ansible.
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestRegression_SiteDay2Roles' ./internal/spec/
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestSiteYMLDay2RolesTagsSelectTheirTasksInAnsible$$' ./cmd/pilot/cmd/

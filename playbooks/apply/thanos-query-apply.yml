@@ -119,6 +119,18 @@
         thanos_s3_endpoint: "{{ thanos_s3_endpoint | default(thanos_s3_alias ~ ':' ~ thanos_s3_port) }}"
       tags: [always]
 
+    # The S3 endpoint is "the alias" when its host part IS the alias: that is
+    # the case where the alias must resolve (host /etc/hosts pin, plus the
+    # etc_hosts of every container that reads objstore.yml, issue #506). A
+    # substring test (`alias in endpoint`) also matched
+    # thanos-s3-backend.example.net:443 and demanded a target host for an
+    # endpoint no pin can serve. prometheus-apply.yml carries the same
+    # definition (TestRegression_S3AliasModeIsOneDefinition keeps them equal).
+    - name: "Is the S3 endpoint the pinned alias? (decides the destination gate, the bucket step and the containers' etc_hosts)"
+      ansible.builtin.set_fact:
+        thanos_s3_alias_mode: "{{ (thanos_s3_endpoint | string | split(':') | first | lower) == (thanos_s3_alias | string | lower) }}"
+      tags: [always]
+
     - name: "Gate: required S3 secrets present (fail early, before any mutation)"
       tags: [always]
       ansible.builtin.assert:
@@ -136,10 +148,10 @@
       tags: [always]
       ansible.builtin.assert:
         that:
-          - (thanos_s3_target_host | default('', true) | length > 0) or (thanos_s3_alias not in thanos_s3_endpoint)
+          - (thanos_s3_target_host | default('', true) | length > 0) or not (thanos_s3_alias_mode | bool)
         fail_msg: >-
           thanos_s3_target_host is empty AND thanos_s3_endpoint still uses
-          the default thanos-s3-backend alias — Thanos would have no
+          the {{ thanos_s3_alias }} alias — Thanos would have no
           reachable object storage. Either pass -e thanos_s3_target_host=<S3
           IP/FQDN> (default SeaweedFS S3 gateway target), or override
           -e thanos_s3_endpoint=... to a fully externally-resolvable
@@ -153,11 +165,45 @@
           site(s): {{ groups[thanos_query_store_group] | default([]) }}
 
   tasks:
-    - name: "Resolve thanos_s3_target_host for the /etc/hosts pin"
-      ansible.builtin.include_tasks: tasks/resolve-hosts-alias-target.yml
+    # The host's /etc/hosts is invisible to a container on a user-defined
+    # bridge: Docker's embedded DNS answers from the daemon's own resolver
+    # (the host's resolv.conf) and never reads the host file, so an alias
+    # pinned only there resolves for the host and fails inside
+    # pilot-thanos-store and pilot-thanos-compact (issue #506; a
+    # systemd-resolved stub host hides it, because the stub reads the host
+    # file). Both containers read objstore.yml, so both get the alias through
+    # their own etc_hosts. The resolve include and the facts below run under
+    # any --tags (the containers' tags differ from the pin's).
+    - name: "Resolve thanos_s3_target_host for the /etc/hosts pin and the containers' etc_hosts"
+      ansible.builtin.include_tasks:
+        file: tasks/resolve-hosts-alias-target.yml
+        apply:
+          tags: [always]
       vars:
         hosts_alias_target_host: "{{ thanos_s3_target_host | default('', true) }}"
       when: thanos_s3_target_host | default('', true) | length > 0
+      tags: [always]
+
+    - name: "Gate: the S3 alias target resolved to an IP address (a container's etc_hosts only takes an address)"
+      ansible.builtin.assert:
+        that:
+          - hosts_alias_resolved_ip | default('') | string is regex('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$|^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$')
+        fail_msg: >-
+          thanos_s3_target_host={{ thanos_s3_target_host | default('') }} resolved to
+          {{ hosts_alias_resolved_ip | default('') | to_json }}, which is not an IP address.
+          The containers that read {{ thanos_s3_alias }} get it through etc_hosts, which only
+          takes an address; pass an IP, or an FQDN this inventory or the system
+          resolver can resolve to one.
+      when: (thanos_s3_alias_mode | bool) and (thanos_s3_target_host | default('', true) | length > 0)
+      tags: [always]
+
+    - name: "Container etc_hosts for the S3 alias (empty unless the endpoint is the alias)"
+      ansible.builtin.set_fact:
+        thanos_s3_etc_hosts: >-
+          {{ {thanos_s3_alias: hosts_alias_resolved_ip}
+             if ((thanos_s3_alias_mode | bool) and (thanos_s3_target_host | default('', true) | length > 0))
+             else {} }}
+      tags: [always]
 
     - name: "Pin {{ thanos_s3_alias }} -> {{ thanos_s3_target_host | default('', true) }} in /etc/hosts"
       ansible.builtin.lineinfile:
@@ -205,7 +251,7 @@
         # equivalent block; harmless/idempotent if that one already ran.
         - name: "Step: Ensure Thanos S3 bucket exists on the SeaweedFS host (idempotent)"  # noqa run-once[task]
           when: >-
-            thanos_s3_alias in thanos_s3_endpoint
+            (thanos_s3_alias_mode | bool)
             and (groups.get('seaweedfs-s3', []) | length > 0)
             and ((groups.get('seaweedfs-s3', []) + [inventory_hostname]) | first) not in (pilot_deferred_hosts | default([]))
           run_once: true
@@ -287,6 +333,11 @@
             image: "thanosio/thanos:{{ thanos_version }}"
             state: started
             restart_policy: unless-stopped
+            # The S3 alias must resolve inside this container (issue #506);
+            # strict, so leaving the alias endpoint drops the old entry.
+            comparisons:
+              etc_hosts: strict
+            etc_hosts: "{{ thanos_s3_etc_hosts }}"
             restart: >-
               {{ (objstore_yml_result | default({})) is changed
                  or container_mount_drift_stale | default(false) | bool }}
@@ -315,7 +366,7 @@
           vars:
             container_mount_drift_name: pilot-thanos-compact
 
-        # Spec: docs/verification/thanos-query.md C3, C7
+        # Spec: docs/verification/thanos-query.md C3, C7, C14
         # --wait makes this run continuously (not a one-shot batch job).
         # Only ONE compactor may ever run against a given bucket at a time
         # — this role is deliberately single-instance (thanos-query.md §1).
@@ -331,12 +382,17 @@
         # These vars are read with `| default(...)` rather than declared in
         # play vars so group_vars can override them (AGENTS.md §4.5 item 3).
         - name: "Thanos Compactor — run pilot-thanos-compact container"
-          tags: [C3, C7, C11]
+          tags: [C3, C7, C11, C14]
           community.docker.docker_container:
             name: pilot-thanos-compact
             image: "thanosio/thanos:{{ thanos_version }}"
             state: started
             restart_policy: unless-stopped
+            # The S3 alias must resolve inside this container (issue #506);
+            # strict, so leaving the alias endpoint drops the old entry.
+            comparisons:
+              etc_hosts: strict
+            etc_hosts: "{{ thanos_s3_etc_hosts }}"
             restart: >-
               {{ (objstore_yml_result | default({})) is changed
                  or container_mount_drift_stale | default(false) | bool }}

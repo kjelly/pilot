@@ -155,6 +155,15 @@
         promtail_wazuh_job_label: "{{ promtail_wazuh_job_label | default(promtail_job_label ~ '-wazuh-alerts', true) }}"
       tags: [always]
 
+    # The Loki endpoint is "the alias" when its host part IS the alias: that
+    # is the case where the alias must resolve inside pilot-promtail (its own
+    # etc_hosts entry next to the host /etc/hosts pin, issue #506). An endpoint
+    # that only contains the alias, or names another host, needs no mapping.
+    - name: "Is the Loki endpoint the pinned alias? (decides the container's etc_hosts)"
+      ansible.builtin.set_fact:
+        loki_alias_mode: "{{ (loki_endpoint | string | split(':') | first | lower) == (loki_alias | string | lower) }}"
+      tags: [always]
+
     # Composability gate: without a resolvable Loki target (no explicit
     # -e loki_target_host and an empty dashboard group) shipping has nowhere
     # to go — end this host cleanly instead of failing halfway through the
@@ -230,7 +239,14 @@
              if siem_wazuh_container_info is not skipped
              else [] }}
 
-    - name: "Resolve loki_effective_target_host for the /etc/hosts pin"
+    # The host's /etc/hosts is invisible to a container on a user-defined
+    # bridge: Docker's embedded DNS answers from the daemon's own resolver
+    # (the host's resolv.conf) and never reads the host file, so an alias
+    # pinned only there resolves for the host and fails inside pilot-promtail
+    # (issue #506; a systemd-resolved stub host hides it, because the stub
+    # reads the host file). pilot-promtail gets the alias through its own
+    # etc_hosts; the include and the facts below run under any --tags.
+    - name: "Resolve loki_effective_target_host for the /etc/hosts pin and the container's etc_hosts"
       tags: [always]
       ansible.builtin.include_tasks:
         file: tasks/resolve-hosts-alias-target.yml
@@ -239,6 +255,27 @@
       vars:
         hosts_alias_target_host: "{{ loki_effective_target_host }}"
       when: loki_effective_target_host | length > 0
+
+    - name: "Gate: the Loki alias target resolved to an IP address (a container's etc_hosts only takes an address)"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - hosts_alias_resolved_ip | default('') | string is regex('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$|^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$')
+        fail_msg: >-
+          loki_target_host={{ loki_effective_target_host }} resolved to
+          {{ hosts_alias_resolved_ip | default('') | to_json }}, which is not an IP address.
+          pilot-promtail reaches {{ loki_alias }} through etc_hosts, which only
+          takes an address; pass an IP, or an FQDN this inventory or the system
+          resolver can resolve to one.
+      when: (loki_alias_mode | bool) and (loki_effective_target_host | length > 0)
+
+    - name: "Container etc_hosts for the Loki alias (empty unless the endpoint is the alias)"
+      tags: [always]
+      ansible.builtin.set_fact:
+        loki_etc_hosts: >-
+          {{ {loki_alias: hosts_alias_resolved_ip}
+             if ((loki_alias_mode | bool) and (loki_effective_target_host | length > 0))
+             else {} }}
 
     - name: "Pin {{ loki_alias }} -> {{ loki_effective_target_host }} in /etc/hosts"
       tags: [C5]
@@ -334,6 +371,11 @@
             image: "grafana/promtail:{{ promtail_version }}"
             state: started
             restart_policy: unless-stopped
+            # The Loki alias must resolve inside this container (issue #506);
+            # strict, so leaving the alias endpoint drops the old entry.
+            comparisons:
+              etc_hosts: strict
+            etc_hosts: "{{ loki_etc_hosts }}"
             restart: >-
               {{ (promtail_config_result | default({})) is changed
                  or container_mount_drift_stale | default(false) | bool }}

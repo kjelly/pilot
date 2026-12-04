@@ -25,6 +25,8 @@ import (
 //	C8     Thanos Store Gateway can read the object storage bucket
 //	C9     Thanos Query has discovered at least one StoreAPI endpoint up
 //	C10    a global query result carries a "site" label
+//	C14    Thanos Compactor can read the object storage bucket from inside
+//	       its own container (kjelly/pilot#506)
 //
 // Cross-row invariants locked below:
 //
@@ -51,7 +53,7 @@ func TestRegression_ThanosQuerySpec(t *testing.T) {
 		t.Fatalf("parse %s: %v", specPath, err)
 	}
 
-	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"}
+	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14"}
 	if len(s.Rows) != len(wantIDs) {
 		t.Fatalf("rows=%d want=%d", len(s.Rows), len(wantIDs))
 	}
@@ -108,12 +110,24 @@ func TestRegression_ThanosQuerySpec(t *testing.T) {
 		}
 	}
 
+	// C8 and C14 run `thanos tools bucket ls` INSIDE the container that
+	// reads the bucket (kjelly/pilot#506). Run on the host, or inside the
+	// wrong container, the name resolution that decides whether the S3
+	// alias works is not the container's own.
+	wantBucketLs := map[string]string{"C8": "pilot-thanos-store", "C14": "pilot-thanos-compact"}
 	for _, r := range s.Rows {
-		if r.ID != "C8" {
+		container, ok := wantBucketLs[r.ID]
+		if !ok {
 			continue
 		}
-		if !strings.Contains(r.Command, "thanos tools bucket ls") {
-			t.Errorf("C8 must invoke thanos tools bucket ls; got %q", r.Command)
+		if !strings.Contains(r.Command, "docker exec "+container+" thanos tools bucket ls") {
+			t.Errorf("%s must run `docker exec %s thanos tools bucket ls`; got %q", r.ID, container, r.Command)
+		}
+		if !strings.Contains(r.Command, "--objstore.config-file=/etc/thanos/objstore.yml") {
+			t.Errorf("%s must read the container's mounted objstore.yml; got %q", r.ID, r.Command)
+		}
+		if r.Expected != "0" {
+			t.Errorf("%s expected must be rc-based \"0\"; got %q", r.ID, r.Expected)
 		}
 	}
 
