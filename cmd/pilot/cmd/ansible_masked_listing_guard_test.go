@@ -48,8 +48,9 @@ import (
 //     reader that decodes `_meta` on its own, as loadEffectiveTargetGroup did, is unclassified.
 //
 // What it does not see: a reader that decodes the listing's JSON itself into another type and never
-// names `HostVars`; a tool started through a name built at run time; `ansible --list-hosts` (not
-// masked); `ansible-config`, `ansible-vault view` and `decrypt --output -` (not masked); and
+// names `HostVars`; a tool started through a name built at run time; `ansible --list-hosts` (masked on
+// 2.22.1, but its one caller carries no vault value and hostVarsOf refuses a masked host name,
+// kjelly/pilot#520); `ansible-config`, `ansible-vault view` and `decrypt --output -` (not masked); and
 // whether a reader's own use of a value is right, which is the reader's test. A new consumer of a
 // snapshot's HostVars through a helper that is not in the tables is caught only where the helper
 // reads the field. A start whose arguments come from InventoryArgs but whose Stdout is a regular
