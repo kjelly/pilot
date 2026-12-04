@@ -49,7 +49,9 @@ siem_forward_host: ""
 #    4.14.1 -> 4.14.9
 #    4.14.1 -> 4.14.11
 #  4.14.1 -> 4.14.11 is run by `pilot hotfix wazuh-manager-upgrade`, which supplies
-#  the target and the authorization itself. After it finishes, set
+#  the target, the authorization and the release it observed (the coordinator re-checks
+#  that release under its lock) itself, as -e values; none of them is inventory input.
+#  After it finishes, set
 #  wazuh_docker_version here to "4.14.11"; until then a normal deployment is refused
 #  by the downgrade protection.
 # Optional common release shared with the wazuh-fim agents; conflicts with an

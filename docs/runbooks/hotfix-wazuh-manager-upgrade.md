@@ -33,21 +33,34 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
 
 1. **唯讀偵測**：以 coordinator 的唯讀動作 `manager-version` 讀 manager 目前的原生版本。已是 4.14.11 就說明「已是目標版本，沒有要做的事」
    並結束（不是錯誤，也不會再跑任何 playbook）；不是 4.14.1 就整次拒絕。讀不到（連不上、coordinator 未安裝、有未完成的 Wazuh 交易、
-   回報不是 4.14.x）一律整次拒絕，不做部分動作。
+   回報不是 4.14.x）一律整次拒絕，不做部分動作。從這一步起，每次執行都在 pilot 的執行紀錄（history.db）留下一筆 run（見下面第 7 點）。
 2. **預覽**：對 `playbooks/apply/wazuh-manager-apply.yml` 以 `--check --diff` 帶 pilot 固定的 `-e`（單次升級授權、目標版本
-   `wazuh_docker_version=4.14.11`、rsyslog 重送確認）與 stage 跑一次，由 coordinator 做它在預覽階段的判斷（轉換表、登記表、
+   `wazuh_docker_version=4.14.11`、rsyslog 重送確認、偵測到的來源版本 `wazuh_upgrade_only_from`）與 stage 跑一次，由 coordinator 做它在預覽階段的判斷（轉換表、登記表、
    reader 資格、容量、Compose 版本一致性），不改動任何東西；canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行，
-   仍可能失敗（失敗時 coordinator 會回復）。`--preview-only` 到此為止。
-3. **確認**（預設 No；`--force` 略過）後才套用：停止 manager、indexer、dashboard，冷備份全部 persistent volume，只把三個官方 image
-   換成 4.14.11，驗證原生版本與資料；任何一步失敗就回復舊版本與舊資料並回報。
-4. **事後讀回**：再讀一次 manager 的原生版本，必須是 4.14.11 才算完成；playbook 結束碼 0 但讀回不是 4.14.11 是失敗。
+   仍可能失敗（失敗時 coordinator 會回復）。playbook 印出 `PILOT_WAZUH_CENTRAL outcome=… source=… target=…` 一行（只有版本），預覽必須回報
+   `planned-upgrade` 且來源等於偵測到的版本；回報 `already-target` 代表偵測之後別的執行已完成升級，這次什麼都不套用（已取消的紀錄，不是錯誤）。
+   沒有這一行（即使結束碼是 0）整次拒絕。`--preview-only` 到此為止。
+3. **確認**（預設 No；`--force` 略過）後才套用：coordinator 在 host writer lock 之內**重新**比對 manager 的原生版本（見 §5.4），
+   然後停止 manager、indexer、dashboard，冷備份全部 persistent volume，只把三個官方 image
+   換成 4.14.11，驗證原生版本與資料；任何一步失敗就回復舊版本與舊資料並回報。套用必須回報 `upgraded`（來源等於偵測到的版本）或 `already-target`
+   （確認之後別的執行已完成升級，這次沒有做升級，輸出不會說「已升級」）。
+4. **事後讀回與驗收**：再讀一次 manager 的原生版本，必須是 4.14.11；接著執行 [wazuh-manager.md](../verification/wazuh-manager.md) 的 **C1、C2、C3、C12**
+   （三個容器 running；原生版本、沒有未完成交易、agent 版本不超過 manager、daemon 與 indexer API 健康），四列都要 pass：缺列、skip、not_applicable 不算通過。
+   playbook 結束碼 0 但讀回不是 4.14.11、或任何一列沒過，都是失敗，而且**不會自動回復**（升級已經完成，回復要依 §5 的程序判斷）。
+5. **相同參數重跑**：以完全相同的 `-e` 與 stage 再套用一次，必須結束碼 0、PLAY RECAP 有 manager、`changed=0`，而且 coordinator 回報 `already-target`
+   （此時 manager 已在 4.14.11，所以只走 version-only 路徑）。重跑失敗也是失敗（升級與驗收已完成，沒有自動回復）。
+6. **只有全部通過才印「已升級」**：偵測、預覽、套用的回報、讀回、C1/C2/C3/C12 與重跑任何一項沒過，指令都以非零結束，訊息指出是哪一步。
+7. **執行紀錄**：整條鏈是一個 `delivery.Transaction`，與 `pilot deploy` 寫進同一份 history.db（`pilot` 資料目錄下）：run 的 stage、manager、版本、
+   metadata（指令、模式、目標、固定變數的名稱，不含任何值），每個步驟（preview、apply、verify、idempotency）的成功或失敗，以及 coordinator 在
+   預覽、套用、重跑時回報的 outcome 與版本。被拒絕、`--preview-only`、在確認時選 No、已是目標版本與失敗的執行也各留下一筆（結果分別是
+   failed、cancelled、cancelled、success、failed）。C1、C2、C3、C12 的逐列觀察寫進同一個 run 的 verify evidence。
 
-目標版本、單次授權與重送確認三個值寫死在 `internal/hotfix`，沒有任何旗標或答案可以改變。操作者的 vars 檔
-（`--force` 會自動採用 `<inventory 目錄>/.vault/main.yaml`）仍會被載入，但 pilot 固定的值（這三個加上 stage 與 `confirm_*`）排在最後、
+目標版本、單次授權與重送確認三個值寫死在 `internal/hotfix`，沒有任何旗標或答案可以改變；唯一隨偵測而變的是來源版本 `wazuh_upgrade_only_from`（只接受轉換表列出的來源），break-glass 的 `wazuh_writer_resume_owner`（空值）與 `wazuh_confirm_previous_operation_stopped=false` 也固定，vars 檔不能把這個指令變成 writer 接管。操作者的 vars 檔
+（`--force` 會自動採用 `<inventory 目錄>/.vault/main.yaml`）仍會被載入，但 pilot 固定的值（上述六個加上 stage 與 `confirm_*`）排在最後、
 優先序最高，Ansible 以最後一個 `-e` 為準：vars 檔裡同名的變數改不了它們，`-e` 也高於 inventory 的 group_vars／host_vars。
 實測：`.vault/main.yaml` 寫 `wazuh_docker_version: "4.14.9"`、`wazuh_upgrade: "false"`、ack 為 `"false"`，以 `--force` 執行，manager 仍升到 4.14.11
-（不是 4.14.9）。`wazuh_upgrade` 不在任何 contract 的 `groupVars`、也不在任何 `group_vars` 範例或 playbook 的變數裡
-（`TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted`）；vars 檔裡也不該放它。
+（不是 4.14.9）。`wazuh_upgrade` 與 `wazuh_upgrade_only_from` 都不在任何 contract 的 `groupVars`、也不在任何 `group_vars` 範例或 playbook 的變數裡
+（`TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted`）；vars 檔裡也不該放它們。
 旗標與 `pilot deploy` 同語意：`--dir`、`-i/--inventory`、`--timeout`、`--limit`（只限縮偵測範圍，必須選中唯一的 manager；
 playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-hours`、`--force`、`--preview-only`。stage 的提示（或 `--stage`）在
 第一個 `ansible` 或 `ansible-playbook` 呼叫之前決定，被拒絕或取消時什麼都不會執行；指令不會從 manager 的環境 group 推導 stage（與
@@ -85,6 +98,7 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 | manager 已有主機 reader、帶授權但沒有重送確認（hotfix 一律帶確認，只有直接用 `ansible-playbook` 才會碰到） | `central refused: configured version upgrade requires rsyslog downtime and replay acknowledgement` |
 | 登記表有從未連線（版本 `(null)`）的 agent | `central refused: unknown retained agent version in manager registry (agent ID <ID>)` |
 | 有被中斷、尚未回復的交易（一般 apply） | `another Wazuh writer owns this host; inspect and explicitly resume if interrupted` |
+| 版本組合不是轉換表列出的 `wazuh_upgrade_only_from` 來源，或 `--upgrade-only-from` 搭配 `--recover` 或沒有 `--upgrade`（只有直接用 `ansible-playbook` 手動帶 `wazuh_upgrade_only_from` 才會碰到） | `upgrade-only source is not a listed central transition source of the target`、`upgrade-only cannot be combined with recovery`、`upgrade-only requires the explicit upgrade authorization` |
 | 有被中斷、尚未回復的交易（hotfix 的偵測階段） | `active Wazuh writer prevents a stable external read`，並指向本文 §5 |
 
 另外：
@@ -103,10 +117,10 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 1. 用設定變更把 `wazuh_docker_version: "4.14.11"` 補進 manager group 的 inventory。沒補的話，之後的一般部署會因降級保護在
    wazuh-manager 被 typed 拒絕（實測：回到預設的 4.14.1 時被拒絕、沒有改動；`-e wazuh_docker_version=4.14.11` 的一般 apply `--check --diff` 與
    真實 apply 都是 `changed=0`）。這是設定 PR，不是這個指令的一部分。
-2. 驗收看外部行為：manager 的原生版本、三個 image 的版本、`agent_control -i` 回報的 agent 版本（agent 維持 4.14.1，狀態 Active；[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)）；
-   `pilot verify docs/verification/wazuh-manager.md`（升級後實測 12/0/0）與 `docs/verification/wazuh-fim.md`（33/0/0）。若這台 manager
+2. 驗收看外部行為。C1、C2、C3、C12 與原生版本已由指令在升級後自動執行（§2 第 4 點），不需要手動再跑；其餘仍要手動：三個 image 的版本、`agent_control -i` 回報的 agent 版本（agent 維持 4.14.1，狀態 Active；[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)）；
+   整份 `pilot verify docs/verification/wazuh-manager.md`（升級後實測 12/0/0；其中 C10、C11 指令不跑）與 `docs/verification/wazuh-fim.md`（33/0/0）。若這台 manager
    沒有轉送目的地（沒有 `siem-log-server` 別名、沒有主機 reader），C10 與 C11 本來就不適用而失敗：回滾到升級前的快照後驗證，4.14.1 在同樣狀態下也是 10 通過、2 失敗（[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)）。
-3. **升級後第一次一般的 wazuh-manager 部署會把轉送收斂到 inventory 的設定。** 實測：舊式 `<syslog_output>` 的 manager，升級後第一次一般 apply
+3. **升級後第一次一般的 wazuh-manager 部署會把轉送收斂到 inventory 的設定。**指令自己的相同參數重跑（§2 第 5 點）只走 version-only 路徑，**不會**移除舊式區塊，也不會重建 manager 容器；下面描述的移除與重建只發生在之後一般的 `pilot deploy`。 實測：舊式 `<syslog_output>` 的 manager，升級後第一次一般 apply
    （inventory 沒有轉送目的地）移除了舊式區塊並重建 manager 容器（`changed=2`），`wazuh-csyslogd` 停止。inventory 有設轉送目的地時，同一個動作會改為嘗試
    啟用主機 rsyslog reader（本次未實測）；那需要主機的 rsyslog 通過 #491 的資格化（系列、套件完整性與行為，見 [wazuh-manager runbook §4](wazuh-manager.md)），否則會在改動前被 typed 拒絕。正式環境若仍是舊式轉送，
    升級前先確認這一點，並把「升級」與「轉送遷移」當成兩個分開的變更。
@@ -155,7 +169,26 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 這種情況 coordinator 自己回復，不需要 break-glass：實測在 indexer 切換到 4.14.11 時被停掉，hotfix 結束碼 1，原因 `central upgrade failed; previous images, data and availability recovered`，
 容器、image id 與 compose 雜湊回到升級前、沒有留下 journal，manager 12/0/0 與 wazuh-fim 33/0/0，冷備份保留；回復後重跑同一個指令成功（6 分 44 秒）。
 
+### 5.4 偵測之後 manager 的版本變了（確認之後的競態）
+
+偵測、預覽、確認與套用之間有時間差：這段期間別的執行（另一個人跑同一個 hotfix、一般 apply 帶授權）可能已改變 manager。coordinator 在 host writer lock
+之內、任何變更與 #491 的 reader 資格化之前，用 `--upgrade-only-from <偵測到的版本>` 重新比對，結果只有三種：
+
+| 在 lock 之內看到的版本 | 結果 |
+|------|------|
+| 等於偵測到的來源 | 照常升級，回報 `upgraded` |
+| 已是 4.14.11 | 什麼都不做，回報 `already-target`，這台主機的 play 在此結束（一般任務，包括移除舊式轉送區塊，也不會執行）；指令印「在套用時已是 4.14.11 … 這次執行沒有做升級」，繼續驗收與重跑 |
+| 其他版本、全新（沒有 stack）、有 `--recover` | typed 拒絕，沒有任何變更：`manager release changed since it was confirmed`、`upgrade-only found no central stack; a fresh install is not a version-only operation`、`upgrade-only cannot be combined with recovery` |
+
+typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再決定下一步；不要直接重跑 `--force`。
+
 ## 6. 驗收結果
+
+> **待更新（尚未在新 candidate 上實跑）**：這一節與 [evidence](../evidence/wazuh-manager/LATEST.md) 的數字，是 version-only 重跑、升級後自動驗收（C1、C2、C3、C12）、
+> 執行紀錄與 `--upgrade-only-from` 競態防護**之前**的 candidate 上的結果。這些新路徑目前只有本機測試（真實 `ansible-playbook` 與 Docker 模型；
+> `upgraded` 與 `planned-upgrade` 兩種回報經 playbook 的路徑只用 coordinator 結果的 stand-in 驗證），沒有 VM 實跑結果。
+> 新的實跑（主鏈 L1–L6、競態拒絕、冪等重跑、驗收失敗、`--preview-only` 的執行紀錄）由負責 target 實跑的人在新的 candidate 上取得後，再更新下表與 evidence；
+> 在那之前不要把下表當成新行為的證據。
 
 下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。與 coordinator 有關的項目（主鏈、拒絕、`(null)` agent、切換中途失敗、被殺後的 break-glass）在合併 #491 之後的 candidate 上重跑；只依賴 hotfix 的參數、vars 與 stage 的項目（`--preview-only`、含敵意值的 vars 檔、已是目標版本、降級保護、stage、偵測失敗）、舊式轉送與升級後的告警轉送沿用較早 candidate 的紀錄（那些檔案逐位元組未變，但當時的 coordinator 尚未包含 #491），逐項區分見 evidence 的「沿用」段：
 
