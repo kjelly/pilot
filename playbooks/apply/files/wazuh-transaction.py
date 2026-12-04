@@ -7050,7 +7050,7 @@ def main():
         elif args.action == 'central':
             value = Central().execute(desired(args.version, args.legacy), args.upgrade, args.preview, args.recover, args.owner,
                                       json.loads(args.reader_desired_json), args.reader_checker_sha256,
-                                      args.ack_rsyslog_downtime_and_replay,assets,args.upgrade_only_from)
+                                      args.ack_rsyslog_downtime_and_replay,assets,upgrade_only_from=args.upgrade_only_from)
         elif args.action == 'reader-tools-check':
             with HostWriter().guard(args.owner, 'central'):
                 value = Reader.check_tool_destinations()
