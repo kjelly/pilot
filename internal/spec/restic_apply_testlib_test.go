@@ -125,9 +125,10 @@ if cmd == "stop":
     if unit in os.environ.get("FAKE_SYSTEMCTL_STOP_NOOP", "").split(","):
         sys.exit(0)
     if os.environ.get("FAKE_SYSTEMCTL_STRICT_STOP") and not exists and not runtime.exists():
-        # PLACEHOLDER rc/stderr for stopping a unit that is not loaded: replace
-        # with the capture from a real vm-target (systemctl stop on an unloaded unit).
-        sys.stderr.write("Failed to stop %s: Unit %s not loaded. (placeholder text)\n" % (unit, unit))
+        # Real capture (vm-target, Ubuntu 24.04.4, systemd 255.4-1ubuntu8.16, 2026-12-04):
+        # systemctl stop restic-maintenance.service on a unit that was never
+        # installed prints this on stderr and exits 5.
+        sys.stderr.write("Failed to stop %s: Unit %s not loaded.\n" % (unit, unit))
         sys.exit(5)
     if runtime.exists():
         runtime.unlink()

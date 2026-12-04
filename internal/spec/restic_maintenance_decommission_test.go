@@ -22,10 +22,12 @@ import (
 //     and a `stop` that does not stop with FAKE_SYSTEMCTL_STOP_NOOP.
 //   - The play runs on localhost with `become` removed, and every path it
 //     removes is redirected into a temp dir.
-//   - The rc and stderr of `systemctl stop` on a unit that is not loaded are a
-//     PLACEHOLDER in the fake (strict-stop mode), not a capture: the VM
-//     evidence run has to replace them. The playbook never calls stop on a unit
-//     that is inactive, so no assertion here depends on that text.
+//   - The rc (5) and stderr of `systemctl stop` on a unit that is not loaded
+//     are a real capture (vm-target, Ubuntu 24.04.4, systemd 255.4-1ubuntu8.16).
+//     The fake differs from systemd in one way the playbook does not depend on:
+//     a stopped running oneshot ends as ActiveState=failed on systemd (it is
+//     killed with SIGTERM) and as inactive in the fake; the playbook accepts
+//     both.
 //   - Real systemd's SIGTERM/SIGKILL of the restic child (KillMode=control-group,
 //     TimeoutStopSec) is not exercised; only that the playbook asks systemd to
 //     stop the unit and refuses to proceed unless systemd then reports it down.
