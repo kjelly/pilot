@@ -542,6 +542,33 @@ func TestBuildHBACBlocksReferencesThatCannotBeUsed(t *testing.T) {
 	}
 }
 
+// A user or a group a rule names is checked against the roster's declarations only: FreeIPA is not
+// consulted (the users and groups phase of the same run creates the declared ones first), and the
+// message says that, not "neither in FreeIPA nor declared".
+func TestBuildHBACBlocksAnUndeclaredUserOrGroupAndSaysWhatWasChecked(t *testing.T) {
+	// The roster validator refuses a rule's group that is not a declared group before a plan is made, so the
+	// group case is a desired state that did not come through it (the plan's own gate is the second line).
+	for _, tc := range []struct {
+		name, want string
+		mutate     func(d *DesiredHBAC)
+	}{
+		{"user", "user ghost-user", func(d *DesiredHBAC) { d.Rules[0].Users = append(d.Rules[0].Users, "ghost-user") }},
+		{"group", "group ghost-group", func(d *DesiredHBAC) { d.Rules[0].Groups = append(d.Rules[0].Groups, "ghost-group") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := hbacDesired(t, hbacRosterDoc)
+			tc.mutate(&d)
+			p := BuildHBAC(HBACInput{Desired: d, Obs: convergedObs()})
+			if len(p.Blocked) != 1 || p.Blocked[0].Reason != BlockedHBACReference || !strings.Contains(p.Blocked[0].Detail, tc.want) {
+				t.Fatalf("blocked = %+v", p.Blocked)
+			}
+			if det := p.Blocked[0].Detail; !strings.Contains(det, hbacDetailNotInRoster) || strings.Contains(det, "neither in FreeIPA") {
+				t.Errorf("the message does not say what was checked: %q", det)
+			}
+		})
+	}
+}
+
 func TestBuildHBACRefusesAllowAllAsAbsentAndAUserCategory(t *testing.T) {
 	// The roster validator refuses allow_all as absent before a plan is made; the plan
 	// refuses it too, for a desired state that did not come through the validator.

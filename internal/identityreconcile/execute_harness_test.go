@@ -144,7 +144,7 @@ func newRunEnv(t *testing.T, roster string) *runEnv { return newRunEnvWith(t, ro
 // passwords are both made from the same roster bytes and the same run, as the command does.
 func newRunEnvWith(t *testing.T, roster string, run *inventory.RosterRunVars) *runEnv {
 	t.Helper()
-	e := &runEnv{t: t, f: newFakeIPA(t), roster: roster, gate: NewGate(), journal: &fakeJournal{}}
+	e := &runEnv{t: t, f: newFakeIPA(t), roster: roster, gate: NewUsersGroupsGate(), journal: &fakeJournal{}}
 	e.lock = &identitylocktest.Fake{Host: "ipa-1"}
 	held, err := e.lock.Acquirer()(context.Background())
 	if err != nil {

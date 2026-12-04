@@ -70,7 +70,7 @@ python3 "$SNAP/.agents/skills/pr-review-merge/scripts/apply_decision.py" --repo 
 
 執行 actor 前，先依 shared checkout 契約完成起始分支/SHA 的安全復原；復原失敗就保持 PR 狀態不變。復原成功後用已保存的 PR HEAD/Base 和 checkout 外的 evidence 重跑 live gate，再執行 actor；不得用復原後的本地 HEAD 取代被審查的 candidate，也不得在 PR 狀態變更後才切回分支。
 
-`apply_decision.py` 不會相信先前的 gate 結果，會在 mutation 前重新檢查 HEAD/Base 與 GitHub API 狀態，並使用同一 repository 的跨程序寫入鎖（POSIX `flock`）。MERGE 決定時 actor 不直接合併：它保存 evidence、加上 `merge-queue` label（`ENQUEUED`），由 `scripts/merge_train.py` 這個唯一的 consumer 依 label 加上的時間依序處理：HEAD 不含最新 base 且可乾淨合併、兩邊沒有改到同一檔案時，先把 live base tip 合併進 PR 分支並推上去，等該 HEAD 的 CI，再重跑 gate、以 `gh pr merge --match-head-commit` 合併並遠端驗證 `state == MERGED`。見 [Merge train](references/merge-train.md)（kjelly/pilot#307）。Draft 先留言具體 blocking findings 才執行 `gh pr ready --undo`。
+`apply_decision.py` 不會相信先前的 gate 結果，會在 mutation 前重新檢查 HEAD/Base 與 GitHub API 狀態，並使用同一 repository 的跨程序寫入鎖（POSIX `flock`）。MERGE 決定時 actor 不直接合併：它保存 evidence、加上 `merge-queue` label（`ENQUEUED`），由 `scripts/merge_train.py` 這個唯一的 consumer 依 label 加上的時間依序處理：HEAD 不含最新 base 且可乾淨合併、兩邊沒有改到同一檔案時，先把 live base tip 合併進 PR 分支並推上去，等該 HEAD 的 CI，再重跑 gate、以 `gh pr merge --match-head-commit` 合併並遠端驗證 `state == MERGED`。見 [Merge train](references/merge-train.md)（kjelly/pilot#307）。Draft 先留言具體 blocking findings 才執行 `gh pr ready --undo`。`--draft-only`（預設關閉；`scripts/pr_loop.py` 一律帶它）把 actor 限制在 Draft：live gate 決定 DRAFT 以外的任何結果時完全不寫入（不加 `merge-queue` label、不做 `needs-person` hand-off、不留言），並像 dry run 一樣回報（`DRY_RUN_MERGE`，或原樣的 `WAITING`）。
 
 **重要限制：**程式可強制校對 SHA、CI、threads、規則、PR 狀態與 Evidence Schema，但**無法機械證明 Reviewer 真實獨立、分析完整或程式邏輯完全正確**。Agent 必須確實調用獨立 reviewer 並提供可追溯證據。不可單憑 `Review PASS` 字串進行 Merge。
 

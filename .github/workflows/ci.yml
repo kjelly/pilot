@@ -250,6 +250,17 @@ jobs:
           path: .verification/go-shards-summary.json
           if-no-files-found: error
           retention-days: 7
+      # Stale-weights check (TESTING.md section 1.1). The verification above already
+      # printed a warning when the committed shard weights have gone stale; this
+      # turns the same numbers into a failure, on main only. A pull request that
+      # does not touch the Go tests cannot be asked to refresh weights, and a stale
+      # weights file is only dangerous once it is on main (it shards the next
+      # run's tests badly). It reads the summary written above and nothing else, so
+      # it cannot change what the verification decided; it is the last step so the
+      # summary artifact is uploaded either way.
+      - name: Enforce fresh Go shard weights (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json
 
   playbook-lint:
     # L1 syntax (blocking) + duplicate-key check + L2 ansible-lint (advisory)

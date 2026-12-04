@@ -1,0 +1,2006 @@
+{
+ "apparmor": {
+  "aa_status_rsyslogd": "13:   rsyslogd\n127:   /usr/sbin/rsyslogd (1860) rsyslogd\n",
+  "profile_owner": "rsyslog: /etc/apparmor.d/usr.sbin.rsyslogd",
+  "profile_path": "/etc/apparmor.d/usr.sbin.rsyslogd",
+  "profile_sha256": "1817317e789788ba4002f84f3e54180b9acd5f6f03371d9c917c422789ca6626",
+  "profile_text": "# Last Modified: Sun Sep 25 08:58:35 2011\n#include <tunables/global>\n\n# Debugging the syslogger can be difficult if it can't write to the file\n# that the kernel is logging denials to. In these cases, you can do the\n# following:\n# watch -n 1 'dmesg | tail -5'\n\nprofile rsyslogd /usr/sbin/rsyslogd {\n  #include <abstractions/base>\n  #include <abstractions/nameservice>\n\n  capability sys_tty_config,\n  capability dac_override,\n  capability dac_read_search,\n  capability setuid,\n  capability setgid,\n  capability sys_nice,\n  capability syslog,\n\n  unix (receive) type=dgram,\n  unix (receive) type=stream,\n\n  # rsyslog configuration\n  /etc/rsyslog.conf r,\n  /etc/rsyslog.d/ r,\n  /etc/rsyslog.d/** r,\n  /{,var/}run/rsyslogd.pid{,.tmp} rwk,\n  /var/spool/rsyslog/ r,\n  /var/spool/rsyslog/** rwk,\n\n  /usr/sbin/rsyslogd mr,\n  /usr/lib{,32,64}/{,@{multiarch}/}rsyslog/*.so mr,\n\n  /dev/tty*                     rw,\n  /dev/xconsole                 rw,\n  @{PROC}/kmsg                  r,\n  # allow access to console (LP: #2009230)\n  /dev/console                  rw,\n\n  /dev/log                      rwl,\n  /{,var/}run/utmp              rk,\n  /var/lib/*/dev/log            rwl,\n  /var/spool/postfix/dev/log    rwl,\n  /{,var/}run/systemd/notify    w,\n\n  # 'r' is needed when using imfile\n  /var/log/**                   rw,\n\n  # apparmor snippets for rsyslog from other packages\n  include if exists <rsyslog.d>\n\n  # Site-specific additions and overrides. See local/README for details.\n  #include <local/usr.sbin.rsyslogd>\n}\n"
+ },
+ "bin_is_symlink": true,
+ "bin_sh_realpath": "/usr/bin/dash",
+ "build": "ubuntu2404-8.2312.0-3ubuntu9",
+ "dpkg_divert_list_lines_naming_rsyslog_dash_or_apparmor": [],
+ "dpkg_divert_list_lines_total": 19,
+ "dpkg_verify": {
+  "apparmor": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": ""
+  },
+  "dash": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": ""
+  },
+  "rsyslog": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": ""
+  }
+ },
+ "integrity": {
+  "/etc/apparmor.d/usr.sbin.rsyslogd": {
+   "conffile_entries_matching": {
+    "/etc/apparmor.d/usr.sbin.rsyslogd": [
+     [
+      "rsyslog",
+      "6dfb827a794054c142bb62aa81bb87e3"
+     ]
+    ]
+   },
+   "divert_truename": "/etc/apparmor.d/usr.sbin.rsyslogd",
+   "dpkg_query_S": {
+    "/etc/apparmor.d/usr.sbin.rsyslogd": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /etc/apparmor.d/usr.sbin.rsyslogd\n"
+    },
+    "/usr/etc/apparmor.d/usr.sbin.rsyslogd": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /usr/etc/apparmor.d/usr.sbin.rsyslogd\n",
+     "stdout": ""
+    }
+   },
+   "expected_from": "dpkg-status-Conffiles:/etc/apparmor.d/usr.sbin.rsyslogd",
+   "expected_md5": "6dfb827a794054c142bb62aa81bb87e3",
+   "islink": false,
+   "md5": "6dfb827a794054c142bb62aa81bb87e3",
+   "md5_matches": true,
+   "md5sums_names_matching": {},
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "1817317e789788ba4002f84f3e54180b9acd5f6f03371d9c917c422789ca6626",
+   "uid": 0
+  },
+  "/etc/apparmor/parser.conf": {
+   "conffile_entries_matching": {
+    "/etc/apparmor/parser.conf": [
+     [
+      "apparmor",
+      "9d1488d81b7984033958e74dbad682ce"
+     ]
+    ]
+   },
+   "divert_truename": "/etc/apparmor/parser.conf",
+   "dpkg_query_S": {
+    "/etc/apparmor/parser.conf": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "apparmor: /etc/apparmor/parser.conf\n"
+    },
+    "/usr/etc/apparmor/parser.conf": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /usr/etc/apparmor/parser.conf\n",
+     "stdout": ""
+    }
+   },
+   "expected_from": "dpkg-status-Conffiles:/etc/apparmor/parser.conf",
+   "expected_md5": "9d1488d81b7984033958e74dbad682ce",
+   "islink": false,
+   "md5": "9d1488d81b7984033958e74dbad682ce",
+   "md5_matches": true,
+   "md5sums_names_matching": {},
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "f8586f1c3bfd7abac6a182c1b45d22a8397c0db5a737b54bc8f9fc48da53d5bd",
+   "uid": 0
+  },
+  "/usr/bin/dash": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/bin/dash",
+   "dpkg_query_S": {
+    "/bin/dash": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /bin/dash\n",
+     "stdout": ""
+    },
+    "/usr/bin/dash": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "dash: /usr/bin/dash\n"
+    }
+   },
+   "expected_from": "md5sums:usr/bin/dash",
+   "expected_md5": "06c607d76755c1bc7e994981951ee015",
+   "islink": false,
+   "md5": "06c607d76755c1bc7e994981951ee015",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/bin/dash": [
+     [
+      "dash",
+      "06c607d76755c1bc7e994981951ee015"
+     ]
+    ]
+   },
+   "mode": "0o755",
+   "nlink": 1,
+   "sha256": "86d31f6fb799e91fa21bad341484564510ca287703a16e9e46c53338776f4f42",
+   "uid": 0
+  },
+  "/usr/lib/rsyslog/reload-apparmor-profile": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/rsyslog/reload-apparmor-profile",
+   "dpkg_query_S": {
+    "/lib/rsyslog/reload-apparmor-profile": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/rsyslog/reload-apparmor-profile\n",
+     "stdout": ""
+    },
+    "/usr/lib/rsyslog/reload-apparmor-profile": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/rsyslog/reload-apparmor-profile\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/rsyslog/reload-apparmor-profile",
+   "expected_md5": "63317771af54091cea0621ec2fa4f4be",
+   "islink": false,
+   "md5": "63317771af54091cea0621ec2fa4f4be",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/rsyslog/reload-apparmor-profile": [
+     [
+      "rsyslog",
+      "63317771af54091cea0621ec2fa4f4be"
+     ]
+    ]
+   },
+   "mode": "0o755",
+   "nlink": 1,
+   "sha256": "eec0bf16836e34f166fb5da22836bd65676e5b670152a00c257f24d4176b2cac",
+   "uid": 0
+  },
+  "/usr/lib/systemd/system/rsyslog.service": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/systemd/system/rsyslog.service",
+   "dpkg_query_S": {
+    "/lib/systemd/system/rsyslog.service": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/systemd/system/rsyslog.service\n",
+     "stdout": ""
+    },
+    "/usr/lib/systemd/system/rsyslog.service": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/systemd/system/rsyslog.service\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/systemd/system/rsyslog.service",
+   "expected_md5": "202bc1489e3ef18c848f756fdd55f9ea",
+   "islink": false,
+   "md5": "202bc1489e3ef18c848f756fdd55f9ea",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/systemd/system/rsyslog.service": [
+     [
+      "rsyslog",
+      "202bc1489e3ef18c848f756fdd55f9ea"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "2728f43f3e86d6eb2480d6cbc38a977e185b369c3733351459f40a9fc7581b2c",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/fmhash.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/fmhash.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/fmhash.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/fmhash.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/fmhash.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/fmhash.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/fmhash.so",
+   "expected_md5": "16fab8f250f8b3a0ebfc09274c5a5708",
+   "islink": false,
+   "md5": "16fab8f250f8b3a0ebfc09274c5a5708",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/fmhash.so": [
+     [
+      "rsyslog",
+      "16fab8f250f8b3a0ebfc09274c5a5708"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "cb27435ddff517ab84d244dab651caf6ff5f8635934b2940720c2c3d44658fac",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imfile.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imfile.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imfile.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+   "expected_md5": "480195762f9cbc6f512f68313be62640",
+   "islink": false,
+   "md5": "480195762f9cbc6f512f68313be62640",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so": [
+     [
+      "rsyslog",
+      "480195762f9cbc6f512f68313be62640"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "7643e2b7150f0747c9fe012b9acb487aa52d45eba70b0dfbbc1ea72ba5466938",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imjournal.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imjournal.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imjournal.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imjournal.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imjournal.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imjournal.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imjournal.so",
+   "expected_md5": "bbdfee60d242fb5d7c567b5966469ce6",
+   "islink": false,
+   "md5": "bbdfee60d242fb5d7c567b5966469ce6",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imjournal.so": [
+     [
+      "rsyslog",
+      "bbdfee60d242fb5d7c567b5966469ce6"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "4cc9d3db31535222e9a21db0679cedb5e4e1d9910e29d825ea0d3b7b5daae793",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imklog.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imklog.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imklog.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imklog.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imklog.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imklog.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imklog.so",
+   "expected_md5": "64c584cfd29c1cf449af6ed07bfc7d3b",
+   "islink": false,
+   "md5": "64c584cfd29c1cf449af6ed07bfc7d3b",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imklog.so": [
+     [
+      "rsyslog",
+      "64c584cfd29c1cf449af6ed07bfc7d3b"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "cd38b0a8f81a04b7f634201f6c936f331efe771d7b6b3e47b60a248f0e9280df",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imkmsg.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imkmsg.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imkmsg.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imkmsg.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imkmsg.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imkmsg.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imkmsg.so",
+   "expected_md5": "7dc3afa851546c49a03bac84a96dbc38",
+   "islink": false,
+   "md5": "7dc3afa851546c49a03bac84a96dbc38",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imkmsg.so": [
+     [
+      "rsyslog",
+      "7dc3afa851546c49a03bac84a96dbc38"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "c9a82aea5673f08017a3f1d9f16b130a1b4b481a96f5fff6a85b208e57b1501f",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/immark.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/immark.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/immark.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/immark.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/immark.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/immark.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/immark.so",
+   "expected_md5": "d730c48b89a56c8bcfc8ded5c207acef",
+   "islink": false,
+   "md5": "d730c48b89a56c8bcfc8ded5c207acef",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/immark.so": [
+     [
+      "rsyslog",
+      "d730c48b89a56c8bcfc8ded5c207acef"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "f05094ce72bf98c0d39e79d7f7c9f8d5a2381f1cb3fb1f56cbc5442e95899026",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/impstats.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/impstats.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/impstats.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/impstats.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/impstats.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/impstats.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/impstats.so",
+   "expected_md5": "8c505422b519e673cc274b8adf37fb7c",
+   "islink": false,
+   "md5": "8c505422b519e673cc274b8adf37fb7c",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/impstats.so": [
+     [
+      "rsyslog",
+      "8c505422b519e673cc274b8adf37fb7c"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "88678a772226f0407b6a69368a6d00488d5859b29ea8b0af471c2b2cc155389f",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imptcp.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imptcp.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imptcp.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imptcp.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imptcp.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imptcp.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imptcp.so",
+   "expected_md5": "0a42a934d9c6829a60f023ff1029fffa",
+   "islink": false,
+   "md5": "0a42a934d9c6829a60f023ff1029fffa",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imptcp.so": [
+     [
+      "rsyslog",
+      "0a42a934d9c6829a60f023ff1029fffa"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "dae563de223dde7f927ab08b7e5984f91f4b8c82f459804a8dbbb57bba6893dd",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imtcp.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imtcp.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imtcp.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imtcp.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imtcp.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imtcp.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imtcp.so",
+   "expected_md5": "b3c233564cdd6b25dab9c9bc0f00f1cf",
+   "islink": false,
+   "md5": "b3c233564cdd6b25dab9c9bc0f00f1cf",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imtcp.so": [
+     [
+      "rsyslog",
+      "b3c233564cdd6b25dab9c9bc0f00f1cf"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "cb161c04f2cc1c62f95f18af41d0eb822111553a43269e0ea925c0166df82d22",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imudp.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imudp.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imudp.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imudp.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imudp.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imudp.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imudp.so",
+   "expected_md5": "92e0599c697e38f1e55f1919748e714d",
+   "islink": false,
+   "md5": "92e0599c697e38f1e55f1919748e714d",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imudp.so": [
+     [
+      "rsyslog",
+      "92e0599c697e38f1e55f1919748e714d"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "d32206d757cf1fc952214d1be10337625a80085657a96ec5e920d8662175a116",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/imuxsock.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/imuxsock.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so",
+   "expected_md5": "ca90575f4c12fc5054ce91300af0575c",
+   "islink": false,
+   "md5": "ca90575f4c12fc5054ce91300af0575c",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so": [
+     [
+      "rsyslog",
+      "ca90575f4c12fc5054ce91300af0575c"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "29c49365723623a7b5ac895c8b5a0bffdc4837b7c9427fa57e59db81aed639aa",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmnet.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmnet.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+   "expected_md5": "240ba4909dd8d89a37802356a0d1a09a",
+   "islink": false,
+   "md5": "240ba4909dd8d89a37802356a0d1a09a",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so": [
+     [
+      "rsyslog",
+      "240ba4909dd8d89a37802356a0d1a09a"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "085d130931835e6448428f493a3e660d28d16494f3fde6ec115d4ea0a7f323af",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+   "expected_md5": "b957f7489724de118f3141e0d11d61f3",
+   "islink": false,
+   "md5": "b957f7489724de118f3141e0d11d61f3",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so": [
+     [
+      "rsyslog",
+      "b957f7489724de118f3141e0d11d61f3"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "1e38fd5367ba53777b85abe2dcdb4f3baac73846b1f39c2bfcd738d785eaff0a",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so",
+   "expected_md5": "9ca0cd08de2189833f72f96f30afa4f6",
+   "islink": false,
+   "md5": "9ca0cd08de2189833f72f96f30afa4f6",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_ptcp.so": [
+     [
+      "rsyslog",
+      "9ca0cd08de2189833f72f96f30afa4f6"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "6302ac853b7450e8037576cbfc9282f14dbfcce94956817211d08ac945123789",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmregexp.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmregexp.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmregexp.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmregexp.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmregexp.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmregexp.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmregexp.so",
+   "expected_md5": "6a91aeb10808050195c0b291c7184776",
+   "islink": false,
+   "md5": "6a91aeb10808050195c0b291c7184776",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmregexp.so": [
+     [
+      "rsyslog",
+      "6a91aeb10808050195c0b291c7184776"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "0b3933e184f8c5030bb80fbae238d20303167a1d0c674119a4a9b32dc54bc8d0",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so",
+   "expected_md5": "e1670a5fb48bbea2bcbbbc45356733d4",
+   "islink": false,
+   "md5": "e1670a5fb48bbea2bcbbbc45356733d4",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so": [
+     [
+      "rsyslog",
+      "e1670a5fb48bbea2bcbbbc45356733d4"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "b5a5db91aa22b0cd71d3446222611291313e07e60607ae36f09939a8b89f80ee",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so",
+   "expected_md5": "b568ef3d11af732840c15bcf4d2c7407",
+   "islink": false,
+   "md5": "b568ef3d11af732840c15bcf4d2c7407",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpsrv.so": [
+     [
+      "rsyslog",
+      "b568ef3d11af732840c15bcf4d2c7407"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "3eba1ae8ffefe4e2e4402280892e164b3bd48f776e1e2021864d8377d623eb84",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmzlibw.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so",
+   "expected_md5": "8ec0a866fcd8c7472e206e9e59b32639",
+   "islink": false,
+   "md5": "8ec0a866fcd8c7472e206e9e59b32639",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmzlibw.so": [
+     [
+      "rsyslog",
+      "8ec0a866fcd8c7472e206e9e59b32639"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "4d68ac508f00819619db4300b55f3c128d6105a71ab5f977dbd722e10989e72b",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/lmzstdw.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so",
+   "expected_md5": "b5445ed8633fd2ab383eb2eaaff28864",
+   "islink": false,
+   "md5": "b5445ed8633fd2ab383eb2eaaff28864",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmzstdw.so": [
+     [
+      "rsyslog",
+      "b5445ed8633fd2ab383eb2eaaff28864"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "9b6a6dabd579fd5ea720e9dcc7fea1597a5f8b3217497d1cc3a3c3351740b1b7",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmanon.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmanon.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmanon.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmanon.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmanon.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmanon.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmanon.so",
+   "expected_md5": "2d13fd016b6e82fb1f492d1d00fcd4d4",
+   "islink": false,
+   "md5": "2d13fd016b6e82fb1f492d1d00fcd4d4",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmanon.so": [
+     [
+      "rsyslog",
+      "2d13fd016b6e82fb1f492d1d00fcd4d4"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "a9fd91e5a32593637ce8d7f8a90599fbf2092ee0b11a70cdfbfa02dd440d983a",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmexternal.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmexternal.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmexternal.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmexternal.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmexternal.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmexternal.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmexternal.so",
+   "expected_md5": "551cf8f71f00f1583ba8695f3d8d792b",
+   "islink": false,
+   "md5": "551cf8f71f00f1583ba8695f3d8d792b",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmexternal.so": [
+     [
+      "rsyslog",
+      "551cf8f71f00f1583ba8695f3d8d792b"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "9e3e55d670b1e8741062f3d07e815c2079afab7bb1e6e185d97a243ca2eefae7",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmfields.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmfields.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmfields.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmfields.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmfields.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmfields.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmfields.so",
+   "expected_md5": "ba868d29f9a201a3ccb5e8e36d3cc2c9",
+   "islink": false,
+   "md5": "ba868d29f9a201a3ccb5e8e36d3cc2c9",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmfields.so": [
+     [
+      "rsyslog",
+      "ba868d29f9a201a3ccb5e8e36d3cc2c9"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "74ec41f261c42b552ec85f201a5fa9571f1681ba7262483065eb2de300fb1d66",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so",
+   "expected_md5": "410bf46c645028e67f7e4741332fa4f7",
+   "islink": false,
+   "md5": "410bf46c645028e67f7e4741332fa4f7",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmjsonparse.so": [
+     [
+      "rsyslog",
+      "410bf46c645028e67f7e4741332fa4f7"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "580cbf1e6a6b1e8bab231fbb4a771ec7a017111bacea0c09f6a5dc230cb2c150",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so",
+   "expected_md5": "c5c0956f4d3b70316fcbfa5208947a5d",
+   "islink": false,
+   "md5": "c5c0956f4d3b70316fcbfa5208947a5d",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmpstrucdata.so": [
+     [
+      "rsyslog",
+      "c5c0956f4d3b70316fcbfa5208947a5d"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "2690b565f5ad267147b5ae02cf60b0ec195c89cd55ddde29423d2d8955140aa9",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so",
+   "expected_md5": "74dfd7e2fda365dbfe0eb23c228d3bb8",
+   "islink": false,
+   "md5": "74dfd7e2fda365dbfe0eb23c228d3bb8",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmrm1stspace.so": [
+     [
+      "rsyslog",
+      "74dfd7e2fda365dbfe0eb23c228d3bb8"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "02c5b4e4098397f823fd10ddc1e9fb30cefc76f03bbbb9c7a1f01d3cbac23bc9",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmsequence.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmsequence.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmsequence.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmsequence.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmsequence.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmsequence.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmsequence.so",
+   "expected_md5": "67c7973931205b46e2f2155881b05afd",
+   "islink": false,
+   "md5": "67c7973931205b46e2f2155881b05afd",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmsequence.so": [
+     [
+      "rsyslog",
+      "67c7973931205b46e2f2155881b05afd"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "3968db9a21d669ac924ff1f8ad4a2c835a4f3abe324dc19fce7947a500e0b7b3",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so",
+   "expected_md5": "68e66d70a66e26f7df076950c7ac4bbf",
+   "islink": false,
+   "md5": "68e66d70a66e26f7df076950c7ac4bbf",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/mmutf8fix.so": [
+     [
+      "rsyslog",
+      "68e66d70a66e26f7df076950c7ac4bbf"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "746490fd2f84544a993ea1940989ee82dc182b52ac6a999dff84ccfea9b72da8",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/omjournal.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/omjournal.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/omjournal.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/omjournal.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/omjournal.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/omjournal.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/omjournal.so",
+   "expected_md5": "d0301ee65229893d7e8e2ebb386570cf",
+   "islink": false,
+   "md5": "d0301ee65229893d7e8e2ebb386570cf",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/omjournal.so": [
+     [
+      "rsyslog",
+      "d0301ee65229893d7e8e2ebb386570cf"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "9d44d212ffc056cb50b2bb079983dccf85ecfed94596b3917c219ff6bfcaa0d8",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/ommail.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/ommail.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/ommail.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/ommail.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/ommail.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/ommail.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/ommail.so",
+   "expected_md5": "578964223487ff8ef659bef0d3546138",
+   "islink": false,
+   "md5": "578964223487ff8ef659bef0d3546138",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/ommail.so": [
+     [
+      "rsyslog",
+      "578964223487ff8ef659bef0d3546138"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "e4bcd04501bf097cd3406ab2992d20b7994e513f1eac9b29702a2b0bfd43efe6",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/omprog.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/omprog.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/omprog.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/omprog.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/omprog.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/omprog.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/omprog.so",
+   "expected_md5": "238d9f356c064040c00e869d050c6872",
+   "islink": false,
+   "md5": "238d9f356c064040c00e869d050c6872",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/omprog.so": [
+     [
+      "rsyslog",
+      "238d9f356c064040c00e869d050c6872"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "bbe251740374321c45964a94908c52bdd45480915b933a0613a379c26bb0c797",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/omuxsock.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/omuxsock.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/omuxsock.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/omuxsock.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/omuxsock.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/omuxsock.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/omuxsock.so",
+   "expected_md5": "cdb0b6fee5b157a1d4e7dc4ed0f2affb",
+   "islink": false,
+   "md5": "cdb0b6fee5b157a1d4e7dc4ed0f2affb",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/omuxsock.so": [
+     [
+      "rsyslog",
+      "cdb0b6fee5b157a1d4e7dc4ed0f2affb"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "a656468aa40947a3a0467675b9f87c4826f76967154dbc20596b359ed2302afa",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so",
+   "expected_md5": "b6f02e40b9e5ad8c459fb160e0b22e40",
+   "islink": false,
+   "md5": "b6f02e40b9e5ad8c459fb160e0b22e40",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmaixforwardedfrom.so": [
+     [
+      "rsyslog",
+      "b6f02e40b9e5ad8c459fb160e0b22e40"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "461e9533a72da9584e15e87ce232d1d15fdfd6622380c3840ed864e4607ca483",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/pmciscoios.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so",
+   "expected_md5": "8b204d8d88426f2d44831a38f7492103",
+   "islink": false,
+   "md5": "8b204d8d88426f2d44831a38f7492103",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmciscoios.so": [
+     [
+      "rsyslog",
+      "8b204d8d88426f2d44831a38f7492103"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "9d523f508a27091ee3147c365728d8700562d1881d71042aba8a6e23c6310673",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/pmcisconames.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so",
+   "expected_md5": "98bed3791b7a1caa3b694a18cc18757f",
+   "islink": false,
+   "md5": "98bed3791b7a1caa3b694a18cc18757f",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmcisconames.so": [
+     [
+      "rsyslog",
+      "98bed3791b7a1caa3b694a18cc18757f"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "db24fed63884cef3fe3fb426a9f8718afcfa78613d156722b807cd8c154eada2",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so",
+   "expected_md5": "fdc98726a05090ef147064a8c4e47c27",
+   "islink": false,
+   "md5": "fdc98726a05090ef147064a8c4e47c27",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmlastmsg.so": [
+     [
+      "rsyslog",
+      "fdc98726a05090ef147064a8c4e47c27"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "231a794f65e94f0e6772bd5bedde9cb807a1def30f26c0e823ca9a5a0f76f1b7",
+   "uid": 0
+  },
+  "/usr/lib/x86_64-linux-gnu/rsyslog/pmsnare.so": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/lib/x86_64-linux-gnu/rsyslog/pmsnare.so",
+   "dpkg_query_S": {
+    "/lib/x86_64-linux-gnu/rsyslog/pmsnare.so": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /lib/x86_64-linux-gnu/rsyslog/pmsnare.so\n",
+     "stdout": ""
+    },
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmsnare.so": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/lib/x86_64-linux-gnu/rsyslog/pmsnare.so\n"
+    }
+   },
+   "expected_from": "md5sums:usr/lib/x86_64-linux-gnu/rsyslog/pmsnare.so",
+   "expected_md5": "6fdd8b3202bb64a864d5ae8b33514194",
+   "islink": false,
+   "md5": "6fdd8b3202bb64a864d5ae8b33514194",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/lib/x86_64-linux-gnu/rsyslog/pmsnare.so": [
+     [
+      "rsyslog",
+      "6fdd8b3202bb64a864d5ae8b33514194"
+     ]
+    ]
+   },
+   "mode": "0o644",
+   "nlink": 1,
+   "sha256": "080dafd813b832c68c725d14903cc424085b61eb2b0cf1333f9f48671c9c8612",
+   "uid": 0
+  },
+  "/usr/sbin/aa-status": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/sbin/aa-status",
+   "dpkg_query_S": {
+    "/sbin/aa-status": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /sbin/aa-status\n",
+     "stdout": ""
+    },
+    "/usr/sbin/aa-status": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "apparmor: /usr/sbin/aa-status\n"
+    }
+   },
+   "expected_from": "md5sums:usr/sbin/aa-status",
+   "expected_md5": "b61d70e72c426108a7011d9ba5b7bc35",
+   "islink": false,
+   "md5": "b61d70e72c426108a7011d9ba5b7bc35",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/sbin/aa-status": [
+     [
+      "apparmor",
+      "b61d70e72c426108a7011d9ba5b7bc35"
+     ]
+    ]
+   },
+   "mode": "0o755",
+   "nlink": 1,
+   "sha256": "af9f579ad039f0e669bfb15735c55efd17896f838d684e7f9be15b09fa1e2dd4",
+   "uid": 0
+  },
+  "/usr/sbin/apparmor_parser": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/sbin/apparmor_parser",
+   "dpkg_query_S": {
+    "/sbin/apparmor_parser": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "apparmor: /sbin/apparmor_parser\n"
+    },
+    "/usr/sbin/apparmor_parser": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /usr/sbin/apparmor_parser\n",
+     "stdout": ""
+    }
+   },
+   "expected_from": "md5sums:sbin/apparmor_parser",
+   "expected_md5": "11c7844370bc7a5f4672004a76d240cf",
+   "islink": false,
+   "md5": "11c7844370bc7a5f4672004a76d240cf",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/sbin/apparmor_parser": [
+     [
+      "apparmor",
+      "11c7844370bc7a5f4672004a76d240cf"
+     ]
+    ]
+   },
+   "mode": "0o755",
+   "nlink": 1,
+   "sha256": "6bc852b37807961c14976be9a227ae96bd817f73b5189cb0e0ff5eca4448c01c",
+   "uid": 0
+  },
+  "/usr/sbin/rsyslogd": {
+   "conffile_entries_matching": {},
+   "divert_truename": "/usr/sbin/rsyslogd",
+   "dpkg_query_S": {
+    "/sbin/rsyslogd": {
+     "rc": 1,
+     "stderr": "dpkg-query: no path found matching pattern /sbin/rsyslogd\n",
+     "stdout": ""
+    },
+    "/usr/sbin/rsyslogd": {
+     "rc": 0,
+     "stderr": "",
+     "stdout": "rsyslog: /usr/sbin/rsyslogd\n"
+    }
+   },
+   "expected_from": "md5sums:usr/sbin/rsyslogd",
+   "expected_md5": "58d6537d427d173dc45295f7ab3d46b2",
+   "islink": false,
+   "md5": "58d6537d427d173dc45295f7ab3d46b2",
+   "md5_matches": true,
+   "md5sums_names_matching": {
+    "/usr/sbin/rsyslogd": [
+     [
+      "rsyslog",
+      "58d6537d427d173dc45295f7ab3d46b2"
+     ]
+    ]
+   },
+   "mode": "0o755",
+   "nlink": 1,
+   "sha256": "f18c5c55dceff1dead60fc0d81fbd833f86667eea35b69337556497899a8f9bc",
+   "uid": 0
+  }
+ },
+ "integrity_summary": {
+  "md5_matches": 44,
+  "md5_mismatch": [],
+  "no_direct_owner": [
+   "/usr/sbin/apparmor_parser"
+  ],
+  "no_expected": [],
+  "nondefault_nlink": [],
+  "total": 44
+ },
+ "kind": "rsyslog-qualification",
+ "main_rsyslog_service": {
+  "attr_current": "rsyslogd (enforce)\n",
+  "exe": "/usr/sbin/rsyslogd",
+  "maps_imfile_lines": [],
+  "maps_rsyslog_so": [
+   "/usr/lib/x86_64-linux-gnu/rsyslog/imklog.so",
+   "/usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so",
+   "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so"
+  ],
+  "note": "the stock rsyslog.service runs the default configuration, which loads no imfile",
+  "systemd_mainpid_present": true
+ },
+ "packages": {
+  "apparmor": {
+   "fields": {
+    "Architecture": "amd64",
+    "Multi-Arch": "no",
+    "Package": "apparmor",
+    "Version": "4.0.1really4.0.1-0ubuntu0.24.04.7",
+    "db:Status-Abbrev": "ii ",
+    "db:Status-Status": "installed"
+   },
+   "raw": "apparmor\t4.0.1really4.0.1-0ubuntu0.24.04.7\tamd64\tii \tinstalled\tno\n",
+   "rc": 0
+  },
+  "dash": {
+   "fields": {
+    "Architecture": "amd64",
+    "Multi-Arch": "foreign",
+    "Package": "dash",
+    "Version": "0.5.12-6ubuntu5",
+    "db:Status-Abbrev": "ii ",
+    "db:Status-Status": "installed"
+   },
+   "raw": "dash\t0.5.12-6ubuntu5\tamd64\tii \tinstalled\tforeign\n",
+   "rc": 0
+  },
+  "libapparmor1": {
+   "fields": {
+    "Architecture": "amd64",
+    "Multi-Arch": "same",
+    "Package": "libapparmor1",
+    "Version": "4.0.1really4.0.1-0ubuntu0.24.04.7",
+    "db:Status-Abbrev": "ii ",
+    "db:Status-Status": "installed"
+   },
+   "raw": "libapparmor1\t4.0.1really4.0.1-0ubuntu0.24.04.7\tamd64\tii \tinstalled\tsame\n",
+   "rc": 0
+  },
+  "librelp0": {
+   "fields": null,
+   "raw": "",
+   "rc": 1
+  },
+  "rsyslog": {
+   "fields": {
+    "Architecture": "amd64",
+    "Multi-Arch": "no",
+    "Package": "rsyslog",
+    "Version": "8.2312.0-3ubuntu9",
+    "db:Status-Abbrev": "ii ",
+    "db:Status-Status": "installed"
+   },
+   "raw": "rsyslog\t8.2312.0-3ubuntu9\tamd64\tii \tinstalled\tno\n",
+   "rc": 0
+  },
+  "rsyslog-relp": {
+   "fields": {
+    "Architecture": "",
+    "Multi-Arch": "no",
+    "Package": "rsyslog-relp",
+    "Version": "",
+    "db:Status-Abbrev": "un ",
+    "db:Status-Status": "not-installed"
+   },
+   "raw": "rsyslog-relp\t\t\tun \tnot-installed\tno\n",
+   "rc": 0
+  }
+ },
+ "probe": {
+  "apparmor_denials_since_start": [
+   "Dec 02 02:09:39.270988 probe-host kernel: audit: type=1400 audit(1796177379.268:123): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/\" pid=2229 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+   "Dec 02 02:09:39.271036 probe-host kernel: audit: type=1400 audit(1796177379.268:124): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/\" pid=2229 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+   "Dec 02 02:09:39.271047 probe-host kernel: audit: type=1400 audit(1796177379.268:125): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/spool/\" pid=2229 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+   "Dec 02 02:09:47.411740 probe-host kernel: audit: type=1400 audit(1796177387.408:126): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/\" pid=2248 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+   "Dec 02 02:09:47.411865 probe-host kernel: audit: type=1400 audit(1796177387.408:127): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/\" pid=2248 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0",
+   "Dec 02 02:09:47.411907 probe-host kernel: audit: type=1400 audit(1796177387.408:128): apparmor=\"DENIED\" operation=\"open\" class=\"file\" profile=\"rsyslogd\" name=\"/var/spool/\" pid=2248 comm=\"in:imfile\" requested_mask=\"r\" denied_mask=\"r\" fsuid=102 ouid=0"
+  ],
+  "config_check": {
+   "rc": 0,
+   "stderr": "rsyslogd: version 8.2312.0, config validation run (level 1), master config /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf\nrsyslogd: End of config validation run. Bye.\n"
+  },
+  "cursor_after_eof": [
+   {
+    "coordinator_json_ok": true,
+    "eof_by_coordinator_rule": true,
+    "generic_keys": [
+     "curr_offs",
+     "filename",
+     "prev_was_nl",
+     "strt_offs"
+    ],
+    "name": "imfile-state:262236:99dd3ad81e4ceefe",
+    "row": {
+     "gid": 102,
+     "mode": "0o600",
+     "name": "imfile-state:262236:99dd3ad81e4ceefe",
+     "size": 149,
+     "type": "file",
+     "uid": 102
+    },
+    "sha256": "5988c10ea39e0ae5adc9d13facb33dafd8415ddb1760f6444fe7809eea2a486c",
+    "source_size": 3360,
+    "text": "{ \"filename\": \"\\/var\\/spool\\/rsyslog\\/pilot-wazuh-probe-2180379f\\/src\\/alerts\\/alerts.json\", \"prev_was_nl\": 0, \"curr_offs\": 3360, \"strt_offs\": 3360 }"
+   }
+  ],
+  "cursor_after_first_sigterm": [
+   {
+    "coordinator_json_ok": true,
+    "eof_by_coordinator_rule": true,
+    "generic_keys": [
+     "curr_offs",
+     "filename",
+     "prev_was_nl",
+     "strt_offs"
+    ],
+    "name": "imfile-state:262236:99dd3ad81e4ceefe",
+    "row": {
+     "gid": 102,
+     "mode": "0o600",
+     "name": "imfile-state:262236:99dd3ad81e4ceefe",
+     "size": 149,
+     "type": "file",
+     "uid": 102
+    },
+    "sha256": "5988c10ea39e0ae5adc9d13facb33dafd8415ddb1760f6444fe7809eea2a486c",
+    "source_size": 3360,
+    "text": "{ \"filename\": \"\\/var\\/spool\\/rsyslog\\/pilot-wazuh-probe-2180379f\\/src\\/alerts\\/alerts.json\", \"prev_was_nl\": 0, \"curr_offs\": 3360, \"strt_offs\": 3360 }"
+   }
+  ],
+  "cursor_name_equals_coordinator_imfile_id": true,
+  "cursor_reached_eof": true,
+  "determinism": {
+   "note": "extra runs are independent executions of the same probe on the same VM (random port, nonces and directory each time); the signature covers cursor keys, queue file families, replay counts, cursor stability, AppArmor denied names and leftovers",
+   "runs": 4,
+   "signature_of_extra_runs_identical": true
+  },
+  "first_start": {
+   "attr_current": "rsyslogd (enforce)",
+   "exe": "/usr/sbin/rsyslogd",
+   "mainpid": "2229",
+   "maps_imfile": [
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so fd:01 85180"
+   ],
+   "maps_rsyslog_so": [
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so"
+   ],
+   "status_uids": [
+    "Uid:\t102\t102\t102\t102",
+    "Gid:\t102\t102\t102\t102"
+   ],
+   "unit": "pilot-wazuh-probe-2180379f-1"
+  },
+  "first_stop": {
+   "journal_head": [
+    "Dec 02 02:09:39.255171 probe-host systemd[1]: Started pilot-wazuh-probe-2180379f-1.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE.",
+    "Dec 02 02:09:39.270137 probe-host rsyslogd[2229]: rsyslogd's groupid changed to 102",
+    "Dec 02 02:09:39.270146 probe-host rsyslogd[2229]: rsyslogd's userid changed to 102",
+    "Dec 02 02:09:39.270149 probe-host rsyslogd[2229]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"2229\" x-info=\"https://www.rsyslog.com\"] start",
+    "Dec 02 02:09:39.272122 probe-host rsyslogd[2229]: rsyslogd: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:39.272466 probe-host rsyslogd[2229]: rsyslogd: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:39.272143 probe-host rsyslogd[2229]: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:39.272271 probe-host rsyslogd[2229]: action 'wazuh_alerts' suspended (module 'builtin:omfwd'), retry 0. There should be messages before this one giving the reason for suspension. [v8.2312.0 try https://www.rsyslog.com/e/2007 ]",
+    "Dec 02 02:09:39.272403 probe-host rsyslogd[2229]: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:40.273092 probe-host rsyslogd[2229]: rsyslogd: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:40.273678 probe-host rsyslogd[2229]: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:41.274725 probe-host rsyslogd[2229]: rsyslogd: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:41.274673 probe-host rsyslogd[2229]: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:42.276076 probe-host rsyslogd[2229]: rsyslogd: cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]"
+   ],
+   "journal_kinds": {
+    "internal:-2007": 104,
+    "internal:-2027": 106,
+    "internal:-2041": 1,
+    "rsyslogdN: [origin software=\"rsyslogd\" swVersion=\"N.N.N\" x-pid=\"N\" x-i": 2,
+    "rsyslogdN: action 'wazuh_alerts' suspended (module 'builtin:omfwd'), r": 1,
+    "rsyslogdN: cannot connect to N.N.N.N:N: Connection refused [vN.N.N try": 5,
+    "rsyslogdN: rsyslogd's groupid changed to N": 1,
+    "rsyslogdN: rsyslogd's userid changed to N": 1,
+    "rsyslogdN: rsyslogd: cannot connect to N.N.N.N:N: Connection refused [": 5,
+    "systemd-journaldN: Suppressed N messages from pilot-wazuh-probe-Nf-N.s": 1,
+    "systemdN: Started pilot-wazuh-probe-Nf-N.service - /usr/sbin/rsyslogd ": 1,
+    "systemdN: Stopping pilot-wazuh-probe-Nf-N.service - /usr/sbin/rsyslogd": 1
+   },
+   "journal_lines": 232,
+   "journal_tail": [
+    "Dec 02 02:09:44.281530 probe-host rsyslogd[2229]: rsyslog internal message (4,-2007): action 'wazuh_alerts' suspended (module 'builtin:omfwd'), retry 0. There should be messages before this one giving the reason for suspension. [v8.2312.0 try https://www.rsyslog.com/e/2007 ]",
+    "Dec 02 02:09:44.281669 probe-host rsyslogd[2229]: rsyslog internal message (3,-2027): cannot connect to 127.0.0.1:34587: Connection refused [v8.2312.0 try https://www.rsyslog.com/e/2027 ]",
+    "Dec 02 02:09:44.281908 probe-host rsyslogd[2229]: rsyslog internal message (4,-2007): action 'wazuh_alerts' suspended (module 'builtin:omfwd'), retry 0. There should be messages before this one giving the reason for suspension. [v8.2312.0 try https://www.rsyslog.com/e/2007 ]",
+    "Dec 02 02:09:44.359642 probe-host systemd[1]: pilot-wazuh-probe-2180379f-1.service: Deactivated successfully.",
+    "Dec 02 02:09:44.359918 probe-host systemd[1]: Stopped pilot-wazuh-probe-2180379f-1.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE.",
+    "Dec 02 02:09:44.360175 probe-host systemd[1]: pilot-wazuh-probe-2180379f-1.service: Consumed 1.030s CPU time, 1.5M memory peak, 0B memory swap peak."
+   ],
+   "stop_seconds": 2.084
+  },
+  "maps_rsyslog_so_after_connect": [
+   "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+   "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+   "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+   "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so"
+  ],
+  "method": {
+   "conf": "# Private behavior probe. Mirrors the production Wazuh reader (tcp transport, auto queue engine).\n$FileOwner syslog\n$FileGroup adm\n$FileCreateMode 0640\n$DirCreateMode 0755\n$Umask 0022\n$PrivDropToUser syslog\n$PrivDropToGroup syslog\n$WorkDirectory /var/spool/rsyslog/pilot-wazuh-probe-2180379f\nmodule(load=\"imfile\" statefile.directory=\"/var/spool/rsyslog/pilot-wazuh-probe-2180379f/state\")\nruleset(name=\"pilotWazuhForward\") {\n  action(name=\"wazuh_alerts\" type=\"omfwd\"\n    target=\"127.0.0.1\" port=\"34587\"\n    template=\"RSYSLOG_SyslogProtocol23Format\"\n    protocol=\"tcp\" ResendLastMSGOnReconnect=\"on\"\n    action.resumeRetryCount=\"-1\" action.resumeInterval=\"1\" action.resumeIntervalMax=\"10\"\n    queue.type=\"LinkedList\" queue.filename=\"wazuh_alerts\"\n    queue.spoolDirectory=\"/var/spool/rsyslog/pilot-wazuh-probe-2180379f\"\n    queue.size=\"10000\" queue.highWatermark=\"8000\" queue.lowWatermark=\"2000\"\n    queue.maxDiskSpace=\"256m\" queue.maxFileSize=\"1m\"\n    queue.saveOnShutdown=\"on\" queue.discardSeverity=\"8\")\n  stop\n}\ninput(type=\"imfile\" File=\"/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts/alerts.json\"\n  Tag=\"pilot-wazuh-alert:\" Facility=\"local5\" Severity=\"info\"\n  PersistStateInterval=\"1\" freshStartTail=\"off\" reopenOnTruncate=\"on\"\n  addMetadata=\"off\" ruleset=\"pilotWazuhForward\")\n",
+   "cursor_name_expected_from_coordinator_imfile_id": "imfile-state:<inode>:99dd3ad81e4ceefe",
+   "description": "Private rsyslogd (`/usr/sbin/rsyslogd -n -f <conf> -iNONE`) as a transient systemd unit (`systemd-run --collect -p Type=simple -p RuntimeMaxSec=300 -p KillMode=control-group -p SendSIGKILL=yes -p TimeoutStopSec=30 -p LogRateLimitIntervalSec=5 -p LogRateLimitBurst=40`), everything under one directory in /var/spool/rsyslog; imfile + omfwd tcp with the production reader attributes (playbooks/apply/tasks/wazuh-alert-forward.yml, transport tcp, engine auto); six nonce lines of 560 bytes written to the watched file; wait for the imfile cursor to reach EOF; stop the unit (SIGTERM) with the receiver port closed; inspect the queue; start a listener on the port; start the unit again; count nonces; stop; remove everything.",
+   "line_bytes": 560,
+   "nonce_lines": 6,
+   "source_size": 3360
+  },
+  "open_files_first_run": [
+   "/dev/null",
+   "/dev/urandom",
+   "/var/spool/rsyslog",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts/alerts.json",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts/alerts.json",
+   "anon_inode:inotify",
+   "socket:[13774]",
+   "socket:[13774]",
+   "socket:[15158]"
+  ],
+  "open_files_second_run_after_drain": [
+   "/dev/null",
+   "/dev/urandom",
+   "/var/spool/rsyslog",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts/alerts.json",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/src/alerts/alerts.json",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/wazuh_alerts.00000001",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/wazuh_alerts.00000001",
+   "/var/spool/rsyslog/pilot-wazuh-probe-2180379f/wazuh_alerts.00000001",
+   "anon_inode:inotify",
+   "socket:[15195]",
+   "socket:[15195]",
+   "socket:[15211]"
+  ],
+  "port_closed_before_first_start": true,
+  "queue_after_first_sigterm": {
+   "wazuh_alerts.00000001": {
+    "bytes": 5964,
+    "is_text": true,
+    "kind": "file",
+    "row": {
+     "gid": 102,
+     "mode": "0o600",
+     "name": "wazuh_alerts.00000001",
+     "size": 5964,
+     "type": "file",
+     "uid": 102
+    },
+    "sha256": "74b7792b8fec50d4e1da9873979387ec9561cac7d3425368ac267bbd9f9a459b",
+    "text_cut": true,
+    "text_first_1500_chars": "<Obj:1:msg:1:\n+iProtocolVersion:2:1:0:\n+iSeverity:2:1:6:\n+iFacility:2:2:21:\n+msgFlags:2:1:0:\n+ttGenTime:2:10:1796177379:\n+tRcvdAt:3:33:2:2026:12:2:2:9:39:270762:6:+:0:0:\n+tTIMESTAMP:3:33:2:2026:12:2:2:9:39:270762:6:+:0:0:\n+pszTAG:1:18:pilot-wazuh-alert::\n+pszRawMsg:1:559:{\"probe\":\"pilot-wazuh-probe\",\"seq\":0,\"nonce\":\"9c0e26894d1f4d9b8446e745a4ef8933\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}:\n+pszHOSTNAME:1:8:probe-host:\n+pszInputName:1:6:imfile:\n+pszRcvFrom:1:0::\n+pszRcvFromIP:1:0::\n+pCSAPPNAME:1:17:pilot-wazuh-alert:\n+pszRuleset:1:17:pilotWazuhForward:\n+offMSG:2:1:0:\n>End\n.\n<Obj:1:msg:1:\n+iProtocolVersion:2:1:0:\n+iSeverity:2:1:6:\n+iFacility:2:2:21:\n+msgFlags:2:1:0:\n+ttGenTime:2:10:1796177379:\n+tRcvdAt:3:33:2:2026:12:2:2:9:39:270838:6:+:0:0:\n+tTIMESTAMP:3:33:2:2026:12:2:2:9:39:270838:6:+:0:0:\n+pszTAG:1:18:pilot-wazuh-alert::\n+pszRawMsg:1:559:{\"probe\":\"pilot-wazuh-probe\",\"seq\":1,\"nonce\":\"4fdbf72d5ce34dfd96b8805ed16fd89f\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   },
+   "wazuh_alerts.qi": {
+    "bytes": 565,
+    "is_text": true,
+    "kind": "file",
+    "row": {
+     "gid": 102,
+     "mode": "0o600",
+     "name": "wazuh_alerts.qi",
+     "size": 565,
+     "type": "file",
+     "uid": 102
+    },
+    "sha256": "63328dee7373f977a38ad816809fcbf3e9c9120ac23e14252ce49fd2fc4d3547",
+    "text": "<OPB:1:qqueue:1:\n+iQueueSize:2:1:6:\n+tVars.disk.sizeOnDisk:2:4:5964:\n>End\n.\n<Obj:1:strm:1:\n+iCurrFNum:2:1:1:\n+pszFName:1:12:wazuh_alerts:\n+iMaxFiles:2:8:10000000:\n+bDeleteOnClose:2:1:0:\n+sType:2:1:1:\n+tOperationsMode:2:1:2:\n+tOpenMode:2:3:384:\n+iCurrOffs:2:4:5964:\n+inode:2:1:0:\n+strtOffs:2:1:0:\n+bPrevWasNL:2:1:0:\n>End\n.\n<Obj:1:strm:1:\n+iCurrFNum:2:1:1:\n+pszFName:1:12:wazuh_alerts:\n+iMaxFiles:2:8:10000000:\n+bDeleteOnClose:2:1:1:\n+sType:2:1:1:\n+tOperationsMode:2:1:1:\n+tOpenMode:2:3:384:\n+iCurrOffs:2:1:0:\n+inode:2:1:0:\n+strtOffs:2:1:0:\n+bPrevWasNL:2:1:0:\n>End\n.\n"
+   }
+  },
+  "queue_files_while_running_first_run": [],
+  "replay": {
+   "cursor_after_drain": [
+    {
+     "coordinator_json_ok": true,
+     "eof_by_coordinator_rule": true,
+     "generic_keys": [
+      "curr_offs",
+      "filename",
+      "prev_was_nl",
+      "strt_offs"
+     ],
+     "name": "imfile-state:262236:99dd3ad81e4ceefe",
+     "row": {
+      "gid": 102,
+      "mode": "0o600",
+      "name": "imfile-state:262236:99dd3ad81e4ceefe",
+      "size": 149,
+      "type": "file",
+      "uid": 102
+     },
+     "sha256": "5988c10ea39e0ae5adc9d13facb33dafd8415ddb1760f6444fe7809eea2a486c",
+     "source_size": 3360,
+     "text": "{ \"filename\": \"\\/var\\/spool\\/rsyslog\\/pilot-wazuh-probe-2180379f\\/src\\/alerts\\/alerts.json\", \"prev_was_nl\": 0, \"curr_offs\": 3360, \"strt_offs\": 3360 }"
+    }
+   ],
+   "cursor_unchanged_across_restart": true,
+   "nonces": 6,
+   "queue_after_second_sigterm": {},
+   "queue_while_running_after_restart": {
+    "wazuh_alerts.00000001": {
+     "bytes": 5964,
+     "is_text": true,
+     "kind": "file",
+     "row": {
+      "gid": 102,
+      "mode": "0o600",
+      "name": "wazuh_alerts.00000001",
+      "size": 5964,
+      "type": "file",
+      "uid": 102
+     },
+     "sha256": "74b7792b8fec50d4e1da9873979387ec9561cac7d3425368ac267bbd9f9a459b",
+     "text_cut": true,
+     "text_first_1500_chars": "<Obj:1:msg:1:\n+iProtocolVersion:2:1:0:\n+iSeverity:2:1:6:\n+iFacility:2:2:21:\n+msgFlags:2:1:0:\n+ttGenTime:2:10:1796177379:\n+tRcvdAt:3:33:2:2026:12:2:2:9:39:270762:6:+:0:0:\n+tTIMESTAMP:3:33:2:2026:12:2:2:9:39:270762:6:+:0:0:\n+pszTAG:1:18:pilot-wazuh-alert::\n+pszRawMsg:1:559:{\"probe\":\"pilot-wazuh-probe\",\"seq\":0,\"nonce\":\"9c0e26894d1f4d9b8446e745a4ef8933\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}:\n+pszHOSTNAME:1:8:probe-host:\n+pszInputName:1:6:imfile:\n+pszRcvFrom:1:0::\n+pszRcvFromIP:1:0::\n+pCSAPPNAME:1:17:pilot-wazuh-alert:\n+pszRuleset:1:17:pilotWazuhForward:\n+offMSG:2:1:0:\n>End\n.\n<Obj:1:msg:1:\n+iProtocolVersion:2:1:0:\n+iSeverity:2:1:6:\n+iFacility:2:2:21:\n+msgFlags:2:1:0:\n+ttGenTime:2:10:1796177379:\n+tRcvdAt:3:33:2:2026:12:2:2:9:39:270838:6:+:0:0:\n+tTIMESTAMP:3:33:2:2026:12:2:2:9:39:270838:6:+:0:0:\n+pszTAG:1:18:pilot-wazuh-alert::\n+pszRawMsg:1:559:{\"probe\":\"pilot-wazuh-probe\",\"seq\":1,\"nonce\":\"4fdbf72d5ce34dfd96b8805ed16fd89f\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "wazuh_alerts.qi": {
+     "bytes": 565,
+     "is_text": true,
+     "kind": "file",
+     "row": {
+      "gid": 102,
+      "mode": "0o600",
+      "name": "wazuh_alerts.qi",
+      "size": 565,
+      "type": "file",
+      "uid": 102
+     },
+     "sha256": "63328dee7373f977a38ad816809fcbf3e9c9120ac23e14252ce49fd2fc4d3547",
+     "text": "<OPB:1:qqueue:1:\n+iQueueSize:2:1:6:\n+tVars.disk.sizeOnDisk:2:4:5964:\n>End\n.\n<Obj:1:strm:1:\n+iCurrFNum:2:1:1:\n+pszFName:1:12:wazuh_alerts:\n+iMaxFiles:2:8:10000000:\n+bDeleteOnClose:2:1:0:\n+sType:2:1:1:\n+tOperationsMode:2:1:2:\n+tOpenMode:2:3:384:\n+iCurrOffs:2:4:5964:\n+inode:2:1:0:\n+strtOffs:2:1:0:\n+bPrevWasNL:2:1:0:\n>End\n.\n<Obj:1:strm:1:\n+iCurrFNum:2:1:1:\n+pszFName:1:12:wazuh_alerts:\n+iMaxFiles:2:8:10000000:\n+bDeleteOnClose:2:1:1:\n+sType:2:1:1:\n+tOperationsMode:2:1:1:\n+tOpenMode:2:3:384:\n+iCurrOffs:2:1:0:\n+inode:2:1:0:\n+strtOffs:2:1:0:\n+bPrevWasNL:2:1:0:\n>End\n.\n"
+    }
+   },
+   "received_counts_per_nonce": [
+    1
+   ],
+   "received_first_line": "<174>1 2026-12-02T02:09:39.270762+00:00 probe-host pilot-wazuh-alert - - - {\"probe\":\"pilot-wazuh-probe\",\"seq\":0,\"nonce\":\"9c0e26894d1f4d9b8446e745a4ef8933\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+   "received_total_lines": 6
+  },
+  "second_start": {
+   "attr_current": "rsyslogd (enforce)",
+   "exe": "/usr/sbin/rsyslogd",
+   "mainpid": "2248",
+   "maps_imfile": [
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so fd:01 85180"
+   ],
+   "maps_rsyslog_so": [
+    "/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnet.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmnetstrms.so",
+    "/usr/lib/x86_64-linux-gnu/rsyslog/lmtcpclt.so"
+   ],
+   "status_uids": [
+    "Uid:\t102\t102\t102\t102",
+    "Gid:\t102\t102\t102\t102"
+   ],
+   "unit": "pilot-wazuh-probe-2180379f-2"
+  },
+  "second_stop": {
+   "journal_head": [
+    "Dec 02 02:09:47.400148 probe-host systemd[1]: Started pilot-wazuh-probe-2180379f-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE.",
+    "Dec 02 02:09:47.408560 probe-host rsyslogd[2248]: rsyslogd's groupid changed to 102",
+    "Dec 02 02:09:47.410230 probe-host rsyslogd[2248]: rsyslogd's userid changed to 102",
+    "Dec 02 02:09:47.410241 probe-host rsyslogd[2248]: wazuh_alerts queue[DA]: queue files exist on disk, re-starting with 6 messages. This will keep the disk queue file open, details: https://rainer.gerhards.net/2013/07/rsyslog-why-disk-assisted-queues-keep-a-file-open.html [v8.2312.0 try https://www.rsyslog.com/e/0 ]",
+    "Dec 02 02:09:47.410246 probe-host rsyslogd[2248]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"2248\" x-info=\"https://www.rsyslog.com\"] start",
+    "Dec 02 02:09:54.426664 probe-host systemd[1]: Stopping pilot-wazuh-probe-2180379f-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE...",
+    "Dec 02 02:09:54.427378 probe-host rsyslogd[2248]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"2248\" x-info=\"https://www.rsyslog.com\"] exiting on signal 15.",
+    "Dec 02 02:09:54.429594 probe-host systemd[1]: pilot-wazuh-probe-2180379f-2.service: Deactivated successfully.",
+    "Dec 02 02:09:54.429815 probe-host systemd[1]: Stopped pilot-wazuh-probe-2180379f-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE."
+   ],
+   "journal_kinds": {
+    "rsyslogdN: [origin software=\"rsyslogd\" swVersion=\"N.N.N\" x-pid=\"N\" x-i": 2,
+    "rsyslogdN: rsyslogd's groupid changed to N": 1,
+    "rsyslogdN: rsyslogd's userid changed to N": 1,
+    "rsyslogdN: wazuh_alerts queue[DA]: queue files exist on disk, re-start": 1,
+    "systemdN: Started pilot-wazuh-probe-Nf-N.service - /usr/sbin/rsyslogd ": 1,
+    "systemdN: Stopped pilot-wazuh-probe-Nf-N.service - /usr/sbin/rsyslogd ": 1,
+    "systemdN: Stopping pilot-wazuh-probe-Nf-N.service - /usr/sbin/rsyslogd": 1,
+    "systemdN: pilot-wazuh-probe-Nf-N.service: Deactivated successfully.": 1
+   },
+   "journal_lines": 9,
+   "journal_tail": [
+    "Dec 02 02:09:47.410241 probe-host rsyslogd[2248]: wazuh_alerts queue[DA]: queue files exist on disk, re-starting with 6 messages. This will keep the disk queue file open, details: https://rainer.gerhards.net/2013/07/rsyslog-why-disk-assisted-queues-keep-a-file-open.html [v8.2312.0 try https://www.rsyslog.com/e/0 ]",
+    "Dec 02 02:09:47.410246 probe-host rsyslogd[2248]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"2248\" x-info=\"https://www.rsyslog.com\"] start",
+    "Dec 02 02:09:54.426664 probe-host systemd[1]: Stopping pilot-wazuh-probe-2180379f-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE...",
+    "Dec 02 02:09:54.427378 probe-host rsyslogd[2248]: [origin software=\"rsyslogd\" swVersion=\"8.2312.0\" x-pid=\"2248\" x-info=\"https://www.rsyslog.com\"] exiting on signal 15.",
+    "Dec 02 02:09:54.429594 probe-host systemd[1]: pilot-wazuh-probe-2180379f-2.service: Deactivated successfully.",
+    "Dec 02 02:09:54.429815 probe-host systemd[1]: Stopped pilot-wazuh-probe-2180379f-2.service - /usr/sbin/rsyslogd -n -f /var/spool/rsyslog/pilot-wazuh-probe-2180379f/probe.conf -iNONE."
+   ],
+   "stop_seconds": 0.012
+  },
+  "spool_after_first_sigterm": [
+   {
+    "gid": 0,
+    "mode": "0o644",
+    "name": "probe.conf",
+    "size": 1288,
+    "type": "file",
+    "uid": 0
+   },
+   {
+    "gid": 0,
+    "mode": "0o755",
+    "name": "src",
+    "size": 4096,
+    "type": "dir",
+    "uid": 0
+   },
+   {
+    "gid": 102,
+    "mode": "0o700",
+    "name": "state",
+    "size": 4096,
+    "type": "dir",
+    "uid": 102
+   },
+   {
+    "gid": 102,
+    "mode": "0o600",
+    "name": "wazuh_alerts.00000001",
+    "size": 5964,
+    "type": "file",
+    "uid": 102
+   },
+   {
+    "gid": 102,
+    "mode": "0o600",
+    "name": "wazuh_alerts.qi",
+    "size": 565,
+    "type": "file",
+    "uid": 102
+   }
+  ],
+  "spool_while_running_first_run": [
+   {
+    "gid": 0,
+    "mode": "0o644",
+    "name": "probe.conf",
+    "size": 1288,
+    "type": "file",
+    "uid": 0
+   },
+   {
+    "gid": 0,
+    "mode": "0o755",
+    "name": "src",
+    "size": 4096,
+    "type": "dir",
+    "uid": 0
+   },
+   {
+    "gid": 102,
+    "mode": "0o700",
+    "name": "state",
+    "size": 4096,
+    "type": "dir",
+    "uid": 102
+   }
+  ],
+  "teardown": {
+   "probe_dir_exists": false,
+   "processes_matching": "",
+   "spool_entries_after": [],
+   "spool_entries_before": [],
+   "units_after": "",
+   "units_before": ""
+  },
+  "timings_seconds": {
+   "first_stop": 2.084,
+   "note": "the wait loops poll after a fixed 1.0 s settle, so the first and third values have 1.0 s granularity",
+   "restart_to_all_nonces": 1.02,
+   "start_to_cursor_eof": 1.02,
+   "whole_probe": 9.2
+  }
+ },
+ "provenance": {
+  "base_image_sha256": "bfab799e2c50a83f77c607e50290646c07628a67ed73fe90c28658a28b0a5394",
+  "captured_utc": "2026-12-02",
+  "dpkg_version": "Debian 'dpkg' package management program version 1.22.6 (amd64).",
+  "how_the_build_got_there": "golden image booted, `apt-get install --allow-downgrades rsyslog=8.2312.0-3ubuntu9` from archive.ubuntu.com noble/main (the noble release pocket build); dash and apparmor as in the golden image",
+  "issue": "kjelly/pilot#491 phase 1 (native capture only, AGENTS.md section 5.6)",
+  "kernel": "6.8.0-124-generic #124-Ubuntu SMP PREEMPT_DYNAMIC Tue May 26 13:00:45 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux",
+  "os_release": "PRETTY_NAME=\"Ubuntu 24.04.4 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nVERSION=\"24.04.4 LTS (Noble Numbat)\"\nVERSION_CODENAME=noble\nID=ubuntu\nID_LIKE=debian\nHOME_URL=\"https://www.ubuntu.com/\"\nSUPPORT_URL=\"https://help.ubuntu.com/\"\nBUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\nPRIVACY_POLICY_URL=\"https://www.ubuntu.com/legal/terms-and-policies/privacy-policy\"\nUBUNTU_CODENAME=noble\nLOGO=ubuntu-logo\n",
+  "sanitized": [
+   "the disposable target host name is replaced by `probe-host` everywhere it appears (kernel string, journal lines, the received syslog line)"
+  ],
+  "scripts": "facts, integrity and probe were run by throw-away scripts kept outside the repository; this file is their output, not a hand-made model",
+  "systemd": "systemd 255 (255.4-1ubuntu8.16)",
+  "target": "disposable libvirt/KVM VM created by `pilot vm-target up` from the Ubuntu 24.04 golden qcow2 image (sha256 in base_image_sha256)",
+  "unedited": "every other value is the captured text/number; sha256 and md5 values are of the files on that VM"
+ },
+ "rsyslogd_v": "rsyslogd  8.2312.0 (aka 2023.12) compiled with:\n\tPLATFORM:\t\t\t\tx86_64-pc-linux-gnu\n\tPLATFORM (lsb_release -d):\t\t\n\tFEATURE_REGEXP:\t\t\t\tYes\n\tGSSAPI Kerberos 5 support:\t\tYes\n\tFEATURE_DEBUG (debug build, slow code):\tNo\n\t32bit Atomic operations supported:\tYes\n\t64bit Atomic operations supported:\tYes\n\tmemory allocator:\t\t\tsystem default\n\tRuntime Instrumentation (slow code):\tNo\n\tuuid support:\t\t\t\tYes\n\tsystemd support:\t\t\tYes\n\tConfig file:\t\t\t\t/etc/rsyslog.conf\n\tPID file:\t\t\t\t/run/rsyslogd.pid\n\tNumber of Bits in RainerScript integers: 64\n\nSee https://www.rsyslog.com for more information.\n",
+ "rsyslogd_v_rc": 0,
+ "schema": 1
+}
