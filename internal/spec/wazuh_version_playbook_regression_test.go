@@ -319,7 +319,7 @@ func checkWazuhVersionOnlyPath(all []map[string]any) []string {
 	if len(problems) > 0 {
 		return problems
 	}
-	if !(cIdx < gIdx && gIdx < mIdx && mIdx < fIdx) {
+	if cIdx >= gIdx || gIdx >= mIdx || mIdx >= fIdx {
 		problems = append(problems, fmt.Sprintf("the version-only tasks are out of order (central %d, gate %d, marker %d, finish %d)", cIdx, gIdx, mIdx, fIdx))
 	}
 	if text := wazuhTaskText(central); !strings.Contains(text, "--upgrade-only-from") || !strings.Contains(text, "wazuh_upgrade_only_from") {
