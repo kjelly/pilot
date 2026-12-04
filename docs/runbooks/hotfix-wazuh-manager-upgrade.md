@@ -157,11 +157,11 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 
 ## 6. 驗收結果
 
-下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）：
+下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。與 coordinator 有關的項目（主鏈、拒絕、`(null)` agent、切換中途失敗、被殺後的 break-glass）在合併 #491 之後的 candidate 上重跑；只依賴 hotfix 的參數、vars 與 stage 的項目（`--preview-only`、含敵意值的 vars 檔、已是目標版本、降級保護、stage、偵測失敗）、舊式轉送與升級後的告警轉送沿用較早 candidate 的紀錄（那些檔案逐位元組未變，但當時的 coordinator 尚未包含 #491），逐項區分見 evidence 的「沿用」段：
 
 | 項目 | 結果 |
 |------|------|
-| 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過；L3 16 秒、L4 6 分 53 秒、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 12/0/0 |
+| 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過（全新 VM）；L3 約 21 秒、L4 約 5 分鐘、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 13/0/0 |
 | 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle（容器、image、compose 雜湊、journal、登記表）與基線相同；`(null)` agent 的案例只差測試用的那一筆登記 |
 | `--preview-only`（真實 CLI） | 在 candidate 上通過，每次 `--force` 也都先跑同樣的預覽；乾淨基線上「oracle 與基線相同」的比對取自前一個 candidate 的 build（預覽的旗標與 playbook 在兩個 candidate 之間不變；改的是 `-e` 的順序與成功訊息文字，沒有 vars 檔時 argv 相同）；被 coordinator 拒絕的案例（`(null)` agent，在這個 candidate 上實跑）證明預覽真的有諮詢 coordinator |
 | `--force` 加含敵意值的 `.vault/main.yaml` | 升到 4.14.11（6 分 51 秒），不是 vars 檔要求的 4.14.9 |
