@@ -579,6 +579,43 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 	}
 	res := resticRun{Raw: string(out), Err: runErr}
 
+	tasks, err := resticTasksFromCallback(out, host)
+	if err != nil {
+		h.t.Fatalf("parse JSON callback output (%v): %v\n%s", runErr, err, out)
+	}
+	res.Tasks = tasks
+	return res
+}
+
+// resticCallbackItem is one result of a looped task in the JSON callback.
+type resticCallbackItem struct {
+	// Failed is a pointer because the key is not always there: ansible-core 2.19 prints
+	// "failed": true|false on every loop item; 2.22 does not export it to callbacks at all
+	// (ansible/_internal/_task.py: _failed is Destination.NOT_CALLBACK), so a reader that
+	// asks for item.failed sees false for an item that failed and drops its message.
+	Failed *bool `json:"failed"`
+	// Exception is what marks a failed item on every series: a failed item carries the key
+	// ("(traceback unavailable)" for an assert, a traceback for a module) and an item that
+	// did not fail does not (2.19.15, 2.22.0 and 2.22.1, the captures in
+	// testdata/ansible-loop-items).
+	Exception any         `json:"exception"`
+	Msg       callbackMsg `json:"msg"`
+}
+
+// failed reports whether the loop item failed: its own failed key when the series prints
+// one, otherwise the exception it carries.
+func (i resticCallbackItem) failed() bool {
+	if i.Failed != nil {
+		return *i.Failed
+	}
+	return i.Exception != nil
+}
+
+// resticTasksFromCallback reads the tasks of one host out of the JSON callback document. A
+// looped task's message is the task's own ("One or more items failed" for a failed loop, on
+// every series) followed by the message of each item that failed: the item carries the text
+// of its fail_msg, which is what the gate tests assert on.
+func resticTasksFromCallback(out []byte, host string) ([]resticTask, error) {
 	var cb struct {
 		Plays []struct {
 			Tasks []struct {
@@ -589,17 +626,15 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 					Skipped bool        `json:"skipped"`
 					Msg     callbackMsg `json:"msg"`
 					// A looped task reports its items here; a failed item carries the message.
-					Results []struct {
-						Failed bool        `json:"failed"`
-						Msg    callbackMsg `json:"msg"`
-					} `json:"results"`
+					Results []resticCallbackItem `json:"results"`
 				} `json:"hosts"`
 			} `json:"tasks"`
 		} `json:"plays"`
 	}
 	if err := json.Unmarshal(out, &cb); err != nil {
-		h.t.Fatalf("parse JSON callback output (%v): %v\n%s", runErr, err, out)
+		return nil, err
 	}
+	var tasks []resticTask
 	for _, p := range cb.Plays {
 		for _, tk := range p.Tasks {
 			r, ok := tk.Hosts[host]
@@ -608,14 +643,14 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 			}
 			msg := string(r.Msg)
 			for _, item := range r.Results {
-				if item.Failed {
+				if item.failed() {
 					msg += " " + string(item.Msg)
 				}
 			}
-			res.Tasks = append(res.Tasks, resticTask{Name: tk.Task.Name, Changed: r.Changed, Failed: r.Failed, Skipped: r.Skipped, Msg: msg})
+			tasks = append(tasks, resticTask{Name: tk.Task.Name, Changed: r.Changed, Failed: r.Failed, Skipped: r.Skipped, Msg: msg})
 		}
 	}
-	return res
+	return tasks, nil
 }
 
 // loadFirstPlayIn is loadFirstPlay for a playbook outside playbooks/apply.

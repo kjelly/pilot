@@ -1,0 +1,76 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T18:33:14.369192Z",
+                    "start": "2026-12-04T18:33:14.324973Z"
+                },
+                "id": "d843aed6-143c-b997-509e-000000000002",
+                "name": "localhost",
+                "path": "/work/loopassert_pass.yml:1"
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "localhost": {
+                            "action": "ansible.builtin.assert",
+                            "changed": false,
+                            "msg": "All items completed",
+                            "results": [
+                                {
+                                    "_ansible_item_label": "ok",
+                                    "_ansible_no_log": false,
+                                    "_ansible_verbose_always": true,
+                                    "ansible_loop_var": "item",
+                                    "changed": false,
+                                    "failed": false,
+                                    "item": {
+                                        "name": "ok",
+                                        "v": 1
+                                    },
+                                    "msg": "All assertions passed"
+                                },
+                                {
+                                    "_ansible_item_label": "also-ok",
+                                    "_ansible_no_log": false,
+                                    "_ansible_verbose_always": true,
+                                    "ansible_loop_var": "item",
+                                    "changed": false,
+                                    "failed": false,
+                                    "item": {
+                                        "name": "also-ok",
+                                        "v": 2
+                                    },
+                                    "msg": "All assertions passed"
+                                }
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T18:33:14.369192Z",
+                            "start": "2026-12-04T18:33:14.333763Z"
+                        },
+                        "id": "d843aed6-143c-b997-509e-000000000004",
+                        "name": "gate loop",
+                        "path": "/work/loopassert_pass.yml:8"
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "localhost": {
+            "changed": 0,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}
