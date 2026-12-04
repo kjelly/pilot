@@ -1,0 +1,54 @@
+# ComponentContract v1 — central retention and prune for a shared restic repository (kjelly/pilot#473).
+schemaVersion: 1
+id: restic-maintenance
+role: restic-maintainer
+specs:
+  - path: docs/verification/restic-maintenance.md
+    rows: {all: true}
+playbooks:
+  apply: playbooks/apply/restic-maintenance-apply.yml
+  rollback: null
+  upgrade: null
+  # Host decommission: local script/timer removal only, invoked by
+  # internal/decommission/providers.GenericComponentProvider — never directly by an operator.
+  decommission: playbooks/decommission/restic-maintenance-decommission.yml
+regressionTests:
+  - internal/spec/restic_maintenance_regression_test.go
+  - internal/spec/restic_retention_scope_test.go
+  - internal/spec/restic_apply_rescue_test.go
+  - cmd/pilot/cmd/tag_coverage_test.go
+dependencies:
+  # The maintainer reuses the repository, S3 credentials and password that restic-backup writes to
+  # /etc/pilot/restic-env on the same host, so it must also be a restic-backup member.
+  - {component: restic-backup, required: true, relation: sameHosts}
+conflicts: []
+os:
+  - {distro: ubuntu, versions: ["24.04"]}
+  - {distro: almalinux, versions: ["9"]}
+# Two pruners would fight over the repository's exclusive lock: exactly one maintainer per inventory.
+hostCardinality: exactly-one
+resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 1}
+groupVars:
+  - {name: restic_maintenance_schedule, type: string, required: false, default: "*-*-* 05:00:00", secret: false}
+  - {name: restic_lock_retry, type: string, required: false, secret: false}
+endpoints: []
+stagePolicy: {variable: stage, default: sandbox}
+experimental: false
+evidenceRequirement: {targetTest: vm, idempotency: required}
+lifecycle:
+  upgrade: null
+  decommission: {class: stateless, scope: local, externalState: false, requiresReachableHost: true, retention: none}
+traceability:
+  mode: rowTags
+  tag: {kind: bare}
+  exemptions:
+    "docs/verification/restic-maintenance.md#C9": {kind: verifyOnly, reason: "dry-run probe of the maintenance script against the real repository — an external-behavior check of the credentials, the --host names and the command syntax, not the outcome of any single apply task"}
+    "docs/verification/restic-maintenance.md#C10": {kind: verifyOnly, reason: "the restic-backup env file exists — guaranteed by the apply pre_tasks assert (and by the restic-backup apply that precedes this one), not by a tagged task"}
+verification: {autoDeploy: false}
+site:
+  include: true
+  order: 135
+  vars: {}
+  tags: [backup, restic-maintenance]
+  optIn: false
+  targetGroupExpression: null

@@ -1,0 +1,523 @@
+# Apply playbook for docs/verification/restic-maintenance.md v0.1
+#
+# Central retention and pruning for a restic repository shared by the
+# restic-backup hosts (issue #473). restic-backup clients only add snapshots;
+# the one host in the restic-maintainer group applies each member's own
+# retention to that member's snapshots (`restic forget --host <member> ...`)
+# and then prunes once. A client that pruned would trim every other host's
+# snapshots with its own retention.
+#
+# The maintainer must also be a restic-backup member: this role writes no
+# secrets of its own and reuses /etc/pilot/restic-env (repository, S3
+# credentials, restic password) that restic-backup rendered. PR 1 assumes the
+# whole restic-backup group shares one repository; members whose repository
+# differs from the maintainer's are skipped with a WARN (per-host repositories
+# are a later change).
+#
+# Usage (the host is in BOTH groups):
+#
+#   ansible-playbook -i inventory.yml playbooks/apply/restic-maintenance-apply.yml \
+#       -e stage=sandbox
+#
+# apply never runs the maintenance itself (same as restic-backup never starting
+# a backup during apply): it only installs the script and the timer. A manual
+# dry run: `RESTIC_MAINTENANCE_DRY_RUN=1 /usr/local/bin/pilot-restic-maintenance.sh`.
+#
+# Stage gating (same convention as every other apply playbook):
+#   sandbox  default; runs immediately
+#   staging  requires -e confirm_staging=true
+#   prod     requires -e confirm_prod=true AND staging_attested_within_hours<=168
+- name: Apply restic-maintenance (central retention and prune for a shared restic repository)
+  hosts: "{{ target_group | default('restic-maintainer') }}"
+  become: true
+  gather_facts: true
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+    restic_s3_alias: s3-backup-server
+    restic_env_path: /etc/pilot/restic-env
+    restic_maintenance_script_path: /usr/local/bin/pilot-restic-maintenance.sh
+    restic_maintenance_service_unit_path: /etc/systemd/system/restic-maintenance.service
+    restic_maintenance_timer_unit_path: /etc/systemd/system/restic-maintenance.timer
+
+  pre_tasks:
+    - name: "Gate: staging or prod requires explicit confirm"
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires confirm flag. Pass -e confirm_staging=true or confirm_prod=true."
+      tags: [always]
+
+    - name: "Gate: stage must match this host's inventory environment group"
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。inventory 的 staging/prod group 只是給
+          target_group 篩選用的標籤,不會自動決定 stage——必須自己帶對的 -e stage=,
+          且要跟這台機器所屬的環境 group 一致。
+      tags: [always]
+
+    - name: "Gate: prod requires recent staging attestation"
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: staging attestation missing or older than 168h."
+      when: stage == 'prod'
+      tags: [always]
+
+    # Values an operator may set in group_vars/host_vars (contract groupVars).
+    # Defaulted here, not in the play's vars:, which outrank group_vars/host_vars
+    # (AGENTS.md §4.5 point 3); -e still wins.
+    - name: "Resolve inventory-overridable defaults without shadowing group_vars/host_vars"
+      ansible.builtin.set_fact:
+        restic_maintenance_schedule: "{{ restic_maintenance_schedule | default('*-*-* 05:00:00') }}"
+        restic_lock_retry: "{{ restic_lock_retry | default('120s') }}"
+      tags: [always]
+
+    - name: "Gate: supported OS (Debian/Ubuntu or Enterprise Linux)"
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family in ['Debian', 'RedHat']
+        fail_msg: >-
+          restic-maintenance-apply supports Debian/Ubuntu and Enterprise Linux.
+          Detected {{ ansible_distribution }} {{ ansible_distribution_version }}
+          ({{ ansible_os_family }}).
+      tags: [always]
+
+    # The maintainer reuses the env file that restic-backup renders on this
+    # host, so it must be a restic-backup member.
+    - name: "Gate: the maintainer host must also be a restic-backup member"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - "'restic-backup' in group_names"
+        fail_msg: >-
+          FATAL(restic_maintainer_not_member) {{ inventory_hostname }} is in the
+          restic-maintainer group but not in restic-backup. The maintenance script
+          reuses the repository, S3 credentials and password that restic-backup
+          writes to {{ restic_env_path }}; add this host to restic-backup first.
+
+    # Two pruners would fight over the repository's exclusive lock. Judged from
+    # the inventory group, not ansible_play_hosts: a --limit to one maintainer
+    # must not hide a second one.
+    - name: "Gate: exactly one restic-maintainer host in the inventory"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - groups.get('restic-maintainer', []) | length == 1
+        fail_msg: >-
+          FATAL(restic_multiple_maintainers) the inventory has
+          {{ groups.get('restic-maintainer', []) | length }} restic-maintainer hosts
+          ({{ groups.get('restic-maintainer', []) | join(', ') }}); keep exactly one.
+          Two hosts pruning the same repository contend for its exclusive lock.
+
+    # ── Which members share this maintainer's repository ─────────────────
+    # A member's repository key is its effective repository with the
+    # s3-backup-server alias replaced by the S3 target host, computed the same
+    # way restic-backup-apply.yml resolves it (the seaweedfs-s3 group's first
+    # host is the fallback target). The key is the effective restic_repository
+    # string itself, so it appears in the facts of the "Compute each
+    # restic-backup member's repository key" task result
+    # (restic_member_repo_keys) and is not hidden by no_log: restic_repository
+    # is declared secret: false (contracts/restic-backup.yaml), and
+    # restic-backup-apply.yml already prints the same value when it resolves the
+    # default. A repository URL with userinfo (for example a REST backend with
+    # credentials in the URL) would therefore be visible; keep credentials in
+    # restic_aws_*/restic_password, which are secret.
+    - name: "Reset the per-member repository keys before computing them"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_member_repo_keys: {}
+
+    - name: "Compute each restic-backup member's repository key"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_member_repo_keys: >-
+          {{ restic_member_repo_keys | combine({item: (
+               hostvars[item].restic_repository
+               | default('s3:http://' ~ restic_s3_alias ~ ':' ~ (hostvars[item].restic_s3_port | default(8333)) ~ '/' ~ (hostvars[item].restic_s3_bucket | default('pilot-restic-backup')), true)
+             ) | replace(restic_s3_alias,
+               ((hostvars[item].restic_s3_target_host | default('', true))
+                or ((hostvars[groups['seaweedfs-s3'][0]].ansible_host | default(groups['seaweedfs-s3'][0], true))
+                    if (groups.get('seaweedfs-s3', []) | length > 0) else restic_s3_alias)))}) }}
+      loop: "{{ groups.get('restic-backup', []) }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: "Resolve this maintainer's members (same repository) and the members it must skip"
+      tags: [always]
+      ansible.builtin.set_fact:
+        # Inventory names are kept as they are here (hostvars is keyed by them);
+        # the snapshot host name is the lower-cased inventory name, applied when
+        # the script is rendered (restic-backup-apply.yml uses the same rule).
+        restic_maintenance_members: >-
+          {{ restic_member_repo_keys | dict2items
+             | selectattr('value', 'equalto', restic_member_repo_keys[inventory_hostname])
+             | map(attribute='key') | unique | sort | list }}
+        restic_maintenance_foreign_members: >-
+          {{ restic_member_repo_keys | dict2items
+             | rejectattr('value', 'equalto', restic_member_repo_keys[inventory_hostname])
+             | map(attribute='key') | unique | sort | list }}
+
+    - name: "Warn: restic-backup members on a different repository are skipped"
+      tags: [always]
+      ansible.builtin.debug:
+        msg: >-
+          WARN(restic_maintenance_foreign_member) {{ restic_maintenance_foreign_members | join(', ') }}
+          use a different repository than {{ inventory_hostname }} and are NOT maintained by
+          this host (one repository per maintainer for now). Their snapshots are never
+          forgotten or pruned until a maintainer is set up for that repository.
+      when: restic_maintenance_foreign_members | length > 0
+
+    # Every member's retention must be a plain non-negative integer, and at
+    # least one rule must be set: a typo must not render `--keep-daily abc`, and
+    # an all-zero policy would not be a retention at all.
+    - name: "Gate: every member's retention values are non-negative integers with at least one rule set"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (hostvars[item].restic_retention_daily | default(7) | string) is match('^[0-9]+$')
+          - (hostvars[item].restic_retention_weekly | default(4) | string) is match('^[0-9]+$')
+          - (hostvars[item].restic_retention_monthly | default(6) | string) is match('^[0-9]+$')
+          - >-
+            ((hostvars[item].restic_retention_daily | default(7) | int)
+             + (hostvars[item].restic_retention_weekly | default(4) | int)
+             + (hostvars[item].restic_retention_monthly | default(6) | int)) > 0
+        fail_msg: >-
+          {{ item }}: restic_retention_daily/weekly/monthly must each be a
+          non-negative integer and at least one must be greater than zero
+          (got daily={{ hostvars[item].restic_retention_daily | default(7) | to_json }},
+          weekly={{ hostvars[item].restic_retention_weekly | default(4) | to_json }},
+          monthly={{ hostvars[item].restic_retention_monthly | default(6) | to_json }}).
+      loop: "{{ restic_maintenance_members }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: "Reset the maintenance plan before building it"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_maintenance_plan: []
+
+    - name: "Build the maintenance plan: one forget rule per member, with that member's own retention"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_maintenance_plan: >-
+          {{ restic_maintenance_plan + [{
+               'host': item,
+               'daily': (hostvars[item].restic_retention_daily | default(7) | int),
+               'weekly': (hostvars[item].restic_retention_weekly | default(4) | int),
+               'monthly': (hostvars[item].restic_retention_monthly | default(6) | int)
+             }] }}
+      loop: "{{ restic_maintenance_members }}"
+      loop_control:
+        label: "{{ item }}"
+
+    # ── Prerequisites that restic-backup provides ────────────────────────
+    # restic and the env file come from the restic-backup play that runs before
+    # this one. On a from-scratch host a --check preview has not installed them
+    # yet (check mode only simulates it), so the preview ends for this host with
+    # a message instead of failing; a real run still fails closed.
+    - name: "Check the restic binary is installed (read-only)"
+      tags: [always]
+      ansible.builtin.shell: command -v restic
+      args:
+        executable: /bin/sh
+      register: restic_maintenance_restic_bin
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Check the env file restic-backup renders exists (read-only)"
+      tags: [always]
+      ansible.builtin.stat:
+        path: "{{ restic_env_path }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: restic_maintenance_env_stat
+
+    - name: "Preview: restic-backup has not provided restic or its env file yet on this host"
+      tags: [always]
+      ansible.builtin.debug:
+        msg: >-
+          check mode: restic or {{ restic_env_path }} is not on {{ inventory_hostname }} yet
+          (restic-backup installs them in the real apply); ending the preview for this host.
+      when:
+        - ansible_check_mode
+        - restic_maintenance_restic_bin.rc != 0 or not restic_maintenance_env_stat.stat.exists
+
+    - name: "Preview: end this host's check-mode run until restic-backup has been applied"
+      tags: [always]
+      ansible.builtin.meta: end_host
+      when:
+        - ansible_check_mode
+        - restic_maintenance_restic_bin.rc != 0 or not restic_maintenance_env_stat.stat.exists
+
+    - name: "Gate: restic and the restic-backup env file are present (real run fails closed)"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - restic_maintenance_restic_bin.rc == 0
+          - restic_maintenance_env_stat.stat.exists
+        fail_msg: >-
+          restic is not installed or {{ restic_env_path }} is missing on
+          {{ inventory_hostname }}. Apply restic-backup to this host first
+          (restic-maintenance reuses its repository, credentials and password).
+
+    # ── Read-only rollback material (same approach as restic-backup, #399) ──
+    - name: "Step 0: query the restic-maintenance.timer's original enabled/active state (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.command:
+        argv: [systemctl, show, --property=ActiveState, --property=UnitFileState, restic-maintenance.timer]
+      register: restic_maintenance_timer_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Step 0: assert the timer's original state was read (fail closed before any change)"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - restic_maintenance_timer_before.rc == 0
+          - restic_maintenance_timer_before.stdout_lines | select('match', '^ActiveState=.+$') | list | length == 1
+          - restic_maintenance_timer_before.stdout_lines | select('match', '^UnitFileState=') | list | length == 1
+        fail_msg: >-
+          cannot read the original state of restic-maintenance.timer
+          (`systemctl show` rc={{ restic_maintenance_timer_before.rc | default('n/a') }},
+          stdout={{ restic_maintenance_timer_before.stdout | default('') | to_json }}).
+          Refusing to change anything: the rollback needs to know whether the timer was
+          enabled/active to put it back. Nothing was modified.
+
+    - name: "Step 0: record the timer's original state as booleans"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_maintenance_timer_was_enabled: "{{ 'UnitFileState=enabled' in restic_maintenance_timer_before.stdout_lines }}"
+        restic_maintenance_timer_was_active: "{{ 'ActiveState=active' in restic_maintenance_timer_before.stdout_lines }}"
+
+    - name: "Step 0b: record which of the files this apply writes exist now (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop:
+        - "{{ restic_maintenance_script_path }}"
+        - "{{ restic_maintenance_service_unit_path }}"
+        - "{{ restic_maintenance_timer_unit_path }}"
+      register: restic_maintenance_prev_stat
+
+    - name: "Step 0c: read the existing ones' contents (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.slurp:
+        src: "{{ item.item }}"
+      loop: "{{ restic_maintenance_prev_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stat.exists and item.stat.isreg
+      register: restic_maintenance_prev_slurp
+
+  tasks:
+    - name: "Restic maintenance script and timer"
+      block:
+        # One `forget` per member, each scoped with --host to that member's own
+        # snapshots and carrying that member's own retention, then a single
+        # prune. Nothing here is a secret: the credentials come from the env
+        # file restic-backup renders. `set -e` stops before the prune when a
+        # forget fails. RESTIC_MAINTENANCE_DRY_RUN=1 turns every command into a
+        # dry run.
+        - name: "Step 1: Render the maintenance script (spec C1, C2, C3, C4, C5, C6)"
+          tags: [C1, C2, C3, C4, C5, C6]
+          ansible.builtin.copy:
+            dest: "{{ restic_maintenance_script_path }}"
+            mode: "0700"
+            content: |
+              #!/bin/bash
+              set -euo pipefail
+              # systemd services run without $HOME set (even for root); restic
+              # needs it to locate its local metadata cache dir.
+              export HOME=/root
+              . {{ restic_env_path }}
+
+              dry_run=()
+              if [ "${RESTIC_MAINTENANCE_DRY_RUN:-}" = 1 ]; then
+                dry_run=(--dry-run)
+              fi
+
+              # Each member's own retention, applied to that member's snapshots only.
+              {% for rule in restic_maintenance_plan %}
+              restic forget --retry-lock "${RESTIC_LOCK_RETRY}" --host {{ rule.host | lower | quote }} --keep-daily {{ rule.daily }} --keep-weekly {{ rule.weekly }} --keep-monthly {{ rule.monthly }} "${dry_run[@]}"
+              {% endfor %}
+
+              # One removal of the data nothing references any more.
+              restic prune --retry-lock "${RESTIC_LOCK_RETRY}" "${dry_run[@]}"
+          register: restic_maintenance_script_result
+
+        - name: "Step 2: Render restic-maintenance.service (spec C7, C8)"
+          tags: [C7, C8]
+          ansible.builtin.copy:
+            dest: "{{ restic_maintenance_service_unit_path }}"
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=pilot restic maintenance (retention and prune)
+
+              [Service]
+              Type=oneshot
+              ExecStart={{ restic_maintenance_script_path }}
+          register: restic_maintenance_service_unit_result
+
+        - name: "Step 3: Render restic-maintenance.timer (spec C7, C8)"
+          tags: [C7, C8]
+          ansible.builtin.copy:
+            dest: "{{ restic_maintenance_timer_unit_path }}"
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Scheduled pilot restic maintenance
+
+              [Timer]
+              OnCalendar={{ restic_maintenance_schedule }}
+              # A missed schedule must not start a prune while an apply is
+              # still running; the next scheduled window handles it.
+              Persistent=false
+
+              [Install]
+              WantedBy=timers.target
+          register: restic_maintenance_timer_unit_result
+
+        - name: "Step 4: Reload systemd if any unit file changed"
+          tags: [C7, C8]
+          ansible.builtin.systemd:
+            daemon_reload: true
+          when: >-
+            (restic_maintenance_service_unit_result | default({})) is changed
+            or (restic_maintenance_timer_unit_result | default({})) is changed
+
+        # Step 3's copy only simulates writing the unit file under check mode,
+        # so it does not really exist yet on a from-scratch host; deferred to
+        # the real apply, same pattern as restic-backup-apply.yml.
+        - name: "Step 5: Ensure restic-maintenance.timer enabled+started (spec C7, C8)"
+          tags: [C7, C8]
+          ansible.builtin.systemd:
+            name: restic-maintenance.timer
+            state: started
+            enabled: true
+          when: not ansible_check_mode
+          register: restic_maintenance_timer_enable_result
+
+      rescue:
+        # Put back what this run changed, nothing more (same shape as the
+        # restic-backup rescue, issue #399). Always-tagged so a `--tags` run that
+        # fails rolls back too.
+        #
+        # "Touched" is `changed` OR `failed`: a failed systemd task reports
+        # changed=false although `enable` may already have worked before the
+        # `start` after it failed (ansible-core 2.19.2).
+        - name: "ROLLBACK — stop the timer this run touched"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: restic-maintenance.timer
+            state: stopped
+            enabled: false
+          when: >-
+            (restic_maintenance_timer_unit_result is defined and (restic_maintenance_timer_unit_result is changed or restic_maintenance_timer_unit_result is failed))
+            or (restic_maintenance_timer_enable_result is defined and (restic_maintenance_timer_enable_result is changed or restic_maintenance_timer_enable_result is failed))
+          register: restic_maintenance_rescue_timer_stop
+          ignore_errors: true
+
+        - name: "ROLLBACK — restore the files that existed before this run"
+          tags: [always]
+          ansible.builtin.copy:
+            dest: "{{ item.item.item }}"
+            content: "{{ item.content | b64decode }}"
+            mode: "{{ (restic_maintenance_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.mode }}"
+            owner: "{{ (restic_maintenance_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.pw_name | default('root') }}"
+            group: "{{ (restic_maintenance_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.gr_name | default('root') }}"
+          loop: "{{ restic_maintenance_prev_slurp.results | rejectattr('skipped', 'defined') | list }}"
+          loop_control:
+            label: "{{ item.item.item }}"
+          register: restic_maintenance_rescue_restore_files
+          ignore_errors: true
+
+        - name: "ROLLBACK — remove the files this run created"
+          tags: [always]
+          ansible.builtin.file:
+            path: "{{ item.item }}"
+            state: absent
+          loop: "{{ restic_maintenance_prev_stat.results | rejectattr('stat.exists') | list }}"
+          loop_control:
+            label: "{{ item.item }}"
+          register: restic_maintenance_rescue_remove_files
+          ignore_errors: true
+
+        - name: "ROLLBACK — reload systemd after putting the unit files back"
+          tags: [always]
+          ansible.builtin.systemd:
+            daemon_reload: true
+          register: restic_maintenance_rescue_reload
+          ignore_errors: true
+
+        - name: "ROLLBACK — re-enable the timer if it was enabled before this run"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: restic-maintenance.timer
+            enabled: true
+          when:
+            - restic_maintenance_rescue_timer_stop is defined
+            - restic_maintenance_rescue_timer_stop is not skipped
+            - restic_maintenance_timer_was_enabled
+            - restic_maintenance_rescue_restore_files is not failed
+            - restic_maintenance_rescue_remove_files is not failed
+            - restic_maintenance_rescue_reload is not failed
+          register: restic_maintenance_rescue_reenable
+          ignore_errors: true
+
+        - name: "ROLLBACK — start the timer if it was active before this run"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: restic-maintenance.timer
+            state: started
+          when:
+            - restic_maintenance_rescue_timer_stop is defined
+            - restic_maintenance_rescue_timer_stop is not skipped
+            - restic_maintenance_timer_was_active
+            - restic_maintenance_rescue_restore_files is not failed
+            - restic_maintenance_rescue_remove_files is not failed
+            - restic_maintenance_rescue_reload is not failed
+          register: restic_maintenance_rescue_restart
+          ignore_errors: true
+
+        - name: "ROLLBACK — surface the original failure"
+          tags: [always]
+          ansible.builtin.fail:
+            msg: >-
+              restic-maintenance apply FAILED (see task output above). Rolled back only
+              what this run changed: the maintenance script and the unit files were put back
+              to their pre-run content (or removed when they did not exist before), and the
+              timer was returned to its recorded enabled/active state only if this run had
+              touched it
+              {% if restic_maintenance_rescue_timer_stop is not defined or restic_maintenance_rescue_timer_stop is skipped %}
+              (this run did not reach the timer, so it was left exactly as it was).
+              {% else %}
+              (this run had touched it).
+              {% endif %}
+              {% if restic_maintenance_rescue_restore_files is failed or restic_maintenance_rescue_remove_files is failed or restic_maintenance_rescue_reload is failed %}
+              WARNING: putting the previous files back FAILED. The timer was NOT
+              re-enabled or restarted. Check {{ restic_maintenance_script_path }} and the
+              restic-maintenance unit files, then re-run.
+              {% endif %}
+              {% if restic_maintenance_rescue_reenable is failed %}
+              WARNING: re-enabling the timer FAILED; it was enabled before this run.
+              {% endif %}
+              {% if restic_maintenance_rescue_restart is failed %}
+              WARNING: starting the timer FAILED; it was active before this run.
+              {% endif %}

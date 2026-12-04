@@ -4,6 +4,7 @@ Only Docker/Compose/indexer and rsyslog account/software observations are native
 models. No rollback, source, boundary, artifact, namespace or outcome guard is
 replaced. This does not certify a VM, image payload, systemd or delivery.
 """
+import copy
 import hashlib
 import io
 import json
@@ -574,11 +575,11 @@ class RecoveryEntryTests(unittest.TestCase):
         mode the enclosing qualify call was given (None for a read outside qualify)."""
         calls,reads,current=[],[],[]
         real_qualify,real_read=w.Reader.qualify,Path.read_text
-        def qualify(reader,baseline,*mode):
+        def qualify(reader,baseline,*mode,**keywords):
             # Pass the arguments through untouched: a caller that does not name the mode is recorded as None.
             named=mode[0] if mode else None
             calls.append((named,baseline['pid']));current.append(named)
-            try:return real_qualify(reader,baseline,*mode)
+            try:return real_qualify(reader,baseline,*mode,**keywords)
             finally:current.pop()
         def read_text(path,*args,**kwargs):
             if path.name=='maps' and path.parent.name.isdecimal():reads.append(current[-1] if current else None)
@@ -609,8 +610,10 @@ class RecoveryEntryTests(unittest.TestCase):
                     # The REAL qualify ran (a stub returns a fixed dict with no digest of the engine file).
                     self.assertEqual(manifest['reader']['engine']['sha256'],w.digest(self.engine.engine))
                 self.assertTrue(all(call[0]==mode and call[1]==pid for call in calls),calls)
-                # Admission qualifies the engine only when there is retained data it governs.
+                # Admission qualifies the engine only when there is retained data it governs, and then runs the
+                # behavior probe exactly once; every other state is neither qualified nor probed.
                 self.assertEqual(bool(calls),mode=='disabled' and retained,calls)
+                self.assertEqual(self.engine.probes,1 if mode=='disabled' and retained else 0)
                 self.assertEqual(reads,[],'a non-enabled reader must never be compared against live imfile mappings')
                 w.HostWriter(central.root).release(self.OWNER)
 
@@ -618,7 +621,7 @@ class RecoveryEntryTests(unittest.TestCase):
         # Negative control: the live-mapping identity check still guards an enabled running reader.
         for fault,expected in (('no-imfile-mapping','loaded imfile module differs from qualified on-disk identity'),
                                ('foreign-imfile-inode','loaded imfile module differs from qualified on-disk identity'),
-                               ('on-disk-module-changed','reader package/module differs from qualified software build')):
+                               ('on-disk-module-changed','reader governed file does not match its package checksum')):
             with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temporary:
                 central,document,compose,spool=self.create(Path(temporary),None,'enabled')
                 # The proc model is rebuilt on every make_reader, so the fault is injected into what the
@@ -634,16 +637,131 @@ class RecoveryEntryTests(unittest.TestCase):
                 w.HostWriter(central.root).release(self.OWNER)
 
     def test_disabled_reader_still_qualifies_the_on_disk_engine_identity(self):
-        # The disabled check is narrower, not removed: a changed on-disk module or engine still refuses.
-        for fault,expected in (('imfile-module','reader package/module differs from qualified software build'),
-                               ('engine','actual native reader queue engine has not been qualified')):
+        # The disabled check is narrower, not removed: a build outside the qualified series, a changed on-disk
+        # module or engine, or a package that no longer verifies still refuses, before any journal or downtime.
+        lmnet=w.RsyslogBuild.DIRECTORY+'lmnet.so'
+        for fault,expected in (('imfile-module','reader governed file does not match its package checksum'),
+                               ('engine-binary','reader governed file does not match its package checksum'),
+                               ('series','reader rsyslog series or Ubuntu revision has not been qualified'),
+                               ('verify','reader package verification reports a governed file as changed')):
             with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temporary:
                 central,document,compose,spool=self.create(Path(temporary),None,'disabled')
-                (self.engine.module if fault=='imfile-module' else self.engine.engine).write_bytes(b'unqualified native build')
+                if fault=='imfile-module':self.engine.module.write_bytes(b'unqualified native build')
+                elif fault=='engine-binary':self.engine.engine.write_bytes(b'unqualified native build')
+                elif fault=='series':self.engine.version='8.2610.0-0adiscon1noble1'
+                else:self.engine.verify='??5?????? '+lmnet+'\n'
                 with self.assertRaisesRegex(w.Refused,expected):
                     central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
                 self.assertIsNone(central.active())
+                self.assertEqual(self.engine.probes,0,'a refused static qualification never starts the probe')
                 w.HostWriter(central.root).release(self.OWNER)
+
+    def test_the_behavior_probe_runs_only_after_the_process_closure_of_the_source_is_checked(self):
+        # The probe starts a private rsyslogd. It must not run before source_users has refused an unknown
+        # rsyslogd or a stray producer holding the source: admission order is (static, source users, probe).
+        for mode,retained in (('disabled',True),('enabled',True)):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,mode,retained)
+                events=[]
+                real_users,real_run=w.Reader.source_users,w.RsyslogProbe.run
+                def users(reader,*args,**keywords):
+                    events.append('users');return real_users(reader,*args,**keywords)
+                def run(probe):
+                    events.append('probe');return real_run(probe)
+                with mock.patch.object(w.Reader,'source_users',users),mock.patch.object(w.RsyslogProbe,'run',run):
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertEqual(events.count('probe'),1,events)
+                self.assertIn('users',events[:events.index('probe')],'the source process closure is checked before the probe starts')
+                self.assertEqual(self.engine.probes,1)
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def strand(self,root,mode,qualify=None):
+        """A transaction interrupted after the producers stopped, before the first reader boundary."""
+        central,document,compose,spool=self.create(root,None,mode)
+        central.interrupt='producers-stopped'
+        if qualify is None:
+            with self.assertRaises(Interrupted):
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+        else:
+            real=w.Reader.qualify
+            def written(reader,baseline,named,admission=False,preview=False):
+                identity=real(reader,baseline,named,admission=admission,preview=preview)
+                return qualify(identity) if admission else identity
+            with mock.patch.object(w.Reader,'qualify',written),self.assertRaises(Interrupted):
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+        self.assertEqual(central.active()['reader']['phase'],'producers-stopped')
+        return central,document,compose,spool
+
+    def recover(self,central):
+        w.HostWriter(central.root).resume(self.OWNER,'central','recover',confirmed=True)
+        return central.execute('4.14.9',recover=True,owner=self.OWNER)
+
+    def security_update(self):
+        """What an unattended security update leaves: a new rsyslogd and imfile.so under a new package revision
+        whose checksum list matches them (the package database is consistent; only the admitted build changed)."""
+        self.engine.engine.write_bytes(b'rsyslogd of the security update')
+        self.engine.module.write_bytes(b'imfile.so of the security update')
+        self.engine.version='8.2312.0-3ubuntu9.6'
+        self.engine.write_checksums()
+
+    def test_a_security_update_during_the_transaction_is_refused_at_the_boundary_and_changes_nothing(self):
+        for mode in ('disabled','enabled'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.strand(Path(temporary),mode)
+                admitted=(self.engine.engine.read_bytes(),self.engine.module.read_bytes(),self.engine.version)
+                self.security_update()
+                before=len(central.r.events)
+                with self.assertRaisesRegex(w.Refused,'native reader software/engine changed before an effect'):
+                    self.recover(central)
+                self.assertIsNotNone(central.active(),'the journal is retained: fail closed, not abandoned')
+                self.assertFalse(any(event[0]=='effect' for event in central.r.events[before:]),central.r.events[before:])
+                if mode=='disabled':
+                    self.assertEqual((spool/'wazuh_alerts.00000001').read_text(),'CURRENT retained queue')
+                # The admitted build is what unblocks it: put it back (the runbook's hold keeps it from moving) and
+                # the very same journal recovers.
+                self.engine.engine.write_bytes(admitted[0]);self.engine.module.write_bytes(admitted[1])
+                self.engine.version=admitted[2];self.engine.write_checksums()
+                self.assertTrue(self.recover(central)['recovered'])
+                self.assertIsNone(central.active())
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_journal_written_by_the_previous_coordinator_recovers_on_an_unchanged_build_only(self):
+        # The previous coordinator recorded {version, package, imfile_sha256, engine, transport, sha256}. The same
+        # build must still recover that journal (and its input binding hashes what was recorded), a changed one must not.
+        def previous(identity):
+            return {'version':'8.2312.0','package':identity['package'],'imfile_sha256':identity['imfile_sha256'],
+                    'engine':'classic-linked-list','transport':'tcp','sha256':identity['sha256']}
+        for mode in ('disabled','enabled'):
+            with self.subTest(mode=mode,build='unchanged'),tempfile.TemporaryDirectory() as temporary:
+                central,*_=self.strand(Path(temporary),mode,previous)
+                recorded=central.active()['reader']['engine']
+                self.assertNotIn('schema',recorded);self.assertEqual(len(recorded),6)
+                self.assertTrue(self.recover(central)['recovered'])
+                self.assertIsNone(central.active())
+                w.HostWriter(central.root).release(self.OWNER)
+            for change in ('engine','imfile','package'):
+                with self.subTest(mode=mode,build='changed '+change),tempfile.TemporaryDirectory() as temporary:
+                    central,*_=self.strand(Path(temporary),mode,previous)
+                    if change=='engine':self.engine.engine.write_bytes(b'another rsyslogd')
+                    elif change=='imfile':self.engine.module.write_bytes(b'another imfile.so')
+                    else:self.engine.version='8.2312.0-3ubuntu9.6'
+                    self.engine.write_checksums()
+                    with self.assertRaisesRegex(w.Refused,'native reader software/engine changed before an effect'):
+                        self.recover(central)
+                    self.assertIsNotNone(central.active(),'refused, journal retained')
+
+    def test_the_identity_recorded_at_admission_is_schema_2_and_bound_into_the_proof(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,*_=self.strand(Path(temporary),'enabled')
+            item=central.active();recorded=item['reader']['engine']
+            self.assertEqual((recorded['schema'],recorded['series'],recorded['engine'],recorded['transport']),
+                             (2,'8.2312.0','classic-linked-list','tcp'))
+            self.assertEqual(recorded['sha256'],w.digest(self.engine.engine))
+            self.assertEqual(recorded['imfile_sha256'],w.digest(self.engine.module))
+            reader=central.make_reader()
+            before=reader.input_binding(item['reader'])
+            changed=copy.deepcopy(item['reader']);changed['engine']['modules']['lmnet.so']='0'*64
+            self.assertNotEqual(before,reader.input_binding(changed))
 
     def test_stranded_disabled_journal_from_native_run_recovers_before_switch(self):
         # Journal exactly as R2c left it: phase stopping, reader disabled/producers-stopped with a retained

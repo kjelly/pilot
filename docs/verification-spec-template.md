@@ -137,6 +137,24 @@
 120s`）與 §3（`pilot verify … --timeout 180`）：120 秒的 lock 等待上限 + 一段
 緩衝，取整為 180 秒的 verify timeout。
 
+### 第五個陷阱：否定斷言不能由查詢失敗推得
+
+要斷言「某狀態**不**成立」（timer 沒有啟用、服務沒有在跑、檔案不存在）時，**不要**把查詢指令的非 0 rc
+當成「狀態不成立」再反轉成通過。查詢失敗（連不上 bus、指令不存在、權限不足）也是非 0 rc，兩者分不出來：
+`systemctl is-enabled` 對「disabled」與「連不上 bus」都是 rc 1，`is-active` 對「inactive」與錯誤也無法用 rc 區分，
+而且不同 systemd 版本對不存在的 unit 的 rc 不同（本 repo 實測 252 與 255 不同）。
+`echo $((1 - t))` 或 `! cmd` 這類寫法會讓查詢失敗變成 **PASS**——而要擋的往往正是查詢結果不可信的主機
+（`docs/verification/restic-backup.md` v1.6.1 之前的 C8/C9：意圖為 `false`、舊 timer 仍 enabled，
+`systemctl` 一壞就 PASS）。
+
+**正確寫法**：讀一個**明確的狀態值**（例如 `systemctl show --property=ActiveState --value <unit>`，
+任何 unit 狀態的 rc 都是 0，只有查詢失敗才非 0），把查詢失敗與白名單外的值一律當成「未知」，輸出獨立於
+0／1 的第三個整數（`2`），Expected 仍是 `0`；只有「已讀到狀態、且屬於白名單、且符合意圖」才輸出 `0`。
+意圖值本身也要先驗證（`case` 列出 `true`／`false`，其他值是未知），不要用 `!= true` 把所有其他值當成 `false`。
+白名單的值要來自真實擷取（`pilot verify --probe` 或在目標上實跑），不要憑 systemd 文件猜。
+這類 row 要有測試**真的執行**spec 裡的指令、回放真實擷取、並包含「查詢失敗」的案例，只用字串比對 row 文字
+不算（AGENTS.md §5.12）。
+
 ### 拿不準 expected 怎麼寫？用 `--probe` 先探
 
 不要靠猜。把候選指令丟進**與 verify 完全相同**的管線，看它實際回什麼：

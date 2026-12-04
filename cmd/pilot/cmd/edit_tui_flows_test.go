@@ -869,10 +869,12 @@ func TestEditRouter_Teatest_RoleChecklistFlow_PrometheusForcesHostVarsPrompt(t *
 	hf := &inventory.HostsFile{Hosts: []inventory.Host{{Name: "nexus", Roles: []string{"docker"}}}}
 	var router editRouterModel
 	pushRoleChecklist(&router, dir, path, hf, "nexus")
-	// 48, not the usual 40: one more role row (snmp-exporter, SNMP
-	// monitoring integration spec Phase 0) now overflows a 40-row test
-	// terminal alongside the huh MultiSelect's title line.
-	tm := teatest.NewTestModel(t, router, teatest.WithInitialTermSize(100, 48))
+	// Sized from the role catalog, like TestEditRouter_Teatest_RolePresetManager
+	// CreatesEnvironmentOverride (AGENTS.md §5.7): three lines per role for wrapped
+	// descriptions plus the title and help. A fixed height was bumped by hand each
+	// time a role was added (snmp-exporter, then restic-maintainer) and cropped
+	// the checklist the test has to interact with.
+	tm := teatest.NewTestModel(t, router, teatest.WithInitialTermSize(100, 3*len(inventory.Roles())+10))
 	waitFor := func(want string) {
 		t.Helper()
 		teatest.WaitFor(t, tm.Output(), func(b []byte) bool {
@@ -894,12 +896,19 @@ func TestEditRouter_Teatest_RoleChecklistFlow_PrometheusForcesHostVarsPrompt(t *
 	for i := 0; i < len(inventory.Roles()); i++ {
 		tm.Send(tea.KeyPressMsg{Code: tea.KeyUp})
 	}
-	// roleContracts order: 0 freeipa-server .. 19 host-monitoring ..
-	// 20 dcgm-exporter .. 21 alertmanager .. 22 snmp-exporter ..
-	// 23 prometheus (SNMP monitoring integration spec Phase 0 inserted
-	// snmp-exporter between alertmanager and prometheus, shifting
-	// prometheus's index by one again).
-	for i := 0; i < 23; i++ {
+	// The cursor is now on row 0; move down to prometheus's row. Its index is
+	// read from the role catalog instead of being counted by hand, because every
+	// role inserted before it (snmp-exporter, restic-maintainer, ...) shifts it.
+	prometheusRow := -1
+	for i, rc := range inventory.RoleContracts() {
+		if rc.Name == "prometheus" {
+			prometheusRow = i
+		}
+	}
+	if prometheusRow < 0 {
+		t.Fatal("prometheus is not in the role catalog")
+	}
+	for i := 0; i < prometheusRow; i++ {
 		tm.Send(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	tm.Send(tea.KeyPressMsg{Code: tea.KeySpace}) // toggle prometheus on

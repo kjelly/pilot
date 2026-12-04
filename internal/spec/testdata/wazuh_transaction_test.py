@@ -98,6 +98,7 @@ class HermeticHarnessTests(unittest.TestCase):
                           lambda: Path('/var/spool/rsyslog/pilot-wazuh').exists(),
                           lambda: os.listdir('/etc/rsyslog.d'),
                           lambda: Path('/etc/apparmor.d/usr.sbin.rsyslogd').read_bytes(),
+                          lambda: Path('/var/lib/dpkg/info/rsyslog.md5sums').read_text(),
                           # Mutations of host state are refused too: as root they would succeed.
                           lambda: os.mkdir('/var/backups/pilot/hermetic-probe'),
                           lambda: Path('/etc/dnf/plugins/versionlock.list').write_text('x'),
@@ -116,6 +117,7 @@ class HermeticHarnessTests(unittest.TestCase):
                       'Reader.RSYSLOG': w.Reader.RSYSLOG}
         for name in ('POLICY', 'CONFIG', 'FEATURES', 'CACHE'):
             redirected['ReaderPrestart.' + name] = getattr(w.ReaderPrestart, name)
+        redirected['PackageIntegrity.INFO'] = w.PackageIntegrity.INFO
         for name, value in redirected.items():
             self.assertIsNone(wazuh_hermetic.offending(value), name + ' still names real host state')
             self.assertTrue(str(value).startswith(str(HERMETIC_ROOT)), name)
@@ -1474,13 +1476,33 @@ class CommonWriterTests(unittest.TestCase):
 
 
 class JournalTests(unittest.TestCase):
+    # The one deletion that is not a durable publication. RsyslogProbe.purge removes the behavior probe's private scratch
+    # tree (a handful of throwaway files in a directory the unprivileged syslog account owns): there is no durability
+    # contract to keep (a removal that does not survive a crash is residue the next admission's sweep removes), and what
+    # it needs from unlink is the opposite of a publication barrier: act only below a pinned descriptor (dir_fd=), never
+    # follow a link and never block, whatever the account swapped a name for. The exemption is this one function and
+    # only for os.unlink with dir_fd; any other deletion anywhere still has to pass durable_unlink.
+    PRIVATE_SCRATCH_REMOVERS = {('RsyslogProbe', 'purge')}
+
     def test_all_direct_file_deletions_use_the_durable_absence_primitive(self):
         import ast
         tree = ast.parse((REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text())
+        owners = {item: node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                  for item in node.body if isinstance(item, ast.FunctionDef)}
+        exempted = []
         for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+            private = (owners.get(function), function.name) in self.PRIVATE_SCRATCH_REMOVERS
             for call in ast.walk(function):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in ('unlink', 'remove'):
+                    if private:
+                        receiver = call.func.value
+                        self.assertTrue(isinstance(receiver, ast.Name) and receiver.id == 'os' and call.func.attr == 'unlink'
+                                        and any(keyword.arg == 'dir_fd' for keyword in call.keywords),
+                                        'the private scratch remover unlinks below a descriptor: os.unlink(name, dir_fd=...)')
+                        exempted.append(function.name)
+                        continue
                     self.assertEqual(function.name, 'durable_unlink', 'native file absence must pass the durable publication barrier')
+        self.assertEqual(exempted, ['purge'], 'the exemption is used exactly where it is written: a stale one is removed')
 
     def test_durable_absence_replay_syncs_parent_even_when_already_absent(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,0 +1,30 @@
+---
+# ============================================================================
+#  group_vars/restic-maintainer.example.yml —— 共用 restic repository 的集中保留與修剪
+# ============================================================================
+#
+#  啟用:複製成『真實 inventory 旁邊』的 group_vars/restic-maintainer.yml
+#    cp group_vars/restic-maintainer.example.yml <inventory 目錄>/group_vars/restic-maintainer.yml
+#  (.example.yml 不會被自動載入;檔名要等於 group 名才生效。)
+#
+#  對應 spec:docs/verification/restic-maintenance.md(起因:kjelly/pilot#473)
+#
+#  這個 group 只需要**一台**主機,而且那台主機必須**同時**屬於 restic-backup group
+#  (維護腳本沿用 restic-backup 寫下的 /etc/pilot/restic-env,不另外存任何 secret)。
+#  兩台以上會被 apply 擋下(FATAL(restic_multiple_maintainers)):兩個 pruner 會互搶
+#  repository 的獨占鎖。
+#
+#  做什麼:每台 restic-backup member 的快照各用「該 member 自己的」restic_retention_*
+#  修剪(`restic forget --host <member> ...`),最後只跑一次 `restic prune`。restic-backup
+#  的 client 不再自己 forget/prune。沒有這一台,repository 不會被修剪、會持續成長。
+#
+#  apply 只安裝腳本與 timer,不會在套用當下執行維護。手動 dry run:
+#    RESTIC_MAINTENANCE_DRY_RUN=1 /usr/local/bin/pilot-restic-maintenance.sh
+# ============================================================================
+
+# 維護排程(systemd OnCalendar)。預設每日 05:00,避開 restic-backup 預設 02:00 起、最多
+# 延遲 1 小時的備份;仍重疊時 forget/prune 會依 restic_lock_retry 等待。
+# restic_maintenance_schedule: "*-*-* 05:00:00"
+
+# forget/prune 遇到其他主機活躍 lock 時的最長等待時間(與 restic-backup 共用同名變數)。
+# restic_lock_retry: "120s"

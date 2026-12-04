@@ -1,0 +1,3 @@
+diversion by thirdparty from: /usr/sbin/rsyslogd
+diversion by thirdparty to: /usr/sbin/rsyslogd.distrib
+rsyslog: /usr/sbin/rsyslogd
