@@ -14,18 +14,26 @@ import (
 	"testing"
 )
 
-// The recurrence guard of issue #456 (class masked-output-read-as-value; AGENTS.md section 5.10).
+// The recurrence guard of issues #456 and #455 (class masked-output-read-as-value; AGENTS.md
+// section 5.10).
 //
 // ansible-core 2.22 and later print a placeholder for every vault-decrypted value in what
-// `ansible-inventory --list` prints, in whole or in part, in keys as well as values. A command that
+// `ansible-inventory --list` DISPLAYS, in whole or in part, in keys as well as values. A command that
 // reads a value, a host name or a variable name out of such a listing and acts on it (a password it
-// sends, an address it connects to, a host it locks) acts on the placeholder. Issues #322, #397 and
-// #398 will read more values out of the run's listing, so the next reader is a matter of time. This
-// guard sees four things in the Go code of cmd/ and internal/ and refuses an unclassified one:
+// sends, an address it connects to, a host it locks) acts on the placeholder. What Ansible WRITES
+// with `--output` is not masked, so every start of `ansible-inventory` asks for it through the one
+// helper (ansible.InventoryArgs: `--output /dev/stdout`), and the refusals below (listingParseError,
+// listingStructureError, hostVarsOf, maskedVariableName) stay as the second line, for an Ansible
+// that masks that channel too. Issues #322, #397 and #398 will read more values out of the run's
+// listing, so the next reader is a matter of time. This guard sees four things in the Go code of cmd/
+// and internal/ and refuses an unclassified one:
 //
 //  1. every place that starts `ansible-inventory` (a string literal "ansible-inventory", and the
 //     evidence controller's containerized alias): it must be in ansibleInventoryStarts with a class
-//     and a reason, and a `checked` one must call the identifiers that make its reads safe;
+//     and a reason, a `checked` one must call the identifiers that make its reads safe, and EVERY
+//     start, classified or not, must pass the arguments of the command through
+//     ansible.InventoryArgs (listingProblems: a start that spells the arguments itself reads what
+//     Ansible displays, which 2.22 masks);
 //  2. every function of cmd/pilot/cmd that reads a host's variables straight off a listing (a
 //     `.HostVars` or `.Hostvars` field): it must be in rawHostVarsReaders with a class and a reason,
 //     and the functions that decide a credential, a connection or a lock target
@@ -42,10 +50,13 @@ import (
 // What it does not see: a reader that decodes the listing's JSON itself into another type and never
 // names `HostVars`; a tool started through a name built at run time; `ansible --list-hosts` (not
 // masked); `ansible-config`, `ansible-vault view` and `decrypt --output -` (not masked); and
-// whether a reader's own use of a value is right, which is the reader's test (the classified
-// separate-defect readers below are not changed by this fix and are tracked in #455). A new
-// consumer of a snapshot's HostVars through a helper that is not in the tables is caught only where
-// the helper reads the field.
+// whether a reader's own use of a value is right, which is the reader's test. A new consumer of a
+// snapshot's HostVars through a helper that is not in the tables is caught only where the helper
+// reads the field. A start whose arguments come from InventoryArgs but whose Stdout is a regular
+// file would truncate it (Ansible opens --output with "wb"); the helper's doc says so, nothing here
+// checks it. The counterpart for what Ansible DISPLAYS and is not an `ansible-inventory` listing (a
+// PLAY RECAP, the JSON and one-line callbacks, the markers a playbook prints) is
+// ansible_masked_output_guard_test.go.
 
 type listingClass string
 
@@ -54,9 +65,10 @@ const (
 	listingChecked listingClass = "checked"
 	// listingStructural: reads which hosts and groups exist or a value no decision rests on.
 	listingStructural listingClass = "structural"
-	// listingSeparate: reads a value Ansible 2.22 masks and acts on it; not changed by #456 and
-	// tracked as a separate defect (#455 to-do 3, the decision whether 2.22 is supported at all).
-	listingSeparate listingClass = "separate-defect"
+	// listingUnmasked: reads a value that Ansible 2.22 masks in what it displays, from a listing
+	// that came through ansible.InventoryArgs (the document Ansible writes with --output), which is
+	// not masked: the value is the real one (issue #455; before it these were separate defects).
+	listingUnmasked listingClass = "unmasked-channel"
 	// listingBuilder: builds the snapshot from the listing, or reads it for a decision as the one
 	// accessor.
 	listingBuilder listingClass = "builder"
@@ -80,12 +92,15 @@ var ansibleInventoryStarts = map[string]listingSite{
 	"cmd/pilot/cmd/identity_lock_effective.go::loadEffectiveTargetGroup": {class: listingChecked,
 		reason: "the extra-vars-only listing that decides which group the playbook runs on: it is read by the one parser (parseDeployInventorySnapshot: a document that does not parse names the masking, and a masked structure is refused), and a target_group value or a variable name that holds the placeholder is refused (targetGroupFromExtraVars, which asks maskedVariableName)",
 		calls:  []string{"parseDeployInventorySnapshot", "targetGroupFromExtraVars"}},
-	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingSeparate,
-		reason: "the deploy preflight reads contract input values and host variables from the listing under the run's -e and vault, and checks a masked value as if it were the input. It is more than display: completeDependencyBindingVars (deploy_dependency_plan.go, reached from deploy.go through this function) picks the dependency provider host's ansible_host out of the listing and passes it as `-e <binding input>=<address>` to the apply playbook, so a masked address goes into a playbook run, and it falls back to the inventory NAME when that host's hostvars key is masked, so a wrong address does too. NOT fixed here: Issue #456 scopes itself to the Go engine's password and the identity lock, and whether ansible-core 2.22 is supported at all is a person's decision (#455 to-do 3)"},
-	"cmd/pilot/cmd/network_check.go::resolveNetworkCheckInventory": {class: listingSeparate,
-		reason: "`pilot network-check` plans probes from the addresses and groups of a listing made without the run's -e; a masked address makes a probe fail, never a write (#455)"},
-	"internal/tools/per_host_verify.go::(*VerifySpecTool).runAnsibleInventoryHost": {class: listingSeparate,
-		reason: "verify reads a host's pilot_inputs strings from `--host` and runs probes with them; a masked input is a wrong probe value, not a credential sent anywhere (#455: verify's own parsing of masked output)"},
+	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingUnmasked,
+		reason: "the deploy preflight reads contract input values and host variables from the listing under the run's -e and vault. It is more than display: completeDependencyBindingVars (deploy_dependency_plan.go, reached from deploy.go through this function) picks the dependency provider host's ansible_host out of the listing and passes it as `-e <binding input>=<address>` to the apply playbook, so a masked address would go into a playbook run. The listing is the one Ansible writes (ansible.InventoryArgs), so the address is the real one under ansible-core 2.22 (issue #455)",
+		calls:  []string{"InventoryArgs"}},
+	"cmd/pilot/cmd/network_check.go::resolveNetworkCheckInventory": {class: listingUnmasked,
+		reason: "`pilot network-check` plans probes from the addresses and groups of a listing made without the run's -e; the listing is the one Ansible writes (ansible.InventoryArgs), so a probe connects to the real address under ansible-core 2.22 (issue #455)",
+		calls:  []string{"InventoryArgs"}},
+	"internal/tools/per_host_verify.go::(*VerifySpecTool).runAnsibleInventoryHost": {class: listingUnmasked,
+		reason: "verify reads a host's pilot_inputs strings from `--host` and runs probes with them; the document is the one Ansible writes (ansible.InventoryArgs), so a probe runs with the real input under ansible-core 2.22, and listAnsibleHostInputs refuses a document that holds the placeholder anyway (issue #455)",
+		calls:  []string{"InventoryArgs"}},
 	"internal/evidence/controller.go::(*Controller).PrepareInventory": {class: listingStructural,
 		reason: "runs in the pinned controller container (its own ansible-core) and reads which groups each host belongs to, for the evidence record; no value of the listing is used"},
 }
@@ -97,25 +112,25 @@ var rawHostVarsReaders = map[string]listingSite{
 		reason: "builds the snapshot; its parse failures name the masking (listingParseError) and a listing whose structure Ansible masked is refused (listingStructureError)", calls: []string{"listingParseError", "listingStructureError"}},
 	"cmd/pilot/cmd/ansible_masked_listing.go::(deployInventorySnapshot).hostVarsOf": {class: listingBuilder,
 		reason: "the accessor itself: the one place a snapshot's host entry is read for a decision, refusing a host whose entry Ansible masked"},
-	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingSeparate, reason: "see ansibleInventoryStarts (#455)"},
-	"cmd/pilot/cmd/deploy.go::parseGroupHostFromInventoryList": {class: listingSeparate,
-		reason: "the deploy wizard reads the ansible_host of a group's first host to offer as a default the operator confirms; a masked address is a bad default, not a write (#455)"},
-	"cmd/pilot/cmd/deploy.go::fqdnForGroupHost": {class: listingSeparate,
-		reason: "the deploy wizard reads freeipa_domain to offer a default the operator confirms (#455)"},
+	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingUnmasked, reason: "see ansibleInventoryStarts (issue #455)"},
+	"cmd/pilot/cmd/deploy.go::parseGroupHostFromInventoryList": {class: listingUnmasked,
+		reason: "the deploy wizard reads the ansible_host of a group's first host from the snapshot's listing (the one Ansible writes) to offer as a default the operator confirms (issue #455)"},
+	"cmd/pilot/cmd/deploy.go::fqdnForGroupHost": {class: listingUnmasked,
+		reason: "the deploy wizard reads freeipa_domain from the snapshot's listing (the one Ansible writes) to offer a default the operator confirms (issue #455)"},
 	"cmd/pilot/cmd/deploy_completeness.go::validateDeploymentCompletenessSnapshot": {class: listingStructural,
 		reason: "checks that the keys a role needs are present in the host's entry; a masked value is present"},
 	"cmd/pilot/cmd/deploy_completeness.go::ensureFreeIPARostersCurrentSnapshot": {class: listingStructural,
 		reason: "checks the roster schema of the hosts' roster files; the file path is read, not a credential"},
-	"cmd/pilot/cmd/deploy_roster_references.go::precheckRosterReferences": {class: listingSeparate,
-		reason: "the deploy preflight judges which roster references the run would render from the run's variables; under 2.22 it judges against masked values (#455 to-do 3)"},
-	"cmd/pilot/cmd/gateway_scope.go::resolveGatewayScopeHosts": {class: listingSeparate,
-		reason: "pilot gateway-scope maps inventory aliases to ipa_client_fqdn read from a listing made without the run's -e, and publishes the result as a FreeIPA hostgroup; a mapping whose hostvars key is masked is ignored, so an alias is judged by its own name (traced, not executed). Not fixed here, it is not the Go engine's password or the identity lock (#455)"},
+	"cmd/pilot/cmd/deploy_roster_references.go::precheckRosterReferences": {class: listingUnmasked,
+		reason: "the deploy preflight judges which roster references the run would render from the run's variables, read from the snapshot's listing (the one Ansible writes), so it judges against the real values under ansible-core 2.22 (issue #455)"},
+	"cmd/pilot/cmd/gateway_scope.go::resolveGatewayScopeHosts": {class: listingUnmasked,
+		reason: "pilot gateway-scope maps inventory aliases to ipa_client_fqdn read from the snapshot's listing (the one Ansible writes) and publishes the result as a FreeIPA hostgroup; the hostvars keys and values are the real ones under ansible-core 2.22 (issue #455)"},
 	"cmd/pilot/cmd/identity_lock_effective.go::loadEffectiveTargetGroup": {class: listingChecked,
 		reason: "reads the one host `localhost` of the extra-vars-only listing from the snapshot of the one parser; the target group goes through targetGroupFromExtraVars, which refuses a masked value and a masked variable name", calls: []string{"parseDeployInventorySnapshot", "targetGroupFromExtraVars"}},
-	"cmd/pilot/cmd/mcp_diagnose_evidence.go::collectDiagnoseIdentities": {class: listingSeparate,
-		reason: "the diagnose tools read ansible_become from a network-check listing to describe a run, not to act (#455)"},
-	"cmd/pilot/cmd/mcp_diagnose_tools.go::diagnoseLoginHandler": {class: listingSeparate,
-		reason: "the diagnose tools find the roster file path in a network-check listing to describe a run (#455)"},
+	"cmd/pilot/cmd/mcp_diagnose_evidence.go::collectDiagnoseIdentities": {class: listingUnmasked,
+		reason: "the diagnose tools read ansible_become from a network-check listing (the one Ansible writes) to describe a run, not to act (issue #455)"},
+	"cmd/pilot/cmd/mcp_diagnose_tools.go::diagnoseLoginHandler": {class: listingUnmasked,
+		reason: "the diagnose tools find the roster file path in a network-check listing (the one Ansible writes) to describe a run (issue #455)"},
 	"cmd/pilot/cmd/edit_actions_registry.go::validateHostVarsMap": {class: listingOther,
 		reason: "not a listing: HostVars here is the field of an edit-scenario step"},
 	"cmd/pilot/cmd/edit_automation_driver.go::(*automationDriver).resolveRoleChangeFollowUp": {class: listingOther,
@@ -132,24 +147,27 @@ var inventoryStructureReaders = map[string]listingSite{
 		reason: "the predicate itself: the one place the structure of a masked listing is asked for"},
 	"cmd/pilot/cmd/deploy.go::parseDeployInventorySnapshot": {class: listingChecked,
 		reason: "the one parser: it asks listingStructureError before it decodes `_meta`, so a masked structure is refused and not read as empty", calls: []string{"listingStructureError"}},
-	"cmd/pilot/cmd/deploy.go::parseGroupHostFromInventoryList": {class: listingSeparate,
-		reason: "the deploy wizard decodes `_meta` itself to offer the ansible_host of a group's first host as a default the operator confirms; with `_meta` masked the default is empty, not a write (#455)"},
-	"cmd/pilot/cmd/deploy.go::fqdnForGroupHost": {class: listingSeparate,
-		reason: "the deploy wizard decodes `_meta` itself to offer a freeipa_domain default the operator confirms (#455)"},
-	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingSeparate,
-		reason: "decodes `_meta` itself (the deploy preflight's variables); see ansibleInventoryStarts (#455)"},
-	"internal/networkcheck/inventory.go::ParseInventoryList": {class: listingSeparate,
-		reason: "`pilot network-check` decodes `_meta` itself and plans probes from it; a masked structure reads as no hosts or no addresses, a probe that fails, never a write (#455)"},
+	"cmd/pilot/cmd/deploy.go::parseGroupHostFromInventoryList": {class: listingUnmasked,
+		reason: "the deploy wizard decodes `_meta` itself, from the snapshot's listing (the one Ansible writes), to offer the ansible_host of a group's first host as a default the operator confirms (issue #455)"},
+	"cmd/pilot/cmd/deploy.go::fqdnForGroupHost": {class: listingUnmasked,
+		reason: "the deploy wizard decodes `_meta` itself, from the snapshot's listing (the one Ansible writes), to offer a freeipa_domain default the operator confirms (issue #455)"},
+	"cmd/pilot/cmd/deploy.go::resolveInventoryVariables": {class: listingUnmasked,
+		reason: "decodes `_meta` itself (the deploy preflight's variables) from the listing it started with ansible.InventoryArgs; see ansibleInventoryStarts (issue #455)"},
+	"internal/networkcheck/inventory.go::ParseInventoryList": {class: listingUnmasked,
+		reason: "`pilot network-check` decodes `_meta` itself and plans probes from it, from the listing resolveNetworkCheckInventory started with ansible.InventoryArgs: its hosts and addresses are the real ones under ansible-core 2.22 (issue #455)"},
 	"internal/evidence/controller.go::(*Controller).PrepareInventory": {class: listingStructural,
 		reason: "runs in the pinned controller container (its own ansible-core) and reads which groups each host belongs to for the evidence record; no value of the listing is used"},
 }
 
-// knownGroupNameGaps are the places that decide from a group NAME of a listing that may hold the
-// placeholder. A masked group name is not a refusal (listingStructureError): the groups are walked
-// whatever they are called. The one decision that rests on a name is not changed by #456.
+// knownGroupNameGaps are the places that decide from a group NAME of a listing. A masked group
+// name is not a refusal (listingStructureError): the groups are walked whatever they are called, so
+// the decision rests on the listing being the real one, which is what ansible.InventoryArgs gives
+// (issue #455). Were a later Ansible to mask that channel too, the one decision that rests on a name
+// would read a masked name as no group; the entry playbook's own stage gate (below) is what blocks
+// before any write then.
 var knownGroupNameGaps = map[string]listingSite{
-	"cmd/pilot/cmd/reconcile_golang.go::golangPreviewStage": {class: listingSeparate,
-		reason: "reads whether the host is in the groups `prod` and `staging` to check --stage; with a group name masked (a vault value that is a part of `prod`) the host is read as in no such group, so the check is looser than Ansible's. Not changed here: the entry playbook (freeipa-identity-auth-cache.yml, the pre_tasks stage gate) blocks with Ansible's own group_names before any write (#455 tracks it; a masked `hosts` or `children` key is already refused by listingStructureError)"},
+	"cmd/pilot/cmd/reconcile_golang.go::golangPreviewStage": {class: listingUnmasked,
+		reason: "reads whether the host is in the groups `prod` and `staging` to check --stage, from the snapshot's listing (the one Ansible writes), so the group names are the real ones under ansible-core 2.22 (issue #455). If a later Ansible masked that channel too, a group name that holds a vault value would read as no such group and the check would be looser than Ansible's; the entry playbook (freeipa-identity-auth-cache.yml, the pre_tasks stage gate) blocks with Ansible's own group_names before any write, and a masked `hosts` or `children` key is already refused by listingStructureError"},
 }
 
 // mustReadHostVarsThroughTheAccessor are the functions that decide a credential, a connection or a
@@ -174,6 +192,79 @@ type listingScan struct {
 	raw    map[string]bool            // functions of cmd/pilot/cmd with a .HostVars / .Hostvars field read
 	meta   map[string]bool            // functions and types that read the structure (_meta, hostvars) of a listing themselves
 	calls  map[string]map[string]bool // function -> identifiers it calls
+	// startLits counts the places in a function that name the tool it starts ("ansible-inventory",
+	// or the controller's "inventory" alias), and startGood those whose arguments are the result of
+	// ansible.InventoryArgs (the call itself, or a variable that only that call or an append to it
+	// ever assigned). A function with fewer good ones than names starts ansible-inventory with
+	// arguments of its own, and reads the listing Ansible displays (issue #455).
+	startLits map[string]int
+	startGood map[string]int
+}
+
+// inventoryArgsCall reports whether e is a call of InventoryArgs, qualified (ansible.InventoryArgs)
+// or not.
+func inventoryArgsCall(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	switch f := call.Fun.(type) {
+	case *ast.Ident:
+		return f.Name == "InventoryArgs"
+	case *ast.SelectorExpr:
+		return f.Sel.Name == "InventoryArgs"
+	}
+	return false
+}
+
+// inventoryArgsVars are the variables of a function body that hold the result of InventoryArgs and
+// nothing else: assigned from the call (`args := ansible.InventoryArgs(...)`) and, besides that,
+// only appended to (`args = append(args, ...)`). Any other assignment to the name takes it out.
+func inventoryArgsVars(body *ast.BlockStmt) map[string]bool {
+	good, poisoned := map[string]bool{}, map[string]bool{}
+	note := func(name string, rhs ast.Expr) {
+		if inventoryArgsCall(rhs) {
+			good[name] = true
+			return
+		}
+		if call, ok := rhs.(*ast.CallExpr); ok {
+			if f, ok := call.Fun.(*ast.Ident); ok && f.Name == "append" && len(call.Args) > 0 {
+				if first, ok := call.Args[0].(*ast.Ident); ok && first.Name == name {
+					return
+				}
+			}
+		}
+		poisoned[name] = true
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			if len(x.Lhs) == len(x.Rhs) {
+				for i, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						note(id.Name, x.Rhs[i])
+					}
+				}
+			} else {
+				for _, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						poisoned[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range x.Names {
+				if i < len(x.Values) {
+					note(name.Name, x.Values[i])
+				}
+			}
+		}
+		return true
+	})
+	for name := range poisoned {
+		delete(good, name)
+	}
+	return good
 }
 
 // funcKey names a declaration the way the tables do: path::name, with a method as (*T).name or
@@ -225,7 +316,7 @@ func readsListingStructure(lit *ast.BasicLit) bool {
 // what each function calls.
 func scanListingReaders(t *testing.T, sources map[string]string) listingScan {
 	t.Helper()
-	scan := listingScan{starts: map[string]bool{}, raw: map[string]bool{}, meta: map[string]bool{}, calls: map[string]map[string]bool{}}
+	scan := listingScan{starts: map[string]bool{}, raw: map[string]bool{}, meta: map[string]bool{}, calls: map[string]map[string]bool{}, startLits: map[string]int{}, startGood: map[string]int{}}
 	fset := token.NewFileSet()
 	for path, src := range sources {
 		file, err := parser.ParseFile(fset, path, src, 0)
@@ -254,12 +345,27 @@ func scanListingReaders(t *testing.T, sources map[string]string) listingScan {
 			}
 			key := funcKey(path, fn)
 			scan.calls[key] = map[string]bool{}
+			helperVars := inventoryArgsVars(fn.Body)
+			// goodArgs reports whether the argument after position i of call is the result of InventoryArgs.
+			goodArgs := func(call *ast.CallExpr, i int) bool {
+				if i+1 >= len(call.Args) {
+					return false
+				}
+				switch a := call.Args[i+1].(type) {
+				case *ast.CallExpr:
+					return inventoryArgsCall(a)
+				case *ast.Ident:
+					return helperVars[a.Name]
+				}
+				return false
+			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.BasicLit:
 					if x.Kind == token.STRING {
 						if value, err := strconv.Unquote(x.Value); err == nil && value == "ansible-inventory" {
 							scan.starts[key] = true
+							scan.startLits[key]++
 						}
 					}
 					if readsListingStructure(x) {
@@ -282,6 +388,13 @@ func scanListingReaders(t *testing.T, sources map[string]string) listingScan {
 						scan.raw[key] = true
 					}
 				case *ast.CallExpr:
+					for i, arg := range x.Args {
+						if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if value, err := strconv.Unquote(lit.Value); err == nil && value == "ansible-inventory" && goodArgs(x, i) {
+								scan.startGood[key]++
+							}
+						}
+					}
 					switch f := x.Fun.(type) {
 					case *ast.Ident:
 						scan.calls[key][f.Name] = true
@@ -292,6 +405,10 @@ func scanListingReaders(t *testing.T, sources map[string]string) listingScan {
 						if f.Sel.Name == "execute" && strings.HasPrefix(path, "internal/evidence/") && len(x.Args) > 0 {
 							if lit, ok := x.Args[0].(*ast.BasicLit); ok && lit.Value == `"inventory"` {
 								scan.starts[key] = true
+								scan.startLits[key]++
+								if goodArgs(x, 0) {
+									scan.startGood[key]++
+								}
 							}
 						}
 					}
@@ -309,7 +426,7 @@ func listingProblems(scan listingScan, starts, raw, structure map[string]listing
 	check := func(what string, found map[string]bool, table map[string]listingSite) {
 		for key := range found {
 			if _, ok := table[key]; !ok {
-				problems = append(problems, fmt.Sprintf("%s %s is not classified: add it to the table with a class and a reason (#455 if it is a separate defect), or read the listing through the masking checks", what, key))
+				problems = append(problems, fmt.Sprintf("%s %s is not classified: add it to the table with a class and a reason, start ansible-inventory through ansible.InventoryArgs and read the listing through the masking checks", what, key))
 			}
 		}
 		for key, site := range table {
@@ -319,8 +436,8 @@ func listingProblems(scan listingScan, starts, raw, structure map[string]listing
 			if strings.TrimSpace(site.reason) == "" || site.class == "" {
 				problems = append(problems, fmt.Sprintf("the table entry %s has no class or no reason", key))
 			}
-			if site.class == listingSeparate && !strings.Contains(site.reason, "#455") {
-				problems = append(problems, fmt.Sprintf("the separate-defect entry %s does not name #455", key))
+			if site.class == listingUnmasked && !strings.Contains(site.reason, "#455") {
+				problems = append(problems, fmt.Sprintf("the unmasked-channel entry %s does not name issue #455, which says why the listing it reads is the real one", key))
 			}
 			for _, call := range site.calls {
 				if !scan.calls[key][call] {
@@ -330,6 +447,11 @@ func listingProblems(scan listingScan, starts, raw, structure map[string]listing
 		}
 	}
 	check("the ansible-inventory start in", scan.starts, starts)
+	for key := range scan.starts {
+		if scan.startGood[key] < scan.startLits[key] {
+			problems = append(problems, fmt.Sprintf("%s starts ansible-inventory with arguments of its own: pass them through ansible.InventoryArgs, which has Ansible write the listing (--output) instead of displaying it, because ansible-core 2.22 masks what it displays and a reader of that listing acts on the placeholder (issue #455)", key))
+		}
+	}
 	check("the raw read of a listing's HostVars in", scan.raw, raw)
 	check("the read of a listing's structure (_meta, hostvars) in", scan.meta, structure)
 	for key, why := range accessor {
@@ -418,8 +540,8 @@ func TestRegression_ListingReadersAreClassifiedAgainstMasking(t *testing.T) {
 		if _, ok := scan.calls[key]; !ok {
 			t.Errorf("the group-name entry %s is stale: the function is gone", key)
 		}
-		if site.class != listingSeparate || !strings.Contains(site.reason, "#455") {
-			t.Errorf("the group-name entry %s must be a separate defect that names #455", key)
+		if site.class != listingUnmasked || !strings.Contains(site.reason, "#455") {
+			t.Errorf("the group-name entry %s must be an unmasked-channel reader that names #455", key)
 		}
 	}
 }
@@ -431,7 +553,7 @@ func TestRegression_ListingReaderGuardFiresOnWhatItMustCatch(t *testing.T) {
 	none := map[string]listingSite{}
 	good := map[string]string{
 		"cmd/pilot/cmd/a.go": `package cmd
-func known() { deployAnsibleCommand(ctx, "ansible-inventory", "-i", inv, "--list") }
+func known() { deployAnsibleCommand(ctx, "ansible-inventory", ansible.InventoryArgs("-i", inv, "--list")...) }
 `,
 	}
 	problems := func(sources map[string]string, starts, raw map[string]listingSite, accessor map[string]string) []string {
@@ -478,12 +600,12 @@ func (c *Controller) listInventory() { c.execute("inventory", args, &out, &errOu
 			t.Fatalf("problems = %v", ps)
 		}
 	})
-	t.Run("an entry with no reason, and a separate defect that does not name the follow-up", func(t *testing.T) {
+	t.Run("an entry with no reason, and an unmasked-channel reader that does not name the issue", func(t *testing.T) {
 		src := map[string]string{"cmd/pilot/cmd/a.go": good["cmd/pilot/cmd/a.go"]}
 		if ps := problems(src, map[string]listingSite{"cmd/pilot/cmd/a.go::known": {class: listingStructural}}, none, nil); !has(ps, "has no class or no reason") {
 			t.Fatalf("problems = %v", ps)
 		}
-		if ps := problems(src, map[string]listingSite{"cmd/pilot/cmd/a.go::known": {class: listingSeparate, reason: "reads a value"}}, none, nil); !has(ps, "does not name #455") {
+		if ps := problems(src, map[string]listingSite{"cmd/pilot/cmd/a.go::known": {class: listingUnmasked, reason: "reads a value"}}, none, nil); !has(ps, "does not name issue #455") {
 			t.Fatalf("problems = %v", ps)
 		}
 	})
@@ -491,6 +613,68 @@ func (c *Controller) listInventory() { c.execute("inventory", args, &out, &errOu
 		checked := map[string]listingSite{"cmd/pilot/cmd/a.go::known": {class: listingChecked, reason: "r", calls: []string{"listingParseError"}}}
 		if ps := problems(good, checked, none, nil); !has(ps, "does not call listingParseError") {
 			t.Fatalf("problems = %v", ps)
+		}
+	})
+	// Issue #455: every start passes its arguments through ansible.InventoryArgs (`--output
+	// /dev/stdout`). The classified, otherwise clean starts below differ from the good one in that
+	// alone, so what fires is the helper requirement and nothing else.
+	t.Run("a classified start that execs ansible-inventory --list directly", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"deployAnsibleCommand":     `deployAnsibleCommand(ctx, "ansible-inventory", "-i", inv, "--list")`,
+			"exec.CommandContext":      `exec.CommandContext(ctx, "ansible-inventory", "-i", inv, "--list", "-e", "@vault")`,
+			"exec.Command":             `exec.Command("ansible-inventory", "--host", host)`,
+			"arguments from a slice":   `deployAnsibleCommand(ctx, "ansible-inventory", args...)`,
+			"the helper's own spelled": `deployAnsibleCommand(ctx, "ansible-inventory", append(args, "--output", "/dev/stdout")...)`,
+		} {
+			src := map[string]string{"cmd/pilot/cmd/a.go": "package cmd\nfunc known() { " + body + " }\n"}
+			if ps := problems(src, starts, none, nil); !has(ps, "cmd/pilot/cmd/a.go::known starts ansible-inventory with arguments of its own") {
+				t.Errorf("%s: problems = %v", name, ps)
+			}
+		}
+	})
+	t.Run("the helper is called for something else, or its result is replaced", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"another command is the start": `_ = ansible.InventoryArgs("-i", inv)
+	deployAnsibleCommand(ctx, "ansible-inventory", "-i", inv, "--list")`,
+			"the variable is reassigned": `args := ansible.InventoryArgs("-i", inv, "--list")
+	args = []string{"-i", inv, "--list"}
+	deployAnsibleCommand(ctx, "ansible-inventory", args...)`,
+			"a second start next to a good one": `deployAnsibleCommand(ctx, "ansible-inventory", ansible.InventoryArgs("-i", inv, "--list")...)
+	deployAnsibleCommand(ctx, "ansible-inventory", "-i", inv, "--host", "h")`,
+			"another variable": `args := ansible.InventoryArgs("-i", inv, "--list")
+	other := []string{"-i", inv}
+	deployAnsibleCommand(ctx, "ansible-inventory", other...)
+	_ = args`,
+		} {
+			src := map[string]string{"cmd/pilot/cmd/a.go": "package cmd\nfunc known() {\n\t" + body + "\n}\n"}
+			if ps := problems(src, starts, none, nil); !has(ps, "cmd/pilot/cmd/a.go::known starts ansible-inventory with arguments of its own") {
+				t.Errorf("%s: problems = %v", name, ps)
+			}
+		}
+	})
+	t.Run("the evidence controller's start without the helper", func(t *testing.T) {
+		evidence := map[string]listingSite{"internal/evidence/c.go::(*Controller).list": {class: listingStructural, reason: "r"}}
+		src := map[string]string{"internal/evidence/c.go": "package evidence\nfunc (c *Controller) list() { c.execute(\"inventory\", []string{\"-i\", c.inventory, \"--list\"}, &out, &errOut) }\n"}
+		if ps := problems(src, evidence, none, nil); !has(ps, "internal/evidence/c.go::(*Controller).list starts ansible-inventory with arguments of its own") {
+			t.Fatalf("problems = %v", ps)
+		}
+		fixed := map[string]string{"internal/evidence/c.go": "package evidence\nfunc (c *Controller) list() { c.execute(\"inventory\", ansible.InventoryArgs(\"-i\", c.inventory, \"--list\"), &out, &errOut) }\n"}
+		if ps := problems(fixed, evidence, none, nil); len(ps) != 0 {
+			t.Fatalf("the controller start through the helper is reported: %v", ps)
+		}
+	})
+	t.Run("a start through the helper is clean in each way the repository writes it", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"spread":                `deployAnsibleCommand(ctx, "ansible-inventory", ansible.InventoryArgs(args...)...)`,
+			"spread of an append":   `deployAnsibleCommand(ctx, "ansible-inventory", ansible.InventoryArgs(append([]string{"-i", inv, "--list"}, extra...)...)...)`,
+			"a variable":            "args := ansible.InventoryArgs(\"-i\", inv, \"--list\")\n\tdeployAnsibleCommand(ctx, \"ansible-inventory\", args...)",
+			"a variable and append": "args := ansible.InventoryArgs(\"-i\", inv, \"--list\")\n\targs = append(args, \"-e\", \"@vault\")\n\texec.CommandContext(ctx, \"ansible-inventory\", args...)",
+			"unqualified":           `deployAnsibleCommand(ctx, "ansible-inventory", InventoryArgs(args...)...)`,
+		} {
+			src := map[string]string{"cmd/pilot/cmd/a.go": "package cmd\nfunc known() {\n\t" + body + "\n}\n"}
+			if ps := problems(src, starts, none, nil); len(ps) != 0 {
+				t.Errorf("%s: problems = %v", name, ps)
+			}
 		}
 	})
 	t.Run("a new raw read of a host's variables", func(t *testing.T) {

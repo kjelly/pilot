@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // HostRecap is one host's line of an ansible PLAY RECAP.
@@ -25,10 +27,17 @@ var recapLineRe = regexp.MustCompile(
 // present at all. Scoping to the recap avoids task or debug lines that merely
 // print the substring "changed=1". When the output holds several recaps (one
 // ansible-playbook run after another), the later line for a host wins.
-func ParseRecap(output string) (map[string]HostRecap, bool) {
+//
+// A recap that holds ansible.MaskPlaceholder is an error (ansible.ErrMaskedRecap), never counts
+// (issue #455): ansible-core 2.22 masks a vault value in a host name and in a count, so the
+// host would be recorded as `h<placeholder>`, and a line whose count is masked ends the block, so
+// the hosts after it would be missing from the record. The record's per-host numbers are what a
+// reviewer compares with the run, and a partial or renamed table is not the run's.
+func ParseRecap(output string) (map[string]HostRecap, bool, error) {
 	hosts := map[string]HostRecap{}
 	found := false
 	inRecap := false
+	masked := false
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimRight(raw, "\r")
 		if strings.HasPrefix(line, "PLAY RECAP") {
@@ -37,6 +46,9 @@ func ParseRecap(output string) (map[string]HostRecap, bool) {
 		}
 		if !inRecap {
 			continue
+		}
+		if ansible.Masked(line) {
+			masked = true
 		}
 		m := recapLineRe.FindStringSubmatch(strings.TrimSpace(line))
 		if m == nil {
@@ -53,7 +65,10 @@ func ParseRecap(output string) (map[string]HostRecap, bool) {
 		hosts[m[1]] = HostRecap{Ok: atoi(m[2]), Changed: atoi(m[3]), Unreachable: atoi(m[4]), Failed: atoi(m[5]),
 			Skipped: atoi(m[6]), Rescued: atoi(m[7]), Ignored: atoi(m[8])}
 	}
-	return hosts, found
+	if masked {
+		return nil, found, ansible.ErrMaskedRecap
+	}
+	return hosts, found, nil
 }
 
 // TotalChanged sums the changed count over every host of a recap.

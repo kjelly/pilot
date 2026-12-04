@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // ReapplyResult taxonomy (design doc §11). "Do not claim rollback unless
@@ -34,6 +36,11 @@ type ReapplyExecuteResult struct {
 	Changed  int // PLAY RECAP changed= count for the target host, -1 if unparseable
 	Stdout   string
 	Error    string
+	// ChangedNote says why Changed is -1 when the recap was there and could not be counted: it
+	// holds ansible.MaskPlaceholder (ansible.ErrMaskedRecap, issue #455). The run itself is not
+	// in doubt, its exit status is the only thing of it that is not displayed output, so Result
+	// still says what the exit status says; only the count is withheld, and this says why.
+	ChangedNote string
 }
 
 // reapplyRecapChangedRe matches one ansible PLAY RECAP host line and
@@ -46,23 +53,32 @@ var reapplyRecapChangedRe = regexp.MustCompile(`(?m)^(\S+)\s*:\s+ok=\d+\s+change
 // parseRecapChanged returns the changed= count for host from stdout's
 // PLAY RECAP block, or -1 if no matching line was found (ambiguous —
 // the caller must not assume 0 in that case).
-func parseRecapChanged(stdout, host string) int {
+//
+// A recap that holds ansible.MaskPlaceholder is an error (ansible.ErrMaskedRecap), never a count
+// (issue #455): ansible-core 2.22 prints the placeholder in place of a vault value in the host
+// name and in the numbers, so the host's own line is the one that does not parse, and a number
+// that begins with a masked digit string reads as another number. -1 with the error is "the count
+// is not known", which is what the caller must not turn into 0.
+func parseRecapChanged(stdout, host string) (int, error) {
 	idx := strings.Index(stdout, "PLAY RECAP")
 	if idx < 0 {
-		return -1
+		return -1, nil
 	}
 	recap := stdout[idx:]
+	if ansible.Masked(recap) {
+		return -1, ansible.ErrMaskedRecap
+	}
 	for _, m := range reapplyRecapChangedRe.FindAllStringSubmatch(recap, -1) {
 		if m[1] != host {
 			continue
 		}
 		n, err := strconv.Atoi(m[2])
 		if err != nil {
-			return -1
+			return -1, nil
 		}
-		return n
+		return n, nil
 	}
-	return -1
+	return -1, nil
 }
 
 // ReapplyExecute runs plan's canonical apply playbook scoped to EXACTLY
@@ -79,10 +95,14 @@ func ReapplyExecute(ctx context.Context, run PreviewRunner, inventory string, pl
 	if err != nil {
 		return ReapplyExecuteResult{Result: ReapplyApplyFailedPartial, ExitCode: exitCode, Changed: -1, Stdout: stdout, Error: err.Error()}
 	}
-	changed := parseRecapChanged(stdout, plan.Host)
+	changed, countErr := parseRecapChanged(stdout, plan.Host)
+	note := ""
+	if countErr != nil {
+		note = countErr.Error()
+	}
 	if exitCode != 0 {
 		return ReapplyExecuteResult{Result: ReapplyApplyFailedPartial, ExitCode: exitCode, Changed: changed, Stdout: stdout,
-			Error: "canonical apply exited non-zero"}
+			Error: "canonical apply exited non-zero", ChangedNote: note}
 	}
-	return ReapplyExecuteResult{Result: "", ExitCode: exitCode, Changed: changed, Stdout: stdout}
+	return ReapplyExecuteResult{Result: "", ExitCode: exitCode, Changed: changed, Stdout: stdout, ChangedNote: note}
 }

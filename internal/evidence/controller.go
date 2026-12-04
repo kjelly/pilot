@@ -17,6 +17,8 @@ import (
 	"sync"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 const ControllerSchema = "pilot-controller/v3"
@@ -383,7 +385,7 @@ func (c *Controller) PrepareInventory(path string) error {
 	stagedInputs[c.inventory] = true
 	c.proof.InventorySHA256 = digestBytes(raw)
 	var out, errOut bytes.Buffer
-	if err := c.execute("inventory", []string{"-i", c.inventory, "--list"}, &out, &errOut); err != nil {
+	if err := c.execute("inventory", ansible.InventoryArgs("-i", c.inventory, "--list"), &out, &errOut); err != nil {
 		return fmt.Errorf("native inventory inspection failed: %w", err)
 	}
 	var native map[string]json.RawMessage

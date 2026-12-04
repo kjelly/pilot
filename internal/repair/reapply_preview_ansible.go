@@ -8,11 +8,15 @@ import (
 	"github.com/kjelly/pilot/internal/ansible"
 )
 
-// hasRecapLine reports whether stdout contains a PLAY RECAP block — a
+// hasRecapLine reports whether stdout contains a PLAY RECAP banner — a
 // nonzero exit WITH a recap usually means "some hosts failed" (still a
 // real preview for the others), while a nonzero exit with NO recap at
 // all usually means the run never got that far (syntax error, bad
 // connection) and produced no usable diff at all.
+//
+// It reads the banner, not a host or a count, so the placeholder cannot change its answer (a vault
+// value would have to be the words "PLAY RECAP"); it is classified in
+// TestRegression_DisplayedOutputReadersAreClassifiedAgainstMasking.
 func hasRecapLine(stdout string) bool {
 	return strings.Contains(stdout, "PLAY RECAP")
 }
@@ -38,20 +42,30 @@ var previewSkippedRe = regexp.MustCompile(`skipped=(\d+)`)
 // changes — the same "do not silently treat check-mode failure as skip
 // preview" principle (design doc §9) extended to a within-run skip, not
 // just a hard failure.
-func previewSkippedCount(stdout string) int {
+//
+// A recap that holds ansible.MaskPlaceholder is an error (ansible.ErrMaskedRecap), never "no task
+// was skipped" (issue #455): ansible-core 2.22 masks a vault value wherever it is printed, so a
+// skipped= count that equals one comes out as skipped=<placeholder>, which does not match
+// `skipped=(\d+)` and was read as -1, "none found", and the preview of a run that skipped its
+// config tasks was trusted as a preview with no changes. runPreview turns the error into an
+// unsupported preview with the reason.
+func previewSkippedCount(stdout string) (int, error) {
 	idx := strings.Index(stdout, "PLAY RECAP")
 	if idx < 0 {
-		return -1
+		return -1, nil
+	}
+	if ansible.Masked(stdout[idx:]) {
+		return -1, ansible.ErrMaskedRecap
 	}
 	m := previewSkippedRe.FindStringSubmatch(stdout[idx:])
 	if m == nil {
-		return -1
+		return -1, nil
 	}
 	n, err := strconv.Atoi(m[1])
 	if err != nil {
-		return -1
+		return -1, nil
 	}
-	return n
+	return n, nil
 }
 
 type diffText struct {
@@ -64,6 +78,14 @@ type diffText struct {
 // design doc §9's "sanitized preview" requirement, reused rather than
 // reimplemented) into the plain text+count shape BuildReapplyPlan hashes
 // and displays.
+//
+// The diff is text for the approver, not a value pilot decides with: ansible-core 2.22 prints the
+// placeholder in place of a vault value in a diff body, which is the intended display of a secret,
+// and the count (EstimatedChanged) is the number of diff blocks. What a mask can do to a diff that
+// is not visible in the output is not detectable here: a vault value that is a word of the diff's
+// own markers ("before") makes 2.22.1 print the task with no diff at all, and then there is no
+// placeholder to find. The preview is an approval aid and the apply that follows is checked by the
+// component's verification spec, so this is recorded as a limit, not refused.
 func renderDiffSummary(stdout string) diffText {
 	s := ansible.ParseDiff(stdout)
 	return diffText{text: s.RenderMarkdown(), changed: s.FilesChanged}

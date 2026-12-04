@@ -179,7 +179,7 @@ func runNetworkCheck(cmd *cobra.Command, _ []string) error {
 // the planner needs: groups with children expanded, plus every host's
 // fully rendered vars.
 func resolveNetworkCheckInventory(ctx context.Context, inventory string) (networkcheck.ResolvedInventory, error) {
-	command := deployAnsibleCommand(ctx, "ansible-inventory", "-i", inventory, "--list")
+	command := deployAnsibleCommand(ctx, "ansible-inventory", ansible.InventoryArgs("-i", inventory, "--list")...)
 	var stdout, stderr strings.Builder
 	command.Stdout = &stdout
 	command.Stderr = &stderr

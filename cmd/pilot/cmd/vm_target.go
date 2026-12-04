@@ -1897,25 +1897,40 @@ func vmTargetVerificationLimit(specPath, targetName string) (string, error) {
 // its changed count, e.g. "host : ok=5 changed=0 unreachable=0 ...".
 var recapChangedRe = regexp.MustCompile(`:\s+ok=\d+\s+changed=(\d+)`)
 
+// errNoPlayRecap is what idempotencyChangedCount says when the output holds no readable PLAY RECAP:
+// the idempotency check is then inconclusive, and an inconclusive check is a failed one.
+var errNoPlayRecap = errors.New("no PLAY RECAP found in ansible output (unable to confirm changed=0)")
+
 // idempotencyChangedCount reads ONLY ansible's PLAY RECAP block and returns
-// the total number of changed tasks across all hosts, plus whether a recap
-// was present at all. Scoping to the recap (rather than grepping the whole
-// output for "changed=N") avoids false idempotency failures from a debug or
-// task line that merely prints the substring "changed=1". Returns ok=false
-// when no PLAY RECAP is found, which the caller treats as an inconclusive
-// (and therefore failed) idempotency check.
-func idempotencyChangedCount(output string) (total int, ok bool) {
+// the total number of changed tasks across all hosts. Scoping to the recap
+// (rather than grepping the whole output for "changed=N") avoids false
+// idempotency failures from a debug or task line that merely prints the
+// substring "changed=1". It returns an error, never a count, when the recap
+// cannot be read as a whole: no PLAY RECAP (errNoPlayRecap, which the caller
+// treats as an inconclusive and therefore failed idempotency check), or one
+// that holds the placeholder ansible-core 2.22 prints for a vault-decrypted
+// value (ansible.ErrMaskedRecap): a host line whose changed= is masked does
+// not match recapChangedRe and is skipped, so the lines that do parse would
+// add up to 0 where the run changed something, a false "changed=0" (issue
+// #455). The count is only the run's when every line of the recap is real.
+func idempotencyChangedCount(output string) (total int, err error) {
 	idx := strings.Index(output, "PLAY RECAP")
 	if idx < 0 {
-		return 0, false
+		return 0, errNoPlayRecap
+	}
+	if ansible.RecapMasked(output) {
+		return 0, ansible.ErrMaskedRecap
 	}
 	matches := recapChangedRe.FindAllStringSubmatch(output[idx:], -1)
+	if len(matches) == 0 {
+		return 0, errNoPlayRecap
+	}
 	for _, m := range matches {
-		n, err := strconv.Atoi(m[1])
-		if err != nil {
-			continue
+		n, convErr := strconv.Atoi(m[1])
+		if convErr != nil {
+			return 0, fmt.Errorf("PLAY RECAP changed count %q is not a number: %w", m[1], convErr)
 		}
 		total += n
 	}
-	return total, len(matches) > 0
+	return total, nil
 }

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 type callbackProbeStatus string
@@ -56,6 +58,10 @@ type callbackHostPayload struct {
 func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackProbeResult, error) {
 	var doc callbackDocument
 	if err := json.Unmarshal(raw, &doc); err != nil {
+		if ansible.Masked(string(raw)) {
+			// A masked number is printed unquoted, which is not JSON (issue #455).
+			return nil, fmt.Errorf("decode ansible callback JSON: %w: %s", err, maskedProbeCause)
+		}
 		return nil, fmt.Errorf("decode ansible callback JSON: %w", err)
 	}
 
@@ -93,6 +99,10 @@ func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackP
 	}
 	if len(unexpected) > 0 {
 		sort.Strings(unexpected)
+		if ansible.Masked(strings.Join(unexpected, ",")) {
+			// A host name that holds a vault value is masked in the document (issue #455).
+			return nil, fmt.Errorf("callback returned unexpected hosts: %s: %s", strings.Join(unexpected, ", "), maskedProbeCause)
+		}
 		return nil, fmt.Errorf("callback returned unexpected hosts: %s", strings.Join(unexpected, ", "))
 	}
 
@@ -106,6 +116,14 @@ func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackP
 				Status:   callbackStatusMissing,
 				Message:  "host absent from complete callback document",
 			})
+			continue
+		}
+
+		// What a row is judged by is the host's stdout, stderr and message (issue #455): a
+		// placeholder in any of them is output that is not the host's, and nothing is read from it.
+		// The document's own timestamps and ids are masked too, and are not read.
+		if ansible.Masked(payload.Stdout) || ansible.Masked(payload.Stderr) || ansible.Masked(payload.ModuleStderr) || ansible.Masked(payload.Message) {
+			results = append(results, callbackProbeResult{Host: host, ExitCode: -1, Status: callbackStatusRunnerError, Message: maskedProbeCause})
 			continue
 		}
 

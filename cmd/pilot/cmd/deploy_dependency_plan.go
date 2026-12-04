@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/delivery"
 )
@@ -105,12 +106,25 @@ func checkAppliedHosts(output string, hosts []string, requireEvery bool) error {
 		}
 	}
 	if len(missing) == len(hosts) {
-		return fmt.Errorf("playbook 沒有比對到任何預定主機（PLAY RECAP 沒有 %s），沒有套用任何變更", strings.Join(hosts, ", "))
+		return fmt.Errorf("playbook 沒有比對到任何預定主機（PLAY RECAP 沒有 %s），沒有套用任何變更%s", strings.Join(hosts, ", "), maskedRecapNote(output))
 	}
 	if requireEvery && len(missing) > 0 {
-		return fmt.Errorf("playbook 沒有套用到預定主機 %s（PLAY RECAP 沒有這些主機）", strings.Join(missing, ", "))
+		return fmt.Errorf("playbook 沒有套用到預定主機 %s（PLAY RECAP 沒有這些主機）%s", strings.Join(missing, ", "), maskedRecapNote(output))
 	}
 	return nil
+}
+
+// maskedRecapNote is what a "the recap does not name this host" refusal adds when the recap holds
+// ansible.MaskPlaceholder (issue #455): ansible-core 2.22 masks a vault value in a host name and in
+// the counts, so a host can be missing from the recap because its line was masked and not because
+// the run did not reach it. The refusal stands (a masked name is never a host that was applied: it
+// does not equal any host of the inventory, and a line whose counts are masked does not parse); the
+// note says why it may be wrong and what to do. Empty when the recap is not masked.
+func maskedRecapNote(output string) string {
+	if !ansible.RecapMasked(output) {
+		return ""
+	}
+	return "；" + ansible.ErrMaskedRecap.Error()
 }
 
 // deploymentAppliedHosts lists the hosts a deployment run changes: the

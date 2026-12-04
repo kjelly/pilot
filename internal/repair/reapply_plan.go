@@ -400,7 +400,13 @@ func runPreview(ctx context.Context, preview PreviewRunner, playbookPath, invent
 	// a real drift-injection test against alertmanager's own canonical
 	// apply playbook (2026-09-01) — see previewSkippedCount's own doc
 	// comment for the full story.
-	if skipped := previewSkippedCount(stdout); skipped > 0 {
+	skipped, err := previewSkippedCount(stdout)
+	if err != nil {
+		// The recap is masked (issue #455): neither "nothing was skipped" nor a skipped count can be
+		// read from it, so the preview is not trusted, and says why.
+		return ReapplyPreview{Supported: false, UnsupportedReason: "check-mode run: " + err.Error(), Ref: computeReapplyHash("masked-recap")}, nil
+	}
+	if skipped > 0 {
 		return ReapplyPreview{Supported: false,
 			UnsupportedReason: fmt.Sprintf("%d task(s) were skipped during the check-mode run (commonly a `when: not ansible_check_mode` guard) — the preview cannot be trusted to reflect real changes", skipped),
 			Ref:               computeReapplyHash(fmt.Sprintf("skipped:%d:%s", skipped, stdout))}, nil

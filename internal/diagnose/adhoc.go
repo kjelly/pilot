@@ -3,6 +3,8 @@ package diagnose
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // AdHocResult separates a requested command's observations from Ansible's
@@ -88,6 +90,10 @@ type adHocCallbackDoc struct {
 func DecodeAdHocResult(rawJSON, host string) (AdHocResult, error) {
 	var doc adHocCallbackDoc
 	if err := json.Unmarshal([]byte(rawJSON), &doc); err != nil {
+		if ansible.Masked(rawJSON) {
+			// A masked number is printed unquoted, which is not JSON (issue #455).
+			return AdHocResult{}, fmt.Errorf("parse ansible callback output for %s: %w: the document holds %s: %s; %s", host, err, ansible.MaskPlaceholder, ansible.MaskedDisplayCause, ansible.MaskedRemedy)
+		}
 		return AdHocResult{}, fmt.Errorf("parse ansible callback output for %s: %w", host, err)
 	}
 	for _, play := range doc.Plays {
@@ -95,6 +101,16 @@ func DecodeAdHocResult(rawJSON, host string) (AdHocResult, error) {
 			result, ok := task.Hosts[host]
 			if !ok {
 				continue
+			}
+			// What a diagnosis reads is the step's own output (issue #455): ansible-core 2.22
+			// prints ansible.MaskPlaceholder in place of a vault-decrypted value (and of every
+			// string or number of a vault-encrypted vars file) in what it displays, a step's
+			// stdout included, so a masked "active" or "0" is not what the host printed. It is
+			// a step that could not be decoded (RunErr), not an observation.
+			if ansible.Masked(result.Stdout) || ansible.Masked(result.Stderr) || ansible.Masked(result.Msg) ||
+				ansible.Masked(result.ModuleStdout.Value) || ansible.Masked(result.ModuleStderr.Value) {
+				return AdHocResult{}, fmt.Errorf("ansible callback output for %s holds %s: %s; %s",
+					host, ansible.MaskPlaceholder, ansible.MaskedDisplayCause, ansible.MaskedRemedy)
 			}
 			rc := 0
 			if result.RC != nil {

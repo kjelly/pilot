@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // WazuhSkewPlaybook is the internal entry playbook `pilot hotfix wazuh-agent-skew`
@@ -102,6 +104,23 @@ type Result struct {
 
 func clean(s string) string { return ansiEscape.ReplaceAllString(s, "") }
 
+// maskedMarkerError refuses a run whose marker lines Ansible masked (issue #455). The markers are
+// printed by ansible.builtin.debug, which is DISPLAYED output: ansible-core 2.22 and later replace
+// every vault-decrypted value in it, in whole or in part, so a host name that holds one reads as
+// `h<placeholder>` and a version as `4.1<placeholder>.<placeholder>`. The plan the operator
+// confirms, the hosts the apply run is restricted to and the removal outcomes are all read from
+// these lines, so a line that holds the placeholder is not a reading of the run: it is an error
+// that says why, never a host or a version. Nothing of the line is echoed (a masked value is
+// partly real). A placeholder in any other line (a task name, a timing line) does not matter.
+func maskedMarkerError(text string) error {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "PILOT_HOTFIX_") && ansible.Masked(line) {
+			return fmt.Errorf("a PILOT_HOTFIX marker line holds %s, so a host name, a version or an outcome in it is not the real one: %s; this hotfix reads its plan and results from what ansible-playbook prints, so run it where Ansible does not mask that output (ansible-core 2.19, the pilot-cli image's pin) or keep vault values that can appear in a host name or a version (a short word or a number) out of the run's vault", ansible.MaskPlaceholder, ansible.MaskedDisplayCause)
+		}
+	}
+	return nil
+}
+
 func noneIsEmpty(s string) string {
 	if s == NoneToken {
 		return ""
@@ -114,6 +133,9 @@ func noneIsEmpty(s string) string {
 // twice with different answers. A run that judged nobody must not read as "all fine".
 func ParseObservation(stdout string) (Observation, error) {
 	text := clean(stdout)
+	if err := maskedMarkerError(text); err != nil {
+		return Observation{}, err
+	}
 	var obs Observation
 	for _, m := range managerMarker.FindAllStringSubmatch(text, -1) {
 		switch {
@@ -248,7 +270,9 @@ func (o Observation) RenderPlan(w io.Writer) {
 var refusalMarker = regexp.MustCompile(`\\"error\\": \\"((?:[^"\\]|\\.)*?)\\", \\"error_kind\\": \\"(?:refused|native)\\"`)
 
 // Refusals returns the typed reasons the helper refused with, in order and without repeats, so a
-// failed run can say why: ansible's own failure line only says "non-zero return code".
+// failed run can say why: ansible's own failure line only says "non-zero return code". It only
+// describes a failure the run already reported (nothing is decided from it), so a reason that holds
+// the placeholder is shown as Ansible printed it.
 func Refusals(output string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -265,6 +289,9 @@ func Refusals(output string) []string {
 // refused by name (a playbook that does not report residue must not be read as "removed").
 func ParseResults(stdout string) ([]Result, error) {
 	text := clean(stdout)
+	if err := maskedMarkerError(text); err != nil {
+		return nil, err
+	}
 	wellFormed := map[string]int{}
 	for _, m := range resultMarker.FindAllStringSubmatch(text, -1) {
 		wellFormed[m[1]]++
