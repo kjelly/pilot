@@ -410,6 +410,9 @@ esac
 //	    the landing root, not above it (v2.2, kjelly/pilot#363 — the hostname
 //	    is sender-controlled input to the file path; measured against the real
 //	    rsyslogd by TestRegression_LogServerReceiverKeepsHostnamePathsUnderTheRoot)
+//	C14–C17 external-device syslog receiver (v2.3; docs/superpowers/specs/
+//	    2026-12-04-log-server-external-syslog-spec.md): state/rulesets, TCP
+//	    listener, UDP listener, and the allowlist/landing-path behavior
 //
 // v1.0/v1.1 also had a UDP receiver (imudp) and its own C4/C6 rows; v1.2
 // removed UDP entirely (nothing in this repo ever forwards over UDP — see
@@ -442,7 +445,7 @@ func TestRegression_LogServerSpec(t *testing.T) {
 		t.Fatalf("parse %s: %v", specPath, err)
 	}
 
-	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"}
+	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17"}
 	if len(s.Rows) != len(wantIDs) {
 		t.Fatalf("rows=%d want=%d", len(s.Rows), len(wantIDs))
 	}
@@ -464,7 +467,7 @@ func TestRegression_LogServerSpec(t *testing.T) {
 
 	// Positive-logic rc rows: rc-based numeric expected, never a bare
 	// reverse-logic grep feeding a "1 means healthy" expected.
-	for _, id := range []string{"C1", "C2", "C4", "C10", "C11", "C12", "C13"} {
+	for _, id := range []string{"C1", "C2", "C4", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17"} {
 		if exp[id] != "0" {
 			t.Errorf("%s expected must be rc-based `0`, got %q", id, exp[id])
 		}
@@ -628,12 +631,25 @@ func TestRegression_LogServerCoexistsWithWazuhManagerTCPOnly(t *testing.T) {
 	// name — see docs/verification/log-server.md v1.2 changelog).
 	for _, forbidden := range []string{
 		`when: groups['wazuh-manager'] | default([]) | length > 0`,
-		`module(load="imudp")`,
 		"siem_receiver_udp_enabled:",
 		"siem_receiver_udp_port:",
 	} {
 		if strings.Contains(s, forbidden) {
 			t.Errorf("log-server-apply.yml must not contain %q — UDP support was removed entirely (v1.2), not made conditional", forbidden)
+		}
+	}
+
+	// v2.3 added an opt-in UDP input for external devices, but only inside the
+	// separate network receiver drop-in and only when the operator turned it
+	// on. The SIEM receiver (10-siem-receiver.conf) still never loads imudp,
+	// so every occurrence must sit directly under the network-UDP condition.
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, `module(load="imudp")`) || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if i == 0 || !strings.Contains(lines[i-1], "siem_network_udp_on") {
+			t.Errorf("line %d: module(load=\"imudp\") is only allowed directly under the siem_network_udp_on condition of the network receiver drop-in", i+1)
 		}
 	}
 
