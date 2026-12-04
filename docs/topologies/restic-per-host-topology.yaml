@@ -1,0 +1,86 @@
+# Declarative five-node topology for kjelly/pilot#473 PR 2 (a restic repository
+# per host): the object store, two members of one shared repository, two members
+# with a repository of their own (one of them AlmaLinux 9).
+#
+#   i473p-s3  SeaweedFS S3 gateway (seaweedfs-s3 + docker). It derives one S3
+#             identity per restic access key from the members below.
+#   i473p-a   restic-backup + restic-maintainer: member of the SHARED repository
+#             (prefix "shared") and its maintainer.
+#   i473p-b   restic-backup: the second member of the shared repository (same
+#             prefix, key and password as i473p-a), timer left unset.
+#   i473p-c   restic-backup + restic-maintainer: its OWN repository (prefix
+#             "solo-c", its own key and password) and its own maintainer.
+#   i473p-e   AlmaLinux 9 member: its OWN repository (prefix "solo-e"), a backup
+#             timer but no maintainer (apply must only warn).
+#
+# The per-host values (prefix, key, password, retention) cannot live in this file
+# (a node carries VM shape and groups, not variables), so
+# playbooks/test/restic-per-host-chain.yml sets them with set_fact in its first
+# play from a vault-style vars file (restic_chain_creds) that is not in this
+# repository, imports the real playbooks/site.yml, then seeds snapshots, runs
+# each maintainer once and asserts retention per repository and isolation
+# between repositories.
+#
+#   pilot vm-target topology up --fresh --topology docs/topologies/restic-per-host-topology.yaml
+#   pilot vm-target topology test --topology docs/topologies/restic-per-host-topology.yaml \
+#       --playbook playbooks/test/restic-per-host-chain.yml \
+#       --verify docs/verification/restic-backup.md=restic-backup \
+#       --verify docs/verification/restic-maintenance.md=restic-maintainer \
+#       --verify-timeout 180 \
+#       -- -e stage=sandbox -e @<vars file>
+services: none
+nodes:
+  - name: i473p-s3
+    base_image: ubuntu-24.04
+    # seaweedfs-s3 needs 2 vCPU, 2048 MiB and 20 GiB (topology_resources_test.go).
+    memory: 3072
+    vcpus: 2
+    disk: 30
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - seaweedfs-s3
+      - docker
+
+  - name: i473p-a
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 2
+    disk: 15
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - restic-backup
+      - restic-maintainer
+
+  - name: i473p-b
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 2
+    disk: 15
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - restic-backup
+
+  - name: i473p-c
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 2
+    disk: 15
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - restic-backup
+      - restic-maintainer
+
+  - name: i473p-e
+    base_image: almalinux-9
+    memory: 2048
+    vcpus: 2
+    disk: 20
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups:
+      - restic-backup

@@ -37,7 +37,7 @@ var roleContracts = []roleContract{
 	{Name: "wazuh-fim", Description: "Wazuh agent：FIM + auditd who-data (wazuh-fim-apply.yml)", GroupVarsStem: "wazuh-fim"},
 	{Name: "seaweedfs-s3", Description: "S3 相容物件儲存，需先過 docker (seaweedfs-s3-apply.yml)"},
 	{Name: "restic-backup", Description: "跨主機備份到 S3，見 docs/runbooks/restic-backup.md §5 (restic-backup-apply.yml)", GroupVarsStem: "restic-backup", VaultSections: []string{"restic-backup"}},
-	{Name: "restic-maintainer", Description: "共用 restic repository 的集中 forget/prune，只需一台且必須同時是 restic-backup member (restic-maintenance-apply.yml)，見 docs/verification/restic-maintenance.md", GroupVarsStem: "restic-maintainer"},
+	{Name: "restic-maintainer", Description: "restic repository 的集中 forget/prune，每個 repository 一台且必須同時是該 repository 的 restic-backup member (restic-maintenance-apply.yml)，見 docs/verification/restic-maintenance.md", GroupVarsStem: "restic-maintainer"},
 	{Name: "host-monitoring", Description: "被監控主機的監控 agent，node_exporter 強制 Basic Auth (host-monitoring-apply.yml)", GroupVarsStem: "host-monitoring", VaultSections: []string{"node-exporter-auth"}},
 	{Name: "dcgm-exporter", Description: "GPU 主機的監控 agent，NVIDIA dcgm-exporter；需要既有 Docker Engine、但不要求 docker role，沒有 GPU 的主機自動優雅跳過 (dcgm-exporter-apply.yml)", GroupVarsStem: "dcgm-exporter", VaultSections: []string{"dcgm-exporter-auth"}},
 	{Name: "alertmanager", Description: "中央 Alertmanager，只需一台 (alertmanager-apply.yml)", GroupVarsStem: "alertmanager", VaultSections: []string{"alertmanager"}},

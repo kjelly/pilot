@@ -1,6 +1,6 @@
 # Verification Spec — restic-backup（跨主機通用 restic 備份到 S3，涵蓋本專案各軟體的資料/設定檔）
 
-> 版本：v1.6（v1.0 的通用骨架已於 vm-target 沙盒實測；v1.1 用真實的 FreeIPA
+> 版本：v1.7（v1.0 的通用骨架已於 vm-target 沙盒實測；v1.1 用真實的 FreeIPA
 > server/client 做完整備份/故障/還原演練，修好 3 個真事故，見 §8 與
 > `docs/runbooks/restic-backup.md` §5–§6；v1.2 讓多主機共用 repository 的並行驗證
 > 以有界 lock 等待安全完成；v1.3 用 `> 驗證逾時：` 讓這份 spec 自己宣告所需的
@@ -11,7 +11,8 @@
 > traceability exemption bookkeeping；v1.6〔目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`〕
 > 改為 client 預設不安裝排程、client 腳本不再執行 forget/prune，保留與修剪改由 `restic-maintenance`
 > 負責，並一併處理 #399（rescue 無條件停 timer；#360 的 env 檔引號已由 #392 併入 main），見 §8 與
-> `docs/verification/restic-maintenance.md`。）
+> `docs/verification/restic-maintenance.md`。v1.7 讓每台主機可以有自己的 repository（`restic_s3_prefix`），
+> 新增 C13，見 §8 與 `docs/superpowers/specs/2026-12-03-restic-per-host-repository-spec.md`。）
 > 對齊規範：pilot 通用 config-only 服務規範；備份目的地預設指向本專案自建的
 > `docs/verification/seaweedfs-s3.md`（SeaweedFS S3 gateway），亦可透過變數
 > 切換到外部/獨立 S3（AWS S3、另一台 MinIO 等）。
@@ -53,9 +54,10 @@
 | 變數名稱 | 說明/用途 | 是否必填 | 預設值 |
 |---------|----------|---------|--------|
 | `restic_s3_target_host` | S3 端點的 IP 或 FQDN；套用時會被 pin 進 `/etc/hosts` 的 `s3-backup-server` 別名，供預設的 `restic_repository` 使用。**兩種情境擇一必填**：填這個變數（走預設 repository，指向本專案自建的 SeaweedFS S3 gateway），或直接覆寫 `restic_repository` 指向已有真實 DNS 的外部 S3（見下）| 二擇一必填 | 空字串 |
-| `restic_repository` | restic repository 完整位置字串（`restic -r` 的值）| 否 | `s3:http://s3-backup-server:{{ restic_s3_port }}/{{ restic_s3_bucket }}`（走 `s3-backup-server` 別名，指向 `restic_s3_target_host`）|
+| `restic_repository` | restic repository 完整位置字串（`restic -r` 的值）| 否 | `s3:http://s3-backup-server:{{ restic_s3_port }}/{{ restic_s3_bucket }}[/{{ restic_s3_prefix }}]`（走 `s3-backup-server` 別名，指向 `restic_s3_target_host`）|
 | `restic_s3_port` | 預設 repository 使用的 S3 埠 | 否 | `8333`（SeaweedFS S3 gateway 預設埠，見 `seaweedfs-s3.md`）|
 | `restic_s3_bucket` | 預設 repository 使用的 bucket 名稱 | 否 | `pilot-restic-backup` |
+| `restic_s3_prefix` | 預設 repository 在 bucket 底下的路徑（例：`web-01`、`team/web`）。**預設空字串＝repository 在 bucket 根目錄，由所有沒設定它的主機共用**（v1.7 前的行為，不變）。設定後這台主機有自己的 repository：`s3:http://s3-backup-server:{{ restic_s3_port }}/{{ restic_s3_bucket }}/{{ restic_s3_prefix }}`；自建 SeaweedFS 時 S3 端會為這台主機的 access key 產生只限這個 prefix 的 identity（見 `seaweedfs-s3.md`）。只能含 `A-Za-z0-9._-` 與 `/` 分段，不得有 `.`／`..` 段、前後斜線或萬用字元。已設 `restic_repository` 時不得同時設非空的 `restic_s3_prefix`（歧義，apply 會 fail） | 否 | 空字串（共用 bucket 根目錄）|
 | `restic_aws_access_key_id` | S3 後端認證用的 access key（來自 vault，不可硬編碼；SeaweedFS 預設匿名模式下任何非空字串皆可，仍要求明確帶入，見 `seaweedfs-s3.md` §5 已知偏差）| 是 | 無（`mandatory`）|
 | `restic_aws_secret_access_key` | S3 後端認證用的 secret key（來自 vault，不可硬編碼，`no_log`）| 是 | 無（`mandatory`）|
 | `restic_password` | restic repository 加密密碼（來自 vault，不可硬編碼，`no_log`；遺失此密碼等同遺失所有備份，不經過任何托管機制）| 是 | 無（`mandatory`）|
@@ -108,6 +110,7 @@
 | C10 | register | `/etc/hosts` 已 pin `s3-backup-server` 別名（僅當使用預設 repository、`restic_s3_target_host` 有填時適用，見 §5）| 0 | getent hosts s3-backup-server >/dev/null 2>&1; echo $? |
 | C11 | config   | client 備份腳本的 `restic backup` 帶 `--host`（固定主機身分，供 maintainer 的 `forget --host` 對應；不含註解行） | 0 | grep -vE '^[[:space:]]*#' /usr/local/bin/pilot-restic-backup.sh | grep -Eq 'restic backup .*--host'; echo $? |
 | C12 | file     | `restic-backup.service` 存在（不論 timer 是否啟用都安裝，供手動 `systemctl start`） | 0 | test -f /etc/systemd/system/restic-backup.service; echo $? |
+| C13 | access | 自建 S3 且 repository 有 prefix 時，這台主機的 credential 只限它自己的 prefix：對鄰居 prefix（`<repository>-isolation-probe`）的存取被拒（`Access Denied`）。bucket 根目錄的 repository 與外部 S3 視為不適用（輸出 0） | 0 | sh -c '. /etc/pilot/restic-env; if echo "$RESTIC_REPOSITORY" | grep -Eq "^s3:https?://s3-backup-server(:[0-9]+)?/[^/]+/.+"; then if restic -r "${RESTIC_REPOSITORY}-isolation-probe" snapshots --retry-lock 5s 2>&1 | grep -q "Access Denied"; then echo 0; else echo 1; fi; else echo 0; fi' |
 
 > C1–C12 全部用**正邏輯 rc**或單一整數輸出：多數 row 以 `...; echo $?` 讓外層指令恆回 0
 > （見 `verification-spec-template.md` 陷阱 1）；C5/C6/C8/C9 用 `sh -c` 先 source env 檔，再依
@@ -168,6 +171,7 @@
 | C8, C9 | 比對「timer 實際狀態」與「宣告的意圖」兩個方向。從 v1.5 以前升級、仍有 enabled 的舊 timer 而變數未設定的主機，這兩列會 fail——這是刻意的：apply 對這種主機只警告並保留不動（`WARN(restic_legacy_timer_untouched)`），不靜默移除（避免升級後無聲失去備份），也不讓全站部署中斷；操作者要明確設 `restic_backup_timer_enabled: true`（保留）或 `false`（移除） | 從 v1.5 以前升級的主機 | 升級後第一次明確設定前 |
 | — | v1.6 起 client 不再執行 forget/prune。有任一 member 啟用 timer、inventory 卻沒有 `restic-maintainer` 主機時，repository 不會有人修剪、會持續成長；apply 只輸出 `WARN(restic_no_maintainer)`，不失敗（使用者決策） | 所有環境 | 無（設計如此）|
 | — | v1.6 以前記錄的快照，host 欄位是 OS hostname，與 v1.6 起固定的 `--host <inventory 名稱>` 不同時，maintainer 的 `forget --host` 比對不到那些舊快照（遷移方式待實測，見 `restic-maintenance.md` §5）| 從 v1.5 以前升級的 repository | 遷移方式確定前 |
+| C13 | 只有「自建 S3 且 repository 有 prefix」時才檢查（`RESTIC_REPOSITORY` 符合 `s3:http(s)://s3-backup-server[:port]/<bucket>/<prefix>`）；bucket 根目錄的 repository 與外部 S3 一律輸出 0（不適用）。這一列只證明 credential **不是 bucket 層級**：它探測的是不屬於任何 member 的鄰居路徑 `<repository>-isolation-probe`，**不**證明這台主機讀不到「另一台 member 的 repository」——兩台主機共用同一把 access key 時，那把 key 的 identity 是兩個 repository 的聯集，彼此讀得到，這種情況由 seaweedfs-s3 apply 的 `WARN(restic_shared_key_across_repositories)` 指出 | 自建 SeaweedFS 且逐台設 `restic_s3_prefix` 的部署 | 無（設計如此）|
 
 ## 6. Playbook 對應
 
@@ -186,6 +190,9 @@
 | C12 | `copy` 產生 `/etc/systemd/system/restic-backup.service`（不論 timer 是否啟用都安裝）| 讓未啟用排程的主機仍可手動 `systemctl start restic-backup.service` |
 | — | `pre_tasks`：既有 `restic-backup.timer` 仍是 enabled、而 `restic_backup_timer_enabled` 未設定時，輸出 `WARN(restic_legacy_timer_untouched)`（`debug` task），不失敗、不移除 | 對應 §5 的升級例外；regression test 要證明「有舊 timer 且未設定時有警告」與「已明確設定時沒有警告」 |
 | — | `pre_tasks`：`restic-backup` group 內任一 member 的 `restic_backup_timer_enabled` 為 true、而 inventory 沒有 `restic-maintainer` 主機時，輸出 `WARN(restic_no_maintainer)`（`debug` task），不失敗 | 一律用 `groups` 判斷整個 `restic-backup` group，不用 `ansible_play_hosts`，避免 `--limit` 到單台時漏警告；regression test 要證明「沒有 maintainer 時有警告」與「有 maintainer 時沒有警告」 |
+| — | `pre_tasks`（`always`，任何變更之前）：repository 位置與憑證的 gate（v1.7）。**G1** 同一個 repository 的 member 之間 `restic_password` 必須相同；**G2** 同一個 S3 server 的同一個 bucket 內不得同時有 bucket 根目錄 repository 與有 prefix 的 repository，也不得有一個 repository 的 prefix 位在另一個之內；**G3** prefix／bucket 的字元與解析（自建 S3 的 repository 必須解析得出 bucket 與 prefix；`restic_repository` 與非空 `restic_s3_prefix` 同時設定視為歧義）；**G4** 同一個 S3 access key id 對應不同 secret。訊息只列主機名稱，不印任何秘密值 | 用 `playbooks/apply/tasks/restic-repositories.yml` 共用推導（與 restic-maintenance、seaweedfs-s3 同一份）；每個 gate 的 regression test 要有「應該觸發」與「不應觸發」兩種案例 |
+| — | Step 2b 對本次 play 內每個不同的 bucket 各建一次；Step 10a 對本次 play 內每個不同的 repository，委派給該 repository 在本次 play 內第一台 member 執行一次 `restic init`（用它的 env 檔，所以用的是那個 repository 的 credential） | v1.7 前兩者都是 `run_once`，只處理第一台主機的 bucket 與 repository；同一個 repository 仍只 init 一次（多台同時 init 會損毀 repository metadata） |
+| C13 | **無對應 apply task（verify-only，見 contract traceability exemptions）**：prefix 的隔離由 seaweedfs-s3 apply 渲染的 `s3.json`（只限該 prefix 的 `Read`／`Write`／`List`）決定，不是 restic-backup 的 task | 外部行為探測（對鄰居 prefix 的存取被 S3 拒絕），不對應單一 task |
 
 ## 7. SOP
 
@@ -271,3 +278,4 @@ restic_backup_timer_enabled: true
 | 2026-08-24 | v1.4 | apply 不再於套用期間同步觸發第一次備份（移除舊的「Run one backup now if needed」task），避免多主機共用同一個 repository 時 apply 期間互搶 lock；timer 改以 `RandomizedDelaySec=1h` 錯峰、預設不 `Persistent`；`restic backup`/`forget`/`snapshots` 一律帶 `--retry-lock` | sre |
 | 2026-08-24 | v1.5 | 補完 v1.4 遺漏的 bookkeeping：`contracts/restic-backup.yaml` 與 `tag_coverage_test.go` 加上 C4/C5/C6 的 `verifyOnly` traceability exemption（移除觸發 task 後這三條 row 沒有對應 tagged task，CI 的 tag-coverage/contract-fixture 測試因此開始 FAIL）；§6 對應表與 §7.1 SOP 註解更新成反映新設計（不再描述已移除的同步觸發行為），§5 補上對應例外列 | sre |
 | 2026-12-01 | v1.6 | **playbook 已實作並通過本機行為測試（真實 restic、真實 ansible、假 `systemctl`）；目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`**（kjelly/pilot#473、#360、#399；需求與決策見 `docs/superpowers/specs/2026-12-01-restic-repository-scope-and-maintenance-spec.md`）：(1) client 備份腳本不再執行 `restic forget --prune`（原本沒有 `--host`，共用 repository 時每台主機用自己的保留數修剪全部主機的快照），`restic backup` 固定帶 `--host <inventory 名稱>`；保留與修剪改由新 component `restic-maintenance`（`docs/verification/restic-maintenance.md`）負責；(2) 備份 timer 預設不安裝，需明確 `restic_backup_timer_enabled: true`，明確 `false` 移除既有 timer，未設定而既有 timer 啟用時警告並保留；(3) C5/C6 只在宣告啟用 timer 時要求；C7 改為「client 腳本不含 forget/prune」；C8/C9 改為兩個方向比對「宣告的意圖」與「實際狀態」；新增 C11（`--host`）、C12（service unit）；(4) env 檔新增 `RESTIC_TIMER_ENABLED`、移除 `RESTIC_RETENTION_*`；(5) 沒有 maintainer 時只警告；(6) #360：env 檔每個值改用 `quote` filter 寫成 shell 安全的字串；(7) #399：rescue 只還原這次 run 改過的東西，不再無條件停用 timer 與刪除 env 檔 | pilot |
+| 2026-12-03 | v1.7 | （kjelly/pilot#473 PR 2；需求、決策 D7/D8、假設與未知項見 `docs/superpowers/specs/2026-12-03-restic-per-host-repository-spec.md`）：每台主機可以有自己的 repository。新增 `restic_s3_prefix`（預設空字串＝共用 bucket 根目錄，既有部署行為不變）、新增 C13（自建 S3 且有 prefix 時，credential 只限自己的 prefix）、§6 補 gate G1–G4 與「Step 2b／10a 對每個 bucket／repository 各做一次」；playbook 已實作：repository 位置由 `tasks/restic-repositories.yml` 與 restic-maintenance、seaweedfs-s3 共用同一份計算，seaweedfs-s3 的 `s3.json` 依 member 衍生每把 key 一個 identity。C1–C12 的 row、command、Expected 都沒有改 | pilot |

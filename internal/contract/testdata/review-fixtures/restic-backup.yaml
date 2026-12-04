@@ -13,6 +13,7 @@ playbooks:
 regressionTests:
   - internal/spec/restic_backup_regression_test.go
   - internal/spec/restic_retention_scope_test.go
+  - internal/spec/restic_per_host_repository_test.go
   - internal/spec/restic_env_quoting_regression_test.go
   - internal/spec/restic_apply_rescue_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
@@ -40,6 +41,7 @@ groupVars:
   - {name: restic_repository, type: string, required: false, default: "s3:http://s3-backup-server:8333/pilot-restic-backup", secret: false}
   - {name: restic_s3_port, type: integer, required: false, default: 8333, secret: false}
   - {name: restic_s3_bucket, type: string, required: false, default: pilot-restic-backup, secret: false}
+  - {name: restic_s3_prefix, type: string, required: false, default: "", secret: false}
   - {name: restic_aws_access_key_id, type: string, required: true, secret: true}
   - {name: restic_aws_secret_access_key, type: string, required: true, secret: true}
   - {name: restic_password, type: string, required: true, secret: true}
@@ -69,6 +71,7 @@ traceability:
     "docs/verification/restic-backup.md#C4": {kind: verifyOnly, reason: "repository connectivity probe — v1.4 deliberately stopped triggering a synchronous first backup during apply (avoids apply-time lock contention across hosts sharing one repository); satisfied once the timer fires on its own randomized-delay schedule, not by any apply task"}
     "docs/verification/restic-backup.md#C5": {kind: verifyOnly, reason: "at-least-one-snapshot probe — same v1.4 deferred-snapshot design as C4; expected to fail until the timer's next scheduled window, not an apply bug"}
     "docs/verification/restic-backup.md#C6": {kind: verifyOnly, reason: "restic check integrity probe — verify-only outcome of a snapshot existing (C5), which itself only arrives via the timer's own schedule under the v1.4 deferred-snapshot design"}
+    "docs/verification/restic-backup.md#C13": {kind: verifyOnly, reason: "isolation probe — a repository under a per-host prefix must refuse a neighbouring prefix; the outcome of the identity seaweedfs-s3-apply.yml derives for that member, not of any restic-backup apply task (and not applicable to a bucket-root or external S3 repository)"}
 verification: {autoDeploy: false}
 site:
   include: true

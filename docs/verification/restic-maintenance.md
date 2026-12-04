@@ -1,6 +1,6 @@
 # Verification Spec — restic-maintenance（共用 restic repository 的集中保留與修剪）
 
-> 版本：v0.1（playbook 已實作；以真實 restic 與暫存 repository、真實 ansible 與假 `systemctl` 做過本機行為測試。
+> 版本：v0.2（每個 repository 一台 maintainer，kjelly/pilot#473 PR 2；playbook 已實作；以真實 restic 與暫存 repository、真實 ansible 與假 `systemctl` 做過本機行為測試。
 > row 的 command 在 vm-target 實跑的目前有效結果、節點與未涵蓋範圍只在 `docs/evidence/restic-maintenance/LATEST.md`，此處不重複；已知偏差見 §5）。
 > 需求脈絡與決策見 `docs/superpowers/specs/2026-12-01-restic-repository-scope-and-maintenance-spec.md`
 > （起因：kjelly/pilot#473）。
@@ -15,7 +15,7 @@
 |------|----|
 | Hostname / Inventory group | `restic-maintainer`（疊加型 group；該主機**必須同時**屬於 `restic-backup`，因為維護腳本沿用該角色寫下的 repository 位置、S3 credential 與 restic 密碼）|
 | OS / version | Ubuntu 24.04 LTS、AlmaLinux 9（restic 由 `restic-backup` 安裝，本角色不安裝套件）|
-| 角色 | 替共用的 restic repository 執行保留策略與修剪：對每個 member 各跑一次 `restic forget --host <member>`，最後只跑一次 `restic prune`。client（`restic-backup`）不再執行這兩個動作 |
+| 角色 | 替「自己所在的」restic repository 執行保留策略與修剪：對與它共用同一個 repository 的每個 member 各跑一次 `restic forget --host <member>`，最後只跑一次 `restic prune`。client（`restic-backup`）不再執行這兩個動作。每個 repository 一台 maintainer；不同 repository（`restic_s3_prefix` 或 `restic_repository` 不同）各有自己的 maintainer |
 | 套用範圍 | `/usr/local/bin/pilot-restic-maintenance.sh`、`restic-maintenance.service`／`.timer` |
 | 風險等級 | High（會刪除快照與資料；範圍錯誤就是 #473 的事故）|
 
@@ -42,9 +42,11 @@
 | `restic_retention_daily` / `restic_retention_weekly` / `restic_retention_monthly`（`7` / `4` / `6`）| 該 member **自己的**快照要保留的份數；每個 member 一行 `forget --host`，各用各的 |
 | `restic_backup_timer_enabled` | 只用於「沒有 maintainer 時是否警告」的判斷，不影響維護範圍 |
 
-> PR 1 假設整個 `restic-backup` group 共用同一個 repository：維護腳本只處理 repository 與 maintainer
-> 自己的 `RESTIC_REPOSITORY` 相同的 member，其餘 member 輸出 `WARN(restic_maintenance_foreign_member)`
-> 並略過；per-host repository 由後續 PR 處理。`--host` 的值是 inventory 名稱（小寫），必須與
+> 一台 maintainer 只處理與自己共用同一個 repository 的 member（repository 位置由
+> `tasks/restic-repositories.yml` 與 restic-backup、seaweedfs-s3 以同一份計算決定；`restic_s3_prefix`、
+> `restic_s3_bucket`、`restic_repository`、`restic_s3_target_host` 任何一個不同就是不同的 repository）。
+> 別的 repository 的 member 不在腳本裡，也不產生警告：它們由自己的 maintainer 處理，沒有 maintainer 時
+> 只有 `restic-backup` 的 `WARN(restic_no_maintainer)`。`--host` 的值是 inventory 名稱（小寫），必須與
 > `restic-backup` 備份時記錄的 `--host` 一致。
 
 ## 2. Checklist
@@ -94,7 +96,7 @@
 | — | 保留是依 restic 預設的 `--group-by host,paths` 分組套用：`forget --host <member>` 對該 member 的每一組備份路徑各自套用保留。member 改過 `restic_backup_paths` 之後，舊路徑那一組的快照獨立計算（它最近的快照會一直保留，直到那一組全部過期），這與 v1.5 以前每台 client 自己 `forget` 的行為相同；`--host` 只負責不跨主機（#473），不改變分組 | 改過 `restic_backup_paths` 的 member | 無（restic 的行為，已用真實 restic 確認）|
 | — | `restic-backup` 在 v1.6 以前記錄的快照，host 欄位是 OS hostname，與維護腳本使用的 `--host <inventory 名稱>` 不同時，那些舊快照不會被 `forget --host` 比對到，也就不會被修剪（需求摘要 U3，遷移方式待實測）| 從 `restic-backup` v1.5 以前升級的 repository | 遷移方式確定前 |
 | — | 只處理目前在 `restic-backup` group 的主機；已退役主機的舊快照不再被修剪，由 decommission 的人工處置負責 | 所有環境 | 無（設計如此）|
-| — | 沒有任何 `restic-maintainer` 時 repository 不會有人修剪、會持續成長；`restic-backup` 的 apply 只輸出 `WARN(restic_no_maintainer)`，不失敗（使用者決策 D3）| 所有環境 | 無（設計如此）|
+| — | 某個 repository 沒有 `restic-maintainer` 成員時，那個 repository 不會有人修剪、會持續成長；`restic-backup` 的 apply 只輸出 `WARN(restic_no_maintainer)`（逐 repository 判斷），不失敗（使用者決策 D3、D7）| 所有環境 | 無（設計如此）|
 
 ## 6. Playbook 對應
 
@@ -104,8 +106,9 @@
 |---------|------------|------|
 | — | `pre_tasks`：標準 stage／confirm／環境 group cross-check gate（AGENTS §4.3，全部標 `always`）| 與其他 apply playbook 一致 |
 | — | `pre_tasks: assert` 這台主機屬於 `restic-backup`、且 `/etc/pilot/restic-env` 存在、`restic` 已安裝 | fail closed；對應 C10 |
-| — | `pre_tasks: assert` inventory 的 `restic-maintainer` 只有一台，否則 `FATAL(restic_multiple_maintainers)` | 兩個 pruner 會互搶獨占鎖；用 `groups` 判斷，不用 `ansible_play_hosts` |
-| — | 渲染前先列出 member：用 `groups['restic-backup']`，名稱取 `inventory_hostname` 轉小寫，與 `restic-backup` 的 `--host` 一致；retention 取各 member 自己的 `restic_retention_*` | 與 maintainer 自己 `RESTIC_REPOSITORY` 不同的 member 輸出 `WARN(restic_maintenance_foreign_member)` 並略過 |
+| — | `include_tasks: tasks/restic-repositories.yml`：每個 member 的 repository 位置由共用的一份計算決定（restic-backup、seaweedfs-s3 也用它），並先跑版面 gate（G1–G4） | 三個 playbook 對「哪些主機共用同一個 repository」判斷一致 |
+| — | `pre_tasks: assert` 與這台共用 repository 的 `restic-maintainer` 只有它自己，否則 `FATAL(restic_multiple_maintainers)` | 兩個 pruner 會互搶同一個 repository 的獨占鎖；不同 repository 的 maintainer 不算；用 `groups` 判斷，不用 `ansible_play_hosts` |
+| — | 渲染前先列出 member：用共用計算得到的「與這台同一個 repository 的 restic-backup 主機」，名稱取 `inventory_hostname` 轉小寫，與 `restic-backup` 的 `--host` 一致；retention 取各 member 自己的 `restic_retention_*` | 別的 repository 的 member 不在清單內（它們有自己的 maintainer），不再有 `WARN(restic_maintenance_foreign_member)` |
 | C1, C2, C3, C4, C5, C6 | `copy` 產生 `/usr/local/bin/pilot-restic-maintenance.sh`（`mode: '0700'`）：先 source `/etc/pilot/restic-env`，每個 member 一行 `restic forget --retry-lock … --host <member> --keep-daily … --keep-weekly … --keep-monthly …`，最後一行 `restic prune --retry-lock …`；`RESTIC_MAINTENANCE_DRY_RUN=1` 時各指令加 `--dry-run` | 腳本不寫入任何 secret；每個 `forget` 必須帶 `--host`，不使用 `--prune` |
 | C7, C8 | `copy` 產生 `restic-maintenance.service`（`Type=oneshot`）與 `.timer`（`OnCalendar={{ restic_maintenance_schedule }}`），`systemd: enabled+started` | apply 不同步觸發維護（與 `restic-backup` v1.4 不同步觸發備份一致）|
 | C9, C10 | **無對應 apply task（verify-only，需登記 traceability exemption 與 `tag_coverage_test.go` 的豁免表）** | C9 是 dry-run 的外部行為探測；C10 由 pre_tasks 的 assert 把關 |
@@ -139,3 +142,4 @@ go run ./cmd/pilot vm-target topology test --topology <topology.yaml> \
 | 日期 | 版本 | 變更 | 變更者 |
 |------|------|------|--------|
 | 2026-12-01 | v0.1 | 初版（kjelly/pilot#473）：共用 restic repository 的集中保留與修剪，取代「每台 client 各自 `forget --prune`」；playbook 與 decommission playbook 已實作並通過本機行為測試；目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md` | pilot |
+| 2026-12-03 | v0.2 | 每個 repository 一台 maintainer（kjelly/pilot#473 PR 2，使用者決策 D7）：maintainer 只維護與自己共用同一個 repository 的 member；「inventory 只能有一台 maintainer」改成「每個 repository 至多一台」，不同 repository 各自一台；`WARN(restic_maintenance_foreign_member)` 移除（別的 repository 的 member 有自己的 maintainer）。member 的 repository 位置改由與 restic-backup、seaweedfs-s3 共用的 `tasks/restic-repositories.yml` 計算。contract 的 `hostCardinality` 由 `exactly-one` 改成 `one-or-more`。spec 的 row（C1–C10）不變 | pilot |

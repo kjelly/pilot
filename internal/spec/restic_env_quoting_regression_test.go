@@ -29,7 +29,7 @@ const resticEnvTask = "Step 4: Render restic env file (spec C2, C3)"
 var resticEnvVars = []struct{ env, input string }{
 	{"AWS_ACCESS_KEY_ID", "restic_aws_access_key_id"},
 	{"AWS_SECRET_ACCESS_KEY", "restic_aws_secret_access_key"},
-	{"RESTIC_REPOSITORY", "restic_repository"},
+	{"RESTIC_REPOSITORY", "restic_repository_effective"},
 	{"RESTIC_PASSWORD", "restic_password"},
 	{"RESTIC_BACKUP_PATHS", "restic_backup_paths"},
 	{"RESTIC_BACKUP_PRE_HOOK", "restic_backup_pre_hook"},
@@ -192,7 +192,7 @@ func TestRegression_ResticEnvFileKeepsTypedInputs(t *testing.T) {
 	envPath := renderResticEnvVars(t, dir, map[string]any{
 		"restic_aws_access_key_id":     "key-id",
 		"restic_aws_secret_access_key": "secret",
-		"restic_repository":            "s3:http://s3-backup-server:8333/restic-backups",
+		"restic_repository_effective":  "s3:http://s3-backup-server:8333/restic-backups",
 		"restic_password":              "pw",
 		"restic_backup_paths":          []any{"/etc", "/var/lib/ipa"},
 		"restic_backup_pre_hook":       nil,

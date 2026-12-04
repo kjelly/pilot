@@ -127,9 +127,63 @@
         restic_s3_port: "{{ restic_s3_port | default(8333) }}"
       tags: [always]
 
-    - name: "Resolve the restic_repository default from the resolved S3 port and bucket"
+    # Where every member keeps its repository is computed in ONE place, shared
+    # with restic-maintenance-apply.yml and seaweedfs-s3-apply.yml, so the three
+    # cannot disagree about which hosts share a repository (kjelly/pilot#473
+    # PR 2). It also runs the fail-closed layout gates (password, key, prefix
+    # and bucket checks) before anything is changed. This host is listed even
+    # when it is not in the restic-backup group (a single-host vm-target run).
+    - name: "Resolve every member's repository location and check the layout"
+      ansible.builtin.include_tasks:
+        file: tasks/restic-repositories.yml
+        apply:
+          tags: [always]
+      vars:
+        restic_repo_alias: "{{ restic_s3_alias }}"
+        restic_repo_include_self: true
+      tags: [always]
+
+    # The derived location is stored under its OWN name. restic_repository stays
+    # the operator's input: a fact outlives its play, so setting it here would make
+    # restic-maintenance-apply.yml and seaweedfs-s3-apply.yml (later plays of
+    # site.yml, which read hostvars[...].restic_repository as the explicit input)
+    # see every member as having set both restic_repository and restic_s3_prefix
+    # (FATAL(restic_repository_ambiguous); found by the fresh-host --check run).
+    - name: "Resolve the effective repository from the shared computation"
       ansible.builtin.set_fact:
-        restic_repository: "{{ restic_repository | default('s3:http://' ~ restic_s3_alias ~ ':' ~ restic_s3_port ~ '/' ~ restic_s3_bucket) }}"
+        restic_repository_effective: "{{ (restic_repo_members | selectattr('host', 'equalto', inventory_hostname) | first).repository }}"
+      tags: [always]
+
+    # What THIS run covers: the buckets to create and the repositories to
+    # initialize, over the members that are in this play (a --limit run does not
+    # touch repositories of hosts it is not applying).
+    - name: "Reset the repositories this run covers"
+      ansible.builtin.set_fact:
+        restic_play_repo_groups: []
+      tags: [always]
+
+    - name: "Resolve the repositories and buckets this run covers"
+      ansible.builtin.set_fact:
+        restic_play_repo_groups: >-
+          {{ restic_play_repo_groups + [{
+               'repo_key': item.repo_key,
+               'selfhosted': item.selfhosted,
+               'bucket': item.bucket,
+               'init_host': (_play_hosts | first),
+               'hosts': _play_hosts
+             }] }}
+      vars:
+        _play_hosts: "{{ item.hosts | intersect(ansible_play_hosts_all) | sort }}"
+      loop: "{{ restic_repo_groups }}"
+      loop_control:
+        label: "{{ item.hosts | join(',') }}"
+      when: _play_hosts | length > 0
+      tags: [always]
+
+    - name: "Resolve the self-hosted buckets this run covers"
+      ansible.builtin.set_fact:
+        restic_play_buckets: >-
+          {{ restic_play_repo_groups | selectattr('selfhosted') | map(attribute='bucket') | unique | sort | list }}
       tags: [always]
 
     # restic_backup_timer_enabled is deliberately NOT given a default: "unset"
@@ -197,7 +251,7 @@
              | default(groups.get('seaweedfs-s3', []) | first, true) }}
       when: >-
         (restic_s3_target_host | default('') | length == 0)
-        and (restic_s3_alias in restic_repository)
+        and (restic_s3_alias in restic_repository_effective)
         and (groups.get('seaweedfs-s3', []) | length > 0)
 
     # restic_s3_target_host is NOT optional-in-the-usual-sense: unlike
@@ -211,7 +265,7 @@
       tags: [always]
       ansible.builtin.assert:
         that:
-          - (restic_s3_target_host | default('') | length > 0) or (restic_s3_alias not in restic_repository)
+          - (restic_s3_target_host | default('') | length > 0) or (restic_s3_alias not in restic_repository_effective)
         fail_msg: >-
           restic_s3_target_host is empty AND restic_repository still uses
           the default s3-backup-server alias — the backup would have no
@@ -306,28 +360,46 @@
         - restic_timer_intent == 'unset'
         - restic_timer_was_enabled or restic_timer_was_active
 
-    # Judged from the whole restic-backup group (inventory facts), not from
-    # ansible_play_hosts: a --limit to a single host must not hide it. A
-    # member that was never given the variable but still runs a legacy timer
-    # is only visible for the host being applied, so this host's own legacy
-    # timer counts too.
+    # Per REPOSITORY, judged from the whole restic-backup group (inventory
+    # facts), not from ansible_play_hosts: a --limit to a single host must not
+    # hide it. A member that was never given the variable but still runs a
+    # legacy timer is only visible for the host being applied, so this host's
+    # own legacy timer counts too. A repository is maintained when one of its
+    # members is in the restic-maintainer group (kjelly/pilot#473 PR 2: every
+    # repository has its own maintainer).
+    - name: "Reset the repositories that run a backup timer without a maintainer"
+      ansible.builtin.set_fact:
+        restic_unmaintained_hosts: []
+      tags: [always]
+
+    - name: "Find the repositories that run a backup timer without a maintainer"
+      ansible.builtin.set_fact:
+        restic_unmaintained_hosts: "{{ restic_unmaintained_hosts + [item.hosts | join(', ')] }}"
+      vars:
+        _scheduled_by_var: >-
+          {{ item.hosts | map('extract', hostvars, ['restic_backup_timer_enabled']) | map('default', false, true)
+             | map('bool') | select | list | length > 0 }}
+        _scheduled_here: >-
+          {{ inventory_hostname in item.hosts
+             and (restic_timer_intent == 'true'
+                  or (restic_timer_intent == 'unset' and (restic_timer_was_enabled or restic_timer_was_active))) }}
+      loop: "{{ restic_repo_groups }}"
+      loop_control:
+        label: "{{ item.hosts | join(',') }}"
+      when:
+        - item.hosts | intersect(groups.get('restic-maintainer', [])) | length == 0
+        - _scheduled_by_var or _scheduled_here
+      tags: [always]
+
     - name: "Warn: backups are scheduled but no restic-maintainer host will apply retention"
       tags: [always]
       ansible.builtin.debug:
         msg: >-
-          WARN(restic_no_maintainer) at least one restic-backup host runs a backup
-          timer but the inventory has no restic-maintainer host. Clients no longer
-          run forget/prune, so the repository will not be pruned and will keep
-          growing. Add one restic-backup member to the restic-maintainer group
-          (docs/verification/restic-maintenance.md).
-      when:
-        - groups.get('restic-maintainer', []) | length == 0
-        - >-
-          restic_timer_intent == 'true'
-          or (restic_timer_intent == 'unset' and (restic_timer_was_enabled or restic_timer_was_active))
-          or (groups.get('restic-backup', [])
-              | map('extract', hostvars, 'restic_backup_timer_enabled')
-              | select('defined') | reject('none') | map('bool') | select | list | length > 0)
+          WARN(restic_no_maintainer) the restic-backup hosts {{ restic_unmaintained_hosts | join('; ') }} run a backup
+          timer on a repository that none of them maintains: no member of that repository is in the restic-maintainer
+          group. Clients no longer run forget/prune, so that repository will not be pruned and will keep growing. Add
+          one member of each such repository to the restic-maintainer group (docs/verification/restic-maintenance.md).
+      when: restic_unmaintained_hosts | length > 0
 
   tasks:
     - name: "Step 1: Install restic (Debian apt)"
@@ -400,9 +472,13 @@
     # when pilot-seaweedfs is a real running container — on a from-scratch
     # host where seaweedfs-s3-apply.yml's own container run was deferred to
     # the real apply, it isn't yet, so this whole step is deferred too.
-    - name: "Step 2b: Ensure destination bucket exists on the SeaweedFS host (idempotent)"  # noqa run-once[task]
+    #
+    # One bucket per DISTINCT bucket of the members in this run (kjelly/pilot#473
+    # PR 2): with a repository per host, members can be spread over several
+    # buckets, and this step used to create only the first host's.
+    - name: "Step 2b: Ensure every destination bucket exists on the SeaweedFS host (idempotent)"  # noqa run-once[task]
       when: >-
-        restic_s3_alias in restic_repository
+        (restic_play_buckets | length > 0)
         and (groups.get('seaweedfs-s3', []) | length > 0)
         and ((groups.get('seaweedfs-s3', []) + [inventory_hostname]) | first) not in (pilot_deferred_hosts | default([]))
         and not ansible_check_mode
@@ -428,8 +504,13 @@
         - name: "Step 2b: create destination bucket if missing"
           community.docker.docker_container_exec:
             container: pilot-seaweedfs
-            command: "sh -c \"echo 's3.bucket.create -name {{ restic_s3_bucket }}' | weed shell\""
-          when: restic_s3_bucket not in restic_seaweedfs_bucket_list.stdout
+            command: "sh -c \"echo 's3.bucket.create -name {{ item }}' | weed shell\""
+          loop: "{{ restic_play_buckets }}"
+          loop_control:
+            label: "{{ item }}"
+          # A whole-line match of the listing: a substring test would treat
+          # bucket "a" as existing because "abc" is listed.
+          when: restic_seaweedfs_bucket_list.stdout is not search('^\s*' ~ (item | regex_escape) ~ '\s', multiline=True)
           changed_when: true
 
     - name: "Restic backup configuration and service"
@@ -460,7 +541,7 @@
             content: |
               export AWS_ACCESS_KEY_ID={{ restic_aws_access_key_id | quote }}
               export AWS_SECRET_ACCESS_KEY={{ restic_aws_secret_access_key | quote }}
-              export RESTIC_REPOSITORY={{ restic_repository | quote }}
+              export RESTIC_REPOSITORY={{ restic_repository_effective | quote }}
               export RESTIC_PASSWORD={{ restic_password | quote }}
               export RESTIC_BACKUP_PATHS={{ restic_backup_paths | join(" ") | quote }}
               export RESTIC_BACKUP_PRE_HOOK={{ restic_backup_pre_hook | quote }}
@@ -625,7 +706,13 @@
         # parallel backup step, otherwise simultaneous init corrupts the
         # repository metadata and later commands fail with ciphertext
         # verification errors.
-        - name: "Step 10a: Initialize the shared restic repository once if needed"  # noqa run-once[task]
+        #
+        # One init per DISTINCT repository of the members in this run
+        # (kjelly/pilot#473 PR 2): the first member of each repository runs it,
+        # with its own env file, so it uses that repository's S3 credential and
+        # password. This used to be one init for the whole play, which left
+        # every other host's repository uninitialized once repositories differ.
+        - name: "Step 10a: Initialize each restic repository once if needed"  # noqa run-once[task]
           ansible.builtin.shell: |
             . {{ restic_env_path }}
             export HOME=/root
@@ -642,7 +729,10 @@
           register: restic_repository_init_result
           changed_when: "'created restic repository' in (restic_repository_init_result.stdout + restic_repository_init_result.stderr)"
           run_once: true
-          delegate_to: "{{ ansible_play_hosts_all | first }}"
+          delegate_to: "{{ item.init_host }}"
+          loop: "{{ restic_play_repo_groups }}"
+          loop_control:
+            label: "{{ item.init_host }}"
           when: not ansible_check_mode
 
       rescue:
