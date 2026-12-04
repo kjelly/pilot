@@ -31,10 +31,14 @@
 #
 # Required groups on the (single) node, see
 # docs/topologies/container-host-alias-topology.yaml: docker, seaweedfs-s3,
-# alertmanager, prometheus, thanos-query, dashboard, log-server. The target
-# addresses (thanos_s3_target_host, alertmanager_target_host, loki_target_host,
-# thanos_query_target_host) are deliberately NOT set here: the point is the
-# default the roles derive from the inventory, which is the node's own address.
+# alertmanager, prometheus, thanos-query, dashboard, log-server.
+# Target addresses: thanos_s3_target_host is a required input of prometheus and
+# thanos-query (it has no default, a node's address is unknown until the
+# ephemeral topology provisions it), so the run passes it as
+# -e 'thanos_s3_target_host={{ ansible_host }}' (the rendered inventory's
+# address of the node). alertmanager_target_host and loki_target_host are
+# deliberately NOT passed: the point is the default the roles derive from the
+# inventory groups.
 #
 # prometheus_site_label is required (prometheus.md section 1.5: no default); it
 # is not a secret, pass it with -e.
@@ -50,7 +54,9 @@
 #       --verify docs/verification/prometheus.md=prometheus \
 #       --verify docs/verification/thanos-query.md=thanos-query \
 #       --verify docs/verification/log-shipping.md=log-server \
-#       -- -e prometheus_site_label=site-a -e @~/.vault/<sandbox>.yaml
+#       -- -e prometheus_site_label=site-a \
+#          -e 'thanos_s3_target_host={{ ansible_host }}' \
+#          -e @~/.vault/<sandbox>.yaml
 #
 # Not covered here: the chain does not prove the second apply of every role is
 # changed=0 on a host whose resolv.conf is still the stub (that is the
