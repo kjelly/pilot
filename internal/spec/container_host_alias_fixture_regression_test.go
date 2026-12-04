@@ -2,6 +2,7 @@ package spec
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,9 +44,51 @@ type aliasFixtureRun struct {
 
 func runAliasFixture(t *testing.T, resolv, upstream string, check bool) aliasFixtureRun {
 	t.Helper()
+	// A hosts file in which this node's own name already resolves, so the runs
+	// that are about resolv.conf never touch (or depend on) the real /etc/hosts.
+	hosts := aliasScratchHosts(t, "127.0.0.1 localhost\n127.0.1.1 "+aliasNodeName(t)+"\n")
+	return runAliasFixtureHosts(t, resolv, upstream, hosts, aliasResolveFrom(hosts), check)
+}
+
+// runAliasFixtureHosts runs the fixture against scratch files. resolveArgv is the
+// command the fixture uses to ask whether the node's own name resolves (the real
+// default is `getent hosts`, which cannot be pointed at a scratch file).
+func runAliasFixtureHosts(t *testing.T, resolv, upstream, hosts string, resolveArgv []string, check bool) aliasFixtureRun {
+	t.Helper()
+	argv, err := json.Marshal(map[string]any{"container_alias_fixture_resolve_argv": resolveArgv})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return runFixturePlay(t, aliasFixturePath, []string{
 		"-e", "container_alias_fixture_resolv_path=" + resolv,
-		"-e", "container_alias_fixture_upstream_path=" + upstream}, check)
+		"-e", "container_alias_fixture_upstream_path=" + upstream,
+		"-e", "container_alias_fixture_hosts_path=" + hosts,
+		"-e", string(argv)}, check)
+}
+
+// aliasNodeName is what the fixture's `hostname` task reads on this machine.
+func aliasNodeName(t *testing.T) string {
+	t.Helper()
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		t.Skipf("no host name to resolve: %v", err)
+	}
+	return name
+}
+
+func aliasScratchHosts(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// aliasResolveFrom is a stand-in for `getent hosts <name>` that answers from a
+// scratch hosts file: rc 0 when some line lists the name as a whole word.
+func aliasResolveFrom(hosts string) []string {
+	return []string{"sh", "-c", `grep -qE "(^|[[:space:]])$1([[:space:]]|\$)" '` + hosts + `'`, "fake-getent"}
 }
 
 // runFixturePlay runs one fixture playbook against localhost (connection local,
@@ -290,6 +333,126 @@ func TestRegression_ContainerHostAliasFixtureChecksItsOwnPremise(t *testing.T) {
 	})
 }
 
+// With the stub gone, nothing synthesises the node's own name any more: on a
+// stock Ubuntu cloud image /etc/hosts holds only localhost lines and the upstream
+// DNS does not know the node, so `hostname --fqdn` fails ("Temporary failure in
+// name resolution") in audit-log-forwarding's Step 6a. The fixture keeps the name
+// resolvable the way a host that lists nameservers directly does, with one line
+// in /etc/hosts, and nothing else there is touched.
+func TestRegression_ContainerHostAliasFixtureKeepsTheNodeNameResolvable(t *testing.T) {
+	requireAnsible(t)
+	name := aliasNodeName(t)
+	line := "127.0.1.1 " + name + "\n"
+	// Lines the fixture must never touch: the aliases other roles pin, another
+	// 127.0.1.1 name, and a longer name that merely starts with this node's.
+	const others = "127.0.0.1 localhost\n" +
+		"::1 ip6-localhost ip6-loopback\n" +
+		"192.0.2.10 thanos-s3-backend\n" +
+		"192.0.2.10 alertmanager-backend\n" +
+		"192.0.2.10 loki-backend\n" +
+		"127.0.1.1 some-other-name\n"
+	longer := "127.0.1.1 " + name + "-old\n"
+
+	readHosts := func(t *testing.T, path string) string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	t.Run("a name nothing resolves gets one 127.0.1.1 line, once, and no other line changes", func(t *testing.T) {
+		up := aliasFixtureUpstream
+		resolv, _, upstream := aliasFixtureScratch(t, &up)
+		before := others + longer
+		hosts := aliasScratchHosts(t, before)
+		resolve := aliasResolveFrom(hosts)
+
+		first := runAliasFixtureHosts(t, resolv, upstream, hosts, resolve, false)
+		if first.exitCode != 0 || first.failed != 0 || first.changed != 2 {
+			t.Fatalf("first run: exit=%d failed=%d changed=%d, want 0/0/2 (the symlink and the hosts line):\n%s", first.exitCode, first.failed, first.changed, first.out)
+		}
+		if got := readHosts(t, hosts); got != before+line {
+			t.Fatalf("hosts = %q, want the original lines unchanged and exactly %q appended", got, line)
+		}
+		for _, check := range []bool{false, true} {
+			again := runAliasFixtureHosts(t, resolv, upstream, hosts, resolve, check)
+			if again.exitCode != 0 || again.failed != 0 || again.changed != 0 {
+				t.Fatalf("check=%v: exit=%d failed=%d changed=%d, want 0/0/0 once the name resolves:\n%s", check, again.exitCode, again.failed, again.changed, again.out)
+			}
+		}
+		if got := readHosts(t, hosts); got != before+line {
+			t.Fatalf("hosts changed on the later runs: %q", got)
+		}
+	})
+
+	t.Run("a name that already resolves, by any line, is left alone", func(t *testing.T) {
+		up := aliasFixtureUpstream
+		resolv, _, upstream := aliasFixtureScratch(t, &up)
+		before := others + "192.0.2.77 " + name + " " + name + ".example.test\n"
+		hosts := aliasScratchHosts(t, before)
+
+		run := runAliasFixtureHosts(t, resolv, upstream, hosts, aliasResolveFrom(hosts), false)
+		if run.exitCode != 0 || run.failed != 0 || run.changed != 1 {
+			t.Fatalf("exit=%d failed=%d changed=%d, want 0/0/1 (only the symlink):\n%s", run.exitCode, run.failed, run.changed, run.out)
+		}
+		if got := readHosts(t, hosts); got != before {
+			t.Fatalf("hosts was edited although the name resolves: %q", got)
+		}
+	})
+
+	t.Run("--check previews the line and writes nothing, on a symlink and on a regular resolv.conf", func(t *testing.T) {
+		up := aliasFixtureUpstream
+		hosts := aliasScratchHosts(t, others)
+		resolve := aliasResolveFrom(hosts)
+
+		resolv, stub, upstream := aliasFixtureScratch(t, &up)
+		run := runAliasFixtureHosts(t, resolv, upstream, hosts, resolve, true)
+		if run.exitCode != 0 || run.failed != 0 {
+			t.Fatalf("--check on the symlink: exit=%d failed=%d:\n%s", run.exitCode, run.failed, run.out)
+		}
+		requireStillTheStubSymlink(t, resolv, stub)
+
+		regular, noUpstream := writeScratchResolv(t, "nameserver 198.51.100.7\n")
+		run = runAliasFixtureHosts(t, regular, noUpstream, hosts, resolve, true)
+		if run.exitCode != 0 || run.failed != 0 || run.changed != 1 {
+			t.Fatalf("--check on a regular resolv.conf: exit=%d failed=%d changed=%d, want 0/0/1 (the pending line counts toward the premise):\n%s", run.exitCode, run.failed, run.changed, run.out)
+		}
+		if got := readHosts(t, hosts); got != others {
+			t.Fatalf("--check wrote to hosts: %q", got)
+		}
+	})
+
+	t.Run("when the name still does not resolve after the line, the premise assertion fails and says why", func(t *testing.T) {
+		regular, noUpstream := writeScratchResolv(t, "nameserver 198.51.100.7\n")
+		hosts := aliasScratchHosts(t, others)
+		never := []string{"false"} // a resolver that answers nothing, whatever /etc/hosts says
+
+		run := runAliasFixtureHosts(t, regular, noUpstream, hosts, never, false)
+		if run.exitCode == 0 || run.failed == 0 ||
+			!strings.Contains(run.out, "premise of this chain is not met") || !strings.Contains(run.out, "hostname --fqdn") {
+			t.Fatalf("exit=%d failed=%d, want the premise failure that names `hostname --fqdn`:\n%s", run.exitCode, run.failed, run.out)
+		}
+		// Under --check, with the line not yet in hosts, the same state is a
+		// prediction (the line would be written), so it is not a premise failure.
+		fresh := aliasScratchHosts(t, others)
+		if run := runAliasFixtureHosts(t, regular, noUpstream, fresh, never, true); run.exitCode != 0 || run.failed != 0 {
+			t.Fatalf("--check: exit=%d failed=%d, want a pass on the prediction:\n%s", run.exitCode, run.failed, run.out)
+		}
+	})
+}
+
+func writeScratchResolv(t *testing.T, content string) (resolv, missingUpstream string) {
+	t.Helper()
+	dir := t.TempDir()
+	resolv = filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(resolv, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return resolv, filepath.Join(dir, "no-upstream")
+}
+
 // The fixture is only useful on a disposable target and only through its two path
 // variables: it must not be able to reach a deploy gate or a secret.
 func TestRegression_ContainerHostAliasFixtureIsAPlainTestFixture(t *testing.T) {
@@ -301,6 +464,10 @@ func TestRegression_ContainerHostAliasFixtureIsAPlainTestFixture(t *testing.T) {
 	for _, want := range []string{
 		"container_alias_fixture_resolv_path: /etc/resolv.conf",
 		"container_alias_fixture_upstream_path: /run/systemd/resolve/resolv.conf",
+		// A real run reads and edits the real /etc/hosts and asks the real resolver;
+		// the overrides exist for the tests only.
+		"container_alias_fixture_hosts_path: /etc/hosts",
+		"container_alias_fixture_resolve_argv: [getent, hosts]",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("fixture must contain %q", want)

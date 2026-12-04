@@ -78,12 +78,34 @@
 #   pilot vm-target topology test \
 #       --topology docs/topologies/container-host-alias-topology.yaml \
 #       --playbook playbooks/test/container-host-alias-chain.yml \
-#       --verify docs/verification/prometheus.md=prometheus \
-#       --verify docs/verification/thanos-query.md=thanos-query \
 #       --verify docs/verification/log-shipping.md=log-server \
 #       -- -e prometheus_site_label=site-a \
 #          -e 'thanos_s3_target_host={{ ansible_host }}' \
 #          -e @~/.vault/<sandbox>.yaml
+#
+# Why --verify names ONLY log-shipping.md: prometheus.md and thanos-query.md
+# each have rows that their own specs (section 5, "expected to fail" tables)
+# document as failing on a single fresh node, and `pilot verify` has no row
+# filter, so a topology test that listed them could never end in PASS:
+#   thanos-query C13   the Store Gateway has loaded no block yet (the first
+#                      block of a site is uploaded about 3 hours after
+#                      Prometheus starts, see prometheus.md C22)
+#   prometheus   C22   the same wait: no block of this site is in the bucket yet
+#   prometheus   C13-C19  need host-monitoring / dcgm-exporter hosts, which this
+#                      topology deliberately does not have
+# Those two specs are therefore run by hand with `pilot verify` on the same VM
+# after the topology test, and their per-row results are recorded in the
+# evidence record's hand-written section; the rows that matter for #506 are
+# thanos-query C14 (the Compactor container reads S3) and prometheus C25 (an
+# alert really reaches Alertmanager), next to the rows that already looked at
+# the alias from inside a container: thanos-query C8 (Store Gateway) and
+# prometheus C9 (Sidecar) read S3, prometheus C11 renders the alerting block.
+# Their Expected values are not changed for this chain.
+#
+# The fixture also keeps this node's own host name resolvable (an idempotent
+# `127.0.1.1 <hostname>` line in /etc/hosts, only when the resolver does not
+# answer for it): the stub that resolv.conf pointed at used to synthesise that
+# name, and `hostname --fqdn` (audit-log-forwarding Step 6a) fails without it.
 #
 # Not covered here: the chain does not prove the second apply of every role is
 # changed=0 on a host whose resolv.conf is still the stub (that is the

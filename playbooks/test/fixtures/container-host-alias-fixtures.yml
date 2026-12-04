@@ -13,7 +13,20 @@
 #
 # What it does: while /etc/resolv.conf is still a symlink, it replaces the
 # symlink with a regular file that lists the upstream nameservers (and search
-# domains) systemd-resolved had learned. Nothing else on the host changes.
+# domains) systemd-resolved had learned. The only other change is the one that
+# replacement makes necessary: the node's own host name stays resolvable (below).
+#
+# Why the host name: the stub also synthesises the node's own name (on a stock
+# Ubuntu cloud image /etc/hosts holds only localhost lines, and the upstream DNS
+# does not know the node). With the stub gone `hostname --fqdn` fails with
+# "Temporary failure in name resolution", which audit-log-forwarding's Step 6a
+# runs. A host that really lists nameservers directly has its name in /etc/hosts
+# or in DNS, so this is a side effect of the fixture, not part of what it
+# models: when the resolver does not answer for the node's own name, one
+# `127.0.1.1 <name>` line (the Ubuntu convention) is added to /etc/hosts. The line
+# is matched by that exact name only, so the alias lines other roles pin there
+# (thanos-s3-backend, alertmanager-backend, loki-backend) and every other line are
+# never touched, and a name that already resolves is left alone.
 #
 # Idempotent: it acts only on a symlink, so a second run is changed=0, and a
 # host whose resolv.conf is already a regular file is left alone. It works under
@@ -37,6 +50,12 @@
 # files without touching the machine it runs on:
 #   container_alias_fixture_resolv_path     default /etc/resolv.conf
 #   container_alias_fixture_upstream_path   default /run/systemd/resolve/resolv.conf
+#   container_alias_fixture_hosts_path      default /etc/hosts
+#   container_alias_fixture_resolve_argv    default [getent, hosts]; the node's name is
+#                                           appended, rc 0 means it resolves. getent
+#                                           cannot be pointed at a scratch file, so the
+#                                           tests swap in a command that reads one; the
+#                                           default is what every real run uses.
 #
 # No secrets, no stage gate (playbooks/test/** is the test side of AGENTS.md
 # section 4.0): the target is whatever disposable inventory the caller names.
@@ -48,6 +67,8 @@
     container_alias_fixture_resolv_path: /etc/resolv.conf
     container_alias_fixture_upstream_path: /run/systemd/resolve/resolv.conf
     container_alias_fixture_newline: "\n"
+    container_alias_fixture_hosts_path: /etc/hosts
+    container_alias_fixture_resolve_argv: [getent, hosts]
   tasks:
     - name: Read the state of resolv.conf (a symlink is the stub)
       ansible.builtin.stat:
@@ -88,6 +109,42 @@
              | join(container_alias_fixture_newline) }}
       when: container_alias_fixture_resolv.stat.islnk | default(false)
 
+    # The resolver's answer is only meaningful once resolv.conf is what the chain
+    # will run with, so this runs after the conversion. Both the name and the
+    # answer are read for real under --check as well (they change nothing).
+    - name: Read this node's own host name
+      ansible.builtin.command: hostname
+      register: container_alias_fixture_hostname
+      changed_when: false
+      check_mode: false
+
+    - name: Ask the resolver whether this node's own host name resolves
+      ansible.builtin.command:
+        argv: "{{ container_alias_fixture_resolve_argv + [container_alias_fixture_hostname.stdout] }}"
+      register: container_alias_fixture_resolves
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # The regexp is this exact name on a 127.0.1.1 line: another name, a longer
+    # name that merely starts with this one, and every alias line stay as they are.
+    - name: Resolve this node's own host name through /etc/hosts when nothing else does
+      ansible.builtin.lineinfile:
+        path: "{{ container_alias_fixture_hosts_path }}"
+        regexp: '^127\.0\.1\.1\s+{{ container_alias_fixture_hostname.stdout | regex_escape }}(\s|$)'
+        line: "127.0.1.1 {{ container_alias_fixture_hostname.stdout }}"
+        create: true
+      register: container_alias_fixture_hosts_line
+      when: container_alias_fixture_resolves.rc != 0
+
+    - name: Ask the resolver again, now that the name should resolve
+      ansible.builtin.command:
+        argv: "{{ container_alias_fixture_resolve_argv + [container_alias_fixture_hostname.stdout] }}"
+      register: container_alias_fixture_resolves_after
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
     # The premise itself, read back from the file as it is now. Under --check a
     # symlink has not been replaced, so there is nothing to read back yet: the
     # preview below states the prediction instead (the upstream gate has already
@@ -113,12 +170,20 @@
           - (container_alias_fixture_after.content | b64decode) is regex('(?m)^nameserver [0-9A-Fa-f:.]+$')
           - "'127.0.0.53' not in (container_alias_fixture_after.content | b64decode)"
           - container_alias_fixture_after_stat.stat.isreg | default(false)
+          # Under --check the line is only previewed, so a pending one counts.
+          - >-
+            container_alias_fixture_resolves_after.rc == 0
+            or (ansible_check_mode and container_alias_fixture_hosts_line is changed)
         fail_msg: >-
           The premise of this chain is not met: {{ container_alias_fixture_resolv_path }} must be
           a regular file (not a symlink) that lists at least one nameserver and does not list
           127.0.0.53. Left as it is, systemd-resolved's stub answers a container's query from the
           host /etc/hosts and hides the defect this chain exists to show, so a run would pass
-          for the wrong reason.
+          for the wrong reason. This node's own host name ({{ container_alias_fixture_hostname.stdout }})
+          must also resolve ({{ container_alias_fixture_resolve_argv | join(' ') }}, rc
+          {{ container_alias_fixture_resolves_after.rc | default('?') }}); when it does not,
+          `hostname --fqdn` fails with "Temporary failure in name resolution", and so does
+          audit-log-forwarding's Step 6a.
       when: not (ansible_check_mode and (container_alias_fixture_resolv.stat.islnk | default(false)))
 
     - name: Say what the converted resolv.conf will hold
