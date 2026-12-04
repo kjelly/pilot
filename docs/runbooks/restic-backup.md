@@ -318,6 +318,7 @@ decommission 會先停 timer，再把正在執行的 service 以 `systemctl stop
 已記錄的限制（**尚未實測**，待在 VM 上擷取後補進 evidence）：systemd 的預設停止流程是先 SIGTERM、`TimeoutStopSec`
 （預設 90 秒）之後 SIGKILL，被 SIGKILL 的 `restic prune` 可能在 repository 留下一把過期的獨占鎖，
 其他 member 的備份會被擋到 restic 判定這把鎖過期為止；這是文件化的限制，不是已證實的行為，也沒有程式去清它。
+被停掉的執行中 service 會以 `failed` 狀態結束（真實 systemd 實測），移除 unit 檔之後仍殘留為 not-found／failed，讓 `systemctl is-system-running` 回 `degraded`；decommission 移除檔案後會對 `failed` 的 unit 執行 `systemctl reset-failed` 清掉它。
 
 **範圍之外**：systemd `EnvironmentFile=` 的同類問題（agent-controller、detection-engine）追蹤在 #390，
 S3 秘密寫進手寫 JSON／YAML（SeaweedFS `s3.json`、Thanos／Prometheus `objstore.yml`）追蹤在 #391。#399 的另一半

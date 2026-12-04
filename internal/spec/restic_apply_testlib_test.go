@@ -42,6 +42,12 @@ import (
 //   - FAKE_SYSTEMCTL_STOP_RESULT=failed: a successful `stop` of a unit that has
 //     runtime state leaves it at "failed failed" instead of removing the state,
 //     as real systemd does for a stopped oneshot that was killed.
+//   - `reset-failed` (real captures, vm-target Ubuntu 24.04.4, systemd 255.4-1ubuntu8.16):
+//     a unit whose runtime state is "failed ..." goes back to not-found/inactive
+//     (the state file is removed), rc 0; any other loaded unit is unchanged, rc
+//     0; with FAKE_SYSTEMCTL_STRICT_STOP=1 an unknown unit (no unit file, no
+//     runtime state) fails with rc 1 and "Failed to reset failed state of unit
+//     X: Unit X not loaded."
 //   - FAKE_SYSTEMCTL_STOP_NOOP=<unit,...>: `stop` of that unit exits 0 but
 //     changes nothing (a stop that did not actually stop it).
 const fakeSystemctlShim = `#!/usr/bin/env python3
@@ -140,6 +146,14 @@ if cmd == "stop":
         else:
             runtime.unlink()
     setflag("active", False)
+    sys.exit(0)
+if cmd == "reset-failed":
+    runtime = state / (unit + ".runtime")
+    if os.environ.get("FAKE_SYSTEMCTL_STRICT_STOP") and not exists and not runtime.exists():
+        sys.stderr.write("Failed to reset failed state of unit %s: Unit %s not loaded.\n" % (unit, unit))
+        sys.exit(1)
+    if runtime.exists() and runtime.read_text().split()[0] == "failed":
+        runtime.unlink()
     sys.exit(0)
 if cmd == "disable":
     setflag("enabled", False)

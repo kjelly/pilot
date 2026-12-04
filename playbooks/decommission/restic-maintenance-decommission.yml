@@ -23,6 +23,10 @@
 #     are inactive/failed. If `systemctl show` cannot answer, inspect fails
 #     (non-zero exit) instead of printing a marker, so it is never reported as
 #     done on a guess.
+#   - the stopped service ends as ActiveState=failed (a killed oneshot); after
+#     the files are removed that leaves a not-found/failed ghost that makes the
+#     host report degraded, so the failed state is cleared with
+#     `systemctl reset-failed`, only for a unit that is failed.
 # A prune that has to be SIGKILLed can leave a stale exclusive lock on the
 # repository; see docs/runbooks/restic-backup.md §5.1.
 #
@@ -304,6 +308,57 @@
               removal — refusing to report local cleanup as complete.
           when: not ansible_check_mode
 
+        # Stopping a RUNNING oneshot ends it as ActiveState=failed (real systemd
+        # 255). Once its unit file is removed and systemd reloaded, the unit stays
+        # behind as a ghost (LoadState=not-found, ActiveState=failed): it shows in
+        # `systemctl --failed` and makes `systemctl is-system-running` report
+        # degraded on a host that has been retired. Clear exactly the failed state
+        # this run left behind, from a fresh `systemctl show` after the removal.
+        # reset-failed is called only for a unit that is `failed`: for a unit that
+        # is not loaded it exits 1 ("Unit ... not loaded"). A failed reset fails
+        # the run. Documented limit: when the files are already gone and a failed
+        # ghost remains, inspect prints true, the Go executor treats the step as
+        # converged and never runs this playbook, so only the run that removes the
+        # files clears the ghost.
+        - name: "Restic-maintenance decommission — re-query the units after the removal"
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=LoadState
+              - --property=ActiveState
+              - --property=SubState
+              - "{{ item }}"
+          loop: "{{ restic_maintenance_decom_units }}"
+          register: restic_maintenance_decom_show
+          changed_when: false
+          failed_when: false
+          when: not ansible_check_mode
+
+        - name: "Gate: systemctl show must answer after the removal"
+          ansible.builtin.assert:
+            that:
+              - item.rc == 0
+              - (item.stdout_lines | default([]) | select('match', '^ActiveState=.+') | list | length) == 1
+              - (item.stdout_lines | default([]) | select('match', '^ActiveState=') | list | length) == 1
+            fail_msg: >-
+              systemctl show for {{ item.item }} did not give a usable answer
+              (rc={{ item.rc | default('?') }}, stderr: {{ item.stderr | default(item.msg | default('')) }}) —
+              cannot tell whether a failed state is left behind.
+          loop: "{{ restic_maintenance_decom_show.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: not ansible_check_mode
+
+        - name: "Restic-maintenance decommission — clear the failed state the stop left behind"
+          ansible.builtin.command:
+            argv: [systemctl, reset-failed, "{{ item }}"]
+          loop: "{{ restic_maintenance_decom_units }}"
+          when:
+            - not ansible_check_mode
+            - restic_maintenance_decom_active[item] == 'failed'
+          changed_when: true
+
       rescue:
         - name: "Restic-maintenance decommission — rescue: dump the unit status"
           ansible.builtin.command: systemctl status restic-maintenance.timer restic-maintenance.service --no-pager
@@ -356,6 +411,8 @@
               restic-maintenance local decommission FAILED: {{ ansible_failed_task.name | default('(unknown task)') }}:
               {{ ansible_failed_result.msg | default('') }}
               {{ ansible_failed_result.stderr | default('') }}
+              {{ ansible_failed_result.results | default([]) | selectattr('failed', 'defined') | selectattr('failed')
+              | map(attribute='stderr', default='') | join(' ') }}
               Service state after the failure: {{
                 'stopped (ActiveState=' ~ restic_maintenance_decom_rescue_state ~ ')'
                 if restic_maintenance_decom_rescue_state in restic_maintenance_decom_quiescent_states

@@ -2,6 +2,7 @@ package spec
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,6 +29,11 @@ import (
 //     killed with SIGTERM). The fake ends "inactive" by default and models
 //     "failed failed" with FAKE_SYSTEMCTL_STOP_RESULT=failed; the playbook has
 //     to accept both, and the failed-as-quiescent tests below pin that.
+//     `systemctl reset-failed` is modeled from real captures: a failed unit goes
+//     back to inactive (rc 0), another loaded unit is unchanged (rc 0), and with
+//     strict mode an unknown unit fails with rc 1 and "Unit X not loaded.". On
+//     real systemd the failed oneshot stays behind as a not-found/failed ghost
+//     after its unit file is removed, which the playbook has to clear.
 //   - Real systemd's SIGTERM/SIGKILL of the restic child (KillMode=control-group,
 //     TimeoutStopSec) is not exercised; only that the playbook asks systemd to
 //     stop the unit and refuses to proceed unless systemd then reports it down.
@@ -490,8 +496,10 @@ func TestRegression_ResticMaintenanceDecommissionAcceptsFailedAsQuiescent(t *tes
 		if len(h.callsMatching("stop "+decomServiceUnit)) != 1 {
 			t.Fatalf("want one stop of the service: %v", h.calls())
 		}
-		if got := h.runtimeState(decomServiceUnit); got != "failed failed" {
-			t.Fatalf("the fake should have ended the service as failed, got %q", got)
+		// The stop leaves it failed; the decommission then clears that (see
+		// ...ClearsTheFailedStateItLeavesBehind).
+		if len(h.callsMatching("reset-failed "+decomServiceUnit)) != 1 {
+			t.Fatalf("the failed state must be cleared once: %v", h.calls())
 		}
 		if h.anyMaintenanceFile() {
 			t.Fatal("files left behind")
@@ -572,6 +580,149 @@ func TestRegression_ResticMaintenanceDecommissionRescueReportsWhatIsLeft(t *test
 			if !strings.Contains(msg, h.p(rel)) {
 				t.Errorf("the rescue must list %s as present:\n%s", rel, msg)
 			}
+		}
+	})
+}
+
+// activeStateOf asks the fake systemctl what it reports for a unit now.
+func (h *resticHarness) activeStateOf(unit string) string {
+	h.t.Helper()
+	cmd := exec.Command(filepath.Join(h.bin, "systemctl"), "show", "--property=ActiveState", unit)
+	cmd.Env = append(os.Environ(), "FAKE_SYSTEMCTL_DIR="+h.state, "FAKE_UNIT_DIR="+h.p("etc/systemd/system"))
+	out, err := cmd.Output()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.resetCallsKeep(len(out))
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "ActiveState="))
+}
+
+// resetCallsKeep drops the calls.log line the helper's own `show` just wrote, so
+// assertions on the playbook's calls are not disturbed.
+func (h *resticHarness) resetCallsKeep(_ int) {
+	calls := h.calls()
+	if len(calls) == 0 {
+		return
+	}
+	calls = calls[:len(calls)-1]
+	body := ""
+	if len(calls) > 0 {
+		body = strings.Join(calls, "\n") + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(h.state, "calls.log"), []byte(body), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// On real systemd a stopped running oneshot ends as ActiveState=failed and, once
+// its unit file is removed, stays behind as a not-found/failed ghost: it is
+// listed by `systemctl --failed` and the host reports "degraded". The
+// decommission clears exactly that, and only that.
+func TestRegression_ResticMaintenanceDecommissionClearsTheFailedStateItLeavesBehind(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a stop that ends the service failed is followed by reset-failed after the reload", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "activating", "start")
+		run := h.run(decomOpts(append([]string{stopEndsFailed}, strictStop...)))
+		if run.Failed() {
+			t.Fatalf("decommission failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		calls := h.calls()
+		reload := indexOfCall(calls, "daemon-reload")
+		reset := indexOfCall(calls, "reset-failed "+decomServiceUnit)
+		if reset < 0 || reload < 0 || reset < reload {
+			t.Fatalf("reset-failed must run after daemon-reload (reload %d, reset %d): %v", reload, reset, calls)
+		}
+		if got := h.callsMatching("reset-failed"); len(got) != 1 {
+			t.Fatalf("reset-failed must be called only for the failed service: %v", got)
+		}
+		if got := h.activeStateOf(decomServiceUnit); got != "inactive" {
+			t.Fatalf("the service must end inactive, not a failed ghost, got %q", got)
+		}
+		requireMarker(t, h.run(decomOpts(strictStop, "inspect")), "true")
+	})
+
+	t.Run("a service that is already failed is reset without a stop", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "failed", "failed")
+		run := h.run(decomOpts(strictStop))
+		if run.Failed() {
+			t.Fatalf("decommission failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if got := h.callsMatching("stop " + decomServiceUnit); len(got) != 0 {
+			t.Fatalf("a failed service must not be stopped: %v", got)
+		}
+		if got := h.callsMatching("reset-failed " + decomServiceUnit); len(got) != 1 {
+			t.Fatalf("want one reset-failed of the service: %v", h.calls())
+		}
+		if got := h.activeStateOf(decomServiceUnit); got != "inactive" {
+			t.Fatalf("the service must end inactive, got %q", got)
+		}
+	})
+
+	t.Run("an idle host and a never-installed host never call reset-failed", func(t *testing.T) {
+		t.Parallel()
+		idle := newResticHarness(t)
+		idle.seedMaintenance()
+		if run := idle.run(decomOpts(strictStop)); run.Failed() {
+			t.Fatalf("idle: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if got := idle.callsMatching("reset-failed"); len(got) != 0 {
+			t.Fatalf("an inactive unit must not be reset (real systemd: rc 1 for an unloaded unit): %v", got)
+		}
+		fresh := newResticHarness(t)
+		if run := fresh.run(decomOpts(strictStop)); run.Failed() {
+			t.Fatalf("never installed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if got := fresh.callsMatching("reset-failed"); len(got) != 0 {
+			t.Fatalf("a never-installed unit must not be reset: %v", got)
+		}
+	})
+
+	t.Run("a failed reset fails the run and the rescue reports the files as gone", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "activating", "start")
+		run := h.run(decomOpts(append([]string{stopEndsFailed, "FAKE_SYSTEMCTL_FAIL=reset-failed:" + decomServiceUnit}, strictStop...)))
+		if !run.Failed() {
+			t.Fatalf("a failed reset-failed must fail the run\n%s", run.Raw)
+		}
+		if h.anyMaintenanceFile() {
+			t.Fatal("test setup: the files should be removed before the reset")
+		}
+		msg := run.messages()
+		if !strings.Contains(msg, "Files still present: none") || strings.Contains(msg, "still in place") {
+			t.Errorf("the rescue must say the files are gone:\n%s", msg)
+		}
+		if !strings.Contains(msg, "injected failure") {
+			t.Errorf("the failure of reset-failed must be surfaced:\n%s", msg)
+		}
+	})
+
+	t.Run("check mode resets nothing", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "failed", "failed")
+		run := h.run(resticRunOpts{
+			Playbook: "restic-maintenance-decommission.yml", PlaybookDir: "decommission",
+			Groups: map[string][]string{"restic-maintainer": {"localhost"}},
+			Env:    strictStop, Check: true,
+		})
+		if run.Failed() {
+			t.Fatalf("--check failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if got := h.callsMatching("reset-failed"); len(got) != 0 {
+			t.Fatalf("--check called reset-failed: %v", got)
+		}
+		if got := h.runtimeState(decomServiceUnit); got != "failed failed" {
+			t.Fatalf("--check changed the service state to %q", got)
 		}
 	})
 }
