@@ -3,6 +3,9 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,6 +18,9 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/kjelly/pilot/internal/hotfix"
+	"github.com/kjelly/pilot/internal/tools"
 )
 
 // hotfixMgrUpHarness runs the real `pilot hotfix wazuh-manager-upgrade` entry point against fake
@@ -28,6 +34,8 @@ import (
 type hotfixMgrUpHarness struct {
 	t   *testing.T
 	log string
+	// verifyCalls counts the post-upgrade acceptance runs (the seam hotfixManagerVerify stands in for the probes).
+	verifyCalls int
 }
 
 type hotfixMgrUpAdhoc struct {
@@ -42,6 +50,12 @@ type hotfixMgrUpConfig struct {
 	previewExit int
 	applyOut    string
 	applyExit   int
+	// rerunOut and rerunExit are what the second non-check run (the idempotency rerun) prints.
+	rerunOut  string
+	rerunExit int
+	// verifyRows is what the acceptance seam returns (nil: C1, C2, C3 and C12 all pass on the manager).
+	verifyRows []tools.VerifyRow
+	verifyErr  error
 }
 
 func hotfixMgrUpFixture(t *testing.T, name string) string {
@@ -70,11 +84,16 @@ func newHotfixMgrUpHarness(t *testing.T, cfg hotfixMgrUpConfig) *hotfixMgrUpHarn
 	if cfg.managers == nil {
 		cfg.managers = []string{"mgr-1"}
 	}
+	// What the manager playbook prints for each run is the real Ansible rendering of its own marker task
+	// (testdata/README.md): the preview reports planned-upgrade, the apply upgraded, the rerun already-target.
 	if cfg.previewOut == "" {
-		cfg.previewOut = hotfixMgrUpFixture(t, "ansible-recap-manager.txt")
+		cfg.previewOut = hotfixMgrUpFixture(t, "ansible-version-only-outcome-planned-upgrade.txt")
 	}
 	if cfg.applyOut == "" {
-		cfg.applyOut = hotfixMgrUpFixture(t, "ansible-recap-manager.txt")
+		cfg.applyOut = hotfixMgrUpFixture(t, "ansible-version-only-outcome-upgraded.txt")
+	}
+	if cfg.rerunOut == "" {
+		cfg.rerunOut = hotfixMgrUpFixture(t, "ansible-version-only-outcome-already-target.txt")
 	}
 	if len(cfg.adhoc) == 0 {
 		cfg.adhoc = []hotfixMgrUpAdhoc{{doc: hotfixMgrUpVersionDoc(t, "4.14.1")}}
@@ -91,6 +110,7 @@ func newHotfixMgrUpHarness(t *testing.T, cfg hotfixMgrUpConfig) *hotfixMgrUpHarn
 	logPath := filepath.Join(work, "calls.log")
 	preview := write("preview.out", cfg.previewOut)
 	apply := write("apply.out", cfg.applyOut)
+	rerun := write("rerun.out", cfg.rerunOut)
 	for i, response := range cfg.adhoc {
 		write(fmt.Sprintf("adhoc.%d", i+1), response.doc)
 		write(fmt.Sprintf("adhoc.%d.exit", i+1), fmt.Sprint(response.exit))
@@ -118,7 +138,10 @@ exit $(cat "$f.exit")
 echo "ansible-playbook $*" >> '` + logPath + `'
 case "$*" in
   *--check*) cat '` + preview + `'; exit ` + fmt.Sprint(cfg.previewExit) + ` ;;
-  *) cat '` + apply + `'; exit ` + fmt.Sprint(cfg.applyExit) + ` ;;
+  *) count='` + work + `/apply.count'
+     n=$(cat "$count" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$count"
+     if [ "$n" -eq 1 ]; then cat '` + apply + `'; exit ` + fmt.Sprint(cfg.applyExit) + `; fi
+     cat '` + rerun + `'; exit ` + fmt.Sprint(cfg.rerunExit) + ` ;;
 esac
 `,
 	}
@@ -140,13 +163,15 @@ esac
 		tty                                       func() bool
 		data                                      string
 		prompt                                    *promptAutomation
+		verify                                    func(context.Context, hotfixManagerVerifyParams) ([]tools.VerifyRow, error)
 	}{hotfixMgrUpDirFlag, hotfixMgrUpInventoryFlag, hotfixMgrUpTimeoutFlag, stageFlag, stagingAttestedHoursFlag, limitFlag,
-		hotfixMgrUpForceFlag, hotfixMgrUpPreviewOnlyFlag, hotfixStdinIsTerminal, dataDir, activePromptAutomation}
+		hotfixMgrUpForceFlag, hotfixMgrUpPreviewOnlyFlag, hotfixStdinIsTerminal, dataDir, activePromptAutomation, hotfixManagerVerify}
 	t.Cleanup(func() {
 		hotfixMgrUpDirFlag, hotfixMgrUpInventoryFlag, hotfixMgrUpTimeoutFlag = prev.dir, prev.inv, prev.timeout
 		stageFlag, stagingAttestedHoursFlag, limitFlag = prev.stage, prev.attested, prev.limit
 		hotfixMgrUpForceFlag, hotfixMgrUpPreviewOnlyFlag, hotfixStdinIsTerminal = prev.force, prev.preview, prev.tty
 		dataDir, activePromptAutomation = prev.data, prev.prompt
+		hotfixManagerVerify = prev.verify
 	})
 	dataDir = t.TempDir()
 	hotfixMgrUpDirFlag, hotfixMgrUpInventoryFlag, hotfixMgrUpTimeoutFlag = work, "inventory.yml", "30s"
@@ -154,7 +179,27 @@ esac
 	hotfixMgrUpForceFlag, hotfixMgrUpPreviewOnlyFlag = false, false
 	hotfixStdinIsTerminal = func() bool { return false }
 	activePromptAutomation = nil
-	return &hotfixMgrUpHarness{t: t, log: logPath}
+	h := &hotfixMgrUpHarness{t: t, log: logPath}
+	hotfixManagerVerify = func(_ context.Context, p hotfixManagerVerifyParams) ([]tools.VerifyRow, error) {
+		h.verifyCalls++
+		if p.Manager != "mgr-1" || p.Inventory == "" || p.Writer == nil {
+			t.Errorf("the acceptance was asked with %+v: it needs the manager, the inventory and the run's evidence writer", p)
+		}
+		if cfg.verifyErr != nil || cfg.verifyRows != nil {
+			return cfg.verifyRows, cfg.verifyErr
+		}
+		return hotfixMgrUpPassingRows("mgr-1"), nil
+	}
+	return h
+}
+
+// hotfixMgrUpPassingRows is the acceptance rows of a healthy manager.
+func hotfixMgrUpPassingRows(manager string) []tools.VerifyRow {
+	var rows []tools.VerifyRow
+	for _, id := range hotfix.WazuhManagerUpgradeVerifyRows() {
+		rows = append(rows, tools.VerifyRow{ID: id, Status: "pass", Host: manager})
+	}
+	return rows
 }
 
 func (h *hotfixMgrUpHarness) run() (string, error) {
@@ -198,13 +243,18 @@ func (h *hotfixMgrUpHarness) order() []string {
 		h.t.Fatal(err)
 	}
 	var out []string
+	applies := 0
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		switch {
 		case strings.HasPrefix(line, "ansible-playbook "):
-			if strings.Contains(line, "--check") {
+			switch {
+			case strings.Contains(line, "--check"):
 				out = append(out, "playbook:check")
-			} else {
+			case applies == 0:
+				applies++
 				out = append(out, "playbook:apply")
+			default:
+				out = append(out, "playbook:rerun")
 			}
 		case strings.HasPrefix(line, "ansible "):
 			out = append(out, "ansible")
@@ -260,7 +310,7 @@ func TestHotfixMgrUpPreviewOnlyObservesAndPreviewsAndChangesNothing(t *testing.T
 			t.Errorf("preview argv %q lacks %q", preview, want)
 		}
 	}
-	for _, forbidden := range []string{"wazuh_version=", "confirm_", "--tags", "wazuh_recover", "wazuh_writer_resume_owner", "target_group"} {
+	for _, forbidden := range []string{"wazuh_version=", "confirm_staging", "confirm_prod", "--tags", "wazuh_recover", "target_group"} {
 		if strings.Contains(preview, forbidden) {
 			t.Errorf("preview argv %q must not carry %q", preview, forbidden)
 		}
@@ -285,8 +335,8 @@ func TestHotfixMgrUpForceObservesPreviewsAppliesAndReadsTheVersionBack(t *testin
 	if err != nil {
 		t.Fatalf("error = %v\n%s", err, out)
 	}
-	if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check", "playbook:apply", "ansible"}) {
-		t.Fatalf("calls = %q, want observe, preview, apply, then the version read back", got)
+	if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check", "playbook:apply", "ansible", "playbook:rerun"}) {
+		t.Fatalf("calls = %q, want observe, preview, apply, the version read back and the idempotency rerun", got)
 	}
 	playbooks := h.calls("ansible-playbook")
 	if strings.Contains(playbooks[1], "--check") || !strings.Contains(playbooks[1], "-e stage=sandbox") {
@@ -316,7 +366,8 @@ func TestHotfixMgrUpCarriesNoOperatorControlledInput(t *testing.T) {
 	got := extraVars(h.calls("ansible-playbook")[0])
 	sort.Strings(got)
 	want := []string{"confirm_prod=true", "stage=prod", "staging_attested_within_hours=12",
-		"wazuh_ack_rsyslog_downtime_and_replay=true", "wazuh_docker_version=4.14.11", "wazuh_upgrade=true"}
+		"wazuh_ack_rsyslog_downtime_and_replay=true", "wazuh_confirm_previous_operation_stopped=false", "wazuh_docker_version=4.14.11",
+		"wazuh_upgrade=true", "wazuh_upgrade_only_from=4.14.1", "wazuh_writer_resume_owner="}
 	if !equalStrings(got, want) {
 		t.Errorf("-e values = %q, want exactly %q", got, want)
 	}
@@ -580,6 +631,9 @@ stage: prod
 confirm_prod: false
 confirm_staging: false
 staging_attested_within_hours: 999
+wazuh_upgrade_only_from: "4.14.9"
+wazuh_writer_resume_owner: "operator-1"
+wazuh_confirm_previous_operation_stopped: "true"
 `
 
 // lastWins resolves a run's -e values the way Ansible does for the same variable: the last one wins. A vars file
@@ -617,10 +671,11 @@ func TestHotfixMgrUpFixedValuesComeAfterTheOperatorsVarsFile(t *testing.T) {
 		t.Fatalf("error = %v\n%s", err, out)
 	}
 	calls := h.calls("ansible-playbook")
-	if len(calls) != 2 {
-		t.Fatalf("calls = %q, want the preview and the apply", calls)
+	if len(calls) != 3 {
+		t.Fatalf("calls = %q, want the preview, the apply and the idempotency rerun", calls)
 	}
-	want := map[string]string{"wazuh_upgrade": "true", "wazuh_docker_version": "4.14.11", "wazuh_ack_rsyslog_downtime_and_replay": "true", "stage": "sandbox"}
+	want := map[string]string{"wazuh_upgrade": "true", "wazuh_docker_version": "4.14.11", "wazuh_ack_rsyslog_downtime_and_replay": "true", "stage": "sandbox",
+		"wazuh_upgrade_only_from": "4.14.1", "wazuh_writer_resume_owner": "", "wazuh_confirm_previous_operation_stopped": "false"}
 	for i, call := range calls {
 		values := extraVars(call)
 		position := -1
@@ -649,7 +704,7 @@ func TestHotfixMgrUpFixedValuesComeAfterTheOperatorsVarsFile(t *testing.T) {
 // one asking for the vault password), in both runs, and --ask-become-pass stays out of the way.
 func TestHotfixMgrUpArgvPutsTheFixedValuesLastForEveryVaultShape(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "vars.yml")
-	extra := append([]string{}, "wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true", "stage=prod", "confirm_prod=true", "staging_attested_within_hours=12")
+	extra := append([]string{}, "wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true", "wazuh_upgrade_only_from=4.14.1", "wazuh_writer_resume_owner=", "wazuh_confirm_previous_operation_stopped=false", "stage=prod", "confirm_prod=true", "staging_attested_within_hours=12")
 	for name, vault := range map[string]vaultInput{
 		"plain":              {ExtraVarsFile: file},
 		"password file":      {ExtraVarsFile: file, VaultPasswordFile: "/nonexistent/pass"},
@@ -694,6 +749,9 @@ const effectivePlaybook = `- hosts: all
           confirm_staging: "{{ confirm_staging | default('UNSET') }}"
           confirm_prod: "{{ confirm_prod | default('UNSET') }}"
           staging_attested_within_hours: "{{ staging_attested_within_hours | default('UNSET') }}"
+          wazuh_upgrade_only_from: "{{ wazuh_upgrade_only_from | default('UNSET') }}"
+          wazuh_writer_resume_owner: "{{ wazuh_writer_resume_owner | default('UNSET') }}"
+          wazuh_confirm_previous_operation_stopped: "{{ wazuh_confirm_previous_operation_stopped | default('UNSET') }}"
 `
 
 // realAnsibleEffective runs the real ansible-playbook with the argv the command builds (the playbook swapped for
@@ -726,7 +784,7 @@ func realAnsibleEffective(t *testing.T, argv func(playbook, inv string) []string
 	for _, m := range regexp.MustCompile(`(?m)^\s+"(\w+)": ("[^"]*"|[^,\s]+),?$`).FindAllStringSubmatch(string(out), -1) {
 		effective[m[1]] = strings.ToLower(strings.Trim(m[2], `"`))
 	}
-	if len(effective) < 7 {
+	if len(effective) < 10 {
 		t.Fatalf("could not read the effective values from:\n%s", out)
 	}
 	return effective
@@ -740,7 +798,12 @@ func TestHotfixMgrUpFixedValuesWinUnderRealAnsible(t *testing.T) {
 		t.Fatal(err)
 	}
 	vault := vaultInput{ExtraVarsFile: vars}
-	fixed := []string{"wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true"}
+	// The fixed input is the command's own (production) list, so a pin that is dropped from it shows up as the
+	// vars file's value winning below.
+	fixed, err := hotfix.ManagerUpgradeExtraVars("4.14.1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name  string
 		extra []string
@@ -748,7 +811,8 @@ func TestHotfixMgrUpFixedValuesWinUnderRealAnsible(t *testing.T) {
 		check []bool
 	}{
 		{"sandbox", append(append([]string{}, fixed...), "stage=sandbox"),
-			map[string]string{"wazuh_upgrade": "true", "wazuh_docker_version": "4.14.11", "wazuh_ack_rsyslog_downtime_and_replay": "true", "stage": "sandbox"}, []bool{true, false}},
+			map[string]string{"wazuh_upgrade": "true", "wazuh_docker_version": "4.14.11", "wazuh_ack_rsyslog_downtime_and_replay": "true", "stage": "sandbox",
+				"wazuh_upgrade_only_from": "4.14.1", "wazuh_writer_resume_owner": "", "wazuh_confirm_previous_operation_stopped": "false"}, []bool{true, false}},
 		{"staging", append(append([]string{}, fixed...), "stage=staging", "confirm_staging=true"),
 			map[string]string{"stage": "staging", "confirm_staging": "true", "wazuh_docker_version": "4.14.11"}, []bool{true}},
 		{"prod", append(append([]string{}, fixed...), "stage=prod", "confirm_prod=true", "staging_attested_within_hours=12"),
@@ -780,7 +844,8 @@ func TestHotfixMgrUpFixedValuesWinUnderRealAnsible(t *testing.T) {
 			}
 			return append(args, vault.args()...)
 		})
-		want := map[string]string{"wazuh_upgrade": "false", "wazuh_docker_version": "4.14.9", "wazuh_ack_rsyslog_downtime_and_replay": "false", "stage": "prod"}
+		want := map[string]string{"wazuh_upgrade": "false", "wazuh_docker_version": "4.14.9", "wazuh_ack_rsyslog_downtime_and_replay": "false", "stage": "prod",
+			"wazuh_upgrade_only_from": "4.14.9", "wazuh_writer_resume_owner": "operator-1", "wazuh_confirm_previous_operation_stopped": "true"}
 		for key, w := range want {
 			if got[key] != w {
 				t.Errorf("control: real Ansible resolves %s = %q, want the file's %q", key, got[key], w)
@@ -889,5 +954,432 @@ func TestHotfixMgrUpIsRegisteredUnderHotfix(t *testing.T) {
 	}
 	if sub.Args == nil {
 		t.Errorf("the subcommand must reject positional arguments")
+	}
+}
+
+type hotfixMgrUpEvent struct {
+	typ, step, op string
+	payload       map[string]any
+	exit          sql.NullInt64
+}
+
+// hotfixMgrUpEvents reads back the events of the one run the command recorded (the append-only stream the
+// evidence store keeps), in order.
+func hotfixMgrUpEvents(t *testing.T, runID string) []hotfixMgrUpEvent {
+	t.Helper()
+	rows, err := storeDB(t).Query(`SELECT type, COALESCE(step, ''), operation_id, payload_json, exit_code FROM delivery_events WHERE run_id=? ORDER BY seq`, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var events []hotfixMgrUpEvent
+	for rows.Next() {
+		var e hotfixMgrUpEvent
+		var payload string
+		if err := rows.Scan(&e.typ, &e.step, &e.op, &payload, &e.exit); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(payload), &e.payload); err != nil {
+			t.Fatalf("event %s has a payload that is not JSON: %v", e.op, err)
+		}
+		events = append(events, e)
+	}
+	return events
+}
+
+// hotfixMgrUpSteps is step -> status of the step_finished events of a run.
+func hotfixMgrUpSteps(events []hotfixMgrUpEvent) map[string]string {
+	steps := map[string]string{}
+	for _, e := range events {
+		if e.typ == "step_finished" {
+			steps[e.step], _ = e.payload["status"].(string)
+		}
+	}
+	return steps
+}
+
+// hotfixMgrUpObservation is the hotfix_observation event of one step, or nil.
+func hotfixMgrUpObservation(events []hotfixMgrUpEvent, step string) map[string]any {
+	for _, e := range events {
+		if e.typ == "hotfix_observation" && e.step == step {
+			return e.payload
+		}
+	}
+	return nil
+}
+
+func hotfixMgrUpForced(t *testing.T, cfg hotfixMgrUpConfig) (*hotfixMgrUpHarness, string, error) {
+	t.Helper()
+	if cfg.adhoc == nil {
+		cfg.adhoc = []hotfixMgrUpAdhoc{{doc: hotfixMgrUpVersionDoc(t, "4.14.1")}, {doc: hotfixMgrUpVersionDoc(t, "4.14.11")}}
+	}
+	h := newHotfixMgrUpHarness(t, cfg)
+	hotfixMgrUpForceFlag = true
+	out, err := h.run()
+	return h, out, err
+}
+
+// H1: the whole chain, and the durable record of it.
+func TestHotfixMgrUpRecordsTheWholeChainInTheDeliveryHistory(t *testing.T) {
+	h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{adhoc: []hotfixMgrUpAdhoc{
+		{doc: hotfixMgrUpVersionDoc(t, "4.14.1")}, {doc: hotfixMgrUpVersionDoc(t, "4.14.11")}}})
+	// A vars file full of values that must never reach the record.
+	vars := filepath.Join(hotfixMgrUpDirFlag, ".vault", "main.yaml")
+	if err := os.MkdirAll(filepath.Dir(vars), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vars, []byte("wazuh_writer_resume_owner: sentinel-owner-8841\nsecret_thing: sentinel-secret-8841\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hotfixMgrUpForceFlag = true
+	out, err := h.run()
+	if err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	if h.verifyCalls != 1 {
+		t.Errorf("the acceptance ran %d times, want once", h.verifyCalls)
+	}
+	run := onlyRun(t)
+	if run.outcome != "success" || run.exit != 0 {
+		t.Fatalf("run = %+v, want a successful delivery record", run)
+	}
+	events := hotfixMgrUpEvents(t, run.id)
+	steps := hotfixMgrUpSteps(events)
+	for _, step := range []string{"preview", "apply", "verify", "idempotency"} {
+		if steps[step] != "success" {
+			t.Errorf("step %s = %q, want success (steps %v)", step, steps[step], steps)
+		}
+	}
+	for step, want := range map[string]map[string]any{
+		"observe":             {"status": "success", "release": "4.14.1"},
+		"preview-outcome":     {"outcome": "planned-upgrade", "source": "4.14.1", "target": "4.14.11"},
+		"apply-outcome":       {"outcome": "upgraded", "source": "4.14.1", "target": "4.14.11"},
+		"version-after":       {"release": "4.14.11"},
+		"idempotency-outcome": {"outcome": "already-target", "source": "4.14.11", "target": "4.14.11"},
+	} {
+		got := hotfixMgrUpObservation(events, step)
+		for key, value := range want {
+			if got[key] != value {
+				t.Errorf("observation %s[%s] = %v, want %v (%v)", step, key, got[key], value, got)
+			}
+		}
+	}
+	started := events[0]
+	if started.typ != "run_started" || started.payload["stage"] != "sandbox" || started.payload["playbook"] != hotfix.WazuhManagerUpgradePlaybook {
+		t.Errorf("run_started = %+v", started.payload)
+	}
+	if hosts, _ := started.payload["hosts"].([]any); len(hosts) != 1 || hosts[0] != "mgr-1" {
+		t.Errorf("hosts = %v, want the one manager", started.payload["hosts"])
+	}
+	metadata, _ := started.payload["metadata"].(map[string]any)
+	if metadata["hotfix"] != "wazuh-manager-upgrade" || metadata["target_release"] != "4.14.11" || metadata["mode"] != "force" {
+		t.Errorf("metadata = %v", metadata)
+	}
+	// Nothing from the operator's vars file (or any password) is in the stream.
+	var all strings.Builder
+	rows, err := storeDB(t).Query(`SELECT payload_json FROM delivery_events`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			t.Fatal(err)
+		}
+		all.WriteString(payload)
+	}
+	for _, leaked := range []string{"sentinel-owner-8841", "sentinel-secret-8841"} {
+		if strings.Contains(all.String(), leaked) {
+			t.Errorf("the delivery record contains %q from the operator's vars file", leaked)
+		}
+	}
+}
+
+// H2: the same-arguments rerun must change nothing and must say already-target.
+func TestHotfixMgrUpIdempotencyRerunMustChangeNothingAndReportAlreadyTarget(t *testing.T) {
+	changed := strings.Replace(hotfixMgrUpFixture(t, "ansible-version-only-outcome-already-target.txt"), "changed=0", "changed=2", 1)
+	for name, tc := range map[string]struct {
+		cfg  hotfixMgrUpConfig
+		want string
+	}{
+		"changed":          {hotfixMgrUpConfig{rerunOut: changed}, "changed=2"},
+		"not already":      {hotfixMgrUpConfig{rerunOut: hotfixMgrUpFixture(t, "ansible-version-only-outcome-upgraded.txt")}, "必須是 already-target"},
+		"no marker":        {hotfixMgrUpConfig{rerunOut: hotfixMgrUpFixture(t, "ansible-recap-manager.txt")}, "PILOT_WAZUH_CENTRAL"},
+		"rerun fails":      {hotfixMgrUpConfig{rerunOut: hotfixMgrUpFixture(t, "ansible-coordinator-refusal.txt"), rerunExit: 2}, "冪等重跑的 ansible-playbook 結束碼 2"},
+		"no manager recap": {hotfixMgrUpConfig{rerunOut: hotfixMgrUpFixture(t, "ansible-recap-no-hosts.txt")}, "PLAY RECAP 沒有 manager mgr-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, out, err := hotfixMgrUpForced(t, tc.cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q\n%s", err, tc.want, out)
+			}
+			if strings.Contains(out, "已升級 4.14.1 → 4.14.11") {
+				t.Errorf("a failed idempotency rerun still printed the success line:\n%s", out)
+			}
+			if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check", "playbook:apply", "ansible", "playbook:rerun"}) {
+				t.Errorf("calls = %q (a failed rerun must not trigger anything else, in particular no rollback run)", got)
+			}
+			run := onlyRun(t)
+			if run.outcome != "failed" || run.exit != 1 {
+				t.Errorf("run = %+v, want a failed record", run)
+			}
+			if steps := hotfixMgrUpSteps(hotfixMgrUpEvents(t, run.id)); steps["verify"] != "success" || steps["idempotency"] != "failed" {
+				t.Errorf("steps = %v, want verify success and idempotency failed", steps)
+			}
+		})
+	}
+}
+
+// H3: an apply that finds the manager already on the target did not upgrade it; it must not say it did.
+func TestHotfixMgrUpApplyThatFindsTheTargetIsNotAnUpgrade(t *testing.T) {
+	h, out, err := hotfixMgrUpForced(t, hotfixMgrUpConfig{applyOut: hotfixMgrUpFixture(t, "ansible-version-only-outcome-already-target.txt")})
+	if err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	if strings.Contains(out, "已升級 4.14.1 → 4.14.11") {
+		t.Errorf("claims an upgrade this run did not do:\n%s", out)
+	}
+	for _, want := range []string{"在套用時已是 4.14.11", "這次執行沒有做升級", "already-target"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	run := onlyRun(t)
+	if got := hotfixMgrUpObservation(hotfixMgrUpEvents(t, run.id), "apply-outcome"); got["outcome"] != "already-target" {
+		t.Errorf("the record does not say the apply found the target: %v", got)
+	}
+	if got := h.order(); len(got) != 5 {
+		t.Errorf("calls = %q: the verification and the rerun still run", got)
+	}
+}
+
+// The preview already finding the target (somebody else finished the upgrade after the observation): nothing is
+// applied, the run is a cancelled record, the command is not an error.
+func TestHotfixMgrUpPreviewThatFindsTheTargetAppliesNothing(t *testing.T) {
+	h, out, err := hotfixMgrUpForced(t, hotfixMgrUpConfig{previewOut: hotfixMgrUpFixture(t, "ansible-version-only-outcome-already-target.txt")})
+	if err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check"}) {
+		t.Fatalf("calls = %q, an already-upgraded manager must never reach the apply", got)
+	}
+	if !strings.Contains(out, "在預覽時已是目標版本") || strings.Contains(out, "已升級") {
+		t.Errorf("output = %s", out)
+	}
+	if run := onlyRun(t); run.outcome != "cancelled" || run.exit != 0 {
+		t.Errorf("run = %+v, want a cancelled record", run)
+	}
+}
+
+// H4: a playbook that exits 0 without the coordinator's report did not run the version-only path.
+func TestHotfixMgrUpExitZeroWithoutTheCoordinatorsReportIsNotSuccess(t *testing.T) {
+	recap := hotfixMgrUpFixture(t, "ansible-recap-manager.txt")
+	for name, tc := range map[string]struct {
+		cfg   hotfixMgrUpConfig
+		order []string
+		want  string
+	}{
+		"preview": {hotfixMgrUpConfig{previewOut: recap}, []string{"ansible", "playbook:check"}, "預覽：playbook 的輸出沒有 version-only 的 coordinator 回報"},
+		"apply":   {hotfixMgrUpConfig{applyOut: recap}, []string{"ansible", "playbook:check", "playbook:apply"}, "套用的 ansible-playbook 結束碼是 0，但playbook 的輸出沒有 version-only 的 coordinator 回報"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, out, err := hotfixMgrUpForced(t, tc.cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q\n%s", err, tc.want, out)
+			}
+			if got := h.order(); !equalStrings(got, tc.order) {
+				t.Errorf("calls = %q, want %q", got, tc.order)
+			}
+			if h.verifyCalls != 0 {
+				t.Errorf("the acceptance ran after a run that did not report")
+			}
+			if run := onlyRun(t); run.outcome != "failed" || run.exit != 1 {
+				t.Errorf("run = %+v, want a failed record", run)
+			}
+		})
+	}
+	// A report that is there but is not the upgrade that was confirmed is no better.
+	wrongSource := func(fixture string) string {
+		return strings.Replace(hotfixMgrUpFixture(t, fixture), "source=4.14.1 ", "source=4.14.9 ", 1)
+	}
+	for name, tc := range map[string]struct {
+		cfg  hotfixMgrUpConfig
+		want string
+	}{
+		"preview from another release": {hotfixMgrUpConfig{previewOut: wrongSource("ansible-version-only-outcome-planned-upgrade.txt")}, "與觀察到的 4.14.1 → 4.14.11 不符"},
+		"apply from another release":   {hotfixMgrUpConfig{applyOut: wrongSource("ansible-version-only-outcome-upgraded.txt")}, "與確認的 4.14.1 → 4.14.11 不符"},
+		"apply that only planned":      {hotfixMgrUpConfig{applyOut: hotfixMgrUpFixture(t, "ansible-version-only-outcome-planned-upgrade.txt")}, "與確認的 4.14.1 → 4.14.11 不符"},
+		"preview that already did":     {hotfixMgrUpConfig{previewOut: hotfixMgrUpFixture(t, "ansible-version-only-outcome-upgraded.txt")}, "與觀察到的 4.14.1 → 4.14.11 不符"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, out, err := hotfixMgrUpForced(t, tc.cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q\n%s", err, tc.want, out)
+			}
+			if h.verifyCalls != 0 {
+				t.Errorf("the acceptance ran after a mismatching report")
+			}
+		})
+	}
+}
+
+// H5: the acceptance rows are part of success, and a failure of them rolls nothing back.
+func TestHotfixMgrUpAcceptanceFailureIsAFailureWithoutARollback(t *testing.T) {
+	withRow := func(id, status string) []tools.VerifyRow {
+		var rows []tools.VerifyRow
+		for _, base := range hotfixMgrUpPassingRows("mgr-1") {
+			if base.ID == id {
+				rows = append(rows, tools.VerifyRow{ID: id, Status: status, Host: "mgr-1", Detail: "probe said no"})
+			} else {
+				rows = append(rows, base)
+			}
+		}
+		return rows
+	}
+	for name, tc := range map[string]struct {
+		cfg  hotfixMgrUpConfig
+		want string
+	}{
+		"C12 fails":         {hotfixMgrUpConfig{verifyRows: withRow("C12", "fail")}, "C12 在 mgr-1 失敗：probe said no"},
+		"C1 fails":          {hotfixMgrUpConfig{verifyRows: withRow("C1", "fail")}, "C1 在 mgr-1 失敗"},
+		"C3 skipped":        {hotfixMgrUpConfig{verifyRows: withRow("C3", "skip")}, "C3 的狀態是 skip，不是 pass"},
+		"C2 not applicable": {hotfixMgrUpConfig{verifyRows: withRow("C2", "not_applicable")}, "C2 的狀態是 not_applicable"},
+		"a row never ran":   {hotfixMgrUpConfig{verifyRows: hotfixMgrUpPassingRows("mgr-1")[:3]}, "C12 沒有在 manager mgr-1 上留下結果"},
+		"no rows at all":    {hotfixMgrUpConfig{verifyRows: []tools.VerifyRow{}}, "C1 沒有在 manager mgr-1 上留下結果"},
+		"the probe errors":  {hotfixMgrUpConfig{verifyErr: errors.New("ansible exploded")}, "驗收沒能執行，不當作成功（沒有自動回復）：ansible exploded"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, out, err := hotfixMgrUpForced(t, tc.cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q\n%s", err, tc.want, out)
+			}
+			if strings.Contains(out, "已升級 4.14.1 → 4.14.11") {
+				t.Errorf("success line printed after a failed acceptance:\n%s", out)
+			}
+			// The upgrade is done: no further playbook run of any kind (no rerun, no rollback run).
+			if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check", "playbook:apply", "ansible"}) {
+				t.Errorf("calls = %q, a failed acceptance must stop after the version read-back", got)
+			}
+			run := onlyRun(t)
+			if run.outcome != "failed" || run.exit != 1 {
+				t.Errorf("run = %+v, want failed (not rolled_back)", run)
+			}
+			steps := hotfixMgrUpSteps(hotfixMgrUpEvents(t, run.id))
+			if steps["apply"] != "success" || steps["verify"] != "failed" || steps["rollback"] != "" || steps["idempotency"] != "" {
+				t.Errorf("steps = %v", steps)
+			}
+		})
+	}
+}
+
+// H6: a run that stops before the apply is still one record, with the outcome it really had.
+func TestHotfixMgrUpRunsThatChangeNothingAreRecordedToo(t *testing.T) {
+	t.Run("preview-only", func(t *testing.T) {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{})
+		hotfixMgrUpPreviewOnlyFlag = true
+		if out, err := h.run(); err != nil {
+			t.Fatalf("error = %v\n%s", err, out)
+		}
+		if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check"}) {
+			t.Fatalf("calls = %q", got)
+		}
+		run := onlyRun(t)
+		if run.outcome != "cancelled" || run.exit != 0 {
+			t.Fatalf("run = %+v, want a cancelled record", run)
+		}
+		events := hotfixMgrUpEvents(t, run.id)
+		if steps := hotfixMgrUpSteps(events); steps["preview"] != "success" {
+			t.Errorf("steps = %v", steps)
+		}
+		if metadata, _ := events[0].payload["metadata"].(map[string]any); metadata["mode"] != "preview-only" {
+			t.Errorf("metadata = %v", metadata)
+		}
+	})
+	t.Run("declined at the prompt", func(t *testing.T) {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{})
+		hotfixStdinIsTerminal = func() bool { return true }
+		activePromptAutomation = &promptAutomation{useDefaults: true}
+		if out, err := h.run(); err != nil {
+			t.Fatalf("error = %v\n%s", err, out)
+		}
+		if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check"}) {
+			t.Fatalf("calls = %q", got)
+		}
+		if run := onlyRun(t); run.outcome != "cancelled" || run.exit != 0 {
+			t.Fatalf("run = %+v, want a cancelled record", run)
+		}
+	})
+	t.Run("already at the target", func(t *testing.T) {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{adhoc: []hotfixMgrUpAdhoc{{doc: hotfixMgrUpVersionDoc(t, "4.14.11")}}})
+		hotfixMgrUpForceFlag = true
+		if out, err := h.run(); err != nil {
+			t.Fatalf("error = %v\n%s", err, out)
+		}
+		run := onlyRun(t)
+		if run.outcome != "success" {
+			t.Fatalf("run = %+v", run)
+		}
+		if got := hotfixMgrUpObservation(hotfixMgrUpEvents(t, run.id), "observe"); got["release"] != "4.14.11" {
+			t.Errorf("observation = %v", got)
+		}
+	})
+	t.Run("refused version", func(t *testing.T) {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{adhoc: []hotfixMgrUpAdhoc{{doc: hotfixMgrUpVersionDoc(t, "4.14.9")}}})
+		hotfixMgrUpForceFlag = true
+		if _, err := h.run(); err == nil {
+			t.Fatal("expected a refusal")
+		}
+		if run := onlyRun(t); run.outcome != "failed" || run.exit != 1 {
+			t.Fatalf("run = %+v, want a failed record", run)
+		}
+	})
+	t.Run("unreadable observation", func(t *testing.T) {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{adhoc: []hotfixMgrUpAdhoc{{doc: hotfixMgrUpFixture(t, "ansible-adhoc-unreachable.json"), exit: 4}}})
+		hotfixMgrUpForceFlag = true
+		if _, err := h.run(); err == nil {
+			t.Fatal("expected a refusal")
+		}
+		run := onlyRun(t)
+		if run.outcome != "failed" || run.exit != 1 {
+			t.Fatalf("run = %+v, want a failed record", run)
+		}
+		if got := hotfixMgrUpObservation(hotfixMgrUpEvents(t, run.id), "observe"); got["status"] != "failed" {
+			t.Errorf("observation = %v", got)
+		}
+	})
+	t.Run("failed preview", func(t *testing.T) {
+		h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{previewOut: hotfixMgrUpFixture(t, "ansible-coordinator-refusal.txt"), previewExit: 2})
+		hotfixMgrUpForceFlag = true
+		if _, err := h.run(); err == nil {
+			t.Fatal("expected a refusal")
+		}
+		run := onlyRun(t)
+		if run.outcome != "failed" || run.exit != 1 {
+			t.Fatalf("run = %+v", run)
+		}
+		if steps := hotfixMgrUpSteps(hotfixMgrUpEvents(t, run.id)); steps["preview"] != "failed" || steps["apply"] != "" {
+			t.Errorf("steps = %v", steps)
+		}
+	})
+}
+
+// The judge of the acceptance rows: what counts as a pass, and what does not.
+func TestJudgeManagerVerifyRows(t *testing.T) {
+	want := hotfix.WazuhManagerUpgradeVerifyRows()
+	if got := strings.Join(want, ","); got != "C1,C2,C3,C12" {
+		t.Fatalf("the acceptance rows are %s, want C1,C2,C3,C12", got)
+	}
+	pass := hotfixMgrUpPassingRows("mgr-1")
+	if err := judgeManagerVerifyRows(pass, "mgr-1", want); err != nil {
+		t.Errorf("all rows pass: %v", err)
+	}
+	other := hotfixMgrUpPassingRows("other-host")
+	if err := judgeManagerVerifyRows(other, "mgr-1", want); err == nil || !strings.Contains(err.Error(), "C1 沒有在 manager mgr-1 上留下結果") {
+		t.Errorf("rows of another host must not stand for the manager's: %v", err)
+	}
+	extra := append(append([]tools.VerifyRow{}, pass...), tools.VerifyRow{ID: "C9", Status: "fail", Host: "mgr-1", Detail: "x"})
+	if err := judgeManagerVerifyRows(extra, "mgr-1", want); err == nil || !strings.Contains(err.Error(), "C9") {
+		t.Errorf("any failing row is a failure: %v", err)
 	}
 }

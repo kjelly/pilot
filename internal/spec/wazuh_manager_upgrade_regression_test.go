@@ -218,15 +218,42 @@ func TestRegression_WazuhManagerUpgradeHotfixNamesMatchThePlaybook(t *testing.T)
 	if installs == nil || installs[1] != hotfix.CoordinatorInstallPath {
 		t.Errorf("the playbook installs the coordinator at %v, the hotfix reads it at %q", installs, hotfix.CoordinatorInstallPath)
 	}
-	for _, name := range []string{hotfix.UpgradeAuthorizationVar, hotfix.TargetReleaseVar, hotfix.RsyslogAckVar} {
+	for _, name := range []string{hotfix.UpgradeAuthorizationVar, hotfix.TargetReleaseVar, hotfix.RsyslogAckVar,
+		hotfix.UpgradeOnlyFromVar, hotfix.WriterResumeOwnerVar, hotfix.ConfirmPreviousStoppedVar} {
 		if !strings.Contains(raw, name) {
 			t.Errorf("the hotfix passes -e %s, which %s never reads", name, hotfix.WazuhManagerUpgradePlaybook)
 		}
 	}
-	// The three fixed values are the whole input, and the coordinator is asked by --upgrade only through the
-	// playbook's own rendering of wazuh_upgrade (never by a flag the command could add).
-	if want := []string{"wazuh_upgrade=true", "wazuh_docker_version=" + hotfix.WazuhManagerUpgradeTarget, "wazuh_ack_rsyslog_downtime_and_replay=true"}; strings.Join(hotfix.ManagerUpgradeExtraVars(), " ") != strings.Join(want, " ") {
-		t.Errorf("ManagerUpgradeExtraVars = %v, want %v", hotfix.ManagerUpgradeExtraVars(), want)
+	// The fixed values are the whole input (the release the command observed is the only one that is not a
+	// constant), and the coordinator is asked by --upgrade and --upgrade-only-from only through the playbook's own
+	// rendering of the two variables (never by a flag the command could add).
+	got, err := hotfix.ManagerUpgradeExtraVars("4.14.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"wazuh_upgrade=true", "wazuh_docker_version=" + hotfix.WazuhManagerUpgradeTarget, "wazuh_ack_rsyslog_downtime_and_replay=true",
+		"wazuh_upgrade_only_from=4.14.1", "wazuh_writer_resume_owner=", "wazuh_confirm_previous_operation_stopped=false"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("ManagerUpgradeExtraVars = %v, want %v", got, want)
+	}
+	if _, err := hotfix.ManagerUpgradeExtraVars("4.14.9"); err == nil {
+		t.Errorf("ManagerUpgradeExtraVars accepted a source the command does not list")
+	}
+	// The coordinator's flag and its outcome words, and the marker the playbook prints and the command parses.
+	coordinator := readRepoFile(t, "playbooks/apply/files/wazuh-transaction.py")
+	if !strings.Contains(raw, "--upgrade-only-from") || !strings.Contains(coordinator, "--upgrade-only-from") {
+		t.Errorf("the playbook and the coordinator must both name --upgrade-only-from")
+	}
+	for _, outcome := range []string{hotfix.OutcomeUpgraded, hotfix.OutcomeAlreadyTarget, hotfix.OutcomePlannedUpgrade} {
+		if !strings.Contains(coordinator, "'"+outcome+"'") {
+			t.Errorf("the coordinator never reports the outcome %q the hotfix parses", outcome)
+		}
+	}
+	if !strings.Contains(raw, "PILOT_WAZUH_CENTRAL outcome={{ ") || !strings.Contains(raw, " source={{ ") || !strings.Contains(raw, " target={{ ") {
+		t.Errorf("the playbook does not print the PILOT_WAZUH_CENTRAL outcome/source/target marker the hotfix parses")
+	}
+	if _, err := hotfix.ParseCentralOutcome("PILOT_WAZUH_CENTRAL outcome=upgraded source=4.14.1 target=4.14.11"); err != nil {
+		t.Errorf("the hotfix cannot parse the marker shape the playbook prints: %v", err)
 	}
 }
 
@@ -291,11 +318,18 @@ func TestWazuhManagerUpgradeTransitionParsersFire(t *testing.T) {
 // a list item, a quoted key, or any of those inside a comment. A commented key counts because a deployment
 // configuration repository's check accepts a commented key-like line, and uncommenting it is one keystroke.
 // A prose mention such as `-e wazuh_upgrade=true` has no colon and is not a key.
-var upgradeKeyLine = regexp.MustCompile(`(?m)^[ \t]*(?:#[ \t]*)*(?:-[ \t]+)?["']?wazuh_upgrade["']?[ \t]*:`)
+var upgradeKeyLine = keyLineRegexp(hotfix.UpgradeAuthorizationVar)
 
-func upgradeKeyLines(text string) []string {
+// keyLineRegexp is upgradeKeyLine for one variable name.
+func keyLineRegexp(name string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)^[ \t]*(?:#[ \t]*)*(?:-[ \t]+)?["']?` + regexp.QuoteMeta(name) + `["']?[ \t]*:`)
+}
+
+func upgradeKeyLines(text string) []string { return keyLines(upgradeKeyLine, text) }
+
+func keyLines(re *regexp.Regexp, text string) []string {
 	var out []string
-	for _, loc := range upgradeKeyLine.FindAllStringIndex(text, -1) {
+	for _, loc := range re.FindAllStringIndex(text, -1) {
 		line := text[strings.LastIndex(text[:loc[0]+1], "\n")+1:]
 		if i := strings.Index(line, "\n"); i >= 0 {
 			line = line[:i]
@@ -333,13 +367,24 @@ func persistedInputFiles(t *testing.T) []string {
 // deployment instead, so it may only ever travel as the one `-e` that `pilot hotfix wazuh-manager-upgrade`
 // passes. Nothing else in the program may supply it either.
 func TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted(t *testing.T) {
+	// The single-use authorization and the release the hotfix observed travel the same way: as `-e` values of
+	// `pilot hotfix wazuh-manager-upgrade` only. A standing wazuh_upgrade_only_from would hand every later
+	// deployment the version-only path (the play would end for the host before the ordinary tasks).
+	for _, name := range []string{hotfix.UpgradeAuthorizationVar, hotfix.UpgradeOnlyFromVar} {
+		t.Run(name, func(t *testing.T) { checkNeverPersisted(t, name) })
+	}
+}
+
+func checkNeverPersisted(t *testing.T, name string) {
+	t.Helper()
+	keyRe := keyLineRegexp(name)
 	for _, path := range persistedInputFiles(t) {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue // an example that does not exist is not a persisted value
 		}
-		for _, line := range upgradeKeyLines(string(data)) {
-			t.Errorf("%s has a line shaped like the single-use authorization being assigned: %q", path, line)
+		for _, line := range keyLines(keyRe, string(data)) {
+			t.Errorf("%s has a line shaped like %s being assigned: %q", path, name, line)
 		}
 		if strings.Contains(path, "contracts") {
 			var c struct {
@@ -349,7 +394,7 @@ func TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted(t *testing.T) {
 			}
 			if err := yaml.Unmarshal(data, &c); err == nil {
 				for _, v := range c.GroupVars {
-					if v.Name == hotfix.UpgradeAuthorizationVar {
+					if v.Name == name {
 						t.Errorf("%s declares %s as an inventory input", path, v.Name)
 					}
 				}
@@ -357,8 +402,8 @@ func TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted(t *testing.T) {
 		}
 	}
 	// Program: only the hotfix package assigns the variable (as a quoted name or as `name=`) in non-test Go, so no
-	// deploy or reconcile path can carry the authorization. Prose that names it (a help text) is not an assignment.
-	assigns := regexp.MustCompile("[\"'`]" + hotfix.UpgradeAuthorizationVar + "[\"'`=]|" + hotfix.UpgradeAuthorizationVar + "=")
+	// deploy or reconcile path can carry it. Prose that names it (a help text) is not an assignment.
+	assigns := regexp.MustCompile("[\"'`]" + name + "[\"'`=]|" + name + "=")
 	var holders []string
 	_ = filepath.Walk(filepath.Join("..", ".."), func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -382,7 +427,7 @@ func TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted(t *testing.T) {
 		return nil
 	})
 	if len(holders) != 1 || !strings.HasSuffix(holders[0], "internal/hotfix/wazuh_manager_upgrade.go") {
-		t.Errorf("the single-use authorization %s may be named only by internal/hotfix/wazuh_manager_upgrade.go, found in %v", hotfix.UpgradeAuthorizationVar, holders)
+		t.Errorf("%s may be named only by internal/hotfix/wazuh_manager_upgrade.go, found in %v", name, holders)
 	}
 }
 
@@ -398,6 +443,24 @@ func TestWazuhUpgradeAuthorizationScanFires(t *testing.T) {
 		if lines := upgradeKeyLines(base + "\n" + injected + "\n"); len(lines) != 1 {
 			t.Errorf("injecting %q: found %q, want exactly that line", injected, lines)
 		}
+	}
+	// The same scan for the release the hotfix observed: its key is found, the authorization's and the prose are not.
+	onlyFrom := keyLineRegexp(hotfix.UpgradeOnlyFromVar)
+	if lines := keyLines(onlyFrom, base); len(lines) != 0 {
+		t.Fatalf("the example must be clean before it can be mutated: %q", lines)
+	}
+	for _, injected := range []string{"# wazuh_upgrade_only_from: 4.14.1", "wazuh_upgrade_only_from: \"4.14.1\"", "  - wazuh_upgrade_only_from: x", `"wazuh_upgrade_only_from": x`} {
+		if lines := keyLines(onlyFrom, base+"\n"+injected+"\n"); len(lines) != 1 {
+			t.Errorf("injecting %q: found %q, want exactly that line", injected, lines)
+		}
+	}
+	for _, other := range []string{"wazuh_upgrade: true", "# see wazuh_upgrade_only_from=4.14.1 on the command line", "# wazuh_upgrade_only_fromage: x"} {
+		if lines := keyLines(onlyFrom, base+"\n"+other+"\n"); len(lines) != 0 {
+			t.Errorf("%q is not that key but was reported: %q", other, lines)
+		}
+	}
+	if lines := upgradeKeyLines(base + "\nwazuh_upgrade_only_from: 4.14.1\n"); len(lines) != 0 {
+		t.Errorf("the authorization scan reported the only-from key: %q", lines)
 	}
 	for _, prose := range []string{"# an upgrade needs a one-time wazuh_upgrade=true on the command line", "# wazuh_upgrade=true", "# not_wazuh_upgrade: x",
 		"# wazuh_upgrade_note: x", "# see wazuh_upgrade: the single-use authorization"} {

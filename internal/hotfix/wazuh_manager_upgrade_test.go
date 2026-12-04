@@ -40,27 +40,108 @@ func adHocStdout(t *testing.T, name, host string) (stdout string, rc int) {
 }
 
 func TestManagerUpgradeExtraVarsAreFixedAndCarryNoOperatorInput(t *testing.T) {
-	want := []string{"wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true"}
-	if got := ManagerUpgradeExtraVars(); !slices.Equal(got, want) {
-		t.Fatalf("ManagerUpgradeExtraVars() = %q, want %q", got, want)
+	want := []string{
+		"wazuh_upgrade=true", "wazuh_docker_version=4.14.11", "wazuh_ack_rsyslog_downtime_and_replay=true",
+		"wazuh_upgrade_only_from=4.14.1", "wazuh_writer_resume_owner=", "wazuh_confirm_previous_operation_stopped=false",
+	}
+	got, err := ManagerUpgradeExtraVars("4.14.1")
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("ManagerUpgradeExtraVars(4.14.1) = %q, %v; want %q", got, err, want)
 	}
 	// The target is wazuh_docker_version only: wazuh_version would also ask the co-located agent to move.
-	for _, value := range ManagerUpgradeExtraVars() {
+	for _, value := range got {
 		if strings.HasPrefix(value, "wazuh_version=") || strings.HasPrefix(value, "stage=") || strings.HasPrefix(value, "confirm_") {
 			t.Errorf("fixed input %q must not carry a release shared with agents, a stage or a confirmation", value)
 		}
 	}
+	// The break-glass inputs are pinned to "no resume": a vars file that sets them cannot take over a writer.
+	for _, name := range []string{WriterResumeOwnerVar, ConfirmPreviousStoppedVar, UpgradeOnlyFromVar} {
+		if !slices.ContainsFunc(got, func(v string) bool { return strings.HasPrefix(v, name+"=") }) {
+			t.Errorf("%s is not pinned", name)
+		}
+	}
 	// A caller cannot alter what the next call returns.
-	first := ManagerUpgradeExtraVars()
-	first[0] = "wazuh_upgrade=false"
-	if got := ManagerUpgradeExtraVars(); !slices.Equal(got, want) {
-		t.Fatalf("a caller mutated the fixed input: %q", got)
+	got[0] = "wazuh_upgrade=false"
+	if again, _ := ManagerUpgradeExtraVars("4.14.1"); !slices.Equal(again, want) {
+		t.Fatalf("a caller mutated the fixed input: %q", again)
 	}
 	sources := WazuhManagerUpgradeSources()
 	sources[0] = "9.9.9"
 	if got := WazuhManagerUpgradeSources(); !slices.Equal(got, []string{"4.14.1"}) {
 		t.Fatalf("a caller mutated the sources: %q", got)
 	}
+}
+
+func TestManagerUpgradeExtraVarsRefuseASourceTheCommandDoesNotList(t *testing.T) {
+	// The one non-constant value is the observed source; anything the command would have refused cannot be
+	// passed to the playbook, whatever the caller asks.
+	for _, source := range []string{"", "4.14.9", "4.14.11", "4.14.0", "4.14", "4.14.1-1", "5.0.0", "4.14.1 ", "4.14.1\n-e wazuh_upgrade=false"} {
+		if got, err := ManagerUpgradeExtraVars(source); err == nil || got != nil {
+			t.Errorf("ManagerUpgradeExtraVars(%q) = %q, %v; want a refusal", source, got, err)
+		}
+	}
+}
+
+func TestParseCentralOutcomeReadsThePlaybooksOwnMarker(t *testing.T) {
+	// Both files are the real ansible-playbook rendering of the production "Disclose the version-only outcome for
+	// the hotfix" task over a stand-in for the coordinator's result (testdata/README.md); not a VM capture.
+	cases := map[string]CentralOutcome{
+		"ansible-version-only-outcome-upgraded.txt":       {Outcome: OutcomeUpgraded, Source: "4.14.1", Target: "4.14.11"},
+		"ansible-version-only-outcome-already-target.txt": {Outcome: OutcomeAlreadyTarget, Source: "4.14.11", Target: "4.14.11"},
+	}
+	for name, want := range cases {
+		data, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseCentralOutcome(string(data))
+		if err != nil || got != want {
+			t.Errorf("%s: ParseCentralOutcome = %+v, %v; want %+v", name, got, err, want)
+		}
+		// The same output with terminal colour codes around it reads the same.
+		coloured := strings.ReplaceAll(string(data), "PILOT_WAZUH_CENTRAL", "\x1b[0;32mPILOT_WAZUH_CENTRAL\x1b[0m")
+		if got, err := ParseCentralOutcome(coloured); err != nil || got != want {
+			t.Errorf("%s with colour: ParseCentralOutcome = %+v, %v", name, got, err)
+		}
+	}
+}
+
+func TestParseCentralOutcomeFailsClosed(t *testing.T) {
+	real, err := os.ReadFile("testdata/ansible-version-only-outcome-upgraded.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := "PILOT_WAZUH_CENTRAL outcome=upgraded source=4.14.1 target=4.14.11"
+	if !strings.Contains(string(real), marker) {
+		t.Fatalf("the capture does not contain the marker this test rewrites")
+	}
+	refused := map[string]string{
+		"no marker at all (a run that exited 0 without the version-only path)": string(recapOnly(t)),
+		"empty":                       "",
+		"an undefined outcome":        strings.Replace(string(real), "outcome=upgraded", "outcome=converged", 1),
+		"a missing source":            strings.Replace(string(real), " source=4.14.1", "", 1),
+		"a source that is not 4.14.x": strings.Replace(string(real), "source=4.14.1", "source=5.0.0", 1),
+		"a target with a suffix":      strings.Replace(string(real), "target=4.14.11", "target=4.14.11-rc1", 1),
+		"two different reports":       string(real) + strings.Replace(string(real), "outcome=upgraded", "outcome=already-target", 1),
+	}
+	for name, output := range refused {
+		if got, err := ParseCentralOutcome(output); err == nil {
+			t.Errorf("%s: ParseCentralOutcome accepted %+v", name, got)
+		}
+	}
+	// The same report twice (two tasks printing it) is one report, not an ambiguity.
+	if got, err := ParseCentralOutcome(string(real) + string(real)); err != nil || got.Outcome != OutcomeUpgraded {
+		t.Errorf("a repeated identical report = %+v, %v", got, err)
+	}
+}
+
+func recapOnly(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/ansible-recap-manager.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func TestParseManagerVersionReadsTheCoordinatorsReport(t *testing.T) {

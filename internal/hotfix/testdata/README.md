@@ -13,6 +13,7 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 | `ansible-adhoc-manager-version-refused.json` | **組合**：真實的 `ansible.posix.json` ad-hoc callback 結構（對本機測試主機執行一個失敗的指令、結束碼 1 得到的真實輸出），指令印出的是 coordinator 的 typed 拒絕 JSON 形狀 `{"error": …, "error_kind": "refused"}`。訊息文字取自 coordinator 原始碼 `Transaction.idle()` 的固定字面值，**不是**在真實 manager 上擷取的；形狀與 `ansible-failed-typed-refusal.txt` 的真實擷取一致。 |
 | `ansible-adhoc-unreachable.json` | 真實的 Ansible 輸出：對一個連線被拒絕的本機測試主機（loopback，不是 Wazuh manager）執行同一個 ad-hoc 指令。 |
 | `ansible-adhoc-no-hosts.json` | 真實的 Ansible 輸出：ad-hoc 指令的主機樣式沒有比對到任何主機（`No hosts matched`）。 |
+| `ansible-version-only-outcome-upgraded.txt`、`ansible-version-only-outcome-already-target.txt`、`ansible-version-only-outcome-planned-upgrade.txt` | **真實的 Ansible 渲染，不是 VM 擷取**：用真實的 `ansible-playbook`（`--check --diff` 用於 planned-upgrade）執行 `wazuh-manager-apply.yml` 的「Disclose the version-only outcome for the hotfix」task（逐字複製），輸入是 coordinator 結果的 stand-in（`outcome`、`source`、`version` 三個欄位的 JSON），所以 marker 那一行是 Ansible 對 production 範本的真實渲染；coordinator 本身的真實輸出不在這裡（Docker 模型跑不了真的升級，VM 擷取由 target run 負責）。 |
 | `ansible-recap-manager.txt`、`ansible-recap-no-hosts.txt` | 真實的 `ansible-playbook` 輸出：對本機測試 inventory 跑一個最小 playbook，一次主機被處理、一次 `skipping: no hosts matched`（結束碼 0 但 PLAY RECAP 沒有主機）。 |
 
 ## `pilot hotfix wazuh-agent-skew`

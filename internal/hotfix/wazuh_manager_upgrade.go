@@ -28,6 +28,15 @@ import (
 // the playbook's, this command only supplies the authorization and the target.
 const WazuhManagerUpgradePlaybook = "playbooks/apply/wazuh-manager-apply.yml"
 
+// WazuhManagerUpgradeSpec is the verification spec the hotfix runs after the upgrade, and the rows of it that
+// are the upgrade's own acceptance (the three containers running and the native-release / transaction /
+// agent-version / daemon-health check). The other rows describe the whole role, not this upgrade, and some of
+// them (C10, C11: the legacy forwarding block) are not something a version-only run touches.
+const WazuhManagerUpgradeSpec = "docs/verification/wazuh-manager.md"
+
+// WazuhManagerUpgradeVerifyRows returns the spec rows the hotfix requires to PASS on the manager.
+func WazuhManagerUpgradeVerifyRows() []string { return []string{"C1", "C2", "C3", "C12"} }
+
 // CoordinatorInstallPath is where wazuh-manager-apply.yml installs the root-owned transaction coordinator on
 // the manager; the command reads the manager's release through its read-only `manager-version` action.
 const CoordinatorInstallPath = "/usr/local/sbin/pilot-wazuh-transaction"
@@ -56,16 +65,81 @@ const (
 	TargetReleaseVar = "wazuh_docker_version"
 	// RsyslogAckVar confirms the shared rsyslog downtime and the replay of already-read alerts.
 	RsyslogAckVar = "wazuh_ack_rsyslog_downtime_and_replay"
+	// UpgradeOnlyFromVar is the release this command observed and the operator confirmed (-e only, never
+	// inventory). It makes the playbook run a version-only operation: the coordinator re-checks the release under
+	// the host writer lock, and the play ends for the host right after it, so a manager that moved in between is
+	// never given the ordinary tasks (which would also remove the legacy forwarding block).
+	UpgradeOnlyFromVar = "wazuh_upgrade_only_from"
+	// WriterResumeOwnerVar and ConfirmPreviousStoppedVar are the playbook's break-glass inputs. A vars file the
+	// operator loads must not be able to turn this command into a writer takeover, so the command pins them to
+	// "no resume" last.
+	WriterResumeOwnerVar      = "wazuh_writer_resume_owner"
+	ConfirmPreviousStoppedVar = "wazuh_confirm_previous_operation_stopped"
 )
 
 // ManagerUpgradeExtraVars is the whole fixed Ansible input of a manager upgrade, as `-e key=value` values.
-// It takes no argument: nothing the operator chooses can reach it.
-func ManagerUpgradeExtraVars() []string {
+// The only value that is not a constant is source: the release the command observed on the manager and the
+// operator confirmed, which must be one the command lists as an upgrade source. An unlisted source is an error,
+// so no caller can pass a value the command would otherwise have refused. Nothing the operator types can reach
+// it.
+func ManagerUpgradeExtraVars(source string) ([]string, error) {
+	if !contains(wazuhManagerUpgradeSources, source) {
+		return nil, fmt.Errorf("manager 的版本 %q 不是本指令支援的來源版本（只支援 %s → %s）", source, strings.Join(wazuhManagerUpgradeSources, "、"), WazuhManagerUpgradeTarget)
+	}
 	return []string{
 		UpgradeAuthorizationVar + "=true",
 		TargetReleaseVar + "=" + WazuhManagerUpgradeTarget,
 		RsyslogAckVar + "=true",
+		UpgradeOnlyFromVar + "=" + source,
+		WriterResumeOwnerVar + "=",
+		ConfirmPreviousStoppedVar + "=false",
+	}, nil
+}
+
+// The outcomes the coordinator reports for a version-only run (wazuh-transaction.py, `--upgrade-only-from`).
+const (
+	// OutcomeUpgraded: this run performed the upgrade.
+	OutcomeUpgraded = "upgraded"
+	// OutcomeAlreadyTarget: the manager was already on the target when the coordinator looked under the writer
+	// lock; nothing was changed (the upgrade was done by somebody else, or this is the rerun).
+	OutcomeAlreadyTarget = "already-target"
+	// OutcomePlannedUpgrade: the check-mode preview accepted the upgrade.
+	OutcomePlannedUpgrade = "planned-upgrade"
+)
+
+// CentralOutcome is what the playbook's marker reports: the coordinator's outcome, the release it found under
+// the writer lock and the release it moved (or would move) to.
+type CentralOutcome struct {
+	Outcome string
+	Source  string
+	Target  string
+}
+
+// centralOutcomeMarker is the line wazuh-manager-apply.yml's "Disclose the version-only outcome for the hotfix"
+// task prints (versions only). The outcome is lowercase words and hyphens, the releases exact 4.14.x.
+var centralOutcomeMarker = regexp.MustCompile(`(?m)PILOT_WAZUH_CENTRAL outcome=([a-z][a-z-]*) source=(4\.14\.(?:0|[1-9][0-9]*)) target=(4\.14\.(?:0|[1-9][0-9]*))(?:["'\s]|$)`)
+
+// ParseCentralOutcome reads the version-only marker out of a playbook run's output. It fails closed: no marker,
+// an outcome the coordinator does not define, or two different reports (a run that handled more than one host)
+// are errors, never a guess; a run that exited 0 without the marker did not run the version-only path.
+func ParseCentralOutcome(output string) (CentralOutcome, error) {
+	var found []CentralOutcome
+	for _, m := range centralOutcomeMarker.FindAllStringSubmatch(clean(output), -1) {
+		report := CentralOutcome{Outcome: m[1], Source: m[2], Target: m[3]}
+		switch report.Outcome {
+		case OutcomeUpgraded, OutcomeAlreadyTarget, OutcomePlannedUpgrade:
+		default:
+			return CentralOutcome{}, fmt.Errorf("coordinator 回報了未定義的 outcome %q", report.Outcome)
+		}
+		if len(found) > 0 && found[0] != report {
+			return CentralOutcome{}, fmt.Errorf("playbook 輸出了不同的 coordinator 回報（%+v 與 %+v），無法判定", found[0], report)
+		}
+		found = append(found, report)
 	}
+	if len(found) == 0 {
+		return CentralOutcome{}, fmt.Errorf("playbook 的輸出沒有 version-only 的 coordinator 回報（PILOT_WAZUH_CENTRAL）：沒有走到 version-only 的路徑，不當作成功")
+	}
+	return found[0], nil
 }
 
 var managerReleasePattern = regexp.MustCompile(`^4\.14\.(0|[1-9][0-9]*)$`)

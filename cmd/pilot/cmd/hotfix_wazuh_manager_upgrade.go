@@ -8,13 +8,18 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/delivery"
 	"github.com/kjelly/pilot/internal/hotfix"
+	"github.com/kjelly/pilot/internal/store"
+	"github.com/kjelly/pilot/internal/tools"
 )
 
 var (
@@ -51,7 +56,13 @@ var hotfixWazuhManagerUpgradeCmd = &cobra.Command{
      provenance 檢查、停機之後的步驟要到套用時才執行，仍可能失敗（失敗時 coordinator 會回復）。
   3. 確認（預設 No）後才套用 coordinator 的升級交易：停止三個容器、冷備份、只換 image、驗證；
      失敗會回復舊版本與舊資料。
-  4. 套用後再讀一次 manager 的原生版本，必須是 4.14.11 才算完成。
+  4. 驗收：套用後再讀一次 manager 的原生版本，必須是 4.14.11；再跑 docs/verification/wazuh-manager.md 的
+     C1、C2、C3、C12，全部通過；最後以相同的參數再套用一次，必須 changed=0 且 coordinator 回報 already-target
+     （這次重跑只走 version-only 路徑，不會移除舊版遺留的轉送設定區塊）。任何一項沒過都不算完成，也不會自動回復。
+
+升級的版本比對在 coordinator 的 writer lock 之內重做一次：偵測、預覽與套用之間 manager 的版本若變了
+（例如別的執行已完成升級），coordinator 在任何變更之前以 typed 拒絕或 already-target 結束，不會對另一個版本升級。
+每次執行（含被拒絕、取消與失敗的）都在 pilot 的執行紀錄（history.db）留下一筆，只含版本與結果，不含 vars 檔的值。
 
 目標版本、單次升級授權（wazuh_upgrade）、rsyslog 重送確認（wazuh_ack_rsyslog_downtime_and_replay）
 與 stage 決定都由 pilot 固定帶入，沒有任何旗標或答案可以改變。操作者的 vars 檔（--force 會自動採用
@@ -167,13 +178,62 @@ func runHotfixWazuhManagerUpgrade(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return abortOrErr(err)
 	}
-	extra := append(hotfix.ManagerUpgradeExtraVars(), "stage="+decision.Stage)
-	extra = append(extra, decision.ConfirmVars...)
+
+	// From here on every outcome is recorded: a refused, cancelled, failed or successful run leaves one delivery
+	// run in the evidence store (the same history `pilot deploy` writes), so "what happened to this manager" is
+	// answerable afterwards, not only from the terminal.
+	st, err := openSpecStore()
+	if err != nil {
+		return fmt.Errorf("open hotfix evidence store: %w", err)
+	}
+	defer st.Close() //nolint:errcheck
+	writer, err := store.StartRun(ctx, st, store.RunStarted{
+		Stage: decision.Stage, Component: hotfixManagerRecordComponent, Components: []string{hotfixManagerRecordComponent},
+		Playbook: hotfix.WazuhManagerUpgradePlaybook, Inventory: inv, Hosts: []string{manager},
+		Metadata: hotfixManagerRunMetadata(),
+	})
+	if err != nil {
+		return fmt.Errorf("start hotfix evidence run: %w", err)
+	}
+	writer.StartHeartbeat(ctx, 10*time.Second)
+	fmt.Fprintf(out, "ℹ️  hotfix run: %s\n", writer.RunID())
+	finished := false
+	finish := func(outcome delivery.Outcome) error {
+		finished = true
+		exit := 1
+		if outcome == delivery.OutcomeSuccess || outcome == delivery.OutcomeCancelled {
+			exit = 0
+		}
+		return delivery.RetryTransientEvidence(ctx, func(c context.Context) error {
+			return writer.Finish(c, store.RunFinished{Outcome: string(outcome), ExitCode: exit})
+		})
+	}
+	defer func() {
+		if !finished {
+			_ = finish(delivery.OutcomeFailed)
+		}
+	}()
+	note := func(ctx context.Context, operation, step string, payload map[string]any) error {
+		event := store.Event{OperationID: operation, Type: hotfixEventObservation, Step: step, Payload: payload}
+		return delivery.RetryTransientEvidence(ctx, func(c context.Context) error { return writer.AppendEvent(c, event) })
+	}
+	// endEarly closes the run of a command that stops before the transaction (nothing was changed) and returns
+	// the command's own result, unless the record itself could not be written.
+	endEarly := func(outcome delivery.Outcome, result error) error {
+		if err := finish(outcome); err != nil {
+			return fmt.Errorf("寫不下 hotfix 的執行紀錄：%w", err)
+		}
+		return result
+	}
 
 	fmt.Fprintln(out, "→ 唯讀偵測：讀 manager 目前的原生版本…")
 	current, err := hotfixManagerObserve(ctx, timeout, inv, manager, vault, stdin)
 	if err != nil {
-		return err
+		_ = note(ctx, "hotfix-observe", "observe", map[string]any{"status": "failed"})
+		return endEarly(delivery.OutcomeFailed, err)
+	}
+	if err := note(ctx, "hotfix-observe", "observe", map[string]any{"status": "success", "release": current}); err != nil {
+		return endEarly(delivery.OutcomeEvidenceFailed, fmt.Errorf("寫不下偵測結果的執行紀錄：%w", err))
 	}
 	fmt.Fprintln(out)
 	plan := hotfix.PlanManagerUpgrade(manager, current)
@@ -182,45 +242,295 @@ func runHotfixWazuhManagerUpgrade(cmd *cobra.Command, _ []string) error {
 	switch plan.Action {
 	case hotfix.ManagerAlreadyAtTarget:
 		fmt.Fprintln(out, "✅ manager 已是目標版本，沒有任何東西被執行。")
-		return nil
+		return endEarly(delivery.OutcomeSuccess, nil)
 	case hotfix.ManagerRefuse:
-		return fmt.Errorf("hotfix 拒絕，沒有變更任何東西：%s", plan.Reason)
+		return endEarly(delivery.OutcomeFailed, fmt.Errorf("hotfix 拒絕，沒有變更任何東西：%s", plan.Reason))
 	}
+	extra, err := hotfix.ManagerUpgradeExtraVars(current)
+	if err != nil {
+		return endEarly(delivery.OutcomeFailed, fmt.Errorf("hotfix 拒絕，沒有變更任何東西：%w", err))
+	}
+	extra = append(extra, "stage="+decision.Stage)
+	extra = append(extra, decision.ConfirmVars...)
+	// The fixed input is part of the argv's tail, after the operator's vars file (hotfixManagerUpgradeArgs). The
+	// preview, the apply and the idempotency rerun use the same extra: what was previewed and confirmed is what runs.
+	checkArgs := hotfixManagerUpgradeArgs(inv, manager, extra, vault, true)
+	applyArgs := hotfixManagerUpgradeArgs(inv, manager, extra, vault, false)
 
-	fmt.Fprintln(out, "→ 預覽（--check --diff）：只問 coordinator 這次升級會不會被接受，不改動任何東西…")
-	if _, err := hotfixManagerRunPlaybook(ctx, runner, manager, hotfixManagerUpgradeArgs(inv, manager, extra, vault, true), "預覽"); err != nil {
-		return err
+	var applyOutcome hotfix.CentralOutcome
+	applyRan := false
+	transaction := delivery.Transaction{
+		Writer: writer,
+		Stage:  decision.Stage,
+		Preview: func(ctx context.Context) error {
+			fmt.Fprintln(out, "→ 預覽（--check --diff）：只問 coordinator 這次升級會不會被接受，不改動任何東西…")
+			res, err := hotfixManagerRunPlaybook(ctx, runner, manager, checkArgs, "預覽")
+			if err != nil {
+				return err
+			}
+			reported, err := hotfix.ParseCentralOutcome(res.Stdout)
+			if err != nil {
+				return fmt.Errorf("預覽：%w；沒有變更任何東西", err)
+			}
+			if err := note(ctx, "hotfix-preview-outcome", "preview-outcome", centralOutcomePayload(reported)); err != nil {
+				return fmt.Errorf("寫不下預覽結果的執行紀錄：%w", err)
+			}
+			if reported.Outcome == hotfix.OutcomeAlreadyTarget {
+				return errHotfixAlreadyTarget
+			}
+			if reported.Outcome != hotfix.OutcomePlannedUpgrade || reported.Source != current || reported.Target != hotfix.WazuhManagerUpgradeTarget {
+				return fmt.Errorf("預覽回報 %s（%s → %s），與觀察到的 %s → %s 不符，整次拒絕、沒有變更任何東西", reported.Outcome, reported.Source, reported.Target, current, hotfix.WazuhManagerUpgradeTarget)
+			}
+			fmt.Fprintf(out, "✅ 預覽通過：coordinator 在預覽階段的判斷（轉換表、登記表、reader 資格、容量、Compose 版本一致性）都沒有拒絕 %s → %s；沒有變更任何東西。canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行。\n", current, hotfix.WazuhManagerUpgradeTarget)
+			return nil
+		},
+		Apply: func(ctx context.Context) error {
+			if hotfixMgrUpPreviewOnlyFlag {
+				return errPreviewOnlyStop
+			}
+			if !runConfirmPrompt(promptExecutionConfirmApply, hotfixManagerUpgradeConfirmText(manager, current), false) {
+				return errHotfixDeclined
+			}
+			fmt.Fprintln(out, "→ 套用 coordinator 的升級交易…")
+			applyRan = true
+			applyRunner := *runner
+			applyRunner.StdoutWriter = out
+			res, err := hotfixManagerRunPlaybook(ctx, &applyRunner, manager, applyArgs, "套用")
+			if err != nil {
+				return err
+			}
+			reported, err := hotfix.ParseCentralOutcome(res.Stdout)
+			if err != nil {
+				return fmt.Errorf("套用的 ansible-playbook 結束碼是 0，但%w；先依 runbook 檢查 coordinator 的狀態", err)
+			}
+			applyOutcome = reported
+			if err := note(ctx, "hotfix-apply-outcome", "apply-outcome", centralOutcomePayload(reported)); err != nil {
+				return fmt.Errorf("寫不下套用結果的執行紀錄：%w", err)
+			}
+			switch {
+			case reported.Outcome == hotfix.OutcomeUpgraded && reported.Source == current && reported.Target == hotfix.WazuhManagerUpgradeTarget:
+			case reported.Outcome == hotfix.OutcomeAlreadyTarget && reported.Target == hotfix.WazuhManagerUpgradeTarget:
+			default:
+				return fmt.Errorf("套用回報 %s（%s → %s），與確認的 %s → %s 不符，不當作成功；先依 runbook 檢查 coordinator 的狀態", reported.Outcome, reported.Source, reported.Target, current, hotfix.WazuhManagerUpgradeTarget)
+			}
+			return nil
+		},
+		Verify: func(ctx context.Context) error {
+			// Success is what the manager reports now, not that the playbook exited 0.
+			fmt.Fprintln(out, "→ 驗收：重新讀取 manager 的原生版本，並跑 "+hotfix.WazuhManagerUpgradeSpec+" 的 "+strings.Join(hotfix.WazuhManagerUpgradeVerifyRows(), "、")+"…")
+			after, err := hotfixManagerObserve(ctx, timeout, inv, manager, vault, stdin)
+			if err != nil {
+				return fmt.Errorf("升級的 ansible-playbook 結束了，但事後讀不到 manager 的版本，不當作成功：%w", err)
+			}
+			if after != hotfix.WazuhManagerUpgradeTarget {
+				return fmt.Errorf("升級的 ansible-playbook 結束了，但 manager 回報的版本是 %s（不是 %s），不當作成功；先依 runbook 檢查 coordinator 的狀態", after, hotfix.WazuhManagerUpgradeTarget)
+			}
+			if err := note(ctx, "hotfix-version-after", "version-after", map[string]any{"release": after}); err != nil {
+				return fmt.Errorf("寫不下事後版本的執行紀錄：%w", err)
+			}
+			rows, err := hotfixManagerVerify(ctx, hotfixManagerVerifyParams{Inventory: inv, Manager: manager, Stage: decision.Stage, Vault: vault, Writer: writer})
+			if err != nil {
+				return fmt.Errorf("manager 已回報 %s，但 %s 的驗收沒能執行，不當作成功（沒有自動回復）：%w", after, hotfix.WazuhManagerUpgradeSpec, err)
+			}
+			if err := judgeManagerVerifyRows(rows, manager, hotfix.WazuhManagerUpgradeVerifyRows()); err != nil {
+				return fmt.Errorf("manager 已回報 %s，但驗收沒有通過，不當作成功（沒有自動回復，升級已完成）：%w", after, err)
+			}
+			return nil
+		},
+		Idempotency: func(ctx context.Context) error {
+			// The same apply, once more: the coordinator now finds the manager on the target, so it must report
+			// already-target and the playbook must change nothing (the hotfix's own version-only path; the ordinary
+			// tasks, which also retire the legacy forwarding block, are not part of this rerun).
+			fmt.Fprintln(out, "→ 冪等性：以相同的參數再套用一次，必須 changed=0 且 coordinator 回報 already-target…")
+			res, err := hotfixManagerRunPlaybook(ctx, runner, manager, applyArgs, "冪等重跑")
+			if err != nil {
+				return err
+			}
+			reported, err := hotfix.ParseCentralOutcome(res.Stdout)
+			if err != nil {
+				return fmt.Errorf("冪等重跑：%w", err)
+			}
+			if err := note(ctx, "hotfix-idempotency-outcome", "idempotency-outcome", centralOutcomePayload(reported)); err != nil {
+				return fmt.Errorf("寫不下冪等重跑結果的執行紀錄：%w", err)
+			}
+			changed, ok := hotfixManagerRecapChanged(res.Stdout, manager)
+			if !ok {
+				return fmt.Errorf("冪等重跑的 PLAY RECAP 沒有 manager %s 的 changed 數，無法判定，不當作成功", manager)
+			}
+			if changed != 0 {
+				return fmt.Errorf("冪等重跑的 manager %s 回報 changed=%d（必須是 0），不當作成功", manager, changed)
+			}
+			if reported.Outcome != hotfix.OutcomeAlreadyTarget {
+				return fmt.Errorf("冪等重跑的 coordinator 回報 %s（必須是 %s），不當作成功", reported.Outcome, hotfix.OutcomeAlreadyTarget)
+			}
+			return nil
+		},
+		IdempotencyPolicy: delivery.IdempotencyAlways,
+		RollbackPolicy:    delivery.RollbackNone,
 	}
-	fmt.Fprintf(out, "✅ 預覽通過：coordinator 在預覽階段的判斷（轉換表、登記表、reader 資格、容量、Compose 版本一致性）都沒有拒絕 %s → %s；沒有變更任何東西。canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行。\n", current, hotfix.WazuhManagerUpgradeTarget)
-	if hotfixMgrUpPreviewOnlyFlag {
+	_, err = transaction.RunResult(ctx)
+	finished = true // RunResult wrote the terminal event (or reported why it could not)
+	switch {
+	case err == nil:
+	case errors.Is(err, errPreviewOnlyStop):
 		fmt.Fprintln(out, "✅ --preview-only：沒有變更任何東西。")
 		return nil
-	}
-
-	if !runConfirmPrompt(promptExecutionConfirmApply, hotfixManagerUpgradeConfirmText(manager, current), false) {
+	case errors.Is(err, errHotfixAlreadyTarget):
+		fmt.Fprintln(out, "✅ manager 在預覽時已是目標版本（偵測之後有別的執行完成了升級），這次執行沒有變更任何東西。")
+		return nil
+	case errors.Is(err, errHotfixDeclined):
 		fmt.Fprintln(out, "已取消，沒有變更任何東西。")
 		return nil
-	}
-
-	fmt.Fprintln(out, "→ 套用 coordinator 的升級交易…")
-	applyRunner := *runner
-	applyRunner.StdoutWriter = out
-	if _, err := hotfixManagerRunPlaybook(ctx, &applyRunner, manager, hotfixManagerUpgradeArgs(inv, manager, extra, vault, false), "套用"); err != nil {
+	default:
 		return err
 	}
 
-	// Success is what the manager reports now, not that the playbook exited 0.
-	after, err := hotfixManagerObserve(ctx, timeout, inv, manager, vault, stdin)
-	if err != nil {
-		return fmt.Errorf("升級的 ansible-playbook 結束了，但事後讀不到 manager 的版本，不當作成功：%w", err)
+	if applyRan && applyOutcome.Outcome == hotfix.OutcomeUpgraded {
+		fmt.Fprintf(out, "\n✅ manager %s 已升級 %s → %s（原生版本已重新讀取確認；驗收 C1–C3、C12 通過；相同參數重跑 changed=0 且 coordinator 回報 already-target）。\n", manager, current, hotfix.WazuhManagerUpgradeTarget)
+	} else {
+		fmt.Fprintf(out, "\n✅ manager %s 在套用時已是 %s（偵測之後有別的執行完成了升級；這次執行沒有做升級，coordinator 回報 %s）。原生版本、驗收與冪等重跑都通過。\n", manager, hotfix.WazuhManagerUpgradeTarget, hotfix.OutcomeAlreadyTarget)
 	}
-	if after != hotfix.WazuhManagerUpgradeTarget {
-		return fmt.Errorf("升級的 ansible-playbook 結束了，但 manager 回報的版本是 %s（不是 %s），不當作成功；先依 runbook 檢查 coordinator 的狀態", after, hotfix.WazuhManagerUpgradeTarget)
-	}
-	fmt.Fprintf(out, "\n✅ manager %s 已升級 %s → %s（原生版本已重新讀取確認）。\n", manager, current, after)
 	fmt.Fprintf(out, "接著：\n  1. 用設定變更把 wazuh_docker_version: %q 補進 manager group 的 inventory（否則之後的一般部署會因降級保護在 wazuh-manager 被拒）。\n", hotfix.WazuhManagerUpgradeTarget)
-	fmt.Fprintln(out, "  2. 驗收：pilot verify docs/verification/wazuh-manager.md（C1–C3、C12），並以 agent_control -i 確認 agent 與 manager 的版本。")
+	fmt.Fprintln(out, "  2. 這個指令的相同參數重跑只走 version-only 路徑，不會移除舊版遺留的轉送設定區塊；完成上一步後再用一般的 pilot deploy 部署 wazuh-manager，並用 pilot verify docs/verification/wazuh-manager.md 確認其餘項目（C10、C11 等），以 agent_control -i 確認 agent 與 manager 的版本。")
 	return nil
+}
+
+// Events of a hotfix run that are not delivery steps: what the read-only observation and the coordinator reported.
+// Versions and outcomes only; nothing from the operator's vars file.
+const hotfixEventObservation = "hotfix_observation"
+
+// hotfixManagerRecordComponent is the component the run is recorded under in the delivery history.
+const hotfixManagerRecordComponent = "wazuh-manager"
+
+var (
+	// errHotfixAlreadyTarget: the manager was already on the target when the preview ran (somebody else finished
+	// the upgrade after the observation). Nothing was changed; it is a cancelled run, not a failure.
+	errHotfixAlreadyTarget = fmt.Errorf("manager 在預覽時已是目標版本，沒有要做的事：%w", delivery.ErrCancelled)
+	// errHotfixDeclined: the operator answered No to the confirmation.
+	errHotfixDeclined = fmt.Errorf("操作者取消，沒有變更任何東西：%w", delivery.ErrCancelled)
+)
+
+func centralOutcomePayload(o hotfix.CentralOutcome) map[string]any {
+	return map[string]any{"outcome": o.Outcome, "source": o.Source, "target": o.Target}
+}
+
+// hotfixManagerRunMetadata is the immutable audit summary of the run: the command, the fixed target and the names
+// (never values) of what is pinned. No value from the operator's vars file or the vault belongs here.
+func hotfixManagerRunMetadata() map[string]any {
+	mode := "interactive"
+	switch {
+	case hotfixMgrUpForceFlag:
+		mode = "force"
+	case hotfixMgrUpPreviewOnlyFlag:
+		mode = "preview-only"
+	}
+	return map[string]any{
+		"hotfix":          "wazuh-manager-upgrade",
+		"mode":            mode,
+		"target_release":  hotfix.WazuhManagerUpgradeTarget,
+		"source_releases": hotfix.WazuhManagerUpgradeSources(),
+		"verify_spec":     hotfix.WazuhManagerUpgradeSpec,
+		"verify_rows":     hotfix.WazuhManagerUpgradeVerifyRows(),
+		"pinned_vars": []string{hotfix.UpgradeAuthorizationVar, hotfix.TargetReleaseVar, hotfix.RsyslogAckVar,
+			hotfix.UpgradeOnlyFromVar, hotfix.WriterResumeOwnerVar, hotfix.ConfirmPreviousStoppedVar},
+	}
+}
+
+// hotfixManagerVerifyParams is what the post-upgrade acceptance needs.
+type hotfixManagerVerifyParams struct {
+	Inventory string
+	Manager   string
+	Stage     string
+	Vault     vaultInput
+	Writer    *store.RunWriter
+}
+
+// hotfixManagerVerify runs the acceptance rows against the manager and returns every row it observed. It is a
+// variable so a test can stand in for the real probes; the production value is the same VerifySpecTool
+// `pilot deploy` and `pilot verify` use, writing its observations to the run's evidence.
+var hotfixManagerVerify = func(ctx context.Context, p hotfixManagerVerifyParams) ([]tools.VerifyRow, error) {
+	selected := map[string]bool{}
+	for _, id := range hotfix.WazuhManagerUpgradeVerifyRows() {
+		selected[id] = true
+	}
+	runtime := deployAnsibleRuntimeFromContext(ctx)
+	tool := &tools.VerifySpecTool{
+		Inventory: p.Inventory, Limit: p.Manager, Host: p.Manager, EvidenceWriter: p.Writer,
+		Stage: p.Stage, SelectedComponents: map[string]bool{hotfixManagerRecordComponent: true}, SelectedRowIDs: selected,
+		AllowIsolatedMutation: true, VaultArgs: p.Vault.args(),
+		Env: runtime.Env, TempDir: runtime.TempDir,
+	}
+	result, err := tool.Execute(ctx, json.RawMessage(fmt.Sprintf(`{"spec_path":%q}`, hotfix.WazuhManagerUpgradeSpec)))
+	if err != nil {
+		return nil, err
+	}
+	if result.IsError {
+		return nil, errors.New(strings.TrimSpace(result.Content))
+	}
+	return tools.ReadNDJSON(result.Content)
+}
+
+// judgeManagerVerifyRows requires every wanted row to have been observed on the manager and to have passed. A row
+// that is missing, skipped or not applicable is not a pass: the acceptance is what ran, not what was asked for.
+func judgeManagerVerifyRows(rows []tools.VerifyRow, manager string, want []string) error {
+	var problems []string
+	for _, row := range rows {
+		if row.Status == "fail" {
+			problems = append(problems, fmt.Sprintf("%s 在 %s 失敗：%s", row.ID, row.Host, strings.TrimSpace(row.Detail)))
+		}
+	}
+	for _, id := range want {
+		seen, passed := 0, 0
+		var statuses []string
+		for _, row := range rows {
+			if row.ID != id || row.Host != manager {
+				continue
+			}
+			seen++
+			statuses = append(statuses, row.Status)
+			if row.Status == "pass" {
+				passed++
+			}
+		}
+		switch {
+		case seen == 0:
+			problems = append(problems, fmt.Sprintf("%s 沒有在 manager %s 上留下結果", id, manager))
+		case passed != seen:
+			if !hotfixStatusListHas(statuses, "fail") {
+				problems = append(problems, fmt.Sprintf("%s 的狀態是 %s，不是 pass", id, strings.Join(statuses, "、")))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%s", strings.Join(problems, "；"))
+	}
+	return nil
+}
+
+func hotfixStatusListHas(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+// hotfixManagerRecapChanged is the changed count of the manager's own line of the last PLAY RECAP, and whether
+// there was one.
+func hotfixManagerRecapChanged(output, manager string) (int, bool) {
+	output = ansiEscapeRe.ReplaceAllString(output, "")
+	idx := strings.LastIndex(output, "PLAY RECAP")
+	if idx < 0 {
+		return 0, false
+	}
+	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(manager) + `\s*:\s+ok=\d+\s+changed=(\d+)`)
+	m := re.FindStringSubmatch(output[idx:])
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	return n, err == nil
 }
 
 // hotfixManagerUpgradeConfirmText is the question the operator answers (default No).
@@ -282,9 +592,12 @@ func hotfixManagerFailure(res *ansible.Result, phase string) error {
 	for _, reason := range hotfix.CoordinatorRefusals(res.Stdout + "\n" + res.Stderr) {
 		fmt.Fprintf(&b, "\n原因（coordinator 的 typed 拒絕）：%s", reason)
 	}
-	if phase == "預覽" {
+	switch phase {
+	case "預覽":
 		b.WriteString("\n預覽失敗代表整次拒絕，沒有變更任何東西。")
-	} else {
+	case "冪等重跑":
+		b.WriteString("\n升級已完成並通過驗收，但相同參數的重跑失敗，不當作成功（沒有自動回復）；先依 runbook 檢查 manager 的狀態。")
+	default:
 		b.WriteString("\n升級交易失敗時 coordinator 會回復舊版本與舊資料並回報（見上方輸出）；被中斷的升級（process 被殺、runner 被取消）" +
 			"請依 runbook 的 break-glass 程序處理，不要直接重跑。可用 --preview-only 重新讀取 manager 的版本。")
 	}
