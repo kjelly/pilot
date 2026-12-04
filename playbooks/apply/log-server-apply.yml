@@ -610,7 +610,7 @@
                   if ({% for sender in siem_network_senders %}$fromhost-ip != "{{ sender }}"{% if not loop.last %} and {% endif %}{% endfor %}) then {
                       stop
                   }
-                  action(type="omfile" dynaFile="PilotNetworkLogPath" template="PilotNetworkLogLine" createDirs="on")
+                  action(type="omfile" dynaFile="PilotNetworkLogPath" template="PilotNetworkLogLine" createDirs="on" fileCreateMode="0640" dirCreateMode="0750" fileGroup="adm" dirGroup="adm")
                   stop
               }
 

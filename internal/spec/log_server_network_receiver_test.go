@@ -345,6 +345,20 @@ func TestRegression_LogServerNetworkReceiverAcceptsOnlyAllowedSenders(t *testing
 				t.Errorf("%s landed in %q, want net-127.0.0.2/network.log", n, got[n])
 			}
 		}
+		// Device logs are not world-readable: the directory is 0750 and the file
+		// 0640, whatever the host's umask or global create mode says.
+		for path, want := range map[string]os.FileMode{
+			filepath.Join(h.root, "net-127.0.0.2"):                0o750,
+			filepath.Join(h.root, "net-127.0.0.2", "network.log"): 0o640,
+		} {
+			st, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := st.Mode().Perm(); got != want {
+				t.Errorf("%s mode = %o, want %o", path, got, want)
+			}
+		}
 		h.settle(t, allowed)
 		for rel, lines := range h.files(t) {
 			if strings.HasPrefix(rel, "net-127.0.0.3") {

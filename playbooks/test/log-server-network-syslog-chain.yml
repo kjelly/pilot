@@ -1,0 +1,156 @@
+---
+# Chain for the external-device syslog receiver of log-server
+# (docs/verification/log-server.md C14-C17). Fresh nodes, from
+# docs/topologies/log-server-network-syslog-topology.yaml:
+#   1. learn the addresses and turn the receiver on (TCP + UDP, one bind
+#      address, allowlist = the device)
+#   2. the real log-server and audit-log-forwarding applies
+#   3. the device sends over TCP and UDP; an address outside the allowlist
+#      (the server itself, from its own address) sends too
+#   4. the allowed messages must be in net-<device ip>/network.log with the
+#      owner the rotation policy expects, the denied one nowhere, and the
+#      landed file must rotate and keep receiving
+# It is idempotent: the topology test applies it twice and expects changed=0
+# the second time.
+
+- name: Learn the addresses and turn the external receiver on
+  hosts: all
+  gather_facts: true
+  tasks:
+    - name: Keep the address of every node
+      ansible.builtin.set_fact:
+        chain_address: "{{ ansible_facts.default_ipv4.address }}"
+
+    - name: Configure the receiver on the log server
+      ansible.builtin.set_fact:
+        siem_network_syslog_enabled: true
+        siem_network_syslog_tcp_enabled: true
+        siem_network_syslog_udp_enabled: true
+        siem_network_syslog_tcp_port: 5514
+        siem_network_syslog_udp_port: 5514
+        siem_network_syslog_bind_address: "{{ chain_address }}"
+        siem_network_syslog_allowed_senders: "{{ groups['network-device'] | map('extract', hostvars, 'chain_address') | list }}"
+      when: "'log-server' in group_names"
+
+- name: Apply the real log server
+  ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Apply the real audit forwarding client of the log server
+  ansible.builtin.import_playbook: ../apply/audit-log-forwarding-apply.yml
+
+- name: Send from the device and from an address outside the allowlist
+  hosts: network-device:log-server
+  gather_facts: false
+  vars:
+    chain_nonce: "chain-{{ groups['log-server'][0] }}-{{ lookup('pipe', 'date +%Y%m%d') }}"
+  tasks:
+    - name: Send over TCP and UDP to the receiver
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          server={{ hostvars[groups['log-server'][0]].chain_address | quote }}
+          logger --server "$server" --port 5514 --tcp --rfc5424 --tag nsl-test {{ ('TCP-' ~ inventory_hostname ~ '-' ~ chain_nonce) | quote }}
+          logger --server "$server" --port 5514 --udp --rfc5424 --tag nsl-test {{ ('UDP-' ~ inventory_hostname ~ '-' ~ chain_nonce) | quote }}
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: The allowed device landed, the other address did not
+  hosts: log-server
+  gather_facts: false
+  become: true
+  vars:
+    chain_nonce: "chain-{{ groups['log-server'][0] }}-{{ lookup('pipe', 'date +%Y%m%d') }}"
+    chain_device: "{{ groups['network-device'][0] }}"
+    chain_device_ip: "{{ hostvars[groups['network-device'][0]].chain_address }}"
+    chain_root: "{{ siem_log_root | default('/var/log/siem') }}"
+  tasks:
+    - name: The device's messages are in its own file
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          file={{ (chain_root ~ '/net-' ~ chain_device_ip ~ '/network.log') | quote }}
+          for i in $(seq 1 30); do
+            if test -f "$file" && grep -qF {{ ('TCP-' ~ chain_device ~ '-' ~ chain_nonce) | quote }} "$file" \
+               && grep -qF {{ ('UDP-' ~ chain_device ~ '-' ~ chain_nonce) | quote }} "$file"; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "device messages never landed in $file" >&2
+          ls -la {{ chain_root | quote }} >&2
+          exit 1
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: The file belongs to the rotation policy's owner and is not world-readable
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          file={{ (chain_root ~ '/net-' ~ chain_device_ip ~ '/network.log') | quote }}
+          owner=$(stat -c %U "$file")
+          mode=$(stat -c %a "$file")
+          echo "owner=$owner mode=$mode dir=$(stat -c '%U:%G %a' "$(dirname "$file")")" >&2
+          test "$owner" = "{{ siem_log_owner | default('syslog') }}"
+          test $((8#$mode & 8#007)) -eq 0
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Nothing from the address outside the allowlist landed anywhere
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          # Give rsyslog the time it needed for the device's messages first.
+          sleep 2
+          if grep -rIl {{ ('-' ~ groups['log-server'][0] ~ '-' ~ chain_nonce) | quote }} {{ chain_root | quote }} 2>/dev/null \
+             | grep -v "/net-{{ chain_device_ip }}/"; then
+            echo "a message of a sender outside the allowlist landed" >&2
+            exit 1
+          fi
+          ! ls -d {{ chain_root | quote }}/net-{{ hostvars[groups['log-server'][0]].chain_address }} 2>/dev/null
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: The landed file rotates
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          dir={{ (chain_root ~ '/net-' ~ chain_device_ip) | quote }}
+          logrotate -f /etc/logrotate.d/siem-incoming
+          ls "$dir"/network.log.1* >/dev/null
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: The device sends again after the rotation
+  hosts: network-device
+  gather_facts: false
+  tasks:
+    - name: Send one more message over TCP
+      ansible.builtin.command:
+        argv: [logger, --server, "{{ hostvars[groups['log-server'][0]].chain_address }}", --port, "5514", --tcp, --rfc5424, --tag, nsl-test, "AFTER-ROTATE-{{ inventory_hostname }}"]
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: The receiver writes the rotated-away file again
+  hosts: log-server
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The new network.log holds the message
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          file={{ ((siem_log_root | default('/var/log/siem')) ~ '/net-' ~ hostvars[groups['network-device'][0]].chain_address ~ '/network.log') | quote }}
+          for i in $(seq 1 30); do
+            grep -qF "AFTER-ROTATE-{{ groups['network-device'][0] }}" "$file" 2>/dev/null && exit 0
+            sleep 1
+          done
+          echo "the receiver did not write $file after the rotation" >&2
+          exit 1
+      changed_when: false
+      when: not ansible_check_mode

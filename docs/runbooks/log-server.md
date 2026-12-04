@@ -1,6 +1,6 @@
 # Runbook — log-server
 
-對齊 [verification spec v2.2](../verification/log-server.md) 與
+對齊 [verification spec v2.3](../verification/log-server.md) 與
 [apply playbook](../../playbooks/apply/log-server-apply.yml)。
 
 ## 0. 目標與範圍
@@ -103,6 +103,32 @@ block/rescue 還原本輪前的 drop-in、logrotate、TLS profile 與材料；
 - UFW/firewalld 的站台政策仍需另行驗證；2026-10-20 的拋棄式環境未啟用它們。
 - RELP 啟用時只對網路開放 mTLS listener；舊 TCP 只留 loopback，其他遠端 TCP client 需同步遷移。
 - ACK、容量、重複、葉憑證輪替與單張撤銷的邊界，以 RELP runbook 為準。
+
+## 5.5 外部設備 syslog 接收（選配，預設關閉）
+
+防火牆、交換器、NAS 這類不能裝 Pilot agent 的設備，把一般 syslog 送到這台主機。
+設計與取捨見 [外部設備 syslog 接收 spec](../superpowers/specs/2026-12-04-log-server-external-syslog-spec.md)，
+驗收 row 是 [log-server spec](../verification/log-server.md) 的 C14–C17。
+
+- 設定（[group_vars 範例](../../group_vars/log-server.example.yml)）：`siem_network_syslog_enabled: true`、
+  `siem_network_syslog_bind_address`（這台主機的**一個** IPv4 管理位址）、
+  `siem_network_syslog_allowed_senders`（逐一列出設備的 IPv4，不接受 CIDR、名稱或萬用字元）。
+  TCP 預設開、UDP 預設關；兩個預設埠都是 5514，TCP 埠不可等於 `siem_receiver_tcp_port`。
+- 這個接收器**只靠來源位址**判斷誰能寫、寫到哪裡：落地在
+  `siem_log_root/net-<來源 IP>/network.log`，訊息內容自稱的 facility、主機名稱都不會影響檔案路徑，
+  也不會進入 `siemReceiver` 或預設 ruleset（所以不會被 forwarding 規則轉送、也不會寫進 `audit.log`/`auth.log`）。
+  UDP 與沒有加密的 TCP 無法防止偽造來源位址，allowlist 只是縮小範圍，不是認證；
+  網路層的存取控制（只讓設備到這個位址與埠）是站台防火牆的責任，Pilot 不會替它開洞。
+- 拒絕的組合（在任何變更之前失敗，訊息指出是哪一項）：非 Ubuntu／Debian 主機、同時啟用 RELP、
+  沒有任何傳輸、埠或位址格式不對、綁定位址不是這台主機的位址（或是 loopback、multicast、`0.0.0.0`）、
+  allowlist 為空或含非精確位址、要用的埠已被不是這個接收器的程式監聽。停用（`false`）永遠被接受，
+  舊設定不合法也能把接收器收掉。
+- 重啟與復原：重啟判斷看 `/var/lib/pilot/log-server/network-syslog-state.json`（上次成功套用的 digest 與 socket 清單）
+  與目前的 drop-in 是否一致，不看 systemd 時間戳；失敗時回復設定檔並重啟，沒有改到的主機不動。
+  停用或換埠後，上次記錄的 socket 必須已消失才算成功。
+- 輪替：`net-*/network.log` 與其他落地檔同一份 `siem-incoming` 政策，輪替身分相同。
+- 不在這個版本：EL9（SELinux 埠標籤與 `fromhost-ip` 行為另案）、RELP 與外部設備並存、
+  設備端的 TLS、依設備分流到不同 ruleset。
 
 ## 6. 已知限制
 

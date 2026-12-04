@@ -56,6 +56,13 @@ are not required for this PoC's agent/FIM path:
   `siem_relp_port` (default TCP `20514`). When the receiver enables RELP, its
   legacy TCP listener is loopback-only and remote senders must select RELP.
   Wazuh's own UDP syslog output is retired; no new UDP firewall opening is required.
+- If an operator turns on the log-server's external-device receiver
+  (`siem_network_syslog_enabled`), it listens on **one management address**,
+  TCP (default) and optionally UDP `5514` (`siem_network_syslog_tcp_port`,
+  `siem_network_syslog_udp_port`). The role never opens these ports in
+  ufw/firewalld: permit only the listed device addresses to that address and
+  port at the site firewall. Plain TCP/UDP syslog is not authenticated and the
+  source address can be forged, so keep it on a management network.
 
 ## Controlled outbound access
 
