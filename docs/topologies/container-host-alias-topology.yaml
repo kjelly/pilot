@@ -5,7 +5,10 @@
 # playbooks/test/container-host-alias-chain.yml, which first turns the host's
 # /etc/resolv.conf into a regular file that lists the real upstream nameservers
 # (the state in which Docker's embedded DNS cannot see the host /etc/hosts).
-services: local
+# No host cache services: this topology reaches the package mirrors and the
+# image registries directly, so it also runs when the shared dev-lite stack
+# (Harbor) is down. Switch to `services: local` when the stack is healthy.
+services: none
 nodes:
   - name: i506-alias
     base_image: ubuntu-24.04
