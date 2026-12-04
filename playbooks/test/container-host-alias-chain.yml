@@ -1,0 +1,145 @@
+---
+# Apply chain for kjelly/pilot#506 (disposable vm-target only, test side of
+# AGENTS.md section 4.0): the containers that reach another component through
+# an alias must get that alias from Docker (`etc_hosts`), not from the host's
+# /etc/hosts, which a container on a user-defined bridge never reads.
+#
+# Why a fresh host does not show the defect without the first step: on a stock
+# Ubuntu image /etc/resolv.conf points at the systemd-resolved stub, whose
+# answers include the host /etc/hosts, and Docker's embedded DNS forwards to
+# that stub, so an alias pinned only in the host /etc/hosts still resolves
+# inside a container. fixtures/container-host-alias-fixtures.yml turns
+# resolv.conf into a regular file that lists the real upstream nameservers (the
+# state freeipa-dns-client, EL NetworkManager or a hand-written resolv.conf
+# leave behind); only then is the alias invisible to a container unless the
+# playbook hands it over itself.
+#
+# Roles, in dependency order (each import keeps the role's own default group;
+# do NOT pass -e target_group=, the fixture defaults to `all`):
+#   docker          -> the container runtime (pilot-metrics network)
+#   seaweedfs-s3    -> the S3 gateway: thanos-s3-backend
+#   alertmanager    -> alertmanager-backend
+#   prometheus      -> the sidecar and Store Gateway/Compactor reach
+#                      thanos-s3-backend, pilot-prometheus reaches
+#                      alertmanager-backend (spec rows C25 and C14)
+#   thanos-query    -> Thanos Store/Compactor reach thanos-s3-backend
+#   dashboard       -> Grafana + Loki: loki-backend
+#   log-server      -> the rsyslog receiver log-shipping tails (siem_log_root)
+#   audit-log-forwarding -> forwards this node's own local6/auth/authpriv
+#                      traffic to the receiver on the same node
+#   (seed log)      -> fixtures/log-shipping-fixtures.yml: one log file under
+#                      siem_log_root, see below
+#   log-shipping    -> Promtail reaches loki-backend
+# log-server is not part of #506's own list of components: log-shipping tails
+# the files the receiver writes and asserts they exist, so the chain needs it.
+#
+# Why audit-log-forwarding: the receiver stores only what arrives over TCP, and
+# log-server-apply.yml documents that this topology always co-locates log-server
+# with an audit-log-forwarding client on the same host. log-shipping.md C6 and
+# C9 inject a message with `logger -p local6.info` and look for it in Loki; it
+# reaches siem_log_root only through that forwarding, so without the role those
+# two rows fail on this single node whatever the alias does. The role needs no
+# input here: siem_forward_host is resolved from the inventory's log-server
+# group (this node's own address) and siem_forward_port and the receiver's
+# siem_receiver_tcp_port both default to 514 (the apply gates that they agree).
+#
+# Why the seed log as well: log-shipping-apply.yml waits for Promtail's /ready
+# to answer 200, and Promtail answers 500 "Unable to find any logs to tail" for
+# as long as nothing under siem_log_root matches its glob
+# (<siem_log_root>/**/*.log). audit-log-forwarding-apply.yml sends no message
+# of its own, so right after it siem_log_root is still empty (the first file
+# appears only when something logs, later and asynchronously), and the apply
+# would fail at "Wait for Promtail to become ready" for a reason that has
+# nothing to do with the alias. The seed makes that step deterministic. It runs
+# after log-server and before log-shipping; its file sits in a per-source
+# directory, which is the shape log-server's own gate allows under an existing
+# siem_log_root, and it carries the host label `pilot-seed-source`.
+#
+# Required groups on the (single) node, see
+# docs/topologies/container-host-alias-topology.yaml: docker, seaweedfs-s3,
+# alertmanager, prometheus, thanos-query, dashboard, log-server,
+# audit-log-forwarding.
+# Target addresses: thanos_s3_target_host is a required input of prometheus and
+# thanos-query (it has no default, a node's address is unknown until the
+# ephemeral topology provisions it), so the run passes it as
+# -e 'thanos_s3_target_host={{ ansible_host }}' (the rendered inventory's
+# address of the node). alertmanager_target_host and loki_target_host are
+# deliberately NOT passed: the point is the default the roles derive from the
+# inventory groups.
+#
+# prometheus_site_label is required (prometheus.md section 1.5: no default); it
+# is not a secret, pass it with -e.
+# Secrets come only from a private extra-vars file (names only, no values):
+#   thanos_aws_access_key_id, thanos_aws_secret_access_key   prometheus, thanos-query
+#   restic_aws_access_key_id, restic_aws_secret_access_key   seaweedfs-s3: signed mode,
+#                                                            the same pair as thanos_aws_*
+#   grafana_admin_password                                   dashboard
+#
+#   pilot vm-target topology test \
+#       --topology docs/topologies/container-host-alias-topology.yaml \
+#       --playbook playbooks/test/container-host-alias-chain.yml \
+#       --verify docs/verification/log-shipping.md=log-server \
+#       -- -e prometheus_site_label=site-a \
+#          -e 'thanos_s3_target_host={{ ansible_host }}' \
+#          -e @~/.vault/<sandbox>.yaml
+#
+# Why --verify names ONLY log-shipping.md: prometheus.md and thanos-query.md
+# each have rows that their own specs (section 5, "expected to fail" tables)
+# document as failing on a single fresh node, and `pilot verify` has no row
+# filter, so a topology test that listed them could never end in PASS:
+#   thanos-query C13   the Store Gateway has loaded no block yet (the first
+#                      block of a site is uploaded about 3 hours after
+#                      Prometheus starts, see prometheus.md C22)
+#   prometheus   C22   the same wait: no block of this site is in the bucket yet
+#   prometheus   C13-C19  need host-monitoring / dcgm-exporter hosts, which this
+#                      topology deliberately does not have
+# Those two specs are therefore run by hand with `pilot verify` on the same VM
+# after the topology test, and their per-row results are recorded in the
+# evidence record's hand-written section; the rows that matter for #506 are
+# thanos-query C14 (the Compactor container reads S3) and prometheus C25 (an
+# alert really reaches Alertmanager), next to the rows that already looked at
+# the alias from inside a container: thanos-query C8 (Store Gateway) and
+# prometheus C9 (Sidecar) read S3, prometheus C11 renders the alerting block.
+# Their Expected values are not changed for this chain.
+#
+# The fixture also keeps this node's own host name resolvable (an idempotent
+# `127.0.1.1 <hostname>` line in /etc/hosts, only when the resolver does not
+# answer for it): the stub that resolv.conf pointed at used to synthesise that
+# name, and `hostname --fqdn` (audit-log-forwarding Step 6a) fails without it.
+#
+# Not covered here: the chain does not prove the second apply of every role is
+# changed=0 on a host whose resolv.conf is still the stub (that is the
+# ordinary L6 step of the topology test, run after the fixture has already
+# converted it) and it does not turn the host DNS back; the node is disposable.
+- name: "Fixture: resolv.conf lists the upstream nameservers directly"
+  ansible.builtin.import_playbook: fixtures/container-host-alias-fixtures.yml
+
+- name: Docker Engine
+  ansible.builtin.import_playbook: ../apply/docker-apply.yml
+
+- name: SeaweedFS S3 (thanos-s3-backend)
+  ansible.builtin.import_playbook: ../apply/seaweedfs-s3-apply.yml
+
+- name: Alertmanager (alertmanager-backend)
+  ansible.builtin.import_playbook: ../apply/alertmanager-apply.yml
+
+- name: Prometheus and Thanos sidecar
+  ansible.builtin.import_playbook: ../apply/prometheus-apply.yml
+
+- name: Thanos Query, Store Gateway and Compactor
+  ansible.builtin.import_playbook: ../apply/thanos-query-apply.yml
+
+- name: Grafana and Loki (loki-backend)
+  ansible.builtin.import_playbook: ../apply/dashboard-apply.yml
+
+- name: SIEM receiver (what Promtail tails)
+  ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Audit log forwarding (this node's local6 traffic to its own receiver)
+  ansible.builtin.import_playbook: ../apply/audit-log-forwarding-apply.yml
+
+- name: "Fixture: a seed log file under siem_log_root (Promtail's /ready needs a file to tail)"
+  ansible.builtin.import_playbook: fixtures/log-shipping-fixtures.yml
+
+- name: Promtail (reaches loki-backend)
+  ansible.builtin.import_playbook: ../apply/log-shipping-apply.yml

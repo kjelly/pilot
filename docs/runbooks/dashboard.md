@@ -57,11 +57,11 @@ SeaweedFS S3 是既有前置服務，這個計畫不會自動部署它；先備�
 
 ## 5. log-shipping 的操作契約
 
-日誌路徑為來源主機 → log-server 接收與落地 → 同主機 Promtail → dashboard 的 Loki → Grafana。這條鏈的驗收與變數以 [log-shipping spec](../verification/log-shipping.md) 為準；本次沒有變更 Promtail 或它的連線機制。
+日誌路徑為來源主機 → log-server 接收與落地 → 同主機 Promtail → dashboard 的 Loki → Grafana。這條鏈的驗收與變數以 [log-shipping spec](../verification/log-shipping.md) 為準。
 
 - 先確認 log-server 已能接收日誌並寫入 `siem_log_root`，再套用該主機的 log-shipping。
 - `siem_log_root` 必須與 log-server 相同，預設為 `/var/log/siem`；Promtail 的 positions 持久化在 `/var/lib/pilot/promtail`。
-- `loki_target_host` 指向 dashboard 主機；既有 `loki_alias` 為 `pilot-loki-backend`，公開 port 預設 3100。跨主機應確認 Promtail 容器可達設定的 endpoint。
+- `loki_target_host` 指向 dashboard 主機；既有 `loki_alias` 為 `pilot-loki-backend`，公開 port 預設 3100。別名除了 pin 進主機 `/etc/hosts`，也以 `etc_hosts` 寫進 `pilot-promtail` 容器（容器用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；`loki_endpoint` 覆寫成外部位址時不加）。跨主機應確認 Promtail 容器可達設定的 endpoint。
 - 同主機偵測到 Wazuh manager 時，另加一個 alerts scrape job，保留原有 SIEM scrape；不能以 Wazuh logs 取代 log-server 落地資料。
 - C6 驗證真正注入、轉送與查回日誌，C9 再以來源 `host` label 篩選，證明該主機有資料；單純看到 Promtail running 或 Loki 有其他主機的資料不足以通過。
 - 歷史 smoke-test transcript 由 Git history 保留；本文件目前的 evidence 僅宣告本輪 dashboard/Docker DNS 的實測範圍。
