@@ -180,10 +180,12 @@ func TestRegression_PrometheusSpec(t *testing.T) {
 			continue
 		}
 		for _, want := range []string{
-			"/api/v1/alertmanagers",      // the Alertmanager Prometheus actually uses
-			`\"alertname\":\"Watchdog\"`, // the always-firing seed alert
-			"external_labels",            // the site is read from the effective config, like C8/C22
-			`\"site\":$site`,             // only THIS site's alert counts
+			"/api/v1/alertmanagers",             // the Alertmanager Prometheus actually uses
+			`.get(\"alertname\")==\"Watchdog\"`, // the always-firing seed alert
+			"external_labels",                   // the site is read from the effective config, like C8/C22
+			`.get(\"site\")==s`,                 // only THIS site's alert counts, compared decoded
+			`SITE="$site" python3`,              // the site reaches the decoder as data, not as shell text
+			`a[\"labels\"].get(\"alertname\")`,  // alertname and site are read from the same alert
 		} {
 			if !strings.Contains(r.Command, want) {
 				t.Errorf("C25 must contain %q; got %q", want, r.Command)
