@@ -1,0 +1,232 @@
+---
+# Gates for the external-device syslog receiver of log-server-apply.yml
+# (docs/verification/log-server.md C14-C17). Included from pre_tasks with
+# `apply: {tags: [always]}`, after the settings were defaulted, so every
+# refusal happens before anything is written, opened or restarted.
+#
+# Read: siem_network_syslog_* (defaulted), siem_receiver_relp_enabled,
+#       siem_receiver_tcp_port, siem_network_state_file
+# Set:  siem_network_on                  the receiver is wanted
+#       siem_network_tcp_on, siem_network_udp_on
+#       siem_network_tcp_port_n, siem_network_udp_port_n   integers
+#       siem_network_bind                the one IPv4 address it binds
+#       siem_network_senders             allowed sender addresses, sorted
+#
+# Disabled is always accepted, whatever the other settings say: the operator
+# must be able to retire a receiver whose old settings no longer validate.
+
+# Facts live past a play and an include is repeated: start from "off" so a
+# disabled receiver never sees the settings of an earlier include.
+- name: "Gate: reset the external syslog receiver facts"
+  ansible.builtin.set_fact:
+    siem_network_on: false
+    siem_network_tcp_on: false
+    siem_network_udp_on: false
+    siem_network_tcp_port_n: 0
+    siem_network_udp_port_n: 0
+    siem_network_bind: ""
+    siem_network_senders: []
+  tags: [always]
+
+- name: "Gate: siem_network_syslog_enabled is true or false"
+  ansible.builtin.assert:
+    that:
+      - (siem_network_syslog_enabled | string | lower) in ['true', 'false']
+    fail_msg: >-
+      siem_network_syslog_enabled={{ siem_network_syslog_enabled | string }} must be true or false.
+  tags: [always]
+
+- name: "Gate: remember whether the external syslog receiver is wanted"
+  ansible.builtin.set_fact:
+    siem_network_on: "{{ (siem_network_syslog_enabled | string | lower) == 'true' }}"
+  tags: [always]
+
+- name: "Gate: the external syslog receiver needs Debian-family rsyslog"
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == 'Debian'
+    fail_msg: >-
+      siem_network_syslog_enabled is true on {{ inventory_hostname }} ({{ ansible_os_family }}).
+      The external syslog receiver is supported on Ubuntu only: its SELinux port labels
+      are not handled. Set siem_network_syslog_enabled to false on this host.
+  when: siem_network_on | bool
+  tags: [always]
+
+# A plaintext listener beside the mutual-TLS one would widen the trust
+# boundary the RELP runbook defines, and nothing can prove the network ACL a
+# site would rely on. There is no exception switch.
+- name: "Gate: the external syslog receiver is not combined with RELP"
+  ansible.builtin.assert:
+    that:
+      - not (siem_receiver_relp_enabled | bool)
+    fail_msg: >-
+      siem_network_syslog_enabled and siem_receiver_relp_enabled are both true. A plaintext
+      syslog listener on a host that requires mutual TLS for its SIEM transport is refused;
+      receive external devices on a separate host or relay instead.
+  when: siem_network_on | bool
+  tags: [always]
+
+- name: "Gate: the external syslog receiver has a transport"
+  ansible.builtin.assert:
+    that:
+      - (siem_network_syslog_tcp_enabled | string | lower) in ['true', 'false']
+      - (siem_network_syslog_udp_enabled | string | lower) in ['true', 'false']
+      - (siem_network_syslog_tcp_enabled | string | lower) == 'true'
+        or (siem_network_syslog_udp_enabled | string | lower) == 'true'
+    fail_msg: >-
+      siem_network_syslog_tcp_enabled={{ siem_network_syslog_tcp_enabled | string }} and
+      siem_network_syslog_udp_enabled={{ siem_network_syslog_udp_enabled | string }} must each be
+      true or false, and at least one must be true.
+  when: siem_network_on | bool
+  tags: [always]
+
+- name: "Gate: remember which external syslog transports are wanted"
+  ansible.builtin.set_fact:
+    siem_network_tcp_on: "{{ (siem_network_syslog_tcp_enabled | string | lower) == 'true' }}"
+    siem_network_udp_on: "{{ (siem_network_syslog_udp_enabled | string | lower) == 'true' }}"
+  when: siem_network_on | bool
+  tags: [always]
+
+# Plain decimal ports, written without a sign, a fraction or leading zeros:
+# 5514.0, 0x158A and 05514 would be read as another number or not at all.
+# The TCP port may not be the SIEM receiver's own port: two imtcp inputs on
+# one port cannot both bind it. TCP and UDP ports are different sockets and
+# may be equal.
+- name: "Gate: external syslog ports are port numbers"
+  ansible.builtin.assert:
+    that:
+      - >-
+        not (siem_network_tcp_on | bool) or
+        ((siem_network_syslog_tcp_port | string) is match('^[1-9][0-9]{0,4}\Z')
+         and (siem_network_syslog_tcp_port | string | int) <= 65535)
+      - >-
+        not (siem_network_udp_on | bool) or
+        ((siem_network_syslog_udp_port | string) is match('^[1-9][0-9]{0,4}\Z')
+         and (siem_network_syslog_udp_port | string | int) <= 65535)
+      - >-
+        not (siem_network_tcp_on | bool) or
+        (siem_network_syslog_tcp_port | string | int) != (siem_receiver_tcp_port | string | int)
+    fail_msg: >-
+      siem_network_syslog_tcp_port={{ siem_network_syslog_tcp_port | string }} and
+      siem_network_syslog_udp_port={{ siem_network_syslog_udp_port | string }} must be port numbers from 1 to
+      65535 written in decimal without a sign, a fraction or leading zeros, and the TCP port must
+      differ from siem_receiver_tcp_port={{ siem_receiver_tcp_port | string }}.
+  when: siem_network_on | bool
+  tags: [always]
+
+# One IPv4 unicast address of this host: the receiver must not answer on every
+# interface. Dotted decimal without leading zeros, first octet 1-223 and not 127.
+- name: "Gate: external syslog bind address is an address of this host"
+  ansible.builtin.assert:
+    that:
+      - siem_network_syslog_bind_address is string
+      - siem_network_syslog_bind_address is match('^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}\Z')
+      - (siem_network_syslog_bind_address | split('.') | map('int') | select('gt', 255) | list | length) == 0
+      - (siem_network_syslog_bind_address | split('.') | first | int) in range(1, 224)
+      - (siem_network_syslog_bind_address | split('.') | first | int) != 127
+      - siem_network_syslog_bind_address in (ansible_facts.all_ipv4_addresses | default([]))
+    fail_msg: >-
+      siem_network_syslog_bind_address={{ siem_network_syslog_bind_address | string }} must be one IPv4
+      unicast address configured on this host: dotted decimal without leading zeros, not 0.0.0.0, not
+      loopback, not multicast. Host addresses: {{ ansible_facts.all_ipv4_addresses | default([]) }}.
+  when: siem_network_on | bool
+  tags: [always]
+
+# Exact addresses only: no CIDR, name or wildcard, nothing that is not parsed
+# as an address, so that no unchecked string reaches the rsyslog configuration.
+- name: "Gate: external syslog allowed senders are exact IPv4 addresses"
+  ansible.builtin.assert:
+    that:
+      - siem_network_syslog_allowed_senders is sequence
+      - siem_network_syslog_allowed_senders is not string
+      - siem_network_syslog_allowed_senders is not mapping
+      - siem_network_syslog_allowed_senders | length > 0
+      - (siem_network_syslog_allowed_senders | reject('string') | list | length) == 0
+      - (siem_network_syslog_allowed_senders | reject('match', sender_pattern) | list | length) == 0
+      - (siem_network_syslog_allowed_senders | map('split', '.') | flatten | map('int') | select('gt', 255) | list | length) == 0
+      - (siem_network_syslog_allowed_senders | map('split', '.') | map('first') | map('int') | reject('in', range(1, 224)) | list | length) == 0
+      - (siem_network_syslog_allowed_senders | map('split', '.') | map('first') | map('int') | select('equalto', 127) | list | length) == 0
+    fail_msg: >-
+      siem_network_syslog_allowed_senders={{ siem_network_syslog_allowed_senders | default([]) | string }}
+      must be a non-empty list of exact IPv4 unicast addresses (dotted decimal without leading zeros;
+      no CIDR, name, wildcard, loopback or multicast).
+  vars:
+    sender_pattern: '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}\Z'
+  when: siem_network_on | bool
+  tags: [always]
+
+- name: "Gate: remember the validated external syslog receiver settings"
+  ansible.builtin.set_fact:
+    siem_network_tcp_port_n: "{{ (siem_network_syslog_tcp_port | string | int) if (siem_network_tcp_on | bool) else 0 }}"
+    siem_network_udp_port_n: "{{ (siem_network_syslog_udp_port | string | int) if (siem_network_udp_on | bool) else 0 }}"
+    siem_network_bind: "{{ siem_network_syslog_bind_address }}"
+    siem_network_senders: "{{ siem_network_syslog_allowed_senders | unique | sort }}"
+  when: siem_network_on | bool
+  tags: [always]
+
+# What the receiver held when it was last applied, so a socket rsyslogd holds
+# for this receiver is told from one something else holds.
+- name: "Gate: read the applied-state record of the external syslog receiver"
+  ansible.builtin.slurp:
+    src: "{{ siem_network_state_file }}"
+  register: siem_network_state_raw
+  failed_when: false
+  tags: [always]
+
+- name: "Gate: the sockets the external syslog receiver was last applied with"
+  ansible.builtin.set_fact:
+    siem_network_recorded_sockets: "{{ ((siem_network_state_raw.content | b64decode | from_json).sockets | default([])) if siem_network_state_raw.content is defined else [] }}"
+  tags: [always]
+
+- name: "Gate: list the listening TCP sockets"
+  ansible.builtin.command: ss -Hlntp
+  register: siem_network_ss_tcp
+  changed_when: false
+  check_mode: false
+  when: siem_network_on | bool
+  tags: [always]
+
+- name: "Gate: list the listening UDP sockets"
+  ansible.builtin.command: ss -Hlnup
+  register: siem_network_ss_udp
+  changed_when: false
+  check_mode: false
+  when: siem_network_on | bool
+  tags: [always]
+
+# A listener on the same protocol and port that overlaps the bind address (the
+# same address, or a wildcard) must be this receiver's own: held by rsyslogd at
+# exactly the bind address and recorded by the last successful apply. Anything
+# else (another service, Docker's proxy, an rsyslog input of someone else)
+# fails here; nothing is stopped or taken over.
+- name: "Gate: the external syslog ports are free"
+  ansible.builtin.assert:
+    that:
+      - (tcp_overlap | difference(tcp_own) | length) == 0
+      - (udp_overlap | difference(udp_own) | length) == 0
+      - "tcp_own | length == 0 or {'proto': 'tcp', 'address': siem_network_bind, 'port': siem_network_tcp_port_n} in siem_network_recorded_sockets"
+      - "udp_own | length == 0 or {'proto': 'udp', 'address': siem_network_bind, 'port': siem_network_udp_port_n} in siem_network_recorded_sockets"
+    fail_msg: >-
+      A socket this role did not create already listens where the external syslog receiver must bind
+      ({{ siem_network_bind }}, tcp {{ siem_network_tcp_port_n }}, udp {{ siem_network_udp_port_n }}):
+      {{ (tcp_overlap + udp_overlap) | difference(tcp_own + udp_own) + (tcp_own if tcp_own | length > 0 and
+      not tcp_recorded else []) + (udp_own if udp_own | length > 0 and not udp_recorded else []) }}.
+      Pick another port or address; the role does not stop or take over another service.
+  vars:
+    address_pattern: "(\\*|0\\.0\\.0\\.0|\\[::\\]|{{ siem_network_bind | regex_escape }})"
+    tcp_overlap: >-
+      {{ (siem_network_ss_tcp.stdout_lines | default([]))
+         | select('match', '^\S+\s+\S+\s+\S+\s+' ~ address_pattern ~ ':' ~ siem_network_tcp_port_n ~ '\s') | list
+         if (siem_network_tcp_on | bool) else [] }}
+    udp_overlap: >-
+      {{ (siem_network_ss_udp.stdout_lines | default([]))
+         | select('match', '^\S+\s+\S+\s+\S+\s+' ~ address_pattern ~ ':' ~ siem_network_udp_port_n ~ '\s') | list
+         if (siem_network_udp_on | bool) else [] }}
+    tcp_own: >-
+      {{ tcp_overlap | select('match', '^\S+\s+\S+\s+\S+\s+' ~ (siem_network_bind | regex_escape) ~ ':' ~ siem_network_tcp_port_n ~ '\s.*"rsyslogd"') | list }}
+    udp_own: >-
+      {{ udp_overlap | select('match', '^\S+\s+\S+\s+\S+\s+' ~ (siem_network_bind | regex_escape) ~ ':' ~ siem_network_udp_port_n ~ '\s.*"rsyslogd"') | list }}
+    tcp_recorded: "{{ {'proto': 'tcp', 'address': siem_network_bind, 'port': siem_network_tcp_port_n} in siem_network_recorded_sockets }}"
+    udp_recorded: "{{ {'proto': 'udp', 'address': siem_network_bind, 'port': siem_network_udp_port_n} in siem_network_recorded_sockets }}"
+  when: siem_network_on | bool
+  tags: [always]

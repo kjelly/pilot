@@ -83,8 +83,8 @@ func logServerGateTasks(t *testing.T, owner string) (map[string]any, []any) {
 	tasks := append(pickTasks(play, func(name string) bool {
 		return isDefaultsTask(name) || strings.HasPrefix(name, "Gate: siem_log_root")
 	}), showTask([]string{"siem_log_root"}))
-	if len(tasks) != 8 {
-		t.Fatalf("expected the defaults task, six siem_log_root gate tasks and show; got %d tasks", len(tasks))
+	if len(tasks) != 9 {
+		t.Fatalf("expected the two defaults tasks (inventory defaults, external syslog receiver defaults), six siem_log_root gate tasks and show; got %d tasks", len(tasks))
 	}
 	vars := map[string]any{}
 	for k, v := range play["vars"].(map[string]any) {

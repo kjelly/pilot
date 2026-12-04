@@ -1,0 +1,117 @@
+---
+# One-shot lifecycle for the external-device syslog receiver of log-server
+# (docs/verification/log-server.md C14-C17), run after
+# log-server-network-syslog-chain.yml on the same nodes. It is NOT idempotent
+# by design: it moves the receiver through states.
+#
+#   1. TCP port 5514 -> 5516 and UDP off: the old sockets must be released
+#      (a restart that only reloaded config would keep them)
+#   2. disabled: no socket, no drop-in, an empty record; messages already
+#      landed stay
+#   3. enabled again on 5514 TCP + UDP
+# The refusals (RELP, a port another program holds, a bad address) are
+# commands that must fail and are run by hand around this file, not inside it:
+# a playbook cannot wrap an imported play in an expected failure.
+
+- name: Learn the addresses
+  hosts: all
+  gather_facts: true
+  tasks:
+    - name: Keep the address of every node
+      ansible.builtin.set_fact:
+        chain_address: "{{ ansible_facts.default_ipv4.address }}"
+
+- name: State 1 - TCP on 5516, UDP off
+  hosts: log-server
+  gather_facts: false
+  tasks:
+    - name: Configure the receiver
+      ansible.builtin.set_fact:
+        siem_network_syslog_enabled: true
+        siem_network_syslog_tcp_enabled: true
+        siem_network_syslog_udp_enabled: false
+        siem_network_syslog_tcp_port: 5516
+        siem_network_syslog_udp_port: 5514
+        siem_network_syslog_bind_address: "{{ chain_address }}"
+        siem_network_syslog_allowed_senders: "{{ groups['network-device'] | map('extract', hostvars, 'chain_address') | list }}"
+
+- name: Apply state 1
+  ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Check state 1
+  hosts: log-server
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Only TCP 5516 is held, by rsyslogd; the old TCP and UDP sockets are gone
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          ss -Hlntp | grep -E '[:.]5516 ' | grep -q '"rsyslogd"'
+          ! ss -Hlntp | grep -qE '{{ chain_address | regex_escape }}:5514 '
+          ! ss -Hlnup | grep -qE '[:.]5514 .*"rsyslogd"'
+          /usr/local/libexec/pilot-log-server-network-check check state
+          /usr/local/libexec/pilot-log-server-network-check check rulesets
+      changed_when: false
+
+- name: State 2 - disabled
+  hosts: log-server
+  gather_facts: false
+  tasks:
+    - name: Turn the receiver off
+      ansible.builtin.set_fact:
+        siem_network_syslog_enabled: false
+
+- name: Apply state 2
+  ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Check state 2
+  hosts: log-server
+  gather_facts: false
+  become: true
+  tasks:
+    - name: No socket, no drop-in, an empty record, the landed logs stay
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          ! ss -Hlntp | grep -qE '[:.](5514|5516) .*"rsyslogd"'
+          ! ss -Hlnup | grep -qE '[:.]5514 .*"rsyslogd"'
+          test ! -e /etc/rsyslog.d/20-pilot-network-receiver.conf
+          grep -q '"sockets": \[\]' /var/lib/pilot/log-server/network-syslog-state.json
+          /usr/local/libexec/pilot-log-server-network-check check state
+          ls -d {{ (siem_log_root | default('/var/log/siem')) | quote }}/net-*/ >/dev/null
+          # the SIEM receiver itself is untouched
+          ss -Hlntp | grep -E '[:.]514 ' | grep -q '"rsyslogd"'
+      changed_when: false
+
+- name: State 3 - enabled again on 5514
+  hosts: log-server
+  gather_facts: false
+  tasks:
+    - name: Turn the receiver on again
+      ansible.builtin.set_fact:
+        siem_network_syslog_enabled: true
+        siem_network_syslog_tcp_enabled: true
+        siem_network_syslog_udp_enabled: true
+        siem_network_syslog_tcp_port: 5514
+        siem_network_syslog_udp_port: 5514
+
+- name: Apply state 3
+  ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Check state 3
+  hosts: log-server
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Both sockets are back
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -eu
+          ss -Hlntp | grep -E '[:.]5514 ' | grep -q '"rsyslogd"'
+          ss -Hlnup | grep -E '[:.]5514 ' | grep -q '"rsyslogd"'
+          /usr/local/libexec/pilot-log-server-network-check check state
+      changed_when: false

@@ -31,6 +31,16 @@ groupVars:
   - {name: siem_log_root, type: string, required: false, default: /var/log/siem, secret: false}
   - {name: siem_logrotate_rotate, type: integer, required: false, default: 14, secret: false}
   - {name: siem_logrotate_maxage, type: integer, required: false, default: 90, secret: false}
+# External-device syslog receiver (docs/verification/log-server.md C14-C17).
+# Off by default; Ubuntu only; refused while RELP is enabled. The listener
+# endpoints depend on these values, so they are not declared under endpoints.
+  - {name: siem_network_syslog_enabled, type: boolean, required: false, default: false, secret: false}
+  - {name: siem_network_syslog_tcp_enabled, type: boolean, required: false, default: true, secret: false}
+  - {name: siem_network_syslog_udp_enabled, type: boolean, required: false, default: false, secret: false}
+  - {name: siem_network_syslog_tcp_port, type: integer, required: false, default: 5514, secret: false}
+  - {name: siem_network_syslog_udp_port, type: integer, required: false, default: 5514, secret: false}
+  - {name: siem_network_syslog_bind_address, type: string, required: false, secret: false}
+  - {name: siem_network_syslog_allowed_senders, type: stringList, required: false, secret: false}
 # The endpoint and the backup path below are the defaults of
 # siem_receiver_tcp_port and siem_log_root; a site that changes either must
 # use its own value for diagnostics and restic_backup_paths. (The endpoint

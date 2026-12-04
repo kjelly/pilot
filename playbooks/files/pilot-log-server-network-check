@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Check and record the external-device syslog receiver of log-server.
+
+Installed by playbooks/apply/log-server-apply.yml as
+/usr/local/libexec/pilot-log-server-network-check and used both by the apply
+(restart decision, postcondition, applied-state record) and by the spec rows
+C14-C17 of docs/verification/log-server.md.
+
+The receiver is /etc/rsyslog.d/20-pilot-network-receiver.conf, managed beside
+the legacy /etc/rsyslog.d/10-siem-receiver.conf. The applied-state record
+(/var/lib/pilot/log-server/network-syslog-state.json) keeps a digest of both
+files and the sockets the receiver was last applied with, so that an
+interrupted apply, a disable and a port change are told apart without reading
+any systemd timestamp.
+
+Modes (the first argument):
+  digest                    print the digest of the current drop-in files
+  pending                   print "pending" when rsyslog may not run the files
+                            as they are now; print nothing otherwise
+  verify                    print "ok" when every socket of the receiver is
+                            held by rsyslogd and no socket recorded earlier but
+                            no longer wanted is; print "not-listening" otherwise
+  record                    write the applied-state record; print "changed" when
+                            its content changed
+  check state|tcp|udp|rulesets
+                            spec rows C14-C17: exit 0 when they hold. A reason
+                            goes to stderr, never to stdout.
+"""
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+# The paths can be moved for tests only through these variables.
+NETWORK_CONF = pathlib.Path(os.environ.get('PILOT_NETCHECK_NETWORK_CONF',
+                                           '/etc/rsyslog.d/20-pilot-network-receiver.conf'))
+RECEIVER_CONF = pathlib.Path(os.environ.get('PILOT_NETCHECK_RECEIVER_CONF',
+                                            '/etc/rsyslog.d/10-siem-receiver.conf'))
+RSYSLOG_DIR = pathlib.Path(os.environ.get('PILOT_NETCHECK_RSYSLOG_DIR', '/etc/rsyslog.d'))
+STATE_FILE = pathlib.Path(os.environ.get('PILOT_NETCHECK_STATE',
+                                         '/var/lib/pilot/log-server/network-syslog-state.json'))
+RULESET = 'networkReceiver'
+WILDCARDS = {'*', '0.0.0.0', '::'}
+
+
+def fail(message):
+    sys.stderr.write(message + '\n')
+    sys.exit(1)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else 'absent'
+
+
+def digest():
+    text = 'enabled=%d\n20=%s\n10=%s\n' % (NETWORK_CONF.is_file(), sha(NETWORK_CONF), sha(RECEIVER_CONF))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def params(body):
+    pairs = re.findall(r'([\w.]+)\s*=\s*("[^"]*"|\[[^\]]*\])', body)
+    result = {key.lower(): json.loads(value) for key, value in pairs}
+    if len(result) != len(pairs):
+        raise ValueError('duplicate RainerScript parameter')
+    return result
+
+
+def uncommented(path):
+    if not path.is_file():
+        return ''
+    return ''.join(line for line in path.read_text().splitlines(True) if not line.lstrip().startswith('#'))
+
+
+def inputs(path):
+    return [params(body) for body in re.findall(r'input\(([^)]*)\)', uncommented(path))]
+
+
+def wanted_sockets():
+    """The sockets 20-pilot-network-receiver.conf asks rsyslog for."""
+    sockets = []
+    for item in inputs(NETWORK_CONF):
+        proto = {'imtcp': 'tcp', 'imudp': 'udp'}.get(item.get('type'))
+        if proto is None or not item.get('address') or not item.get('port'):
+            raise ValueError('every input of the network receiver needs a type, an address and a port')
+        sockets.append({'proto': proto, 'address': item['address'], 'port': int(item['port'])})
+    return sorted(sockets, key=lambda s: (s['proto'], s['address'], s['port']))
+
+
+def recorded():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def listeners(proto):
+    """(address, port, held by rsyslogd) of every listening socket of proto."""
+    flag = '-Hlntp' if proto == 'tcp' else '-Hlnup'
+    out = subprocess.run(['ss', flag], check=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE).stdout.decode()
+    found = []
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        address, _, port = fields[3].rpartition(':')
+        address = address.strip('[]')
+        if port.isdigit():
+            found.append((address, int(port), '"rsyslogd"' in line))
+    return found
+
+
+def held_by_rsyslogd(socket):
+    return any(a == socket['address'] and p == socket['port'] and mine
+               for a, p, mine in listeners(socket['proto']))
+
+
+def listening(socket):
+    """Whether rsyslogd holds the socket at its own address (or a wildcard)."""
+    return any(p == socket['port'] and mine and a in (socket['address'], *WILDCARDS)
+               for a, p, mine in listeners(socket['proto']))
+
+
+def mode_pending():
+    state = recorded()
+    if state is None:
+        if NETWORK_CONF.is_file():
+            print('pending')
+        return
+    if state.get('digest') != digest():
+        print('pending')
+
+
+def mode_verify():
+    wanted = wanted_sockets()
+    previous = (recorded() or {}).get('sockets', [])
+    problems = []
+    for socket in wanted:
+        if not held_by_rsyslogd(socket):
+            problems.append('rsyslogd does not hold %(proto)s %(address)s:%(port)d' % socket)
+    for socket in previous:
+        if socket not in wanted and listening(socket):
+            problems.append('rsyslogd still holds the %(proto)s socket %(address)s:%(port)d '
+                            'that is no longer configured' % socket)
+    if problems:
+        sys.stderr.write('\n'.join(problems) + '\n')
+        print('not-listening')
+        return
+    print('ok')
+
+
+def mode_record():
+    state = {'digest': digest(), 'sockets': wanted_sockets()}
+    text = json.dumps(state, indent=2, sort_keys=True) + '\n'
+    if STATE_FILE.is_file() and STATE_FILE.read_text() == text:
+        return
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = STATE_FILE.with_name(STATE_FILE.name + '.tmp')
+    temporary.write_text(text)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, STATE_FILE)
+    print('changed')
+
+
+def check_state():
+    state = recorded()
+    if NETWORK_CONF.is_file():
+        if state is None:
+            fail('the network receiver is configured but no applied-state record exists')
+        if state.get('digest') != digest():
+            fail('the drop-in files changed since the last successful apply')
+        if state.get('sockets') != wanted_sockets():
+            fail('the recorded sockets differ from the inputs of the network receiver')
+        return
+    if state is not None and state.get('sockets'):
+        fail('the network receiver is disabled but the record still lists sockets')
+    stale = [str(p) for p in sorted(RSYSLOG_DIR.glob('*.conf')) if RULESET in uncommented(p)]
+    if stale:
+        fail('the ' + RULESET + ' ruleset is configured outside the managed drop-in: ' + ', '.join(stale))
+
+
+def check_proto(proto):
+    wanted = [s for s in wanted_sockets() if s['proto'] == proto]
+    if not wanted:
+        # Nothing is asked for: the managed file must not hold a socket of this protocol.
+        return
+    for socket in wanted:
+        if not held_by_rsyslogd(socket):
+            fail('rsyslogd does not hold %(proto)s %(address)s:%(port)d' % socket)
+
+
+def check_rulesets():
+    for item in inputs(NETWORK_CONF):
+        if item.get('ruleset') != RULESET:
+            fail('an input of the network receiver is not bound to ruleset ' + RULESET)
+        if item.get('address') in (None, '') or item['address'] in WILDCARDS:
+            fail('an input of the network receiver is not bound to one address')
+    for item in inputs(RECEIVER_CONF):
+        if item.get('ruleset') == RULESET:
+            fail('the legacy receiver config has an input bound to the network ruleset')
+    others = [str(p) for p in sorted(RSYSLOG_DIR.glob('*.conf'))
+              if p != NETWORK_CONF and RULESET in uncommented(p)]
+    if others:
+        fail('the network ruleset is referenced outside its own drop-in: ' + ', '.join(others))
+    if not NETWORK_CONF.is_file():
+        return
+    text = uncommented(NETWORK_CONF)
+    body = re.search(r'ruleset\(name="' + RULESET + r'"\)\s*\{(.*?)\n\}', text, re.S)
+    if body is None:
+        fail('the ' + RULESET + ' ruleset is missing')
+    actions = re.findall(r'action\(type="(\w+)"', body.group(1))
+    if actions != ['omfile']:
+        fail('the ' + RULESET + ' ruleset may only write files, found: ' + ','.join(actions))
+    if re.search(r'\b(call|call_indexed|include)\b', body.group(1)):
+        fail('the ' + RULESET + ' ruleset must not call another ruleset')
+    # The allowlist comparison comes first: a stop before the single action.
+    first = body.group(1).lstrip()
+    if not first.startswith('if ($fromhost-ip != '):
+        fail('the ' + RULESET + ' ruleset must start by dropping senders that are not allowed')
+    if any(item.get('type') == 'imudp' for item in inputs(NETWORK_CONF)) and 'module(load="imudp")' not in text:
+        fail('the network receiver has a UDP input but does not load imudp')
+
+
+def main(argv):
+    mode = argv[1] if len(argv) > 1 else ''
+    try:
+        if mode == 'digest':
+            print(digest())
+        elif mode == 'pending':
+            mode_pending()
+        elif mode == 'verify':
+            mode_verify()
+        elif mode == 'record':
+            mode_record()
+        elif mode == 'check' and len(argv) > 2:
+            what = argv[2]
+            if what == 'state':
+                check_state()
+            elif what in ('tcp', 'udp'):
+                check_proto(what)
+            elif what == 'rulesets':
+                check_rulesets()
+            else:
+                fail('unknown check ' + what)
+        else:
+            fail('usage: pilot-log-server-network-check digest|pending|verify|record|check state|tcp|udp|rulesets')
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        fail('%s: %s' % (mode, error))
+
+
+if __name__ == '__main__':
+    main(sys.argv)

@@ -333,8 +333,9 @@ func TestRegression_LogServerRescueRestoresWhatItChanged(t *testing.T) {
 	if validate < 0 || restart < 0 || validate > restart {
 		t.Errorf("the rescue must validate the restored configuration before restarting rsyslog; got indexes %d, %d", validate, restart)
 	}
-	if loop, _ := stat["loop"].([]any); len(loop) != 3 || loop[2] != "/etc/apparmor.d/local/usr.sbin.rsyslogd" {
-		t.Fatalf("the snapshot must cover the receiver config, the logrotate policy and the AppArmor local file; got %v", stat["loop"])
+	if loop, _ := stat["loop"].([]any); len(loop) != 5 || loop[2] != "{{ siem_network_conf }}" ||
+		loop[3] != "{{ siem_network_state_file }}" || loop[4] != "/etc/apparmor.d/local/usr.sbin.rsyslogd" {
+		t.Fatalf("the snapshot must cover the receiver config, the logrotate policy, the external receiver drop-in and its applied-state record, and the AppArmor local file; got %v", stat["loop"])
 	}
 
 	dir := t.TempDir()
@@ -351,7 +352,9 @@ func TestRegression_LogServerRescueRestoresWhatItChanged(t *testing.T) {
 	for k, v := range stat {
 		statCopy[k] = v
 	}
-	statCopy["loop"] = []any{conf, rotate, local}
+	netConf := filepath.Join(dir, "20-pilot-network-receiver.conf")
+	netState := filepath.Join(dir, "network-syslog-state.json")
+	statCopy["loop"] = []any{conf, rotate, netConf, netState, local}
 	without := func(task map[string]any, key string) map[string]any {
 		c := map[string]any{}
 		for k, v := range task {
