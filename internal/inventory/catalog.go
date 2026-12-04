@@ -41,6 +41,7 @@ var topLevelOrder = []string{
 	"wazuh-fim",
 	"seaweedfs-s3",
 	"restic-backup",
+	"restic-maintainer",
 	"host-monitoring",
 	"dcgm-exporter",
 	"alertmanager",

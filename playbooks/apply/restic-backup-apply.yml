@@ -1,11 +1,15 @@
-# Apply playbook for docs/verification/restic-backup.md v1.0
+# Apply playbook for docs/verification/restic-backup.md v1.6
 #
 # Cross-cutting restic backup role: installs restic, renders a secrets/config
-# env file, a backup script + systemd timer, and triggers one synchronous
-# backup run during apply so verify has at least one snapshot to check
-# against. Designed to be layered onto ANY existing host (like
-# audit-log-forwarding / wazuh-fim) rather than owning a dedicated role of
-# its own.
+# env file, a backup script and a systemd service. The backup TIMER is opt-in
+# (restic_backup_timer_enabled: true) — by default a client has no schedule and
+# a backup only runs when an operator starts restic-backup.service. Retention
+# and pruning are NOT done here: they belong to the restic-maintainer host
+# (playbooks/apply/restic-maintenance-apply.yml, docs/verification/
+# restic-maintenance.md), because a client that prunes a shared repository
+# trims every other host's snapshots with its own retention (issue #473).
+# Designed to be layered onto ANY existing host (like audit-log-forwarding /
+# wazuh-fim) rather than owning a dedicated role of its own.
 #
 # Usage (default: SeaweedFS S3 gateway built by seaweedfs-s3-apply.yml):
 #
@@ -15,6 +19,11 @@
 #       -e restic_aws_access_key_id=<key> \
 #       -e restic_aws_secret_access_key=<secret> \
 #       -e restic_password=<repo encryption password>
+#
+# Scheduled backups (opt-in; `false` removes an existing timer, leaving the
+# variable unset never touches one):
+#
+#   ... -e restic_backup_timer_enabled=true
 #
 # Usage (external S3, fully overridden repository — no /etc/hosts pin):
 #
@@ -29,6 +38,14 @@
 #       -e restic_backup_pre_hook="ipa-backup --data --logs"
 #
 # Variables: see docs/verification/restic-backup.md §1.5.
+#
+# Failure handling (issue #399): the rescue puts back only what this run
+# changed — the env file, the backup script and the two unit files go back to
+# their recorded pre-run content (or are removed when they did not exist), and
+# the timer returns to its recorded pre-run enabled/active state ONLY when this
+# run touched it. A failure that happens before anything was changed (an S3
+# endpoint that is briefly unreachable, a gate) leaves a healthy host's timer
+# and credentials exactly as they were.
 #
 # Stage gating (same convention as freeipa-server-apply.yml):
 #   sandbox  default; runs immediately
@@ -46,6 +63,8 @@
     restic_s3_alias: s3-backup-server
     restic_env_path: /etc/pilot/restic-env
     restic_script_path: /usr/local/bin/pilot-restic-backup.sh
+    restic_service_unit_path: /etc/systemd/system/restic-backup.service
+    restic_timer_unit_path: /etc/systemd/system/restic-backup.timer
 
   pre_tasks:
     - name: "Gate: staging or prod requires explicit confirm"
@@ -91,6 +110,11 @@
     # group_vars/<role>.example.yml). They are defaulted here instead of in
     # the play's vars:, which outrank group_vars/host_vars and silently
     # replaced the operator's value (AGENTS.md §4.5 point 3); -e still wins.
+    #
+    # restic_retention_* are no longer written to the client's env file: the
+    # restic-maintainer host reads them from each member (hostvars) and applies
+    # them per host. They stay resolvable here because they are still this
+    # role's contract inputs (the member declares how long ITS snapshots live).
     - name: "Resolve inventory-overridable defaults without shadowing group_vars/host_vars"
       ansible.builtin.set_fact:
         restic_backup_paths: "{{ restic_backup_paths | default(['/etc']) }}"
@@ -107,6 +131,31 @@
       ansible.builtin.set_fact:
         restic_repository: "{{ restic_repository | default('s3:http://' ~ restic_s3_alias ~ ':' ~ restic_s3_port ~ '/' ~ restic_s3_bucket) }}"
       tags: [always]
+
+    # restic_backup_timer_enabled is deliberately NOT given a default: "unset"
+    # (never install, never touch an existing timer, warn about a legacy one)
+    # and an explicit false (remove an existing timer) are different intents.
+    # A typo must not silently become false and remove a working timer, so the
+    # value has to parse as a boolean.
+    - name: "Gate: restic_backup_timer_enabled must be a boolean when it is set"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - >-
+            restic_backup_timer_enabled is not defined
+            or restic_backup_timer_enabled is none
+            or (restic_backup_timer_enabled | string | lower) in ['true', 'false', 'yes', 'no', 'on', 'off', '1', '0']
+        fail_msg: >-
+          restic_backup_timer_enabled={{ restic_backup_timer_enabled | default('') | to_json }} is not a boolean.
+          Set it to true (install and enable the backup timer) or false (remove
+          an existing timer); leave it unset to keep the host as it is.
+
+    - name: "Resolve the declared timer intent (unset, true or false)"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_timer_intent: >-
+          {{ 'unset' if (restic_backup_timer_enabled is not defined or restic_backup_timer_enabled is none)
+             else ('true' if (restic_backup_timer_enabled | bool) else 'false') }}
 
     - name: "Gate: supported OS (Debian/Ubuntu apt; EL via EPEL dnf)"
       ansible.builtin.assert:
@@ -170,6 +219,115 @@
           IP/FQDN> (default SeaweedFS S3 gateway target), or override
           -e restic_repository=... to a fully externally-resolvable S3
           endpoint.
+
+    # ── Read-only rollback material (issue #399) ─────────────────────────
+    # What the rescue needs to put back exactly what this run changes: the
+    # timer's original state and the original content of every file this
+    # apply writes. Read here, outside the block, always-tagged like the
+    # rescue that reads them, never changed (fine under --check), held in
+    # memory only: no .bak files to go stale or to make the next apply report
+    # changed. They sit before the block on purpose so that a host whose state
+    # cannot be read is refused before anything is touched, and the rescue
+    # (which would act on a guess) never runs.
+    - name: "Step 0: query the restic-backup.timer's original enabled/active state (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.command:
+        argv: [systemctl, show, --property=ActiveState, --property=UnitFileState, restic-backup.timer]
+      register: restic_timer_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # `systemctl show` exits 0 for a unit that does not exist (UnitFileState=
+    # empty, ActiveState=inactive), so a first install passes this.
+    - name: "Step 0: assert the timer's original state was read (fail closed before any change)"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - restic_timer_before.rc == 0
+          - restic_timer_before.stdout_lines | select('match', '^ActiveState=.+$') | list | length == 1
+          - restic_timer_before.stdout_lines | select('match', '^UnitFileState=') | list | length == 1
+        fail_msg: >-
+          cannot read the original state of restic-backup.timer
+          (`systemctl show` rc={{ restic_timer_before.rc | default('n/a') }},
+          stdout={{ restic_timer_before.stdout | default('') | to_json }},
+          stderr={{ restic_timer_before.stderr | default(restic_timer_before.msg | default('')) | to_json }}).
+          Refusing to change anything: the rollback needs to know whether the
+          timer was enabled/active to put it back. Nothing was modified; fix
+          systemd/systemctl on the host and re-run.
+
+    - name: "Step 0: record the timer's original state as booleans"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_timer_was_enabled: "{{ 'UnitFileState=enabled' in restic_timer_before.stdout_lines }}"
+        restic_timer_was_active: "{{ 'ActiveState=active' in restic_timer_before.stdout_lines }}"
+
+    - name: "Step 0b: record which of the files this apply writes exist now (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        # Not a checksum/mime/attributes read: nothing consumes them, and the
+        # sha1 of the env file would be printed by -vvv (the slurp below is no_log).
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop:
+        - "{{ restic_env_path }}"
+        - "{{ restic_script_path }}"
+        - "{{ restic_service_unit_path }}"
+        - "{{ restic_timer_unit_path }}"
+      register: restic_prev_stat
+
+    - name: "Step 0c: read the existing ones' contents (read-only rollback material)"
+      tags: [always]
+      ansible.builtin.slurp:
+        src: "{{ item.item }}"
+      loop: "{{ restic_prev_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stat.exists and item.stat.isreg
+      register: restic_prev_slurp
+      # The env file holds the S3 credentials and the repository password.
+      no_log: true
+
+    # Warnings are `debug` tasks with a fixed sentinel prefix: Ansible has no
+    # first-class warn action, and the regression tests prove each warning
+    # fires (and stays quiet) by that prefix.
+    - name: "Warn: an enabled restic-backup.timer exists but restic_backup_timer_enabled is not set"
+      tags: [always]
+      ansible.builtin.debug:
+        msg: >-
+          WARN(restic_legacy_timer_untouched) {{ inventory_hostname }} still has an
+          enabled/active restic-backup.timer but restic_backup_timer_enabled is not
+          set. The timer was left untouched (the schedule keeps running the
+          backup-only script). Set restic_backup_timer_enabled: true to keep it
+          or false to remove it; verify rows C8/C9 report this host until you do.
+      when:
+        - restic_timer_intent == 'unset'
+        - restic_timer_was_enabled or restic_timer_was_active
+
+    # Judged from the whole restic-backup group (inventory facts), not from
+    # ansible_play_hosts: a --limit to a single host must not hide it. A
+    # member that was never given the variable but still runs a legacy timer
+    # is only visible for the host being applied, so this host's own legacy
+    # timer counts too.
+    - name: "Warn: backups are scheduled but no restic-maintainer host will apply retention"
+      tags: [always]
+      ansible.builtin.debug:
+        msg: >-
+          WARN(restic_no_maintainer) at least one restic-backup host runs a backup
+          timer but the inventory has no restic-maintainer host. Clients no longer
+          run forget/prune, so the repository will not be pruned and will keep
+          growing. Add one restic-backup member to the restic-maintainer group
+          (docs/verification/restic-maintenance.md).
+      when:
+        - groups.get('restic-maintainer', []) | length == 0
+        - >-
+          restic_timer_intent == 'true'
+          or (restic_timer_intent == 'unset' and (restic_timer_was_enabled or restic_timer_was_active))
+          or (groups.get('restic-backup', [])
+              | map('extract', hostvars, 'restic_backup_timer_enabled')
+              | select('defined') | reject('none') | map('bool') | select | list | length > 0)
 
   tasks:
     - name: "Step 1: Install restic (Debian apt)"
@@ -276,9 +434,9 @@
 
     - name: "Restic backup configuration and service"
       block:
-        - name: "Step 3: Ensure /etc/pilot exists"
+        - name: "Step 3: Ensure the env file's directory (/etc/pilot) exists"
           ansible.builtin.file:
-            path: /etc/pilot
+            path: "{{ restic_env_path | dirname }}"
             state: directory
             mode: "0755"
 
@@ -307,14 +465,12 @@
               export RESTIC_BACKUP_PATHS={{ restic_backup_paths | join(" ") | quote }}
               export RESTIC_BACKUP_PRE_HOOK={{ restic_backup_pre_hook | quote }}
               export RESTIC_LOCK_RETRY={{ restic_lock_retry | quote }}
-              export RESTIC_RETENTION_DAILY={{ restic_retention_daily | quote }}
-              export RESTIC_RETENTION_WEEKLY={{ restic_retention_weekly | quote }}
-              export RESTIC_RETENTION_MONTHLY={{ restic_retention_monthly | quote }}
+              export RESTIC_TIMER_ENABLED={{ ('true' if restic_timer_intent == 'true' else 'false') | quote }}
           no_log: true
           register: restic_env_result
 
-        - name: "Step 5: Render backup script (spec C7)"
-          tags: [C7]
+        - name: "Step 5: Render backup script (spec C7, C11)"
+          tags: [C7, C11]
           ansible.builtin.copy:
             dest: "{{ restic_script_path }}"
             mode: "0700"
@@ -356,20 +512,23 @@
               # alone — safe with multiple hosts sharing one repo.
               timeout 60 restic unlock || true
 
+              # This script only adds snapshots. Retention and pruning are done
+              # by the restic-maintainer host, per host, so this client can never
+              # trim the snapshots of the other hosts sharing the repository.
+              # --host pins the snapshot's host name to the inventory name (the
+              # same name the maintainer scopes its retention to), instead of
+              # whatever the OS hostname happens to be (short name or FQDN).
               # shellcheck disable=SC2086
-              restic backup --retry-lock "${RESTIC_LOCK_RETRY}" ${RESTIC_BACKUP_PATHS}
-
-              restic forget \
-                --retry-lock "${RESTIC_LOCK_RETRY}" \
-                --keep-daily "${RESTIC_RETENTION_DAILY}" \
-                --keep-weekly "${RESTIC_RETENTION_WEEKLY}" \
-                --keep-monthly "${RESTIC_RETENTION_MONTHLY}" \
-                --prune
+              restic backup --retry-lock "${RESTIC_LOCK_RETRY}" --host {{ inventory_hostname | lower | quote }} ${RESTIC_BACKUP_PATHS}
           register: restic_script_result
 
-        - name: "Step 6: Render restic-backup.service"
+        # The service unit is installed whether or not the timer is: a host
+        # with no schedule can still be backed up by hand
+        # (`systemctl start restic-backup.service`).
+        - name: "Step 6: Render restic-backup.service (spec C12)"
+          tags: [C12]
           ansible.builtin.copy:
-            dest: /etc/systemd/system/restic-backup.service
+            dest: "{{ restic_service_unit_path }}"
             mode: "0644"
             content: |
               [Unit]
@@ -380,9 +539,11 @@
               ExecStart={{ restic_script_path }}
           register: restic_service_unit_result
 
-        - name: "Step 7: Render restic-backup.timer"
+        # Timer: only when the operator asked for it (restic_backup_timer_enabled: true).
+        - name: "Step 7: Render restic-backup.timer (spec C8, C9; only when the timer is enabled)"
+          tags: [C8, C9]
           ansible.builtin.copy:
-            dest: /etc/systemd/system/restic-backup.timer
+            dest: "{{ restic_timer_unit_path }}"
             mode: "0644"
             content: |
               [Unit]
@@ -397,24 +558,54 @@
 
               [Install]
               WantedBy=timers.target
+          when: restic_timer_intent == 'true'
           register: restic_timer_unit_result
 
+        # An explicit false removes an existing timer. Unset never gets here:
+        # it leaves the host's timer alone (and warns about a legacy one).
+        - name: "Step 7b: Stop and disable the timer (spec C8, C9; only when restic_backup_timer_enabled is false)"
+          tags: [C8, C9]
+          ansible.builtin.systemd:
+            name: restic-backup.timer
+            state: stopped
+            enabled: false
+          when:
+            - restic_timer_intent == 'false'
+            - not ansible_check_mode
+            - (restic_prev_stat.results | selectattr('item', 'equalto', restic_timer_unit_path) | first).stat.exists
+          register: restic_timer_stop_result
+
+        - name: "Step 7b: Remove the timer unit file (spec C8, C9; only when restic_backup_timer_enabled is false)"
+          tags: [C8, C9]
+          ansible.builtin.file:
+            path: "{{ restic_timer_unit_path }}"
+            state: absent
+          when: restic_timer_intent == 'false'
+          register: restic_timer_remove_result
+
         - name: "Step 8: Reload systemd if any unit file changed"
+          tags: [C8, C9, C12]
           ansible.builtin.systemd:
             daemon_reload: true
-          when: restic_service_unit_result is changed or restic_timer_unit_result is changed
+          when: >-
+            (restic_service_unit_result | default({})) is changed
+            or (restic_timer_unit_result | default({})) is changed
+            or (restic_timer_remove_result | default({})) is changed
 
-        # Steps 6/7's copy tasks only simulate writing the unit files under
-        # check mode, so they don't really exist yet on a from-scratch host;
-        # deferred to the real apply, same pattern as
-        # audit-log-forwarding-apply.yml's auditd systemd guard.
-        - name: "Step 9: Ensure restic-backup.timer enabled+started (spec C8, C9)"
+        # Step 7's copy task only simulates writing the unit file under check
+        # mode, so it doesn't really exist yet on a from-scratch host; deferred
+        # to the real apply, same pattern as audit-log-forwarding-apply.yml's
+        # auditd systemd guard.
+        - name: "Step 9: Ensure restic-backup.timer enabled+started (spec C8, C9; only when the timer is enabled)"
           tags: [C8, C9]
           ansible.builtin.systemd:
             name: restic-backup.timer
             state: started
             enabled: true
-          when: not ansible_check_mode
+          when:
+            - restic_timer_intent == 'true'
+            - not ansible_check_mode
+          register: restic_timer_enable_result
 
         # timeout bounds the same non-fast-fail-on-missing-bucket behavior
         # described in Step 5's script comment — without it this task can
@@ -455,25 +646,128 @@
           when: not ansible_check_mode
 
       rescue:
-        - name: "ROLLBACK — stop and disable the timer"
+        # Put back what this run changed, nothing more (issue #399). Every task
+        # here is always-tagged: a `--tags` run that fails must roll back too.
+        #
+        # 1. If this run touched the timer (rendered, removed, stopped or
+        #    enabled it) stop it first, so the files can be put back safely.
+        #    A run that never reached the timer leaves a healthy host's timer
+        #    running.
+        #
+        #    "Touched" is `changed` OR `failed`: a systemd task that fails
+        #    reports changed=false (ansible-core 2.19.2: `systemctl enable`
+        #    succeeding and the `start` after it failing is a failed task with
+        #    changed=false), yet the timer's state may already have moved. A
+        #    check on `changed` alone would leave that timer enabled although
+        #    it was recorded as disabled.
+        - name: "ROLLBACK — stop the timer this run touched"
           tags: [always]
           ansible.builtin.systemd:
             name: restic-backup.timer
             state: stopped
             enabled: false
-          failed_when: false
+          when: >-
+            (restic_timer_unit_result is defined and (restic_timer_unit_result is changed or restic_timer_unit_result is failed))
+            or (restic_timer_stop_result is defined and (restic_timer_stop_result is changed or restic_timer_stop_result is failed))
+            or (restic_timer_remove_result is defined and (restic_timer_remove_result is changed or restic_timer_remove_result is failed))
+            or (restic_timer_enable_result is defined and (restic_timer_enable_result is changed or restic_timer_enable_result is failed))
+          register: restic_rescue_timer_stop
+          ignore_errors: true
 
-        - name: "ROLLBACK — remove the env file (contains secrets)"
+        # 2. Put every file this apply writes back to its recorded content and
+        #    mode, or remove it when it did not exist before. Restoring a file
+        #    this run did not touch rewrites it to what it already is, so no
+        #    per-file "was it changed" bookkeeping is needed. The env file holds
+        #    the credentials: no_log.
+        - name: "ROLLBACK — restore the files that existed before this run"
+          tags: [always]
+          ansible.builtin.copy:
+            dest: "{{ item.item.item }}"
+            content: "{{ item.content | b64decode }}"
+            mode: "{{ (restic_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.mode }}"
+            owner: "{{ (restic_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.pw_name | default('root') }}"
+            group: "{{ (restic_prev_stat.results | selectattr('item', 'equalto', item.item.item) | first).stat.gr_name | default('root') }}"
+          loop: "{{ restic_prev_slurp.results | rejectattr('skipped', 'defined') | list }}"
+          loop_control:
+            label: "{{ item.item.item }}"
+          register: restic_rescue_restore_files
+          ignore_errors: true
+          no_log: true
+
+        - name: "ROLLBACK — remove the files this run created"
           tags: [always]
           ansible.builtin.file:
-            path: "{{ restic_env_path }}"
+            path: "{{ item.item }}"
             state: absent
+          loop: "{{ restic_prev_stat.results | rejectattr('stat.exists') | list }}"
+          loop_control:
+            label: "{{ item.item }}"
+          register: restic_rescue_remove_files
+          ignore_errors: true
+
+        - name: "ROLLBACK — reload systemd after putting the unit files back"
+          tags: [always]
+          ansible.builtin.systemd:
+            daemon_reload: true
+          register: restic_rescue_reload
+          ignore_errors: true
+
+        # 3. Return the timer to the state recorded before this run, only when
+        #    this run touched it (the stop above ran) and only when the files
+        #    could be restored.
+        - name: "ROLLBACK — re-enable the timer if it was enabled before this run"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: restic-backup.timer
+            enabled: true
+          when:
+            - restic_rescue_timer_stop is defined
+            - restic_rescue_timer_stop is not skipped
+            - restic_timer_was_enabled
+            - restic_rescue_restore_files is not failed
+            - restic_rescue_remove_files is not failed
+            - restic_rescue_reload is not failed
+          register: restic_rescue_reenable
+          ignore_errors: true
+
+        - name: "ROLLBACK — start the timer if it was active before this run"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: restic-backup.timer
+            state: started
+          when:
+            - restic_rescue_timer_stop is defined
+            - restic_rescue_timer_stop is not skipped
+            - restic_timer_was_active
+            - restic_rescue_restore_files is not failed
+            - restic_rescue_remove_files is not failed
+            - restic_rescue_reload is not failed
+          register: restic_rescue_restart
+          ignore_errors: true
 
         - name: "ROLLBACK — surface the original failure"
           tags: [always]
           ansible.builtin.fail:
             msg: >-
-              restic-backup apply FAILED (see task output above); the timer
-              was stopped/disabled and the secrets env file removed. The
-              backup script and systemd unit files are left in place for
-              inspection but are inert without the env file.
+              restic-backup apply FAILED (see task output above). Rolled back only
+              what this run changed: the env file, the backup script and the unit
+              files were put back to their pre-run content (or removed when they
+              did not exist before), and the timer was returned to its recorded
+              enabled/active state only if this run had touched it
+              {% if restic_rescue_timer_stop is not defined or restic_rescue_timer_stop is skipped %}
+              (this run did not reach the timer, so it was left exactly as it was).
+              {% else %}
+              (this run had touched it).
+              {% endif %}
+              {% if restic_rescue_restore_files is failed or restic_rescue_remove_files is failed or restic_rescue_reload is failed %}
+              WARNING: putting the previous files back FAILED (the output of the
+              restore of the env file is censored: it carries the credentials).
+              The timer was NOT re-enabled or restarted. Check {{ restic_env_path }},
+              {{ restic_script_path }} and the restic-backup unit files, then re-run.
+              {% endif %}
+              {% if restic_rescue_reenable is failed %}
+              WARNING: re-enabling the timer FAILED; it was enabled before this run.
+              {% endif %}
+              {% if restic_rescue_restart is failed %}
+              WARNING: starting the timer FAILED; it was active before this run.
+              {% endif %}

@@ -165,6 +165,14 @@ all:
         web-2:
         # nfs-1:               # 啟用 NFS role 時也應備份 /srv/nfs + ACL manifest
 
+    # -- 共用 restic repository 的集中保留與修剪(restic-maintenance-apply.yml)--
+    #    只需要一台,而且必須同時在上面的 restic-backup group(它沿用 restic-backup
+    #    寫下的 /etc/pilot/restic-env)。restic-backup 的 client 不再自己 forget/prune,
+    #    也預設不安裝備份 timer(要排程請設 restic_backup_timer_enabled: true);
+    #    沒有這一台,repository 不會被修剪。見 docs/verification/restic-maintenance.md。
+    restic-maintainer:
+      hosts: {}                 # 例:挑一台 restic-backup member → hosts: { ipa-1: }
+
     # -- 指標:被監控主機的監控 agent(node_exporter,host-monitoring-apply.yml)
     #    prometheus 會自動展開這個 group 的所有主機當 scrape target,見
     #    docs/verification/prometheus.md §1.5 的 node_exporter_targets。

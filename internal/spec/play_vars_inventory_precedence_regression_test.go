@@ -384,7 +384,11 @@ var playVarsCases = []playVarsCase{
 		"restic_repository":   "s3:http://s3-backup-server:8333/pilot-restic-backup",
 		"restic_backup_paths": []any{"/etc"}, "restic_backup_pre_hook": "",
 		"restic_backup_schedule": "*-*-* 02:00:00", "restic_retention_daily": 7,
-		"restic_retention_weekly": 4, "restic_retention_monthly": 6}},
+		"restic_retention_weekly": 4, "restic_retention_monthly": 6,
+		// No default on purpose: unset (never touch a timer) differs from an explicit false.
+		"restic_backup_timer_enabled": nil}},
+	{"restic-maintenance-apply.yml", "restic-maintainer", map[string]any{
+		"restic_maintenance_schedule": "*-*-* 05:00:00", "restic_lock_retry": "120s"}},
 	{"snmp-exporter-apply.yml", "snmp-exporter", map[string]any{
 		"docker_network_name":   "pilot-metrics",
 		"snmp_exporter_version": "v0.30.1", "snmp_exporter_image": "quay.io/prometheus/snmp-exporter",

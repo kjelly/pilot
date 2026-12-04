@@ -211,6 +211,11 @@ var deployCatalog = []deployPlaybook{
 		AutoHostVars: []autoHostVar{{Var: "restic_s3_target_host", Group: "seaweedfs-s3", Label: "SeaweedFS S3 gateway(備份目的地)"}},
 	},
 	{
+		Key: "restic-maintenance", Label: "共用 restic repository 的集中保留與修剪(restic-maintainer)",
+		Playbook: "playbooks/apply/restic-maintenance-apply.yml", DefaultGroup: "restic-maintainer", StageVar: "stage",
+		Note: "只需一台，且必須同時屬於 restic-backup；client 不再自己 forget/prune，見 docs/verification/restic-maintenance.md。",
+	},
+	{
 		Key: "log-shipping", Label: "把 log-server 的日誌轉送到 Loki",
 		Playbook: "playbooks/apply/log-shipping-apply.yml", DefaultGroup: "log-server", StageVar: "stage",
 		AutoHostVars: []autoHostVar{{Var: "loki_target_host", Group: "dashboard", Label: "Loki(dashboard 主機)"}},

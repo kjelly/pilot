@@ -22,7 +22,10 @@ import (
 const resticEnvTask = "Step 4: Render restic env file (spec C2, C3)"
 
 // resticEnvVars maps each variable the env file exports to the playbook
-// variable that feeds it, in file order.
+// variable that feeds it, in file order. RESTIC_TIMER_ENABLED is not here: it
+// is derived from the restic_timer_intent fact, not from an input. The client
+// env carries no retention any more (kjelly/pilot#473: the restic-maintainer
+// applies it).
 var resticEnvVars = []struct{ env, input string }{
 	{"AWS_ACCESS_KEY_ID", "restic_aws_access_key_id"},
 	{"AWS_SECRET_ACCESS_KEY", "restic_aws_secret_access_key"},
@@ -31,9 +34,6 @@ var resticEnvVars = []struct{ env, input string }{
 	{"RESTIC_BACKUP_PATHS", "restic_backup_paths"},
 	{"RESTIC_BACKUP_PRE_HOOK", "restic_backup_pre_hook"},
 	{"RESTIC_LOCK_RETRY", "restic_lock_retry"},
-	{"RESTIC_RETENTION_DAILY", "restic_retention_daily"},
-	{"RESTIC_RETENTION_WEEKLY", "restic_retention_weekly"},
-	{"RESTIC_RETENTION_MONTHLY", "restic_retention_monthly"},
 }
 
 // hostileValues are values a shell would rewrite or run if they were not
@@ -90,6 +90,10 @@ func renderResticEnvVars(t *testing.T, dir string, vars map[string]any) string {
 	}
 	envPath := filepath.Join(dir, "restic-env")
 	vars["restic_env_path"] = envPath
+	if _, ok := vars["restic_timer_intent"]; !ok {
+		// A fact the play computes before Step 4; this harness runs Step 4 alone.
+		vars["restic_timer_intent"] = "false"
+	}
 	play := []map[string]any{{
 		"hosts": "localhost", "connection": "local", "gather_facts": false,
 		"vars":  vars,
@@ -193,18 +197,14 @@ func TestRegression_ResticEnvFileKeepsTypedInputs(t *testing.T) {
 		"restic_backup_paths":          []any{"/etc", "/var/lib/ipa"},
 		"restic_backup_pre_hook":       nil,
 		"restic_lock_retry":            "120s",
-		"restic_retention_daily":       7,
-		"restic_retention_weekly":      4,
-		"restic_retention_monthly":     6,
+		"restic_timer_intent":          "true",
 	})
 	want := map[string]string{
-		"RESTIC_REPOSITORY":        "s3:http://s3-backup-server:8333/restic-backups",
-		"RESTIC_BACKUP_PATHS":      "/etc /var/lib/ipa",
-		"RESTIC_BACKUP_PRE_HOOK":   "",
-		"RESTIC_LOCK_RETRY":        "120s",
-		"RESTIC_RETENTION_DAILY":   "7",
-		"RESTIC_RETENTION_WEEKLY":  "4",
-		"RESTIC_RETENTION_MONTHLY": "6",
+		"RESTIC_REPOSITORY":      "s3:http://s3-backup-server:8333/restic-backups",
+		"RESTIC_BACKUP_PATHS":    "/etc /var/lib/ipa",
+		"RESTIC_BACKUP_PRE_HOOK": "",
+		"RESTIC_LOCK_RETRY":      "120s",
+		"RESTIC_TIMER_ENABLED":   "true",
 	}
 	for name, value := range want {
 		out, err := exec.Command("sh", "-c", `. "$1" && printf '%s' "$`+name+`"`, "sh", envPath).Output()
@@ -238,7 +238,7 @@ func TestRegression_ResticUsesTheConfiguredPasswordThroughTheEnvFile(t *testing.
 	if err := os.WriteFile(filepath.Join(data, "file.txt"), []byte("payload\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	values := []string{"key-id", "secret", repo, password, data, "", "1m", "7", "4", "6"}
+	values := []string{"key-id", "secret", repo, password, data, "", "1m"}
 	envPath := renderResticEnv(t, dir, values)
 	cache := filepath.Join(dir, "cache")
 	script := `set -e; . "$1"; restic init >/dev/null; restic backup $RESTIC_BACKUP_PATHS >/dev/null; restic restore latest --target "$2" >/dev/null`
