@@ -15,7 +15,7 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
 | inventory 當下 host 集合 | 以 `ansible-inventory -i <inventory> --graph` 讀到的事實：`wazuh-manager` 與 `docker` 各一台（manager），`wazuh-fim` 三台（含 manager 自己），`log-server` 與 `audit-log-forwarding` 在第二台。`wazuh-manager` group 必須恰好一台，hotfix 才會執行 |
 | vault／外部 state | 沒有秘密。驗證操作者 vars 檔不能覆寫固定值時，用的 `.vault/main.yaml` 只含三個非秘密的變數（`wazuh_docker_version`、`wazuh_upgrade`、`wazuh_ack_rsyslog_downtime_and_replay`） |
 | 對齊決定（spec §2.1 的 A 或 B） | A：使用 spec 提到的 group 都存在的拓樸，不改 spec |
-| 驗收證據 | candidate `881443a4ba47eb23b63e874f52d1f579449c3743`（tree `e5394b29b502f855e5be07a076ac500a44196d41`）：L1 語法、L3 `--check --diff`、L4 升級（6 分 53 秒）、L5 驗收（manager 12/0/0、wazuh-fim 33/0/0、log-server 12/0/0）、L6 第二次 apply `changed=0`；證據與各失敗路徑見 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) |
+| 驗收證據 | 目前有效的 candidate、tested tree、各步驟與驗收結果、各失敗路徑與未涵蓋範圍，以 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準（本頁 §6 是摘要） |
 
 ## 1. 支援的轉換
 
@@ -108,7 +108,7 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
    沒有轉送目的地（沒有 `siem-log-server` 別名、沒有主機 reader），C10 與 C11 本來就不適用而失敗：回滾到升級前的快照後驗證，4.14.1 在同樣狀態下也是 10 通過、2 失敗（[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)）。
 3. **升級後第一次一般的 wazuh-manager 部署會把轉送收斂到 inventory 的設定。** 實測：舊式 `<syslog_output>` 的 manager，升級後第一次一般 apply
    （inventory 沒有轉送目的地）移除了舊式區塊並重建 manager 容器（`changed=2`），`wazuh-csyslogd` 停止。inventory 有設轉送目的地時，同一個動作會改為嘗試
-   啟用主機 rsyslog reader（本次未實測）；那需要主機的 rsyslog build 已通過資格化（#491），否則會在改動前被 typed 拒絕。正式環境若仍是舊式轉送，
+   啟用主機 rsyslog reader（本次未實測）；那需要主機的 rsyslog 通過 #491 的資格化（系列、套件完整性與行為，見 [wazuh-manager runbook §4](wazuh-manager.md)），否則會在改動前被 typed 拒絕。正式環境若仍是舊式轉送，
    升級前先確認這一點，並把「升級」與「轉送遷移」當成兩個分開的變更。
 4. 升級後以並行註冊（例如 20 個同時）確認 wazuh-db 的 agent 資料列不再缺少。實測：manager 4.14.11 上共 175 次並行註冊（協定模擬 30 個×3、5 個×5、
    真實 `agent-auth` 20 個×3）缺 0 筆；同樣的測試在 4.14.1 上缺 62 筆（模擬與真實各佔一部分），所以這個測試分辨得出差異。
@@ -157,7 +157,7 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 
 ## 6. 驗收結果
 
-下列都是在 candidate `881443a4` 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果（細節見 [evidence](../evidence/wazuh-manager/LATEST.md)）：
+下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）：
 
 | 項目 | 結果 |
 |------|------|
@@ -170,7 +170,7 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 | 升級後的告警轉送（reader 已啟用的 manager） | `wazuh-alert-delivery` 1/0/0（升級後先跑 fixture 取得新 nonce） |
 | 並行註冊（#476 的根因） | 4.14.11：175 次缺 0；4.14.1（負向對照）：缺 62 |
 | 切換中途失敗、被中斷後 break-glass | §5.3、§5.1 |
-| 從未有 reader＋舊式 `<syslog_output>` 的 manager | 升級成功（7 分 38 秒），舊式轉送保留、rsyslog 行程不變；§4 第 3 點 |
+| 從未有 reader＋舊式 `<syslog_output>` 的 manager | 升級成功（7 分 38 秒），舊式轉送保留、rsyslog 行程不變；本頁 §4 第 3 點 |
 | stage 與環境 group | manager 在 `staging` group：沒帶 `--stage` 被拒絕、`--stage staging` 通過 |
 | 偵測階段失敗形態 | coordinator 未安裝、連不上、`--limit` 選不中，三種都整次拒絕 |
 

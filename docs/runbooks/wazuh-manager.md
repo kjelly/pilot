@@ -108,7 +108,13 @@ before changing Wazuh/TLS configuration. Service socket activation can invalidat
 stop/start assumptions, so loaded configuration is established by validated
 restart and effective module/thread checks.
 
-## 4. Controlled upgrade of the central stack
+Keep adequate disk space: Wazuh can stop generating alerts when Docker data fills
+while containers remain running. Official image default credentials must be
+rotated before production. Manager configuration injection requires container
+recreation; the official initialization path is unsafe to assume on a plain
+restart.
+
+### 3.1 Controlled upgrade of the central stack
 
 An existing stack changes release only through the coordinator's controlled upgrade (cold backup of every
 persistent volume, switch, verification, rollback). The supported transitions are listed once, in the
@@ -133,12 +139,6 @@ newer than the target (see section 3). After the upgrade, set `wazuh_docker_vers
 downgrade protection. Each attempt keeps a cold backup under `/var/backups/pilot/wazuh` that is never cleaned
 automatically (spec section 2, known limitation). An interrupted upgrade leaves a journal that blocks ordinary runs;
 it is recovered only with the break-glass parameters of the spec, on the deployment host.
-
-Keep adequate disk space: Wazuh can stop generating alerts when Docker data fills
-while containers remain running. Official image default credentials must be
-rotated before production. Manager configuration injection requires container
-recreation; the official initialization path is unsafe to assume on a plain
-restart.
 
 ## 4. 版本交易與 rsyslog 資格化（Issue #491）
 
