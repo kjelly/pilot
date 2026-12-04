@@ -1,0 +1,82 @@
+---
+# Apply chain for kjelly/pilot#506 (disposable vm-target only, test side of
+# AGENTS.md section 4.0): the containers that reach another component through
+# an alias must get that alias from Docker (`etc_hosts`), not from the host's
+# /etc/hosts, which a container on a user-defined bridge never reads.
+#
+# Why a fresh host does not show the defect without the first step: on a stock
+# Ubuntu image /etc/resolv.conf points at the systemd-resolved stub, whose
+# answers include the host /etc/hosts, and Docker's embedded DNS forwards to
+# that stub, so an alias pinned only in the host /etc/hosts still resolves
+# inside a container. fixtures/container-host-alias-fixtures.yml turns
+# resolv.conf into a regular file that lists the real upstream nameservers (the
+# state freeipa-dns-client, EL NetworkManager or a hand-written resolv.conf
+# leave behind); only then is the alias invisible to a container unless the
+# playbook hands it over itself.
+#
+# Roles, in dependency order (each import keeps the role's own default group;
+# do NOT pass -e target_group=, the fixture defaults to `all`):
+#   docker          -> the container runtime (pilot-metrics network)
+#   seaweedfs-s3    -> the S3 gateway: thanos-s3-backend
+#   alertmanager    -> alertmanager-backend
+#   prometheus      -> the sidecar and Store Gateway/Compactor reach
+#                      thanos-s3-backend, pilot-prometheus reaches
+#                      alertmanager-backend (spec rows C25 and C14)
+#   thanos-query    -> Thanos Store/Compactor reach thanos-s3-backend
+#   dashboard       -> Grafana + Loki: loki-backend
+#   log-server      -> the rsyslog receiver log-shipping tails (siem_log_root)
+#   log-shipping    -> Promtail reaches loki-backend
+# log-server is not part of #506's own list of components: log-shipping tails
+# the files the receiver writes and asserts they exist, so the chain needs it.
+#
+# Required groups on the (single) node, see
+# docs/topologies/container-host-alias-topology.yaml: docker, seaweedfs-s3,
+# alertmanager, prometheus, thanos-query, dashboard, log-server. The target
+# addresses (thanos_s3_target_host, alertmanager_target_host, loki_target_host,
+# thanos_query_target_host) are deliberately NOT set here: the point is the
+# default the roles derive from the inventory, which is the node's own address.
+#
+# Secrets come only from a private extra-vars file (names only, no values):
+#   thanos_aws_access_key_id, thanos_aws_secret_access_key   prometheus, thanos-query
+#   restic_aws_access_key_id, restic_aws_secret_access_key   seaweedfs-s3: signed mode,
+#                                                            the same pair as thanos_aws_*
+#   grafana_admin_password                                   dashboard
+#
+#   pilot vm-target topology test \
+#       --topology docs/topologies/container-host-alias-topology.yaml \
+#       --playbook playbooks/test/container-host-alias-chain.yml \
+#       --verify docs/verification/prometheus.md=prometheus \
+#       --verify docs/verification/thanos-query.md=thanos-query \
+#       --verify docs/verification/log-shipping.md=log-server \
+#       -- -e @~/.vault/<sandbox>.yaml
+#
+# Not covered here: the chain does not prove the second apply of every role is
+# changed=0 on a host whose resolv.conf is still the stub (that is the
+# ordinary L6 step of the topology test, run after the fixture has already
+# converted it) and it does not turn the host DNS back; the node is disposable.
+- name: "Fixture: resolv.conf lists the upstream nameservers directly"
+  ansible.builtin.import_playbook: fixtures/container-host-alias-fixtures.yml
+
+- name: Docker Engine
+  ansible.builtin.import_playbook: ../apply/docker-apply.yml
+
+- name: SeaweedFS S3 (thanos-s3-backend)
+  ansible.builtin.import_playbook: ../apply/seaweedfs-s3-apply.yml
+
+- name: Alertmanager (alertmanager-backend)
+  ansible.builtin.import_playbook: ../apply/alertmanager-apply.yml
+
+- name: Prometheus and Thanos sidecar
+  ansible.builtin.import_playbook: ../apply/prometheus-apply.yml
+
+- name: Thanos Query, Store Gateway and Compactor
+  ansible.builtin.import_playbook: ../apply/thanos-query-apply.yml
+
+- name: Grafana and Loki (loki-backend)
+  ansible.builtin.import_playbook: ../apply/dashboard-apply.yml
+
+- name: SIEM receiver (what Promtail tails)
+  ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Promtail (reaches loki-backend)
+  ansible.builtin.import_playbook: ../apply/log-shipping-apply.yml

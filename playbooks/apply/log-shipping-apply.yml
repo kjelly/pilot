@@ -260,13 +260,18 @@
       tags: [always]
       ansible.builtin.assert:
         that:
-          - hosts_alias_resolved_ip | default('') | string is regex('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$|^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$')
+          - container_alias_ip is not regex('[^0-9A-Fa-f:.]')
+          - (container_alias_ip is regex('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$')) or (container_alias_ip is regex('^(([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,7}:|([0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,5}(:[0-9A-Fa-f]{1,4}){1,2}|([0-9A-Fa-f]{1,4}:){1,4}(:[0-9A-Fa-f]{1,4}){1,3}|([0-9A-Fa-f]{1,4}:){1,3}(:[0-9A-Fa-f]{1,4}){1,4}|([0-9A-Fa-f]{1,4}:){1,2}(:[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(:[0-9A-Fa-f]{1,4}){1,6}|:((:[0-9A-Fa-f]{1,4}){1,7}|:))$'))
+          - container_alias_ip is not regex('^[0:]+$|^0[.]0[.]0[.]0$')
         fail_msg: >-
           loki_target_host={{ loki_effective_target_host }} resolved to
-          {{ hosts_alias_resolved_ip | default('') | to_json }}, which is not an IP address.
+          {{ hosts_alias_resolved_ip | default('') | to_json }}, which is not an IP address a container can use (an IPv4 or IPv6
+          literal; 0.0.0.0, :: and the IPv4-embedded IPv6 notation are refused).
           pilot-promtail reaches {{ loki_alias }} through etc_hosts, which only
           takes an address; pass an IP, or an FQDN this inventory or the system
           resolver can resolve to one.
+      vars:
+        container_alias_ip: "{{ hosts_alias_resolved_ip | default('') | string }}"
       when: (loki_alias_mode | bool) and (loki_effective_target_host | length > 0)
 
     - name: "Container etc_hosts for the Loki alias (empty unless the endpoint is the alias)"

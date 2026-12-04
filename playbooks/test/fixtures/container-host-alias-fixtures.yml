@@ -1,0 +1,77 @@
+---
+# Test fixture for kjelly/pilot#506 (not a deployable role, disposable targets
+# only): make the host resolve names the way a host does when its
+# /etc/resolv.conf lists nameservers directly (freeipa-dns-client on
+# Debian/Ubuntu, EL NetworkManager, a hand-written resolv.conf).
+#
+# On a stock Ubuntu image /etc/resolv.conf is a symlink to the systemd-resolved
+# stub (127.0.0.53), whose answers include the host /etc/hosts, so a container
+# sees an alias that was pinned only there and the defect is hidden. Docker's
+# embedded DNS forwards to whatever the host resolv.conf lists and never reads
+# the host /etc/hosts itself; with the stub replaced, the host still resolves
+# the alias (glibc reads /etc/hosts first) and a container does not.
+#
+# What it does: while /etc/resolv.conf is still a symlink, it replaces the
+# symlink with a regular file that lists the upstream nameservers (and search
+# domains) systemd-resolved had learned. Nothing else on the host changes.
+#
+# Idempotent: it acts only on a symlink, so a second run is changed=0, and a
+# host whose resolv.conf is already a regular file is left alone. It works under
+# --check (stat and slurp are read-only and run; the write is only previewed).
+# It fails, before changing anything, when the learned upstream list is empty
+# or is the stub itself.
+#
+# The paths are variables so the fixture can be exercised against scratch
+# files without touching the machine it runs on:
+#   container_alias_fixture_resolv_path     default /etc/resolv.conf
+#   container_alias_fixture_upstream_path   default /run/systemd/resolve/resolv.conf
+#
+# No secrets, no stage gate (playbooks/test/** is the test side of AGENTS.md
+# section 4.0): the target is whatever disposable inventory the caller names.
+- name: "Fixture: resolv.conf lists the upstream nameservers directly"
+  hosts: "{{ target_group | default('all') }}"
+  become: true
+  gather_facts: false
+  vars:
+    container_alias_fixture_resolv_path: /etc/resolv.conf
+    container_alias_fixture_upstream_path: /run/systemd/resolve/resolv.conf
+    container_alias_fixture_newline: "\n"
+  tasks:
+    - name: Read the state of resolv.conf (a symlink is the stub)
+      ansible.builtin.stat:
+        path: "{{ container_alias_fixture_resolv_path }}"
+        follow: false
+      register: container_alias_fixture_resolv
+
+    - name: Read the upstream list systemd-resolved already learned
+      ansible.builtin.slurp:
+        src: "{{ container_alias_fixture_upstream_path }}"
+      register: container_alias_fixture_upstream
+      when: container_alias_fixture_resolv.stat.islnk | default(false)
+
+    - name: Gate the fixture on at least one real upstream nameserver
+      ansible.builtin.assert:
+        that:
+          - (container_alias_fixture_upstream.content | b64decode) is regex('(?m)^nameserver [0-9A-Fa-f:.]+$')
+          - "'127.0.0.53' not in (container_alias_fixture_upstream.content | b64decode)"
+        fail_msg: >-
+          {{ container_alias_fixture_upstream_path }} lists no upstream nameserver (or only
+          the 127.0.0.53 stub); the fixture cannot build a direct resolv.conf here.
+      when: container_alias_fixture_resolv.stat.islnk | default(false)
+
+    # copy renames its temporary file over the destination, so the symlink is
+    # replaced (not followed: the stub file systemd-resolved owns is never
+    # written) and there is no moment without a resolv.conf. The newline is a
+    # variable holding a real newline: a '\n' written inside {{ }} stays two
+    # characters (backslash, n) under ansible-core 2.19, so the file would be
+    # one line with literal "\n" in it.
+    - name: Replace the stub symlink with a regular file naming the upstreams
+      ansible.builtin.copy:
+        dest: "{{ container_alias_fixture_resolv_path }}"
+        mode: "0644"
+        follow: false
+        content: >-
+          {{ ((container_alias_fixture_upstream.content | b64decode).splitlines()
+             | select('match', '^(nameserver|search) ') | list + [''])
+             | join(container_alias_fixture_newline) }}
+      when: container_alias_fixture_resolv.stat.islnk | default(false)

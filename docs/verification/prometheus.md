@@ -4,6 +4,7 @@
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `seaweedfs-s3.md`/
 > `keycloak.md` 的 docker container 模式）
 > 維護者：sre
+> 驗證逾時：200
 > 2026-09-21 C16–C19（dcgm-exporter 自動 GPU scrape）已在真實 vm-target 上
 > 完整驗證（fresh apply、認證後成功 scrape、真實 GPU 指標、冪等重跑），
 > 證據見 `docs/evidence/prometheus/2026-09-21-79172c6.md`；過程中發現並修好
@@ -201,7 +202,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | C22 | object-storage | object storage 裡有這一站（`global.external_labels.site`）6 小時內的 block（Sidecar 真的在上傳，不只是讀得到 bucket） | 0 | sh -c 'site=$(awk "/^global:/{g=1;next} /^[^[:space:]]/{g=0} g&&/^  external_labels:/{e=1;next} g&&/^  [^[:space:]]/{e=0} g&&e&&/^    site:/{sub(/^    site:[[:space:]]*/,\"\");print;exit}" /etc/pilot/prometheus/prometheus.yml); case $site in \"?*\") ;; *) exit 1;; esac; since=$(date -u -d "-6 hours" +%Y-%m-%dT%H:%M:%SZ); docker exec pilot-thanos-sidecar thanos tools bucket inspect --objstore.config-file=/etc/thanos/objstore.yml --output=tsv --selector="site=$site" 2>/dev/null | awk -F "\t" -v since="$since" "NR>1 && \$3 >= since {f=1} END {exit !f}"' |
 | C23 | config        | `host-health-alert-rules.yml`（issue #11：I/O stall、磁碟延遲、監控資料缺口、login probe 告警，門檻由 §1.5 變數渲染）存在且語法有效（`promtool check rules`）；`prometheus_host_health_alert_rules_enabled=false` 時檔案不存在且 `prometheus.yml` 不引用它也算通過 | 0 | sh -c 'if [ -f /etc/pilot/prometheus/host-health-alert-rules.yml ]; then docker exec pilot-prometheus promtool check rules /etc/prometheus/host-health-alert-rules.yml >/dev/null 2>&1; elif grep -q host-health-alert-rules /etc/pilot/prometheus/prometheus.yml; then exit 1; fi' |
 | C24 | http          | Prometheus 已載入 host-health 與 login probe 規則（`/api/v1/rules` 含 `HostIOStall`、`HostDiskLatencyHigh`、`HostMetricsMissing`、`PilotLoginProbeAccountDenied`、`PilotLoginProbeStale`）；停用時同 C23 判斷 | 0 | sh -c 'if [ ! -f /etc/pilot/prometheus/host-health-alert-rules.yml ]; then exit 0; fi; r=$(curl -fsS http://127.0.0.1:9090/api/v1/rules) || exit 1; for n in HostIOStall HostDiskLatencyHigh HostMetricsMissing PilotLoginProbeAccountDenied PilotLoginProbeStale; do case "$r" in *"\"name\":\"$n\""*) ;; *) exit 1;; esac; done' |
-| C25 | alerting | 這一站 Prometheus 的告警真的送到 Alertmanager：`pilot-prometheus` 回報的 Alertmanager（`/api/v1/alertmanagers`）的 `/api/v2/alerts` 查得到 `alertname="Watchdog"`、`site` 等於這一站 `global.external_labels.site` 的告警（容器解析不到 `alertmanager_alias` 時送不出去，C11 只 grep 設定檔，C12 只看 rules 載入） | 0 | sh -c 'site=$(awk "/^global:/{g=1;next} /^[^[:space:]]/{g=0} g&&/^  external_labels:/{e=1;next} g&&/^  [^[:space:]]/{e=0} g&&e&&/^    site:/{sub(/^    site:[[:space:]]*/,\"\");print;exit}" /etc/pilot/prometheus/prometheus.yml); case $site in \"?*\") ;; *) echo 1; exit;; esac; u=$(curl -fsS --max-time 5 http://127.0.0.1:9090/api/v1/alertmanagers | grep -oE "\"url\":\"[^\"]*\"" | head -n1 | cut -d\" -f4); [ -n "$u" ] && curl -fsS --max-time 8 "$u" | grep -oE "\"labels\":\{[^}]*\}" | grep -F "\"alertname\":\"Watchdog\"" | grep -qF "\"site\":$site" && echo 0 || echo 1' |
+| C25 | alerting | 這一站 Prometheus 的告警真的送到 Alertmanager：`pilot-prometheus` 回報的 Alertmanager（`/api/v1/alertmanagers`）的 `/api/v2/alerts` 查得到 `alertname="Watchdog"`、`site` 等於這一站 `global.external_labels.site` 的告警（容器解析不到 `alertmanager_alias` 時送不出去，C11 只 grep 設定檔，C12 只看 rules 載入；全新套用或重建容器後 Watchdog 要一到兩分鐘才會到，所以本行每 5 秒重查一次、最多等 150 秒，找到就立即結束，到期仍沒有才算 fail；設定檔沒有 `alerting:` 區塊時不等，直接 fail） | 0 | sh -c 'site=$(awk "/^global:/{g=1;next} /^[^[:space:]]/{g=0} g&&/^  external_labels:/{e=1;next} g&&/^  [^[:space:]]/{e=0} g&&e&&/^    site:/{sub(/^    site:[[:space:]]*/,\"\");print;exit}" /etc/pilot/prometheus/prometheus.yml); case $site in \"?*\") ;; *) echo 1; exit;; esac; grep -qE "^[[:space:]]*alerting:" /etc/pilot/prometheus/prometheus.yml || { echo 1; exit; }; end=$(( $(date +%s) + 150 )); while :; do u=$(curl -fsS --max-time 5 http://127.0.0.1:9090/api/v1/alertmanagers | grep -oE "\"url\":\"[^\"]*\"" | head -n1 | cut -d\" -f4); if [ -n "$u" ] && curl -fsS --max-time 8 "$u" | grep -oE "\"labels\":\{[^}]*\}" | grep -F "\"alertname\":\"Watchdog\"" | grep -qF "\"site\":$site"; then echo 0; exit; fi; [ $(date +%s) -ge $end ] && break; sleep 5; done; echo 1' |
 
 > C7 只驗證「Prometheus 有沒有成功 scrape 到至少一個 target」，不綁定
 > 特定 job 名稱字面值以外的東西——`up` 查詢不加 label matcher，因為
@@ -273,6 +274,10 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 > `alertmanager_alias` 只影響這一行能不能查，不影響它證明的事（送達與否看的是
 > Alertmanager 收到什麼）。Watchdog 是 seed rules 裡永遠 firing 的告警；覆寫
 > `prometheus_alert_rules_file` 而沒有保留 Watchdog 時，本行預期 fail（見 §5）。
+> 本行是有界輪詢（`> 驗證逾時：200` 是這份 spec 的 row 逾時，高於 150 秒等待上限加上最後一次
+> 查詢的 5 + 8 秒）：Prometheus 的第一次送出常在 Alertmanager 探索完成之前被丟棄，下一次重送在
+> 一分鐘後，全新套用後約一到兩分鐘才查得到 Watchdog；每輪查詢重新取 `/api/v1/alertmanagers`，
+> 找到帶本站 label 的 Watchdog 就立即回 0，期限內都沒有才回 1，期望值沒有放寬。
 > `/api/v1/alertmanagers` 與 Alertmanager `/api/v2/alerts` 的輸出格式取自 prom/prometheus
 > v2.53.0、prom/alertmanager v0.27.0 的實際回應（labels 依字母序輸出，`site` 是 Prometheus
 > 附加的 external label）。
@@ -343,7 +348,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
   - C19 fail（但 C17 pass）→ 該 target 是真的容器活著但沒有真實 GPU 裝置傳進去；檢查 `dcgm-exporter.md` C6（GPU 裝置真的傳進容器）是否 pass
   - C21 fail → Sidecar 不能寫 `/prometheus`：`docker inspect pilot-thanos-sidecar` 看 volume 是否還是 `:ro`、`User` 是否為 `65534:65534`；`docker logs pilot-thanos-sidecar | grep upload` 會看到 `mkdir /prometheus/thanos` 失敗
   - C22 fail（C21 pass）→ 全新主機第一個 block 要等大約 3 小時才會產生（見 §5）；超過這個時間仍 fail，`docker logs pilot-thanos-sidecar | grep -i upload` 看上傳錯誤，並檢查 C9（S3 憑證/bucket）
-  - C25 fail（C11、C12 pass）→ 告警沒送到 Alertmanager：`docker exec pilot-prometheus cat /etc/hosts` 應有 `alertmanager_alias` 對應的 IP（沒有時重跑 apply 重建容器）；`docker logs pilot-prometheus 2>&1 | grep -i 'sending alert'` 看送出的錯誤；Alertmanager 本身是否在跑（`alertmanager.md` C1–C6）；全新套用後第一分鐘內見 §5
+  - C25 fail（C11、C12 pass）→ 告警沒送到 Alertmanager：`docker exec pilot-prometheus cat /etc/hosts` 應有 `alertmanager_alias` 對應的 IP（沒有時重跑 apply 重建容器）；`docker logs pilot-prometheus 2>&1 | grep -i 'sending alert'` 看送出的錯誤；Alertmanager 本身是否在跑（`alertmanager.md` C1–C6）；本行已等待 150 秒仍 fail 才是真的沒送到（見 §5）
   - C20 fail → container 還在讀舊的 `prometheus.yml`（`stat -c %i` 主機檔案跟 `docker exec pilot-prometheus stat -c %i /etc/prometheus/prometheus.yml` 不同）；重跑 apply 會偵測到並重啟 container，`/-/reload` 無效
 
 ## 5. 例外與已知偏差
@@ -358,7 +363,7 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | C16, C17 | inventory 沒有 `dcgm-exporter` group 主機、且未明確帶 `dcgm_exporter_targets` 時，這兩行預期 fail（apply playbook 不會 render dcgm-exporter scrape job）；`dcgm-exporter` group 若混編沒有真實 GPU 的候選主機，那些主機的 target 會長期呈現 `up=0`，這也是預期行為（desired-state 語意，不做瞬時 port probe 排除，見 §1.5） | 尚未部署 `dcgm-exporter` 的環境，或 `dcgm-exporter` group 混編非 GPU 候選主機 | 無（後者是常態設計，不會解除；前者直到至少一台 `dcgm-exporter.md` PASS 為止） |
 | C18 | 同 C16/C17，或本次套用明確帶了 `dcgm_exporter_targets` override（該情況下 C16/C17 仍可能 PASS，但 C18 預期 fail——explicit override 沒有 inventory hostname 映射） | 尚未部署 `dcgm-exporter` 的環境，或使用 `dcgm_exporter_targets` override 的環境 | 直到 auto-discovery 情境下至少一台 `dcgm-exporter.md` PASS 為止 |
 | C19 | 同 C16/C17 的前提；另外即使 C17 PASS（exporter process 活著、認證通過），若該主機實際沒有 GPU 裝置傳進容器（`dcgm-exporter.md` C6 fail 的情境），本行預期 fail——`up==1` 不保證有真實 GPU series | 尚未部署 `dcgm-exporter` 的環境，或 exporter 容器沒有真實 GPU 裝置的環境 | 直到至少一台真實 GPU 主機的 `dcgm-exporter.md` C1–C9 全數 PASS 為止 |
-| C25 | `alertmanager_target_host` 未填或中央 Alertmanager 尚未套用完成時（同 C11）、覆寫了 `prometheus_alert_rules_file` 而沒有保留永遠 firing 的 `Watchdog` 時，本行預期 fail。全新套用或重建容器後，Prometheus 第一次送出的告警常在 Alertmanager 探索完成之前被丟棄，下一次重送在一分鐘後，Watchdog 約一到兩分鐘後才出現在 Alertmanager；Watchdog 在 Alertmanager 的有效期限只有數分鐘（Prometheus 每分鐘重送），Prometheus 停止送出幾分鐘後本行會回到 fail | Alertmanager 尚未部署的環境、覆寫了 seed rules 的環境、剛套用的主機 | 直到 `alertmanager.md` PASS 為止；後兩者套用後約兩分鐘 |
+| C25 | `alertmanager_target_host` 未填或中央 Alertmanager 尚未套用完成時（同 C11）、覆寫了 `prometheus_alert_rules_file` 而沒有保留永遠 firing 的 `Watchdog` 時，本行預期 fail。全新套用或重建容器後，Prometheus 第一次送出的告警常在 Alertmanager 探索完成之前被丟棄，下一次重送在一分鐘後，Watchdog 約一到兩分鐘後才出現在 Alertmanager，本行因此每 5 秒重查、最多等 150 秒（等不到才 fail，所以沒有 Alertmanager 的環境上，有 `alerting:` 區塊但 Alertmanager 不通時本行要跑滿 150 秒才回 fail；設定檔沒有 `alerting:` 區塊時立即 fail）；Watchdog 在 Alertmanager 的有效期限只有數分鐘（Prometheus 每分鐘重送），Prometheus 停止送出幾分鐘後本行會回到 fail | Alertmanager 尚未部署的環境、覆寫了 seed rules 的環境、剛套用的主機 | 直到 `alertmanager.md` PASS 為止；後兩者套用後約兩分鐘 |
 
 ## 6. 變更紀錄
 
@@ -381,4 +386,4 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | 2026-10-16 | v1.14 | PR #80 第七輪 review：`host_metrics_missing_success_window` 預設改為 140s，兩道 gate 改為「時間窗 + 15s ≤ `host_metrics_missing_for`」與「probe 主機的 interval + total_timeout + 15s + 一次 scrape ≤ 時間窗」。row 未變 | sre |
 | 2026-10-16 | v1.15 | PR #80 第八輪 review：`host_metrics_missing_success_window` 預設改為 150s，probe 間隔 gate 改為 interval + timeout + 15s + 2 × scrape，`login-probe-apply.yml` 也檢查；`host_metrics_missing_for` 上限改為 9m；§3 改為指向 runbook §0.5 | sre |
 | 2026-10-20 | v1.16 | #123：probe-round bound 改為嚴格小於時間窗，keep_firing_for 上限 5m；時間參數必須持久化於 inventory。row 未變 | sre |
-| 2026-12-04 | v1.17 | kjelly/pilot#506：S3 別名（`thanos_s3_alias`）與 Alertmanager 別名（`alertmanager_alias`）只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 `pilot-thanos-sidecar`、`pilot-prometheus` 用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理），Sidecar 的 block 上傳失敗、Prometheus 的告警送不出去，而 C3–C6 只看容器與 HTTP health、C11/C12 只看設定檔與 rules 載入，抓不到。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進兩個容器（外部 endpoint 不變），alias 模式由一個判斷決定（取代 `thanos_s3_alias in thanos_s3_endpoint` 的子字串比對）；新增 C25（Alertmanager 收到這一站的 Watchdog），C9 的說明改寫成容器內解析。既有 row 的 Command/Expected 不變 | pilot |
+| 2026-12-04 | v1.17 | kjelly/pilot#506：S3 別名（`thanos_s3_alias`）與 Alertmanager 別名（`alertmanager_alias`）只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 `pilot-thanos-sidecar`、`pilot-prometheus` 用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理），Sidecar 的 block 上傳失敗、Prometheus 的告警送不出去，而 C3–C6 只看容器與 HTTP health、C11/C12 只看設定檔與 rules 載入，抓不到。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進兩個容器（外部 endpoint 不變），alias 模式由一個判斷決定（取代 `thanos_s3_alias in thanos_s3_endpoint` 的子字串比對）；新增 C25（Alertmanager 收到這一站的 Watchdog），C9 的說明改寫成容器內解析。既有 row 的 Command/Expected 不變；C25 的 Command 在全新套用後 Watchdog 還沒到的前一兩分鐘會誤判 fail，因此加上有界輪詢（每 5 秒、最多 150 秒，Expected 仍是 `0` 且仍要求本站 label 的 Watchdog），spec 加 `> 驗證逾時：200` | pilot |

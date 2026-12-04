@@ -251,7 +251,7 @@ freeipa-server-pool-test: ## Include tasks/freeipa-server-pool.yml twice on one 
 .PHONY: freeipa-server-pool-test
 
 container-host-alias-test: ## Run the Prometheus sidecar, pilot-prometheus, Thanos Store/Compactor and Promtail containers against real Docker (issue 506: an alias pinned only in the host /etc/hosts is invisible to a container on a user-defined bridge) with a resolver-independent alias, plus the alias-mode and IP-literal gates in real Ansible, with mandatory Docker and Ansible.
-	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 20m -run '^(TestRegression_ContainerHostAlias|TestRegression_AliasModeFollowsTheEndpointHost$$|TestRegression_S3AliasModeIsOneDefinition$$|TestRegression_S3DestinationGateFollowsTheAliasMode$$|TestRegression_ContainerAliasTargetMustBeAnIPLiteral$$)' ./internal/spec/
+	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 20m -run '^(TestRegression_ContainerHostAlias|TestRegression_AliasModeFollowsTheEndpointHost$$|TestRegression_S3AliasModeIsOneDefinition$$|TestRegression_S3DestinationGateFollowsTheAliasMode$$|TestRegression_ContainerAlias)' ./internal/spec/
 
 .PHONY: container-host-alias-test
 
