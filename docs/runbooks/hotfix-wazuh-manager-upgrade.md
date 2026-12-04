@@ -184,29 +184,25 @@ typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再�
 
 ## 6. 驗收結果
 
-> **待更新（尚未在新 candidate 上實跑）**：這一節與 [evidence](../evidence/wazuh-manager/LATEST.md) 的數字，是 version-only 重跑、升級後自動驗收（C1、C2、C3、C12）、
-> 執行紀錄與 `--upgrade-only-from` 競態防護**之前**的 candidate 上的結果。這些新路徑目前只有本機測試（真實 `ansible-playbook` 與 Docker 模型；
-> `upgraded` 與 `planned-upgrade` 兩種回報經 playbook 的路徑只用 coordinator 結果的 stand-in 驗證），沒有 VM 實跑結果。
-> 新的實跑（主鏈 L1–L6、競態拒絕、冪等重跑、驗收失敗、`--preview-only` 的執行紀錄）由負責 target 實跑的人在新的 candidate 上取得後，再更新下表與 evidence；
-> 在那之前不要把下表當成新行為的證據。
-
-下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。與 coordinator 有關的項目（主鏈、拒絕、`(null)` agent、切換中途失敗、被殺後的 break-glass）在合併 #491 之後的 candidate 上重跑；只依賴 hotfix 的參數、vars 與 stage 的項目（`--preview-only`、含敵意值的 vars 檔、已是目標版本、降級保護、stage、偵測失敗）、舊式轉送與升級後的告警轉送沿用較早 candidate 的紀錄（那些檔案逐位元組未變，但當時的 coordinator 尚未包含 #491），逐項區分見 evidence 的「沿用」段：
+下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。除標明「沿用較早 candidate」的兩列外，都在目前這個 candidate 上實跑。修正前的 binary（review 退回的 `66828498`）在同一個基線上跑同樣的步驟，當作負向對照。
 
 | 項目 | 結果 |
 |------|------|
-| 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過（全新 VM）；L3 約 21 秒、L4 約 5 分鐘、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 13/0/0 |
-| 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle（容器、image、compose 雜湊、journal、登記表）與基線相同；`(null)` agent 的案例只差測試用的那一筆登記 |
-| `--preview-only`（真實 CLI） | 在 candidate 上通過，每次 `--force` 也都先跑同樣的預覽；乾淨基線上「oracle 與基線相同」的比對取自前一個 candidate 的 build（預覽的旗標與 playbook 在兩個 candidate 之間不變；改的是 `-e` 的順序與成功訊息文字，沒有 vars 檔時 argv 相同）；被 coordinator 拒絕的案例（`(null)` agent，在這個 candidate 上實跑）證明預覽真的有諮詢 coordinator |
-| `--force` 加含敵意值的 `.vault/main.yaml` | 升到 4.14.11（6 分 51 秒），不是 vars 檔要求的 4.14.9 |
-| 已是目標版本時重跑 | 印「已是目標版本，沒有任何東西被執行」，沒有 ansible-playbook |
-| 升級後降級保護 | 預設 4.14.1 與明確降級到 4.14.9 都被拒絕、沒有改動 |
-| 升級後的告警轉送（reader 已啟用的 manager） | `wazuh-alert-delivery` 1/0/0（升級後先跑 fixture 取得新 nonce） |
-| 並行註冊（#476 的根因） | 4.14.11：175 次缺 0；4.14.1（負向對照）：缺 62 |
+| 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過（全新 stack）；L4 約 6 分鐘、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 13/0/0。第一次嘗試在剛 rewind 的 stack 上被 coordinator 的 layout 一致性檢查拒絕、自動回復；安定後重跑通過，之後沒有再出現 |
+| 預覽之後別人先升級完（§5.4 的競態） | 這個 candidate：第二個 session 套用時回報已是 4.14.11（coordinator `already-target`）、`changed=0`，manager 容器 id、legacy 轉送區塊、`csyslogd` 都不變。修正前的 binary：同樣步驟 `changed=2`，移除舊式轉送區塊、重建 manager 容器、`csyslogd` 停止，還印出「已升級」 |
+| 預覽之後 manager 被移到第三個版本（4.14.9） | `central refused: manager release changed since it was confirmed`，`changed=0`，oracle 不變 |
+| `--force` 的完整鏈（套用、驗收 C1/C2/C3/C12、相同參數重跑 `already-target`） | 成功（約 5.5 分鐘），執行紀錄有 observe／preview／apply／version-after／verify／idempotency 各一筆與 `success` |
+| 驗收失敗（升級後立刻殺掉 dashboard） | 結束碼 1，訊息指名 C3 與 C12 失敗、不當成功、升級已完成且沒有自動回復；執行紀錄 `failed`，沒有進冪等步驟 |
+| 確認時答 No、`--preview-only` | 各結束碼 0、沒有任何改動；各留一筆 `cancelled` 的執行紀錄 |
+| `--force` 加含敵意值的 `.vault/main.yaml` | 升到 4.14.11，不是 vars 檔要求的 4.14.9 |
+| 升級後第一次一般部署（舊式轉送環境） | `changed=2`（移除舊式區塊、重建 manager 容器），第二次 `changed=0`；沒有 receiver 的單節點環境 C10、C11 不會通過（spec 註明），C1–C3、C12 通過 |
+| 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle 與基線相同；`(null)` agent 的案例只差測試用的那一筆登記 |
+| stage 與環境 group | manager 在 `staging` group：預設 stage 被拒絕、`--stage staging` 通過 |
 | 切換中途失敗、被中斷後 break-glass | §5.3、§5.1 |
-| 從未有 reader＋舊式 `<syslog_output>` 的 manager | 升級成功（7 分 38 秒），舊式轉送保留、rsyslog 行程不變；本頁 §4 第 3 點 |
-| stage 與環境 group | manager 在 `staging` group：沒帶 `--stage` 被拒絕、`--stage staging` 通過 |
-| 偵測階段失敗形態 | coordinator 未安裝、連不上、`--limit` 選不中，三種都整次拒絕 |
+| 偵測階段失敗形態（coordinator 未安裝、連不上、`--limit` 選不中）、升級後降級保護、已是目標版本時重跑 | 沿用較早 candidate 的紀錄（這些路徑不經過新增的 `--upgrade-only-from` 分支） |
+| 升級後的告警轉送、並行註冊（#476 的根因） | 沿用較早 candidate 的紀錄；並行註冊：4.14.11 175 次缺 0，4.14.1（負向對照）缺 62 |
 
 尚未涵蓋、沒有證據的限制：`4.14.9 → 4.14.11`（不在轉換表）、已停用但保留 queue 的 reader 模式的升級、AlmaLinux 等其他作業系統上的 manager、
 資料量大於測試資料集時的時長與備份大小、每個失敗與回復路徑只各注入一次，以及正式環境實際的 rsyslog build 與 reader 組合（本次沒有碰正式環境）。
+`wazuh-agent-skew` 有同型的「偵測與套用之間」缺口，另案追蹤。
 Deploy workflow（部署設定 repo）對這個子指令名稱（`operation=hotfix`）的 preview 與 staging gate 也沒有驗證，在部署設定 repo 端。
