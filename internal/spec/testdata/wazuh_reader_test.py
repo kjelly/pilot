@@ -546,7 +546,7 @@ class EnabledReaderIntegrationTests(unittest.TestCase):
                             'action':{'port':'514','queue.type':'LinkedList'},
                             'files':{str(self.t.forward):w.digest(self.t.forward)}}
                 def source(self,state):return str(self.t.volume)
-                def qualify(self,baseline,mode):return {'engine':'explicit-native-leaf'}
+                def qualify(self,baseline,mode,**kwargs):return {'schema':2,'engine':'explicit-native-leaf'}
                 def verify_tools(self):pass
                 def fds(self,pid,source,drained=False):
                     info=(Path(source)/'alerts/alerts.json').stat()
@@ -736,7 +736,8 @@ class ReaderInspectionTests(unittest.TestCase):
         # Native captures (Ubuntu 24.04, rsyslog 8.2312.0): a rsyslogd that loaded no imfile maps only imklog,
         # imuxsock and lmnet; once it loaded the module its maps also carry the imfile.so lines.
         # Reader.qualify is the production code over these declared native leaves (never a stub).
-        engine=native_model.Rsyslog(root).enter(self);self.engine=engine
+        # The private engine files are reported root owned by this fixture's own metadata leaf (below).
+        engine=native_model.Rsyslog(root).enter(self,root_uid=0);self.engine=engine
         (root/'proc/42').mkdir(parents=True)
         maps=root/'proc/42/maps';maps.write_text(engine.maps(imfile=enabled))
         # When rsyslog.service last became active. None: after every file the apply wrote (nothing is stale);
@@ -767,23 +768,28 @@ class ReaderInspectionTests(unittest.TestCase):
             elif command[:2]==['rsyslogd','-N1']:text=''
             else:raise AssertionError('undeclared native call '+repr(command))
             return subprocess.CompletedProcess(command,0,text,'')
-        original_stat=Path.stat
-        def trusted_metadata(filename,*args,**kwargs):
-            info=original_stat(filename,*args,**kwargs)
-            # Only native control-code/config ownership is synthesized.
-            # Private journals and daemon data retain actual inode metadata.
-            if any(Path(filename)==area or area in Path(filename).parents
-                   for area in (root/'private',root/'spool',docker)):
-                return info
-            attributes={key:getattr(info,key) for key in dir(info) if key.startswith('st_')}
-            attributes['st_uid']=0;attributes['st_mode']=info.st_mode & ~0o022
-            return types.SimpleNamespace(**attributes)
+        original_stat=Path.stat;original_lstat=Path.lstat
+        def trusted(read):
+            def metadata(filename,*args,**kwargs):
+                info=read(filename,*args,**kwargs)
+                # Only native control-code/config ownership is synthesized.
+                # Private journals and daemon data retain actual inode metadata.
+                if any(Path(filename)==area or area in Path(filename).parents
+                       for area in (root/'private',root/'spool',docker)):
+                    return info
+                attributes={key:getattr(info,key) for key in dir(info) if key.startswith('st_')}
+                attributes['st_uid']=0;attributes['st_mode']=info.st_mode & ~0o022
+                return types.SimpleNamespace(**attributes)
+            return metadata
+        trusted_metadata=trusted(original_stat)
         env['OWNER']=owner;env['pathlib']=types.SimpleNamespace(Path=path,PurePath=__import__('pathlib').PurePath)
         # The helper's owned-action profile hard-codes the default spool path in the
         # rendered config text; the coordinator canonicalizes every path a config names.
         # Model that default host tree (the path and its ancestors) as absent instead of probing the real host.
         self.enterContext(hermetic.absent('/var/spool/rsyslog'))
         self.enterContext(mock.patch.object(Path,'stat',trusted_metadata))
+        # lstat reads the same native leaf on every supported interpreter (before 3.13 Path.lstat calls stat).
+        self.enterContext(mock.patch.object(Path,'lstat',trusted(original_lstat)))
         self.enterContext(mock.patch.object(env['subprocess'],'run',native))
         state={'paths':[str(source)],'images':{},'docker_root':str(docker)}
         class Native:

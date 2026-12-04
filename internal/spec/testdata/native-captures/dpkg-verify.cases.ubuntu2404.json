@@ -1,0 +1,746 @@
+{
+ "schema": 1,
+ "kind": "dpkg-verify-cases",
+ "provenance": {
+  "issue": "kjelly/pilot#491 phase 1 (native capture only, AGENTS.md section 5.6)",
+  "captured_utc": "2026-12-02",
+  "target": "disposable libvirt/KVM VM from the golden image, rsyslog 8.2312.0-3ubuntu9 (noble release pocket), dash 0.5.12-6ubuntu5, apparmor 4.0.1really4.0.1-0ubuntu0.24.04.7; the stock rsyslog.service was stopped while the engine was modified",
+  "dpkg_version": "Debian 'dpkg' package management program version 1.22.6 (amd64).",
+  "base_image_sha256": "bfab799e2c50a83f77c607e50290646c07628a67ed73fe90c28658a28b0a5394",
+  "how": "each case changes the file(s) on the scratch VM, runs the listed commands, then restores the original files (after_restore_verify is `dpkg --verify rsyslog dash apparmor` and is empty/rc 0 for every case)",
+  "sanitized": [
+   "no value edited; host name of the disposable target does not appear in this file"
+  ],
+  "dpkg_exits_zero": "dpkg --verify exits 0 in every case below, also when it prints mismatches (see results[].rc); the output is the only signal"
+ },
+ "running_engine_cannot_be_modified_in_place": {
+  "note": "with rsyslog running, writing to /usr/sbin/rsyslogd fails; the captured shell errors from the first attempt (service not yet stopped)",
+  "lines": [
+   "bash: line 12: /usr/sbin/rsyslogd: Text file busy",
+   "cp: cannot create regular file '/usr/sbin/rsyslogd': Text file busy",
+   "bash: line 74: /usr/sbin/rsyslogd: Text file busy",
+   "cp: cannot create regular file '/usr/sbin/rsyslogd': Text file busy"
+  ]
+ },
+ "cases": [
+  {
+   "case": "clean",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog",
+      "dash",
+      "apparmor"
+     ],
+     "rc": 0,
+     "stdout": "",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-nonconffile-appended-byte (engine)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "??5??????   /usr/sbin/rsyslogd\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-nonconffile-same-size-byte-flip (imfile.so)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "??5??????   /usr/lib/x86_64-linux-gnu/rsyslog/imfile.so\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-nonconffile (dash)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "dash"
+     ],
+     "rc": 0,
+     "stdout": "??5??????   /usr/bin/dash\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-nonconffile-usrmerge-alias (/usr/sbin/apparmor_parser is listed as /sbin/apparmor_parser)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "apparmor"
+     ],
+     "rc": 0,
+     "stdout": "??5??????   /sbin/apparmor_parser\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-nonconffile (reload-apparmor-profile)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "??5??????   /usr/lib/rsyslog/reload-apparmor-profile\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-conffile (parser.conf)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "apparmor"
+     ],
+     "rc": 0,
+     "stdout": "??5?????? c /etc/apparmor/parser.conf\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "modified-conffile (rsyslogd AppArmor profile, owned by rsyslog)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "??5?????? c /etc/apparmor.d/usr.sbin.rsyslogd\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "missing-nonconffile (reload-apparmor-profile)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "missing     /usr/lib/rsyslog/reload-apparmor-profile\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "missing-conffile (parser.conf)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "apparmor"
+     ],
+     "rc": 0,
+     "stdout": "missing   c /etc/apparmor/parser.conf\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "mode-only (chmod 0777 engine): not reported",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "owner-only (chown nobody engine): not reported",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "replaced-by-symlink-to-modified-copy (engine)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "?M5??????   /usr/sbin/rsyslogd\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "replaced-by-symlink-to-identical-copy (engine)",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "?M.??????   /usr/sbin/rsyslogd\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "extra-hard-link (nlink 2): not reported",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "",
+     "stderr": ""
+    }
+   ],
+   "observations": {
+    "nlink": 2
+   },
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "file-and-md5sums-both-edited (collusion): not reported",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "diverted-by-another-package-with-a-different-file-at-the-path",
+   "results": [
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-divert",
+      "--truename",
+      "/usr/sbin/rsyslogd"
+     ],
+     "rc": 0,
+     "stdout": "/usr/sbin/rsyslogd.distrib\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-divert",
+      "--list",
+      "/usr/sbin/rsyslogd"
+     ],
+     "rc": 0,
+     "stdout": "diversion of /usr/sbin/rsyslogd to /usr/sbin/rsyslogd.distrib by thirdparty\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/usr/sbin/rsyslogd"
+     ],
+     "rc": 0,
+     "stdout": "diversion by thirdparty from: /usr/sbin/rsyslogd\ndiversion by thirdparty to: /usr/sbin/rsyslogd.distrib\nrsyslog: /usr/sbin/rsyslogd\n",
+     "stderr": ""
+    }
+   ],
+   "observations": {
+    "on_disk_md5": "58bb44b372053c6cf772cc43e5b3dd39",
+    "md5sums_entry": "58d6537d427d173dc45295f7ab3d46b2"
+   },
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "dpkg-query -S through usr-merge aliases",
+   "results": [
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/usr/sbin/apparmor_parser"
+     ],
+     "rc": 1,
+     "stdout": "",
+     "stderr": "dpkg-query: no path found matching pattern /usr/sbin/apparmor_parser\n"
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/sbin/apparmor_parser"
+     ],
+     "rc": 0,
+     "stdout": "apparmor: /sbin/apparmor_parser\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/usr/sbin/aa-status"
+     ],
+     "rc": 0,
+     "stdout": "apparmor: /usr/sbin/aa-status\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/sbin/aa-status"
+     ],
+     "rc": 1,
+     "stdout": "",
+     "stderr": "dpkg-query: no path found matching pattern /sbin/aa-status\n"
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/usr/bin/dash"
+     ],
+     "rc": 0,
+     "stdout": "dash: /usr/bin/dash\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/bin/dash"
+     ],
+     "rc": 1,
+     "stdout": "",
+     "stderr": "dpkg-query: no path found matching pattern /bin/dash\n"
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/usr/sbin/rsyslogd"
+     ],
+     "rc": 0,
+     "stdout": "rsyslog: /usr/sbin/rsyslogd\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/sbin/rsyslogd"
+     ],
+     "rc": 1,
+     "stdout": "",
+     "stderr": "dpkg-query: no path found matching pattern /sbin/rsyslogd\n"
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-S",
+      "/etc/apparmor/parser.conf"
+     ],
+     "rc": 0,
+     "stdout": "apparmor: /etc/apparmor/parser.conf\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "sh",
+      "-c",
+      "dpkg-query -L apparmor | grep -E 'apparmor_parser$|aa-status$'"
+     ],
+     "rc": 0,
+     "stdout": "/sbin/apparmor_parser\n/usr/sbin/aa-status\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "grep",
+      "-nE",
+      "  s?bin/apparmor_parser$|  usr/sbin/aa-status$",
+      "/var/lib/dpkg/info/apparmor.md5sums"
+     ],
+     "rc": 0,
+     "stdout": "4:11c7844370bc7a5f4672004a76d240cf  sbin/apparmor_parser\n12:b61d70e72c426108a7011d9ba5b7bc35  usr/sbin/aa-status\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "grep",
+      "-nE",
+      "  usr/bin/dash$",
+      "/var/lib/dpkg/info/dash.md5sums"
+     ],
+     "rc": 0,
+     "stdout": "1:06c607d76755c1bc7e994981951ee015  usr/bin/dash\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "grep",
+      "-nE",
+      "  usr/sbin/rsyslogd$|  usr/lib/rsyslog/reload-apparmor-profile$|  usr/lib/systemd/system/rsyslog.service$|  usr/lib/x86_64-linux-gnu/rsyslog/imfile.so$",
+      "/var/lib/dpkg/info/rsyslog.md5sums"
+     ],
+     "rc": 0,
+     "stdout": "2:63317771af54091cea0621ec2fa4f4be  usr/lib/rsyslog/reload-apparmor-profile\n4:202bc1489e3ef18c848f756fdd55f9ea  usr/lib/systemd/system/rsyslog.service\n7:480195762f9cbc6f512f68313be62640  usr/lib/x86_64-linux-gnu/rsyslog/imfile.so\n42:58d6537d427d173dc45295f7ab3d46b2  usr/sbin/rsyslogd\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-W",
+      "-f=${Conffiles}\n",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": " /etc/apparmor.d/rsyslog.d/README 85ad3bd22e3539dff283a25c3c4e118e\n /etc/apparmor.d/usr.sbin.rsyslogd 6dfb827a794054c142bb62aa81bb87e3\n /etc/logcheck/ignore.d.server/rsyslog 58c2337cacd6a3296c2c9728fc3e52fd\n /etc/logrotate.d/rsyslog 3f26282ac0106961634fe4efb9edc3f4\n /etc/rsyslog.conf a14b59f17abdcfda417f99a99c030e67\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "sh",
+      "-c",
+      "dpkg-query -W -f='${Conffiles}\\n' apparmor | grep -E 'parser.conf|usr.sbin.rsyslogd'"
+     ],
+     "rc": 0,
+     "stdout": " /etc/apparmor/parser.conf 9d1488d81b7984033958e74dbad682ce\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   }
+  },
+  {
+   "case": "status abbreviations: installed / held",
+   "results": [
+    {
+     "argv": [
+      "dpkg-query",
+      "-W",
+      "-f=${Package} ${Version} ${Architecture} [${db:Status-Abbrev}] ${db:Status-Status} want=${db:Status-Want}\n",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "rsyslog 8.2312.0-3ubuntu9 amd64 [ii ] installed want=install\n",
+     "stderr": ""
+    },
+    {
+     "argv": [
+      "dpkg",
+      "--verify",
+      "/usr/sbin/rsyslogd"
+     ],
+     "rc": 2,
+     "stdout": "",
+     "stderr": "dpkg: error: --verify needs a valid package name but '/usr/sbin/rsyslogd' is not: illegal package name in specifier '/usr/sbin/rsyslogd': must start with an alphanumeric character\n\nType dpkg --help for help about installing and deinstalling packages [*];\nUse 'apt' or 'aptitude' for user-friendly package management;\nType dpkg -Dhelp for a list of dpkg debug flag values;\nType dpkg --force-help for a list of forcing options;\nType dpkg-deb --help for help about manipulating *.deb files;\n\nOptions marked [*] produce a lot of output - pipe it through 'less' or 'more' !\n"
+    },
+    {
+     "argv": [
+      "dpkg-query",
+      "-W",
+      "-f=${Package} ${Version} ${Architecture} [${db:Status-Abbrev}] ${db:Status-Status} want=${db:Status-Want}\n",
+      "rsyslog"
+     ],
+     "rc": 0,
+     "stdout": "rsyslog 8.2312.0-3ubuntu9 amd64 [hi ] installed want=hold\n",
+     "stderr": ""
+    }
+   ],
+   "after_restore_verify": {
+    "argv": [
+     "dpkg",
+     "--verify",
+     "rsyslog",
+     "dash",
+     "apparmor"
+    ],
+    "rc": 0,
+    "stdout": "",
+    "stderr": ""
+   },
+   "note": "third result is the same query after `dpkg --set-selections` rsyslog hold, then restored to install"
+  }
+ ]
+}
