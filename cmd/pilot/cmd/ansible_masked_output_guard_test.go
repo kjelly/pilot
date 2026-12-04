@@ -33,7 +33,9 @@ import (
 //   - names the recap ("PLAY RECAP") or one of its columns ("changed=", "unreachable=",
 //     "skipped=", "rescued="),
 //   - names a stdout callback ("STDOUT_CALLBACK", "ansible.posix.json", "--one-line" or the one-line
-//     "(stdout)" wrapper), or
+//     "(stdout)" wrapper), or is the struct tag of the top of a decoded callback document
+//     (`json:"plays"`; a package-level TYPE whose tags name it makes every function that mentions
+//     the type a reader, the way a constant does),
 //   - names an output marker: a PILOT_* name that a playbook or an image prints
 //     (playbooks/apply, playbooks/decommission, playbooks/check, images), other than an environment
 //     variable (an argument of Getenv/LookupEnv/Setenv, or a `$NAME` reference in prose).
@@ -44,10 +46,11 @@ import (
 // one must exist). An entry whose function is gone, or whose function no longer reads displayed
 // output, is reported. What it does not see: a reader of displayed output whose strings are built
 // at run time or live in a template file; a PILOT_* marker no playbook or image prints (a new
-// emitter in a file outside the directories above); a Python helper's output; a decoder that
-// holds none of these strings (the starter of a JSON-callback run is classified and names its
-// decoder in the reason: decodeAnsibleCallbackSpike, diagnose.DecodeAdHocResult); and whether a
-// reader's own refusal is right, which is its test. The guard of the `ansible-inventory` readers
+// emitter in a file outside the directories above); a Python helper's output; a decoder of a
+// result that does not declare the `plays` envelope (a reader of a `host | STATUS => {...}` result
+// line or of a slurp's `content`: internal/networkcheck/probe.go and internal/sandbox/ssh.go read
+// those, are not classified here, and have not been checked for a masked field name or value, a
+// follow-up of #455); and whether a reader's own refusal is right, which is its test. The guard of the `ansible-inventory` readers
 // is ansible_masked_listing_guard_test.go; this one is its counterpart for what Ansible displays.
 
 type displayedClass string
@@ -144,19 +147,28 @@ var displayedOutputReaders = map[string]displayedReader{
 	"cmd/pilot/cmd/deploy_facts.go::probeHostFacts": {class: displayedFailsClosed,
 		reason: "reads distro;version;cpu;ram;disk out of the JSON callback: a masked number does not parse, so the host has no facts (a probe that did not answer, a preflight warning) and never facts with another number; a masked word is shown as the probe printed it",
 		tests:  []string{"TestHostFactsProbeOutputThatIsMaskedIsNotFacts"}},
+	"cmd/pilot/cmd/deploy_facts.go::extractAdHocStdout": {class: displayedRefuses,
+		reason: "reads stdout, rc, failed and unreachable out of one host's JSON result: a result whose field NAME is the placeholder (a vault value `stdout`, `rc` or `failed`) is an error that says so, through ansible.DecodeResult, and no longer reads as an empty stdout or a success",
+		calls:  []string{"DecodeResult"}, tests: []string{"TestExtractAdHocStdoutRefusesAMaskedResultKey"}},
 	"cmd/pilot/cmd/mcp_diagnose_tools.go::realDiagnoseAdHocRunner": {class: displayedNotReader,
-		reason: "starts the ad-hoc run with the JSON callback and returns its document; the reader is diagnose.DecodeAdHocResult, which refuses a masked step (TestDecodeAdHocResultRefusesAMaskedStep)"},
+		reason: "starts the ad-hoc run with the JSON callback and returns its document; the reader is diagnose.DecodeAdHocResult, which refuses a masked step and a masked field name (TestDecodeAdHocResultRefusesAMaskedStep, TestDecodeAdHocResultRefusesAMaskedResultKey)"},
+	"internal/diagnose/adhoc.go::DecodeAdHocResult": {class: displayedRefuses,
+		reason: "the host's step result a diagnosis is built from: a masked value is a run error, and so is a masked field NAME (ansible.DecodeResult): a missing stdout read as zero is `no unit failed`, a missing failed is a command that worked",
+		calls:  []string{"DecodeResult"}, tests: []string{"TestDecodeAdHocResultRefusesAMaskedResultKey", "TestHostHealthDoesNotReadAMaskedFieldNameAsHealthy"}},
 	"internal/tools/per_host_verify.go::(*VerifySpecTool).execAnsibleJSON": {class: displayedNotReader,
-		reason: "starts the per-host verification run and returns the document; the reader is decodeAnsibleCallbackSpike, which turns a masked payload into a runner_error (TestPerHostVerifyDoesNotPassARowWhoseEchoedRCIsMasked)"},
+		reason: "starts the per-host verification run and returns the document; the reader is decodeAnsibleCallbackSpike, which turns a masked payload or a masked field name into a runner_error (TestPerHostVerifyDoesNotPassARowWhoseEchoedRCIsMasked, TestPerHostVerifyRefusesAMaskedResultKey)"},
+	"internal/tools/ansible_callback_spike.go::decodeAnsibleCallbackSpike": {class: displayedRefuses,
+		reason: "the per-host verification's decoder: a value that holds the placeholder and a field NAME that is the placeholder (ansible.DecodeResult: stdout, stderr, rc, failed or unreachable missing from the result) are a runner_error for that host, never an empty output and a success",
+		calls:  []string{"DecodeResult"}, tests: []string{"TestPerHostVerifyRefusesAMaskedResultKey", "TestMaskedTimestampValuesAreStillJudged"}},
 	"internal/tools/verify_spec.go::(*VerifySpecTool).runAnsibleAdHoc": {class: displayedRefuses,
-		reason: "the one-line verification of a row: output that holds the placeholder is a runner_error with the cause, so an echoed rc that was masked is not read as \"no echo\" and the process rc (0 for the `cmd; echo $?` idiom) cannot pass the row",
-		calls:  []string{"adHocOutputMasked"}, tests: []string{"TestOneLineVerifyDoesNotPassARowWhoseEchoedRCIsMasked"}},
+		reason: "the one-line verification of a row: output that holds the placeholder, or a `(stdout)`/`(stderr)` label that is the placeholder (adHocOutputMasked), is a runner_error with the cause, so an echoed rc that was masked is not read as \"no echo\" and the process rc (0 for the `cmd; echo $?` idiom) cannot pass the row, and a missing stdout segment is not an empty output",
+		calls:  []string{"adHocOutputMasked"}, tests: []string{"TestOneLineVerifyDoesNotPassARowWhoseEchoedRCIsMasked", "TestOneLineVerifyRefusesAMaskedLabel"}},
 	"internal/tools/verify_spec.go::(*VerifySpecTool).Probe": {class: displayedRefuses,
 		reason: "`pilot verify --probe`: the same refusal as runAnsibleAdHoc, reported as the verdict",
-		calls:  []string{"adHocOutputMasked"}, tests: []string{"TestProbeDoesNotPassAMaskedEchoedRC"}},
+		calls:  []string{"adHocOutputMasked"}, tests: []string{"TestProbeDoesNotPassAMaskedEchoedRC", "TestProbeRefusesAMaskedLabel"}},
 	"internal/tools/verify_spec.go::unwrapAdhocOneline": {class: displayedFailsClosed,
-		reason: "cuts the `(stdout)` segment out of one-line output for the callers above, which refuse masked output before they read what it returns",
-		tests:  []string{"TestOneLineVerifyDoesNotPassARowWhoseEchoedRCIsMasked", "TestProbeDoesNotPassAMaskedEchoedRC"}},
+		reason: "cuts the `(stdout)` segment out of one-line output for the callers above, which refuse masked output (a masked label included, adHocOutputMasked) before they read what it returns: with the label masked it finds no segment and returns an empty output",
+		tests:  []string{"TestOneLineVerifyDoesNotPassARowWhoseEchoedRCIsMasked", "TestProbeDoesNotPassAMaskedEchoedRC", "TestOneLineVerifyRefusesAMaskedLabel"}},
 	"internal/tools/verify_spec.go::(*VerifySpecTool).warmConnection": {class: displayedNotReader,
 		reason: "opens the SSH connection with a no-op command and drops its output"},
 
@@ -188,8 +200,11 @@ var (
 	// recapColumnWords are the words of a recap line a reader matches on to count: the
 	// "changed=" of `changed=(\d+)` and its neighbours.
 	recapColumnWords = []string{"changed=", "unreachable=", "skipped=", "rescued="}
-	// callbackWords name a stdout callback or the one-line wrapper.
-	callbackWords = []string{"STDOUT_CALLBACK", "ansible.posix.json", "--one-line", "(stdout)"}
+	// callbackWords name a stdout callback or the one-line wrapper, or are the struct tag of the
+	// top of a decoded callback document (`json:"plays"`): a decoder reads fields by name and
+	// ignores the names it does not know, so one that never spells a callback's name is still a
+	// reader (issue #455: a vault value that is a field's name masks the name).
+	callbackWords = []string{"STDOUT_CALLBACK", "ansible.posix.json", "--one-line", "(stdout)", `json:"plays"`}
 )
 
 // emittedMarkers are the PILOT_* names that a playbook or an image prints, read from the files
@@ -335,10 +350,20 @@ func scanDisplayedReaders(t *testing.T, sources map[string]string, emitted map[s
 		for _, f := range files {
 			for _, decl := range f.file.Decls {
 				gen, ok := decl.(*ast.GenDecl)
-				if !ok || (gen.Tok != token.CONST && gen.Tok != token.VAR) {
+				if !ok || (gen.Tok != token.CONST && gen.Tok != token.VAR && gen.Tok != token.TYPE) {
 					continue
 				}
 				for _, spec := range gen.Specs {
+					// A package-level type whose struct tags name displayed output (the document a
+					// callback decoder fills) is read by every function that mentions the type.
+					if ts, ok := spec.(*ast.TypeSpec); ok {
+						var found []string
+						literalsOutsideEnvCalls(ts.Type, func(lit string) { found = append(found, displayedTriggers(lit, emitted)...) })
+						if len(found) > 0 {
+							named[ts.Name.Name] = found
+						}
+						continue
+					}
 					vs, ok := spec.(*ast.ValueSpec)
 					if !ok {
 						continue
@@ -551,6 +576,28 @@ func TestRegression_DisplayedOutputReaderGuardFiresOnWhatItMustCatch(t *testing.
 	t.Run("a package-level pattern is read by the function that uses it", func(t *testing.T) {
 		got := problems(t, "var recapRe = regexp.MustCompile(`: ok=\\d+ +changed=(\\d+)`)\nfunc sum(s string) []string { return recapRe.FindStringSubmatch(s) }\n", nil)
 		mustMention(t, got, reader+"sum")
+	})
+	t.Run("a decoder that names no callback word but declares the plays envelope", func(t *testing.T) {
+		// The reader of a JSON callback document fills a type whose tag is `json:"plays"` and never
+		// spells a callback's name: it is a reader of what Ansible displays, and it is the one a
+		// masked field NAME slips through (issue #455).
+		src := "type doc struct {\n\tPlays []struct {\n\t\tTasks []struct{ Hosts map[string]json.RawMessage `json:\"hosts\"` } `json:\"tasks\"`\n\t} `json:\"plays\"`\n}\n" +
+			"func decode(raw string) (string, error) {\n\tvar d doc\n\terr := json.Unmarshal([]byte(raw), &d)\n\treturn \"\", err\n}\n" +
+			"func unrelated(s string) int { return len(s) }\n"
+		got := problems(t, src, nil)
+		mustMention(t, got, reader+"decode reads output Ansible displays")
+		for _, p := range got {
+			if strings.Contains(p, reader+"unrelated") {
+				t.Errorf("a function that does not mention the type was reported: %q", p)
+			}
+		}
+		// Classified, it passes only while it calls the check that makes its class true.
+		table := map[string]displayedReader{reader + "decode": {class: displayedRefuses, reason: "r", calls: []string{"DecodeResult"}, tests: []string{"TestProves"}}}
+		mustMention(t, problems(t, src, table), "must call DecodeResult")
+		with := strings.Replace(src, "err := json.Unmarshal([]byte(raw), &d)", "err := json.Unmarshal([]byte(raw), &d)\n\t_ = ansible.DecodeResult(nil, &d)", 1)
+		if got := problems(t, with, table); len(got) != 0 {
+			t.Fatalf("a decoder that calls its check was reported: %q", got)
+		}
 	})
 	t.Run("a marker a playbook prints", func(t *testing.T) {
 		got := problems(t, "func marker(s string) bool { return strings.Contains(s, \"PILOT_EMITTED_MARKER=true\") }\n", nil)

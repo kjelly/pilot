@@ -2,6 +2,7 @@ package tools
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -34,7 +35,7 @@ type callbackProbeResult struct {
 type callbackDocument struct {
 	Plays []struct {
 		Tasks []struct {
-			Hosts map[string]callbackHostPayload `json:"hosts"`
+			Hosts map[string]json.RawMessage `json:"hosts"`
 		} `json:"tasks"`
 	} `json:"plays"`
 }
@@ -66,11 +67,22 @@ func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackP
 	}
 
 	observed := make(map[string]callbackHostPayload)
+	// maskedKey holds the hosts whose result has a field NAME that Ansible masked (issue #455): the
+	// field is missing from the document, so a payload decoded from it reads "" and false for what
+	// is not there. Such a host is a runner_error below, whatever the fields that did decode say.
+	maskedKey := make(map[string]bool)
 	for _, play := range doc.Plays {
 		for _, task := range play.Tasks {
-			for host, payload := range task.Hosts {
+			for host, raw := range task.Hosts {
 				if _, duplicate := observed[host]; duplicate {
 					return nil, fmt.Errorf("ansible callback contains duplicate host result %q", host)
+				}
+				var payload callbackHostPayload
+				if err := ansible.DecodeResult(raw, &payload); err != nil {
+					if !errors.Is(err, ansible.ErrMaskedResultKey) {
+						return nil, fmt.Errorf("decode ansible callback JSON: %w", err)
+					}
+					maskedKey[host] = true
 				}
 				observed[host] = payload
 			}
@@ -121,7 +133,13 @@ func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackP
 
 		// What a row is judged by is the host's stdout, stderr and message (issue #455): a
 		// placeholder in any of them is output that is not the host's, and nothing is read from it.
-		// The document's own timestamps and ids are masked too, and are not read.
+		// A field name that is the placeholder is a field that is not there at all. The values of
+		// the document's own timestamps and ids are masked too when a vault value is a digit, and
+		// are not read, so they are not a refusal; a key that is masked always is (ansible.DecodeResult).
+		if maskedKey[host] {
+			results = append(results, callbackProbeResult{Host: host, ExitCode: -1, Status: callbackStatusRunnerError, Message: ansible.ErrMaskedResultKey.Error()})
+			continue
+		}
 		if ansible.Masked(payload.Stdout) || ansible.Masked(payload.Stderr) || ansible.Masked(payload.ModuleStderr) || ansible.Masked(payload.Message) {
 			results = append(results, callbackProbeResult{Host: host, ExitCode: -1, Status: callbackStatusRunnerError, Message: maskedProbeCause})
 			continue

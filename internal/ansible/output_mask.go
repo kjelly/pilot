@@ -1,6 +1,7 @@
 package ansible
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -16,7 +17,11 @@ import (
 // count or an exit code that equals a vault value is masked (a masked number is printed
 // unquoted, which makes JSON invalid and a PLAY RECAP line unparseable), and a vault value that
 // is a part of a word masks that part of the word ("h2" becomes "h<placeholder>" when a vault
-// value is "2"). Nothing that is displayed has an option to turn it off.
+// value is "2"). The names of what a result holds are text too: a vault value "stdout" prints the
+// key `stdout` of a JSON result (and `stdout_lines`) as the placeholder, a second key that collides
+// gets " (2)" after it, and the one-line callback's "(stdout)" label is masked the same way, so a
+// field is missing from the result and not only wrong (DecodeResult, ErrMaskedResultKey). Nothing
+// that is displayed has an option to turn it off.
 //
 // What is not displayed is not masked: the stats file of the pilot_result callback, a file a
 // module writes, and the document `ansible-inventory --output` writes (InventoryArgs). pilot
@@ -48,6 +53,44 @@ const MaskedDisplayCause = "ansible-core 2.22 and later print " + MaskPlaceholde
 // the Ansible version's, so either the value that was masked is not one the run's vault holds, or
 // the run happens where Ansible does not mask (the pilot-cli image pins 2.19).
 const MaskedRemedy = "keep the values that appear in the output pilot reads out of the run's vault, or run where Ansible does not mask what it displays (ansible-core 2.19, the pilot-cli image's pin)"
+
+// ErrMaskedResultKey is what DecodeResult returns for the result of one host whose JSON object has
+// a key that holds MaskPlaceholder. The mask is a substring replacement over the printed text, and
+// the keys of a result are printed text too: a vault value that is a callback field's name (or
+// a part of it: "std", "out", "failed") makes ansible-core 2.22 print the placeholder (and the
+// placeholder plus " (2)" when two keys collide, "std" plus the placeholder when only a part is
+// masked) where the field's name was, so the field is simply not in the document: a stdout, stderr, rc, failed or
+// unreachable that a reader decodes by name reads as its zero value ("" and false, no rc), which
+// is how a failed or unreachable probe used to pass (issue #455; real captures of 2.22.0 and
+// 2.22.1 in internal/tools/testdata/ansible-masked). Wrap it with %w and test it with errors.Is.
+var ErrMaskedResultKey = errors.New("a field name of the host's result holds " + MaskPlaceholder +
+	", so the field itself (stdout, stderr, rc, failed or unreachable) may be missing from what pilot read and an empty output or a missing failure is not what the host reported (" +
+	MaskedDisplayCause + "); " + MaskedRemedy)
+
+// DecodeResult decodes the JSON object raw, one host's result of the JSON callback, into dst, unless
+// a top-level key of it holds MaskPlaceholder (ErrMaskedResultKey). Every decoder of a callback's
+// host result goes through it: a decoder that reads fields by name and ignores the names it does not
+// know cannot see that the name it looks for was masked away.
+//
+// Only the keys are checked here, and any key that holds the placeholder is refused, whether or not
+// it could have been a field the reader wants: a masked key cannot be told from another (a vault
+// value "end" and a vault value "stdout" both print the key as exactly the placeholder), and the
+// reader cannot know what it lost. The values are the caller's to check, because a masked value is
+// not always a refusal: a vault value of 2 masks the 2 in a timestamp ("start", "end", "delta"),
+// which no verdict reads, and a reader that does not read that field must not be refused for it
+// (TestMaskedTimestampValuesAreStillJudged). Input that is not an object is handed to the decoder
+// as it is, so it fails the way it always did.
+func DecodeResult(raw json.RawMessage, dst any) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err == nil {
+		for key := range keys {
+			if Masked(key) {
+				return ErrMaskedResultKey
+			}
+		}
+	}
+	return json.Unmarshal(raw, dst)
+}
 
 // Masked reports whether s holds MaskPlaceholder: whether Ansible masked all of it or a part.
 func Masked(s string) bool { return strings.Contains(s, MaskPlaceholder) }

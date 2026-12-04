@@ -2,6 +2,7 @@ package diagnose
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/kjelly/pilot/internal/ansible"
@@ -57,27 +58,33 @@ func (s *callbackString) UnmarshalJSON(data []byte) error {
 // adHocCallbackDoc is the (partial) shape of the document
 // ANSIBLE_STDOUT_CALLBACK=ansible.posix.json writes for a single-task
 // ad-hoc run: each targeted host's module result, keyed by inventory
-// hostname. Mirrors cmd/pilot/cmd/deploy_facts.go's adHocCallbackDoc —
-// duplicated rather than shared for a single other consumer; extract a
-// shared internal/ansiblejson package if a third consumer appears.
+// hostname. Mirrors cmd/pilot/cmd/deploy_facts.go's adHocCallbackDoc and
+// internal/tools' callbackDocument: three copies of the same walk now (issue
+// #455 made all three go through ansible.DecodeResult), and one shared walker
+// is a follow-up, not part of that change.
 type adHocCallbackDoc struct {
 	Plays []struct {
 		Tasks []struct {
-			Hosts map[string]struct {
-				ModuleStdout callbackString  `json:"module_stdout"`
-				ModuleStderr callbackString  `json:"module_stderr"`
-				Command      json.RawMessage `json:"cmd"`
-				Start        *string         `json:"start"`
-				End          *string         `json:"end"`
-				Stdout       string          `json:"stdout"`
-				Stderr       string          `json:"stderr"`
-				RC           *int            `json:"rc"`
-				Failed       bool            `json:"failed"`
-				Unreachable  bool            `json:"unreachable"`
-				Msg          string          `json:"msg"`
-			} `json:"hosts"`
+			// Each host's result is decoded by ansible.DecodeResult, which refuses a result whose
+			// field names Ansible masked (issue #455): a field that is not there reads as zero.
+			Hosts map[string]json.RawMessage `json:"hosts"`
 		} `json:"tasks"`
 	} `json:"plays"`
+}
+
+// adHocHostResult is the (partial) shape of one host's result in adHocCallbackDoc.
+type adHocHostResult struct {
+	ModuleStdout callbackString  `json:"module_stdout"`
+	ModuleStderr callbackString  `json:"module_stderr"`
+	Command      json.RawMessage `json:"cmd"`
+	Start        *string         `json:"start"`
+	End          *string         `json:"end"`
+	Stdout       string          `json:"stdout"`
+	Stderr       string          `json:"stderr"`
+	RC           *int            `json:"rc"`
+	Failed       bool            `json:"failed"`
+	Unreachable  bool            `json:"unreachable"`
+	Msg          string          `json:"msg"`
 }
 
 // DecodeAdHocResult parses one ansible.posix.json callback document and
@@ -98,9 +105,16 @@ func DecodeAdHocResult(rawJSON, host string) (AdHocResult, error) {
 	}
 	for _, play := range doc.Plays {
 		for _, task := range play.Tasks {
-			result, ok := task.Hosts[host]
+			raw, ok := task.Hosts[host]
 			if !ok {
 				continue
+			}
+			var result adHocHostResult
+			if err := ansible.DecodeResult(raw, &result); err != nil {
+				if errors.Is(err, ansible.ErrMaskedResultKey) {
+					return AdHocResult{}, fmt.Errorf("ansible callback output for %s: %w", host, err)
+				}
+				return AdHocResult{}, fmt.Errorf("parse ansible callback output for %s: %w", host, err)
 			}
 			// What a diagnosis reads is the step's own output (issue #455): ansible-core 2.22
 			// prints ansible.MaskPlaceholder in place of a vault-decrypted value (and of every

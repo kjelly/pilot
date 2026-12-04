@@ -788,7 +788,10 @@ func evaluateV1Expected(expected, detail string, rc int) (bool, string) {
 // place of an echoed number that equals a vault value, no integer is found in that, and the
 // fallback to the process rc (0 for this idiom) would pass a failed command. The two ad-hoc
 // readers (runAnsibleAdHoc and Probe) and the per-host callback decoder refuse such output first
-// (adHocOutputMasked, decodeAnsibleCallbackSpike; issue #455).
+// (adHocOutputMasked, decodeAnsibleCallbackSpike; issue #455). Not only the values: a vault value
+// that is a field's name masks the NAME (the one-line "(stdout)" label, a key of the JSON result),
+// so the field is absent and no rc, output or failure is found in it at all; both readers refuse
+// that too (adHocOutputMasked, ansible.DecodeResult).
 func legacyRCEcho(detail string) *int {
 	if recovered := extractRC(detail); recovered >= 0 {
 		return &recovered

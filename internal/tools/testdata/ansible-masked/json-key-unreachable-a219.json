@@ -1,0 +1,51 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T23:20:26.739850Z",
+                    "start": "2026-12-04T23:20:26.705836Z"
+                },
+                "id": "00000000-0000-4cd0-573e-000000000004",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "_ansible_no_log": false,
+                            "action": "shell",
+                            "changed": false,
+                            "exception": "(traceback unavailable)",
+                            "msg": "Task failed: Failed to connect to the host via ssh: ssh: connect to host 127.0.0.1 port 1: Connection refused",
+                            "unreachable": true
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T23:20:26.739850Z",
+                            "start": "2026-12-04T23:20:26.711166Z"
+                        },
+                        "id": "00000000-0000-4cd0-573e-000000000006",
+                        "name": "shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 0,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 0,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 1
+        }
+    }
+}
