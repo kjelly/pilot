@@ -89,6 +89,19 @@
         fail_msg: "Wazuh version inputs conflict, or wazuh_upgrade is not a boolean"
       tags: [always]
 
+    # wazuh_upgrade_only_from is the hotfix's (pilot hotfix wazuh-manager-upgrade) -e-only input: the release it
+    # observed and the operator confirmed. It makes this run a version-only operation: the coordinator re-checks
+    # the release under the host writer and the play ends for the host right after it, never reaching the
+    # ordinary tasks. It is never an inventory value (internal/spec TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted).
+    - name: "Gate: a version-only source is an exact release and comes with the upgrade authorization and no recovery"
+      ansible.builtin.assert:
+        that:
+          - (wazuh_upgrade_only_from | default('') | string) is match('^(4[.]14[.](0|[1-9][0-9]*))?\Z')
+          - (wazuh_upgrade_only_from | default('') | string | length == 0) or (wazuh_upgrade | default(false) | bool)
+          - (wazuh_upgrade_only_from | default('') | string | length == 0) or not (wazuh_recover | default(false) | bool)
+        fail_msg: "wazuh_upgrade_only_from must be empty or one exact 4.14.x release, requires wazuh_upgrade=true and cannot be combined with wazuh_recover"
+      tags: [always]
+
     - name: "Gate: staging or prod requires explicit confirm"
       ansible.builtin.assert:
         that:
@@ -524,6 +537,7 @@
               --reader-checker-sha256 {{ wazuh_reader_checker_hash | quote }}
               {{ '--ack-rsyslog-downtime-and-replay' if (wazuh_ack_rsyslog_downtime_and_replay | default(false) | bool) else '' }}
               {{ '--upgrade' if ((wazuh_upgrade | default(false) | bool) and pilot_wazuh_manager_install_planned is defined and pilot_wazuh_manager_install_planned) else '' }}
+              {{ ('--upgrade-only-from ' ~ (wazuh_upgrade_only_from | string | quote)) if (wazuh_upgrade_only_from | default('') | string | length > 0) else '' }}
               {{ ('--preview --operation ' ~ (wazuh_reader_operation.stdout | quote) ~ ' --preview-tools-json ' ~ (wazuh_preview_assets | to_json | quote)) if ansible_check_mode else '' }}
               {{ '--recover' if (wazuh_recover | default(false) | bool) else '' }}
             executable: python3
@@ -562,14 +576,43 @@
             - (wazuh_central_transaction.stdout | from_json).directory is defined
           tags: [always]
 
+        # A version-only run (wazuh_upgrade_only_from) must be able to say what the coordinator did: a skipped or
+        # unparseable central call (no engine in a preview, an old coordinator that ignores the argument) never
+        # falls through to the ordinary tasks.
+        - name: "Gate: a version-only run needs a coordinator outcome it can name"
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_central_transaction is skipped)
+              - (wazuh_central_transaction.stdout | from_json).version_only | default(false) | bool
+              - (wazuh_central_transaction.stdout | from_json).outcome | default('') in (['planned-upgrade', 'already-target'] if ansible_check_mode else ['upgraded', 'already-target'])
+              - (wazuh_central_transaction.stdout | from_json).source | default('') | string is match('^4[.]14[.](0|[1-9][0-9]*)\Z')
+              - (wazuh_central_transaction.stdout | from_json).version | default('') | string is match('^4[.]14[.](0|[1-9][0-9]*)\Z')
+            quiet: true
+            fail_msg: "The coordinator did not report a version-only outcome; the run is refused instead of running the ordinary tasks"
+          when: wazuh_upgrade_only_from | default('') | string | length > 0
+          tags: [always]
+
+        # The one line pilot hotfix wazuh-manager-upgrade reads back (versions only, no secret).
+        - name: "Disclose the version-only outcome for the hotfix"
+          ansible.builtin.debug:
+            msg: "PILOT_WAZUH_CENTRAL outcome={{ pilot_wazuh_central_result.outcome }} source={{ pilot_wazuh_central_result.source }} target={{ pilot_wazuh_central_result.version }}"
+          vars:
+            pilot_wazuh_central_result: "{{ wazuh_central_transaction.stdout | from_json }}"
+          when: wazuh_upgrade_only_from | default('') | string | length > 0
+          tags: [always]
+
         - name: "Finish the version-only transaction after verified upgrade or recovery"
           ansible.builtin.set_fact:
             wazuh_finish_host: true
           when:
-            - not ansible_check_mode
+            # A version-only run (the hotfix) ends here in every case the coordinator named, in a preview too, so
+            # the preview never claims the ordinary tasks the real run will not execute.
             - >-
-              ((wazuh_central_transaction.stdout | from_json).changed | bool)
-              or (wazuh_recover | default(false) | bool)
+              ((wazuh_upgrade_only_from | default('') | string | length > 0)
+               and ((wazuh_central_transaction.stdout | from_json).version_only | default(false) | bool))
+              or (not ansible_check_mode
+                  and (((wazuh_central_transaction.stdout | from_json).changed | bool)
+                       or (wazuh_recover | default(false) | bool)))
           tags: [always]
 
         - name: "Apply the selected Wazuh tasks only after policy is recomputed under ownership"

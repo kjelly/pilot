@@ -1624,7 +1624,7 @@ class FakeCentral(w.Central):
         reader.source_users = lambda *args, **kwargs: None
         return reader
 
-    def execute(self, target, upgrade=False, preview=False, recover=False, owner=''):
+    def execute(self, target, upgrade=False, preview=False, recover=False, owner='', upgrade_only_from=''):
         # Existing transaction tests enter through the real common owner API.
         # An explicit recovery call in this fixture represents the operator's
         # stopped-operation acknowledgement; production never infers it.
@@ -1639,7 +1639,7 @@ class FakeCentral(w.Central):
             owner = '1' * 32
             writer.claim(owner, 'central')
         try:
-            return super().execute(target, upgrade, preview, recover, owner)
+            return super().execute(target, upgrade, preview, recover, owner, upgrade_only_from=upgrade_only_from)
         finally:
             if not self.active():
                 writer.release(owner)
@@ -3754,6 +3754,127 @@ class CentralTests(unittest.TestCase):
             self.assertNotIn(call[1], ('compose', 'pull', 'stop', 'rm', 'up', 'restart'), call)
 
 
+MUTATING_DOCKER = ('compose', 'pull', 'stop', 'rm', 'run', 'up', 'restart', 'image')
+
+
+class UpgradeOnlyTests(unittest.TestCase):
+    """`--upgrade-only-from S` (pilot hotfix wazuh-manager-upgrade, PR 498 round 2): the release found UNDER the writer
+    lock decides, so a manager that moved after the operator confirmed it is never given the ordinary apply or
+    another operation. Without the argument nothing changes (T7)."""
+
+    def docker_central(self, release):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        docker = Docker(w, root, release, None)
+        central = w.Central(root=root / 'private', managed_root=docker.managed, runner=docker)
+        return central, docker
+
+    def spy_on_admission(self, central):
+        admitted = []
+        make = central.make_reader
+        def wrapped(*args, **kwargs):
+            reader = make(*args, **kwargs)
+            def admit(state, preview):
+                admitted.append(preview)
+                raise AssertionError('reader admission must not be reached')
+            reader.admit = admit
+            return reader
+        central.make_reader = wrapped
+        return admitted
+
+    def mutating(self, docker):
+        return [call for call in docker.calls
+                if call[0] == 'docker' and call[1] in MUTATING_DOCKER and call[:3] != ['docker', 'image', 'inspect']]
+
+    # T1
+    def test_a_manager_still_on_the_confirmed_source_is_upgraded_and_reports_who_did_it(self):
+        for target in ('4.14.9', '4.14.11'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                central = FakeCentral(Path(temp), migrate=False)
+                result = central.execute(target, upgrade=True, upgrade_only_from='4.14.1')
+                self.assertEqual((result['changed'], result['version'], result['outcome'], result['source'], result['version_only']),
+                                 (True, target, 'upgraded', '4.14.1', True))
+                self.assertEqual(central.compose.read_text().splitlines(),
+                                 ['image: wazuh/' + service.replace('.', '-') + ':' + target for service in w.SERVICES])
+
+    # T2
+    def test_a_manager_already_at_the_target_changes_nothing_and_never_reaches_admission(self):
+        central, docker = self.docker_central('4.14.11')
+        admitted = self.spy_on_admission(central)
+        for preview in (False, True):
+            result = central_execute(central, '4.14.11', upgrade=True, upgrade_only_from='4.14.1', preview=preview)
+            self.assertEqual(result, {'changed': False, 'fresh': False, 'version': '4.14.11', 'directory': str(docker.project),
+                                      'version_only': True, 'outcome': 'already-target', 'source': '4.14.11'}, preview)
+        self.assertEqual(admitted, [])
+        self.assertEqual(self.mutating(docker), [])
+        self.assertFalse(list((central.root).glob('central-*')), 'no backup or journal')
+
+    # T3
+    def test_a_manager_that_moved_to_any_other_release_is_refused_before_admission_and_any_change(self):
+        for running in ('4.14.9', '4.14.6', '4.14.10'):
+            for preview in (False, True):
+                with self.subTest(running=running, preview=preview):
+                    central, docker = self.docker_central(running)
+                    admitted = self.spy_on_admission(central)
+                    with self.assertRaisesRegex(w.Refused, '^manager release changed since it was confirmed$'):
+                        central_execute(central, '4.14.11', upgrade=True, upgrade_only_from='4.14.1', preview=preview)
+                    self.assertEqual(admitted, [])
+                    self.assertEqual(self.mutating(docker), [])
+
+    # T4
+    def test_an_absent_stack_is_refused_not_installed(self):
+        central, docker = self.docker_central('4.14.1')
+        docker.drop = set(w.SERVICES)
+        for preview in (False, True):
+            with self.assertRaisesRegex(w.Refused, 'found no central stack'):
+                central_execute(central, '4.14.11', upgrade=True, upgrade_only_from='4.14.1', preview=preview)
+        self.assertEqual(self.mutating(docker), [])
+        # The same absence without the argument is still the fresh-install signal the ordinary apply relies on.
+        self.assertEqual(central_execute(central, '4.14.11'), {'changed': False, 'fresh': True, 'version': '4.14.11'})
+
+    # T5
+    def test_the_preview_of_a_confirmed_source_names_the_planned_upgrade(self):
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp))
+            result = central.execute('4.14.11', upgrade=True, preview=True, upgrade_only_from='4.14.1')
+            self.assertEqual(result, {'changed': False, 'planned_upgrade': True, 'directory': str(central.project), 'version': '4.14.11',
+                                      'version_only': True, 'outcome': 'planned-upgrade', 'source': '4.14.1'})
+            self.assertEqual(central.calls, [])
+            self.assertFalse(list(central.root.glob('central-*')))
+
+    # T6
+    def test_the_argument_is_refused_without_the_authorization_with_recovery_or_when_malformed_or_unlisted(self):
+        cases = (
+            ('no authorization', dict(upgrade=False, upgrade_only_from='4.14.1'), 'requires the explicit upgrade authorization'),
+            ('with recovery', dict(upgrade=True, recover=True, upgrade_only_from='4.14.1'), 'cannot be combined with recovery'),
+            ('malformed', dict(upgrade=True, upgrade_only_from='4.14'), 'unsupported Wazuh release'),
+            ('not stable', dict(upgrade=True, upgrade_only_from='4.14.1-1'), 'unsupported Wazuh release'),
+            ('unlisted pair', dict(upgrade=True, upgrade_only_from='4.14.6'), 'not a listed central transition source'),
+            ('the target itself', dict(upgrade=True, upgrade_only_from='4.14.11'), 'not a listed central transition source'),
+        )
+        for name, kwargs, reason in cases:
+            with self.subTest(name):
+                central, docker = self.docker_central('4.14.1')
+                with self.assertRaisesRegex(w.Refused, reason):
+                    central_execute(central, '4.14.11', **kwargs)
+                self.assertEqual(self.mutating(docker), [])
+                self.assertEqual([call for call in docker.calls if call[0] == 'docker'], [], 'refused before it looked at the stack')
+
+    # T7
+    def test_without_the_argument_the_results_are_exactly_what_they_were(self):
+        central, docker = self.docker_central('4.14.11')
+        self.assertEqual(central_execute(central, '4.14.11', upgrade=True),
+                         {'changed': False, 'fresh': False, 'version': '4.14.11', 'directory': str(docker.project)})
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp), migrate=False)
+            result = central.execute('4.14.11', upgrade=True)
+            self.assertEqual(set(result), {'changed', 'version', 'directory', 'backup'})
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp))
+            self.assertEqual(set(central.execute('4.14.11', upgrade=True, preview=True)), {'changed', 'planned_upgrade', 'directory', 'version'})
+
+
 class CommandLineTests(unittest.TestCase):
     """The real entry point: arguments, exit status and the typed JSON a playbook consumes."""
 
@@ -3828,6 +3949,28 @@ class CommandLineTests(unittest.TestCase):
                     setattr(docker, knob, None)
                 self.assertEqual(run('central-verify'), (0, {'pass': True, 'version': '4.14.1'}))
                 self.assertEqual(run('central')[0], 0, 'the default release is the shipped 4.14.1')
+
+    def test_the_central_action_wires_the_argument_and_refuses_it_on_any_other_action(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            docker = Docker(w, Path(temporary), '4.14.11')
+            root = Path(temporary) / 'p'
+            with mock.patch.object(w.Central, '__init__', lambda self, **kwargs: w.Transaction.__init__(self, 'central', runner=docker, root=root) or setattr(self, 'managed_root', docker.managed)):
+                def run(*action):
+                    w.HostWriter(root).claim(CENTRAL_OWNER, 'central')
+                    try:
+                        return self.invoke(*action, '--owner', CENTRAL_OWNER, commands=docker)
+                    finally:
+                        w.HostWriter(root).release(CENTRAL_OWNER)
+                status, value = run('central', '--version', '4.14.11', '--upgrade', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['outcome'], value['version_only'], value['changed']), (0, 'already-target', True, False))
+                status, value = run('central', '--version', '4.14.11', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['error'], value['error_kind']), (1, 'upgrade-only requires the explicit upgrade authorization', 'refused'))
+                status, value = run('manager-version', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['error']), (1, '--upgrade-only-from is only valid for the central action'))
+                docker.release = '4.14.9'
+                docker.tags.update({service: '4.14.9' for service in w.SERVICES})
+                status, value = run('central', '--version', '4.14.11', '--upgrade', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['error']), (1, 'manager release changed since it was confirmed'))
 
     def test_the_cli_refuses_to_run_unprivileged_and_unknown_actions(self):
         with mock.patch.object(sys, 'argv', ['x', 'agent-check']), mock.patch.object(w, 'is_root', return_value=False):

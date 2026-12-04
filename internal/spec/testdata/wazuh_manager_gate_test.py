@@ -22,15 +22,23 @@ REPO = Path(__file__).resolve().parents[3]
 TRANSITION_REFUSAL = 'only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported'
 SOURCE = REPO / 'playbooks/apply'
 BACKEND = REPO / 'internal/spec/testdata/wazuh_manager_gate_backend.py'
+UPGRADE_ONLY_GATE = 'Gate: a version-only source is an exact release and comes with the upgrade authorization and no recovery'
+OUTCOME_GATE = 'Gate: a version-only run needs a coordinator outcome it can name'
+OUTCOME_MARKER = 'Disclose the version-only outcome for the hotfix'
+FINISH = 'Finish the version-only transaction after verified upgrade or recovery'
 NAMES = ('Gate: common and legacy Wazuh release inputs agree',
+         UPGRADE_ONLY_GATE,
          'Resolve inventory-overridable defaults without shadowing group_vars/host_vars',
          'Gate: the effective Wazuh release is an exact stable 4.14.x',
          'Pre-flight: docker engine is up (spec docs/verification/docker.md)',
-         'Inspect compatibility or execute the explicitly authorized central upgrade',
+         # Production order: the selected-installation facts are settled before the central call reads them
+         # (`--upgrade` is passed only for a run that selected the container installation tasks).
          "Reset this play's selected manager replacement plan",
          "Mark this run's selected Wazuh manager installation plan",
+         'Inspect compatibility or execute the explicitly authorized central upgrade',
          'Record whether the central runtime probe was legitimately deferred',
-         'Gate: a fresh central stack requires selected container installation tasks')
+         'Gate: a fresh central stack requires selected container installation tasks',
+         OUTCOME_GATE, OUTCOME_MARKER, FINISH)
 
 
 def walk(items):
@@ -72,8 +80,11 @@ class ManagerGateTests(unittest.TestCase):
                     del task['ansible.builtin.command']
                     task['ansible.builtin.command'] = {'argv': ['python3', str(BACKEND), str(settings), 'docker-info']}
                 tasks.append(task)
+            # The ordinary tasks of the real play sit in a block `when: not wazuh_finish_host`; the sentinel stands for it.
             tasks.append({'name': 'a stack mutation would be reached here', 'ansible.builtin.command': {'argv': ['python3', str(BACKEND), str(settings), 'mutation']},
-                          'changed_when': False, 'tags': ['always']})
+                          'changed_when': False, 'when': 'not wazuh_finish_host', 'tags': ['always']})
+            tasks.append({'name': 'record whether the host was finished', 'check_mode': False, 'tags': ['always'], 'ansible.builtin.copy': {
+                'dest': str(root / 'finish.json'), 'mode': '0600', 'content': "{{ wazuh_finish_host | bool | to_json }}"}})
             tasks.append({'name': 'record the effective facts', 'check_mode': False, 'tags': ['always'], 'ansible.builtin.copy': {
                 'dest': str(root / 'facts.json'), 'mode': '0600',
                 'content': "{{ {'docker_version': wazuh_docker_version, 'planned': pilot_wazuh_manager_install_planned, 'preview_fresh': pilot_wazuh_manager_preview_fresh} | to_json }}"}})
@@ -83,7 +94,9 @@ class ManagerGateTests(unittest.TestCase):
                       'wazuh_writer_owner': 'd' * 32, 'wazuh_reader_checker_hash': '',
                       'wazuh_reader_request': {'selected': False, 'enabled': False, 'host': '', 'address': '', 'transport': 'tcp',
                                                'port': '514', 'peer': '', 'tls': {}, 'tools': {}},
-                      'wazuh_reader_operation': {'stdout': 'e' * 32}, 'wazuh_preview_assets': {}}
+                      'wazuh_reader_operation': {'stdout': 'e' * 32}, 'wazuh_preview_assets': {},
+                      # The play resets it in its pre_tasks ("Reset this play's writer ownership and completion state").
+                      'wazuh_finish_host': False}
             values.update(inputs or {})
             playbook = root / 'play.yml'
             playbook.write_text(yaml.safe_dump([{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
@@ -97,6 +110,7 @@ class ManagerGateTests(unittest.TestCase):
                                  capture_output=True, text=True, timeout=180)
             log = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
             facts = json.loads((root / 'facts.json').read_text()) if (root / 'facts.json').exists() else None
+            self.finished = json.loads((root / 'finish.json').read_text()) if (root / 'finish.json').exists() else None
             return run, [e['action'] for e in log], [e['argv'] for e in log if e['action'] == 'docker'], facts
 
     def test_a_fresh_host_passes_and_pins_the_requested_release(self):
@@ -258,6 +272,140 @@ class ManagerGateTests(unittest.TestCase):
             run, actions, docker, facts = self.run_gate('absent', flags=('--tags', tag))
             self.assertEqual(run.returncode, 0, (tag, run.stdout))
             self.assertEqual(facts['planned'], True)
+
+    # --- wazuh_upgrade_only_from (PR 498 round 2): the hotfix's version-only input -------------------------------
+    HOTFIX = {'wazuh_upgrade': 'true', 'wazuh_ack_rsyslog_downtime_and_replay': 'true', 'wazuh_docker_version': '4.14.11'}
+    MARKER = re.compile(r'PILOT_WAZUH_CENTRAL outcome=([a-z-]+) source=([0-9.]+) target=([0-9.]+)')
+
+    def test_G1_a_manager_already_at_the_target_ends_the_host_before_every_ordinary_task(self):
+        # The race: the hotfix confirmed 4.14.1, somebody else moved the manager to 4.14.11 meanwhile.
+        for flags in ((), ('--check',)):
+            with self.subTest(flags=flags):
+                inputs = dict(self.HOTFIX, wazuh_upgrade_only_from='4.14.1')
+                run, actions, docker, facts = self.run_gate('present', '4.14.11', inputs=inputs, flags=flags, agents={'001': '4.14.1'})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn('mutation', actions, 'the ordinary tasks must not run for a version-only run')
+                self.assertTrue(self.finished)
+                self.assertEqual(self.MARKER.findall(run.stdout), [('already-target', '4.14.11', '4.14.11')])
+                self.assertFalse([a for a in docker if a[1] in ('compose', 'pull', 'stop', 'rm', 'up')], docker)
+
+    def test_G3_the_same_hotfix_input_without_the_version_only_source_still_runs_the_ordinary_tasks(self):
+        # The contract of an ordinary deploy (and the defect this round fixes for the hotfix): at the target, the
+        # authorization alone does not end the host, it converges the ordinary tasks.
+        for flags in ((), ('--check',)):
+            with self.subTest(flags=flags):
+                run, actions, docker, facts = self.run_gate('present', '4.14.11', inputs=dict(self.HOTFIX), flags=flags, agents={'001': '4.14.1'})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                if not flags:  # the stand-in command is skipped by --check; the finish fact below is not
+                    self.assertIn('mutation', actions)
+                self.assertIs(self.finished, False)
+                self.assertEqual(self.MARKER.findall(run.stdout), [])
+
+    def test_G4_a_malformed_or_incomplete_version_only_input_is_refused_before_any_docker_command(self):
+        cases = (('malformed', dict(wazuh_upgrade_only_from='4.14')),
+                 ('not stable', dict(wazuh_upgrade_only_from='4.14.1-1')),
+                 ('leading zero', dict(wazuh_upgrade_only_from='4.14.01')),
+                 ('another series', dict(wazuh_upgrade_only_from='5.0.0')),
+                 ('without the authorization', dict(wazuh_upgrade_only_from='4.14.1', wazuh_upgrade='false')),
+                 ('with recovery', dict(wazuh_upgrade_only_from='4.14.1', wazuh_recover='true')))
+        for name, overrides in cases:
+            with self.subTest(name):
+                inputs = dict(self.HOTFIX, **overrides)
+                run, actions, docker, facts = self.run_gate('present', '4.14.1', inputs=inputs)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('wazuh_upgrade_only_from must be empty or one exact 4.14.x release', run.stdout)
+                self.assertNotIn('docker-info', actions)
+                self.assertEqual(docker, [])
+                self.assertNotIn('mutation', actions)
+
+    def test_G5_a_manager_that_moved_to_another_release_is_refused_with_no_ordinary_task_and_no_change(self):
+        for release, agents in (('4.14.9', {'001': '4.14.1'}), ('4.14.6', None)):
+            for flags in ((), ('--check',)):
+                with self.subTest(release=release, flags=flags):
+                    inputs = dict(self.HOTFIX, wazuh_upgrade_only_from='4.14.1')
+                    run, actions, docker, facts = self.run_gate('present', release, inputs=inputs, flags=flags, agents=agents)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn('manager release changed since it was confirmed', run.stdout)
+                    self.assertNotIn('mutation', actions)
+                    self.assertEqual(self.MARKER.findall(run.stdout), [])
+                    self.assertFalse([a for a in docker if a[1] in ('compose', 'pull', 'stop', 'rm', 'up')], docker)
+
+    def test_G6_an_absent_stack_is_refused_not_installed_and_a_deferred_preview_never_falls_through(self):
+        inputs = dict(self.HOTFIX, wazuh_upgrade_only_from='4.14.1')
+        run, actions, docker, facts = self.run_gate('absent', inputs=inputs)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('found no central stack', run.stdout)
+        self.assertNotIn('mutation', actions)
+        # No engine in a --check: the central call is skipped; an ordinary preview defers to a fresh install, a
+        # version-only one has no outcome to name and is refused instead of previewing the ordinary tasks.
+        run, actions, docker, facts = self.run_gate('absent', docker_up=False, inputs=inputs, flags=('--check',))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('did not report a version-only outcome', run.stdout)
+        self.assertNotIn('mutation', actions)
+
+    def run_outcome(self, central_stdout, check, only_from='4.14.1'):
+        """The production outcome gate, marker and finish tasks over a stand-in for the central call's result
+        (a real coordinator upgrade is outside the modeled Docker): what the play does with each outcome."""
+        play = yaml.safe_load((SOURCE / 'wazuh-manager-apply.yml').read_text())[0]
+        with tempfile.TemporaryDirectory(prefix='wazuh-manager-outcome-') as temporary:
+            root = Path(temporary)
+            tasks = [{'name': 'stand in for the central call', 'ansible.builtin.command': {'argv': ['printf', '%s', central_stdout]},
+                      'register': 'wazuh_central_transaction', 'changed_when': False, 'check_mode': False}]
+            tasks += [picked(play, name) for name in (OUTCOME_GATE, OUTCOME_MARKER, FINISH)]
+            tasks.append({'name': 'the ordinary tasks', 'ansible.builtin.debug': {'msg': 'ORDINARY-TASKS-RAN'}, 'when': 'not wazuh_finish_host'})
+            variables = {'wazuh_finish_host': False, 'wazuh_recover': False}
+            if only_from is not None:
+                variables['wazuh_upgrade_only_from'] = only_from
+            playbook = root / 'play.yml'
+            playbook.write_text(yaml.safe_dump([{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False, 'vars': variables, 'tasks': tasks}], sort_keys=False))
+            env = dict(os.environ, ANSIBLE_LOCAL_TEMP=str(root / 'local'), ANSIBLE_REMOTE_TEMP=str(root / 'remote'), ANSIBLE_NOCOLOR='1')
+            run = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(playbook), *(['--check'] if check else [])],
+                                 cwd=root, env=env, capture_output=True, text=True, timeout=120)
+            return run, 'ORDINARY-TASKS-RAN' in run.stdout, self.MARKER.findall(run.stdout)
+
+    def test_G7_the_play_ends_the_host_and_names_each_outcome_the_coordinator_can_report(self):
+        upgraded = json.dumps({'changed': True, 'version': '4.14.11', 'directory': '/d', 'backup': '/b', 'version_only': True, 'outcome': 'upgraded', 'source': '4.14.1'})
+        planned = json.dumps({'changed': False, 'planned_upgrade': True, 'directory': '/d', 'version': '4.14.11', 'version_only': True, 'outcome': 'planned-upgrade', 'source': '4.14.1'})
+        already = json.dumps({'changed': False, 'fresh': False, 'version': '4.14.11', 'directory': '/d', 'version_only': True, 'outcome': 'already-target', 'source': '4.14.11'})
+        accepted = ((upgraded, False, ('upgraded', '4.14.1', '4.14.11')), (planned, True, ('planned-upgrade', '4.14.1', '4.14.11')),
+                    (already, False, ('already-target', '4.14.11', '4.14.11')), (already, True, ('already-target', '4.14.11', '4.14.11')))
+        for stdout, check, marker in accepted:
+            with self.subTest(outcome=marker[0], check=check):
+                run, ordinary, markers = self.run_outcome(stdout, check)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertFalse(ordinary, 'a finished version-only host never runs the ordinary tasks')
+                self.assertEqual(markers, [marker])
+
+    def test_G8_a_version_only_run_never_falls_through_when_the_outcome_is_missing_wrong_or_not_this_mode(self):
+        base = {'changed': False, 'fresh': False, 'version': '4.14.11', 'directory': '/d'}
+        refused = (
+            ('an old coordinator that ignores the argument', json.dumps(base), False),
+            ('a real run reporting a plan', json.dumps(dict(base, version_only=True, outcome='planned-upgrade', source='4.14.1')), False),
+            ('a preview reporting an upgrade', json.dumps(dict(base, version_only=True, outcome='upgraded', source='4.14.1')), True),
+            ('an unknown outcome', json.dumps(dict(base, version_only=True, outcome='converged', source='4.14.1')), False),
+            ('a hostile source', json.dumps(dict(base, version_only=True, outcome='already-target', source='4.14.1\nEXTRA')), False),
+            ('a missing source', json.dumps(dict(base, version_only=True, outcome='already-target')), False),
+            ('a valid outcome that is not flagged version_only', json.dumps(dict(base, outcome='already-target', source='4.14.11')), False),
+            ('a version_only flag that is false', json.dumps(dict(base, version_only=False, outcome='already-target', source='4.14.11')), False),
+            ('a fresh install', json.dumps({'changed': False, 'fresh': True, 'version': '4.14.11'}), False),
+        )
+        for name, stdout, check in refused:
+            with self.subTest(name):
+                run, ordinary, markers = self.run_outcome(stdout, check)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn('did not report a version-only outcome', run.stdout)
+                self.assertFalse(ordinary)
+                self.assertEqual(markers, [])
+
+    def test_G9_without_the_version_only_source_the_finish_condition_is_the_unchanged_ordinary_one(self):
+        changed = json.dumps({'changed': True, 'version': '4.14.9', 'directory': '/d', 'backup': '/b'})
+        unchanged = json.dumps({'changed': False, 'fresh': False, 'version': '4.14.1', 'directory': '/d'})
+        for stdout, check, ends in ((changed, False, True), (changed, True, False), (unchanged, False, False), (unchanged, True, False)):
+            with self.subTest(changed=json.loads(stdout)['changed'], check=check):
+                run, ordinary, markers = self.run_outcome(stdout, check, only_from=None)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(ordinary, not ends)
+                self.assertEqual(markers, [], 'no marker without the version-only source')
 
 
 class TopologyReceiverTests(unittest.TestCase):
