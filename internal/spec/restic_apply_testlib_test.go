@@ -30,6 +30,17 @@ import (
 // enabled/active are flag files in FAKE_SYSTEMCTL_DIR and every call is
 // appended to calls.log. FAKE_SYSTEMCTL_FAIL="action:unit,..." makes that call
 // fail; FAKE_SYSTEMCTL_SHOW_FAIL makes `show` fail.
+//
+// Opt-in extensions (the decommission tests; every one is inert unless set, so
+// the apply tests behave as before):
+//   - <unit>.runtime in FAKE_SYSTEMCTL_DIR holds "<ActiveState> <SubState>" and
+//     models a unit that is running in memory independently of its unit file:
+//     `show` reports those states (LoadState=not-found when the unit file is
+//     gone) and a successful `stop` removes the file.
+//   - FAKE_SYSTEMCTL_STRICT_STOP=1: `stop` of a unit that is not loaded (no unit
+//     file and no runtime state) fails like systemd does.
+//   - FAKE_SYSTEMCTL_STOP_NOOP=<unit,...>: `stop` of that unit exits 0 but
+//     changes nothing (a stop that did not actually stop it).
 const fakeSystemctlShim = `#!/usr/bin/env python3
 import os, pathlib, sys
 
@@ -74,6 +85,7 @@ if cmd == "show":
         sys.stderr.write("systemctl show is broken in this test\n")
         sys.exit(1)
     active, enabled = flag("active"), flag("enabled")
+    runtime = state / (unit + ".runtime")
     if exists:
         full = {
             "Id": unit, "LoadState": "loaded",
@@ -85,6 +97,8 @@ if cmd == "show":
     else:
         full = {"Id": unit, "LoadState": "not-found", "ActiveState": "inactive",
                 "SubState": "dead", "UnitFileState": ""}
+    if runtime.exists():
+        full["ActiveState"], full["SubState"] = runtime.read_text().split()[:2]
     for key in (props or list(full)):
         print("%s=%s" % (key, full.get(key, "")))
     sys.exit(0)
@@ -106,8 +120,21 @@ if cmd in ("enable", "start", "restart"):
         sys.exit(1)
     setflag("enabled" if cmd == "enable" else "active", True)
     sys.exit(0)
-if cmd in ("disable", "stop"):
-    setflag("enabled" if cmd == "disable" else "active", False)
+if cmd == "stop":
+    runtime = state / (unit + ".runtime")
+    if unit in os.environ.get("FAKE_SYSTEMCTL_STOP_NOOP", "").split(","):
+        sys.exit(0)
+    if os.environ.get("FAKE_SYSTEMCTL_STRICT_STOP") and not exists and not runtime.exists():
+        # PLACEHOLDER rc/stderr for stopping a unit that is not loaded: replace
+        # with the capture from a real vm-target (systemctl stop on an unloaded unit).
+        sys.stderr.write("Failed to stop %s: Unit %s not loaded. (placeholder text)\n" % (unit, unit))
+        sys.exit(5)
+    if runtime.exists():
+        runtime.unlink()
+    setflag("active", False)
+    sys.exit(0)
+if cmd == "disable":
+    setflag("enabled", False)
     sys.exit(0)
 if cmd == "list-unit-files":
     if exists:
@@ -296,7 +323,12 @@ func resticBackupVars() map[string]any {
 }
 
 type resticRunOpts struct {
-	Playbook string                    // restic-backup-apply.yml | restic-maintenance-apply.yml
+	Playbook string // restic-backup-apply.yml | restic-maintenance-apply.yml
+	// PlaybookDir is the directory under playbooks/ the playbook is loaded from
+	// (default "apply"); the decommission tests use "decommission".
+	PlaybookDir string
+	// Tags is passed to ansible-playbook as --tags.
+	Tags     []string
 	Host     string                    // inventory name of the host under test (default "localhost")
 	Groups   map[string][]string       // inventory groups; the host under test is NOT added implicitly
 	HostVars map[string]map[string]any // per inventory host (other hosts need no connection: they are not run)
@@ -387,7 +419,12 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 	if host == "" {
 		host = "localhost"
 	}
-	play := loadFirstPlay(h.t, o.Playbook)
+	var play map[string]any
+	if o.PlaybookDir == "" || o.PlaybookDir == "apply" {
+		play = loadFirstPlay(h.t, o.Playbook)
+	} else {
+		play = loadFirstPlayIn(h.t, o.PlaybookDir, o.Playbook)
+	}
 	play["hosts"] = host
 	play["become"] = false
 	// Only restic-backup has top-level steps that install packages, edit
@@ -489,6 +526,9 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 	if o.Check {
 		args = append(args, "--check")
 	}
+	if len(o.Tags) > 0 {
+		args = append(args, "--tags", strings.Join(o.Tags, ","))
+	}
 	cmd := exec.Command("ansible-playbook", args...)
 	path := h.bin + string(os.PathListSeparator) + os.Getenv("PATH")
 	if o.FakeRestic {
@@ -544,6 +584,38 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 		}
 	}
 	return res
+}
+
+// loadFirstPlayIn is loadFirstPlay for a playbook outside playbooks/apply.
+func loadFirstPlayIn(t *testing.T, dir, playbook string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("../../playbooks", dir, playbook))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plays []map[string]any
+	if err := yaml.Unmarshal(raw, &plays); err != nil {
+		t.Fatal(err)
+	}
+	return plays[0]
+}
+
+// seedRuntime makes the fake systemctl report a unit as running in memory
+// ("<ActiveState> <SubState>") independently of its unit file.
+func (h *resticHarness) seedRuntime(unit, activeState, subState string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.state, unit+".runtime"), []byte(activeState+" "+subState+"\n"), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// runtimeState returns the unit's runtime state file content ("" when absent).
+func (h *resticHarness) runtimeState(unit string) string {
+	b, err := os.ReadFile(filepath.Join(h.state, unit+".runtime"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // runs lists the run directories so far (used to number them).

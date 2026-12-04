@@ -7,6 +7,25 @@
 # stops and removes what restic-maintenance installed. It never runs `restic
 # forget` or `restic prune`, and it never touches the repository.
 #
+# "Decommissioned" means the files are gone AND nothing is still running. The
+# maintenance service is a oneshot that can run for a long time (it runs the
+# prune); removing its unit file does not stop a run that has already started,
+# so a success judged by file existence alone would report a host as retired
+# while its prune is still going (issue #473 review). Therefore:
+#   - the timer is stopped and disabled first, so nothing new starts;
+#   - a service that is activating/active/deactivating is stopped with
+#     `systemctl stop` (control-group kill: SIGTERM, then SIGKILL after the
+#     unit's TimeoutStopSec); a stop that fails fails the run;
+#   - the files are removed only after `systemctl show` confirms that both units
+#     are inactive or failed, so a failure leaves them in place and a resume
+#     retries;
+#   - the inspect marker is true only when the files are absent AND both units
+#     are inactive/failed. If `systemctl show` cannot answer, inspect fails
+#     (non-zero exit) instead of printing a marker, so it is never reported as
+#     done on a guess.
+# A prune that has to be SIGKILLed can leave a stale exclusive lock on the
+# repository; see docs/runbooks/restic-backup.md §5.1.
+#
 # If the retiring host was the repository's only maintainer, nothing prunes the
 # repository after this: assign another restic-backup member to the
 # restic-maintainer group (restic-backup then stops warning).
@@ -36,6 +55,26 @@
     restic_maintenance_script_path: /usr/local/bin/pilot-restic-maintenance.sh
     restic_maintenance_service_unit_path: /etc/systemd/system/restic-maintenance.service
     restic_maintenance_timer_unit_path: /etc/systemd/system/restic-maintenance.timer
+
+    restic_maintenance_decom_timer_unit: restic-maintenance.timer
+    restic_maintenance_decom_service_unit: restic-maintenance.service
+    restic_maintenance_decom_units:
+      - "{{ restic_maintenance_decom_timer_unit }}"
+      - "{{ restic_maintenance_decom_service_unit }}"
+    # ActiveState values that mean "nothing of this unit is running".
+    restic_maintenance_decom_quiescent_states: [inactive, failed]
+    # unit -> ActiveState, read lazily from the latest `systemctl show` result
+    # (restic_maintenance_decom_show). Only meaningful after the answer gate
+    # has confirmed exactly one ActiveState line per unit.
+    restic_maintenance_decom_active: >-
+      {{ dict(restic_maintenance_decom_show.results | map(attribute='item')
+      | zip(restic_maintenance_decom_show.results | map(attribute='stdout_lines')
+      | map('select', 'match', '^ActiveState=') | map('first')
+      | map('regex_replace', '^ActiveState=', ''))) }}
+    restic_maintenance_decom_timer_file_present: >-
+      {{ restic_maintenance_decom_stat.results
+      | selectattr('item', 'equalto', restic_maintenance_timer_unit_path)
+      | map(attribute='stat.exists') | first }}
 
   pre_tasks:
     - name: "Restic-maintenance decommission — gather fresh facts"
@@ -82,24 +121,151 @@
       register: restic_maintenance_decom_stat
       tags: [inspect]
 
+    # Read-only: is anything still running? `systemctl show` answers rc=0 with
+    # LoadState=not-found/ActiveState=inactive for a unit that never existed, so
+    # a non-zero rc or a missing/duplicated ActiveState line means the answer
+    # cannot be trusted and the run fails (inspect exits non-zero) instead of
+    # guessing.
+    - name: "Restic-maintenance decommission — query timer and service state (read-only)"
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - --property=LoadState
+          - --property=ActiveState
+          - --property=SubState
+          - "{{ item }}"
+      loop: "{{ restic_maintenance_decom_units }}"
+      register: restic_maintenance_decom_show
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [inspect]
+
+    - name: "Gate: systemctl show must answer for the timer and the service"
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - (item.stdout_lines | default([]) | select('match', '^ActiveState=.+') | list | length) == 1
+          - (item.stdout_lines | default([]) | select('match', '^ActiveState=') | list | length) == 1
+        fail_msg: >-
+          systemctl show for {{ item.item }} did not give a usable answer
+          (rc={{ item.rc | default('?') }}, stderr: {{ item.stderr | default(item.msg | default('')) }}) —
+          refusing to judge whether it is still running.
+      loop: "{{ restic_maintenance_decom_show.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [inspect]
+
     - name: "Restic-maintenance decommission — print decommission state for external tooling"
       ansible.builtin.debug:
         msg: >-
           PILOT_COMPONENT_DECOMMISSIONED={{
-          (restic_maintenance_decom_stat.results | selectattr('stat.exists') | list | length == 0) | ternary('true', 'false') }}
+          ((restic_maintenance_decom_stat.results | selectattr('stat.exists') | list | length == 0)
+          and (restic_maintenance_decom_active.values() | reject('in', restic_maintenance_decom_quiescent_states) | list | length == 0))
+          | ternary('true', 'false') }}
       tags: [inspect]
 
   tasks:
     - name: "Restic-maintenance decommission — local removal, with diagnostics on failure"
       block:
-        - name: "Restic-maintenance decommission — stop and disable the timer"
+        # Nothing is removed until both units are confirmed stopped, so a failure
+        # in this section leaves the files in place and the marker false.
+        - name: "Restic-maintenance decommission — stop and disable the timer (unit file present)"
           ansible.builtin.systemd:
-            name: restic-maintenance.timer
+            name: "{{ restic_maintenance_decom_timer_unit }}"
             state: stopped
             enabled: false
-          when: not ansible_check_mode
-          register: restic_maintenance_decom_stop
+          when:
+            - not ansible_check_mode
+            - restic_maintenance_decom_timer_file_present | bool
+
+        # The unit file is already gone but the timer is still loaded and active:
+        # the systemd module cannot act on it, `systemctl stop` can. Never called
+        # for a unit that is not active (real systemd errors for an unloaded unit).
+        - name: "Restic-maintenance decommission — stop a timer whose unit file is already gone"
+          ansible.builtin.command:
+            argv: [systemctl, stop, "{{ restic_maintenance_decom_timer_unit }}"]
+          when:
+            - not ansible_check_mode
+            - not (restic_maintenance_decom_timer_file_present | bool)
+            - restic_maintenance_decom_active[restic_maintenance_decom_timer_unit] not in restic_maintenance_decom_quiescent_states
+          changed_when: true
+
+        - name: "Restic-maintenance decommission — re-query timer and service state"
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=LoadState
+              - --property=ActiveState
+              - --property=SubState
+              - "{{ item }}"
+          loop: "{{ restic_maintenance_decom_units }}"
+          register: restic_maintenance_decom_show
+          changed_when: false
           failed_when: false
+          when: not ansible_check_mode
+
+        - name: "Gate: systemctl show must answer before the service is judged"
+          ansible.builtin.assert:
+            that:
+              - item.rc == 0
+              - (item.stdout_lines | default([]) | select('match', '^ActiveState=.+') | list | length) == 1
+              - (item.stdout_lines | default([]) | select('match', '^ActiveState=') | list | length) == 1
+            fail_msg: >-
+              systemctl show for {{ item.item }} did not give a usable answer
+              (rc={{ item.rc | default('?') }}, stderr: {{ item.stderr | default(item.msg | default('')) }}) —
+              refusing to remove the files while it may still be running.
+          loop: "{{ restic_maintenance_decom_show.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: not ansible_check_mode
+
+        # A oneshot that is already running keeps running after its unit file is
+        # removed. Stop it (never swallowed: a failed stop fails the run), but only
+        # when it is not already inactive/failed.
+        - name: "Restic-maintenance decommission — stop the maintenance service if it is running"
+          ansible.builtin.command:
+            argv: [systemctl, stop, "{{ restic_maintenance_decom_service_unit }}"]
+          when:
+            - not ansible_check_mode
+            - restic_maintenance_decom_active[restic_maintenance_decom_service_unit] not in restic_maintenance_decom_quiescent_states
+          changed_when: true
+
+        - name: "Restic-maintenance decommission — confirm the state after the stop"
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=LoadState
+              - --property=ActiveState
+              - --property=SubState
+              - "{{ item }}"
+          loop: "{{ restic_maintenance_decom_units }}"
+          register: restic_maintenance_decom_show
+          changed_when: false
+          failed_when: false
+          when: not ansible_check_mode
+
+        - name: "Gate: the timer and the service must be inactive or failed before removal"
+          ansible.builtin.assert:
+            that:
+              - item.rc == 0
+              - (item.stdout_lines | default([]) | select('match', '^ActiveState=.+') | list | length) == 1
+              - (item.stdout_lines | default([]) | select('match', '^ActiveState=') | list | length) == 1
+              - >-
+                (item.stdout_lines | default([]) | select('match', '^ActiveState=') | list | first).split('=', 1)[1]
+                in restic_maintenance_decom_quiescent_states
+            fail_msg: >-
+              {{ item.item }} is not stopped
+              (rc={{ item.rc | default('?') }},
+              {{ item.stdout_lines | default([]) | select('match', '^(Active|Sub)State=') | join(' ') }}) —
+              refusing to remove the files and report this host as retired while it is still running.
+          loop: "{{ restic_maintenance_decom_show.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: not ansible_check_mode
 
         - name: "Restic-maintenance decommission — remove the timer, service unit and script"
           ansible.builtin.file:
@@ -139,17 +305,41 @@
           when: not ansible_check_mode
 
       rescue:
-        - name: "Restic-maintenance decommission — rescue: dump the timer status"
-          ansible.builtin.command: systemctl status restic-maintenance.timer --no-pager
+        - name: "Restic-maintenance decommission — rescue: dump the unit status"
+          ansible.builtin.command: systemctl status restic-maintenance.timer restic-maintenance.service --no-pager
           register: restic_maintenance_decom_rescue_status
           changed_when: false
           failed_when: false
 
+        - name: "Restic-maintenance decommission — rescue: is the service stopped?"
+          ansible.builtin.command:
+            argv: [systemctl, show, --property=ActiveState, "{{ restic_maintenance_decom_service_unit }}"]
+          register: restic_maintenance_decom_rescue_service
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
         - name: "Restic-maintenance decommission — rescue: surface diagnostics and fail"
+          vars:
+            restic_maintenance_decom_rescue_lines: >-
+              {{ restic_maintenance_decom_rescue_service.stdout_lines | default([])
+              | select('match', '^ActiveState=.+') | list }}
+            restic_maintenance_decom_rescue_state: >-
+              {{ (restic_maintenance_decom_rescue_lines | first).split('=', 1)[1]
+              if (restic_maintenance_decom_rescue_service.rc | default(1)) == 0 and restic_maintenance_decom_rescue_lines | length == 1
+              else 'unknown' }}
           ansible.builtin.fail:
             msg: |
-              restic-maintenance local decommission FAILED. Diagnostics:
-              --- systemctl status restic-maintenance.timer ---
+              restic-maintenance local decommission FAILED: {{ ansible_failed_task.name | default('(unknown task)') }}:
+              {{ ansible_failed_result.msg | default('') }}
+              {{ ansible_failed_result.stderr | default('') }}
+              Service state after the failure: {{
+                'stopped (ActiveState=' ~ restic_maintenance_decom_rescue_state ~ ')'
+                if restic_maintenance_decom_rescue_state in restic_maintenance_decom_quiescent_states
+                else 'NOT confirmed stopped (ActiveState=' ~ restic_maintenance_decom_rescue_state ~ ')' }}
+              The unit files and the maintenance script are still in place unless
+              the failing task was the final removal check.
+              --- systemctl status restic-maintenance.timer restic-maintenance.service ---
               {{ restic_maintenance_decom_rescue_status.stdout | default('(unavailable)') }}
               {{ restic_maintenance_decom_rescue_status.stderr | default('') }}
               This component has no central/external state — resume via

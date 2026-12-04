@@ -311,6 +311,14 @@ restic 的快照是累加的，不是覆寫的，這也是選它而非單純 `ta
    不同時，maintainer 的 `forget --host` 比對不到那些舊快照，也就不會修剪它們（遷移方式待實測，
    見 `docs/verification/restic-maintenance.md` §5）。
 
+**退役 maintainer（`restic-maintenance` decommission）**：`restic-maintenance.service` 是 oneshot，修剪可能跑很久。
+decommission 會先停 timer，再把正在執行的 service 以 `systemctl stop` 停掉，兩個 unit 的 `ActiveState` 都是
+`inactive` 或 `failed` 之後才移除腳本與 unit 檔；停不掉、或 `systemctl show` 回答不了，整次 decommission 失敗、
+檔案保留，`pilot host decommission resume` 會重試，`inspect` 也不會把仍在執行的主機報成已完成。
+已記錄的限制（**尚未實測**，待在 VM 上擷取後補進 evidence）：systemd 的預設停止流程是先 SIGTERM、`TimeoutStopSec`
+（預設 90 秒）之後 SIGKILL，被 SIGKILL 的 `restic prune` 可能在 repository 留下一把過期的獨占鎖，
+其他 member 的備份會被擋到 restic 判定這把鎖過期為止；這是文件化的限制，不是已證實的行為，也沒有程式去清它。
+
 **範圍之外**：systemd `EnvironmentFile=` 的同類問題（agent-controller、detection-engine）追蹤在 #390，
 S3 秘密寫進手寫 JSON／YAML（SeaweedFS `s3.json`、Thanos／Prometheus `objstore.yml`）追蹤在 #391。#399 的另一半
 `host-monitoring`（rescue 無條件停用 node_exporter）在同一個 PR 處理，見 `docs/runbooks/host-monitoring.md` §4b。
