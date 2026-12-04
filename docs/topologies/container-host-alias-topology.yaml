@@ -25,4 +25,8 @@ nodes:
       - prometheus
       - thanos-query
       - dashboard
+      # log-server's receiver stores only what arrives over TCP; the same node is
+      # its own audit-log-forwarding client (as log-server-apply.yml documents),
+      # which is what lets log-shipping.md C6/C9 inject a message locally.
       - log-server
+      - audit-log-forwarding

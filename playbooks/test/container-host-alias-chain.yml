@@ -25,13 +25,40 @@
 #   thanos-query    -> Thanos Store/Compactor reach thanos-s3-backend
 #   dashboard       -> Grafana + Loki: loki-backend
 #   log-server      -> the rsyslog receiver log-shipping tails (siem_log_root)
+#   audit-log-forwarding -> forwards this node's own local6/auth/authpriv
+#                      traffic to the receiver on the same node
+#   (seed log)      -> fixtures/log-shipping-fixtures.yml: one log file under
+#                      siem_log_root, see below
 #   log-shipping    -> Promtail reaches loki-backend
 # log-server is not part of #506's own list of components: log-shipping tails
 # the files the receiver writes and asserts they exist, so the chain needs it.
 #
+# Why audit-log-forwarding: the receiver stores only what arrives over TCP, and
+# log-server-apply.yml documents that this topology always co-locates log-server
+# with an audit-log-forwarding client on the same host. log-shipping.md C6 and
+# C9 inject a message with `logger -p local6.info` and look for it in Loki; it
+# reaches siem_log_root only through that forwarding, so without the role those
+# two rows fail on this single node whatever the alias does. The role needs no
+# input here: siem_forward_host is resolved from the inventory's log-server
+# group (this node's own address) and siem_forward_port and the receiver's
+# siem_receiver_tcp_port both default to 514 (the apply gates that they agree).
+#
+# Why the seed log as well: log-shipping-apply.yml waits for Promtail's /ready
+# to answer 200, and Promtail answers 500 "Unable to find any logs to tail" for
+# as long as nothing under siem_log_root matches its glob
+# (<siem_log_root>/**/*.log). audit-log-forwarding-apply.yml sends no message
+# of its own, so right after it siem_log_root is still empty (the first file
+# appears only when something logs, later and asynchronously), and the apply
+# would fail at "Wait for Promtail to become ready" for a reason that has
+# nothing to do with the alias. The seed makes that step deterministic. It runs
+# after log-server and before log-shipping; its file sits in a per-source
+# directory, which is the shape log-server's own gate allows under an existing
+# siem_log_root, and it carries the host label `pilot-seed-source`.
+#
 # Required groups on the (single) node, see
 # docs/topologies/container-host-alias-topology.yaml: docker, seaweedfs-s3,
-# alertmanager, prometheus, thanos-query, dashboard, log-server.
+# alertmanager, prometheus, thanos-query, dashboard, log-server,
+# audit-log-forwarding.
 # Target addresses: thanos_s3_target_host is a required input of prometheus and
 # thanos-query (it has no default, a node's address is unknown until the
 # ephemeral topology provisions it), so the run passes it as
@@ -85,6 +112,12 @@
 
 - name: SIEM receiver (what Promtail tails)
   ansible.builtin.import_playbook: ../apply/log-server-apply.yml
+
+- name: Audit log forwarding (this node's local6 traffic to its own receiver)
+  ansible.builtin.import_playbook: ../apply/audit-log-forwarding-apply.yml
+
+- name: "Fixture: a seed log file under siem_log_root (Promtail's /ready needs a file to tail)"
+  ansible.builtin.import_playbook: fixtures/log-shipping-fixtures.yml
 
 - name: Promtail (reaches loki-backend)
   ansible.builtin.import_playbook: ../apply/log-shipping-apply.yml

@@ -43,11 +43,18 @@ type aliasFixtureRun struct {
 
 func runAliasFixture(t *testing.T, resolv, upstream string, check bool) aliasFixtureRun {
 	t.Helper()
-	dir := t.TempDir()
-	args := []string{"-i", "localhost,", "-c", "local", aliasFixturePath,
-		"-e", "ansible_become=false",
+	return runFixturePlay(t, aliasFixturePath, []string{
 		"-e", "container_alias_fixture_resolv_path=" + resolv,
-		"-e", "container_alias_fixture_upstream_path=" + upstream}
+		"-e", "container_alias_fixture_upstream_path=" + upstream}, check)
+}
+
+// runFixturePlay runs one fixture playbook against localhost (connection local,
+// no become) with real ansible-playbook and returns its PLAY RECAP row.
+func runFixturePlay(t *testing.T, playbook string, extra []string, check bool) aliasFixtureRun {
+	t.Helper()
+	dir := t.TempDir()
+	args := append([]string{"-i", "localhost,", "-c", "local", playbook,
+		"-e", "target_group=all", "-e", "ansible_become=false"}, extra...)
 	if check {
 		args = append(args, "--check")
 	}
@@ -210,6 +217,79 @@ func TestRegression_ContainerHostAliasFixtureReplacesOnlyTheStubSymlink(t *testi
 	})
 }
 
+// The chain only means something on a host where a container's DNS query goes
+// to a resolver that does NOT answer from the host /etc/hosts. A fixture that
+// skipped every step because resolv.conf was never the stub symlink, and then
+// reported success, would let the chain run on a host that hides the defect.
+func TestRegression_ContainerHostAliasFixtureChecksItsOwnPremise(t *testing.T) {
+	requireAnsible(t)
+	const premise = "premise of this chain is not met"
+
+	writeResolv := func(t *testing.T, content string) (resolv, missingUpstream string) {
+		t.Helper()
+		dir := t.TempDir()
+		resolv = filepath.Join(dir, "resolv.conf")
+		if err := os.WriteFile(resolv, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return resolv, filepath.Join(dir, "no-upstream")
+	}
+
+	t.Run("a resolv.conf that is not the stub symlink but still lists 127.0.0.53 fails the run, unchanged", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"only the stub":           "nameserver 127.0.0.53\noptions edns0 trust-ad\n",
+			"the stub and a real one": "nameserver 192.0.2.53\nnameserver 127.0.0.53\n",
+		} {
+			t.Run(name, func(t *testing.T) {
+				resolv, upstream := writeResolv(t, content)
+				for _, check := range []bool{false, true} {
+					run := runAliasFixture(t, resolv, upstream, check)
+					if run.exitCode == 0 || run.failed == 0 || !strings.Contains(run.out, premise) {
+						t.Fatalf("check=%v: exit=%d failed=%d, want a failure that says the %q:\n%s", check, run.exitCode, run.failed, premise, run.out)
+					}
+					if got, _ := os.ReadFile(resolv); string(got) != content {
+						t.Fatalf("check=%v: the fixture rewrote a regular resolv.conf: %q", check, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("a resolv.conf with no nameserver line, or none at all, fails the run", func(t *testing.T) {
+		resolv, upstream := writeResolv(t, "# nothing learned\nsearch example.test\n")
+		if run := runAliasFixture(t, resolv, upstream, false); run.exitCode == 0 || !strings.Contains(run.out, premise) {
+			t.Fatalf("no nameserver line: exit=%d, want the premise failure:\n%s", run.exitCode, run.out)
+		}
+		missing := filepath.Join(t.TempDir(), "resolv.conf")
+		if run := runAliasFixture(t, missing, upstream, false); run.exitCode == 0 || !strings.Contains(run.out, premise) {
+			t.Fatalf("no resolv.conf: exit=%d, want the premise failure:\n%s", run.exitCode, run.out)
+		}
+	})
+
+	t.Run("a symlinked resolv.conf passes once converted, and a preview says what it will hold", func(t *testing.T) {
+		up := aliasFixtureUpstream
+		resolv, stub, upstream := aliasFixtureScratch(t, &up)
+
+		preview := runAliasFixture(t, resolv, upstream, true)
+		if preview.exitCode != 0 || preview.failed != 0 || !strings.Contains(preview.out, "Preview:") {
+			t.Fatalf("--check on the symlink: exit=%d failed=%d, want a pass with the preview note:\n%s", preview.exitCode, preview.failed, preview.out)
+		}
+		requireStillTheStubSymlink(t, resolv, stub)
+
+		for i := 0; i < 2; i++ {
+			run := runAliasFixture(t, resolv, upstream, false)
+			if run.exitCode != 0 || run.failed != 0 || strings.Contains(run.out, premise) {
+				t.Fatalf("run %d: exit=%d failed=%d, want the converted file to meet the premise:\n%s", i+1, run.exitCode, run.failed, run.out)
+			}
+		}
+		requireRegularFile(t, resolv, aliasFixtureWant)
+		// A preview of an already converted host is checked for real.
+		if run := runAliasFixture(t, resolv, upstream, true); run.exitCode != 0 || run.changed != 0 {
+			t.Fatalf("--check on the converted file: exit=%d changed=%d, want 0/0:\n%s", run.exitCode, run.changed, run.out)
+		}
+	})
+}
+
 // The fixture is only useful on a disposable target and only through its two path
 // variables: it must not be able to reach a deploy gate or a secret.
 func TestRegression_ContainerHostAliasFixtureIsAPlainTestFixture(t *testing.T) {
@@ -221,14 +301,27 @@ func TestRegression_ContainerHostAliasFixtureIsAPlainTestFixture(t *testing.T) {
 	for _, want := range []string{
 		"container_alias_fixture_resolv_path: /etc/resolv.conf",
 		"container_alias_fixture_upstream_path: /run/systemd/resolve/resolv.conf",
-		"follow: false", // the stat and the copy must not follow the symlink
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("fixture must contain %q", want)
 		}
 	}
-	if n := strings.Count(text, "follow: false"); n != 2 {
-		t.Errorf("fixture has %d `follow: false` (the stat and the copy); a copy that follows the link writes through it", n)
+	// Every stat and the copy must be told not to follow the link: a stat that
+	// follows reads the stub, and a copy that follows writes through to it.
+	tasks := findLabTasks(t, aliasFixturePath, func(task map[string]any) bool {
+		return aliasTaskArgs(task, "ansible.builtin.stat", "stat") != nil || aliasTaskArgs(task, "ansible.builtin.copy", "copy") != nil
+	})
+	if len(tasks) != 3 {
+		t.Errorf("fixture has %d stat/copy tasks, want 3 (the state before, the copy, the state after)", len(tasks))
+	}
+	for _, task := range tasks {
+		args := aliasTaskArgs(task.(map[string]any), "ansible.builtin.stat", "stat")
+		if args == nil {
+			args = aliasTaskArgs(task.(map[string]any), "ansible.builtin.copy", "copy")
+		}
+		if args["follow"] != false {
+			t.Errorf("task %q must set `follow: false` (got %v): a symlink must be inspected and replaced, not followed", task.(map[string]any)["name"], args["follow"])
+		}
 	}
 	if bytes.Contains(raw, []byte("password")) || bytes.Contains(raw, []byte("vault")) {
 		t.Error("the fixture must not carry or read a secret")

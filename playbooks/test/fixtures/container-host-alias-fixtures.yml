@@ -21,6 +21,18 @@
 # It fails, before changing anything, when the learned upstream list is empty
 # or is the stub itself.
 #
+# It then asserts the premise the whole chain rests on: resolv.conf is no
+# longer a symlink, lists at least one nameserver and does not list 127.0.0.53.
+# Without this closing check a host that never had the stub symlink (a golden
+# image whose resolv.conf is already a regular file, one that still lists
+# 127.0.0.53) would skip every step above, report success, and the chain would
+# run on a host where the stub still answers from the host /etc/hosts: the
+# defect would be hidden and the VM evidence would prove nothing. Under --check
+# a symlink is not replaced yet, so for it the check is skipped and the
+# preview says what the converted file will hold (the upstream gate above
+# already required a real nameserver and no 127.0.0.53 in it); a regular file
+# is checked as it is, also under --check.
+#
 # The paths are variables so the fixture can be exercised against scratch
 # files without touching the machine it runs on:
 #   container_alias_fixture_resolv_path     default /etc/resolv.conf
@@ -75,3 +87,44 @@
              | select('match', '^(nameserver|search) ') | list + [''])
              | join(container_alias_fixture_newline) }}
       when: container_alias_fixture_resolv.stat.islnk | default(false)
+
+    # The premise itself, read back from the file as it is now. Under --check a
+    # symlink has not been replaced, so there is nothing to read back yet: the
+    # preview below states the prediction instead (the upstream gate has already
+    # checked what the copy will write).
+    - name: Read the state of the resolv.conf the chain will run with
+      ansible.builtin.stat:
+        path: "{{ container_alias_fixture_resolv_path }}"
+        follow: false
+      register: container_alias_fixture_after_stat
+      when: not (ansible_check_mode and (container_alias_fixture_resolv.stat.islnk | default(false)))
+
+    - name: Read the resolv.conf the chain will run with
+      ansible.builtin.slurp:
+        src: "{{ container_alias_fixture_resolv_path }}"
+      register: container_alias_fixture_after
+      failed_when: false
+      when: not (ansible_check_mode and (container_alias_fixture_resolv.stat.islnk | default(false)))
+
+    - name: Gate the chain on resolv.conf no longer being the systemd-resolved stub
+      ansible.builtin.assert:
+        that:
+          - container_alias_fixture_after.content is defined
+          - (container_alias_fixture_after.content | b64decode) is regex('(?m)^nameserver [0-9A-Fa-f:.]+$')
+          - "'127.0.0.53' not in (container_alias_fixture_after.content | b64decode)"
+          - container_alias_fixture_after_stat.stat.isreg | default(false)
+        fail_msg: >-
+          The premise of this chain is not met: {{ container_alias_fixture_resolv_path }} must be
+          a regular file (not a symlink) that lists at least one nameserver and does not list
+          127.0.0.53. Left as it is, systemd-resolved's stub answers a container's query from the
+          host /etc/hosts and hides the defect this chain exists to show, so a run would pass
+          for the wrong reason.
+      when: not (ansible_check_mode and (container_alias_fixture_resolv.stat.islnk | default(false)))
+
+    - name: Say what the converted resolv.conf will hold
+      ansible.builtin.debug:
+        msg: >-
+          Preview: {{ container_alias_fixture_resolv_path }} is a symlink and will be replaced by a
+          regular file listing the nameserver and search lines of
+          {{ container_alias_fixture_upstream_path }} (which holds no 127.0.0.53, checked above).
+      when: ansible_check_mode and (container_alias_fixture_resolv.stat.islnk | default(false))
