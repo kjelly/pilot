@@ -62,7 +62,7 @@ var hotfixWazuhManagerUpgradeCmd = &cobra.Command{
 
 升級的版本比對在 coordinator 的 writer lock 之內重做一次：偵測、預覽與套用之間 manager 的版本若變了
 （例如別的執行已完成升級），coordinator 在任何變更之前以 typed 拒絕或 already-target 結束，不會對另一個版本升級。
-每次執行（含被拒絕、取消與失敗的）都在 pilot 的執行紀錄（history.db）留下一筆，只含版本與結果，不含 vars 檔的值。
+從 stage 決定之後起，每次執行（含被拒絕、取消與失敗的）都在 pilot 的執行紀錄（history.db）留下一筆，只含版本與結果，不含 vars 檔的值；stage 提示被拒絕或取消、或更早的失敗不留紀錄。
 
 目標版本、單次升級授權（wazuh_upgrade）、rsyslog 重送確認（wazuh_ack_rsyslog_downtime_and_replay）
 與 stage 決定都由 pilot 固定帶入，沒有任何旗標或答案可以改變。操作者的 vars 檔（--force 會自動採用
