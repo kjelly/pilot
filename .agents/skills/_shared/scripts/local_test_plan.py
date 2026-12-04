@@ -5,7 +5,7 @@ This is a plan, not a coverage verdict. Full normal/race suites belong in CI. Ev
 for the suites the change can reach (skill_suites.py derives them, with the reason for each), or for all of them when a changed
 path is unknown (read by no suite: a Go-only, playbook-only or docs-only change has one, so it plans the plain `make
 skill-test`), deleted, renamed or type-changed, or the derivation fails. Only an empty diff plans no skill command. CI runs the
-whole `make skill-test` either way.
+whole `make skill-test` either way, except for a change in its `docs` profile, which skips it.
 
 A plan also lists the Go tests that read a changed file (`reader_scan`, kjelly/pilot#348): a test that names a changed path as a
 literal (whole, as the components of a `filepath.Join`, or by a basename no other tracked file has) is a reader, and a large

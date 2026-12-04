@@ -169,6 +169,70 @@ func TestFull(t *testing.T) { if testing.Short() { t.Skip("short omitted full te
         with self.assertRaises(ValueError):
             shards.verify_run(artifacts, config, weight_path)
 
+    def test_weights_from_the_shards_of_one_run_plan_the_next_run_without_unknowns(self):
+        # Issue #453: CI only ever produces shard artifacts, so the weights have to come out of them. Real race binaries,
+        # real record(): the committed weights are stale (they do not know TestSlow and TestTwo), the run's shard reports
+        # become the next weights file, and the next run plans from it with nothing unknown.
+        (self.root / "internal/spec/slow_test.go").write_text(
+            'package fixture\nimport ("testing"; "time")\nfunc TestSlow(t *testing.T) { time.Sleep(400 * time.Millisecond) }\n')
+        config = self.root / "config.json"
+        configuration = shards.load_config()
+        for group in ("spec", "cmd"):
+            configuration["groups"][group]["shards"] = 2
+        shards.write_json(config, configuration)
+        entries = shards.matrix(shards.load_config(config))["include"]
+        old = {"revision": "c" * 40, "tree": "d" * 40, "dirty": False, "run_id": "old", "run_attempt": "1",
+               "go_version": "fixture", "platform": "fixture"}
+        stale = self.root / "stale-weights.json"
+        shards.write_json(stale, {"schema_version": 1, "unit": "milliseconds", "sources": [old], "weights": {
+            shards.PACKAGES["spec"]: {name: 100 for name in ("TestPass", "TestSkip", "TestFailure", "ExampleAnswer", "FuzzTiny")},
+            shards.PACKAGES["cmd"]: {"TestOne": 100}}})
+
+        def run(name, weight_path):
+            directory = self.root / name
+            directory.mkdir()
+            for entry in entries:
+                self.assertEqual(shards.record(self.command(entry["group"]), directory / entry["shard"], entry["group"],
+                                              entry["index"], config, weight_path), 0)
+            return directory
+
+        first = run("first", stale)
+        stats = shards.verify_run(first, config, stale)["freshness"]["groups"]
+        self.assertEqual({group: (stats[group]["tests"], stats[group]["unknown_tests"]) for group in stats},
+                         {"spec": (6, 1), "cmd": (2, 1)})
+        self.assertEqual([row["name"] for row in stats["spec"]["heaviest_unknown"]], ["TestSlow"])
+        self.assertGreaterEqual(stats["spec"]["heaviest_unknown"][0]["seconds"], 0.4)
+        self.assertTrue(shards.freshness_warns(stats["spec"]), "a real run whose only measurable time was unweighted must warn")
+        rows = shards.verified_rows([first / entry["shard"] / "report.json" for entry in entries])
+        produced = shards.weights([report for report, _ in rows], [manifest for _, manifest in rows])
+        weight_path = self.root / "weights.json"
+        shards.write_json(weight_path, produced)
+        measured = shards.load_weights(weight_path)
+        self.assertEqual(set(measured[shards.PACKAGES["spec"]]),
+                         {"TestPass", "TestSkip", "TestFailure", "ExampleAnswer", "FuzzTiny", "TestSlow"})
+        self.assertEqual(set(measured[shards.PACKAGES["cmd"]]), {"TestOne", "TestTwo"})
+        self.assertGreaterEqual(measured[shards.PACKAGES["spec"]]["TestSlow"], 400)
+        self.assertEqual([source["run_id"] for source in produced["sources"]], ["fixture"])
+        # The first run was partitioned from the stale weights, so it does not verify against the new ones.
+        with self.assertRaisesRegex(ValueError, "artifact uses the wrong weights"):
+            shards.verify_run(first, config, weight_path)
+        second = run("second", weight_path)
+        fresh = shards.verify_run(second, config, weight_path)["freshness"]["groups"]
+        self.assertEqual({group: (fresh[group]["tests"], fresh[group]["unknown_tests"], fresh[group]["unknown_seconds"]) for group in fresh},
+                         {"spec": (6, 0, 0.0), "cmd": (2, 0, 0.0)})
+        self.assertFalse(shards.freshness_warns(fresh["spec"]) or shards.freshness_warns(fresh["cmd"]))
+        for group in ("spec", "cmd"):
+            planned = [shards.read_json(second / f"{group}-{index}-of-2" / "manifest.json")["totals_ms"] for index in (1, 2)]
+            self.assertEqual(planned[0], planned[1])
+            self.assertEqual(sum(planned[0]), sum(measured[shards.PACKAGES[group]].values()), "the plan is the measured weights")
+        # What the main-push check decides from the real summaries: the stale run fails it, the fresh run passes it.
+        stale_summary, fresh_summary = self.root / "stale-summary.json", self.root / "fresh-summary.json"
+        shards.write_json(stale_summary, shards.verify_run(first, config, stale))
+        shards.write_json(fresh_summary, shards.verify_run(second, config, weight_path))
+        with patch("sys.stdout"), patch("sys.stderr"):
+            self.assertEqual(shards.enforce_freshness(stale_summary), 1)
+            self.assertEqual(shards.enforce_freshness(fresh_summary), 0)
+
     def test_one_shard_without_weights_and_race_only_test(self):
         (self.root / "internal/spec/race_test.go").write_text(
             "//go:build race\n\npackage fixture\nimport \"testing\"\nfunc TestRaceOnly(t *testing.T) {}\n")

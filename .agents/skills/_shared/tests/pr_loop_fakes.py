@@ -44,6 +44,10 @@ RESULT_CLI = SKILLS / "_shared" / "scripts" / "pr_loop_result.py"
 SIGNAL_MODULE = SKILLS / "_shared" / "scripts" / "ready_signal.py"
 # The two helpers the default branch of the checkout's origin must carry (scripts/pr_loop.py `Checkout`).
 HELPER_PATHS = (".agents/skills/_shared/scripts/pr_loop_result.py", ".agents/skills/_shared/scripts/ready_signal.py")
+# What an Issue run asks of the default branch of origin besides them (scripts/pr_loop.py `Checkout.check_issue_support`): the Issue
+# skill's SKILL.md, which names the Issue phase (`pr_loop_result.ISSUE_PHASE_MARKER`).
+ISSUE_SKILL_PATH = ".agents/skills/issue-to-pr/SKILL.md"
+ISSUE_SKILL = SKILLS / "issue-to-pr" / "SKILL.md"
 LOGIN = "reviewer"  # what the fake `gh api user` answers
 HEAD = "a" * 40
 URL = "https://github.com/acme/demo/pull/7"
@@ -381,20 +385,53 @@ def act(state, pane, action):
         with open(gh_path + ".tmp", "w") as stream:
             json.dump(gh, stream)
         os.replace(gh_path + ".tmp", gh_path)
+    if "remote_main" in action:
+        # The merge train lands a PR: origin's `main` moves to this commit, whose objects a test pushed to the remote beforehand.
+        subprocess.run(["git", "--git-dir", os.environ["FAKE_REMOTE"], "update-ref", "refs/heads/main", action["remote_main"]],
+                       check=True, capture_output=True)
+    if "status" in action:
+        pane["status"] = action["status"]  # what the pane shows of itself from now on (`dead|in_mode|foreground command`)
     if "result" in action:
         text = pane["input"][-1]
         marker = "--pr-loop-task="
         path = json.JSONDecoder().raw_decode(text[text.index(marker) + len(marker):])[0]
         with open(path) as stream:
             task = json.load(stream)
-        with open(os.environ["FAKE_GH_STATE"]) as stream:
-            head = json.load(stream)["view"]["headRefOid"]
         result = action["result"]
-        command = [sys.executable, "-B", os.environ["FAKE_RESULT_CLI"], "--task", path, "--repo", task["repo"],
-                   "--pr", str(task["pr"]), "--phase", task["phase"], "--head", head,
-                   "--outcome", result["outcome"], "--reason", result["reason"]]
+        if task["phase"] == "issue":
+            # The Issue skill publishes through the helper's `--phase issue`: `pr` and `head` only when it has a PR to name.
+            command = [sys.executable, "-B", os.environ["FAKE_RESULT_CLI"], "--task", path, "--repo", task["repo"],
+                       "--issue", str(task["issue"]), "--phase", "issue", "--outcome", result["outcome"],
+                       "--reason", result["reason"]]
+            if "pr" in result:
+                command += ["--pr", str(result["pr"]), "--head", result["head"]]
+            if "umbrella" in result:
+                command += ["--umbrella", str(result["umbrella"])]
+            for member in result.get("members", []):
+                command += ["--member", str(member)]
+        else:
+            with open(os.environ["FAKE_GH_STATE"]) as stream:
+                head = json.load(stream)["view"]["headRefOid"]
+            command = [sys.executable, "-B", os.environ["FAKE_RESULT_CLI"], "--task", path, "--repo", task["repo"],
+                       "--pr", str(task["pr"]), "--phase", task["phase"], "--head", head,
+                       "--outcome", result["outcome"], "--reason", result["reason"]]
         done = subprocess.run(command, capture_output=True, text=True)
         state["cli"].append({"rc": done.returncode, "stderr": done.stderr})
+        written = os.path.join(os.path.dirname(path), "result.json")
+        if done.returncode == 0 and ("tamper" in result or "raw" in result):
+            # A result that is not what the helper writes (the runner must refuse it): `raw` replaces the file, `tamper` sets
+            # (`set`) and removes (`drop`) keys of the one the helper wrote.
+            if "raw" in result:
+                with open(written, "w") as stream:
+                    stream.write(result["raw"])
+            else:
+                with open(written) as stream:
+                    record = json.load(stream)
+                record.update(result["tamper"].get("set", {}))
+                for key in result["tamper"].get("drop", []):
+                    record.pop(key, None)
+                with open(written, "w") as stream:
+                    json.dump(record, stream)
         return done.returncode
     return 0
 
@@ -576,6 +613,10 @@ if args[:2] == ["pr", "view"]:
     if "exit" in step:
         done(step["exit"], err=step.get("stderr", "fake gh: injected failure"))
     done(0, json.dumps(step["view"]))
+if args[:2] == ["pr", "checks"]:
+    # `gh pr checks --json` prints the checks of the PR's HEAD, one object per check; its exit status is 8 while one is pending.
+    checks = state.get("checks", [])
+    done(8 if any(check.get("bucket") == "pending" for check in checks) else 0, json.dumps(checks))
 if args[:1] == ["api"] and args[-1] == "user":
     done(0, json.dumps({"login": state["login"]}))
 if args[:1] == ["api"] and args[-1].split("?")[0].endswith("/timeline") and "--slurp" in args:
@@ -762,7 +803,8 @@ class FakeEnv:
         self.write_gh(calls=[], seq=[], view=pr_view_json(), login=LOGIN, comments=[], timeline=[])
         env = dict(self.git_env, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                    FAKE_TMUX_STATE=str(self.tmux_path), FAKE_GH_STATE=str(self.gh_path),
-                   FAKE_RESULT_CLI=str(RESULT_CLI), XDG_STATE_HOME=str(self.state_home), GH_PROMPT_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
+                   FAKE_RESULT_CLI=str(RESULT_CLI), FAKE_REMOTE=str(self.remote), XDG_STATE_HOME=str(self.state_home),
+                   GH_PROMPT_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
         for name in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
             env.pop(name, None)  # they would point a real tmux at the developer's server (a test that wants one sets it itself)
         for name in UPDATE_ENVIRONMENT:
@@ -828,9 +870,11 @@ class FakeEnv:
         return done.stdout.strip()
 
     def make_remote(self, files=None):
-        """A bare repository whose `main` holds `files` (default: the two helpers the runner requires)."""
+        """A bare repository whose `main` holds `files` (default: the two helpers the runner requires, and the Issue skill's
+        SKILL.md, which an Issue run also requires)."""
         if files is None:
-            files = {HELPER_PATHS[0]: RESULT_CLI.read_text(), HELPER_PATHS[1]: SIGNAL_MODULE.read_text()}
+            files = {HELPER_PATHS[0]: RESULT_CLI.read_text(), HELPER_PATHS[1]: SIGNAL_MODULE.read_text(),
+                     ISSUE_SKILL_PATH: ISSUE_SKILL.read_text()}
         shutil.rmtree(self.remote, ignore_errors=True)
         work = self.root / "work"
         shutil.rmtree(work, ignore_errors=True)

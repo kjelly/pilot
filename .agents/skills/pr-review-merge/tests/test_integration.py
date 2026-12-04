@@ -1434,4 +1434,107 @@ class NeedsPersonHandoff(IntegrationBase):
         self.assertEqual([2, 3], [e['number'] for e in out['excluded']])
         self.assertEqual([], self.writes(), 'listing is read-only')
 
+
+class DraftOnly(IntegrationBase):
+    """`apply_decision.py --execute --draft-only` (what scripts/pr_loop.py runs): the actor writes to the PR only when its
+    live gate decides DRAFT. Every other decision writes nothing (no queue label, no `needs-person` hand-off, no comment, no
+    release of a label) and is reported as a dry run is. The real actor, a fake `gh`."""
+
+    FAILING = [{'name': 'lint', 'state': 'FAILURE', 'bucket': 'fail'}]
+
+    def run_actor(self, *flags):
+        proc = self.script('apply_decision.py', '--pr', '42', '--evidence', str(self.evidence_file), '--execute', *flags)
+        try:
+            return proc, json.loads(proc.stdout)
+        except ValueError:
+            self.fail(f'bad json: {proc.stdout}\n{proc.stderr}')
+
+    def assert_nothing_written(self, out):
+        self.assertFalse(out['executed'])
+        self.assertEqual([], self.mutations(), 'no comment, label, Draft conversion or merge')
+        self.assertEqual([], self.world_writes(), "nothing written to the Ready signal's state either")
+        self.assertFalse(self.state().get('labels'))
+        self.assertFalse(self.state().get('comments'))
+        self.assertFalse(self.state()['view']['isDraft'])
+        self.assertFalse((Path(self.env['PRM_STATE_DIR']) / 'queue').exists(), 'the evidence was not saved for the train')
+
+    def test_a_merge_decision_is_not_enqueued(self):
+        # The pending-Draft path of scripts/pr_loop.py: PASS-shaped evidence on a clean PR (a re-run check turned green).
+        # Without the flag this is ENQUEUED with the `merge-queue` label (test_merge_decision_queues_for_the_train).
+        proc, out = self.run_actor('--draft-only')
+        self.assertEqual((proc.returncode, out['outcome'], out['gate']['decision']), (0, 'DRY_RUN_MERGE', 'MERGE'),
+                         proc.stdout + proc.stderr)
+        self.assertIs(True, out['draft_only'])
+        self.assertNotIn('enqueued', out)
+        self.assert_nothing_written(out)
+
+    def test_it_does_not_depend_on_the_merge_method(self):
+        # Not an ERROR raised by the train's refusal of squash after the fact: the actor stops before it gets there.
+        proc, out = self.run_actor('--draft-only', '--method', 'squash')
+        self.assertEqual('DRY_RUN_MERGE', out['outcome'], proc.stdout)
+        self.assert_nothing_written(out)
+
+    def test_a_merge_decision_leaves_a_needs_person_label_alone(self):
+        self.patch(labels=['needs-person'])
+        _, out = self.run_actor('--draft-only')
+        self.assertEqual('DRY_RUN_MERGE', out['outcome'])
+        self.assertNotIn('handoff', out)
+        self.assertEqual(['needs-person'], self.state()['labels'])
+        self.assertEqual([], self.mutations())
+
+    def test_a_wait_for_a_person_hands_off_nothing(self):
+        d = self.state(); d['view']['reviewDecision'] = 'CHANGES_REQUESTED'
+        self.fixture_file.write_text(json.dumps(d))
+        proc, out = self.run_actor('--draft-only')
+        self.assertEqual((proc.returncode, out['outcome'], out['wait_kind'], out['gate']['person_handoff']),
+                         (1, 'WAITING', 'person', True), proc.stdout + proc.stderr)
+        self.assertNotIn('handoff', out)
+        self.assertNotIn('comment_posted', out)
+        self.assert_nothing_written(out)
+
+    def test_a_transient_wait_does_not_release_a_label(self):
+        self.patch(labels=['needs-person'], checks=[{'name': 'lint', 'state': 'PENDING', 'bucket': 'pending'}])
+        _, out = self.run_actor('--draft-only')
+        self.assertEqual(('WAITING', 'transient'), (out['outcome'], out['wait_kind']))
+        self.assertNotIn('handoff', out)
+        self.assertEqual(['needs-person'], self.state()['labels'])
+        self.assertEqual([], self.mutations())
+
+    def test_a_draft_decision_converts_as_it_does_without_the_flag(self):
+        # The same PR twice (a failing check; a stale needs-person label that a Draft releases): the report minus the flag's
+        # own key and the calls made are identical.
+        runs = []
+        for flags in ((), ('--draft-only',)):
+            with self.subTest(flags=flags):
+                d = fixture(); d['labels'] = ['needs-person']; d['checks'] = self.FAILING
+                self.fixture_file.write_text(json.dumps(d))
+                self.sign()
+                proc, out = self.run_actor(*flags)
+                self.assertEqual((proc.returncode, out['outcome'], out['executed'], out.get('handoff')),
+                                 (0, 'DRAFT-BLOCKED', True, 'released'), proc.stdout + proc.stderr)
+                state = self.state()
+                self.assertTrue(state['view']['isDraft'])
+                self.assertEqual([], state['labels'])
+                self.assertEqual(1, len(state['comments']))
+                calls = [[x for x in a if not x.endswith('.md')] for a in self.mutations()]   # the comment's temporary file
+                runs.append(({k: v for k, v in out.items() if k != 'draft_only'}, calls, state['comments']))
+        self.assertEqual(runs[0], runs[1])
+
+    def test_a_conflict_is_still_converted_to_draft_without_a_review(self):
+        # The runner's other path: the gate decides DRAFT for a conflict before it reads evidence.
+        self.conflict()
+        self.evidence_file.write_text('{}')
+        proc, out = self.run_actor('--draft-only')
+        self.assertEqual((proc.returncode, out['outcome'], out['executed']), (0, 'DRAFT-BLOCKED', True),
+                         proc.stdout + proc.stderr)
+        # the comment, the Draft conversion, then the Ready label comes off (the same as without the flag)
+        self.assertEqual(['comment', 'ready', 'edit'], [a[1] for a in self.mutations()])
+        self.assertTrue(self.state()['view']['isDraft'])
+
+    def test_the_flag_is_off_by_default(self):
+        proc, out = self.run_actor()
+        self.assertEqual((proc.returncode, out['outcome']), (0, 'ENQUEUED'), proc.stdout + proc.stderr)
+        self.assertNotIn('draft_only', out)
+        self.assertEqual(['merge-queue'], self.state()['labels'])
+
 if __name__ == '__main__': unittest.main()

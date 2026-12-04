@@ -1,0 +1,96 @@
+# Declarative four-node topology for kjelly/pilot#473 (restic-backup clients no
+# longer prune a shared repository; one restic-maintainer applies per-host
+# retention) with #399's restic and host-monitoring rescues.
+#
+#   i473-s3  SeaweedFS S3 gateway (seaweedfs-s3 + docker): the shared
+#            repository's object store. restic-backup finds it by its group
+#            (no restic_s3_target_host needed).
+#   i473-a   restic-backup + restic-maintainer: the maintainer is also a
+#            member (restic-maintenance requires it). The chain gives it
+#            restic_backup_timer_enabled: true and restic_retention_daily: 7.
+#   i473-b   restic-backup only, restic_backup_timer_enabled left UNSET (the
+#            default: no timer on a client) and keeps exactly 2 daily
+#            snapshots (restic_retention_daily: 2, weekly and monthly 0).
+#   i473-e   AlmaLinux 9 member: restic-backup AND host-monitoring, so the EL9
+#            claim of both contracts is exercised. It is not the maintainer and
+#            gets the same retention as i473-b (daily 2, weekly 0, monthly 0);
+#            restic comes from EPEL through restic-backup-apply.yml, and the
+#            real site.yml also runs host-monitoring-apply.yml on it.
+#
+# The per-host values cannot live in this file (a node carries VM shape and
+# groups, not variables), so playbooks/test/restic-maintenance-chain.yml sets
+# them with set_fact in its first play, imports the real playbooks/site.yml
+# (restic-maintenance joined it in this change, so this is also the real
+# site-wide run AGENTS.md §5.7 point 5 asks for), then seeds snapshots, starts
+# the installed maintenance service once and asserts the retention result per
+# host.
+#
+# Command (fresh nodes: L3 check-mode, apply, verify, second apply with
+# changed=0):
+#
+#   pilot vm-target topology up --fresh \
+#       --topology docs/topologies/restic-maintenance-topology.yaml
+#   pilot vm-target topology test \
+#       --topology docs/topologies/restic-maintenance-topology.yaml \
+#       --playbook playbooks/test/restic-maintenance-chain.yml \
+#       --verify docs/verification/restic-backup.md=restic-backup \
+#       --verify docs/verification/restic-maintenance.md=restic-maintainer \
+#       --verify docs/verification/host-monitoring.md=host-monitoring \
+#       --verify-timeout 180 \
+#       -- -e stage=sandbox -e @<vars file>
+#
+# <vars file> is a vault-style YAML file that holds restic_aws_access_key_id,
+# restic_aws_secret_access_key (seaweedfs-s3 turns on signed mode from the same
+# pair), restic_password and node_exporter_basic_auth_password (host-monitoring
+# on i473-e). None of these values is in this repository.
+#
+# The node names carry the issue number so they cannot collide with another
+# disposable topology on the same host. No `services: local`: the host cache
+# stack is not required for this run.
+services: none
+nodes:
+  - name: i473-s3
+    base_image: ubuntu-24.04
+    # seaweedfs-s3 needs 2 vCPU, 2048 MiB and 20 GiB
+    # (cmd/pilot/cmd/topology_resources_test.go).
+    memory: 3072
+    vcpus: 2
+    disk: 30
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - seaweedfs-s3
+      - docker
+
+  - name: i473-a
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 2
+    disk: 15
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - restic-backup
+      - restic-maintainer
+
+  - name: i473-b
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 2
+    disk: 15
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - restic-backup
+
+  - name: i473-e
+    base_image: almalinux-9
+    memory: 2048
+    vcpus: 2
+    disk: 20
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups:
+      - restic-backup
+      - host-monitoring
