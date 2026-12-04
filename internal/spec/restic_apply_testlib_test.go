@@ -39,6 +39,9 @@ import (
 //     gone) and a successful `stop` removes the file.
 //   - FAKE_SYSTEMCTL_STRICT_STOP=1: `stop` of a unit that is not loaded (no unit
 //     file and no runtime state) fails like systemd does.
+//   - FAKE_SYSTEMCTL_STOP_RESULT=failed: a successful `stop` of a unit that has
+//     runtime state leaves it at "failed failed" instead of removing the state,
+//     as real systemd does for a stopped oneshot that was killed.
 //   - FAKE_SYSTEMCTL_STOP_NOOP=<unit,...>: `stop` of that unit exits 0 but
 //     changes nothing (a stop that did not actually stop it).
 const fakeSystemctlShim = `#!/usr/bin/env python3
@@ -131,7 +134,11 @@ if cmd == "stop":
         sys.stderr.write("Failed to stop %s: Unit %s not loaded.\n" % (unit, unit))
         sys.exit(5)
     if runtime.exists():
-        runtime.unlink()
+        result = os.environ.get("FAKE_SYSTEMCTL_STOP_RESULT")
+        if result:
+            runtime.write_text("%s %s\n" % (result, result))
+        else:
+            runtime.unlink()
     setflag("active", False)
     sys.exit(0)
 if cmd == "disable":

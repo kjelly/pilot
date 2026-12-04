@@ -24,10 +24,10 @@ import (
 //     removes is redirected into a temp dir.
 //   - The rc (5) and stderr of `systemctl stop` on a unit that is not loaded
 //     are a real capture (vm-target, Ubuntu 24.04.4, systemd 255.4-1ubuntu8.16).
-//     The fake differs from systemd in one way the playbook does not depend on:
-//     a stopped running oneshot ends as ActiveState=failed on systemd (it is
-//     killed with SIGTERM) and as inactive in the fake; the playbook accepts
-//     both.
+//     A stopped running oneshot ends as ActiveState=failed on systemd (it is
+//     killed with SIGTERM). The fake ends "inactive" by default and models
+//     "failed failed" with FAKE_SYSTEMCTL_STOP_RESULT=failed; the playbook has
+//     to accept both, and the failed-as-quiescent tests below pin that.
 //   - Real systemd's SIGTERM/SIGKILL of the restic child (KillMode=control-group,
 //     TimeoutStopSec) is not exercised; only that the playbook asks systemd to
 //     stop the unit and refuses to proceed unless systemd then reports it down.
@@ -448,7 +448,7 @@ func TestRegression_ResticMaintenanceDecommissionStopsBeforeItRemoves(t *testing
 	if removeAt < 0 || serviceStopAt < 0 || gateAt < 0 {
 		t.Fatalf("missing task: remove=%d serviceStop=%d gate=%d", removeAt, serviceStopAt, gateAt)
 	}
-	if !(serviceStopAt < gateAt && gateAt < removeAt) {
+	if serviceStopAt >= gateAt || gateAt >= removeAt {
 		t.Errorf("order must be stop service (%d) < quiescence gate (%d) < remove files (%d)", serviceStopAt, gateAt, removeAt)
 	}
 }
@@ -468,4 +468,110 @@ func isStopTask(task map[string]any) bool {
 		return sd["state"] == "stopped"
 	}
 	return false
+}
+
+const stopEndsFailed = "FAKE_SYSTEMCTL_STOP_RESULT=failed"
+
+// On real systemd a stopped running oneshot ends as ActiveState=failed, not
+// inactive. Narrowing the quiescent states to [inactive] would make every real
+// stop fail the gate.
+func TestRegression_ResticMaintenanceDecommissionAcceptsFailedAsQuiescent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a stop that ends the service as failed passes the gate", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "activating", "start")
+		run := h.run(decomOpts(append([]string{stopEndsFailed}, strictStop...)))
+		if run.Failed() {
+			t.Fatalf("decommission failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if len(h.callsMatching("stop "+decomServiceUnit)) != 1 {
+			t.Fatalf("want one stop of the service: %v", h.calls())
+		}
+		if got := h.runtimeState(decomServiceUnit); got != "failed failed" {
+			t.Fatalf("the fake should have ended the service as failed, got %q", got)
+		}
+		if h.anyMaintenanceFile() {
+			t.Fatal("files left behind")
+		}
+		requireMarker(t, h.run(decomOpts(strictStop, "inspect")), "true")
+	})
+
+	t.Run("a service that is already failed is not stopped again", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "failed", "failed")
+		run := h.run(decomOpts(strictStop))
+		if run.Failed() {
+			t.Fatalf("decommission failed: %s\n%s", run.failureMsg(), run.Raw)
+		}
+		if got := h.callsMatching("stop " + decomServiceUnit); len(got) != 0 {
+			t.Fatalf("a failed service must not be stopped: %v", got)
+		}
+		if h.anyMaintenanceFile() {
+			t.Fatal("files left behind")
+		}
+		requireMarker(t, h.run(decomOpts(strictStop, "inspect")), "true")
+	})
+}
+
+// The rescue says what is really on the disk. A failure after the removal
+// (daemon-reload) must not be reported as "files still in place", and a failure
+// before it must list all three.
+func TestRegression_ResticMaintenanceDecommissionRescueReportsWhatIsLeft(t *testing.T) {
+	t.Parallel()
+
+	t.Run("failure after the removal reports the files as gone", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		run := h.run(decomOpts(append([]string{"FAKE_SYSTEMCTL_FAIL=daemon-reload:"}, strictStop...)))
+		if !run.Failed() {
+			t.Fatalf("the injected daemon-reload failure must fail the run\n%s", run.Raw)
+		}
+		if h.anyMaintenanceFile() {
+			t.Fatal("test setup: the files should already be removed when daemon-reload fails")
+		}
+		msg := run.messages()
+		if !strings.Contains(msg, "Files still present: none") {
+			t.Errorf("the rescue must report that no file is left:\n%s", msg)
+		}
+		removedLine := ""
+		for _, line := range strings.Split(msg, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "Files already removed: ") {
+				removedLine = line
+			}
+		}
+		for _, rel := range []string{decomScript, decomService, decomTimer} {
+			if !strings.Contains(removedLine, h.p(rel)) {
+				t.Errorf("the rescue must list %s as removed (line %q):\n%s", rel, removedLine, msg)
+			}
+		}
+		if strings.Contains(msg, "still in place") {
+			t.Errorf("the rescue still claims the files are in place:\n%s", msg)
+		}
+	})
+
+	t.Run("failure before the removal lists every file as present", func(t *testing.T) {
+		t.Parallel()
+		h := newResticHarness(t)
+		h.seedMaintenance()
+		h.seedRuntime(decomServiceUnit, "activating", "start")
+		run := h.run(decomOpts(append([]string{"FAKE_SYSTEMCTL_FAIL=stop:" + decomServiceUnit}, strictStop...)))
+		if !run.Failed() {
+			t.Fatalf("expected a failed run\n%s", run.Raw)
+		}
+		msg := run.messages()
+		if !strings.Contains(msg, "Files already removed: none") {
+			t.Errorf("nothing was removed yet:\n%s", msg)
+		}
+		for _, rel := range []string{decomScript, decomService, decomTimer} {
+			if !strings.Contains(msg, h.p(rel)) {
+				t.Errorf("the rescue must list %s as present:\n%s", rel, msg)
+			}
+		}
+	})
 }

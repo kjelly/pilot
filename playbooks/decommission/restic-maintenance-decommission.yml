@@ -319,8 +319,31 @@
           failed_when: false
           check_mode: false
 
+        # What is really left, read from the disk: the failure can happen before
+        # the removal (everything still there) or after it (everything gone).
+        - name: "Restic-maintenance decommission — rescue: which files are still present?"
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          loop:
+            - "{{ restic_maintenance_timer_unit_path }}"
+            - "{{ restic_maintenance_service_unit_path }}"
+            - "{{ restic_maintenance_script_path }}"
+          register: restic_maintenance_decom_rescue_stat
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
         - name: "Restic-maintenance decommission — rescue: surface diagnostics and fail"
           vars:
+            restic_maintenance_decom_rescue_stat_known: "{{ (restic_maintenance_decom_rescue_stat.results | default([])) | length == 3 }}"
+            restic_maintenance_decom_rescue_present: >-
+              {{ restic_maintenance_decom_rescue_stat.results | default([])
+              | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+              | map(attribute='item') | list }}
+            restic_maintenance_decom_rescue_absent: >-
+              {{ restic_maintenance_decom_rescue_stat.results | default([])
+              | selectattr('stat.exists', 'defined') | rejectattr('stat.exists')
+              | map(attribute='item') | list }}
             restic_maintenance_decom_rescue_lines: >-
               {{ restic_maintenance_decom_rescue_service.stdout_lines | default([])
               | select('match', '^ActiveState=.+') | list }}
@@ -337,8 +360,12 @@
                 'stopped (ActiveState=' ~ restic_maintenance_decom_rescue_state ~ ')'
                 if restic_maintenance_decom_rescue_state in restic_maintenance_decom_quiescent_states
                 else 'NOT confirmed stopped (ActiveState=' ~ restic_maintenance_decom_rescue_state ~ ')' }}
-              The unit files and the maintenance script are still in place unless
-              the failing task was the final removal check.
+              Files still present: {{
+                (restic_maintenance_decom_rescue_present | join(', ') if restic_maintenance_decom_rescue_present | length > 0 else 'none')
+                if restic_maintenance_decom_rescue_stat_known | bool else 'unknown (could not check)' }}
+              Files already removed: {{
+                (restic_maintenance_decom_rescue_absent | join(', ') if restic_maintenance_decom_rescue_absent | length > 0 else 'none')
+                if restic_maintenance_decom_rescue_stat_known | bool else 'unknown (could not check)' }}
               --- systemctl status restic-maintenance.timer restic-maintenance.service ---
               {{ restic_maintenance_decom_rescue_status.stdout | default('(unavailable)') }}
               {{ restic_maintenance_decom_rescue_status.stderr | default('') }}
