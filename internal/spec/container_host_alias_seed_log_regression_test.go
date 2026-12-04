@@ -301,7 +301,7 @@ func TestRegression_ContainerHostAliasChainSeedsALogBetweenLogServerAndLogShippi
 	if logServer < 0 || seed < 0 || logShipping < 0 {
 		return
 	}
-	if !(logServer < seed && seed < logShipping) {
+	if logServer >= seed || seed >= logShipping {
 		t.Errorf("order is log-server=%d, seed log=%d, log-shipping=%d; the seed log must run after log-server (which creates siem_log_root and refuses one it did not) and before log-shipping (whose Promtail waits for a file): %v",
 			logServer, seed, logShipping, imports)
 	}
@@ -338,7 +338,7 @@ func TestRegression_ContainerHostAliasChainIsCompleteForItsTopology(t *testing.T
 	logServer := importIndex(t, imports, "../apply/log-server-apply.yml")
 	logShipping := importIndex(t, imports, "../apply/log-shipping-apply.yml")
 	forwarding := importIndex(t, imports, seedForwardingPlaybook)
-	if logServer >= 0 && logShipping >= 0 && forwarding >= 0 && !(logServer < forwarding && forwarding < logShipping) {
+	if logServer >= 0 && logShipping >= 0 && forwarding >= 0 && (logServer >= forwarding || forwarding >= logShipping) {
 		t.Errorf("order is log-server=%d, audit-log-forwarding=%d, log-shipping=%d: the forwarding client must come after the receiver it forwards to and before the Promtail that reads what it delivers: %v",
 			logServer, forwarding, logShipping, imports)
 	}

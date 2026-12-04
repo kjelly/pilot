@@ -187,7 +187,7 @@ var groupVarsEitherOrRequirements = []groupVarsEitherOrRequirement{
 func (r groupVarsEitherOrRequirement) endpointIsAlias(endpoint string) bool {
 	if r.HostEquals {
 		host, _, _ := strings.Cut(endpoint, ":")
-		return strings.ToLower(host) == strings.ToLower(r.Alias)
+		return strings.EqualFold(host, r.Alias)
 	}
 	return strings.Contains(endpoint, r.Alias)
 }
