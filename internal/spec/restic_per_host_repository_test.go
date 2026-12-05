@@ -590,3 +590,144 @@ func mustJSON(t *testing.T, v any) []byte {
 	}
 	return b
 }
+
+// D7 (one maintainer per REPOSITORY, not per inventory): two repositories with a
+// maintainer each pass the gate, and each maintainer prunes only the members of
+// its own repository. The same two maintainers on ONE repository are refused.
+// (A gate that counted the whole restic-maintainer group, `length == 1`, would
+// refuse the first case; the existing tests only had one maintainer in the
+// inventory or two on the same repository, so it went unnoticed.)
+func TestRegression_ResticMaintenanceOneMaintainerPerRepository(t *testing.T) {
+	t.Parallel()
+	groups := func() map[string][]string {
+		return map[string][]string{
+			"restic-backup":     {"localhost", "alpha-2", "maint-b", "beta-2"},
+			"restic-maintainer": {"localhost", "maint-b"},
+		}
+	}
+	// Repository "a": localhost + alpha-2, repository "b": maint-b + beta-2.
+	prefixes := map[string]string{"localhost": "a", "alpha-2": "a", "maint-b": "b", "beta-2": "b"}
+	opts := func(h *resticHarness, host string, prefix map[string]string) resticRunOpts {
+		o := resticMaintenanceOpts(h)
+		o.Host = host
+		o.Groups = groups()
+		o.HostVars = map[string]map[string]any{}
+		for member, p := range prefix {
+			setHostVars(&o, member, map[string]any{"restic_s3_prefix": p})
+		}
+		return o
+	}
+
+	t.Run("two repositories, one maintainer each: both pass, each prunes only its own", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			maintainer, own string
+			foreign         []string
+		}{
+			{"localhost", "alpha-2", []string{"maint-b", "beta-2"}},
+			{"maint-b", "beta-2", []string{"localhost", "alpha-2"}},
+		} {
+			h := newResticHarness(t)
+			run := h.run(opts(h, tc.maintainer, prefixes))
+			if run.Failed() {
+				t.Fatalf("%s: one maintainer per repository must pass the gate: %s\n%s", tc.maintainer, run.failureMsg(), run.Raw)
+			}
+			if strings.Contains(run.messages(), "restic_multiple_maintainers") {
+				t.Fatalf("%s: the gate reported two maintainers although they are in different repositories", tc.maintainer)
+			}
+			script, ok := h.read("usr/local/bin/pilot-restic-maintenance.sh")
+			if !ok {
+				t.Fatalf("%s: the maintenance script was not rendered", tc.maintainer)
+			}
+			for _, want := range []string{"--host " + tc.maintainer + " ", "--host " + tc.own + " "} {
+				if !strings.Contains(script, want) {
+					t.Errorf("%s must prune %q:\n%s", tc.maintainer, want, script)
+				}
+			}
+			for _, other := range tc.foreign {
+				if strings.Contains(script, "--host "+other+" ") {
+					t.Errorf("%s must not prune %s, a member of the other repository:\n%s", tc.maintainer, other, script)
+				}
+			}
+			if n := strings.Count(script, "restic prune"); n != 1 {
+				t.Errorf("%s: one prune of its own repository, got %d:\n%s", tc.maintainer, n, script)
+			}
+		}
+	})
+
+	t.Run("the same two maintainers on one repository are refused", func(t *testing.T) {
+		t.Parallel()
+		same := map[string]string{"localhost": "shared", "alpha-2": "shared", "maint-b": "shared", "beta-2": "shared"}
+		h := newResticHarness(t)
+		run := h.run(opts(h, "localhost", same))
+		if !run.Failed() || !strings.Contains(run.failureMsg(), "FATAL(restic_multiple_maintainers)") {
+			t.Fatalf("two maintainers of one repository: want FATAL(restic_multiple_maintainers), failed=%v %q", run.Failed(), run.failureMsg())
+		}
+		if h.exists("usr/local/bin/pilot-restic-maintenance.sh") {
+			t.Fatal("the gate must fail before the script is rendered")
+		}
+	})
+}
+
+// D3 per repository: the "no maintainer" warning names the repositories that run a
+// backup timer and have no maintainer, not "the inventory has no maintainer". One
+// repository with a maintainer must not silence the warning for another that has
+// none, and must not be named in it.
+func TestRegression_ResticNoMaintainerWarningIsPerRepository(t *testing.T) {
+	t.Parallel()
+	const warnTask = "Warn: backups are scheduled but no restic-maintainer host will apply retention"
+	run := func(t *testing.T, maintainers []string) resticRun {
+		t.Helper()
+		h := newResticHarness(t)
+		o := resticBackupOpts(nil)
+		delete(o.Extra, "restic_repository") // an explicit repository would make every host one repository
+		o.Extra["restic_s3_target_host"] = "10.0.0.1"
+		o.Groups = map[string][]string{
+			"restic-backup":     {"localhost", "beta-2", "alpha-1", "alpha-m"},
+			"restic-maintainer": maintainers,
+		}
+		o.HostVars = map[string]map[string]any{}
+		for _, m := range []struct {
+			host, prefix string
+			timer        bool
+		}{{"localhost", "b", true}, {"beta-2", "b", false}, {"alpha-1", "a", true}, {"alpha-m", "a", false}} {
+			v := map[string]any{"restic_s3_prefix": m.prefix}
+			if m.timer {
+				v["restic_backup_timer_enabled"] = true
+			}
+			setHostVars(&o, m.host, v)
+		}
+		r := h.run(o)
+		if r.Failed() {
+			t.Fatalf("apply failed: %s\n%s", r.failureMsg(), r.Raw)
+		}
+		return r
+	}
+
+	t.Run("repository a is maintained, repository b is not: the warning names b only", func(t *testing.T) {
+		t.Parallel()
+		r := run(t, []string{"alpha-m"})
+		tk, ok := r.task(warnTask)
+		if !ok || tk.Skipped || !strings.Contains(tk.Msg, "WARN(restic_no_maintainer)") {
+			t.Fatalf("repository b runs a timer without a maintainer: want the warning, got ok=%v skipped=%v %q", ok, tk.Skipped, tk.Msg)
+		}
+		for _, want := range []string{"beta-2", "localhost"} {
+			if !strings.Contains(tk.Msg, want) {
+				t.Errorf("the warning must name %s (repository b): %s", want, tk.Msg)
+			}
+		}
+		for _, notWant := range []string{"alpha-1", "alpha-m"} {
+			if strings.Contains(tk.Msg, notWant) {
+				t.Errorf("the warning must not name %s (repository a has a maintainer): %s", notWant, tk.Msg)
+			}
+		}
+	})
+
+	t.Run("both repositories are maintained: no warning", func(t *testing.T) {
+		t.Parallel()
+		r := run(t, []string{"alpha-m", "beta-2"})
+		if tk, ok := r.task(warnTask); ok && !tk.Skipped {
+			t.Fatalf("every repository has a maintainer, but the warning ran: %s", tk.Msg)
+		}
+	})
+}
