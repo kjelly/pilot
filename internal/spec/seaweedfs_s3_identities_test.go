@@ -132,7 +132,7 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 			tasks := play["tasks"].([]any)
 			play["tasks"] = append(tasks, map[string]any{
 				"name":                  "ZZ probe the identity facts",
-				"ansible.builtin.debug": map[string]any{"msg": "S3FACTS={{ {'mode': seaweedfs_s3_mode, 'buckets': seaweedfs_s3_member_buckets} | to_json }}"},
+				"ansible.builtin.debug": map[string]any{"msg": "S3FACTS={{ {'mode': seaweedfs_s3_mode, 'buckets': seaweedfs_s3_member_buckets, 'names': (seaweedfs_s3_server_names | default([]))} | to_json }}"},
 			})
 		},
 	}
@@ -141,6 +141,7 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 type s3Facts struct {
 	Mode    string   `json:"mode"`
 	Buckets []string `json:"buckets"`
+	Names   []string `json:"names"`
 }
 
 func readS3Config(t *testing.T, h *resticHarness) (s3Config, string) {

@@ -31,7 +31,7 @@ import (
 const s3ConsumersTaskFile = "../../playbooks/apply/tasks/seaweedfs-s3-consumers.yml"
 
 type s3RegistryEntry struct {
-	Group, EndpointVar, AliasVar, AliasDefault, PortVar, PortDefault, TargetVar string
+	Group, EndpointVar, AliasVar, AliasDefault, PortVar, PortDefault string
 }
 
 func str(v any) string { return fmt.Sprint(v) }
@@ -50,10 +50,16 @@ func loadS3ConsumerRegistry(t *testing.T) []s3RegistryEntry {
 		var out []s3RegistryEntry
 		for _, e := range reg {
 			m, _ := e.(map[string]any)
+			// An entry field nothing reads is a rule that looks enforced (the removed
+			// target_var made an alias consumer count only when its target matched).
+			for k := range m {
+				if !slices.Contains([]string{"group", "endpoint_var", "alias_var", "alias_default", "port_var", "port_default"}, k) {
+					t.Errorf("%s: registry entry %v has a field %q that the registry does not define", s3ConsumersTaskFile, m["group"], k)
+				}
+			}
 			out = append(out, s3RegistryEntry{
 				Group: str(m["group"]), EndpointVar: str(m["endpoint_var"]), AliasVar: str(m["alias_var"]),
 				AliasDefault: str(m["alias_default"]), PortVar: str(m["port_var"]), PortDefault: str(m["port_default"]),
-				TargetVar: str(m["target_var"]),
 			})
 		}
 		return out
@@ -136,7 +142,7 @@ func s3RegistryProblems(reg []s3RegistryEntry, contracts []s3Contract) []string 
 		for _, g := range c.GroupVars {
 			names[g.Name] = true
 		}
-		for label, v := range map[string]string{"endpoint_var": e.EndpointVar, "alias_var": e.AliasVar, "port_var": e.PortVar, "target_var": e.TargetVar} {
+		for label, v := range map[string]string{"endpoint_var": e.EndpointVar, "alias_var": e.AliasVar, "port_var": e.PortVar} {
 			if !names[v] {
 				problems = append(problems, fmt.Sprintf("registry %s %s=%q is not a groupVar of contract %q", e.Group, label, v, c.ID))
 			}
@@ -177,7 +183,7 @@ func TestSeaweedS3ConsumerRegistryChecksFire(t *testing.T) {
 		}
 	}
 	renamed := slices.Clone(reg)
-	renamed[0].TargetVar = "thanos_s3_target_hots"
+	renamed[0].EndpointVar = "thanos_s3_endpoin"
 	if p := s3RegistryProblems(renamed, contracts); len(p) == 0 {
 		t.Error("a registry variable that is not a groupVar went unnoticed")
 	}

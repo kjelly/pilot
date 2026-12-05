@@ -175,7 +175,9 @@
           The per-repository s3.json has one limited identity per restic access key and no Admin identity, so those
           services would get Access Denied as soon as the S3 gateway restarts. Either remove every restic_s3_prefix
           and use one access key for all restic-backup members (the default: the single shared identity that
-          every user of this server can use), or point those services at another S3 server. Nothing was written.
+          every user of this server can use), or point those services at another S3 server with a non-alias
+          external endpoint (thanos_s3_endpoint=<that server's host>:<port>); a service that reaches an S3 server
+          through the alias is always counted as a user of this one. Nothing was written.
 
     # One identity per access key id. The name carries a hash of the key, never
     # the key; the secret is the one G4 guarantees the key has.

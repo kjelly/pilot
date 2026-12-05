@@ -74,7 +74,7 @@ var eitherOrSides = map[string]struct {
 		gate:     eitherOrTaskNamed("Gate: backup destination must be resolvable"),
 		aliasVar: "restic_s3_alias", endpointVar: "restic_repository", targetVar: "restic_s3_target_host",
 		effectiveVar: "restic_repository_effective",
-		emptyDefault: func(alias string) string { return "s3:http://" + alias + ":8333/pilot-restic-backup" }}},
+		emptyDefault: resticDefaultRepository}},
 }
 
 func eitherOrTaskNamed(name string) func(map[string]any) bool {
@@ -299,5 +299,33 @@ func TestGroupVarsEitherOrCatalogSplitsTheTwoMeanings(t *testing.T) {
 		if req.HostEquals == substring {
 			t.Errorf("%s: HostEquals=%v but the playbook tests a substring of the endpoint: %v", req.Stem, req.HostEquals, substring)
 		}
+	}
+}
+
+// resticDefaultRepository is the location tasks/restic-repositories.yml gives a
+// member with no restic_repository and no restic_s3_prefix: the alias, the
+// default port and the default bucket. The harness above uses it for a blank
+// endpoint; TestResticDefaultRepositoryMatchesTheSharedComputation keeps the three
+// pieces equal to the playbook's own.
+func resticDefaultRepository(alias string) string {
+	return "s3:http://" + alias + ":8333/pilot-restic-backup"
+}
+
+func TestResticDefaultRepositoryMatchesTheSharedComputation(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRootForTest(t), "playbooks/apply/tasks/restic-repositories.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		"'s3:http://' ~ _alias ~ ':' ~ (hostvars[item].restic_s3_port | default(8333, true))",
+		"(hostvars[item].restic_s3_bucket | default('pilot-restic-backup', true))",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("tasks/restic-repositories.yml no longer computes the default repository as %q; update resticDefaultRepository to match", want)
+		}
+	}
+	if got := resticDefaultRepository("ALIAS"); got != "s3:http://ALIAS:8333/pilot-restic-backup" {
+		t.Errorf("resticDefaultRepository = %q", got)
 	}
 }

@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -17,10 +18,27 @@ import (
 //
 // These tests run the production pre_tasks (the include of
 // tasks/seaweedfs-s3-consumers.yml and the gate) and the render tasks with real
-// ansible-playbook. The S3 server is localhost with ansible_host s3ServerAddr;
-// every credential is generated per run.
+// ansible-playbook. The S3 server is localhost with ansible_host s3ServerAddr and
+// the other names a gathered play would have (the harness does not gather facts,
+// so they are inventory variables here); every credential is generated per run.
+//
+// Review round 2 (P2-A): the gate used to know only inventory_hostname and
+// ansible_host, so a consumer that names this server by its FQDN or by another
+// of its addresses was waved through, and so was an alias consumer whose target
+// host was this server under a name the gate could not match. The refusal cases
+// below use each of those names; the allowed cases use values asserted not to be
+// any of this server's names.
 
-const s3ServerAddr = "10.20.30.40"
+const (
+	s3ServerAddr    = "10.20.30.40"
+	s3ServerOtherIP = "10.20.30.41"
+	s3ServerIPv6    = "fd00:20:30::40"
+	s3ServerFQDN    = "s3.lab.example.com"
+	s3ServerShort   = "s3box"
+	s3ServerDomain  = "ipa.example.org"
+	// s3ElsewhereIP is an address of no host in these inventories.
+	s3ElsewhereIP = "10.99.99.99"
+)
 
 // s3Consumer is one non-restic S3 user host: an inventory host in `group` with
 // its own inventory variables.
@@ -30,9 +48,16 @@ type s3Consumer struct {
 }
 
 // s3ConsumerOpts is s3Opts with consumer hosts added to their groups. The S3 host
-// is given ansible_host s3ServerAddr, the address other hosts name it by.
+// is given ansible_host s3ServerAddr, the address other hosts name it by, and the
+// facts a gathered run would have.
 func s3ConsumerOpts(h *resticHarness, members []s3Member, seaweed map[string]any, consumers ...s3Consumer) resticRunOpts {
-	sv := map[string]any{"ansible_host": s3ServerAddr}
+	sv := map[string]any{
+		"ansible_host":               s3ServerAddr,
+		"ansible_fqdn":               s3ServerFQDN,
+		"ansible_hostname":           s3ServerShort,
+		"ansible_all_ipv4_addresses": []string{s3ServerAddr, s3ServerOtherIP},
+		"ansible_all_ipv6_addresses": []string{s3ServerIPv6},
+	}
 	for k, v := range seaweed {
 		sv[k] = v
 	}
@@ -83,7 +108,8 @@ func TestRegression_SeaweedS3PerRepositoryRefusesAnUnmanagedConsumer(t *testing.
 		members   []s3Member
 		consumers []s3Consumer
 		memberVar map[string]map[string]any
-		wantHost  string // "host (group)" the message must name
+		seaweed   map[string]any // extra variables of the S3 host
+		wantHost  string         // "host (group)" the message must name
 		check     bool
 		tags      []string
 	}{
@@ -99,6 +125,47 @@ func TestRegression_SeaweedS3PerRepositoryRefusesAnUnmanagedConsumer(t *testing.
 			members:   prefixed,
 			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": s3ServerAddr + ":8333"})}},
 			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, Prometheus on the alias with thanos_s3_target_host the server's FQDN (not its ansible_host)",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_target_host": s3ServerFQDN})}},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, Prometheus on the alias with a target host that is no name of this server (new: an alias consumer always counts)",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_target_host": s3ElsewhereIP})}},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, thanos-query on the alias with a target host that is no name of this server",
+			members:   prefixed,
+			consumers: []s3Consumer{{"thanos-1", "thanos-query", thanosVars(map[string]any{"thanos_s3_target_host": s3ElsewhereIP})}},
+			wantHost:  "thanos-1 (thanos-query)"},
+		{name: "prefix, non-alias endpoint is this server's FQDN",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": s3ServerFQDN + ":8333"})}},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, non-alias endpoint is another address of this server (ansible_all_ipv4_addresses)",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": s3ServerOtherIP + ":8333"})}},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, non-alias endpoint is a bracketed IPv6 address of this server",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": "[" + s3ServerIPv6 + "]:8333"})}},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, non-alias endpoint is the server's short hostname (ansible_hostname)",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": s3ServerShort + ":8333"})}},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, non-alias endpoint is <inventory name>.<freeipa_domain>",
+			members:   prefixed,
+			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": "localhost." + s3ServerDomain + ":8333"})}},
+			seaweed:   map[string]any{"freeipa_domain": s3ServerDomain},
+			wantHost:  "prometheus-1 (prometheus)"},
+		{name: "prefix, a restic member reaches this server by its FQDN",
+			members: prefixed,
+			memberVar: map[string]map[string]any{"host-c": {
+				"restic_repository":            "s3:https://" + s3ServerFQDN + ":8333/pilot-restic-backup",
+				"restic_aws_access_key_id":     k1,
+				"restic_aws_secret_access_key": s1,
+			}},
+			wantHost: "host-c (restic-backup)"},
 		{name: "prefix, endpoint is this server's inventory name",
 			members:   prefixed,
 			consumers: []s3Consumer{{"prometheus-1", "prometheus", thanosVars(map[string]any{"thanos_s3_endpoint": "LOCALHOST:8333"})}},
@@ -124,7 +191,7 @@ func TestRegression_SeaweedS3PerRepositoryRefusesAnUnmanagedConsumer(t *testing.
 			for host := range tc.memberVar {
 				members = append(members, s3Member{host: host})
 			}
-			o := s3ConsumerOpts(h, members, nil, tc.consumers...)
+			o := s3ConsumerOpts(h, members, tc.seaweed, tc.consumers...)
 			for host, v := range tc.memberVar {
 				setHostVars(&o, host, v)
 			}
@@ -179,20 +246,23 @@ func TestRegression_SeaweedS3PerRepositoryAllowsWhatDoesNotUseThisServer(t *test
 		consumers []s3Consumer
 		groups    map[string][]string // groups that exist with no host
 		memberVar map[string]any      // an extra restic member host-c
+		notNames  []string            // values the case relies on not being a name of this server
 	}{
-		{name: "Prometheus on an external endpoint", consumers: prom(map[string]any{"thanos_s3_endpoint": "s3.example.net:443"})},
+		{name: "Prometheus on an external endpoint", consumers: prom(map[string]any{"thanos_s3_endpoint": "s3.example.net:443"}),
+			notNames: []string{"s3.example.net"}},
 		{name: "Prometheus whose endpoint only contains the default alias (#506)",
-			consumers: prom(map[string]any{"thanos_s3_endpoint": "thanos-s3-backend.example.net:443"})},
-		{name: "an endpoint that only contains this server's address", consumers: prom(map[string]any{"thanos_s3_endpoint": "x" + s3ServerAddr + ".example.net:8333"})},
+			consumers: prom(map[string]any{"thanos_s3_endpoint": "thanos-s3-backend.example.net:443"}),
+			notNames:  []string{"thanos-s3-backend.example.net", "thanos-s3-backend"}},
+		{name: "an endpoint that only contains this server's address", consumers: prom(map[string]any{"thanos_s3_endpoint": "x" + s3ServerAddr + ".example.net:8333"}),
+			notNames: []string{"x" + s3ServerAddr + ".example.net"}},
 		{name: "the group exists and has no host", groups: map[string][]string{"prometheus": {}, "thanos-query": {}}},
-		{name: "Prometheus on the alias with the target host set to another S3 server",
-			consumers: prom(map[string]any{"thanos_s3_target_host": "10.99.99.99"})},
 		{name: "a restic member whose repository is an external S3 server",
 			memberVar: map[string]any{
 				"restic_repository":            "s3:https://s3.example.net/pilot-restic-backup",
 				"restic_aws_access_key_id":     randHex(t),
 				"restic_aws_secret_access_key": randHex(t),
-			}},
+			},
+			notNames: []string{"s3.example.net"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -219,8 +289,62 @@ func TestRegression_SeaweedS3PerRepositoryAllowsWhatDoesNotUseThisServer(t *test
 			if _, ok := identityByKey(cfg, k1); !ok {
 				t.Fatalf("the per-repository file was not written:\n%s", raw)
 			}
+			// A permitted value must really not be a name of this server, or the case
+			// proves nothing (the old allowed case used an address that the gate saw
+			// the same way as a name it did not know).
+			names := readS3Facts(t, run).Names
+			if len(names) == 0 {
+				t.Fatal("the probe read no names of this server")
+			}
+			for _, v := range tc.notNames {
+				if slices.Contains(names, strings.ToLower(v)) {
+					t.Errorf("the case relies on %q not being a name of this server, but the names are %v", v, names)
+				}
+			}
 		})
 	}
+}
+
+// TestRegression_SeaweedS3ServerNamesAreComplete: the names the gate compares an
+// endpoint's host with. Each source is lower-cased and present, an unset fact
+// is simply absent (a play with no gathered facts has none of the ansible_*),
+// and the empty string is never a name.
+func TestRegression_SeaweedS3ServerNamesAreComplete(t *testing.T) {
+	t.Parallel()
+	k1, s1, k2, s2 := randHex(t), randHex(t), randHex(t), randHex(t)
+	members := perRepoMembers(k1, s1, k2, s2)
+	probe := func(t *testing.T, seaweed map[string]any, drop ...string) []string {
+		t.Helper()
+		h := newResticHarness(t)
+		o := s3ConsumerOpts(h, members, seaweed)
+		for _, k := range drop {
+			delete(o.HostVars["localhost"], k)
+		}
+		run := h.run(o)
+		if run.Failed() {
+			t.Fatalf("%s\n%s", run.failureMsg(), run.Raw)
+		}
+		return readS3Facts(t, run).Names
+	}
+	t.Run("every source, lower-cased", func(t *testing.T) {
+		t.Parallel()
+		got := probe(t, map[string]any{"ansible_fqdn": strings.ToUpper(s3ServerFQDN), "freeipa_domain": strings.ToUpper(s3ServerDomain)})
+		for _, want := range []string{"localhost", s3ServerAddr, s3ServerOtherIP, s3ServerIPv6, s3ServerFQDN, s3ServerShort, "localhost." + s3ServerDomain} {
+			if !slices.Contains(got, want) {
+				t.Errorf("%q is missing from %v", want, got)
+			}
+		}
+		if slices.Contains(got, "") {
+			t.Errorf("the empty string is a name: %v", got)
+		}
+	})
+	t.Run("no gathered facts and no domain", func(t *testing.T) {
+		t.Parallel()
+		got := probe(t, nil, "ansible_fqdn", "ansible_hostname", "ansible_all_ipv4_addresses", "ansible_all_ipv6_addresses")
+		if want := []string{"localhost", s3ServerAddr}; !slices.Equal(got, want) {
+			t.Errorf("names = %v, want %v", got, want)
+		}
+	})
 }
 
 // TestRegression_SeaweedS3LegacyIgnoresOtherConsumers: legacy mode is untouched. The

@@ -351,7 +351,7 @@ decommission 會先停 timer，再把正在執行的 service 以 `systemctl stop
 | G2 `FATAL(restic_repository_layout)` | 同一個 S3 server 的同一個 bucket 內，bucket 根目錄的 repository 與 prefix 的 repository 並存，或一個 prefix 在另一個之內（外層的 identity 讀得到內層） |
 | G3 `FATAL(restic_repository_unsafe)`／`_unparsable`／`_ambiguous` | prefix 或 bucket 含不允許的字元（萬用字元、空白、`.`／`..` 片段、前後斜線等；prefix 會寫進 S3 identity 的 action）、自建 S3 的 repository 不是 `s3:http(s)://s3-backup-server[:port]/<bucket>[/<prefix>]`、同時設 `restic_repository` 與 `restic_s3_prefix` |
 | G4 `FATAL(restic_s3_key_mismatch)` | 同一把 access key id 對應到不同的 secret |
-| G5 `FATAL(seaweedfs_s3_unmanaged_consumer)`（seaweedfs-s3 apply） | per-repository 模式（有 `restic_s3_prefix`，或有多把 key）下，還有其他服務在用這台 S3：Prometheus／thanos-query（endpoint 的主機部分是這台的名稱，或是 alias 且 `thanos_s3_target_host` 未設／指到這台），或經 IP／主機名（不經 alias）連到這台的 restic member。訊息只列 `主機 (group)`。原因：per-repository 的 `s3.json` 沒有 `pilot` Admin identity，這些使用者會在 gateway 重啟後全部 `Access Denied`，apply 卻是綠的 |
+| G5 `FATAL(seaweedfs_s3_unmanaged_consumer)`（seaweedfs-s3 apply） | per-repository 模式（有 `restic_s3_prefix`，或有多把 key）下，還有其他服務在用這台 S3：Prometheus／thanos-query（endpoint 的主機部分是這台的任一名稱〔inventory 名稱、`ansible_host`、FQDN、短名、任一 IP、`<名稱>.<freeipa_domain>`〕，或 endpoint 走 alias：alias 模式一律算使用者，不看 `thanos_s3_target_host`；consumer 自己的 gate 另外要求 alias 模式的 target 非空），或經 IP／主機名（不經 alias）連到這台的 restic member。訊息只列 `主機 (group)`。原因：per-repository 的 `s3.json` 沒有 `pilot` Admin identity，這些使用者會在 gateway 重啟後全部 `Access Denied`，apply 卻是綠的 |
 
 **seaweedfs-s3 的兩種模式**（見 `docs/verification/seaweedfs-s3.md` §5）：所有使用這台 S3 的 member 只有一組 key 且都在 bucket
 根目錄時，維持單一 `pilot` identity（`s3.json` 與 v1.6 逐 byte 相同）；有 member 設了 prefix 或用了不同的 key 時，改成每把 key 一個
@@ -363,7 +363,7 @@ identity（`restic-<key 的 sha256 前 8 碼>`，只有 `Read`／`Write`／`List
 thanos-query 的 identity（`thanos_aws_*` 必須等於 `restic_aws_*`）；per-repository 模式沒有它，也還沒有替 Prometheus／Thanos 推導 identity，
 所以同一台 S3 上有它們時，`seaweedfs-s3-apply.yml` 會在寫入任何檔案之前拒絕（沒有 prefix、但有多把 key 的 inventory 也一樣：
 原本是 legacy，現在會變成 per-repository）。可行做法：拿掉所有 `restic_s3_prefix`、所有 restic member 共用一把 key（回到 legacy，行為與
-v1.6 完全相同）；或把 Prometheus／thanos-query 的 `thanos_s3_endpoint` 指到另一台 S3。minimal PoC（nexus 同機有 Prometheus 與
+v1.6 完全相同）；或把 Prometheus／thanos-query 的 `thanos_s3_endpoint` 改成指到另一台 S3 的**非 alias** endpoint（走 alias 的 consumer 一律被視為這台的使用者，所以多台 S3 的 inventory 在 per-repository 模式下不能讓它們經 alias 用另一台）。minimal PoC（nexus 同機有 Prometheus 與
 thanos-query）在為其他使用者推導 identity 完成之前不能設 `restic_s3_prefix`（見 `docs/runbooks/minimal-poc-configuration.md`）。
 已知未涵蓋（P3，沒有修）：用 `restic_s3_target_host` 指到「另一台」S3 的 member，它的 key 與 secret 仍會被寫進這台 S3 的 `s3.json`。
 

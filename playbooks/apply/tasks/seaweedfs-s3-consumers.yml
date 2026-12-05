@@ -9,10 +9,18 @@
 # are created by `weed shell`, which does not go through an identity). This file
 # finds those users so the caller can refuse before anything is written.
 #
-# Inputs (facts of the including play; no gathered facts are used):
+# Inputs (facts of the including play):
 #   restic_repo_members   from tasks/restic-repositories.yml, which the caller
 #                         includes first
-#   inventory_hostname, ansible_host   this S3 server's own names
+#   this S3 server's own names, every one read with a default (a play without
+#   gathered facts, such as the unit-test harness, has none of the ansible_*):
+#     inventory_hostname, ansible_host, ansible_fqdn, ansible_hostname,
+#     ansible_all_ipv4_addresses, ansible_all_ipv6_addresses, and
+#     <inventory_hostname>.<freeipa_domain> when freeipa_domain is set.
+#   The set is best effort: a name this play cannot know (a DNS alias, a CNAME)
+#   is not in it. Not being in it only matters for a non-alias endpoint, which is
+#   a legitimate way to reach an external S3 server and so cannot be refused on
+#   suspicion.
 #
 # Output (no secret, no value derived from a secret):
 #   seaweedfs_s3_consumers  [{host, group, uses_this_server}]
@@ -26,10 +34,16 @@
 # A registered host uses this server when
 #   - its endpoint's host part is one of this server's names, or
 #   - it is in alias mode (the endpoint's host part IS the alias, the
-#     consumers' own thanos_s3_alias_mode, issue #506) and its target host is
-#     unset (the consumer auto-detects the inventory's S3 host) or is one of this
-#     server's names. An alias endpoint whose target host is another server is
-#     that server's consumer, not this one's.
+#     consumers' own thanos_s3_alias_mode, issue #506), WHATEVER its
+#     thanos_s3_target_host says. The alias is resolved on the consumer to the
+#     target host, and the target host may be this server under any name (an IP, an
+#     FQDN, a short name) that this play cannot enumerate, so a target that does
+#     not match one of the names above proves nothing. The consumer's own gate
+#     separately requires a non-empty target in alias mode; nothing detects the S3
+#     host for it. An inventory with several S3 servers that points Prometheus or
+#     Thanos at another one through the alias is therefore refused too (PR 2 does
+#     not support per-repository mode next to such a consumer; use a non-alias
+#     external endpoint for it, or drop restic_s3_prefix and the extra keys).
 # A restic-backup member that is NOT self-hosted (its repository does not go
 # through the alias) uses this server when its repository URL's host is one of
 # this server's names; self-hosted members are the ones the identities cover.
@@ -42,7 +56,13 @@
   ansible.builtin.set_fact:
     seaweedfs_s3_consumer_candidates: []
     seaweedfs_s3_consumers: []
-    seaweedfs_s3_server_names: "{{ [inventory_hostname, (ansible_host | default(inventory_hostname, true))] | map('string') | map('lower') | list }}"
+    seaweedfs_s3_server_names: >-
+      {{ ([inventory_hostname, (ansible_host | default(inventory_hostname, true)),
+           (ansible_fqdn | default('', true)), (ansible_hostname | default('', true))]
+          + (ansible_all_ipv4_addresses | default([], true))
+          + (ansible_all_ipv6_addresses | default([], true))
+          + ([inventory_hostname ~ '.' ~ freeipa_domain] if ((freeipa_domain | default('', true)) | string) != '' else []))
+         | map('string') | map('lower') | reject('equalto', '') | unique | list }}
   tags: [always]
 
 - name: "S3 consumers — list the hosts of every registered consumer group"
@@ -56,14 +76,12 @@
         alias_default: thanos-s3-backend
         port_var: thanos_s3_port
         port_default: 8333
-        target_var: thanos_s3_target_host
       - group: thanos-query
         endpoint_var: thanos_s3_endpoint
         alias_var: thanos_s3_alias
         alias_default: thanos-s3-backend
         port_var: thanos_s3_port
         port_default: 8333
-        target_var: thanos_s3_target_host
   loop: "{{ _registry }}"
   loop_control:
     label: "{{ item.group }}"
@@ -76,16 +94,20 @@
            'host': item.0,
            'group': item.1.group,
            'uses_this_server': ((_endpoint_host in seaweedfs_s3_server_names)
-                                or ((_alias_mode | bool)
-                                    and (_target == '' or _target in seaweedfs_s3_server_names)))
+                                or (_alias_mode | bool))
          }] }}
   vars:
     _alias: "{{ hostvars[item.0][item.1.alias_var] | default(item.1.alias_default) }}"
     _port: "{{ hostvars[item.0][item.1.port_var] | default(item.1.port_default) }}"
     _endpoint: "{{ hostvars[item.0][item.1.endpoint_var] | default(_alias ~ ':' ~ _port) }}"
-    _endpoint_host: "{{ _endpoint | string | split(':') | first | lower }}"
+    _endpoint_text: "{{ _endpoint | string | lower }}"
+    # The host part for comparison with this server's names. An IPv6 literal has to
+    # be bracketed (`[fd00::40]:8333`) to carry a port; the consumers' own
+    # alias-mode test below keeps `split(':') | first`, which is what they run.
+    _endpoint_host: >-
+      {{ _endpoint_text.split(']')[0][1:] if _endpoint_text.startswith('[')
+         else (_endpoint_text if _endpoint_text.count(':') > 1 else _endpoint_text.split(':')[0]) }}
     _alias_mode: "{{ (_endpoint | string | split(':') | first | lower) == (_alias | string | lower) }}"
-    _target: "{{ hostvars[item.0][item.1.target_var] | default('', true) | string | lower }}"
   loop: "{{ seaweedfs_s3_consumer_candidates }}"
   loop_control:
     label: "{{ item.1.group }}/{{ item.0 }}"

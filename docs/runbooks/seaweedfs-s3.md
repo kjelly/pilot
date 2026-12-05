@@ -146,7 +146,9 @@ apply playbook 對 `stage=prod` 有 `assert` 擋著，沒帶這個變數不給�
   `weed shell` 建立，不經 identity）。所以只要 per-repository 模式下有其他服務在用這台 S3（登記表見
   `playbooks/apply/tasks/seaweedfs-s3-consumers.yml`），apply 在寫入任何檔案之前就 `FATAL(seaweedfs_s3_unmanaged_consumer)`，
   訊息只列 `主機 (group)`。沒有 prefix 但有多把 key 的 inventory（原本是 legacy）也一樣。legacy 模式完全不受影響。
-  做法：拿掉 prefix 並讓所有 restic member 共用一把 key，或把那些服務指到另一台 S3。
+  走 alias 的 Prometheus／thanos-query 一律視為這台的使用者（不看 `thanos_s3_target_host`，因為 target 可以是這台的任何名稱）；endpoint 則與這台的
+  所有名稱（inventory 名稱、`ansible_host`、FQDN、短名、任一 IP）比對。做法：拿掉 prefix 並讓所有 restic member 共用一把 key，或把那些服務改成
+  非 alias 的外部 endpoint 指到另一台 S3。minimal PoC 與多台 S3 的 inventory 在 per-repository 模式下因此不能讓 Prometheus／Thanos 走 alias。
 - 同一把 key 用在不同的 repository：identity 是它們的聯集，apply 輸出 `WARN(restic_shared_key_across_repositories)`。
 - `s3.json` 內容改變（新增、移除成員或換 key，包含從 legacy 搬到 per-repository 而移除 Admin identity）會重啟 S3 gateway，
   因為 SeaweedFS 只在啟動時讀它；撤銷因此在重啟後生效。
