@@ -283,7 +283,8 @@ func TestCheckWorkspaceCompleteness_ResticS3EitherOrOKWhenSeaweedfsS3Present(t *
 // covers a review finding on top of #1: the carve-out must not apply once
 // restic_repository has been explicitly set to something — even a blank
 // string. restic-backup-apply.yml's own auto-detect task only fires `when:
-// ... and (restic_s3_alias in restic_repository) and ...`; an explicit blank
+// ... and <this member is self-hosted> and ...` (the URL host part equals the
+// alias; `restic_repo_members.selfhosted`); an explicit blank
 // value makes that condition false too, so this would silently strand the
 // deploy with no real destination instead of the fail-fast this gate
 // promises.

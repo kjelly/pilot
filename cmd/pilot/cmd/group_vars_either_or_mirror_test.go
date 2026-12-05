@@ -35,30 +35,24 @@ type eitherOrSide struct {
 	gate func(task map[string]any) bool
 	// aliasVar and endpointVar are the playbook's names for the two inputs.
 	aliasVar, endpointVar, targetVar string
-	// effectiveVar, when non-empty, is the variable the gate really reads when it
-	// is not the endpoint input itself: the playbook derives it from the input
-	// (restic-backup-apply.yml: restic_repository_effective, from
-	// tasks/restic-repositories.yml) before the gate. The harness sets it the way
-	// production does: the endpoint when it is non-empty, otherwise
-	// emptyDefault(alias), the default location, which goes through the alias.
-	// A blank endpoint therefore reaches the gate as the alias, and the playbook
-	// refuses it exactly as the Go preflight does (no goStricter exception).
-	effectiveVar string
-	emptyDefault func(alias string) string
+	// resolver, when non-empty, is the shared task file the playbook includes
+	// before its gate (restic-backup-apply.yml: tasks/restic-repositories.yml,
+	// which computes restic_repo_members, and its `selfhosted` is what the gate
+	// reads). The harness runs the real file with the row's alias and endpoint as
+	// this host's variables, then the gate: nothing about the default location or
+	// the URL parsing is copied into the test. A blank endpoint therefore reaches
+	// the gate as the default alias URL and the playbook refuses it exactly as the
+	// Go preflight does (no goStricter exception).
+	resolver string
 }
 
 // gateVar is the name of the variable the destination gate reads.
-func (s eitherOrSide) gateVar() string {
-	if s.effectiveVar != "" {
-		return s.effectiveVar
-	}
-	return s.endpointVar
-}
+func (s eitherOrSide) gateVar() string { return s.endpointVar }
 
 // blankIsStricterInGo reports whether a blank endpoint passes the playbook gate
 // while the Go preflight refuses it (the prometheus and thanos-query case: the
 // gate reads the blank endpoint itself, and blank is not the alias).
-func (s eitherOrSide) blankIsStricterInGo() bool { return s.effectiveVar == "" }
+func (s eitherOrSide) blankIsStricterInGo() bool { return s.resolver == "" }
 
 var eitherOrSides = map[string]struct {
 	playbook string
@@ -73,8 +67,7 @@ var eitherOrSides = map[string]struct {
 	"restic-backup": {"playbooks/apply/restic-backup-apply.yml", eitherOrSide{
 		gate:     eitherOrTaskNamed("Gate: backup destination must be resolvable"),
 		aliasVar: "restic_s3_alias", endpointVar: "restic_repository", targetVar: "restic_s3_target_host",
-		effectiveVar: "restic_repository_effective",
-		emptyDefault: resticDefaultRepository}},
+		resolver: "playbooks/apply/tasks/restic-repositories.yml"}},
 }
 
 func eitherOrTaskNamed(name string) func(map[string]any) bool {
@@ -152,6 +145,9 @@ func eitherOrRows(defaultAlias string) []eitherOrRow {
 		{alias: defaultAlias, endpoint: "s3:https://" + defaultAlias + ".example.net:8333/bucket"},
 		{alias: defaultAlias, endpoint: "s3:https://" + upper + ":8333/bucket"},
 		{alias: defaultAlias, endpoint: "s3:https://s3.example.net/bucket"},
+		{alias: defaultAlias, endpoint: "s3:https://" + defaultAlias + "/bucket"},
+		{alias: defaultAlias, endpoint: "s3:https://" + defaultAlias + ".corp.example/ext"},
+		{alias: defaultAlias, endpoint: "s3:http://[fd00::1]:8333/bucket"},
 		{alias: defaultAlias, endpoint: "", goStricter: true},
 		{alias: "s3.internal", endpoint: "s3.internal:9000"},
 		{alias: "s3.internal", endpoint: "S3.Internal:9000"},
@@ -181,14 +177,15 @@ func eitherOrAnsibleVerdicts(t *testing.T, playbook string, side eitherOrSide, r
 	var blocks []any
 	for i, row := range rows {
 		facts := map[string]any{side.aliasVar: row.alias, side.endpointVar: row.endpoint, side.targetVar: ""}
-		if side.effectiveVar != "" {
-			effective := row.endpoint
-			if effective == "" {
-				effective = side.emptyDefault(row.alias)
-			}
-			facts[side.effectiveVar] = effective
-		}
 		block := []any{map[string]any{"ansible.builtin.set_fact": facts}}
+		if side.resolver != "" {
+			// The playbook's own include: the alias goes in as restic_repo_alias and
+			// this host is listed although it is in no group.
+			block = append(block, map[string]any{
+				"ansible.builtin.include_tasks": filepath.Join(repoRootForTest(t), side.resolver),
+				"vars":                          map[string]any{"restic_repo_alias": "{{ " + side.aliasVar + " }}", "restic_repo_include_self": true},
+			})
+		}
 		block = append(block, tasks...)
 		block = append(block, map[string]any{"ansible.builtin.debug": map[string]any{"msg": fmt.Sprintf("CASE %d PASSED", i)}})
 		blocks = append(blocks, map[string]any{
@@ -293,39 +290,26 @@ func TestGroupVarsEitherOrCatalogSplitsTheTwoMeanings(t *testing.T) {
 		}
 		readsMode := covered.side.mode != "" && strings.Contains(string(raw), covered.side.mode)
 		substring := regexp.MustCompile(covered.side.aliasVar + `\s+(not\s+)?in\s+` + covered.side.gateVar() + `\b`).Match(raw)
+		if req.URLHost {
+			// restic-backup: the gate reads the resolver's `selfhosted` for this
+			// member, never the substring, and the entry says so.
+			if req.HostEquals || readsMode {
+				t.Errorf("%s: URLHost entries are neither HostEquals nor alias-mode: HostEquals=%v readsMode=%v", req.Stem, req.HostEquals, readsMode)
+			}
+			text := string(raw)
+			if !strings.Contains(text, "restic_repo_members") || !strings.Contains(text, ").selfhosted") {
+				t.Errorf("%s: URLHost=true but the playbook does not read the resolver's selfhosted", req.Stem)
+			}
+			if substring {
+				t.Errorf("%s: URLHost=true but the playbook still tests a substring of the endpoint", req.Stem)
+			}
+			continue
+		}
 		if req.HostEquals != readsMode {
 			t.Errorf("%s: HostEquals=%v but the playbook reads the alias-mode fact: %v", req.Stem, req.HostEquals, readsMode)
 		}
 		if req.HostEquals == substring {
 			t.Errorf("%s: HostEquals=%v but the playbook tests a substring of the endpoint: %v", req.Stem, req.HostEquals, substring)
 		}
-	}
-}
-
-// resticDefaultRepository is the location tasks/restic-repositories.yml gives a
-// member with no restic_repository and no restic_s3_prefix: the alias, the
-// default port and the default bucket. The harness above uses it for a blank
-// endpoint; TestResticDefaultRepositoryMatchesTheSharedComputation keeps the three
-// pieces equal to the playbook's own.
-func resticDefaultRepository(alias string) string {
-	return "s3:http://" + alias + ":8333/pilot-restic-backup"
-}
-
-func TestResticDefaultRepositoryMatchesTheSharedComputation(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join(repoRootForTest(t), "playbooks/apply/tasks/restic-repositories.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(raw)
-	for _, want := range []string{
-		"'s3:http://' ~ _alias ~ ':' ~ (hostvars[item].restic_s3_port | default(8333, true))",
-		"(hostvars[item].restic_s3_bucket | default('pilot-restic-backup', true))",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("tasks/restic-repositories.yml no longer computes the default repository as %q; update resticDefaultRepository to match", want)
-		}
-	}
-	if got := resticDefaultRepository("ALIAS"); got != "s3:http://ALIAS:8333/pilot-restic-backup" {
-		t.Errorf("resticDefaultRepository = %q", got)
 	}
 }
