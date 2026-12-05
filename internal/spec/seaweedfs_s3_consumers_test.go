@@ -1,8 +1,10 @@
 package spec
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -55,23 +57,61 @@ var (
 	s3RealErr   string
 )
 
-// s3RealNames runs the production gate once on a per-repository inventory and
-// returns what it computed for this machine: the names, and the registered result
-// of the host's current network read.
+// s3RealNames asks Ansible directly (not through the playbook under test) what
+// this machine reports now: the same narrow setup call the gate makes. The
+// oracle must not depend on the code being tested: a mutated gate that reads no
+// address would otherwise make "the machine has no address" and skip the very
+// test that should fail.
 func s3RealNames(t *testing.T) s3Facts {
 	t.Helper()
 	s3RealOnce.Do(func() {
-		h := newResticHarness(t)
-		k1, s1, k2, s2 := randHex(t), randHex(t), randHex(t), randHex(t)
-		run := h.run(s3ConsumerOpts(h, perRepoMembers(k1, s1, k2, s2), nil))
-		if run.Failed() {
-			s3RealErr = run.failureMsg()
+		ansible, err := exec.LookPath("ansible")
+		if err != nil {
+			s3RealErr = "ansible is not installed: " + err.Error()
 			return
 		}
-		s3RealFacts = readS3Facts(t, run)
+		home, err := os.MkdirTemp("", "s3-real-names-")
+		if err != nil {
+			s3RealErr = err.Error()
+			return
+		}
+		defer os.RemoveAll(home)
+		cfg := home + "/ansible.cfg"
+		if err := os.WriteFile(cfg, []byte("[defaults]\n"), 0o600); err != nil {
+			s3RealErr = err.Error()
+			return
+		}
+		args := `{"gather_subset":["!all","!min","network","platform"],"filter":["ansible_all_ipv4_addresses","ansible_all_ipv6_addresses","ansible_fqdn","ansible_hostname"]}`
+		cmd := exec.Command(ansible, "localhost", "-i", "localhost,", "-c", "local", "-m", "ansible.builtin.setup", "-a", args)
+		cmd.Env = append(os.Environ(), "ANSIBLE_HOME="+home, "ANSIBLE_CONFIG="+cfg, "ANSIBLE_LOCAL_TEMP="+home+"/tmp", "ANSIBLE_NOCOLOR=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			s3RealErr = fmt.Sprintf("ansible setup failed: %v\n%s", err, out)
+			return
+		}
+		text := string(out)
+		i := strings.Index(text, "=> ")
+		if i < 0 {
+			s3RealErr = "no JSON in the ansible output: " + text
+			return
+		}
+		var parsed struct {
+			Facts struct {
+				V4       []string `json:"ansible_all_ipv4_addresses"`
+				V6       []string `json:"ansible_all_ipv6_addresses"`
+				FQDN     string   `json:"ansible_fqdn"`
+				Hostname string   `json:"ansible_hostname"`
+			} `json:"ansible_facts"`
+		}
+		if err := json.Unmarshal([]byte(text[i+3:]), &parsed); err != nil {
+			s3RealErr = "the ansible output is not JSON: " + err.Error()
+			return
+		}
+		s3RealFacts.Fresh.V4, s3RealFacts.Fresh.V6 = parsed.Facts.V4, parsed.Facts.V6
+		s3RealFacts.Fresh.FQDN, s3RealFacts.Fresh.Hostname = parsed.Facts.FQDN, parsed.Facts.Hostname
 	})
 	if s3RealErr != "" {
-		t.Fatalf("the probe run of the gate failed: %s", s3RealErr)
+		t.Fatalf("could not read this machine's addresses: %s", s3RealErr)
 	}
 	return s3RealFacts
 }
@@ -387,9 +427,10 @@ func TestRegression_SeaweedS3ServerNamesAreComplete(t *testing.T) {
 	t.Run("every source, lower-cased", func(t *testing.T) {
 		t.Parallel()
 		f := probe(t, map[string]any{"freeipa_domain": strings.ToUpper(s3ServerDomain), "ipa_client_fqdn": strings.ToUpper(s3ServerFQDN)})
-		want := lower("localhost", s3ServerAddr, "localhost."+s3ServerDomain, s3ServerFQDN, f.Fresh.FQDN, f.Fresh.Hostname)
-		want = append(want, lower(f.Fresh.V4...)...)
-		want = append(want, lower(f.Fresh.V6...)...)
+		real := s3RealNames(t).Fresh
+		want := lower("localhost", s3ServerAddr, "localhost."+s3ServerDomain, s3ServerFQDN, real.FQDN, real.Hostname)
+		want = append(want, lower(real.V4...)...)
+		want = append(want, lower(real.V6...)...)
 		for _, name := range want {
 			if !slices.Contains(f.Names, name) {
 				t.Errorf("%q is missing from the names %v", name, f.Names)
@@ -400,16 +441,17 @@ func TestRegression_SeaweedS3ServerNamesAreComplete(t *testing.T) {
 				t.Errorf("name %q is empty or not lower-case", name)
 			}
 		}
-		if len(f.Fresh.V4)+len(f.Fresh.V6) == 0 {
-			t.Fatal("the probe read no address of this machine")
+		if len(real.V4)+len(real.V6) == 0 {
+			t.Fatal("this machine reports no address")
 		}
 	})
 	t.Run("no domain and no ipa_client_fqdn: only the inventory name, ansible_host and the fresh read", func(t *testing.T) {
 		t.Parallel()
 		f := probe(t, nil)
-		want := lower("localhost", s3ServerAddr, f.Fresh.FQDN, f.Fresh.Hostname)
-		want = append(want, lower(f.Fresh.V4...)...)
-		want = append(want, lower(f.Fresh.V6...)...)
+		real := s3RealNames(t).Fresh
+		want := lower("localhost", s3ServerAddr, real.FQDN, real.Hostname)
+		want = append(want, lower(real.V4...)...)
+		want = append(want, lower(real.V6...)...)
 		slices.Sort(want)
 		got := slices.Clone(f.Names)
 		slices.Sort(got)
