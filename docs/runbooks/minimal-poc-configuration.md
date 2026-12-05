@@ -202,15 +202,22 @@ restic_aws_access_key_id: <SeaweedFS S3 identity access key>
 restic_aws_secret_access_key: <SeaweedFS S3 identity secret key>
 restic_password: <restic repository encryption password>
 
-thanos_aws_access_key_id: <必須等於 restic_aws_access_key_id>
-thanos_aws_secret_access_key: <必須等於 restic_aws_secret_access_key>
+thanos_aws_access_key_id: <legacy 模式必須等於 restic_aws_access_key_id>
+thanos_aws_secret_access_key: <legacy 模式必須等於 restic_aws_secret_access_key>
 
 node_exporter_basic_auth_password: <host-monitoring 與 prometheus 共用>
 agent_controller_webhook_secret: <agent-controller 的 Alertmanager webhook bearer token>
 ```
 
 Minimal PoC 使用本專案自建的 signed SeaweedFS S3 時，restic 與 Thanos 必須共用同一組
-S3 identity。`restic_password` 是 repository 加密密碼，不能用 S3 secret 代替。
+S3 identity（這是 legacy 模式的規則：S3 端只有一個 `pilot` identity）。`restic_password` 是
+repository 加密密碼，不能用 S3 secret 代替。
+
+Minimal PoC 的 nexus 同機有 Prometheus 與 thanos-query，所以**在為其他 S3 使用者推導 identity
+完成之前，不能設 `restic_s3_prefix`，也不能讓 restic member 使用不同的 key**：那會讓
+`seaweedfs-s3-apply.yml` 進入 per-repository 模式，而它的 `s3.json` 沒有 Prometheus／Thanos 用的
+identity；apply 在寫入任何檔案之前會 `FATAL(seaweedfs_s3_unmanaged_consumer)`（見
+`docs/runbooks/restic-backup.md` §5.2）。
 
 `group_vars/alertmanager.yml` 不需要任何生效中的設定:沒設 `alertmanager_receiver_mode` 也沒有
 `alertmanager_config` 時,playbook 套用內建的 sandbox `null` receiver(帶 issue #11 的兩條 inhibit

@@ -143,6 +143,40 @@
           {{ _keys | zip(_secrets) | rejectattr('0', 'equalto', '') | map('join', ':') | map('hash', 'sha256') | unique | list }}
       no_log: true
 
+    # Per-repository mode replaces the single `pilot` identity (Admin/Read/Write,
+    # not limited to a bucket) with identities derived from the restic members
+    # alone. Prometheus and Thanos use the same S3 server with their own
+    # credential (thanos_aws_*, bucket pilot-thanos-metrics) and, in legacy mode,
+    # that credential is the `pilot` one: after the gateway restarts with the
+    # per-repository file they are all Access Denied, with a green apply (the
+    # buckets are made by `weed shell`, not through an identity). Deriving an
+    # identity for them is not done here, so the combination is refused: the
+    # restic members must be the only users of this S3 server in this mode.
+    # Legacy mode is not touched (it still renders the `pilot` identity).
+    - name: "Find the other services that use this S3 server (per-repository mode only)"
+      tags: [always]
+      ansible.builtin.include_tasks:
+        file: tasks/seaweedfs-s3-consumers.yml
+        apply:
+          tags: [always]
+      when: seaweedfs_s3_mode == 'per-repository'
+
+    - name: "Gate: per-repository mode must not take access away from another S3 user"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - >-
+            seaweedfs_s3_mode != 'per-repository'
+            or (seaweedfs_s3_consumers | selectattr('uses_this_server') | list | length == 0)
+        fail_msg: >-
+          FATAL(seaweedfs_s3_unmanaged_consumer) the restic-backup members need per-repository S3 identities
+          (a restic_s3_prefix, or more than one access key), but other services use this S3 server too:
+          {% for c in (seaweedfs_s3_consumers | default([]) | selectattr('uses_this_server') | list) %}{{ c.host }} ({{ c.group }}){{ ', ' if not loop.last else '' }}{% endfor %}.
+          The per-repository s3.json has one limited identity per restic access key and no Admin identity, so those
+          services would get Access Denied as soon as the S3 gateway restarts. Either remove every restic_s3_prefix
+          and use one access key for all restic-backup members (the default: the single shared identity that
+          every user of this server can use), or point those services at another S3 server. Nothing was written.
+
     # One identity per access key id. The name carries a hash of the key, never
     # the key; the secret is the one G4 guarantees the key has.
     - name: "Derive one S3 identity per access key id (per-repository mode)"

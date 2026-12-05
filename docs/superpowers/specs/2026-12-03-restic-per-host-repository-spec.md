@@ -60,6 +60,12 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
   - 建立的 bucket＝`seaweedfs_extra_buckets` 加上所有 member 的 bucket，去重排序。
 - 撤銷：member 從 `restic-backup` 移走（或換了 access key）後，下一次 seaweedfs-s3 apply 的 `s3.json` 不再有它的 identity，容器因 `s3.json` 變更而重啟（現有行為）。它的 repository 資料**不會被刪**。
 - 警告 `WARN(restic_shared_key_across_repositories)`：同一個 access key 被用在不同 repository 時，那個 identity 會得到這些 repository 的聯集，彼此讀得到。不 fail：現有部署常用全域 `-e restic_aws_*`，一換 prefix 就 fail 會擋死遷移。
+- **其他 S3 使用者的 fail-closed gate（PR 2 review，P2）**：legacy 的單一 `pilot` identity（`Admin`/`Read`/`Write`，不限 bucket）同時是 Prometheus（`thanos_aws_*`，bucket `pilot-thanos-metrics`）與 thanos-query 的 identity，因為 thanos 的 key 必須等於 restic 的 key；`seaweedfs-s3-apply.yml` 是 `s3.json` 唯一的寫入者，per-repository 模式只從 restic member 推導 identity，所以那個 identity 被拿掉之後，這些使用者在 gateway 重啟時全部 `Access Denied`，而 apply 全綠（bucket 由 `weed shell` 建立，不經 identity）。保守預設：**per-repository 模式下，只要有任何非 restic 的 S3 使用者在用這台 S3，就在寫入任何檔案之前 `FATAL(seaweedfs_s3_unmanaged_consumer)`**（只列 `主機 (group)`，不含 key 或 secret）。
+  - 誰算「使用這台」：登記表（`playbooks/apply/tasks/seaweedfs-s3-consumers.yml`，目前登記 `prometheus`、`thanos-query`）的主機，其 endpoint 的主機部分是這台的名稱（inventory 名稱或 `ansible_host`，不分大小寫），或處於 alias 模式（endpoint 的主機部分**等於** alias，與 consumer playbook 的 `thanos_s3_alias_mode` 同一個判斷，不是子字串，#506）且 `thanos_s3_target_host` 未設（consumer 會自動取 inventory 的 S3 主機）或是這台的名稱；alias 模式但 target 指到別台 S3 的屬於那一台。restic 端：不經 alias（非自建）、但 repository URL 的主機是這台的 member 也算。這些使用者的 key 是否被 restic member 涵蓋，一律視為未涵蓋（不去比對）。
+  - 沒有 prefix、但有多把 key 的 inventory（base 是 legacy、HEAD 會變 per-repository）也在這個 gate 範圍內，同樣一律 FATAL（保守預設）。
+  - legacy 模式完全不動（D8）：不評估使用者、`s3.json` 與 gateway 行為不變。
+  - 登記表是 task 內部資料，不是 inventory 輸入；它與 contract bindings、consumer playbook 預設值的一致性由 `internal/spec/seaweedfs_s3_consumers_registry_test.go` 鎖住（§5.7）。
+  - 可行做法（訊息也這樣寫）：拿掉所有 `restic_s3_prefix`、所有 restic member 共用一把 key 回到 legacy；或把那些服務指到另一台 S3。
 
 ### 3.5 restic-maintenance 的改動（D7）
 
@@ -101,6 +107,7 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 - **A15** 不處理 repository 內容的遷移，也不處理 U3（舊快照的 `host` 欄位是 OS hostname）。
 - **A16（實作時加入）** G2 只比較**同一個 S3 server** 的同一個 bucket：兩台主機用同名 bucket 但 `restic_s3_target_host` 不同，是兩個不同的物件儲存，不衝突（`restic_repo_members` 的 `store` 欄位）。PR 1 的測試原本就有「同一個預設 alias 指向兩個不同 S3 host」的案例。
 - **A17（實作時加入）** legacy 模式只在「這台 S3 主機自己有 `restic_aws_*`」時才渲染 `s3.json`（與 v1.84 相同）；member 有 key 但 S3 主機沒有時仍是匿名模式，不改變既有行為。per-repository 模式不依賴 S3 主機自己的 key。
+- **A18（PR 2 review 加入）** per-repository 模式只支援「restic member 是這台 S3 唯一的使用者」。同一台 S3 上還有 Prometheus／thanos-query 等其他使用者時，gate 拒絕（§3.4），因為本 PR 不為它們推導 identity。
 
 ### 5.2 未知項
 
@@ -128,7 +135,7 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 
 - `docs/verification/restic-backup.md`（v1.7，新增 C13）、`restic-maintenance.md`（v0.3）、`seaweedfs-s3.md`（變更紀錄與 §5）
 - `contracts/restic-backup.yaml`（新增 `restic_s3_prefix`、C13 的 traceability 豁免）、`contracts/restic-maintenance.yaml`（`hostCardinality`）、`contracts/seaweedfs-s3.yaml`（regression test 清單）
-- `playbooks/apply/tasks/restic-repositories.yml`（新）、`restic-backup-apply.yml`、`restic-maintenance-apply.yml`、`seaweedfs-s3-apply.yml`
+- `playbooks/apply/tasks/restic-repositories.yml`（新）、`playbooks/apply/tasks/seaweedfs-s3-consumers.yml`（新，§3.4 的其他使用者登記表）、`restic-backup-apply.yml`、`restic-maintenance-apply.yml`、`seaweedfs-s3-apply.yml`
 - `internal/spec/restic_*_test.go`、`seaweedfs_s3_regression_test.go`、新的 per-repository 行為測試；`cmd/pilot/cmd/tag_coverage_spec_restic_backup_test.go`（C13 豁免）
 - `group_vars/restic-backup.example.yml`、`group_vars/restic-maintainer.example.yml`、`docs/runbooks/restic-backup.md`、`inventory.example.yml`、`DELIVERY.md`、AGENTS.md（§4.3.1 對 maintainer 數量的說明、§4.2、changelog）
 - vm-target：新的 topology（SeaweedFS、兩台共用一個 repository 的 member、一台私有 prefix 的 member，含 EL9），以及撤銷與 gate 的失敗路徑 arm
@@ -138,3 +145,5 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 - 一台 maintainer 管全部 repository（集中持有所有人的備份密鑰）、append-only／immutability 的評估、`pilot edit` 的 vault 操作體驗、`pilot deploy` 的 preflight 警告：PR 3。
 - 既有 repository 的快照搬遷（`restic copy`）與 U3。
 - 舊模式 `s3.json` 的 JSON 注入問題（#391）。
+- 為其他 S3 使用者推導 identity（例如把 Prometheus／Thanos 的 key 與 `pilot-thanos-metrics` 也寫進 per-repository 的 `s3.json`，讓 per-repository 模式能與它們共存）：不在本 PR，本 PR 只做 §3.4 的 fail-closed gate；minimal PoC（nexus 同機有 Prometheus 與 thanos-query）在這個做完之前不能設 `restic_s3_prefix`。
+- 用 `restic_s3_target_host` 指到「另一台」S3 的 member：它的 key 與 secret 仍會被寫進這台 S3 的 `s3.json`（`tasks/restic-repositories.yml` 的 `_target` 與 `seaweedfs-s3-apply.yml` 的 identity 推導只看 restic member，不看它的 repository 實際指向哪台 S3）。這是 P3、本輪沒有修。

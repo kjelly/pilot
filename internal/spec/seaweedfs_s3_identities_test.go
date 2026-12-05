@@ -98,6 +98,8 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 			"Resolve which restic-backup members use this S3 server",
 			"Reset the S3 identity state",
 			"Decide the S3 identity mode",
+			"Find the other services that use this S3 server",
+			"Gate: per-repository mode must not take access away from another S3 user",
 			"Derive one S3 identity per access key id",
 			"Gate: per-repository mode has at least one credential",
 			"Find access keys that are shared across repositories",

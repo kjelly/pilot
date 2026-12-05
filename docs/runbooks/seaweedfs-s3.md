@@ -141,6 +141,12 @@ apply playbook 對 `stage=prod` 有 `assert` 擋著，沒帶這個變數不給�
   `<bucket>`（bucket 根目錄的 repository）或 `<bucket>/<prefix>/*`，**沒有 Admin**。各 member 需要的 bucket 也由這個 playbook 建立。
   SeaweedFS 4.37 實測：`Read|Write|List:<bucket>/<prefix>/*` 能限定在 prefix 內，對鄰居 prefix 的請求回 `Access Denied`
   （restic 輸出見 `internal/spec/testdata/restic-s3-isolation/`），restic 不需要 Admin。
+- **per-repository 模式不能與其他 S3 使用者共存**：Prometheus／thanos-query（`thanos_aws_*`，bucket `pilot-thanos-metrics`）在 legacy 模式
+  靠同一個 `pilot` identity 讀寫；per-repository 的 `s3.json` 沒有它，gateway 重啟後它們全部 `Access Denied`，而 apply 是綠的（bucket 由
+  `weed shell` 建立，不經 identity）。所以只要 per-repository 模式下有其他服務在用這台 S3（登記表見
+  `playbooks/apply/tasks/seaweedfs-s3-consumers.yml`），apply 在寫入任何檔案之前就 `FATAL(seaweedfs_s3_unmanaged_consumer)`，
+  訊息只列 `主機 (group)`。沒有 prefix 但有多把 key 的 inventory（原本是 legacy）也一樣。legacy 模式完全不受影響。
+  做法：拿掉 prefix 並讓所有 restic member 共用一把 key，或把那些服務指到另一台 S3。
 - 同一把 key 用在不同的 repository：identity 是它們的聯集，apply 輸出 `WARN(restic_shared_key_across_repositories)`。
 - `s3.json` 內容改變（新增、移除成員或換 key，包含從 legacy 搬到 per-repository 而移除 Admin identity）會重啟 S3 gateway，
   因為 SeaweedFS 只在啟動時讀它；撤銷因此在重啟後生效。

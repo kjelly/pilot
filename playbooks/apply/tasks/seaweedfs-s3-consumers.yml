@@ -1,0 +1,106 @@
+# Shared task — which other services use THIS SeaweedFS S3 server
+# (kjelly/pilot#473, PR 2 review: docs/superpowers/specs/2026-12-03-restic-per-host-repository-spec.md §3.4).
+#
+# seaweedfs-s3-apply.yml is the only writer of s3.json. In per-repository mode it
+# derives the identities from the restic-backup members alone; the single `pilot`
+# identity (Admin/Read/Write, no bucket limit) that Prometheus and Thanos share
+# with restic in legacy mode is gone, so every one of those users would get
+# Access Denied after the gateway restarts, while the apply is green (the buckets
+# are created by `weed shell`, which does not go through an identity). This file
+# finds those users so the caller can refuse before anything is written.
+#
+# Inputs (facts of the including play; no gathered facts are used):
+#   restic_repo_members   from tasks/restic-repositories.yml, which the caller
+#                         includes first
+#   inventory_hostname, ansible_host   this S3 server's own names
+#
+# Output (no secret, no value derived from a secret):
+#   seaweedfs_s3_consumers  [{host, group, uses_this_server}]
+#
+# The registry below lists the S3 users that are not restic members. It is task
+# data, not an inventory input. An entry is the consumer playbook's own names and
+# defaults: internal/spec/seaweedfs_s3_consumers_registry_test.go keeps it equal
+# to the contracts' bindings (every consumer of seaweedfs-s3's `s3` endpoint is
+# listed) and to the defaults in prometheus-apply.yml and thanos-query-apply.yml.
+#
+# A registered host uses this server when
+#   - its endpoint's host part is one of this server's names, or
+#   - it is in alias mode (the endpoint's host part IS the alias, the
+#     consumers' own thanos_s3_alias_mode, issue #506) and its target host is
+#     unset (the consumer auto-detects the inventory's S3 host) or is one of this
+#     server's names. An alias endpoint whose target host is another server is
+#     that server's consumer, not this one's.
+# A restic-backup member that is NOT self-hosted (its repository does not go
+# through the alias) uses this server when its repository URL's host is one of
+# this server's names; self-hosted members are the ones the identities cover.
+#
+# The accumulators are reset first: set_fact outlives an include and the play,
+# and a host in several groups includes this file more than once in one
+# site.yml run (AGENTS.md section 4.5 point 2).
+---
+- name: "S3 consumers — reset per-include state"
+  ansible.builtin.set_fact:
+    seaweedfs_s3_consumer_candidates: []
+    seaweedfs_s3_consumers: []
+    seaweedfs_s3_server_names: "{{ [inventory_hostname, (ansible_host | default(inventory_hostname, true))] | map('string') | map('lower') | list }}"
+  tags: [always]
+
+- name: "S3 consumers — list the hosts of every registered consumer group"
+  ansible.builtin.set_fact:
+    seaweedfs_s3_consumer_candidates: "{{ seaweedfs_s3_consumer_candidates + (groups.get(item.group, []) | product([item]) | list) }}"
+  vars:
+    _registry:
+      - group: prometheus
+        endpoint_var: thanos_s3_endpoint
+        alias_var: thanos_s3_alias
+        alias_default: thanos-s3-backend
+        port_var: thanos_s3_port
+        port_default: 8333
+        target_var: thanos_s3_target_host
+      - group: thanos-query
+        endpoint_var: thanos_s3_endpoint
+        alias_var: thanos_s3_alias
+        alias_default: thanos-s3-backend
+        port_var: thanos_s3_port
+        port_default: 8333
+        target_var: thanos_s3_target_host
+  loop: "{{ _registry }}"
+  loop_control:
+    label: "{{ item.group }}"
+  tags: [always]
+
+- name: "S3 consumers — decide which registered consumers use this S3 server"
+  ansible.builtin.set_fact:
+    seaweedfs_s3_consumers: >-
+      {{ seaweedfs_s3_consumers + [{
+           'host': item.0,
+           'group': item.1.group,
+           'uses_this_server': ((_endpoint_host in seaweedfs_s3_server_names)
+                                or ((_alias_mode | bool)
+                                    and (_target == '' or _target in seaweedfs_s3_server_names)))
+         }] }}
+  vars:
+    _alias: "{{ hostvars[item.0][item.1.alias_var] | default(item.1.alias_default) }}"
+    _port: "{{ hostvars[item.0][item.1.port_var] | default(item.1.port_default) }}"
+    _endpoint: "{{ hostvars[item.0][item.1.endpoint_var] | default(_alias ~ ':' ~ _port) }}"
+    _endpoint_host: "{{ _endpoint | string | split(':') | first | lower }}"
+    _alias_mode: "{{ (_endpoint | string | split(':') | first | lower) == (_alias | string | lower) }}"
+    _target: "{{ hostvars[item.0][item.1.target_var] | default('', true) | string | lower }}"
+  loop: "{{ seaweedfs_s3_consumer_candidates }}"
+  loop_control:
+    label: "{{ item.1.group }}/{{ item.0 }}"
+  tags: [always]
+
+- name: "S3 consumers — restic-backup members that reach this server without the alias"
+  ansible.builtin.set_fact:
+    seaweedfs_s3_consumers: >-
+      {{ seaweedfs_s3_consumers + [{
+           'host': item.host,
+           'group': 'restic-backup',
+           'uses_this_server': (((item.repository | regex_search('^s3:https?://([^/:]+)', '\1')) | default([''], true) | first | lower)
+                                in seaweedfs_s3_server_names)
+         }] }}
+  loop: "{{ restic_repo_members | rejectattr('selfhosted') | list }}"
+  loop_control:
+    label: "{{ item.host }}"
+  tags: [always]

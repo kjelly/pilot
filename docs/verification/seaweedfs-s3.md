@@ -71,6 +71,7 @@
 | C6–C8   | 預設不掛 `-s3.config` identity 檔，S3 API 對任何 access key（甚至完全不簽章）全部視為匿名 admin  | sandbox | 上 staging/prod 前必須改掛 `seaweedfs_s3_config_path`（vault 提供的 s3.json），屆時 C6–C8 這三條 anonymous smoke-test row 會因 403 fail——預期行為，需另外用帶簽章的探測或調整 bucket policy |
 | C6–C8   | **簽章模式下不適用**（`seaweedfs_s3_config_path` 有值，包含下面的 per-repository 模式）：anonymous smoke-test row 會因 403 fail，與上一列相同 | 簽章模式 | 同上一列 |
 | —       | **S3 identity 的來源（v1.2）**：預設（legacy）維持單一 `pilot` identity（Admin／Read／Write），內容與 v1.1 逐 byte 相同——適用於「所有使用這台 S3 的 restic-backup member 用同一組 key，且 repository 都在 bucket 根目錄」。只要有 member 設了 `restic_s3_prefix`，或有 member 用不同的 key，就改成 per-repository 模式：每把不同的 `restic_aws_access_key_id` 一個 identity（名稱 `restic-<key 的 sha256 前 8 碼>`），actions 只有 `Read`／`Write`／`List` 限定在該 key 的 member 的 `<bucket>`（根目錄 repository）或 `<bucket>/<prefix>/*`，沒有 Admin | 自建 S3 | 外部 S3（`restic_repository` 自訂）不受影響；隔離由 restic-backup.md 的 C13 驗證 |
+| —       | **per-repository 模式只支援 restic member 是這台 S3 唯一的使用者（v1.2）**：legacy 的 `pilot` identity 同時是 Prometheus／thanos-query 的 identity，per-repository 的 `s3.json` 沒有它。同一台 S3 上有其他使用者時，apply 在寫入任何檔案之前 `FATAL(seaweedfs_s3_unmanaged_consumer)`（只列 `主機 (group)`）；沒有 prefix 但有多把 key 的 inventory 也在範圍內。為其他使用者推導 identity 不在本變更 | per-repository 模式 | 移除 `restic_s3_prefix` 並共用一把 key 回到 legacy，或把其他服務指到另一台 S3；row 不變（apply 端的拒絕，不新增 verify row） |
 | C2–C5   | container 剛起時 volume/filer 可能還沒向 master 完成註冊，`/healthz` 短暫非 200                  | 任何    | apply 已加 30×2s 的 S3 gateway readiness poll，仍建議 verify 前等 5–10s |
 
 ## 6. 變更紀錄
@@ -79,4 +80,4 @@
 |------------|------|------|--------|
 | 2026-07-04 | v1.0 | 初版：SeaweedFS S3 gateway spec，單一 `weed server -s3` container，7 rows | sre |
 | 2026-07-04 | v1.1 | C8 DELETE：驗證 S3 API 可匿名刪除 object，補上 CRUD 最後一環；同步更新 §3 row count、§4 PASS 規則、§5 例外 ID、changelog | sre |
-| 2026-12-03 | v1.2 | 依 restic-backup member 衍生 S3 identity（kjelly/pilot#473 PR 2）：預設維持單一 `pilot` identity（內容逐 byte 不變）；有 member 設 `restic_s3_prefix` 或使用不同 key 時，每把 key 一個只限自己 `<bucket>[/<prefix>/*]` 的 identity，沒有 Admin；各 member 需要的 bucket 一併建立；`s3.json` 內容改變會重啟 S3 gateway（SeaweedFS 只在啟動時讀它）。row C1–C8 不變；隔離由 restic-backup.md C13 驗證 | pilot |
+| 2026-12-03 | v1.2 | 依 restic-backup member 衍生 S3 identity（kjelly/pilot#473 PR 2）：預設維持單一 `pilot` identity（內容逐 byte 不變）；有 member 設 `restic_s3_prefix` 或使用不同 key 時，每把 key 一個只限自己 `<bucket>[/<prefix>/*]` 的 identity，沒有 Admin；各 member 需要的 bucket 一併建立；`s3.json` 內容改變會重啟 S3 gateway（SeaweedFS 只在啟動時讀它）。row C1–C8 不變；隔離由 restic-backup.md C13 驗證。per-repository 模式有其他 S3 使用者（Prometheus／thanos-query 等）時 `FATAL(seaweedfs_s3_unmanaged_consumer)`（fail-closed，legacy 不受影響），見 §5 | pilot |
