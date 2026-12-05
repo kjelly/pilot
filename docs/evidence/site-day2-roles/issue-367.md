@@ -34,7 +34,7 @@ Every run used `pilot deploy --dir <ws> --stage sandbox`, with the flags listed 
 | R3 | `--preview-only --limit 'all:!i367-a'` | exit 0, no list | exit 0, lists only `i367-b` `agent-controller` |
 | R4 | `--preview-only --limit agent-controller` (a group) | exit 0, no list | exit 0, lists only `i367-b` `agent-controller` |
 
-In all four rows the full `ansible-playbook --check --diff playbooks/site.yml …` command line was byte-identical between base and candidate (the scratch directory name aside). That covers `--limit` (`localhost,i367-a,i367-b`, `i367-a`, `all:!i367-a` and `agent-controller` respectively), the `-e` arguments and the vault file. Every PLAY RECAP was identical too, with `failed=0` on both. A line-by-line diff of the whole output of each row, run ids aside, showed only the list block and one reworded line of the wizard's opening text (it now says that only roles `site.yml` imports are applied).
+In all four rows the full `ansible-playbook --check --diff playbooks/site.yml …` command line was byte-identical between base and candidate (the scratch directory name aside). That covers `--limit` (`localhost,i367-a,i367-b`, `i367-a`, `all:!i367-a` and `agent-controller` respectively), the `-e` arguments and the vault file. Every PLAY RECAP was identical too, with `failed=0` on both. A line-by-line diff of the whole output of each row, run ids aside, showed only the list block and two lines of the wizard's opening text (one line reworded and one added; together they say that only roles `site.yml` imports are applied and that the rest are listed), apart from blank lines and, in R1, the order of the host output lines.
 
 **R5: `--force`, base and candidate from the same pre-run snapshot.** A real apply; sandbox, so no confirmation is needed.
 - Both nodes were rolled back to the snapshot before each build's run.
@@ -49,7 +49,7 @@ In all four rows the full `ansible-playbook --check --diff playbooks/site.yml �
 
 **R7 (G1): a host that carries only a role site.yml does not run, with `--limit`.** A second workspace had one host `i367-c` (no VM; the address is a documentation address that is never contacted) in group `pilot-access-target-policy` only. Run: `--preview-only --limit i367-c`.
 - Base and candidate: both stop before any `ansible-playbook` call with `selected deployment resolves no active component hosts`, exit 1. The text and exit code are the same.
-- The candidate printed the list for `i367-c` before and after that error; base printed none.
+- The candidate printed the list for `i367-c` twice, both times before the error text; base printed none.
 
 ## Failure paths and arms
 
