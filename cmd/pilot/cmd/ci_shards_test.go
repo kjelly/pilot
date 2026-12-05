@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -191,7 +192,7 @@ func TestCIIntegrationSuitesRemainParallelAndBlocking(t *testing.T) {
 	if err := job.Strategy.Matrix.Decode(&integrationMatrix); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"alert-rules-test", "identity-noop-test", "identity-ssh-cache-test", "identity-secret-test", "freeipa-server-pool-test", "site-day2-roles-test"}
+	want := []string{"alert-rules-test", "identity-noop-test", "identity-ssh-cache-test", "identity-secret-test", "freeipa-server-pool-test", "site-day2-roles-test", "container-host-alias-test"}
 	if !slices.Equal(integrationMatrix.Target, want) || job.Strategy.FailFast {
 		t.Fatal("each required runtime suite must run in its own non-fail-fast matrix job")
 	}
@@ -256,6 +257,13 @@ print(module.ARTIFACT_BASE)`
 const (
 	goShardVerifyStepName  = "Verify actual Go execution"
 	goShardExplainStepName = "Explain a rejected Go shard set (diagnosis only)"
+	goShardEnforceStepName = "Enforce fresh Go shard weights (main only)"
+	// The stale-weights check (TESTING.md section 1.1): it only reads the summary verify-run wrote, fails the job when
+	// a group ran with a fifth or more of its measured time unweighted, and runs on main only (a pull request that
+	// does not touch the Go tests cannot be asked to refresh weights).
+	goShardEnforceRun    = `python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json`
+	goShardEnforceIf     = `github.event_name == 'push' && github.ref == 'refs/heads/main'`
+	goShardSummaryUpload = `go-shards-summary-${{ github.run_attempt }}`
 	// What the diagnostic step may run: it lists this run's artifacts into the runner
 	// temp dir and prints a diagnosis. It never touches the downloaded evidence.
 	goShardExplainList = `gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" > "${RUNNER_TEMP}/run-artifacts.json"`
@@ -334,9 +342,23 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 	// The gate stays exactly as strict as it was: one attempt-scoped download, the whole
 	// matrix, this attempt's prefix. Only a diagnostic step may follow a failure.
 	wantVerify := `python3 scripts/ci-go-test-shards.py verify-run .verification/go-shards --artifact-prefix "` + artifactBase + `${GITHUB_RUN_ATTEMPT}-" --output .verification/go-shards-summary.json`
-	verifyAt, explainAt, downloads := -1, -1, 0
+	verifyAt, explainAt, enforceAt, summaryUploadAt, downloads := -1, -1, -1, -1, 0
 	for i, step := range gate.Steps {
 		switch {
+		case strings.Contains(step.Run, "enforce-freshness"):
+			if enforceAt >= 0 {
+				return fmt.Errorf("shard result gate has more than one enforce-freshness step")
+			}
+			enforceAt = i
+			if step.Run != goShardEnforceRun {
+				return fmt.Errorf("the enforce step must run exactly %q (it reads the summary and nothing else)", goShardEnforceRun)
+			}
+			if step.If != goShardEnforceIf {
+				return fmt.Errorf("the enforce step must run only on pushes to main: if: %q, got %q", goShardEnforceIf, step.If)
+			}
+			if step.ContinueOnError != nil && fmt.Sprint(step.ContinueOnError) != "false" {
+				return fmt.Errorf("the enforce step must not set continue-on-error: a stale weights file must fail the main push")
+			}
 		case strings.Contains(step.Run, "ci-go-test-shards.py explain-rerun"):
 			if explainAt >= 0 {
 				return fmt.Errorf("shard result gate has more than one explain-rerun step")
@@ -362,6 +384,8 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 				return fmt.Errorf("verify step must run exactly %q with no if and no continue-on-error", wantVerify)
 			}
 			verifyAt = i
+		case strings.HasPrefix(step.Uses, "actions/upload-artifact@") && step.With["name"] == goShardSummaryUpload:
+			summaryUploadAt = i
 		case strings.HasPrefix(step.Uses, "actions/download-artifact@"):
 			downloads++
 			if step.Uses != "actions/download-artifact@v4" || step.With["pattern"] != artifactBase+"${{ github.run_attempt }}-*" {
@@ -380,6 +404,15 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 	}
 	if explainAt < verifyAt {
 		return fmt.Errorf("the explain step must come after the verify step")
+	}
+	if summaryUploadAt < 0 {
+		return fmt.Errorf("the go-shards-summary upload step is missing (the enforce step must come after it)")
+	}
+	if enforceAt < 0 {
+		return fmt.Errorf("the enforce-freshness step is missing after the summary upload: want %q with if: %q", goShardEnforceRun, goShardEnforceIf)
+	}
+	if enforceAt < summaryUploadAt || enforceAt < verifyAt {
+		return fmt.Errorf("the enforce step must come after the verify step and the summary upload (the summary is uploaded whether or not the weights are stale)")
 	}
 	if !slices.Contains(ciNeedsList(wf.Jobs["image"].Needs), "go-test-results") {
 		return fmt.Errorf("image must wait for downloaded and independently verified shard events")
@@ -488,6 +521,70 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 			block, rest := ci[start:end], ci[:start]+ci[end:]
 			return strings.Replace(rest, verifyHead, block+verifyHead, 1)
 		}, "must come after the verify step"},
+		{"enforce step removed", func(ci string) string {
+			start, end, ok := ciStepBlock(ci, goShardEnforceStepName)
+			if !ok {
+				t.Fatal("missing enforce step")
+			}
+			return ci[:start] + ci[end:]
+		}, "enforce-freshness step is missing"},
+		{"enforce runs on pull requests too", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", "", 1)
+		}), "only on pushes to main"},
+		{"enforce runs on every ref of a push", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, " && github.ref == 'refs/heads/main'", "", 1)
+		}), "only on pushes to main"},
+		{"enforce runs on any event of main", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "github.event_name == 'push' && ", "", 1)
+		}), "only on pushes to main"},
+		{"enforce runs even after a failure", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "if: github.event_name == 'push'", "if: always() && github.event_name == 'push'", 1)
+		}), "only on pushes to main"},
+		{"enforce may fail softly", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "        run: ", "        continue-on-error: true\n        run: ", 1)
+		}), "must not set continue-on-error"},
+		{"enforce failure swallowed", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "freshness .verification/go-shards-summary.json", "freshness .verification/go-shards-summary.json || true", 1)
+		}), "must run exactly"},
+		{"enforce reads another file", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, ".verification/go-shards-summary.json", ".verification/other.json", 1)
+		}), "must run exactly"},
+		{"enforce only echoed", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "run: python3", "run: echo python3", 1)
+		}), "must run exactly"},
+		{"a second enforce step", func(ci string) string {
+			start, end, ok := ciStepBlock(ci, goShardEnforceStepName)
+			if !ok {
+				t.Fatal("missing enforce step")
+			}
+			return ci[:end] + ci[start:end] + ci[end:]
+		}, "more than one enforce-freshness step"},
+		{"enforce moved before the summary upload", func(ci string) string {
+			start, end, ok := ciStepBlock(ci, goShardEnforceStepName)
+			if !ok {
+				t.Fatal("missing enforce step")
+			}
+			block, rest := ci[start:end], ci[:start]+ci[end:]
+			return strings.Replace(rest, "      - uses: actions/upload-artifact@v4\n        with:\n          name: go-shards-summary-", block+"      - uses: actions/upload-artifact@v4\n        with:\n          name: go-shards-summary-", 1)
+		}, "must come after the verify step and the summary upload"},
+		{"enforce moved before the verification", func(ci string) string {
+			start, end, ok := ciStepBlock(ci, goShardEnforceStepName)
+			if !ok {
+				t.Fatal("missing enforce step")
+			}
+			block, rest := ci[start:end], ci[:start]+ci[end:]
+			return strings.Replace(rest, verifyHead, block+verifyHead, 1)
+		}, "must come after the verify step and the summary upload"},
+		{"summary upload removed", func(ci string) string {
+			head := "      - uses: actions/upload-artifact@v4\n        with:\n          name: go-shards-summary-${{ github.run_attempt }}\n"
+			start := strings.Index(ci, head)
+			if start < 0 {
+				t.Fatal("missing summary upload")
+			}
+			end := strings.Index(ci[start:], "          retention-days: 7\n")
+			return ci[:start] + ci[start+end+len("          retention-days: 7\n"):]
+		}, "summary upload step is missing"},
+		{"enforce subcommand renamed away", replace("scripts/ci-go-test-shards.py enforce-freshness", "scripts/ci-go-test-shards.py matrix"), "enforce-freshness step is missing"},
 		{"explain subcommand renamed away", replace("scripts/ci-go-test-shards.py explain-rerun --artifacts", "scripts/ci-go-test-shards.py matrix --artifacts"), "diagnostic step is missing"},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
@@ -510,6 +607,102 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 	// The Python constant is the source: a ci.yml that no longer matches it is rejected.
 	if err := checkCIGoShardEvidence(ci, strings.TrimSuffix(base, "-")+"s-"); err == nil || !strings.Contains(err.Error(), "upload=false") {
 		t.Fatalf("a different ARTIFACT_BASE must be rejected for the upload name, got %v", err)
+	}
+}
+
+// The enforce step's own text, run the way Actions runs it (`bash -e`), against summaries shaped like verify-run's:
+// the wiring test above pins the text, this one shows that the pinned text really fails a main push on stale weights,
+// names the group, passes at the boundary below the limit, and never turns an unusable summary into a pass.
+// The summaries carry only what enforce-freshness reads; their producer is covered by the verify-run tests in
+// scripts/tests/test_ci_go_test_shards.py.
+func TestCIGoShardEnforceStepFailsOnStaleWeights(t *testing.T) {
+	root := repoRootForTest(t)
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string
+				Run  string
+			}
+		}
+	}
+	if err := yaml.Unmarshal([]byte(readCIYAML(t)), &wf); err != nil {
+		t.Fatal(err)
+	}
+	var run string
+	for _, step := range wf.Jobs["go-test-results"].Steps {
+		if step.Name == goShardEnforceStepName {
+			run = step.Run
+		}
+	}
+	if run != goShardEnforceRun {
+		t.Fatalf("the go-test-results enforce step runs %q, want %q", run, goShardEnforceRun)
+	}
+	group := func(top, unknown float64) map[string]any {
+		return map[string]any{"top_level_seconds": top, "unknown_seconds": unknown}
+	}
+	summary := func(groups map[string]any) string {
+		out, err := json.Marshal(map[string]any{"freshness": map[string]any{"groups": groups}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	for _, c := range []struct {
+		name    string
+		summary string
+		code    int
+		stdout  string // part of stdout (required when the step fails by staleness)
+		stderr  string
+	}{
+		{"fresh weights", summary(map[string]any{"spec": group(1000, 0), "cmd": group(800, 5)}), 0, "", ""},
+		{"just under the limit", summary(map[string]any{"spec": group(1000, 199.9)}), 0, "", ""},
+		{"exactly at the limit", summary(map[string]any{"spec": group(1000, 200)}), 1, "::error title=Go shard weights are stale::", "spec 20.0%"},
+		{"the stale group is named", summary(map[string]any{"spec": group(1000, 100), "cmd": group(1000, 640)}), 1, "cmd 64.0%", "make ci-go-weights-refresh"},
+		{"both groups stale", summary(map[string]any{"spec": group(1000, 630), "cmd": group(1000, 610)}), 1, "spec 63.0%, cmd 61.0%", "TESTING.md section 1.1"},
+		{"a single-shard group has no number", summary(map[string]any{}), 0, "", ""},
+		{"no freshness data is not a pass", `{"samples": []}`, 2, "", "the summary has no weight freshness data"},
+		{"unusable numbers are not a pass", summary(map[string]any{"spec": group(1000, -1)}), 2, "", "unusable weight freshness data for spec"},
+		{"not json is not a pass", `not json`, 2, "", "Go CI evidence rejected:"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "scripts", "ci-go-test-shards.py"), filepath.Join(dir, "scripts", "ci-go-test-shards.py")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, ".verification"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".verification", "go-shards-summary.json"), []byte(c.summary), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-e", "-c", run)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			code := 0
+			if err := cmd.Run(); err != nil {
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Fatal(err)
+				}
+				code = exit.ExitCode()
+			}
+			if code != c.code {
+				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, c.code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stdout.String(), c.stdout) || !strings.Contains(stderr.String(), c.stderr) {
+				t.Fatalf("want stdout to mention %q and stderr %q\nstdout: %s\nstderr: %s", c.stdout, c.stderr, stdout.String(), stderr.String())
+			}
+			if c.code == 0 && (stdout.Len() != 0 || stderr.Len() != 0) {
+				t.Fatalf("a passing check must be silent\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+			}
+		})
 	}
 }
 

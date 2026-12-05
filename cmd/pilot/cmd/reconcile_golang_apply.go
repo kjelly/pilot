@@ -219,7 +219,7 @@ func runGolangApplyUnderLock(ctx context.Context, held *identitylock.Held, prep 
 	runCtx, cancelRun := context.WithTimeout(held.Attach(ctx), timeout)
 	defer cancelRun()
 
-	gate := identityreconcile.NewGate()
+	gate := identityreconcile.NewUsersGroupsGate()
 	session, err := golangConnect(runCtx, prep, dialer, freeiparpc.Config{WriteGate: gate.Check})
 	if err != nil {
 		return nil, err // gate: apply-connect

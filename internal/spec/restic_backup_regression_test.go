@@ -95,9 +95,26 @@ func TestRegression_ResticBackupSpec(t *testing.T) {
 			t.Errorf("%s must depend on the declared timer intent (RESTIC_TIMER_ENABLED), got %q", id, cmd[id])
 		}
 	}
-	for _, id := range []string{"C8", "C9"} {
-		if !strings.Contains(cmd[id], "$((1 - t))") {
-			t.Errorf("%s must also fail when the timer is enabled/active although it was not declared, got %q", id, cmd[id])
+	// A negative assertion must never be derived from a failed query: C8/C9 read
+	// the state with `systemctl show --value` (rc 0 for every state, so a non-zero
+	// rc is an error) and say "unknown" (2) for anything else. The behavior is
+	// executed in restic_backup_timer_rows_test.go; this locks the shape.
+	for id, prop := range map[string]string{"C8": "--property=UnitFileState", "C9": "--property=ActiveState"} {
+		if !strings.Contains(cmd[id], "systemctl show "+prop) || !strings.Contains(cmd[id], "--value") {
+			t.Errorf("%s must read the state with `systemctl show %s --value`, got %q", id, prop, cmd[id])
+		}
+		for _, banned := range []string{"is-enabled", "is-active", "$((1 -"} {
+			if strings.Contains(cmd[id], banned) {
+				t.Errorf("%s must not contain %q (a failed query would read as 'not enabled/active' and be inverted into a pass), got %q", id, banned, cmd[id])
+			}
+		}
+	}
+	for _, id := range []string{"C5", "C6", "C8", "C9"} {
+		if !strings.Contains(cmd[id], `case "${RESTIC_TIMER_ENABLED-false}" in`) {
+			t.Errorf("%s must switch on the intent value with a case (an intent that is not true/false is 2, never 0), got %q", id, cmd[id])
+		}
+		if strings.Contains(cmd[id], "RESTIC_TIMER_ENABLED:-") || strings.Contains(cmd[id], `!= true`) {
+			t.Errorf("%s must not treat every intent other than true as false, got %q", id, cmd[id])
 		}
 	}
 

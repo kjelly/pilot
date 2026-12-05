@@ -29,8 +29,10 @@
 `PrometheusDown` + `HostDown` 等 seed rules），推送到中央的 Alertmanager
 （`alertmanager` 角色）：`prometheus-apply.yml` 套用時透過
 `alertmanager_target_host` 變數把 `alertmanager-backend` 這個別名 pin 進
-`/etc/hosts`，`prometheus.yml` 的 `alerting.alertmanagers` 區塊據此指向
-中央。三者合起來就是「站台收集 → 中央彙總查詢 → 中央統一告警路由」完整
+主機的 `/etc/hosts`，並以 `etc_hosts` 寫進 `pilot-prometheus` 容器（接在
+`pilot-metrics` 網路上的容器用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；
+同理 `thanos_s3_alias` 也寫進 Sidecar、Store Gateway 與 Compactor 容器），
+`prometheus.yml` 的 `alerting.alertmanagers` 區塊據此指向中央。三者合起來就是「站台收集 → 中央彙總查詢 → 中央統一告警路由」完整
 一條鏈路。
 
 跟本專案其他 central+agent 角色對子（`wazuh-manager`/`wazuh-fim`、

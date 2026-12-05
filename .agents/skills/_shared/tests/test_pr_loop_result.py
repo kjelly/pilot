@@ -3,7 +3,9 @@
 Every validation test asserts the reject REASON, not only that something failed, and each gate is
 paired with the case that must pass: a validator that rejects everything, or accepts everything, fails
 one of the two. The scripts pr_gate.py and apply_decision.py are tested end to end with a fake gh in
-their own skills (`--pr-loop-task`); this file is the contract of the shared module itself.
+their own skills (`--pr-loop-task`); this file is the contract of the shared module itself. The Issue phase
+(scripts/pr_loop.py `--issue`, the issue-to-pr skill) is the last part: its task, its one definition of a valid result, the
+three groups its outcomes fall into, and the command line the skill publishes through.
 """
 import contextlib
 import importlib.util
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pr_loop_result.py"
@@ -33,13 +36,24 @@ NONCE_DIR = "pr-loop task nonce does not match its directory"
 TOO_LARGE = "pr-loop task is too large"
 BAD_RESULT = "invalid pr-loop result outcome or HEAD"
 BAD_WAIT = "invalid pr-loop waiting hand-off"
+BAD_EVIDENCE = "invalid pr-loop Draft evidence: only a WAITING result carries the absolute path of the evidence file"
 DIFFERENT = "this pr-loop task already has a different result"
 RESULT_KEYS = {"version", "repo", "pr", "phase", "nonce", "start_head",
                "head_sha", "outcome", "reason", "wait_kind", "person_handoff"}
+ISSUE_MISMATCH = "pr-loop task does not match this Issue invocation"
+ISSUE_RESULT_KEYS = {"version", "repo", "issue", "phase", "nonce", "base_branch", "base_sha",
+                     "outcome", "reason", "pr", "head_sha", "umbrella", "members"}
+BASE = "d" * 40
 
 
 def task_body(**overrides):
     body = dict(version=1, repo=REPO, pr=42, phase="ready", nonce=NONCE, start_head=START)
+    body.update(overrides)
+    return body
+
+
+def issue_body(**overrides):
+    body = dict(version=1, repo=REPO, issue=11, phase="issue", nonce=NONCE, base_branch="main", base_sha=BASE)
     body.update(overrides)
     return body
 
@@ -306,6 +320,36 @@ class WriteResultTests(TaskCase):
         self.assertTrue(raw.endswith("}\n") and raw.count("\n") == 1, "one JSON line")
         self.assertEqual(["result.json", "task.json"], sorted(p.name for p in self.path.parent.iterdir()),
                          "no temporary file is left next to the task")
+
+    def test_draft_evidence_is_an_extra_key_of_a_waiting_result_only(self):
+        # The one key a result gains: absent otherwise (the test above pins the exact keys), so a result without it is
+        # byte for byte what it always was, and the runner reads it as a Draft the agent could not execute.
+        self.write(outcome="WAITING", reason="the actor was refused", wait_kind="person", draft_evidence="/tmp/state/review.json")
+        result = self.result_of(self.path)
+        self.assertEqual(RESULT_KEYS | {"draft_evidence"}, set(result))
+        self.assertEqual("/tmp/state/review.json", result["draft_evidence"])
+        self.assertEqual(("WAITING", "person", False), (result["outcome"], result["wait_kind"], result["person_handoff"]))
+
+    def test_draft_evidence_that_the_runner_could_not_read_is_refused_before_anything_is_written(self):
+        for name, kwargs in (("a relative path", dict(outcome="WAITING", draft_evidence="state/review.json")),
+                             ("a path with a newline", dict(outcome="WAITING", draft_evidence="/tmp/a\nb")),
+                             ("a path of 1025 characters", dict(outcome="WAITING", draft_evidence="/" + "x" * 1024)),
+                             ("a Ready outcome that is not waiting", dict(outcome="ERROR", draft_evidence="/tmp/review.json")),
+                             ("a Draft", dict(outcome="DRAFT", draft_evidence="/tmp/review.json")),
+                             ("a merge", dict(outcome="ENQUEUED", draft_evidence="/tmp/review.json"))):
+            with self.subTest(name):
+                self.assert_refused(BAD_EVIDENCE, **kwargs)
+        # Controls: the longest accepted path, and an empty value (which is no evidence at all).
+        self.write(outcome="WAITING", draft_evidence="/" + "x" * 1023)
+        self.assertEqual("/" + "x" * 1023, self.result_of(self.path)["draft_evidence"])
+        self.path.with_name("result.json").unlink()
+        self.write(outcome="WAITING", draft_evidence="")
+        self.assertNotIn("draft_evidence", self.result_of(self.path))
+
+    def test_a_result_of_4096_bytes_still_fits_the_longest_evidence_path_and_reason(self):
+        self.write(outcome="WAITING", reason="é" * 600, draft_evidence="/" + "é" * 1023)
+        self.assertLessEqual(len(self.path.with_name("result.json").read_bytes()), 4096,
+                             "the runner reads at most 4096 bytes of a result")
 
     def test_an_outcome_of_the_other_phase_is_refused(self):
         for outcome in ("READY", "WAIT-INTERRUPTED", "DRAFT-BLOCKED"):  # draft-phase (or gate) words
@@ -600,6 +644,20 @@ class CommandLineTests(TaskCase):
         self.assertEqual(dict(task_body(), head_sha="b" * 40, outcome="WAITING", reason="needs a decision",
                               wait_kind="person", person_handoff=True), self.result_of(self.path))
 
+    def test_draft_evidence_goes_through_the_command_line_for_a_waiting_result_only(self):
+        proc = self.run_cli(self.path, "--draft-evidence", "/tmp/state/review.json", outcome="WAITING",
+                            reason="the actor was refused", head="b" * 40)
+        self.assertEqual((0, "", ""), (proc.returncode, proc.stdout, proc.stderr))
+        self.assertEqual(dict(task_body(), head_sha="b" * 40, outcome="WAITING", reason="the actor was refused", wait_kind="",
+                              person_handoff=False, draft_evidence="/tmp/state/review.json"), self.result_of(self.path))
+        other = self.task_file(task_body(nonce="4" * 32))
+        for evidence, outcome in (("/tmp/state/review.json", "ERROR"), ("review.json", "WAITING")):
+            with self.subTest(evidence=evidence, outcome=outcome):
+                proc = self.run_cli(other, "--draft-evidence", evidence, outcome=outcome)
+                self.assertEqual(2, proc.returncode)
+                self.assertEqual(f"pr-loop result: {BAD_EVIDENCE}\n", proc.stderr)
+                self.assertFalse(self.result_exists(other))
+
     def test_the_draft_phase_vocabulary(self):
         path = self.task_file(task_body(phase="draft", nonce="2" * 32))
         proc = self.run_cli(path, phase="draft", outcome="DRAFT-BLOCKED", reason="blocked early")
@@ -675,6 +733,427 @@ class CommandLineTests(TaskCase):
                 self.assertEqual(2, different.returncode)
                 self.assertEqual(f"pr-loop result: {DIFFERENT}\n", different.stderr)
                 self.assertEqual(first, target.read_bytes())
+
+
+# ---- the Issue phase ---------------------------------------------------------------------------------------------------------
+
+class LoadIssueTaskTests(TaskCase):
+    def load(self, path, repo=REPO, issue=11):
+        return plr.load_issue_task(path, repo, issue)
+
+    def assert_mismatch(self, body, *, repo=REPO, issue=11, raw=None):
+        path = self.task_file(body, raw=raw)
+        with self.assertRaises(ValueError) as caught:
+            self.load(path, repo=repo, issue=issue)
+        self.assertEqual(ISSUE_MISMATCH, str(caught.exception))
+
+    def test_a_valid_task_is_returned_unchanged(self):
+        body = issue_body()
+        self.assertEqual(body, self.load(self.task_file(body)))
+
+    def test_the_repository_is_compared_case_insensitively(self):
+        self.assertEqual("Acme/Demo", self.load(self.task_file(issue_body(repo="Acme/Demo")), repo="acme/DEMO")["repo"])
+
+    def test_a_task_for_another_repository_or_issue_is_refused(self):
+        self.assert_mismatch(issue_body(), repo="acme/other")
+        self.assert_mismatch(issue_body(), issue=12)
+        self.assert_mismatch(issue_body(repo="acme/other"))
+        self.assert_mismatch(issue_body(issue=12))
+
+    def test_the_phase_must_be_issue(self):
+        for phase in ("draft", "ready", "review", "", None):
+            with self.subTest(phase=phase):
+                self.assert_mismatch(issue_body(phase=phase))
+
+    def test_the_nonce_is_exactly_32_lowercase_hex_characters(self):
+        for nonce in ("1" * 31, "1" * 33, "", "A" * 32, "g" * 32, 123, None):
+            with self.subTest(nonce=nonce):
+                self.assert_mismatch(issue_body(nonce=nonce))
+
+    def test_base_sha_must_be_a_full_sha_and_base_branch_a_printable_name(self):
+        for base_sha in ("d" * 39, "d" * 41, "g" * 40, "", 1, None):
+            with self.subTest(base_sha=base_sha):
+                self.assert_mismatch(issue_body(base_sha=base_sha))
+        for branch in ("", "x" * 256, "line\nbreak", 1, None, ["main"]):
+            with self.subTest(base_branch=branch):
+                self.assert_mismatch(issue_body(base_branch=branch))
+        self.assertEqual("x" * 255, self.load(self.task_file(issue_body(base_branch="x" * 255)))["base_branch"])
+
+    def test_version_and_issue_must_be_real_integers(self):
+        for version in (2, 0, "1", True, 1.0, None):
+            with self.subTest(version=version):
+                self.assert_mismatch(issue_body(version=version))
+        for issue in ("11", True, 11.0, None, 0, -3):
+            with self.subTest(issue=issue):
+                self.assert_mismatch(issue_body(issue=issue), issue=issue if isinstance(issue, int) else 11)
+        self.assert_mismatch(issue_body(issue=True), issue=1)  # True == 1
+
+    def test_every_key_is_required_and_no_other_key_is_allowed(self):
+        for key in sorted(plr.ISSUE_TASK_KEYS):
+            with self.subTest(missing=key):
+                body = issue_body()
+                del body[key]
+                self.assert_mismatch(body)
+        self.assert_mismatch(issue_body(extra=1))
+
+    def test_a_task_that_is_not_a_json_object_is_refused(self):
+        for raw in ("[]", "42", "null", '"issue"'):
+            with self.subTest(raw=raw):
+                self.assert_mismatch(None, raw=raw)
+
+    def test_malformed_json_is_an_error_and_the_size_limit_is_4096_bytes(self):
+        with self.assertRaises(ValueError):
+            self.load(self.task_file(raw="{not json"))
+        exact = json.dumps(issue_body(base_branch="x" * 200))
+        padded = exact + " " * (4096 - len(exact))
+        self.assertEqual(4096, len(padded.encode()))
+        self.assertEqual("x" * 200, self.load(self.task_file(raw=padded))["base_branch"])
+        with self.assertRaises(ValueError) as caught:
+            self.load(self.task_file(raw=padded + " "))
+        self.assertEqual(TOO_LARGE, str(caught.exception))
+
+    def test_the_nonce_is_the_name_of_the_tasks_directory(self):
+        path = self.task_file(issue_body(), parent=".pr-loop/" + "2" * 32)
+        with self.assertRaises(ValueError) as caught:
+            self.load(path)
+        self.assertEqual(NONCE_DIR, str(caught.exception))
+
+    def test_a_task_of_the_other_phase_is_refused_by_each_loader_and_neither_loader_accepts_the_others(self):
+        # (the keys of the two phases' tasks are different sets, so a task is one or the other)
+        pr_task, issue_task = task_body(), issue_body()
+        self.assertTrue(plr.ISSUE_TASK_KEYS.isdisjoint({"pr", "start_head"}))
+        with self.assertRaises(ValueError) as caught:
+            plr.load_issue_task(self.task_file(pr_task), REPO, 42)
+        self.assertEqual(ISSUE_MISMATCH, str(caught.exception))
+        for phase in ("ready", "draft", "issue"):
+            with self.subTest(phase=phase):
+                with self.assertRaises(ValueError) as caught:
+                    plr.load_task(self.task_file(issue_task), REPO, 11, phase)
+                self.assertEqual(MISMATCH, str(caught.exception))
+        # the controls: each loader accepts its own
+        self.assertEqual(pr_task, plr.load_task(self.task_file(pr_task), REPO, 42, "ready"))
+        self.assertEqual(issue_task, self.load(self.task_file(issue_task)))
+
+    def test_both_loaders_judge_the_layout_alike_apart_from_the_legacy_directory(self):
+        # (`n` is each loader's own nonce, so that the two tasks of one case are two files)
+        cases = (("neutral", lambda n: f".pr-loop/{n}", "task.json", True),
+                 ("another file name", lambda n: f".pr-loop/{n}", "task2.json", False),
+                 ("another parent", lambda n: f"elsewhere/{n}", "task.json", False),
+                 ("a directory that is no nonce", lambda n: f".pr-loop/zz{n}", "task.json", False),
+                 ("a nonce of capitals", lambda n: f".pr-loop/{n.upper()}", "task.json", False),
+                 ("nested too deep", lambda n: f".pr-loop/x/{n}", "task.json", False))
+        for case, parent, name, fine in cases:
+            with self.subTest(case=case):
+                pr_nonce, issue_nonce = "a" * 32, "b" * 32
+                pr_path = self.task_file(task_body(nonce=pr_nonce), parent=parent(pr_nonce), name=name)
+                issue_path = self.task_file(issue_body(nonce=issue_nonce), parent=parent(issue_nonce), name=name)
+                outcomes = []
+                for load in (lambda: plr.load_task(pr_path, REPO, 42, "ready"), lambda: plr.load_issue_task(issue_path, REPO, 11)):
+                    try:
+                        load()
+                        outcomes.append("accepted")
+                    except ValueError as exc:
+                        outcomes.append("refused" if str(exc) == LAYOUT else str(exc))
+                self.assertEqual(["accepted"] * 2 if fine else ["refused"] * 2, outcomes)
+
+    def test_the_legacy_directory_is_read_only_compatibility_of_the_pr_phases_alone(self):
+        legacy = ".tmux-ai-pr/tmux-ai-pr-" + NONCE
+        self.assertEqual(task_body()["pr"], plr.load_task(self.task_file(task_body(), parent=legacy), REPO, 42, "ready")["pr"])
+        with self.assertRaises(ValueError) as caught:
+            plr.load_issue_task(self.task_file(issue_body(), parent=legacy, name="task.json"), REPO, 11)
+        self.assertEqual(LAYOUT, str(caught.exception))
+
+    def test_a_relative_path_is_refused_before_it_is_read(self):
+        with self.assertRaises(ValueError) as caught:
+            plr.load_issue_task(Path(".pr-loop") / NONCE / "task.json", REPO, 11)
+        self.assertEqual(LAYOUT, str(caught.exception))
+
+
+class IssueOutcomeGroupsTests(unittest.TestCase):
+    """The three groups are the one definition of what the runner does with an outcome (scripts/pr_loop.py `run_issue`)."""
+
+    def test_the_groups_partition_the_outcomes_exactly(self):
+        handoff, skip, stop = plr.ISSUE_HANDOFF, plr.ISSUE_SKIP, plr.ISSUE_STOP
+        self.assertEqual([set(), set(), set()], [handoff & skip, handoff & stop, skip & stop], "no outcome is in two groups")
+        self.assertEqual(plr.ISSUE_OUTCOMES, handoff | skip | stop, "and no outcome is in none")
+        self.assertEqual(len(handoff) + len(skip) + len(stop), len(plr.ISSUE_OUTCOMES))
+        self.assertTrue(handoff and skip and stop, "no group is empty")
+
+    def test_the_groups_are_the_ones_the_design_names(self):
+        self.assertEqual({"READY_FOR_REVIEW", "READY_UNVERIFIED", "DRAFT_PR_CREATED", "DRAFT_CI_BLOCKED", "DRAFT_PENDING"},
+                         plr.ISSUE_HANDOFF)
+        self.assertEqual({"INVALID", "NEEDS_DECISION", "EXISTING_PR", "EXISTING_WORK", "CLOSED"}, plr.ISSUE_SKIP)
+        self.assertEqual({"BLOCKED"}, plr.ISSUE_STOP)
+
+    def test_issue_group_names_each_outcomes_group_and_refuses_what_is_in_none(self):
+        for outcome in plr.ISSUE_OUTCOMES:
+            with self.subTest(outcome=outcome):
+                expected = "handoff" if outcome in plr.ISSUE_HANDOFF else "skip" if outcome in plr.ISSUE_SKIP else "stop"
+                self.assertEqual(expected, plr.issue_group(outcome))
+        for outcome in ("READY", "DRAFT-BLOCKED", "ENQUEUED", "", "ready_for_review", "ERROR", "WAITING"):
+            with self.subTest(outcome=outcome):
+                with self.assertRaises(ValueError):
+                    plr.issue_group(outcome)
+
+    def test_the_pr_phases_vocabulary_is_untouched_and_phase_outcomes_adds_the_issue_phase(self):
+        self.assertEqual({"draft", "ready"}, set(plr.OUTCOMES))
+        self.assertEqual({"draft", "ready", "issue"}, set(plr.PHASE_OUTCOMES))
+        self.assertEqual(plr.ISSUE_OUTCOMES, plr.PHASE_OUTCOMES["issue"])
+        self.assertTrue(set(plr.OUTCOMES["draft"] | plr.OUTCOMES["ready"]).isdisjoint(plr.ISSUE_OUTCOMES),
+                        "a word of one phase is never a result of the other")
+
+
+class WriteIssueResultTests(TaskCase):
+    def setUp(self):
+        super().setUp()
+        self.task = issue_body()
+        self.path = self.task_file(self.task)
+
+    def write(self, outcome="INVALID", reason="every claim was refuted", **fields):
+        plr.write_issue_result(self.path, self.task, outcome=outcome, reason=reason, **fields)
+        return self.result_of(self.path)
+
+    def refused(self, outcome="INVALID", reason="why", **fields):
+        with self.assertRaises(ValueError) as caught:
+            plr.write_issue_result(self.path, self.task, outcome=outcome, reason=reason, **fields)
+        self.assertFalse(self.result_exists(self.path), "nothing was published")
+        return str(caught.exception)
+
+    def test_the_result_has_exactly_the_documented_keys_and_a_lowercase_head(self):
+        result = self.write("DRAFT_PR_CREATED", "CI is running", pr=7, head="A" * 40)
+        self.assertEqual(ISSUE_RESULT_KEYS, set(result))
+        self.assertEqual(plr.ISSUE_RESULT_KEYS, set(result))
+        self.assertEqual(dict(self.task, outcome="DRAFT_PR_CREATED", reason="CI is running", pr=7, head_sha="a" * 40,
+                              umbrella=None, members=[]), result)
+
+    def test_a_result_with_no_pr_carries_null_for_the_pr_and_for_the_umbrella(self):
+        result = self.write("INVALID", "refuted")
+        self.assertEqual((None, None, None, []), (result["pr"], result["head_sha"], result["umbrella"], result["members"]))
+
+    def test_every_outcome_is_accepted_in_its_own_shape(self):
+        for outcome in sorted(plr.ISSUE_OUTCOMES):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                with_pr = outcome in plr.ISSUE_HANDOFF
+                result = self.write(outcome, "synthetic", **(dict(pr=7, head="b" * 40) if with_pr else {}))
+                self.assertEqual(outcome, result["outcome"])
+
+    def test_an_outcome_of_no_group_is_refused(self):
+        for outcome in ("READY", "DRAFT-BLOCKED", "ENQUEUED", "ready_for_review", "", "ERROR"):
+            with self.subTest(outcome=outcome):
+                self.assertIn("not one of an Issue run's", self.refused(outcome))
+
+    def test_a_handoff_must_carry_its_pr_and_head(self):
+        for outcome in sorted(plr.ISSUE_HANDOFF):
+            with self.subTest(outcome=outcome):
+                self.assertIn(f"{outcome} needs the PR it handed over", self.refused(outcome))
+
+    def test_an_outcome_with_no_pr_to_drive_must_not_carry_one(self):
+        for outcome in ("INVALID", "NEEDS_DECISION", "EXISTING_WORK", "CLOSED"):
+            with self.subTest(outcome=outcome):
+                self.assertIn(f"{outcome} must not carry a PR", self.refused(outcome, pr=7, head="b" * 40))
+
+    def test_existing_pr_and_blocked_may_carry_a_pr_and_need_none(self):
+        for outcome in ("EXISTING_PR", "BLOCKED"):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.assertEqual(7, self.write(outcome, "synthetic", pr=7, head="b" * 40)["pr"])
+                self.setUp()
+                self.assertIsNone(self.write(outcome, "synthetic")["pr"])
+
+    def test_pr_and_head_go_together_and_are_a_positive_integer_and_a_full_sha(self):
+        self.assertIn("pr and head_sha go together", self.refused("EXISTING_PR", pr=7))
+        self.assertIn("pr and head_sha go together", self.refused("EXISTING_PR", head="b" * 40))
+        for pr in (0, -1, "7", True, 7.0):
+            with self.subTest(pr=pr):
+                self.assertIn("pr is not a positive integer", self.refused("EXISTING_PR", pr=pr, head="b" * 40))
+        for head in ("b" * 39, "b" * 41, "g" * 40, "", "abc"):
+            with self.subTest(head=head):
+                self.assertIn("head_sha is not a full lowercase SHA", self.refused("EXISTING_PR", pr=7, head=head))
+
+    def test_an_umbrella_names_one_to_four_distinct_sub_issues_and_the_issue_is_one_of_them_or_the_umbrella(self):
+        result = self.write("DRAFT_PR_CREATED", "x", pr=7, head="b" * 40, umbrella=10, members=[12, 11])
+        self.assertEqual((10, [11, 12]), (result["umbrella"], result["members"]), "sorted")
+        self.setUp()
+        self.assertEqual([11], self.write(umbrella=10, members=[11, 11])["members"], "a repeated member is one member")
+        for case, fields, expected in (
+                ("no members", dict(umbrella=10), "an umbrella names 1 to 4 distinct sub-issues"),
+                ("five", dict(umbrella=10, members=[11, 12, 13, 14, 15]), "an umbrella names 1 to 4 distinct sub-issues"),
+                ("not integers", dict(umbrella=10, members=[11, "12"]), "an umbrella names 1 to 4 distinct sub-issues"),
+                ("a bool", dict(umbrella=10, members=[True]), "an umbrella names 1 to 4 distinct sub-issues"),
+                ("members without an umbrella", dict(members=[11]), "members are only for an umbrella"),
+                ("an umbrella that is a member", dict(umbrella=11, members=[11, 12]), "the umbrella is not one of its own"),
+                ("a zero umbrella", dict(umbrella=0, members=[11]), "umbrella is not a positive integer"),
+                ("neither the umbrella nor a member", dict(umbrella=20, members=[21]),
+                 "the Issue is neither the umbrella nor one of its sub-issues")):
+            with self.subTest(case=case):
+                self.setUp()
+                self.assertIn(expected, self.refused(**fields))
+
+    def test_the_issue_may_be_the_umbrella_itself(self):
+        task = issue_body(issue=10, nonce="5" * 32)
+        path = self.task_file(task)
+        plr.write_issue_result(path, task, outcome="INVALID", reason="x", umbrella=10, members=[11, 12])
+        self.assertEqual((10, [11, 12]), (self.result_of(path)["umbrella"], self.result_of(path)["members"]))
+
+    def test_the_reason_is_one_clean_line_clipped_to_600_characters(self):
+        result = self.write(reason="first\nsecond\tthird\x07  fourth " + "z" * 700)
+        self.assertEqual("first second third fourth " + "z" * (600 - len("first second third fourth ")), result["reason"])
+        self.assertEqual(600, len(result["reason"]))
+
+    def test_a_result_that_is_larger_than_the_runner_reads_is_refused(self):
+        # (a task that is itself nearly 4096 bytes: the result repeats it and adds to it)
+        task = issue_body(repo="o" * 3500, nonce="6" * 32)
+        path = self.task_file(task, parent=".pr-loop/" + "6" * 32)
+        with self.assertRaises(ValueError) as caught:
+            plr.write_issue_result(path, task, outcome="INVALID", reason="x" * 600)
+        self.assertIn("larger than the runner reads", str(caught.exception))
+        self.assertFalse(self.result_exists(path))
+        plr.write_issue_result(path, task, outcome="INVALID", reason="x")  # the control: the same task, a shorter reason
+        self.assertLessEqual(len(path.with_name("result.json").read_bytes()), 4096)
+
+    def test_every_result_the_writer_publishes_is_valid_by_the_readers_check_and_a_damaged_one_is_not(self):
+        published = self.write("DRAFT_PR_CREATED", "x", pr=7, head="b" * 40, umbrella=10, members=[11, 12])
+        self.assertIsNone(plr.issue_result_problem(published))
+        for case, change, expected in (
+                ("an extra key", dict(extra=1), "exactly the documented keys"),
+                ("an unknown outcome", dict(outcome="MERGED"), "not one of an Issue run's"),
+                ("a PR phase's outcome", dict(outcome="ENQUEUED"), "not one of an Issue run's"),
+                ("an uppercase head", dict(head_sha="B" * 40), "head_sha is not a full lowercase SHA"),
+                ("a head without a pr", dict(pr=None), "pr and head_sha go together"),
+                ("a reason with a newline", dict(reason="a\nb"), "one printable line"),
+                ("a long reason", dict(reason="x" * 601), "one printable line"),
+                ("unsorted members", dict(members=[12, 11]), "an umbrella names 1 to 4"),
+                ("a task that is not one", dict(base_sha="x"), "does not repeat a valid task"),
+                ("a bool pr", dict(pr=True), "pr is not a positive integer")):
+            with self.subTest(case=case):
+                self.assertIn(expected, plr.issue_result_problem(dict(published, **change)))
+        missing = dict(published)
+        del missing["members"]
+        self.assertIn("exactly the documented keys", plr.issue_result_problem(missing))
+        for not_a_dict in (None, [], "x", 3):
+            self.assertIn("exactly the documented keys", plr.issue_result_problem(not_a_dict))
+
+    def test_a_different_second_result_is_refused_and_an_identical_republish_is_accepted_like_a_pr_result(self):
+        self.write("INVALID", "first")
+        target = self.path.with_name("result.json")
+        first = target.read_bytes()
+        self.write("INVALID", "first")  # identical: accepted, nothing changes
+        self.assertEqual(first, target.read_bytes())
+        for fields in (dict(outcome="INVALID", reason="second"), dict(outcome="NEEDS_DECISION", reason="first")):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError) as caught:
+                    plr.write_issue_result(self.path, self.task, **fields)
+                self.assertEqual(DIFFERENT, str(caught.exception))
+                self.assertEqual(first, target.read_bytes())
+        # the PR-phase writer has the same rule (the two copies of the publish step are kept in step by this test)
+        pr_path = self.task_file(task_body(), parent=".pr-loop/" + "7" * 32)
+        plr.write_result(pr_path, task_body(nonce="7" * 32), outcome="ERROR", head=HEAD, reason="first")
+        with self.assertRaises(ValueError) as caught:
+            plr.write_result(pr_path, task_body(nonce="7" * 32), outcome="ERROR", head=HEAD, reason="second")
+        self.assertEqual(DIFFERENT, str(caught.exception))
+
+    def test_the_result_is_published_atomically_complete_or_absent(self):
+        seen = []
+        real_link = os.link
+
+        def spying(source, destination, *args, **kwargs):
+            seen.append(Path(source).read_text())  # complete before it appears under its name
+            return real_link(source, destination, *args, **kwargs)
+        with unittest.mock.patch.object(plr.os, "link", spying):
+            self.write("INVALID", "x")
+        self.assertEqual(1, len(seen))
+        self.assertEqual(self.result_of(self.path), json.loads(seen[0]))
+        self.assertEqual([], [name for name in os.listdir(self.path.parent) if name not in ("task.json", "result.json")],
+                         "no temporary file is left")
+
+
+class IssueCommandLineTests(TaskCase):
+    def run_cli(self, path, *extra, repo=REPO, issue="11", outcome="INVALID", reason="refuted", phase="issue"):
+        args = [sys.executable, "-B", str(SCRIPT), "--task", str(path), "--repo", repo, "--phase", phase,
+                "--outcome", outcome, "--reason", reason]
+        if issue is not None:
+            args += ["--issue", issue]
+        return subprocess.run(args + list(extra), capture_output=True, text=True, timeout=30,
+                              env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.task_file(issue_body())
+
+    def test_a_valid_invocation_publishes_the_result(self):
+        proc = self.run_cli(self.path)
+        self.assertEqual((0, "", ""), (proc.returncode, proc.stdout, proc.stderr))
+        self.assertEqual(dict(issue_body(), outcome="INVALID", reason="refuted", pr=None, head_sha=None, umbrella=None,
+                              members=[]), self.result_of(self.path))
+
+    def test_a_handoff_carries_its_pr_and_head_and_an_umbrella_its_members(self):
+        proc = self.run_cli(self.path, "--pr", "7", "--head", "B" * 40, "--umbrella", "10", "--member", "12", "--member", "11",
+                            outcome="READY_FOR_REVIEW", reason="signed")
+        self.assertEqual((0, ""), (proc.returncode, proc.stderr))
+        result = self.result_of(self.path)
+        self.assertEqual((7, "b" * 40, 10, [11, 12]), (result["pr"], result["head_sha"], result["umbrella"], result["members"]))
+
+    def test_what_the_task_or_the_result_cannot_carry_is_refused_with_exit_2_and_no_result(self):
+        for kwargs, extra, message in (
+                (dict(repo="acme/other"), (), ISSUE_MISMATCH),
+                (dict(issue="12"), (), ISSUE_MISMATCH),
+                (dict(outcome="READY_FOR_REVIEW"), (), "invalid pr-loop Issue result: READY_FOR_REVIEW needs the PR it handed over"),
+                (dict(outcome="ENQUEUED"), (), "invalid pr-loop Issue result: the outcome is not one of an Issue run's"),
+                (dict(), ("--pr", "7", "--head", "b" * 40), "invalid pr-loop Issue result: INVALID must not carry a PR"),
+                (dict(), ("--pr", "7"), "--pr and --head go together"),
+                (dict(), ("--head", "b" * 40), "--pr and --head go together"),
+                (dict(), ("--member", "12"), "invalid pr-loop Issue result: members are only for an umbrella"),
+                (dict(issue=None), (), "--phase issue needs --issue"),
+                (dict(), ("--wait-kind", "person"), "--wait-kind, --person-handoff and --draft-evidence are for the draft and "
+                                                     "ready phases"),
+                (dict(), ("--draft-evidence", "/tmp/x.json"), "--wait-kind, --person-handoff and --draft-evidence are for the "
+                                                               "draft and ready phases")):
+            with self.subTest(kwargs=kwargs, extra=extra):
+                proc = self.run_cli(self.path, *extra, **kwargs)
+                self.assertEqual(2, proc.returncode, proc.stderr)
+                self.assertIn(f"pr-loop result: {message}", proc.stderr)
+                self.assertEqual("", proc.stdout)
+                self.assertFalse(self.result_exists(self.path))
+
+    def test_a_pr_phase_task_is_refused_by_the_issue_phase_and_the_other_way_round(self):
+        pr_path = self.task_file(task_body(), parent=".pr-loop/" + "8" * 32)
+        proc = self.run_cli(pr_path, issue="42")
+        self.assertEqual((2, f"pr-loop result: {ISSUE_MISMATCH}\n"), (proc.returncode, proc.stderr))
+        self.assertFalse(self.result_exists(pr_path))
+        other = subprocess.run([sys.executable, "-B", str(SCRIPT), "--task", str(self.path), "--repo", REPO, "--pr", "11",
+                                "--phase", "ready", "--head", HEAD, "--outcome", "ERROR", "--reason", "x", "--issue", "11"],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual((2, "pr-loop result: --issue, --umbrella and --member are for --phase issue\n"),
+                         (other.returncode, other.stderr))
+        mismatched = subprocess.run([sys.executable, "-B", str(SCRIPT), "--task", str(self.path), "--repo", REPO, "--pr", "11",
+                                     "--phase", "ready", "--head", HEAD, "--outcome", "ERROR", "--reason", "x"],
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual((2, f"pr-loop result: {MISMATCH}\n"), (mismatched.returncode, mismatched.stderr))
+        self.assertFalse(self.result_exists(self.path))
+
+    def test_the_pr_phases_still_need_their_pr_and_head(self):
+        proc = subprocess.run([sys.executable, "-B", str(SCRIPT), "--task", str(self.path), "--repo", REPO, "--phase", "ready",
+                               "--outcome", "ERROR", "--reason", "x"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(2, proc.returncode)
+        self.assertIn("the following arguments are required: --pr, --head", proc.stderr)
+
+    def test_the_issue_phase_is_a_phase_choice_and_an_unknown_one_still_is_not(self):
+        self.assertEqual(2, self.run_cli(self.path, phase="review").returncode)
+
+    def test_the_same_result_again_succeeds_and_a_different_one_is_refused(self):
+        self.assertEqual(0, self.run_cli(self.path, reason="first").returncode)
+        first = self.path.with_name("result.json").read_bytes()
+        self.assertEqual(0, self.run_cli(self.path, reason="first").returncode)
+        different = self.run_cli(self.path, reason="second")
+        self.assertEqual((2, f"pr-loop result: {DIFFERENT}\n"), (different.returncode, different.stderr))
+        self.assertEqual(first, self.path.with_name("result.json").read_bytes())
+
+
+class IssuePhaseMarkerTests(unittest.TestCase):
+    def test_the_marker_is_named_once_here_and_is_a_plain_token(self):
+        self.assertRegex(plr.ISSUE_PHASE_MARKER, r"^[a-z0-9-]+$")
+        self.assertEqual(1, SCRIPT.read_text().count(plr.ISSUE_PHASE_MARKER), "the helper says it once, where it is defined")
 
 
 if __name__ == "__main__":

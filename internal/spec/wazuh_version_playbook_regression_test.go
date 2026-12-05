@@ -50,6 +50,11 @@ func wazuhTaskText(task map[string]any) string {
 	return string(raw)
 }
 
+func wazuhValueText(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
 func wazuhTaskTags(task map[string]any) string {
 	raw, _ := json.Marshal(task["tags"])
 	return string(raw)
@@ -280,6 +285,157 @@ func TestWazuhVersionPlaybookInvariantsFire(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			play, all := build()
 			if len(checkWazuhVersionPlaybook(play, all, "C10", "verify")) == 0 {
+				t.Fatal("the violation was accepted")
+			}
+		})
+	}
+}
+
+// ---- The version-only path of wazuh-manager-apply.yml (issue #488, round 2) --------------------------------
+
+// checkWazuhVersionOnlyPath reports every violated property of the version-only path the hotfix depends on:
+// the central call passes the observed release to the coordinator, a gate refuses a run whose coordinator
+// reported no outcome, the marker the hotfix parses is printed, and the play ends for the host on the
+// coordinator's version_only result (not only on "changed"), in that order, all of them in every --tags run.
+func checkWazuhVersionOnlyPath(all []map[string]any) []string {
+	var problems []string
+	index := func(prefix string) (int, map[string]any) {
+		for i, task := range all {
+			if name, _ := task["name"].(string); strings.HasPrefix(name, prefix) {
+				return i, task
+			}
+		}
+		return -1, nil
+	}
+	cIdx, central := index("Inspect compatibility or execute the explicitly authorized central upgrade")
+	gIdx, gate := index("Gate: a version-only run needs a coordinator outcome it can name")
+	mIdx, marker := index("Disclose the version-only outcome for the hotfix")
+	fIdx, finish := index("Finish the version-only transaction")
+	for name, task := range map[string]map[string]any{"central call": central, "outcome gate": gate, "marker": marker, "finish": finish} {
+		if task == nil {
+			problems = append(problems, "missing the version-only task: "+name)
+		}
+	}
+	if len(problems) > 0 {
+		return problems
+	}
+	if cIdx >= gIdx || gIdx >= mIdx || mIdx >= fIdx {
+		problems = append(problems, fmt.Sprintf("the version-only tasks are out of order (central %d, gate %d, marker %d, finish %d)", cIdx, gIdx, mIdx, fIdx))
+	}
+	if text := wazuhTaskText(central); !strings.Contains(text, "--upgrade-only-from") || !strings.Contains(text, "wazuh_upgrade_only_from") {
+		problems = append(problems, "the central call does not pass --upgrade-only-from from wazuh_upgrade_only_from")
+	}
+	for name, task := range map[string]map[string]any{"outcome gate": gate, "marker": marker, "finish": finish} {
+		if wazuhTaskTags(task) != `["always"]` {
+			problems = append(problems, name+" must be tagged always: a --tags run must not skip it")
+		}
+		if v, ok := task["no_log"]; ok && v != false {
+			problems = append(problems, name+" hides its result with no_log")
+		}
+	}
+	for name, task := range map[string]map[string]any{"outcome gate": gate, "marker": marker} {
+		if !strings.Contains(wazuhValueText(task["when"]), "wazuh_upgrade_only_from") {
+			problems = append(problems, name+" must only run for a version-only run (when: wazuh_upgrade_only_from)")
+		}
+	}
+	if text := wazuhTaskText(gate); !strings.Contains(text, "version_only") || !strings.Contains(text, "outcome") || !strings.Contains(text, "skipped") {
+		problems = append(problems, "the outcome gate must require a non-skipped central call that reported version_only and an outcome")
+	}
+	if !strings.Contains(wazuhTaskText(marker), "PILOT_WAZUH_CENTRAL outcome=") {
+		problems = append(problems, "the marker task does not print PILOT_WAZUH_CENTRAL outcome=")
+	}
+	when := wazuhValueText(finish["when"])
+	if _, ok := finish["when"]; !ok || !strings.Contains(when, "version_only") || !strings.Contains(when, "wazuh_upgrade_only_from") {
+		problems = append(problems, "the finish condition must end the host on the coordinator's version_only result of a version-only run, not only on changed")
+	}
+	return problems
+}
+
+func TestRegression_WazuhManagerVersionOnlyPath(t *testing.T) {
+	play := loadFirstPlay(t, "wazuh-manager-apply.yml")
+	var all []map[string]any
+	for _, section := range []string{"pre_tasks", "tasks"} {
+		children, _ := play[section].([]any)
+		all = append(all, flattenWazuhTasks(children)...)
+	}
+	if problems := checkWazuhVersionOnlyPath(all); len(problems) > 0 {
+		t.Fatalf("wazuh-manager-apply.yml: %s", strings.Join(problems, "; "))
+	}
+}
+
+func TestWazuhVersionOnlyPathInvariantsFire(t *testing.T) {
+	build := func() []map[string]any {
+		play := loadFirstPlay(t, "wazuh-manager-apply.yml")
+		var all []map[string]any
+		for _, section := range []string{"pre_tasks", "tasks"} {
+			children, _ := play[section].([]any)
+			all = append(all, flattenWazuhTasks(children)...)
+		}
+		return all
+	}
+	if problems := checkWazuhVersionOnlyPath(build()); len(problems) != 0 {
+		t.Fatalf("the real playbook must conform before it can be mutated: %v", problems)
+	}
+	find := func(all []map[string]any, prefix string) map[string]any {
+		for _, task := range all {
+			if name, _ := task["name"].(string); strings.HasPrefix(name, prefix) {
+				return task
+			}
+		}
+		t.Fatalf("no task %q", prefix)
+		return nil
+	}
+	cases := map[string]func(all []map[string]any) []map[string]any{
+		"finish ignores version_only (only changed ends the host)": func(all []map[string]any) []map[string]any {
+			find(all, "Finish the version-only transaction")["when"] = []any{"not ansible_check_mode and (wazuh_central_transaction.stdout | from_json).changed | bool"}
+			return all
+		},
+		"finish is not tagged always": func(all []map[string]any) []map[string]any {
+			find(all, "Finish the version-only transaction")["tags"] = []any{"C1"}
+			return all
+		},
+		"marker task removed": func(all []map[string]any) []map[string]any {
+			var out []map[string]any
+			for _, task := range all {
+				if name, _ := task["name"].(string); !strings.HasPrefix(name, "Disclose the version-only outcome") {
+					out = append(out, task)
+				}
+			}
+			return out
+		},
+		"marker text changed": func(all []map[string]any) []map[string]any {
+			find(all, "Disclose the version-only outcome")["ansible.builtin.debug"] = map[string]any{"msg": "outcome={{ x }}"}
+			return all
+		},
+		"marker runs for every run": func(all []map[string]any) []map[string]any {
+			find(all, "Disclose the version-only outcome")["when"] = "true"
+			return all
+		},
+		"gate does not require a reported version_only": func(all []map[string]any) []map[string]any {
+			find(all, "Gate: a version-only run needs a coordinator outcome")["ansible.builtin.assert"] = map[string]any{"that": []any{"true"}}
+			return all
+		},
+		"gate skipped by --tags": func(all []map[string]any) []map[string]any {
+			find(all, "Gate: a version-only run needs a coordinator outcome")["tags"] = []any{"C12"}
+			return all
+		},
+		"central call does not pass the observed release": func(all []map[string]any) []map[string]any {
+			find(all, "Inspect compatibility or execute the explicitly authorized central upgrade")["ansible.builtin.script"] = map[string]any{"cmd": "files/wazuh-transaction.py central --version x --upgrade --preview"}
+			return all
+		},
+		"finish runs before the marker": func(all []map[string]any) []map[string]any {
+			var finish, rest = find(all, "Finish the version-only transaction"), []map[string]any{}
+			for _, task := range all {
+				if name, _ := task["name"].(string); !strings.HasPrefix(name, "Finish the version-only transaction") {
+					rest = append(rest, task)
+				}
+			}
+			return append([]map[string]any{finish}, rest...)
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			if len(checkWazuhVersionOnlyPath(mutate(build()))) == 0 {
 				t.Fatal("the violation was accepted")
 			}
 		})

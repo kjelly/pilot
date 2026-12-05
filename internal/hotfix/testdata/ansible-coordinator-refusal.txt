@@ -1,0 +1,19 @@
+
+TASK [Disclose the typed coordinator refusal that no_log hid from its failed task] ***
+ok: [mgr-1] => {
+    "msg": "Wazuh coordinator refusal: central refused: only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported"
+}
+
+TASK [Surface the original Wazuh failure after its recorded task diagnostics] ***
+[ERROR]: Task failed: Action failed: Wazuh operation failed; the original task failure remains authoritative. Transient cleanup and exact writer settlement follow.
+Origin: /work/playbooks/apply/wazuh-manager-apply.yml:1168:11
+
+1166           when: wazuh_coordinator_refusals | default('') | length > 0
+1167           tags: [always]
+1168         - name: "Surface the original Wazuh failure after its recorded task diagnostics"
+               ^ column 11
+
+fatal: [mgr-1]: FAILED! => {"changed": false, "msg": "Wazuh operation failed; the original task failure remains authoritative. Transient cleanup and exact writer settlement follow."}
+
+PLAY RECAP *********************************************************************
+mgr-1              : ok=43   changed=0    unreachable=0    failed=1    skipped=22   rescued=1    ignored=0   

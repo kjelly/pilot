@@ -114,11 +114,11 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 			targetHost, _ := hostVars[host][req.TargetHostKey].(string)
 			endpointRaw, endpointSet := hostVars[host][req.EndpointKey]
 			endpoint, _ := endpointRaw.(string)
-			if groupVarsEitherOrSatisfied(targetHost, endpointSet, endpoint, req.Alias) {
+			if groupVarsEitherOrSatisfied(req, targetHost, endpointSet, endpoint) {
 				continue
 			}
 			if req.AutoDetectRole != "" && len(groups[req.AutoDetectRole]) > 0 &&
-				groupVarsAutoDetectApplies(endpointSet, endpoint, req.Alias) {
+				groupVarsAutoDetectApplies(req, endpointSet, endpoint) {
 				continue // the apply playbook itself auto-derives this at runtime
 			}
 			violations = append(violations, completenessViolation{

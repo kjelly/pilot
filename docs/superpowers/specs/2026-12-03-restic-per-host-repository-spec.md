@@ -1,6 +1,6 @@
 # restic-backup：每台主機獨立的 repository（PR 2）設計與交付計畫
 
-- 狀態：**已實作；本機行為測試（真實 ansible、真實 restic、真實 `s3.bucket.list` 與 restic 拒絕輸出的擷取）與突變驗證完成；開發階段已在 5 台全新 VM 對 dirty tree 實跑過主路徑、四個 gate、金鑰輪替、成員移除與預設佈局（結果見 AGENTS.md 變更紀錄 v1.85，不是 candidate-bound evidence），candidate-bound 的正式 evidence 尚未產生**；疊在 PR 1（kjelly/pilot#489）上，PR 1 合併前以它的分支為基底
+- 狀態：**已實作；本機行為測試（真實 ansible、真實 restic、真實 `s3.bucket.list` 與 restic 拒絕輸出的擷取）與突變驗證完成；開發階段已在 5 台全新 VM 對 dirty tree 實跑過主路徑、四個 gate、金鑰輪替、成員移除與預設佈局（結果見 AGENTS.md 變更紀錄 v1.87，不是 candidate-bound evidence），candidate-bound 的正式 evidence 尚未產生**；PR 1（kjelly/pilot#489）已合併進 main，本 PR 以 main 為基底
 - 日期：2026-12-03
 - 前置：`docs/superpowers/specs/2026-12-01-restic-repository-scope-and-maintenance-spec.md`（PR 1 的需求、決策與假設）
 - 起因：kjelly/pilot#473 與使用者的原始需求「一台主機有獨立的 S3 位置與密碼（可以多台共用）」
@@ -73,7 +73,7 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 | spec | 改動 |
 |------|------|
 | `restic-backup.md`（v1.7） | 新增 **C13**：自建 S3 且有 prefix 的主機，其 credential 對「鄰居 prefix」（`<repository>-isolation-probe`）被拒（`Access Denied`）；bucket 根目錄的 repository 與外部 S3 視為不適用（輸出 0）。verify-only（外部行為，不對應單一 apply task）。C4（repository 可連線且已初始化）本來就逐台執行，現在能證明**每台**自己的 repository 都被 init。 |
-| `restic-maintenance.md`（v0.2） | 說明與變更紀錄；cardinality 改變不新增 row。 |
+| `restic-maintenance.md`（v0.3） | 說明與變更紀錄；cardinality 改變不新增 row。 |
 | `seaweedfs-s3.md` | 變更紀錄與 §5 已知偏差：per-repository 模式是簽章模式，C6–C8 的匿名探測在該模式下不適用（與現有「簽章模式」的既有偏差同一類）。 |
 
 ## 4. 驗收標準
@@ -126,7 +126,7 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 
 ## 6. 影響到的檔案（實作階段，spec 確認後才動）
 
-- `docs/verification/restic-backup.md`（v1.7，新增 C13）、`restic-maintenance.md`（v0.2）、`seaweedfs-s3.md`（變更紀錄與 §5）
+- `docs/verification/restic-backup.md`（v1.7，新增 C13）、`restic-maintenance.md`（v0.3）、`seaweedfs-s3.md`（變更紀錄與 §5）
 - `contracts/restic-backup.yaml`（新增 `restic_s3_prefix`、C13 的 traceability 豁免）、`contracts/restic-maintenance.yaml`（`hostCardinality`）、`contracts/seaweedfs-s3.yaml`（regression test 清單）
 - `playbooks/apply/tasks/restic-repositories.yml`（新）、`restic-backup-apply.yml`、`restic-maintenance-apply.yml`、`seaweedfs-s3-apply.yml`
 - `internal/spec/restic_*_test.go`、`seaweedfs_s3_regression_test.go`、新的 per-repository 行為測試；`cmd/pilot/cmd/tag_coverage_spec_restic_backup_test.go`（C13 豁免）

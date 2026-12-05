@@ -1,6 +1,6 @@
 # Verification Spec — restic-maintenance（共用 restic repository 的集中保留與修剪）
 
-> 版本：v0.2（每個 repository 一台 maintainer，kjelly/pilot#473 PR 2；playbook 已實作；以真實 restic 與暫存 repository、真實 ansible 與假 `systemctl` 做過本機行為測試。
+> 版本：v0.3（每個 repository 一台 maintainer，kjelly/pilot#473 PR 2；playbook 已實作；以真實 restic 與暫存 repository、真實 ansible 與假 `systemctl` 做過本機行為測試。
 > row 的 command 在 vm-target 實跑的目前有效結果、節點與未涵蓋範圍只在 `docs/evidence/restic-maintenance/LATEST.md`，此處不重複；已知偏差見 §5）。
 > 需求脈絡與決策見 `docs/superpowers/specs/2026-12-01-restic-repository-scope-and-maintenance-spec.md`
 > （起因：kjelly/pilot#473）。
@@ -100,7 +100,7 @@
 
 ## 6. Playbook 對應
 
-對應 apply playbook：`playbooks/apply/restic-maintenance-apply.yml`；decommission：`playbooks/decommission/restic-maintenance-decommission.yml`（只移除本地腳本與 timer，不碰 repository）
+對應 apply playbook：`playbooks/apply/restic-maintenance-apply.yml`；decommission：`playbooks/decommission/restic-maintenance-decommission.yml`（只移除本地腳本與 timer，不碰 repository；先停掉 timer，再停掉正在執行的 `restic-maintenance.service`，兩者的 `ActiveState` 都是 `inactive` 或 `failed` 之後才移除檔案，停不掉或查不到狀態就失敗，不回報完成）
 
 | Spec ID | Apply task | 備註 |
 |---------|------------|------|
@@ -142,4 +142,5 @@ go run ./cmd/pilot vm-target topology test --topology <topology.yaml> \
 | 日期 | 版本 | 變更 | 變更者 |
 |------|------|------|--------|
 | 2026-12-01 | v0.1 | 初版（kjelly/pilot#473）：共用 restic repository 的集中保留與修剪，取代「每台 client 各自 `forget --prune`」；playbook 與 decommission playbook 已實作並通過本機行為測試；目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md` | pilot |
-| 2026-12-03 | v0.2 | 每個 repository 一台 maintainer（kjelly/pilot#473 PR 2，使用者決策 D7）：maintainer 只維護與自己共用同一個 repository 的 member；「inventory 只能有一台 maintainer」改成「每個 repository 至多一台」，不同 repository 各自一台；`WARN(restic_maintenance_foreign_member)` 移除（別的 repository 的 member 有自己的 maintainer）。member 的 repository 位置改由與 restic-backup、seaweedfs-s3 共用的 `tasks/restic-repositories.yml` 計算。contract 的 `hostCardinality` 由 `exactly-one` 改成 `one-or-more`。spec 的 row（C1–C10）不變 | pilot |
+| 2026-12-04 | v0.2 | decommission playbook 補上「執行中的服務」：原本只停 timer 並以檔案是否存在判斷完成，一個已經在跑的 oneshot `restic-maintenance.service`（含它的 prune）在腳本與 unit 檔被刪之後會繼續執行，decommission 卻回報完成；resume 時檔案已不在也直接視為完成，永遠不會停掉它（kjelly/pilot#473 review）。現在 timer 停止後，若服務是 activating／active／deactivating 就以 `systemctl stop` 停止（失敗即整次失敗），`systemctl show` 確認兩個 unit 都是 `inactive` 或 `failed` 才移除檔案；inspect 的 marker 同時看檔案與兩個 unit 的狀態，`systemctl show` 回答不了時 inspect 以非 0 結束而不印 marker。真實 systemd 上被停掉的執行中 oneshot 會以 `ActiveState=failed` 結束，移除 unit 檔並 daemon-reload 之後會留下 not-found／failed 的殘影（`systemctl --failed` 列出它、`is-system-running` 回 `degraded`），所以移除後對仍是 `failed` 的 unit 執行 `systemctl reset-failed`（只對 failed 的 unit，失敗即整次失敗）；檔案已先被移除而殘影仍在時 inspect 回報完成、executor 不會再跑 playbook，只有移除檔案的那一次 run 會清掉殘影（已記錄的限制）。只改 decommission playbook 與測試，spec 的 checklist 與驗收行不變 | pilot |
+| 2026-12-03 | v0.3 | 每個 repository 一台 maintainer（kjelly/pilot#473 PR 2，使用者決策 D7）：maintainer 只維護與自己共用同一個 repository 的 member；「inventory 只能有一台 maintainer」改成「每個 repository 至多一台」，不同 repository 各自一台；`WARN(restic_maintenance_foreign_member)` 移除（別的 repository 的 member 有自己的 maintainer）。member 的 repository 位置改由與 restic-backup、seaweedfs-s3 共用的 `tasks/restic-repositories.yml` 計算。contract 的 `hostCardinality` 由 `exactly-one` 改成 `one-or-more`。spec 的 row（C1–C10）不變 | pilot |

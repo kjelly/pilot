@@ -51,7 +51,7 @@ const DefaultDriftTargetGroup = "freeipa-server"
 // flag, per §13.1's ownership boundary. A hand-authored static rule never
 // starts with these prefixes and is never touched here.
 const (
-	pilotGrantHBACPrefix = "pilot-grant-login-"
+	pilotGrantHBACPrefix = inventory.CompiledLoginRulePrefix
 	pilotGrantSudoPrefix = "pilot-grant-sudo-"
 )
 
