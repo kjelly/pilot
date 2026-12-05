@@ -276,7 +276,7 @@ func TestRegression_SeaweedS3ConsumerGateIsBeforeAnyRender(t *testing.T) {
 		return -1
 	}
 	inc, gate, mode := index("Find the other services that use this S3 server"), index("Gate: per-repository mode must not take access away"), index("Decide the S3 identity mode")
-	if inc < 0 || gate < 0 || mode < 0 || !(mode < inc && inc < gate) {
+	if inc < 0 || gate < 0 || mode < 0 || mode >= inc || inc >= gate {
 		t.Fatalf("the include (%d) and the gate (%d) must follow the mode decision (%d) in pre_tasks: %v", inc, gate, mode, names(pre))
 	}
 	for _, i := range []int{inc, gate} {
