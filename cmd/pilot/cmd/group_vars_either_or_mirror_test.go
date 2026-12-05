@@ -35,7 +35,30 @@ type eitherOrSide struct {
 	gate func(task map[string]any) bool
 	// aliasVar and endpointVar are the playbook's names for the two inputs.
 	aliasVar, endpointVar, targetVar string
+	// effectiveVar, when non-empty, is the variable the gate really reads when it
+	// is not the endpoint input itself: the playbook derives it from the input
+	// (restic-backup-apply.yml: restic_repository_effective, from
+	// tasks/restic-repositories.yml) before the gate. The harness sets it the way
+	// production does: the endpoint when it is non-empty, otherwise
+	// emptyDefault(alias), the default location, which goes through the alias.
+	// A blank endpoint therefore reaches the gate as the alias, and the playbook
+	// refuses it exactly as the Go preflight does (no goStricter exception).
+	effectiveVar string
+	emptyDefault func(alias string) string
 }
+
+// gateVar is the name of the variable the destination gate reads.
+func (s eitherOrSide) gateVar() string {
+	if s.effectiveVar != "" {
+		return s.effectiveVar
+	}
+	return s.endpointVar
+}
+
+// blankIsStricterInGo reports whether a blank endpoint passes the playbook gate
+// while the Go preflight refuses it (the prometheus and thanos-query case: the
+// gate reads the blank endpoint itself, and blank is not the alias).
+func (s eitherOrSide) blankIsStricterInGo() bool { return s.effectiveVar == "" }
 
 var eitherOrSides = map[string]struct {
 	playbook string
@@ -49,7 +72,9 @@ var eitherOrSides = map[string]struct {
 		aliasVar: "thanos_s3_alias", endpointVar: "thanos_s3_endpoint", targetVar: "thanos_s3_target_host"}},
 	"restic-backup": {"playbooks/apply/restic-backup-apply.yml", eitherOrSide{
 		gate:     eitherOrTaskNamed("Gate: backup destination must be resolvable"),
-		aliasVar: "restic_s3_alias", endpointVar: "restic_repository", targetVar: "restic_s3_target_host"}},
+		aliasVar: "restic_s3_alias", endpointVar: "restic_repository", targetVar: "restic_s3_target_host",
+		effectiveVar: "restic_repository_effective",
+		emptyDefault: func(alias string) string { return "s3:http://" + alias + ":8333/pilot-restic-backup" }}},
 }
 
 func eitherOrTaskNamed(name string) func(map[string]any) bool {
@@ -155,11 +180,15 @@ func eitherOrAnsibleVerdicts(t *testing.T, playbook string, side eitherOrSide, r
 
 	var blocks []any
 	for i, row := range rows {
-		block := []any{
-			map[string]any{"ansible.builtin.set_fact": map[string]any{
-				side.aliasVar: row.alias, side.endpointVar: row.endpoint, side.targetVar: "",
-			}},
+		facts := map[string]any{side.aliasVar: row.alias, side.endpointVar: row.endpoint, side.targetVar: ""}
+		if side.effectiveVar != "" {
+			effective := row.endpoint
+			if effective == "" {
+				effective = side.emptyDefault(row.alias)
+			}
+			facts[side.effectiveVar] = effective
 		}
+		block := []any{map[string]any{"ansible.builtin.set_fact": facts}}
 		block = append(block, tasks...)
 		block = append(block, map[string]any{"ansible.builtin.debug": map[string]any{"msg": fmt.Sprintf("CASE %d PASSED", i)}})
 		blocks = append(blocks, map[string]any{
@@ -232,7 +261,7 @@ func TestGroupVarsEitherOrMirrorsThePlaybookGate(t *testing.T) {
 				r.Alias = row.alias
 				got := groupVarsEitherOrSatisfied(r, "", true, row.endpoint)
 				want := verdicts[i]
-				if row.goStricter {
+				if row.goStricter && covered.side.blankIsStricterInGo() {
 					if got || !want {
 						t.Errorf("%s: alias %q endpoint %q: the Go preflight is documented to refuse a blank endpoint the playbook passes; got Go=%v playbook=%v",
 							req.Stem, row.alias, row.endpoint, got, want)
@@ -263,7 +292,7 @@ func TestGroupVarsEitherOrCatalogSplitsTheTwoMeanings(t *testing.T) {
 			t.Fatal(err)
 		}
 		readsMode := covered.side.mode != "" && strings.Contains(string(raw), covered.side.mode)
-		substring := regexp.MustCompile(covered.side.aliasVar + `\s+(not\s+)?in\s+` + covered.side.endpointVar).Match(raw)
+		substring := regexp.MustCompile(covered.side.aliasVar + `\s+(not\s+)?in\s+` + covered.side.gateVar() + `\b`).Match(raw)
 		if req.HostEquals != readsMode {
 			t.Errorf("%s: HostEquals=%v but the playbook reads the alias-mode fact: %v", req.Stem, req.HostEquals, readsMode)
 		}
