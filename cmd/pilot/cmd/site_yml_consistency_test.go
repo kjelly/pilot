@@ -129,10 +129,11 @@ func readSiteYMLImports(t *testing.T, root string) []siteYMLImport {
 // freeipa-dns-client are, since #362); anything else stays standalone and is
 // listed here. The list is a ratchet: an entry whose component has since
 // been imported (or removed, or switched to role "all") fails the test, so
-// it cannot rot into an unexplained exemption. A site-wide deploy still does
-// not list the hosts the inventory assigned one of these roles to (the
-// host-role ones: agent-controller, pilot-access-target-policy); that
-// reporting gap is kjelly/pilot#367.
+// it cannot rot into an unexplained exemption. A site-wide deploy lists the
+// hosts the inventory assigned one of these roles to (the host-role ones:
+// agent-controller, pilot-access-target-policy; issue #367, siteRolesNotRun in
+// deploy_site_not_run.go), and TestSiteRolesNotRun_HasOneSource keeps that list
+// and this table on one source.
 var siteYMLStandaloneComponents = map[string]string{
 	"agent-controller":           "not imported yet: its criterion-2 blocker (always-tagged backup Steps 3-5 reported changed on every run) was fixed by #195, but the import decision and the site-wide deploy run AGENTS.md section 5.7 point 5 requires are the remaining scope of #362; experimental Phase 1",
 	"freeipa-dns":                "criterion 1: a manifest-driven day-2 reconciler, not a host role; its role (freeipa-server) is shared with freeipa-server, so importing it would sweep it into every deploy that has a FreeIPA server host (the 2026-09-14 incident)",
