@@ -404,7 +404,9 @@ var playVarsCases = []playVarsCase{
 	{"wazuh-fim-apply.yml", "wazuh-fim", map[string]any{
 		"wazuh_fim_directories": []any{"/etc", "/boot"}, "wazuh_repo_channel": "4.x"}},
 	{"wazuh-manager-apply.yml", "wazuh-manager", map[string]any{
-		"siem_forward_port": "514", "wazuh_docker_version": "4.14.1"}},
+		"siem_forward_port": "514", "wazuh_docker_version": "4.14.1",
+		// Optional input with no default: unset means the Indexer heap is not managed (spec C13).
+		"wazuh_indexer_heap_mb": nil}},
 }
 
 // overrideFor returns a value of def's type that differs from def.
