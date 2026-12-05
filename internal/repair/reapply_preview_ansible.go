@@ -14,11 +14,13 @@ import (
 // all usually means the run never got that far (syntax error, bad
 // connection) and produced no usable diff at all.
 //
-// It reads the banner, not a host or a count, so the placeholder cannot change its answer (a vault
-// value would have to be the words "PLAY RECAP"); it is classified in
-// TestRegression_DisplayedOutputReadersAreClassifiedAgainstMasking.
+// A masked banner is a banner that is there: ansible-core 2.22 replaces every substring of the
+// output that equals a vault value, so one word of "PLAY RECAP" ("PLAY", "RECAP") is enough to
+// print it as "<placeholder> RECAP ***" and leave no literal anchor to find. The decision goes
+// through ansible.RecapMasked first, so the run is not taken for one that never got that far; it
+// is classified in TestRegression_DisplayedOutputReadersAreClassifiedAgainstMasking.
 func hasRecapLine(stdout string) bool {
-	return strings.Contains(stdout, "PLAY RECAP")
+	return ansible.RecapMasked(stdout) || strings.Contains(stdout, "PLAY RECAP")
 }
 
 // previewSkippedRe matches the skipped= field in an ansible PLAY RECAP
@@ -43,21 +45,25 @@ var previewSkippedRe = regexp.MustCompile(`skipped=(\d+)`)
 // preview" principle (design doc §9) extended to a within-run skip, not
 // just a hard failure.
 //
-// A recap that holds ansible.MaskPlaceholder is an error (ansible.ErrMaskedRecap), never "no task
-// was skipped" (issue #455): ansible-core 2.22 masks a vault value wherever it is printed, so a
-// skipped= count that equals one comes out as skipped=<placeholder>, which does not match
-// `skipped=(\d+)` and was read as -1, "none found", and the preview of a run that skipped its
-// config tasks was trusted as a preview with no changes. runPreview turns the error into an
-// unsupported preview with the reason.
+// A recap that holds ansible.MaskPlaceholder, or whose banner is masked, is an error
+// (ansible.ErrMaskedRecap), never "no task was skipped" (issue #455): ansible-core 2.22 masks a
+// vault value wherever it is printed, so a skipped= count that equals one comes out as
+// skipped=<placeholder>, which does not match `skipped=(\d+)` and was read as -1, "none found",
+// and a vault value that is a word of the banner ("PLAY") prints the banner as "<placeholder>
+// RECAP ***", so the anchor was not there and "no recap" was read the same way: the preview of a
+// run that skipped its config tasks was trusted as a preview with no changes. The banner is
+// located through ansible.LocateRecap, which refuses both before it says "no recap".
+// runPreview turns the error into an unsupported preview with the reason; a run that exited 0
+// with no recap to read is unsupported there too.
 func previewSkippedCount(stdout string) (int, error) {
-	idx := strings.Index(stdout, "PLAY RECAP")
-	if idx < 0 {
+	recap, ok, err := ansible.LocateRecap(stdout)
+	if err != nil {
+		return -1, err
+	}
+	if !ok {
 		return -1, nil
 	}
-	if ansible.Masked(stdout[idx:]) {
-		return -1, ansible.ErrMaskedRecap
-	}
-	m := previewSkippedRe.FindStringSubmatch(stdout[idx:])
+	m := previewSkippedRe.FindStringSubmatch(recap)
 	if m == nil {
 		return -1, nil
 	}

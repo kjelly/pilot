@@ -32,12 +32,19 @@ var recapLineRe = regexp.MustCompile(
 // (issue #455): ansible-core 2.22 masks a vault value in a host name and in a count, so the
 // host would be recorded as `h<placeholder>`, and a line whose count is masked ends the block, so
 // the hosts after it would be missing from the record. The record's per-host numbers are what a
-// reviewer compares with the run, and a partial or renamed table is not the run's.
+// reviewer compares with the run, and a partial or renamed table is not the run's. The banner
+// itself can be the masked part (a vault value "PLAY" prints it as "<placeholder> RECAP ***"), and
+// then there is no literal anchor and "found=false" would be read as "this step has no recap":
+// ansible.RecapMasked is asked before the banner is looked for, and says masked for that too (found
+// is then true when the literal banner is there). Output that has no banner and no masked banner
+// (the syntax check's) is found=false with no error, as before.
 func ParseRecap(output string) (map[string]HostRecap, bool, error) {
 	hosts := map[string]HostRecap{}
 	found := false
 	inRecap := false
-	masked := false
+	if ansible.RecapMasked(output) {
+		return nil, strings.Contains(output, "PLAY RECAP"), ansible.ErrMaskedRecap
+	}
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimRight(raw, "\r")
 		if strings.HasPrefix(line, "PLAY RECAP") {
@@ -46,9 +53,6 @@ func ParseRecap(output string) (map[string]HostRecap, bool, error) {
 		}
 		if !inRecap {
 			continue
-		}
-		if ansible.Masked(line) {
-			masked = true
 		}
 		m := recapLineRe.FindStringSubmatch(strings.TrimSpace(line))
 		if m == nil {
@@ -64,9 +68,6 @@ func ParseRecap(output string) (map[string]HostRecap, bool, error) {
 		}
 		hosts[m[1]] = HostRecap{Ok: atoi(m[2]), Changed: atoi(m[3]), Unreachable: atoi(m[4]), Failed: atoi(m[5]),
 			Skipped: atoi(m[6]), Rescued: atoi(m[7]), Ignored: atoi(m[8])}
-	}
-	if masked {
-		return nil, found, ansible.ErrMaskedRecap
 	}
 	return hosts, found, nil
 }

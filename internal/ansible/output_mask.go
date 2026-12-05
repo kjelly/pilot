@@ -3,6 +3,7 @@ package ansible
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 )
 
@@ -117,16 +118,92 @@ func MaskedValue(v any) bool {
 	return false
 }
 
-// RecapMasked reports whether the PLAY RECAP of output holds MaskPlaceholder, from the first
-// "PLAY RECAP" banner to the end. A recap that holds it cannot be counted: a host line whose
-// changed= or ok= is masked does not parse and is skipped (the other hosts' lines still do, so a
-// reader that sums the lines it can read sees 0 where the run changed something), a host name that
-// holds a vault value is masked in the line and names no host, and a count that begins with a
-// masked digit string reads as a different number. Every reader of the counts of a recap asks
-// this first and refuses a recap that is masked, with MaskedDisplayCause.
+// recapBanner is the banner ansible-playbook prints before the counts of a run. It is spelled here
+// and in the readers' own anchors only; TestRegression_RecapBannerIsLocatedOnlyByTheChokePoint
+// requires every function that spells it to ask RecapMasked or LocateRecap first.
+const recapBanner = "PLAY RECAP"
+
+var recapANSIRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// RecapMasked reports whether the PLAY RECAP of output cannot be read because Ansible masked it:
+// it is the one place that decides, and every reader of a recap's banner, hosts or counts asks it
+// (or LocateRecap, which asks it) BEFORE it acts on "there is no recap" or on the lines it parses.
+// The output is masked when either
+//
+//   - the banner is there and something from it to the end holds MaskPlaceholder: a host line whose
+//     changed= or ok= is masked does not parse and is skipped (the other hosts' lines still do, so
+//     a reader that sums the lines it can read sees 0 where the run changed something), a host
+//     name that holds a vault value is masked in the line and names no host, and a count that
+//     begins with a masked digit string reads as a different number; or
+//   - the banner itself was masked: ansible-core 2.22 replaces every substring of the printed text
+//     that equals a vault value, case-sensitively, and a vault value that is a part of the words
+//     "PLAY RECAP" ("PLAY", "RECAP", "Y R") makes the banner print as, for example,
+//     "<placeholder> RECAP ***". The anchor a reader searches for is then not in the output, and
+//     "no PLAY RECAP" read as "nothing happened" is how a check-mode run that skipped its config
+//     tasks was trusted as a preview with no changes (issue #455, merge gate P2). A masked
+//     banner has the shape of the banner with the masked part in place of the placeholder: a line
+//     that holds the placeholder and whose other pieces, with the asterisks and the blanks
+//     taken off, are each a part of "PLAY RECAP", and that is not nothing but the placeholder
+//     (at least one piece of the words is left, or the line ends with the asterisks of a banner).
+//
+// What it does not do is take any placeholder in the output for a masked recap: a run with no
+// recap at all (the syntax check, a non-default stdout callback) that prints the placeholder in a
+// task name, a play name or a note is not a masked recap, and readers of such output (ParseRecap's
+// "found" for L1, a caller that tolerates no recap) keep working. The lines that are not the banner
+// do not have its shape: "PLAY [<placeholder>] ***" has brackets, a host line has counts.
 func RecapMasked(output string) bool {
-	idx := strings.Index(output, "PLAY RECAP")
-	return idx >= 0 && Masked(output[idx:])
+	clean := recapANSIRe.ReplaceAllString(output, "")
+	if idx := strings.Index(clean, recapBanner); idx >= 0 && Masked(clean[idx:]) {
+		return true
+	}
+	if !Masked(clean) {
+		return false
+	}
+	for _, line := range strings.Split(clean, "\n") {
+		if maskedBannerLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskedBannerLine reports whether line has the shape of the PLAY RECAP banner with a part of it
+// replaced by MaskPlaceholder (RecapMasked).
+func maskedBannerLine(line string) bool {
+	if !Masked(line) {
+		return false
+	}
+	line = strings.TrimRight(line, " \t\r")
+	pieces := strings.Split(line, MaskPlaceholder)
+	left := false
+	for _, piece := range pieces {
+		piece = strings.Trim(piece, "* \t\r")
+		if piece == "" {
+			continue
+		}
+		if !strings.Contains(recapBanner, piece) {
+			return false
+		}
+		left = true
+	}
+	return left || strings.HasSuffix(line, "***")
+}
+
+// LocateRecap is how a reader finds the PLAY RECAP of output: recap is the output from the first
+// banner to the end and ok says it is there, unless the recap is masked (RecapMasked), which is
+// ErrMaskedRecap and neither a recap nor the absence of one. A reader that decides on "there is no
+// recap" (a run that skipped nothing, a run that matched no host) goes through it, or asks
+// RecapMasked before it looks for the banner itself, because a masked banner is not in the output
+// to be found.
+func LocateRecap(output string) (recap string, ok bool, err error) {
+	if RecapMasked(output) {
+		return "", false, ErrMaskedRecap
+	}
+	idx := strings.Index(output, recapBanner)
+	if idx < 0 {
+		return "", false, nil
+	}
+	return output[idx:], true, nil
 }
 
 // ErrMaskedRecap is what every reader of the hosts or counts of a PLAY RECAP returns for a recap

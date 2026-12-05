@@ -69,17 +69,29 @@ var (
 // playRecapHosts returns the hosts named in ansible-playbook's PLAY RECAP,
 // and whether the output had a PLAY RECAP at all. A playbook whose plays
 // matched no hosts prints the header with no host lines.
-func playRecapHosts(output string) (map[string]bool, bool) {
+//
+// The recap is asked about masking (ansible.RecapMasked) before "there is no recap" is answered:
+// a vault value that is a word of the banner ("PLAY") prints it as "<placeholder> RECAP ***", so
+// the literal anchor is not in the output to be found, and "no recap" is what a caller that
+// tolerates a run without one (requireEvery false, a non-default stdout callback) would take it
+// for (issue #455, merge gate P2). That is ansible.ErrMaskedRecap, never (nil, false). A recap
+// whose banner is there and whose lines are masked is answered as before (the hosts that parse),
+// and checkAppliedHosts says so in the refusal it makes for a host that is missing.
+func playRecapHosts(output string) (map[string]bool, bool, error) {
 	output = ansiEscapeRe.ReplaceAllString(output, "")
+	masked := ansible.RecapMasked(output)
 	idx := strings.LastIndex(output, "PLAY RECAP")
 	if idx < 0 {
-		return nil, false
+		if masked {
+			return nil, false, ansible.ErrMaskedRecap
+		}
+		return nil, false, nil
 	}
 	hosts := map[string]bool{}
 	for _, m := range recapHostLineRe.FindAllStringSubmatch(output[idx:], -1) {
 		hosts[m[1]] = true
 	}
-	return hosts, true
+	return hosts, true, nil
 }
 
 // checkAppliedHosts rejects an ansible-playbook run that exited 0 without
@@ -87,12 +99,17 @@ func playRecapHosts(output string) (map[string]bool, bool) {
 // requireEvery false, one of hosts in the PLAY RECAP is enough, and output
 // without a recap (a non-default stdout callback) is left to the exit code.
 // With requireEvery true, every host must be in the recap, and output without
-// a recap fails: nothing confirms the run reached them.
+// a recap fails: nothing confirms the run reached them. A recap whose banner is
+// masked fails either way, whatever requireEvery says (playRecapHosts): it is
+// not a run without a recap, it is a recap that cannot be read.
 func checkAppliedHosts(output string, hosts []string, requireEvery bool) error {
 	if len(hosts) == 0 {
 		return nil
 	}
-	recap, ok := playRecapHosts(output)
+	recap, ok, err := playRecapHosts(output)
+	if err != nil {
+		return fmt.Errorf("PLAY RECAP 的標題被遮蔽，無法確認已套用到 %s%s", strings.Join(hosts, ", "), maskedRecapNote(output))
+	}
 	if !ok {
 		if requireEvery {
 			return fmt.Errorf("輸出沒有 PLAY RECAP，無法確認已套用到 %s", strings.Join(hosts, ", "))

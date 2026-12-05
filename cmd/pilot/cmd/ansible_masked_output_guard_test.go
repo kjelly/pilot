@@ -38,7 +38,11 @@ import (
 //     the type a reader, the way a constant does),
 //   - names an output marker: a PILOT_* name that a playbook or an image prints
 //     (playbooks/apply, playbooks/decommission, playbooks/check, images), other than an environment
-//     variable (an argument of Getenv/LookupEnv/Setenv, or a `$NAME` reference in prose).
+//     variable (an argument of Getenv/LookupEnv/Setenv, or a `$NAME` reference in prose); a
+//     `NAME=true` or `NAME=false` whose NAME a playbook or an image prints (IPA_CLIENT_ENROLLED=true,
+//     WAZUH_AGENT_ENROLLED=true, GATEWAY_SCOPE_READY=true: the marker that says a step has nothing
+//     to do, and that a masked value turns into `NAME=<placeholder>`); the HOST_INSPECT block
+//     marker; and the `ID: n, Name: x,` entries of the Wazuh agent list.
 //
 // Each such function must be in displayedOutputReaders with a class, a reason and, for a reader
 // that refuses or fails closed, the identifiers its body must call (the check itself, so that
@@ -88,7 +92,7 @@ var displayedOutputReaders = map[string]displayedReader{
 	// ---- reads the PLAY RECAP: counts, host names
 	"cmd/pilot/cmd/vm_target.go::idempotencyChangedCount": {class: displayedRefuses,
 		reason: "the sum of changed= over the recap is the idempotency verdict of `pilot vm-target test` and of the deploy transaction: a masked recap is an error (ansible.ErrMaskedRecap) and no longer adds up to 0",
-		calls:  []string{"RecapMasked"}, tests: []string{"TestIdempotencyChangedCountRefusesAMaskedRecap"}},
+		calls:  []string{"LocateRecap"}, tests: []string{"TestIdempotencyChangedCountRefusesAMaskedRecap", "TestIdempotencyChangedCountRefusesAMaskedBanner"}},
 	"cmd/pilot/cmd/deploy.go::executeDeploymentTransaction": {class: displayedRefuses,
 		reason: "the deploy transaction's idempotency step: it takes the count from idempotencyChangedCount and a masked recap fails the step with the reason instead of passing it as changed=0",
 		calls:  []string{"idempotencyChangedCount"}, tests: []string{"TestDeployIdempotencyStepReadsTheRecapOnlyWhenItIsReal"}},
@@ -100,30 +104,40 @@ var displayedOutputReaders = map[string]displayedReader{
 		calls:  []string{"runRecordedIdempotencyStreams"}, tests: []string{"TestRecordedIdempotencySemanticsAndRollbackAttribution"}},
 	"internal/evidence/recap.go::ParseRecap": {class: displayedRefuses,
 		reason: "the per-host table of the evidence record and the idempotency steps' counts: a masked recap is an error (ansible.ErrMaskedRecap), not a table of renamed or missing hosts",
-		calls:  []string{"Masked"}, tests: []string{"TestParseRecapRefusesAMaskedRecap", "TestEvidenceStepRefusesAMaskedRecap"}},
+		calls:  []string{"RecapMasked"}, tests: []string{"TestParseRecapRefusesAMaskedRecap", "TestParseRecapRefusesAMaskedBanner", "TestParseRecapOfOutputWithNoRecapIsNotRefused", "TestEvidenceStepRefusesAMaskedRecap", "TestEvidenceStepRefusesAMaskedBanner"}},
 	"internal/evidence/record.go::(*Record).Markdown": {class: displayedNotReader,
 		reason: "writes the evidence record from the table ParseRecap returned (a masked recap never gets here); nothing is read back from the text it writes"},
 	"internal/evidence/record.go::recapCell": {class: displayedNotReader,
 		reason: "formats one cell of that table from the counts ParseRecap already read"},
 	"internal/repair/reapply_executor.go::parseRecapChanged": {class: displayedRefuses,
 		reason: "the changed= count the reapply apply reports: a masked recap is -1 with ansible.ErrMaskedRecap (changed=12 printed as changed=1<placeholder> was read as 1)",
-		calls:  []string{"Masked"}, tests: []string{"TestParseRecapChangedRefusesAMaskedRecap", "TestReapplyExecuteWithholdsTheCountOfAMaskedRecap", "TestRepairReapplyApplyHandlerDoesNotReportAPartialMaskedCount"}},
+		calls:  []string{"LocateRecap"}, tests: []string{"TestParseRecapChangedRefusesAMaskedRecap", "TestParseRecapChangedRefusesAMaskedBanner", "TestReapplyExecuteWithholdsTheCountOfAMaskedRecap", "TestRepairReapplyApplyHandlerDoesNotReportAPartialMaskedCount"}},
 	"internal/repair/reapply_preview_ansible.go::previewSkippedCount": {class: displayedRefuses,
-		reason: "decides whether a check-mode preview can be trusted: skipped=<placeholder> was read as \"none skipped\"; a masked recap makes the preview unsupported with the reason (runPreview)",
-		calls:  []string{"Masked"}, tests: []string{"TestPreviewSkippedCountRefusesAMaskedRecap", "TestBuildReapplyPlanDoesNotTrustAMaskedCheckModePreview", "TestRepairReapplyPlanHandlerMarksAMaskedPreviewUnsupported"}},
-	"internal/repair/reapply_preview_ansible.go::hasRecapLine": {class: displayedNotReader,
-		reason: "asks only whether the banner is there (a nonzero exit with no recap means the run never got that far); a vault value would have to be the words PLAY RECAP to change the answer"},
-	"cmd/pilot/cmd/deploy_dependency_plan.go::playRecapHosts": {class: displayedFailsClosed,
-		reason: "returns the names in the recap; its only consumer checkAppliedHosts compares them with the inventory's host names, and a masked name or a line whose counts are masked equals none of them: a host can only be missing, never wrongly present",
-		tests:  []string{"TestCheckAppliedHostsSaysWhenTheRecapIsMasked"}},
+		reason: "decides whether a check-mode preview can be trusted: skipped=<placeholder> was read as \"none skipped\", and a masked banner (a vault value `PLAY`) was read as \"no recap\", which is the same thing; both are ansible.ErrMaskedRecap through LocateRecap, and runPreview makes the preview unsupported with the reason",
+		calls:  []string{"LocateRecap"}, tests: []string{"TestPreviewSkippedCountRefusesAMaskedRecap", "TestPreviewSkippedCountRefusesAMaskedBanner", "TestBuildReapplyPlanDoesNotTrustAMaskedCheckModePreview", "TestBuildReapplyPlanDoesNotTrustAMaskedBannerPreview", "TestRepairReapplyPlanHandlerMarksAMaskedPreviewUnsupported", "TestLiveMaskedBannerDoesNotMakeACheckModePreviewTrusted"}},
+	"internal/repair/reapply_plan.go::runPreview": {class: displayedRefuses,
+		reason: "decides whether a check-mode preview is supported: the skipped count and the recap's presence come from previewSkippedCount and hasRecapLine (both ask the masking first), so a masked recap and a masked banner are unsupported with the reason, and so is a run that exited 0 with no recap to read; the name \"PLAY RECAP\" in its text is the message",
+		calls:  []string{"previewSkippedCount", "hasRecapLine"}, tests: []string{"TestBuildReapplyPlanDoesNotTrustAMaskedCheckModePreview", "TestBuildReapplyPlanDoesNotTrustAMaskedBannerPreview", "TestBuildReapplyPlanDoesNotTrustAZeroExitWithNoRecap", "TestLiveMaskedBannerDoesNotMakeACheckModePreviewTrusted"}},
+	"internal/repair/reapply_preview_ansible.go::hasRecapLine": {class: displayedRefuses,
+		reason: "asks whether the run got as far as a recap (a nonzero exit with no recap means it did not). One word of \"PLAY RECAP\" is enough for ansible-core 2.22 to mask the banner (a vault value `PLAY` prints it as `<placeholder> RECAP ***`), so the literal banner is not a safe anchor: a masked banner is a banner that is there (ansible.RecapMasked), and the preview is then refused for its masking and not for \"exit 0 with no recap\"",
+		calls:  []string{"RecapMasked"}, tests: []string{"TestHasRecapLineCountsAMaskedBanner", "TestBuildReapplyPlanDoesNotTrustAMaskedBannerPreview", "TestBuildReapplyPlanDoesNotTrustAZeroExitWithNoRecap"}},
+	"cmd/pilot/cmd/deploy_dependency_plan.go::playRecapHosts": {class: displayedRefuses,
+		reason: "returns the names in the recap and whether there is one. A masked name or a line whose counts are masked equals no inventory host (a host can only be missing, never wrongly present), but a masked BANNER (a vault value `PLAY`) is not in the output to be found, and \"no recap\" is what checkAppliedHosts tolerates when it is not asked for every host (a non-default stdout callback prints none): it asks ansible.RecapMasked first and answers ansible.ErrMaskedRecap",
+		calls:  []string{"RecapMasked"}, tests: []string{"TestCheckAppliedHostsRefusesAMaskedBanner", "TestCheckAppliedHostsSaysWhenTheRecapIsMasked", "TestLiveMaskedBannerIsRefusedByTheDeployReaders"}},
 	"cmd/pilot/cmd/deploy_dependency_plan.go::checkAppliedHosts": {class: displayedRefuses,
 		reason: "rejects a run that exited 0 without applying to the hosts it was run for: a host missing from a masked recap stays a refusal and the message says the recap is masked, and what to do (maskedRecapNote)",
-		calls:  []string{"maskedRecapNote"}, tests: []string{"TestCheckAppliedHostsSaysWhenTheRecapIsMasked"}},
+		calls:  []string{"maskedRecapNote", "playRecapHosts"}, tests: []string{"TestCheckAppliedHostsSaysWhenTheRecapIsMasked", "TestCheckAppliedHostsRefusesAMaskedBanner", "TestDeployRefusesAMaskedBannerInPreviewAndApply"}},
 	"internal/ansible/runner.go::FilterOutput": {class: displayedNotReader,
 		reason: "trims what is shown to a person or an agent to the task headers, changes, failures and the recap; it keeps or drops whole lines by their first words and reads no value"},
 	"internal/ansible/output_mask.go::RecapMasked": {class: displayedRefuses,
-		reason: "the check itself: whether the recap holds the placeholder",
-		calls:  []string{"Masked"}, tests: []string{"TestRecapMaskedReadsOnlyTheRecap", "TestErrMaskedRecapSaysWhyAndWhatToDo"}},
+		reason: "the check itself: whether the recap holds the placeholder, or its banner is the masked part (a line of the banner's shape: the placeholder and pieces that are parts of the words PLAY RECAP)",
+		calls:  []string{"Masked", "maskedBannerLine"}, tests: []string{"TestRecapMaskedReadsOnlyTheRecap", "TestRecapMaskedFindsAMaskedBanner", "TestRecapMaskedBannerShape", "TestRecapMaskedIsNotMaskedOutputInGeneral", "TestErrMaskedRecapSaysWhyAndWhatToDo"}},
+	"internal/ansible/output_mask.go::maskedBannerLine": {class: displayedRefuses,
+		reason: "the shape test of RecapMasked for one line: it names the banner's words and reads no value",
+		calls:  []string{"Masked"}, tests: []string{"TestRecapMaskedBannerShape"}},
+	"internal/ansible/output_mask.go::LocateRecap": {class: displayedRefuses,
+		reason: "how a reader finds the recap: a masked recap is ansible.ErrMaskedRecap, never \"there is none\"; the banner is looked for only after RecapMasked said no",
+		calls:  []string{"RecapMasked"}, tests: []string{"TestLocateRecap"}},
 	"internal/ansible/log_policy.go::redactionRules": {class: displayedNotReader,
 		reason: "the redaction rules of the controller log: the PLAY RECAP banner ends a record there; no value is read"},
 	"internal/ansible/log_policy.go::(*streamRedactor).endsCarriedKey": {class: displayedNotReader,
@@ -186,6 +200,29 @@ var displayedOutputReaders = map[string]displayedReader{
 		reason: "PILOT_SSH_RETIREMENT_V1 carries a base64 JSON observation with six required fields: a placeholder inside it breaks the encoding or the field set and the observation is an error, never a settled or a pending one",
 		tests:  []string{"TestSSHRetirementObservationRefusesAMaskedMarker"}},
 
+	// ---- reads a marker a decommission playbook prints: `NAME=true`, HOST_INSPECT blocks, the agent list
+	"internal/decommission/providers/freeipa_client.go::(*FreeIPAClientProvider).Inspect": {class: displayedRefuses,
+		reason: "IPA_CLIENT_ENROLLED=true or =false is matched whole; neither one in output that holds the placeholder is an error (ErrMaskedOutput), not \"not enrolled\": the uninstall step's Inspect would otherwise say converged and complete the step without running it. An absent marker in output that holds no placeholder keeps its meaning (the host is unreachable)",
+		calls:  []string{"maskedOutputError"}, tests: []string{"TestFreeIPAClientUninstallInspectRefusesAMaskedEnrolledMarker"}},
+	"internal/decommission/providers/freeipa_client.go::inspectionFor": {class: displayedRefuses,
+		reason: "cuts the HOST_INSPECT block of the target fqdn out of a query's output: with the placeholder in the output and no block for the fqdn (a vault value that is a part of the host name masks the marker and every name in the block), it is an error (ErrMaskedOutput) and no longer an empty residue that Verify passes",
+		calls:  []string{"maskedOutputError"}, tests: []string{"TestInspectionForRefusesAMaskedHostInspectBlock", "TestFreeIPAClientVerifyRefusesAMaskedHostInspect"}},
+	"internal/decommission/providers/freeipa_client.go::(*FreeIPAClientProvider).queryWithAlias": {class: displayedRefuses,
+		reason: "every central query (host object, DNS, HBAC and sudo references, gateway scope) reads the target's block through inspectionFor, which refuses a masked output before the missing-observation check",
+		calls:  []string{"inspectionFor"}, tests: []string{"TestFreeIPAClientVerifyRefusesAMaskedHostInspect"}},
+	"internal/decommission/providers/freeipa_client.go::(*FreeIPAClientProvider).gatewayScopePreflight": {class: displayedRefuses,
+		reason: "wants an affirmative GATEWAY_SCOPE_READY=true in the target's block: a masked one is not affirmative, and a masked block is refused by inspectionFor",
+		calls:  []string{"inspectionFor"}, tests: []string{"TestGatewayScopePreflightRefusesAMaskedObservation"}},
+	"internal/decommission/providers/freeipa_nfs_server.go::(*FreeIPANFSServerProvider).Inspect": {class: displayedFailsClosed,
+		reason: "NFS_SERVER_DECOMMISSIONED=true is matched whole: a masked marker is not the marker, the server reads as still needing its cleanup (the direction a masked marker may fail: the playbook is idempotent)",
+		tests:  []string{"TestNFSServerInspectDoesNotReadAMaskedMarkerAsDecommissioned"}},
+	"internal/decommission/providers/wazuh_agent.go::(*WazuhAgentProvider).Inspect": {class: displayedRefuses,
+		reason: "WAZUH_AGENT_ENROLLED=true or =false is matched whole; neither one in output that holds the placeholder is an error (ErrMaskedOutput), not \"not enrolled\": the uninstall step would otherwise be converged without running",
+		calls:  []string{"maskedOutputError"}, tests: []string{"TestWazuhAgentInspectRefusesAMaskedEnrolledMarker"}},
+	"internal/decommission/providers/wazuh_agent.go::(*WazuhAgentProvider).findAgentID": {class: displayedRefuses,
+		reason: "looks the host up in the manager's agent list by exact name: not in the list, in output that holds the placeholder, is an error (ErrMaskedOutput), not \"not registered\", so Verify and the deregister step's Inspect cannot pass an agent whose entry was masked",
+		calls:  []string{"maskedOutputError"}, tests: []string{"TestWazuhAgentListRefusesAMaskedName"}},
+
 	// ---- reads a channel Ansible does not mask
 	"internal/evidence/verify_diagnostics.go::ParseControllerVerifyDiagnostics": {class: displayedUnmasked,
 		reason: "the frames are written by pilot's own verifier in the controller (not by an Ansible display), so a vault value is never replaced in them"},
@@ -197,6 +234,14 @@ var displayedOutputReaders = map[string]displayedReader{
 
 var (
 	displayedMarkerRe = regexp.MustCompile(`PILOT_[A-Z0-9_]+`)
+	// displayedValueNameRe finds the NAME of a `NAME=` that a playbook or an image prints (the
+	// debug message `IPA_CLIENT_ENROLLED={{ ... }}`), displayedValueMarkerRe a `NAME=true` or
+	// `NAME=false` in Go code; the second counts only when the first found its NAME.
+	displayedValueNameRe   = regexp.MustCompile(`\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)=`)
+	displayedValueMarkerRe = regexp.MustCompile(`\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)=(?:true|false)`)
+	// displayedBlockWords are the fixed words of the other markers a playbook prints and Go reads: the
+	// per-host HOST_INSPECT block, and the `, Name:` of a manage_agents list entry.
+	displayedBlockWords = []string{"HOST_INSPECT", `,\s*Name:`}
 	// recapColumnWords are the words of a recap line a reader matches on to count: the
 	// "changed=" of `changed=(\d+)` and its neighbours.
 	recapColumnWords = []string{"changed=", "unreachable=", "skipped=", "rescued="}
@@ -231,6 +276,9 @@ func emittedMarkers(t *testing.T) map[string]bool {
 			}
 			for _, m := range displayedMarkerRe.FindAllString(string(data), -1) {
 				found[m] = true
+			}
+			for _, m := range displayedValueNameRe.FindAllStringSubmatch(string(data), -1) {
+				found[m[1]] = true
 			}
 			return nil
 		})
@@ -274,6 +322,16 @@ func displayedTriggers(lit string, emitted map[string]bool) []string {
 	for _, w := range callbackWords {
 		if strings.Contains(lit, w) {
 			out = append(out, w)
+		}
+	}
+	for _, w := range displayedBlockWords {
+		if strings.Contains(lit, w) {
+			out = append(out, w)
+		}
+	}
+	for _, m := range displayedValueMarkerRe.FindAllStringSubmatch(lit, -1) {
+		if emitted[m[1]] {
+			out = append(out, m[0])
 		}
 	}
 	for _, loc := range displayedMarkerRe.FindAllStringIndex(lit, -1) {
@@ -538,7 +596,7 @@ func TestRegression_DisplayedOutputReadersAreClassifiedAgainstMasking(t *testing
 // The guard has to fire on what it exists for (AGENTS.md section 5.12): each case below is a
 // source or a table that must be reported, next to the one that must pass.
 func TestRegression_DisplayedOutputReaderGuardFiresOnWhatItMustCatch(t *testing.T) {
-	emitted := map[string]bool{"PILOT_EMITTED_MARKER": true}
+	emitted := map[string]bool{"PILOT_EMITTED_MARKER": true, "VALUE_EMITTED_STATE": true}
 	scan := func(t *testing.T, src string) displayedScan {
 		t.Helper()
 		return scanDisplayedReaders(t, map[string]string{"pkg/file.go": "package pkg\n" + src}, emitted)
@@ -602,6 +660,26 @@ func TestRegression_DisplayedOutputReaderGuardFiresOnWhatItMustCatch(t *testing.
 	t.Run("a marker a playbook prints", func(t *testing.T) {
 		got := problems(t, "func marker(s string) bool { return strings.Contains(s, \"PILOT_EMITTED_MARKER=true\") }\n", nil)
 		mustMention(t, got, reader+"marker")
+	})
+	t.Run("a NAME=true marker a playbook prints, a HOST_INSPECT block and an agent list entry", func(t *testing.T) {
+		for name, src := range map[string]string{
+			"a true marker":  "func enrolled(s string) bool { return strings.Contains(s, \"VALUE_EMITTED_STATE=true\") }\n",
+			"a false marker": "func notEnrolled(s string) bool { return strings.Contains(s, \"VALUE_EMITTED_STATE=false\") }\n",
+			"a pattern":      "var statePattern = regexp.MustCompile(`(?i)VALUE_EMITTED_STATE=true`)\nfunc enrolled(s string) bool { return statePattern.MatchString(s) }\n",
+			"a HOST_INSPECT": "func block(s string) bool { return strings.Contains(s, \"HOST_INSPECT[\") }\n",
+			"an agent entry": "func agents(s string) []string { return regexp.MustCompile(`ID:\\s*(\\d+),\\s*Name:\\s*([^,]+),`).FindAllString(s, -1) }\n",
+		} {
+			got := problems(t, src, nil)
+			if len(got) != 1 || !strings.Contains(got[0], "reads output Ansible displays") {
+				t.Errorf("%s: problems = %q, want the function reported as an unclassified reader", name, got)
+			}
+		}
+	})
+	t.Run("a NAME=true that no playbook prints is not a marker", func(t *testing.T) {
+		src := "func a() string { return \"CGO_ENABLED=false\" }\nfunc b() string { return \"VALUE_EMITTED_STATE=maybe\" }\n"
+		if got := problems(t, src, nil); len(got) != 0 {
+			t.Errorf("reported %q", got)
+		}
 	})
 	t.Run("what is not displayed output is not a reader", func(t *testing.T) {
 		for name, src := range map[string]string{

@@ -4,7 +4,6 @@ import (
 	"context"
 	"regexp"
 	"strconv"
-	"strings"
 
 	"github.com/kjelly/pilot/internal/ansible"
 )
@@ -54,19 +53,20 @@ var reapplyRecapChangedRe = regexp.MustCompile(`(?m)^(\S+)\s*:\s+ok=\d+\s+change
 // PLAY RECAP block, or -1 if no matching line was found (ambiguous —
 // the caller must not assume 0 in that case).
 //
-// A recap that holds ansible.MaskPlaceholder is an error (ansible.ErrMaskedRecap), never a count
+// A recap that holds ansible.MaskPlaceholder, or whose banner is masked (a vault value that is a
+// word of "PLAY RECAP" leaves no anchor to find: ansible.LocateRecap refuses it before "no recap"),
+// is an error (ansible.ErrMaskedRecap), never a count
 // (issue #455): ansible-core 2.22 prints the placeholder in place of a vault value in the host
 // name and in the numbers, so the host's own line is the one that does not parse, and a number
 // that begins with a masked digit string reads as another number. -1 with the error is "the count
 // is not known", which is what the caller must not turn into 0.
 func parseRecapChanged(stdout, host string) (int, error) {
-	idx := strings.Index(stdout, "PLAY RECAP")
-	if idx < 0 {
-		return -1, nil
+	recap, ok, err := ansible.LocateRecap(stdout)
+	if err != nil {
+		return -1, err
 	}
-	recap := stdout[idx:]
-	if ansible.Masked(recap) {
-		return -1, ansible.ErrMaskedRecap
+	if !ok {
+		return -1, nil
 	}
 	for _, m := range reapplyRecapChangedRe.FindAllStringSubmatch(recap, -1) {
 		if m[1] != host {

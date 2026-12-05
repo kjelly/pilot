@@ -1914,14 +1914,18 @@ var errNoPlayRecap = errors.New("no PLAY RECAP found in ansible output (unable t
 // add up to 0 where the run changed something, a false "changed=0" (issue
 // #455). The count is only the run's when every line of the recap is real.
 func idempotencyChangedCount(output string) (total int, err error) {
-	idx := strings.Index(output, "PLAY RECAP")
-	if idx < 0 {
+	// Masking is asked before "no PLAY RECAP" is answered: a vault value that is a word of the
+	// banner ("PLAY") prints it as "<placeholder> RECAP ***", and the literal anchor is not there to
+	// be found (issue #455, merge gate P2). LocateRecap says ErrMaskedRecap for that, for a masked
+	// line of the recap, and only then says there is no recap.
+	recap, found, err := ansible.LocateRecap(output)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
 		return 0, errNoPlayRecap
 	}
-	if ansible.RecapMasked(output) {
-		return 0, ansible.ErrMaskedRecap
-	}
-	matches := recapChangedRe.FindAllStringSubmatch(output[idx:], -1)
+	matches := recapChangedRe.FindAllStringSubmatch(recap, -1)
 	if len(matches) == 0 {
 		return 0, errNoPlayRecap
 	}
