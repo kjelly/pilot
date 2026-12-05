@@ -1,6 +1,6 @@
 # Verification Spec — log-shipping (Promtail：log-server → dashboard Loki)
 
-> 版本：v1.7
+> 版本：v1.8（2026-12-04：Loki 別名也寫進 `pilot-promtail` 容器的 `/etc/hosts`，見 §1.5、§6）
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `audit-log-forwarding.md`
 > 的「client 端疊一個轉送 agent、central 端固定變數」模式）
 > 維護者：sre
@@ -33,9 +33,9 @@
 | 變數名稱 | 說明/用途 | 是否必填 | 預設值 |
 |---------|----------|---------|--------|
 | `loki_target_host` | `dashboard.md` 中央主機的 IP/FQDN（Loki 所在地） | 否（見下方 escape hatch） | 空字串 |
-| `loki_alias` | 上面那個 IP 對應的 `/etc/hosts` 別名 | 否 | `pilot-loki-backend` |
+| `loki_alias` | 上面那個 IP 對應的別名；主機的 `/etc/hosts` 與 `pilot-promtail` 容器的 `/etc/hosts` 都有這一筆（見下方「別名與容器」） | 否 | `pilot-loki-backend` |
 | `loki_port` | Loki push API port | 否 | `3100` |
-| `loki_endpoint` | 完整覆寫 Loki push endpoint（`host:port`），跳過 `loki_alias` 的 `/etc/hosts` pin | 否 | `"{{ loki_alias }}:{{ loki_port }}"` |
+| `loki_endpoint` | 完整覆寫 Loki push endpoint（`host:port`）。`host` 部分不是 `loki_alias` 時視為外部 Loki：容器不加別名對應，行為與以前相同（主機 `/etc/hosts` 的 pin 仍照 `loki_effective_target_host` 處理） | 否 | `"{{ loki_alias }}:{{ loki_port }}"` |
 | `siem_log_root` | 要 tail 的根目錄；**必須跟 `log-server.md` 用同一個值**，否則 tail 不到東西。**一律被 scrape**（`job=promtail_job_label`），不會被下面的 wazuh 偵測覆寫掉 | 否 | `/var/log/siem` |
 | `promtail_job_label` | Promtail 幫 `siem_log_root` 這批日誌打的 `job` label 值，Loki 查詢用來篩選 | 否 | `pilot-siem` |
 | `promtail_wazuh_job_label` | 同主機偵測到 wazuh-manager 容器時，額外（**加開一個 scrape job，不是取代**）幫它的 `alerts.log` 等檔案打的 `job` label 值 | 否 | `{{ promtail_job_label }}-wazuh-alerts` |
@@ -44,6 +44,20 @@
 > `thanos_query_target_host` 同一種「上游還沒接上」正常狀態），Promtail
 > 會照樣起來、只是 push 目標打不通，C6（跨主機功能性驗證）會如預期
 > fail——見 §5。
+>
+> **別名與容器（kjelly/pilot#506）**：`loki_alias` 一開始只 pin 進**主機**的 `/etc/hosts`，
+> 但 `pilot-promtail` 是接在使用者自訂 bridge `pilot-metrics` 上的容器，名稱解析走
+> Docker 內建 DNS（`127.0.0.11`），讀不到主機的 `/etc/hosts`。主機的
+> `/etc/resolv.conf` 是 systemd-resolved 的 stub（`127.0.0.53`）時，resolved 會替容器回答
+> 主機 `/etc/hosts` 的項目，所以預設的 Ubuntu 看不出問題；主機的 `/etc/resolv.conf`
+> 直接列出 nameserver 時（`freeipa-dns-client` 在 Debian/Ubuntu 會這樣覆寫它，EL 由
+> NetworkManager 管理），Promtail 解析不到 `pilot-loki-backend`，每一次 push 都失敗、日誌
+> 進不了 Loki，而容器照樣 running、`/ready` 照樣回 200。playbook 因此把 `loki_alias`
+> 解析出的 IP 以 `etc_hosts` 寫進 `pilot-promtail`（alias 模式的判斷是 `loki_endpoint`
+> 去掉 `:port` 之後等於 `loki_alias`，只有一個定義）；解析出來不是 IP 時 playbook 在動容器
+> 之前失敗並指名變數與別名。**C6/C9 是這個設定的有效驗證，但只在主機
+> `/etc/resolv.conf` 直接列 nameserver 的環境才有鑑別力**：stub 環境下即使容器沒有
+> `etc_hosts`，nonce 也到得了 Loki（C5 與 C4 只看主機與設定檔）。
 >
 > `siem_log_root` 跟 `log-server.md` 共用同一組變數名稱、同一個值，
 > 是刻意設計（比照 `thanos_s3_bucket` 同時給 `prometheus.md` 跟
@@ -104,12 +118,14 @@
 | C2  | http     | Promtail `/ready`（9080）回 200                                       | ~200 | curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:9080/ready |
 | C3  | config   | Promtail 設定檔含 `siem_log_root` 的 scrape glob                       | 0 | sh -c 'r=$(sed -n "s#.*\"SiemAuditPath\".*string=\"\(/[^\"%]*\)/%HOSTNAME[^%]*%/audit\.log\".*#\1#p" /etc/rsyslog.d/10-siem-receiver.conf 2>/dev/null); [ -n "$r" ] && grep -qF "__path__: $r/**/*.log" /etc/pilot/promtail/promtail-config.yml && echo 0 || echo 1' |
 | C4  | config   | Promtail 設定檔的 push 目標指向 `pilot-loki-backend` 別名                | 0 | grep -qE 'url:\s*"http://pilot-loki-backend:3100/loki/api/v1/push"' /etc/pilot/promtail/promtail-config.yml; echo $? |
-| C5  | network  | `/etc/hosts` 已 pin `pilot-loki-backend` 別名                          | 0 | grep -qE '\spilot-loki-backend$' /etc/hosts; echo $? |
+| C5  | network  | 主機的 `/etc/hosts` 已 pin `pilot-loki-backend` 別名（容器內的解析由 C6/C9 的端到端轉送證明）                          | 0 | grep -qE '\spilot-loki-backend$' /etc/hosts; echo $? |
 | C6  | functional | 本機注入唯一測試訊息，透過 Promtail 轉送後，向中央 Loki 查詢確實查到    | 0 | sh -c 'n="PILOT-LOGSHIP-SELFTEST-$$-$(date +%s%N)"; logger -p local6.info "$n"; sleep 6; curl -fsS -G http://pilot-loki-backend:3100/loki/api/v1/query --data-urlencode "query={job=\"pilot-siem\"} |= \"$n\"" | grep -qF "$n" && echo 0 || echo 1' |
 | C7  | dir      | Promtail positions 檔目錄存在（記錄 tail 進度，重啟不重複轉送）          | present | test -d /var/lib/pilot/promtail |
 | C8  | config   | Promtail 設定檔含 `host` label 的 pipeline stage（從 `filename` 抽取來源主機名）| 0 | grep -qE 'source:\s*filename' /etc/pilot/promtail/promtail-config.yml; echo $? |
 | C9  | functional | 本機注入唯一測試訊息，向中央 Loki 用「本機 hostname」當 `host` label 篩選查詢確實查到——證明的不只是「資料有沒有進 Loki」（C6 已驗），而是「這筆資料能不能用 `host` label 篩出**這一台**」| 0 | sh -c 'n="PILOT-LOGSHIP-HOSTLABEL-$$-$(date +%s%N)"; logger -p local6.info "$n"; sleep 6; curl -fsS -G http://pilot-loki-backend:3100/loki/api/v1/query --data-urlencode "query={job=\"pilot-siem\", host=\"$(hostname -s)\"} |= \"$n\"" | grep -qF "$n" && echo 0 || echo 1' |
 
+> C5 只看主機的 `/etc/hosts`；Promtail 是容器，它的解析走容器自己的 `/etc/hosts` 與 Docker
+> 內建 DNS，C5 PASS 不代表容器解析得到別名。
 > C3 從同機 log-server 的接收設定（`10-siem-receiver.conf` 的 `SiemAuditPath`）讀出實際生效的
 > `siem_log_root`，再比對 Promtail 的 `__path__`，所以非預設根目錄也驗得到。讀法同時接受
 > `%HOSTNAME%` 與 `%HOSTNAME:::secpath-replace%`（`log-server.md` v2.2 起接收設定寫後者，與該 spec 的
@@ -159,7 +175,7 @@
 
 | ID | 例外內容 | 適用環境 | 期限 |
 |----|---------|---------|------|
-| C6, C9 | `loki_target_host` 未填或 `dashboard.md` 尚未部署時，這兩行預期 fail | dashboard 尚未上線的環境 | 直到 `dashboard.md` PASS 為止 |
+| C6, C9 | `loki_target_host` 未填或 `dashboard.md` 尚未部署時，這兩行預期 fail；`pilot-promtail` 解析不到 `loki_alias`（容器沒有 `etc_hosts`，主機 `/etc/resolv.conf` 直接列 nameserver）時也會 fail | dashboard 尚未上線的環境 | 直到 `dashboard.md` PASS 為止 |
 | C4 | `loki_alias` 被覆寫成非預設值時，這一行的固定字串比對會 fail（功能本身仍正常，只是驗證用的字串跟著變了）。`siem_log_root` 自 v1.4 起由 C3 從接收設定讀出，不再是已知偏差 | 覆寫了預設別名的環境 | 視站台設定 |
 
 ## 6. 變更紀錄
@@ -174,3 +190,4 @@
 | 2026-10-15 | v1.5 | C6/C9 的 LogQL 加上 `\|= "$n"`，只取含這次 nonce 的行：Loki instant query 預設最多回 100 行，日誌量大時這則訊息可能不在其中而假 FAIL（PR #79 review）。§2 說明改成現在的 `grep -qF "$n"` 比對（拿掉舊的 `grep -o` 說法）；§4 補上 C3 fail 的成因（log-server 與 log-shipping 的 `siem_log_root` 不一致、這台沒有接收設定） | pilot |
 | 2026-11-13 | v1.6 | minimal-PoC 五節點實跑發現（F4）：C9 用 `$(hostname)`（加入 FreeIPA 後是 FQDN）查 `host` label，但 `pilot-siem` job 的 label 是 rsyslog `%HOSTNAME%`（預設去掉網域的短名稱），已 enroll 的主機永遠查不到自己。改用 `$(hostname -s)`。Expected 不變（仍要求用本機自己的名字篩出自己剛注入的訊息）；regression test 同步 | sre |
 | 2026-11-20 | v1.7 | C3 讀 log-server 接收設定根目錄的 sed 改成同時接受 `%HOSTNAME%` 與 `%HOSTNAME:::secpath-replace%`；`log-server.md` v2.2 把 `SiemAuditPath` template 改成後者（來源 hostname 轉成落地根目錄底下的單一層目錄名，kjelly/pilot#363），舊 sed 讀不出根目錄，C3 會 FAIL。Expected 不變，其餘 row 不變。附帶：`log-server.md` C13 每次驗證會在 `<根目錄>/_./audit.log` 留一行 selftest，Promtail 會把它以 `host=_.` 送進 Loki | pilot |
+| 2026-12-04 | v1.8 | kjelly/pilot#506：`loki_alias` 只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 `pilot-promtail` 用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理）Promtail 解析不到 Loki，push 全部失敗，容器仍 running、`/ready` 仍 200，C1/C2/C4/C5 都抓不到，C6/C9 在 systemd-resolved stub 的主機（stock Ubuntu）則因 resolved 替容器回答主機 `/etc/hosts` 而通過。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進 `pilot-promtail`（外部 endpoint 不變）；row 沒有變動，C5 的說明改成只涵蓋主機，並寫明 C6/C9 在哪種環境有鑑別力 | pilot |

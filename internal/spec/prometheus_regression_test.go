@@ -96,7 +96,7 @@ func TestRegression_PrometheusSpec(t *testing.T) {
 		t.Fatalf("parse %s: %v", specPath, err)
 	}
 
-	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17", "C18", "C19", "C20", "C21", "C22", "C23", "C24"}
+	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17", "C18", "C19", "C20", "C21", "C22", "C23", "C24", "C25"}
 	if len(s.Rows) != len(wantIDs) {
 		t.Fatalf("rows=%d want=%d", len(s.Rows), len(wantIDs))
 	}
@@ -158,6 +158,44 @@ func TestRegression_PrometheusSpec(t *testing.T) {
 		}
 		if !strings.Contains(r.Command, "objstore.config-file") {
 			t.Errorf("C9 must reference the sidecar's objstore config file; got %q", r.Command)
+		}
+	}
+
+	// C9 runs `thanos tools bucket ls` inside the sidecar container, so the
+	// S3 alias is resolved by the container, not the host (kjelly/pilot#506).
+	// C25 asks the Alertmanager Prometheus itself reports (not a hardcoded
+	// alias the host can resolve) whether it holds THIS site's Watchdog: a
+	// container that cannot resolve alertmanager_alias leaves C10-C12 green
+	// and sends nothing.
+	for _, r := range s.Rows {
+		if r.ID != "C9" {
+			continue
+		}
+		if !strings.Contains(r.Command, "docker exec pilot-thanos-sidecar thanos tools bucket ls") {
+			t.Errorf("C9 must run thanos tools bucket ls inside pilot-thanos-sidecar; got %q", r.Command)
+		}
+	}
+	for _, r := range s.Rows {
+		if r.ID != "C25" {
+			continue
+		}
+		for _, want := range []string{
+			"/api/v1/alertmanagers",             // the Alertmanager Prometheus actually uses
+			`.get(\"alertname\")==\"Watchdog\"`, // the always-firing seed alert
+			"external_labels",                   // the site is read from the effective config, like C8/C22
+			`.get(\"site\")==s`,                 // only THIS site's alert counts, compared decoded
+			`SITE="$site" python3`,              // the site reaches the decoder as data, not as shell text
+			`a[\"labels\"].get(\"alertname\")`,  // alertname and site are read from the same alert
+		} {
+			if !strings.Contains(r.Command, want) {
+				t.Errorf("C25 must contain %q; got %q", want, r.Command)
+			}
+		}
+		if strings.Contains(r.Command, "docker exec") {
+			t.Errorf("C25 must not run inside a container: the Alertmanager's own state is the oracle, not the container's view; got %q", r.Command)
+		}
+		if r.Expected != "0" {
+			t.Errorf("C25 expected must be rc-based \"0\"; got %q", r.Expected)
 		}
 	}
 

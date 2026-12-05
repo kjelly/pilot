@@ -127,6 +127,7 @@ func TestRegression_PrometheusTaggedRuntime(t *testing.T) {
 		"prometheus_site_label":                      "tagged-test",
 		"alertmanager_target_host":                   "fixture",
 		"alertmanager_alias":                         "127.0.0.1",
+		"alertmanager_etc_hosts":                     map[string]any{}, // an always-tagged fact of the real playbook (issue #506); loopback needs no mapping
 		"alertmanager_port":                          9093,
 		"prometheus_host_health_alert_rules_enabled": true,
 		"prometheus_node_exporter_targets":           []any{},

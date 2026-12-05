@@ -129,7 +129,7 @@ func checkInventoryYmlFresh(dir string, hf *inventory.HostsFile) completenessChe
 // least one of two keys must genuinely move away from the shared-alias
 // default, checked via each apply playbook's own "Gate: ..." assert (see
 // prometheus-apply.yml/thanos-query-apply.yml's assert on
-// thanos_s3_target_host/thanos_s3_endpoint, and restic-backup-apply.yml's
+// thanos_s3_target_host/thanos_s3_alias_mode, and restic-backup-apply.yml's
 // on restic_s3_target_host/restic_repository). Every OTHER group_vars
 // setting that's genuinely required-with-no-default already lives in
 // vault or host_vars instead (see checkVaultCompleteness/
@@ -147,35 +147,66 @@ func checkInventoryYmlFresh(dir string, hf *inventory.HostsFile) completenessChe
 // value from pilot deploy's AutoHostVars prompt before site.yml runs. A raw
 // ansible-playbook invocation still needs the explicit -e value for the
 // latter two roles.
+//
+// HostEquals selects which of the two "is this endpoint the alias?" tests the
+// playbook behind the entry runs (they are not the same test, and the gap
+// shows on an endpoint such as thanos-s3-backend.example.net:443, which
+// contains the alias without being it):
+//
+//   - HostEquals=true — prometheus and thanos-query: the endpoint is the alias
+//     when its host part (up to the first ":", lower-cased) equals the alias,
+//     the playbooks' own thanos_s3_alias_mode fact (kjelly/pilot#506, one
+//     definition in both playbooks).
+//   - HostEquals=false — restic-backup: the alias is a substring of
+//     restic_repository ("s3:https://s3-backup-server:8333/bucket" is a whole
+//     URL, so there is no host-only form to compare), the playbook's
+//     `restic_s3_alias in restic_repository`, which restic-backup-apply.yml
+//     still uses.
+//
+// TestGroupVarsEitherOrMirrorsThePlaybookGate runs every entry's table through
+// both this Go code and the real playbook text under Ansible.
 type groupVarsEitherOrRequirement struct {
 	Stem           string
 	TargetHostKey  string
 	EndpointKey    string
 	Alias          string
 	AutoDetectRole string
+	HostEquals     bool
 }
 
 var groupVarsEitherOrRequirements = []groupVarsEitherOrRequirement{
-	{Stem: "prometheus", TargetHostKey: "thanos_s3_target_host", EndpointKey: "thanos_s3_endpoint", Alias: "thanos-s3-backend", AutoDetectRole: "seaweedfs-s3"},
-	{Stem: "thanos-query", TargetHostKey: "thanos_s3_target_host", EndpointKey: "thanos_s3_endpoint", Alias: "thanos-s3-backend", AutoDetectRole: "seaweedfs-s3"},
+	{Stem: "prometheus", TargetHostKey: "thanos_s3_target_host", EndpointKey: "thanos_s3_endpoint", Alias: "thanos-s3-backend", AutoDetectRole: "seaweedfs-s3", HostEquals: true},
+	{Stem: "thanos-query", TargetHostKey: "thanos_s3_target_host", EndpointKey: "thanos_s3_endpoint", Alias: "thanos-s3-backend", AutoDetectRole: "seaweedfs-s3", HostEquals: true},
 	{Stem: "restic-backup", TargetHostKey: "restic_s3_target_host", EndpointKey: "restic_repository", Alias: "s3-backup-server", AutoDetectRole: "seaweedfs-s3"},
 }
 
+// endpointIsAlias is the entry's "is this endpoint the shared alias?" test:
+// the playbooks' thanos_s3_alias_mode for HostEquals entries
+// (`(endpoint | string | split(':') | first | lower) == (alias | string |
+// lower)`), the substring test for the others (see HostEquals).
+func (r groupVarsEitherOrRequirement) endpointIsAlias(endpoint string) bool {
+	if r.HostEquals {
+		host, _, _ := strings.Cut(endpoint, ":")
+		return strings.EqualFold(host, r.Alias)
+	}
+	return strings.Contains(endpoint, r.Alias)
+}
+
 // groupVarsEitherOrSatisfied mirrors the exact assert condition each of
-// those playbooks runs: `(target_host | length > 0) or (alias not in
-// endpoint)`. endpointSet=false, or endpoint being set but blank, both
-// stand for "no real override is in effect" — an active-but-empty
-// endpoint isn't a resolvable address any more than an absent one is,
-// even though (like the real ansible assert this mirrors) an empty
-// string technically doesn't contain alias either.
-func groupVarsEitherOrSatisfied(targetHost string, endpointSet bool, endpoint, alias string) bool {
+// those playbooks runs: `(target_host | length > 0) or not <endpoint is the
+// alias>` (see HostEquals for the two meanings of the second term).
+// endpointSet=false, or endpoint being set but blank, both stand for "no real
+// override is in effect" — an active-but-empty endpoint isn't a resolvable
+// address any more than an absent one is, even though (like the real ansible
+// assert this mirrors) an empty string technically isn't the alias either.
+func groupVarsEitherOrSatisfied(req groupVarsEitherOrRequirement, targetHost string, endpointSet bool, endpoint string) bool {
 	if strings.TrimSpace(targetHost) != "" {
 		return true
 	}
 	if !endpointSet || strings.TrimSpace(endpoint) == "" {
 		return false
 	}
-	return !strings.Contains(endpoint, alias)
+	return !req.endpointIsAlias(endpoint)
 }
 
 // groupVarsAutoDetectApplies mirrors the extra guard restic-backup-apply.yml's
@@ -184,17 +215,20 @@ func groupVarsEitherOrSatisfied(targetHost string, endpointSet bool, endpoint, a
 // (restic_s3_alias in restic_repository) and ...`. An endpoint that isn't set
 // anywhere still resolves to that playbook's own vars: default, which embeds
 // the alias itself (restic_repository: "s3:http://{{ restic_s3_alias }}:...")
-// — so "not set" counts the same as "still contains alias". But an endpoint
+// — so "not set" counts the same as "still is the alias". But an endpoint
 // that IS set to something else — including an explicit blank string, which
-// contains no alias but is also not a real address — means that same
+// is not the alias but is also not a real address — means that same
 // condition would evaluate false at apply time, so the carve-out must not
 // apply either; it would just silently strand the deploy with no
 // destination instead of the fail-fast the rest of this gate promises.
-func groupVarsAutoDetectApplies(endpointSet bool, endpoint, alias string) bool {
+// (For the HostEquals entries "is the alias" is the playbooks' alias-mode
+// test, the same one groupVarsEitherOrSatisfied uses, so the two functions
+// never disagree about which endpoints are still the alias.)
+func groupVarsAutoDetectApplies(req groupVarsEitherOrRequirement, endpointSet bool, endpoint string) bool {
 	if !endpointSet {
 		return true
 	}
-	return strings.Contains(endpoint, alias)
+	return req.endpointIsAlias(endpoint)
 }
 
 func groupVarsEitherOrRequirementByStem() map[string]groupVarsEitherOrRequirement {
@@ -243,10 +277,10 @@ func checkGroupVarsCompleteness(dir string, roles []string) []completenessCheck 
 			if targetActive {
 				target = targetVal
 			}
-			if !groupVarsEitherOrSatisfied(target, endpointActive, endpointVal, req.Alias) {
+			if !groupVarsEitherOrSatisfied(req, target, endpointActive, endpointVal) {
 				switch {
 				case req.AutoDetectRole != "" && hasRole(roles, req.AutoDetectRole) &&
-					groupVarsAutoDetectApplies(endpointActive, endpointVal, req.Alias):
+					groupVarsAutoDetectApplies(req, endpointActive, endpointVal):
 					details = append(details, fmt.Sprintf(
 						"%s 未填，但 inventory 有 %s，套用時會自動推導成該主機位址",
 						req.TargetHostKey, req.AutoDetectRole))
