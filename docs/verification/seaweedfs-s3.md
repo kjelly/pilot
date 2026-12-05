@@ -1,6 +1,6 @@
 # Verification Spec — seaweedfs-s3 (SeaweedFS S3-compatible object storage gateway)
 
-> 版本：v1.1
+> 版本：v1.2（每把 access key 一個 identity，kjelly/pilot#473 PR 2；C1–C8 不變）
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `keycloak.md` 的單一
 > docker container 模式；SeaweedFS `weed server -s3` 一個 process 同時起
 > master + volume + filer + S3 gateway）
@@ -69,6 +69,8 @@
 | ID      | 例外內容                                                                                       | 適用環境 | 期限 |
 |---------|------------------------------------------------------------------------------------------------|---------|------|
 | C6–C8   | 預設不掛 `-s3.config` identity 檔，S3 API 對任何 access key（甚至完全不簽章）全部視為匿名 admin  | sandbox | 上 staging/prod 前必須改掛 `seaweedfs_s3_config_path`（vault 提供的 s3.json），屆時 C6–C8 這三條 anonymous smoke-test row 會因 403 fail——預期行為，需另外用帶簽章的探測或調整 bucket policy |
+| C6–C8   | **簽章模式下不適用**（`seaweedfs_s3_config_path` 有值，包含下面的 per-repository 模式）：anonymous smoke-test row 會因 403 fail，與上一列相同 | 簽章模式 | 同上一列 |
+| —       | **S3 identity 的來源（v1.2）**：預設（legacy）維持單一 `pilot` identity（Admin／Read／Write），內容與 v1.1 逐 byte 相同——適用於「所有使用這台 S3 的 restic-backup member 用同一組 key，且 repository 都在 bucket 根目錄」。只要有 member 設了 `restic_s3_prefix`，或有 member 用不同的 key，就改成 per-repository 模式：每把不同的 `restic_aws_access_key_id` 一個 identity（名稱 `restic-<key 的 sha256 前 8 碼>`），actions 只有 `Read`／`Write`／`List` 限定在該 key 的 member 的 `<bucket>`（根目錄 repository）或 `<bucket>/<prefix>/*`，沒有 Admin | 自建 S3 | 外部 S3（`restic_repository` 自訂）不受影響；隔離由 restic-backup.md 的 C13 驗證 |
 | C2–C5   | container 剛起時 volume/filer 可能還沒向 master 完成註冊，`/healthz` 短暫非 200                  | 任何    | apply 已加 30×2s 的 S3 gateway readiness poll，仍建議 verify 前等 5–10s |
 
 ## 6. 變更紀錄
@@ -77,3 +79,4 @@
 |------------|------|------|--------|
 | 2026-07-04 | v1.0 | 初版：SeaweedFS S3 gateway spec，單一 `weed server -s3` container，7 rows | sre |
 | 2026-07-04 | v1.1 | C8 DELETE：驗證 S3 API 可匿名刪除 object，補上 CRUD 最後一環；同步更新 §3 row count、§4 PASS 規則、§5 例外 ID、changelog | sre |
+| 2026-12-03 | v1.2 | 依 restic-backup member 衍生 S3 identity（kjelly/pilot#473 PR 2）：預設維持單一 `pilot` identity（內容逐 byte 不變）；有 member 設 `restic_s3_prefix` 或使用不同 key 時，每把 key 一個只限自己 `<bucket>[/<prefix>/*]` 的 identity，沒有 Admin；各 member 需要的 bucket 一併建立；`s3.json` 內容改變會重啟 S3 gateway（SeaweedFS 只在啟動時讀它）。row C1–C8 不變；隔離由 restic-backup.md C13 驗證 | pilot |

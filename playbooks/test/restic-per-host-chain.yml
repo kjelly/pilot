@@ -1,0 +1,232 @@
+---
+# Apply chain for docs/verification/restic-backup.md (C1-C13) and
+# docs/verification/restic-maintenance.md against
+# docs/topologies/restic-per-host-topology.yaml (kjelly/pilot#473 PR 2).
+#
+# 1. Fixture inputs. A topology node cannot carry variables, so the per-host
+#    layout is set here (non-secret) and the credentials come from the vault-style
+#    vars file passed with -e: restic_chain_creds maps each member to its
+#    restic_aws_access_key_id, restic_aws_secret_access_key and restic_password.
+#    i473p-a and i473p-b hold the SAME three values (one shared repository);
+#    i473p-c and i473p-e each hold their own.
+#      i473p-a  prefix shared   timer on    daily 7           maintainer of "shared"
+#      i473p-b  prefix shared   timer unset daily 2 (w0, m0)  maintained by i473p-a
+#      i473p-c  prefix solo-c   timer on    daily 3 (w0, m0)  its own maintainer
+#      i473p-e  prefix solo-e   timer on    daily 7           NO maintainer (a warning)
+#    restic_chain_break makes an arm out of a bad layout:
+#      password  gives i473p-b a different restic_password than i473p-a (G1)
+#      key       gives i473p-c the access key of i473p-e with another secret (G4)
+#      prefix    gives i473p-c the prefix "solo-c/*" (G3)
+#      nested    gives i473p-c the prefix "shared/inner" (G2)
+# 2. The real playbooks/site.yml. Only the groups of the topology exist, so only
+#    docker, seaweedfs-s3, restic-backup and restic-maintenance run.
+# 3. Fixtures that need the repositories the apply has just created. They are
+#    test scaffolding, not part of any component: `changed_when: false`, and they
+#    only seed a host that has no snapshots yet, so the chain's second run (the
+#    idempotency step) reports changed=0.
+#    - every member gets six snapshots of its own in ITS repository (one made by
+#      the installed backup service, five backdated one day apart); i473p-a also
+#      seeds six "foreign-host" snapshots in the shared repository, which no
+#      maintainer has any business trimming;
+#    - each maintainer runs its installed maintenance service once;
+#    - retention per repository: i473p-a keeps min(6, 7)=6, i473p-b 2 (trimmed by
+#      i473p-a), i473p-c 3 (trimmed by i473p-c), i473p-e 6 (no maintainer, never
+#      trimmed), foreign-host 6;
+#    - isolation: every member's own credential is refused on each OTHER
+#      repository and on the bucket root, and accepted on its own.
+- name: Fixture inputs (per-host layout, credentials and retention)
+  hosts: restic-backup
+  gather_facts: false
+  vars:
+    restic_chain_layout:
+      i473p-a: {prefix: shared, timer: true, daily: 7, weekly: 4, monthly: 6}
+      i473p-b: {prefix: shared, timer: null, daily: 2, weekly: 0, monthly: 0}
+      i473p-c: {prefix: solo-c, timer: true, daily: 3, weekly: 0, monthly: 0}
+      i473p-e: {prefix: solo-e, timer: true, daily: 7, weekly: 4, monthly: 6}
+  tasks:
+    - name: Per-host repository prefix, credentials and retention
+      ansible.builtin.set_fact:
+        restic_s3_prefix: "{{ restic_chain_layout[inventory_hostname].prefix }}"
+        restic_aws_access_key_id: "{{ restic_chain_creds[inventory_hostname].key }}"
+        restic_aws_secret_access_key: "{{ restic_chain_creds[inventory_hostname].secret }}"
+        restic_password: "{{ restic_chain_creds[inventory_hostname].password }}"
+        restic_retention_daily: "{{ restic_chain_layout[inventory_hostname].daily }}"
+        restic_retention_weekly: "{{ restic_chain_layout[inventory_hostname].weekly }}"
+        restic_retention_monthly: "{{ restic_chain_layout[inventory_hostname].monthly }}"
+      no_log: true
+
+    - name: Opt in to the backup timer where the layout says so (the default is no timer)
+      ansible.builtin.set_fact:
+        restic_backup_timer_enabled: true
+      when: restic_chain_layout[inventory_hostname].timer is true
+
+    - name: "Arm G1 - i473p-b gets a different restic_password than i473p-a"
+      ansible.builtin.set_fact:
+        restic_password: "{{ restic_chain_creds['i473p-e'].password }}"
+      no_log: true
+      when: restic_chain_break | default('') == 'password' and inventory_hostname == 'i473p-b'
+
+    - name: "Arm G4 - i473p-c gets i473p-e's access key id with another secret"
+      ansible.builtin.set_fact:
+        restic_aws_access_key_id: "{{ restic_chain_creds['i473p-e'].key }}"
+      no_log: true
+      when: restic_chain_break | default('') == 'key' and inventory_hostname == 'i473p-c'
+
+    - name: "Arm G3 - i473p-c gets a prefix with a wildcard"
+      ansible.builtin.set_fact:
+        restic_s3_prefix: "solo-c/*"
+      when: restic_chain_break | default('') == 'prefix' and inventory_hostname == 'i473p-c'
+
+    - name: "Arm G2 - i473p-c gets a prefix inside the shared repository"
+      ansible.builtin.set_fact:
+        restic_s3_prefix: "shared/inner"
+      when: restic_chain_break | default('') == 'nested' and inventory_hostname == 'i473p-c'
+
+- name: The real site-wide playbook
+  ansible.builtin.import_playbook: ../site.yml
+
+- name: Fixture - seed snapshots (one real backup plus five backdated) in every member's own repository
+  hosts: restic-backup
+  become: true
+  gather_facts: false
+  # One host at a time: members of one repository share its locks.
+  serial: 1
+  tasks:
+    - name: Seed this host's snapshots once
+      ansible.builtin.shell: |
+        set -euo pipefail
+        . /etc/pilot/restic-env
+        export HOME=/root
+        count() { restic snapshots --retry-lock 120s --host "$1" --json | grep -o '"short_id"' | wc -l; }
+        host="{{ inventory_hostname | lower }}"
+        if [ "$(count "$host")" -eq 0 ]; then
+          systemctl start restic-backup.service
+          for days in 5 4 3 2 1; do
+            # shellcheck disable=SC2086  # the paths are a space-separated list
+            restic backup --retry-lock 120s --host "$host" \
+              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" $RESTIC_BACKUP_PATHS
+          done
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Seed six "foreign-host" snapshots in the shared repository (a host no maintainer manages)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        . /etc/pilot/restic-env
+        export HOME=/root
+        count() { restic snapshots --retry-lock 120s --host "$1" --json | grep -o '"short_id"' | wc -l; }
+        if [ "$(count foreign-host)" -eq 0 ]; then
+          for days in 5 4 3 2 1 0; do
+            restic backup --retry-lock 120s --host foreign-host \
+              --time "$(date -d "-$days days" '+%Y-%m-%d %H:%M:%S')" $RESTIC_BACKUP_PATHS
+          done
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when: not ansible_check_mode and inventory_hostname == 'i473p-a'
+
+- name: Fixture - each maintainer runs its installed maintenance service once
+  hosts: restic-maintainer
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Start restic-maintenance.service (a real forget per member of this repository, then one prune)
+      ansible.builtin.command: systemctl start restic-maintenance.service  # noqa: command-instead-of-module
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: Fixture - assert retention per repository
+  hosts: restic-backup
+  become: true
+  gather_facts: false
+  vars:
+    restic_chain_expected:
+      i473p-a: 6
+      i473p-b: 2
+      i473p-c: 3
+      i473p-e: 6
+  tasks:
+    - name: Count the snapshots this host has left in its own repository
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /etc/pilot/restic-env
+        export HOME=/root
+        restic snapshots --retry-lock 120s --host "{{ inventory_hostname | lower }}" --json | grep -o '"short_id"' | wc -l
+      args:
+        executable: /bin/bash
+      register: restic_chain_count
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Assert it kept what its own retention and its repository's maintainer allow
+      ansible.builtin.assert:
+        that:
+          - (restic_chain_count.stdout | trim | int) == restic_chain_expected[inventory_hostname]
+        fail_msg: >-
+          {{ inventory_hostname }} has {{ restic_chain_count.stdout | trim }} snapshots after the maintenance run,
+          expected {{ restic_chain_expected[inventory_hostname] }} (i473p-e has no maintainer, so nothing trims it)
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Count the foreign-host snapshots a maintainer must leave alone
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /etc/pilot/restic-env
+        export HOME=/root
+        restic snapshots --retry-lock 120s --host foreign-host --json | grep -o '"short_id"' | wc -l
+      args:
+        executable: /bin/bash
+      register: restic_chain_foreign
+      changed_when: false
+      when: not ansible_check_mode and inventory_hostname == 'i473p-a'
+
+    - name: "Assert the maintainer kept every foreign-host snapshot (the #473 symptom turned around)"
+      ansible.builtin.assert:
+        that:
+          - (restic_chain_foreign.stdout | trim | int) == 6
+        quiet: true
+      when: not ansible_check_mode and inventory_hostname == 'i473p-a'
+
+- name: Fixture - assert isolation between repositories
+  hosts: restic-backup
+  become: true
+  gather_facts: false
+  vars:
+    restic_chain_all_prefixes: [shared, solo-c, solo-e]
+  tasks:
+    - name: Each member's credential is refused on every other repository and on the bucket root
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /etc/pilot/restic-env
+        export HOME=/root
+        own="${RESTIC_REPOSITORY}"
+        base="${own%/*}"
+        mine="${own##*/}"
+        status=0
+        denied() { case "$1" in *"Access Denied"*) return 0 ;; *) return 1 ;; esac; }
+        for prefix in {{ restic_chain_all_prefixes | join(' ') }}; do
+          [ "$prefix" = "$mine" ] && continue
+          if out="$(timeout 120 restic -r "$base/$prefix" snapshots --retry-lock 5s 2>&1)"; then
+            echo "READABLE: $prefix"; status=1
+          elif ! denied "$out"; then
+            echo "NOT-DENIED($prefix): $(printf '%s' "$out" | tail -n 1)"; status=1
+          fi
+        done
+        if out="$(timeout 120 restic -r "$base" snapshots --retry-lock 5s 2>&1)"; then
+          echo "READABLE: bucket root"; status=1
+        elif ! denied "$out"; then
+          echo "NOT-DENIED(bucket root): $(printf '%s' "$out" | tail -n 1)"; status=1
+        fi
+        # and its own repository is still readable with its own credential
+        timeout 120 restic -r "$own" snapshots --retry-lock 5s >/dev/null 2>&1 || { echo "OWN repository not readable"; status=1; }
+        exit $status
+      args:
+        executable: /bin/bash
+      register: restic_chain_isolation
+      changed_when: false
+      failed_when: restic_chain_isolation.rc != 0
+      when: not ansible_check_mode

@@ -1,4 +1,4 @@
-# ComponentContract v1 — central retention and prune for a shared restic repository (kjelly/pilot#473).
+# ComponentContract v1 — retention and prune for a shared restic repository (kjelly/pilot#473). One maintainer per repository.
 schemaVersion: 1
 id: restic-maintenance
 role: restic-maintainer
@@ -15,6 +15,7 @@ playbooks:
 regressionTests:
   - internal/spec/restic_maintenance_regression_test.go
   - internal/spec/restic_retention_scope_test.go
+  - internal/spec/restic_per_host_repository_test.go
   - internal/spec/restic_apply_rescue_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies:
@@ -25,8 +26,11 @@ conflicts: []
 os:
   - {distro: ubuntu, versions: ["24.04"]}
   - {distro: almalinux, versions: ["9"]}
-# Two pruners would fight over the repository's exclusive lock: exactly one maintainer per inventory.
-hostCardinality: exactly-one
+# Two pruners on ONE repository would fight over its exclusive lock, so each repository has at most one
+# maintainer (the apply gate counts the maintainers among the hosts sharing the repository). Hosts with
+# their own repository (restic_s3_prefix or restic_repository) each get a maintainer of their own, so the
+# inventory may hold several.
+hostCardinality: one-or-more
 resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 1}
 groupVars:
   - {name: restic_maintenance_schedule, type: string, required: false, default: "*-*-* 05:00:00", secret: false}

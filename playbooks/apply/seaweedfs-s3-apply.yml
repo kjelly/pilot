@@ -47,11 +47,16 @@
     # is what lets spec rows C6/C7 probe the API without a secret in the
     # spec when seaweedfs-s3 is smoke-tested on its own (see
     # docs/verification/seaweedfs-s3.md §5).
+    #
+    # kjelly/pilot#473 PR 2: signed mode is also on when the identities are
+    # derived from the restic-backup members (seaweedfs_s3_mode below): the
+    # members' own credentials, not this host's, are what the S3 server must know.
     seaweedfs_s3_config_path: >-
       {{ hostvars[inventory_hostname]['seaweedfs_s3_config_path']
          | default(('/etc/seaweedfs/s3.json'
-                     if (restic_aws_access_key_id | default('') | length > 0
-                         and restic_aws_secret_access_key | default('') | length > 0)
+                     if ((restic_aws_access_key_id | default('') | length > 0
+                          and restic_aws_secret_access_key | default('') | length > 0)
+                         or (seaweedfs_s3_mode | default('legacy')) == 'per-repository')
                      else ''), true) }}
     target_group: seaweedfs-s3
 
@@ -85,6 +90,137 @@
           - (staging_attested_within_hours | int) <= 168
         fail_msg: "prod gate: staging attestation missing or older than 168h."
       when: stage == 'prod'
+
+    # ── Who may use which part of the object store (kjelly/pilot#473 PR 2) ──
+    # The identities come from the restic-backup members' own variables, not
+    # from this host's: with a repository per host the S3 server must know every
+    # host's access key and limit it to that host's repository.
+    #
+    #   legacy          at most one (access key, secret) among the members that
+    #                   use this S3 server, and every repository at a bucket root:
+    #                   the single `pilot` identity below, byte for byte as before
+    #   per-repository  anything else: one identity per access key id, whose
+    #                   actions are limited to the bucket (root repository) or
+    #                   bucket/prefix/* (prefixed repository) of the members that
+    #                   use that key, and no Admin
+    #
+    # The shared task also runs the layout gates (password, key, prefix, bucket)
+    # that restic-backup-apply.yml runs; they fail before anything is changed.
+    - name: "Resolve which restic-backup members use this S3 server"
+      tags: [always]
+      ansible.builtin.include_tasks:
+        file: tasks/restic-repositories.yml
+        apply:
+          tags: [always]
+      vars:
+        restic_repo_alias: s3-backup-server
+
+    - name: "Reset the S3 identity state"
+      tags: [always]
+      ansible.builtin.set_fact:
+        seaweedfs_s3_identities: []
+        seaweedfs_s3_key_sharing: []
+        seaweedfs_s3_member_buckets: []
+      no_log: true
+
+    - name: "Decide the S3 identity mode"
+      tags: [always]
+      ansible.builtin.set_fact:
+        seaweedfs_s3_selfhosted_hosts: "{{ _hosts }}"
+        seaweedfs_s3_mode: >-
+          {{ 'per-repository'
+             if ((_hosts | length > 0)
+                 and ((restic_repo_members | selectattr('selfhosted') | selectattr('prefix', 'ne', '') | list | length > 0)
+                      or (_pairs | length > 1)))
+             else 'legacy' }}
+      vars:
+        _hosts: "{{ restic_repo_members | selectattr('selfhosted') | map(attribute='host') | list }}"
+        _keys: >-
+          {{ _hosts | map('extract', hostvars, ['restic_aws_access_key_id']) | map('default', '', true) | list }}
+        _secrets: >-
+          {{ _hosts | map('extract', hostvars, ['restic_aws_secret_access_key']) | map('default', '', true) | list }}
+        _pairs: >-
+          {{ _keys | zip(_secrets) | rejectattr('0', 'equalto', '') | map('join', ':') | map('hash', 'sha256') | unique | list }}
+      no_log: true
+
+    # One identity per access key id. The name carries a hash of the key, never
+    # the key; the secret is the one G4 guarantees the key has.
+    - name: "Derive one S3 identity per access key id (per-repository mode)"
+      tags: [always]
+      ansible.builtin.set_fact:
+        seaweedfs_s3_identities: >-
+          {{ seaweedfs_s3_identities + [{
+               'name': 'restic-' ~ (item | hash('sha256'))[:8],
+               'credentials': [{'accessKey': item, 'secretKey': _members[0].restic_aws_secret_access_key}],
+               'actions': (['Read:', 'Write:', 'List:'] | product(_scopes) | map('join') | unique | sort | list)
+             }] }}
+      vars:
+        _members: >-
+          {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars) | list
+             | selectattr('restic_aws_access_key_id', 'defined')
+             | selectattr('restic_aws_access_key_id', 'equalto', item) | list }}
+        _scopes: >-
+          {{ restic_repo_members | selectattr('selfhosted')
+             | selectattr('host', 'in', _members | map(attribute='inventory_hostname') | list)
+             | map(attribute='scope') | unique | sort | list }}
+      loop: >-
+        {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
+           | map('default', '', true) | reject('equalto', '') | unique | sort | list }}
+      loop_control:
+        label: "{{ item | hash('sha256') | truncate(8, True, '') }}"
+      when: seaweedfs_s3_mode == 'per-repository'
+      no_log: true
+
+    - name: "Gate: per-repository mode has at least one credential to derive an identity from"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - seaweedfs_s3_identities | length > 0
+        fail_msg: >-
+          FATAL(seaweedfs_s3_no_identity) the restic-backup members that use this S3 server have repositories that need
+          per-repository identities, but none of them has restic_aws_access_key_id / restic_aws_secret_access_key.
+      when: seaweedfs_s3_mode == 'per-repository'
+
+    # One key used for repositories that differ: the identity is the union of
+    # them, so each of those hosts can reach the others' repositories. Not a
+    # failure: existing deployments often pass one -e credential to every host,
+    # and refusing it would block the move to a prefix per host.
+    - name: "Find access keys that are shared across repositories"
+      tags: [always]
+      ansible.builtin.set_fact:
+        seaweedfs_s3_key_sharing: "{{ seaweedfs_s3_key_sharing + [_hosts | join(', ')] }}"
+      vars:
+        _hosts: >-
+          {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars) | list
+             | selectattr('restic_aws_access_key_id', 'defined')
+             | selectattr('restic_aws_access_key_id', 'equalto', item) | map(attribute='inventory_hostname') | list }}
+        _repos: >-
+          {{ restic_repo_members | selectattr('host', 'in', _hosts) | map(attribute='repo_key') | unique | list }}
+      loop: >-
+        {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
+           | map('default', '', true) | reject('equalto', '') | unique | sort | list }}
+      loop_control:
+        label: "{{ item | hash('sha256') | truncate(8, True, '') }}"
+      when:
+        - seaweedfs_s3_mode == 'per-repository'
+        - _repos | length > 1
+      no_log: true
+
+    - name: "Warn: an S3 access key is shared across different repositories"
+      tags: [always]
+      ansible.builtin.debug:
+        msg: >-
+          WARN(restic_shared_key_across_repositories) these restic-backup hosts use one S3 access key for different
+          repositories: {{ seaweedfs_s3_key_sharing | join('; ') }}. That key's identity is the union of their
+          repositories, so each of them can read and delete the others' backups. Give every host (or every
+          repository) its own restic_aws_access_key_id / restic_aws_secret_access_key to get the isolation.
+      when: seaweedfs_s3_key_sharing | length > 0
+
+    - name: "Resolve the buckets the members need"
+      tags: [always]
+      ansible.builtin.set_fact:
+        seaweedfs_s3_member_buckets: >-
+          {{ restic_repo_members | selectattr('selfhosted') | map(attribute='bucket') | unique | sort | list }}
 
     - name: "Gate: prod must not run with anonymous S3 access"
       tags: [always]
@@ -150,9 +286,28 @@
       no_log: true
       register: seaweedfs_s3_json_result
       when: >-
-        seaweedfs_s3_config_path | default('') | length > 0
+        seaweedfs_s3_mode == 'legacy'
+        and seaweedfs_s3_config_path | default('') | length > 0
         and restic_aws_access_key_id is defined
         and restic_aws_secret_access_key is defined
+
+    # Per-repository mode: the file is built from a data structure, so a quote or
+    # a backslash in a key cannot break or inject into the JSON, and every list is
+    # sorted, so an unchanged inventory renders the same bytes (no needless
+    # restart of the S3 gateway).
+    - name: "SeaweedFS — render s3.json with one limited identity per access key (per-repository mode)"
+      tags: [seaweedfs-s3]
+      ansible.builtin.copy:
+        dest: "{{ seaweedfs_s3_config_path }}"
+        owner: 1000
+        group: 1000
+        mode: '0600'
+        content: "{{ {'identities': seaweedfs_s3_identities} | to_nice_json(indent=2, sort_keys=True) }}\n"
+      no_log: true
+      register: seaweedfs_s3_json_repo_result
+      when:
+        - seaweedfs_s3_mode == 'per-repository'
+        - seaweedfs_s3_config_path | default('') | length > 0
 
     # Spec: docs/verification/seaweedfs-s3.md C6 (S3 PUT)
     # Fixed-content file the C6/C7 smoke-test rows read from / compare
@@ -226,6 +381,7 @@
         state: started
         restart: >-
           {{ (seaweedfs_s3_json_result | default({})) is changed
+             or (seaweedfs_s3_json_repo_result | default({})) is changed
              or container_mount_drift_stale | default(false) | bool }}
         restart_policy: unless-stopped
         hostname: seaweedfs
@@ -306,8 +462,12 @@
       community.docker.docker_container_exec:
         container: pilot-seaweedfs
         command: "sh -c \"echo 's3.bucket.create -name {{ item }}' | weed shell\""
-      loop: "{{ seaweedfs_extra_buckets | default([]) }}"
+      loop: >-
+        {{ (seaweedfs_extra_buckets | default([])
+            + (seaweedfs_s3_member_buckets if seaweedfs_s3_mode == 'per-repository' else [])) | unique | sort }}
       when:
         - not ansible_check_mode
-        - item not in seaweedfs_bucket_list.stdout
+        # A whole-line match of the listing: a substring test treats bucket "a"
+        # as existing when "abc" is listed.
+        - seaweedfs_bucket_list.stdout is not search('^\s*' ~ (item | regex_escape) ~ '\s', multiline=True)
       changed_when: true

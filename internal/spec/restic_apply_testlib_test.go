@@ -479,6 +479,7 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 		keep = append(keep, task)
 	}
 	play["tasks"] = keep
+	absolutizeTaskIncludes(h.t, play)
 	if o.Transform != nil {
 		o.Transform(play)
 	}
@@ -754,4 +755,44 @@ func requireRestic(t *testing.T) string {
 		t.Skipf("restic not installed: %v", err)
 	}
 	return path
+}
+
+// absolutizeTaskIncludes points every `include_tasks` of the play that names a
+// shared task file (`tasks/<name>.yml`, relative to playbooks/apply/) at the
+// real file. The harness writes the play into a temp dir, where that relative
+// path does not exist; the shared file stays the production one.
+func absolutizeTaskIncludes(t *testing.T, node any) {
+	t.Helper()
+	switch v := node.(type) {
+	case []any:
+		for _, item := range v {
+			absolutizeTaskIncludes(t, item)
+		}
+	case map[string]any:
+		for _, key := range []string{"ansible.builtin.include_tasks", "include_tasks"} {
+			switch inc := v[key].(type) {
+			case string:
+				v[key] = absoluteSharedTask(t, inc)
+			case map[string]any:
+				if file, ok := inc["file"].(string); ok {
+					inc["file"] = absoluteSharedTask(t, file)
+				}
+			}
+		}
+		for _, child := range v {
+			absolutizeTaskIncludes(t, child)
+		}
+	}
+}
+
+func absoluteSharedTask(t *testing.T, file string) string {
+	t.Helper()
+	if !strings.HasPrefix(file, "tasks/") {
+		return file
+	}
+	abs, err := filepath.Abs(filepath.Join("..", "..", "playbooks", "apply", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
 }

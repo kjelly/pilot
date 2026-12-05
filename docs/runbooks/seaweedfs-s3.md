@@ -128,6 +128,23 @@ apply playbook 對 `stage=prod` 有 `assert` 擋著，沒帶這個變數不給�
 一旦掛上 identity 檔，C6/C7 這兩條匿名 smoke-test row 會因 403 fail——
 這是**預期**行為，不是 regression（見 spec §5 已知偏差）。
 
+### 1.3 S3 identity 從 restic-backup member 衍生（kjelly/pilot#473 PR 2）
+
+`seaweedfs-s3-apply.yml` 讀 `restic-backup` group 每個 member 自己的 `restic_s3_prefix`、`restic_s3_bucket`、
+`restic_aws_access_key_id`／`secret`，決定 `s3.json` 的內容（與 `restic-backup`、`restic-maintenance` 共用同一份計算，
+`playbooks/apply/tasks/restic-repositories.yml`）：
+
+- **legacy（預設）**：所有使用這台 S3 的 member 只有一組 key、repository 都在 bucket 根目錄 → 單一 `pilot` identity
+  （Admin／Read／Write），內容與 v1.1 逐 byte 相同，沒有行為變更。
+- **per-repository**：有 member 設了 `restic_s3_prefix`，或有 member 用不同的 key → 每把 key 一個 identity，名稱是
+  `restic-<key 的 sha256 前 8 碼>`（名稱不含 key），actions 只有 `Read`／`Write`／`List`，限定在該 key 的 member 的
+  `<bucket>`（bucket 根目錄的 repository）或 `<bucket>/<prefix>/*`，**沒有 Admin**。各 member 需要的 bucket 也由這個 playbook 建立。
+  SeaweedFS 4.37 實測：`Read|Write|List:<bucket>/<prefix>/*` 能限定在 prefix 內，對鄰居 prefix 的請求回 `Access Denied`
+  （restic 輸出見 `internal/spec/testdata/restic-s3-isolation/`），restic 不需要 Admin。
+- 同一把 key 用在不同的 repository：identity 是它們的聯集，apply 輸出 `WARN(restic_shared_key_across_repositories)`。
+- `s3.json` 內容改變（新增、移除成員或換 key，包含從 legacy 搬到 per-repository 而移除 Admin identity）會重啟 S3 gateway，
+  因為 SeaweedFS 只在啟動時讀它；撤銷因此在重啟後生效。
+
 ---
 
 ## 2. Pipeline（apply 順序）
@@ -213,3 +230,4 @@ go run ./cmd/pilot vm-target verify --name s3 \
 |------------|------|------|--------|
 | 2026-07-04 | v1.0 | 初版：SeaweedFS S3 gateway spec + apply playbook，單一 `weed server -s3` container；vm-target `s3` 7/7 PASS，`pilot vm-target test` 全套（apply/verify/idempotency）跑過 | sre |
 | 2026-07-27 | v1.1 | 修正：`restic_aws_access_key_id`/`secret` 輪替後 `s3.json` 內容雖已更新，已在跑的容器不會重新讀取，簽章 client 認證失敗（見 §5）。render s3.json 任務加 `register`，容器任務加 `restart: "{{ ... is changed }}"` 讓身份異動時強制重啟生效 | sre |
+| 2026-12-03 | v1.2 | 新增 §1.3：`s3.json` 可依 restic-backup member 衍生每把 key 一個限定 `<bucket>[/<prefix>/*]` 的 identity（kjelly/pilot#473 PR 2），預設 legacy 單一 `pilot` identity 不變；撤銷在 gateway 重啟後生效 | pilot |
