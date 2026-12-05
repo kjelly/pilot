@@ -27,6 +27,9 @@ names, and matching sender/receiver ports. Never print secret values.
 The evidence record preserves the actual rendered inventory and alignment facts;
 this runbook keeps the supported operating contract.
 
+The Indexer heap setting `wazuh_indexer_heap_mb` and spec row C13 (Issue #505) are not yet covered by the
+current evidence: their target run is pending (section 5.8), so no result is claimed here.
+
 ## 1. Delivery behavior
 
 The actual Docker `/var/ossec/logs` mount Source supplies
@@ -333,3 +336,107 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
 | `native reader software/engine changed before an effect` | 交易途中 rsyslog 的 build 改變 | 見 4.3 |
 | `reader prestart execution/input authority changed` | 交易途中 apparmor／dash／unit 等 prestart 成員改變 | 見 4.3 |
 | `reader prestart differs from authenticated Ubuntu member` | prestart 成員的屬主或權限不是套件預設 | 重裝該套件 |
+
+## 5. Indexer JVM heap（Issue #505）
+
+官方 single-node bundle 把 indexer 寫死為 `OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g`，三個服務都沒有 `mem_limit`。資料量成長後，
+OpenSearch 的 parent circuit breaker（heap 的 95%；1 GiB heap 時約 973 MiB）會拒絕 vulnerability index 的 bulk request，
+弱點資料因此停在舊狀態（Issue #505 的症狀）。`wazuh_indexer_heap_mb` 讓每台主機自己決定 heap。這一節是操作契約；接受條件在
+[spec](../verification/wazuh-manager.md) 的 §1.5 與 C13。本節尚未有 target 實跑證據，見 5.8。
+
+### 5.1 沒設定與設定的差別
+
+| 狀態 | pilot 做什麼 |
+|------|--------------|
+| 沒設定（未出現、空字串或 null；預設） | 完全不管理：Compose 檔不讀不改、indexer 不重建、沿用官方的 `1g`。既有主機的行為與升級前相同；snapshot 的檔案清單也不變 |
+| 設定一個值 | 這個 role 擁有作用中 Compose 檔裡 indexer 的那一行 heap 設定：驗證 → 改寫 → 讀回生效值 → 必要時只重建 indexer → 等 cluster 可用 → 確認 JVM 實際 heap |
+
+在 group_vars 設定（範例檔 `group_vars/wazuh-manager.example.yml` 只放註解，不放生效的 key）：
+
+```yaml
+wazuh_indexer_heap_mb: 4096
+```
+
+`4096` 只是示範值，不是建議值；怎麼選見 5.2。
+
+### 5.2 容量規劃與餘裕
+
+heap 只是這台主機記憶體需求的一部分。Lucene 經 filesystem cache 讀 segment；manager（analysisd、wazuh-db、vulnerability detection）、
+dashboard、Docker 與同機的其他 role 也要 RAM。heap 吃掉主機的記憶體時，breaker 拒絕會變成 swap 或 OOM kill。規劃時用：
+
+`MemTotal >= heap + manager + dashboard + OS 與 Docker + 同機其他 role + filesystem cache`
+
+其中除了 heap 以外的各項要**在實際主機上量**（見 5.8 的量測項目），這份 runbook 不提供沒有量測依據的數字。pilot 只對 `MemTotal`
+（`ansible_memtotal_mb`；比標稱容量略小，#257）設兩道護欄，它們是上限，不是建議值：
+
+| 條件 | 結果 |
+|------|------|
+| heap > `MemTotal` 的 75% | 拒絕，在任何變更前失敗 |
+| heap > `MemTotal` 的 50%（且 ≤ 75%） | 套用，但印出 `WARN(wazuh_indexer_heap_over_half)` |
+| 取不到 `ansible_memtotal_mb` | 拒絕（fail closed）；play 必須蒐集 facts |
+| heap < 1024 或 > 31744 | 拒絕；超過 31744 MiB（31 GiB）JVM 會失去 compressed object pointers |
+
+因為 `MemTotal` 比標稱容量略小，標稱 8 GiB 的主機上，剛好是標稱容量一半的 4096 會觸發 50% 警告。專用的 indexer 主機維持在 50% 以下；
+與 manager、dashboard 同機（本 role 的預設拓樸）時要留更多，實際值以 5.8 在目標主機上的量測決定。
+
+### 5.3 輸入格式
+
+只接受十進位整數 MiB（整數，或只含數字的字串）：`4096` 可以；`4g`、`4096m`、`4096.0`、`04096`、`-4096`、`0`、`true` 都在任何
+docker 指令之前被拒絕。YAML 的 `0x1000`、`010` 在 Ansible 讀到時已是另一個數字，請寫十進位。N 能被 1024 整除時渲染成
+`-Xms<N/1024>g -Xmx<N/1024>g`，否則 `-Xms<N>m -Xmx<N>m`；初始與最大值永遠相同（`1024` 渲染成與官方逐字相同的 `1g`）。
+
+### 5.4 套用時發生什麼
+
+1. **驗證**（`always`，任何 mutation 之前，`--check` 也執行）：格式、範圍、headroom。
+2. **讀**（`--check` 也執行）：確認作用中的 `docker-compose.yml` 裡 `OPENSEARCH_JAVA_OPTS` 恰好出現一次，且是
+   `- "OPENSEARCH_JAVA_OPTS=-Xms<n><g|m> -Xmx<n><g|m>"` 這種清單項目，沒有其他 JVM 選項，而且就是 `docker compose config` 對
+   `wazuh.indexer` 解析出的值。不符合（缺少、重複、map 語法、額外選項、寫在 indexer 以外的 service）一律 fail closed，檔案不變，
+   訊息會指出是哪一種。處置：把那一行還原成官方格式後重跑；或不設定 `wazuh_indexer_heap_mb`，由操作者自己管理。
+3. **`--check`**：只印出預覽，例如 `Indexer heap preview: -Xms1g -Xmx1g -> -Xms4g -Xmx4g; the indexer container will be recreated by compose up (its data volume is kept).`，
+   不改檔、不印 diff（Compose 檔含帳密）。全新主機（bundle 尚未解開）只說明會渲染什麼。
+4. **改寫**：只取代那一行（`ansible.builtin.replace`，改寫的檔案是作用中的主檔，不用 `docker-compose.override.yml`），再用
+   `docker compose config` 讀回生效值，必須等於期望值。改寫與讀回的 task 都是 `no_log` 且不印 diff。
+5. **重建**：Step 8 的 compose up 依 config hash 只重建 indexer；named volume 與既有資料保留，manager 與 dashboard 不動。
+6. **等待與確認**：最長約 10 分鐘（60 次，每次間隔 10 秒）等 cluster health 至少 yellow（單節點的 replica shard 無法配置，yellow 是正常狀態）；
+   再讀 `_nodes/_local/jvm`，要求 JVM 的初始 heap 與最大 heap 都等於設定值、且使用 compressed object pointers。這兩次呼叫用 admin client
+   certificate，不讀、不傳密碼。
+7. **同一個值第二次套用**：改寫不變、config hash 不變、indexer 不重建，`changed=0`。
+
+重建 indexer 會中斷該次重啟期間的索引與查詢；資料量大時 shard 復原需要時間。
+
+### 5.5 失敗與回復
+
+同一次 apply 在改寫之後失敗時，既有的 rescue 把 Compose 檔還原成這次 run 之前的內容，並且在這次 run 改過（或嘗試改過）heap 時
+只重建 indexer，讓執行中的容器與還原後的檔案一致，再等 indexer 的 HTTPS API 回 401。沒設定 heap 的主機不會走到這兩步。
+failed 與 changed 都算「動過」：改寫失敗也要重建，與 AGENTS.md §4.5 第 19 點一致。回復後仍要檢查 indexer 與整體服務是否健康。
+這條路徑的 target 實跑狀態見 5.8。
+
+### 5.6 與受控升級的關係
+
+- 受控升級（第 3.1 節；`pilot hotfix wazuh-manager-upgrade` 與 4.14.1 → 4.14.9 的既有入口）只改寫三個 image selector，heap 那一行原樣保留。
+- coordinator 要求目前渲染的 Compose 與執行中的容器一致。先改了 heap、卻還沒重建 indexer 時，升級會以
+  `rendered Compose control differs from the running container` 拒絕：**先用一般 apply 完成 heap 變更，再升級**。
+- 升級完成後，作用中的 Compose 目錄可能仍是舊版目錄（例如 `wazuh-docker-4.14.1`）。heap 的讀與改寫依 coordinator 回報的作用中目錄進行，
+  不假設目錄名稱。version-only 或升級 run 在 heap 的 task 之前就結束，不會碰 heap。
+- heap 是 inventory 的值：升級之後仍照 inventory 渲染；要改 heap，改 inventory 並重新套用，不要手動編輯 Compose 檔。
+
+### 5.7 回到官方預設
+
+從一個設定值回到官方預設：把 `wazuh_indexer_heap_mb` 設為 `1024`（渲染成官方的 `1g`，之後仍由這個 role 管理）。**移除這個 key 不會還原**：
+沒設定代表「不管理」，Compose 檔保持上次渲染的值。
+
+### 5.8 target 驗證與量測（待 target 實跑後補入）
+
+下列項目在代表性的 target（單機 Docker single-node，8 GiB 以上的 Ubuntu 24.04）實跑後才補入；實跑前不宣稱通過，也不在這裡預先寫
+指令：
+
+- 沒設定：Compose 檔 byte 不變、indexer 不重建、第二次 apply `changed=0`、C13 對官方 `1g` PASS。
+- 設定值：`--check --diff` 的預覽、apply 後的生效 heap、indexer 重建而 manager／dashboard 容器 id 與 named volume 不變、第二次 apply `changed=0`。
+- 要能觸發的拒絕案例與失敗回復（5.5）各實際觸發一次。
+- 與受控升級的銜接（5.6）。
+- Issue #505 要求的量測：生效的 heap 與 parent breaker 上限、vulnerability index 的 indexing 進度（breaker 拒絕數在觀察窗內不再增加）、
+  manager 的 vulnerability queue、guest 磁碟 I/O（寫入等待時間）。量測指令待 target 實跑後補入；hypervisor 儲存層的貢獻不在 guest 內可驗證的範圍。
+- C13 的欄位名稱與位元組值（`heap_init_in_bytes`、`heap_max_in_bytes`、`using_compressed_ordinary_object_pointers` 的字串形態）與
+  `_nodes/_local/jvm`、`_cluster/health` 的真實輸出需要先擷取確認；Step 11b 的重試上限（10 分鐘）是否足夠大型資料量，也以實測決定。
+
+實跑後，只把目前有效的摘要與 evidence 連結補進本節與 §0.5；完整輸出留在 evidence。
