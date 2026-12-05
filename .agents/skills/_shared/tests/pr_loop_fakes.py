@@ -30,6 +30,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from collections import namedtuple
 from pathlib import Path
 from unittest.mock import patch
 
@@ -42,6 +44,10 @@ RESULT_CLI = SKILLS / "_shared" / "scripts" / "pr_loop_result.py"
 SIGNAL_MODULE = SKILLS / "_shared" / "scripts" / "ready_signal.py"
 # The two helpers the default branch of the checkout's origin must carry (scripts/pr_loop.py `Checkout`).
 HELPER_PATHS = (".agents/skills/_shared/scripts/pr_loop_result.py", ".agents/skills/_shared/scripts/ready_signal.py")
+# What an Issue run asks of the default branch of origin besides them (scripts/pr_loop.py `Checkout.check_issue_support`): the Issue
+# skill's SKILL.md, which names the Issue phase (`pr_loop_result.ISSUE_PHASE_MARKER`).
+ISSUE_SKILL_PATH = ".agents/skills/issue-to-pr/SKILL.md"
+ISSUE_SKILL = SKILLS / "issue-to-pr" / "SKILL.md"
 LOGIN = "reviewer"  # what the fake `gh api user` answers
 HEAD = "a" * 40
 URL = "https://github.com/acme/demo/pull/7"
@@ -379,20 +385,53 @@ def act(state, pane, action):
         with open(gh_path + ".tmp", "w") as stream:
             json.dump(gh, stream)
         os.replace(gh_path + ".tmp", gh_path)
+    if "remote_main" in action:
+        # The merge train lands a PR: origin's `main` moves to this commit, whose objects a test pushed to the remote beforehand.
+        subprocess.run(["git", "--git-dir", os.environ["FAKE_REMOTE"], "update-ref", "refs/heads/main", action["remote_main"]],
+                       check=True, capture_output=True)
+    if "status" in action:
+        pane["status"] = action["status"]  # what the pane shows of itself from now on (`dead|in_mode|foreground command`)
     if "result" in action:
         text = pane["input"][-1]
         marker = "--pr-loop-task="
         path = json.JSONDecoder().raw_decode(text[text.index(marker) + len(marker):])[0]
         with open(path) as stream:
             task = json.load(stream)
-        with open(os.environ["FAKE_GH_STATE"]) as stream:
-            head = json.load(stream)["view"]["headRefOid"]
         result = action["result"]
-        command = [sys.executable, "-B", os.environ["FAKE_RESULT_CLI"], "--task", path, "--repo", task["repo"],
-                   "--pr", str(task["pr"]), "--phase", task["phase"], "--head", head,
-                   "--outcome", result["outcome"], "--reason", result["reason"]]
+        if task["phase"] == "issue":
+            # The Issue skill publishes through the helper's `--phase issue`: `pr` and `head` only when it has a PR to name.
+            command = [sys.executable, "-B", os.environ["FAKE_RESULT_CLI"], "--task", path, "--repo", task["repo"],
+                       "--issue", str(task["issue"]), "--phase", "issue", "--outcome", result["outcome"],
+                       "--reason", result["reason"]]
+            if "pr" in result:
+                command += ["--pr", str(result["pr"]), "--head", result["head"]]
+            if "umbrella" in result:
+                command += ["--umbrella", str(result["umbrella"])]
+            for member in result.get("members", []):
+                command += ["--member", str(member)]
+        else:
+            with open(os.environ["FAKE_GH_STATE"]) as stream:
+                head = json.load(stream)["view"]["headRefOid"]
+            command = [sys.executable, "-B", os.environ["FAKE_RESULT_CLI"], "--task", path, "--repo", task["repo"],
+                       "--pr", str(task["pr"]), "--phase", task["phase"], "--head", head,
+                       "--outcome", result["outcome"], "--reason", result["reason"]]
         done = subprocess.run(command, capture_output=True, text=True)
         state["cli"].append({"rc": done.returncode, "stderr": done.stderr})
+        written = os.path.join(os.path.dirname(path), "result.json")
+        if done.returncode == 0 and ("tamper" in result or "raw" in result):
+            # A result that is not what the helper writes (the runner must refuse it): `raw` replaces the file, `tamper` sets
+            # (`set`) and removes (`drop`) keys of the one the helper wrote.
+            if "raw" in result:
+                with open(written, "w") as stream:
+                    stream.write(result["raw"])
+            else:
+                with open(written) as stream:
+                    record = json.load(stream)
+                record.update(result["tamper"].get("set", {}))
+                for key in result["tamper"].get("drop", []):
+                    record.pop(key, None)
+                with open(written, "w") as stream:
+                    json.dump(record, stream)
         return done.returncode
     return 0
 
@@ -574,6 +613,10 @@ if args[:2] == ["pr", "view"]:
     if "exit" in step:
         done(step["exit"], err=step.get("stderr", "fake gh: injected failure"))
     done(0, json.dumps(step["view"]))
+if args[:2] == ["pr", "checks"]:
+    # `gh pr checks --json` prints the checks of the PR's HEAD, one object per check; its exit status is 8 while one is pending.
+    checks = state.get("checks", [])
+    done(8 if any(check.get("bucket") == "pending" for check in checks) else 0, json.dumps(checks))
 if args[:1] == ["api"] and args[-1] == "user":
     done(0, json.dumps({"login": state["login"]}))
 if args[:1] == ["api"] and args[-1].split("?")[0].endswith("/timeline") and "--slurp" in args:
@@ -620,6 +663,90 @@ def signal_world(head=HEAD, *, signed=True, **kwargs):
 def ready_view(world, **fields):
     """The `gh pr view` document of the Ready PR `world` describes: its HEAD and the labels it shows."""
     return dict(pr_view_json("ready", head=world.s["head"], labels=world.view_labels()), **fields)
+
+
+# ---- a pane of the real tmux whose process has not yet started what it was told to run (kjelly/pilot#460) ---------------
+# tmux answers new-session, new-window, split-window and respawn-pane as soon as it has forked the pane's process. Until that
+# process has exec'd its command, what tmux reports of the pane is not the pane's: a child that has not yet changed directory
+# is in the tmux server's own directory (which for these tests is the directory they were started in), and `pane_current_path`
+# says so. Observed with a tmux 3.6a build that pauses the child before its chdir, as 3.6a built with systemd does while it
+# moves the child into a systemd scope; the runner's tmux version was not observed. An exec comes after the chdir, so a pane
+# process whose executable is no longer the tmux server's own has changed directory: `settle_pane` waits for that, and a test
+# that reads a path or a foreground command of a pane right after it made or restarted it calls it first. A test that waits for
+# the very value it asserts (a pane that `cd`s, a foreground command that only the exec'd program shows) needs no settle, and
+# one that reads only what the server itself keeps (start path, start command, window and session names, the dead flag, the
+# process ID) needs none either; tests/test_pane_settle.py lists them.
+SETTLE_BOUND = 10.0  # seconds `settle_pane` waits before it fails: the bound of one wait, not a retry of any value a test asserts
+SETTLE_POLL = 0.01  # seconds between two reads of the pane: always this long
+Settled = namedtuple("Settled", "dead pid image")
+
+
+def pane_read(pane):
+    """`(pane_dead, pane_pid, server pid)` of `pane`, as one `display-message` of the plain `tmux` (the private server) prints
+    them: the first two are empty when the server has no such pane, and `pane_pid` is empty for a dead pane in tmux 3.8."""
+    done = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#{pane_dead}|#{pane_pid}|#{pid}"], capture_output=True,
+                          text=True, timeout=30, stdin=subprocess.DEVNULL)
+    parts = done.stdout.strip().split("|")
+    if done.returncode != 0 or len(parts) != 3 or not parts[2].isdigit():
+        raise AssertionError(f"tmux display-message on {pane} answered {done.returncode} {done.stdout!r} {done.stderr.strip()!r}")
+    return tuple(parts)
+
+
+def process_image(pid):
+    """The executable `/proc/<pid>/exe` names, which an exec changes, or None when there is no such process (any more: a
+    process that has exited and is not yet reaped has no image either)."""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def tmux_version():
+    """What `tmux -V` prints, for a message."""
+    done = subprocess.run(["tmux", "-V"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    return done.stdout.strip() or done.stderr.strip() or "tmux -V printed nothing"
+
+
+def require_proc_images(test):
+    """`settle_pane` reads `/proc/<pid>/exe`, which Linux has: where that cannot be read the test is skipped, unless
+    PR_LOOP_REQUIRE_TMUX=1 (CI), where it fails, as a missing tmux does. A settle is never left out silently."""
+    try:
+        os.readlink("/proc/self/exe")
+    except OSError as err:
+        message = f"/proc/self/exe cannot be read ({err}): the real-tmux tests settle a pane by the executable of its process"
+        if os.environ.get("PR_LOOP_REQUIRE_TMUX") == "1":
+            test.fail(f"{message}, and PR_LOOP_REQUIRE_TMUX=1: the real-tmux tests are required here")
+        test.skipTest(message)
+
+
+def settle_pane(pane, *, read=pane_read, image=process_image, version=tmux_version, clock=time.monotonic, sleep=time.sleep,
+                bound=SETTLE_BOUND, poll=SETTLE_POLL):
+    """Wait until the process of `pane` is no longer the tmux server's own executable (see above), reading the pane again
+    every `poll` seconds for at most `bound`; `Settled(dead, pid, image)`. The pane's process is read anew each time (a pane
+    that is started again has another), and a process that is gone settles the pane only when tmux says the pane is dead.
+    A pane the server does not have, or a server that is gone, fails at once. Past the bound it fails with the pane, its
+    process, what that was still, and tmux's version."""
+    end = clock() + bound
+    while True:
+        dead, pid, server = read(pane)
+        if dead not in ("0", "1"):
+            raise AssertionError(f"the tmux server {server} has no pane {pane}")
+        server_image = image(server)
+        if server_image is None:
+            raise AssertionError(f"the tmux server {server} has no /proc/{server}/exe: it is gone, or /proc cannot be used here")
+        own = image(pid) if pid else None
+        if own is not None and own != server_image:
+            return Settled(dead, pid, own)
+        if own is None and dead == "1":
+            return Settled(dead, pid, None)
+        if own is not None:
+            still = f"still {own}, the tmux server's own executable"
+        else:
+            still = "gone, though tmux does not say the pane is dead" if pid else "not reported by tmux, though the pane is not dead"
+        if clock() >= end:
+            raise AssertionError(f"pane {pane} did not settle within {bound:g}s: its process {pid or '(none)'} was {still} "
+                                 f"({version()})")
+        sleep(poll)
 
 
 class FakeTime:
@@ -676,7 +803,8 @@ class FakeEnv:
         self.write_gh(calls=[], seq=[], view=pr_view_json(), login=LOGIN, comments=[], timeline=[])
         env = dict(self.git_env, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                    FAKE_TMUX_STATE=str(self.tmux_path), FAKE_GH_STATE=str(self.gh_path),
-                   FAKE_RESULT_CLI=str(RESULT_CLI), XDG_STATE_HOME=str(self.state_home), GH_PROMPT_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
+                   FAKE_RESULT_CLI=str(RESULT_CLI), FAKE_REMOTE=str(self.remote), XDG_STATE_HOME=str(self.state_home),
+                   GH_PROMPT_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
         for name in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
             env.pop(name, None)  # they would point a real tmux at the developer's server (a test that wants one sets it itself)
         for name in UPDATE_ENVIRONMENT:
@@ -709,6 +837,7 @@ class FakeEnv:
         test goes, and the socket a PLAIN `tmux` reaches (which is what the runner runs) is checked to be that one before
         anything of the runner starts. Whatever is on the socket at the end is killed with the socket named explicitly, never by
         name or by default."""
+        require_proc_images(test)
         self.socket = self.tmux_dir / f"tmux-{os.getuid()}" / "default"
         if len(os.fsencode(self.socket)) >= self.SOCKET_LIMIT:
             test.skipTest(f"the socket path {self.socket} would be {len(os.fsencode(self.socket))} bytes long")
@@ -741,9 +870,11 @@ class FakeEnv:
         return done.stdout.strip()
 
     def make_remote(self, files=None):
-        """A bare repository whose `main` holds `files` (default: the two helpers the runner requires)."""
+        """A bare repository whose `main` holds `files` (default: the two helpers the runner requires, and the Issue skill's
+        SKILL.md, which an Issue run also requires)."""
         if files is None:
-            files = {HELPER_PATHS[0]: RESULT_CLI.read_text(), HELPER_PATHS[1]: SIGNAL_MODULE.read_text()}
+            files = {HELPER_PATHS[0]: RESULT_CLI.read_text(), HELPER_PATHS[1]: SIGNAL_MODULE.read_text(),
+                     ISSUE_SKILL_PATH: ISSUE_SKILL.read_text()}
         shutil.rmtree(self.remote, ignore_errors=True)
         work = self.root / "work"
         shutil.rmtree(work, ignore_errors=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Pilot's Draft/Ready PR skills in order using managed tmux panes.
+"""Run Pilot's Issue, Draft and Ready skills in order using managed tmux panes.
 
 The agents start in YOUR checkout, not in a clone of their own: the root of the git work tree the runner is started
 in, or the directory named by --checkout. Start the agents there once yourself, so that they already trust it: the
@@ -11,9 +11,10 @@ default branch strictly behind is fast-forwarded to exactly the tip origin repor
 one local `git fetch .` that moves the branch to it (git refuses anything but a fast-forward) and one `git switch`
 (or, on the default branch itself, one `git merge --ff-only`), with hooks and automatic maintenance off; a checkout
 that is ahead, diverged, detached, without a commit, a partial clone, or whose update would touch a submodule or an
-ignored file is refused instead. Apart from that a run never deletes, resets, cleans or stashes anything in it, and the
-branch it leaves keeps its commits; the task files it writes stay under the checkout's task directory (ignored by git),
-and the agent windows it started stay open when it stops: `--clean` lists them, and closes them on request (below).
+ignored file is refused instead. A run given Issues does the same fast-forward again before every Issue after the first
+(below). Apart from those a run never deletes, resets, cleans or stashes anything in it, and the branch it leaves keeps its
+commits; the task files it writes stay under the checkout's task directory (ignored by git), and the agent windows it started
+stay open when it stops: `--clean` lists them, and closes them on request (below).
 
 The agents run as windows (one per agent, named `<PR>-<phase>`) of ONE tmux session of the runner's own, never of one of
 yours: `pilot-pr-<directory name>-<8 hex>`, where the directory name is the checkout's, cut down to letters, digits, `_`
@@ -21,28 +22,76 @@ and `-`, and the hex is a hash of its full path, so that the name is the same on
 between checkouts. The first agent creates the session, every later one adds a window to it; the runner announces the
 name once and you watch from another terminal, read-only, with `tmux attach -r -t <session>`. The runner never kills
 or renames a window or a session. It adds a window to the session named for the checkout when that exists (also one an
-earlier run left), and a run closes only the panes it started in this process, one pane at a time, after checking that
+earlier run left), and a run closes only the panes it started or adopted in this process (`--reuse-idle-agents`, below),
+one pane at a time, after checking that
 each is still that pane on the same tmux server: pane IDs are only unique within one server, and a tmux server exits
 with its last session, so a later server can give the same ID to another pane. The dead windows of an earlier run
 stay where they are until `--clean --yes` closes them. The session ends with its last window, and a client attached to
 it is detached then (tmux's default).
 
 `--clean` is for what a stopped or interrupted run left. It lists the panes that are provably the runner's (all of: the
-session named for the checkout, a window named `<PR>-draft` or `<PR>-ready`, started in the checkout itself with the
-command `exec <absolute path>`), each dead, idle or busy, and the task directories; a pane that is not provably the
+session named for the checkout, a window named `<PR>-draft`, `<PR>-ready` or `<N>-issue`, started in the checkout itself with
+the command `exec <absolute path>`), each dead, idle or busy, and the task directories; a pane that is not provably the
 runner's (another session, another window, a split of yours) is listed only when the next run would refuse because of
 it, and is left alone. It changes nothing, reads no GitHub and starts no agent. `--clean --yes` takes the checkout's
 lock and closes the dead and idle panes, one at a time with `kill-pane`, each after checking it again on the same tmux
-server (a pane started again, put in copy mode or given another foreground command since it was judged is left open);
+server (a pane started again, put in copy mode or given another foreground command since it was judged is left open, and
+so is an idle pane whose screen is another one than the screen it was judged idle on: it started working);
 it never closes the pane the command itself runs in, and `--include-busy` closes busy ones too (the agent's
 work is lost). `--remove-task-dirs` removes the task directories of finished runs, and only when no pane of the runner
 is left. It never touches the git checkout: uncommitted work is reported, and stays.
+
+`--reuse-idle-agents` is for the next run after a stop (it is off by default, goes with a run and not with `--clean`, and
+without it everything above is as it was: a live agent pane in the checkout refuses the run). Where a run would refuse
+because of the agents an earlier run left, it uses them: when it reaches a PR of the batch whose window `<PR>-<phase>` is
+still open, it pastes the next task into that agent instead of starting a new one, and says `adopted from an earlier run`.
+A pane is adopted only when ALL of these hold: it is provably the runner's (the five conditions of `--clean`) and was
+started with exactly the agent this run would start for that phase (`exec <that agent's absolute path>`, not any other
+path); its PR is in the batch; no other live pane has that window name; it is not the pane the command itself runs in; and
+it is idle by the strict read of `--clean` (its screen at the input prompt and unchanged over two reads at least a second
+apart), at startup and again right before the task is pasted, where the dead flag, copy mode, foreground command and
+process that read rested on must still be the pane's, and the screen it rested on must still be the pane's screen, byte
+for byte: the first proof is made before the task directory is written (a refusal leaves nothing behind), and the check
+that comes with the paste is made after it (a refusal there leaves that task directory, which no agent has seen). Any other live pane in the checkout (a pane of a PR that is not in
+the batch, a busy agent, a shell, a split of yours) still refuses the run, before anything is written, and the refusal
+says why it cannot be reused. Every dispatch still writes a new task directory with a new nonce, after the checkout is
+verified. A pane that was adopted is closed like one the run started; one that was kept for a PR the run never reaches
+stays open, and `--clean` closes it. An adopted agent keeps what its earlier run left in it, which the runner cannot read
+from a pane: its conversation (possibly of an older HEAD), mode, model, background tasks, text you typed in it without
+sending, and the environment it was started with (an old `SSH_AUTH_SOCK`, for instance).
 
 The runner dispatches the Ready skill (pr-review-merge) only for a PR that carries a valid Ready signal at its
 current HEAD and for its latest Ready transition (`ready_signal.assess`): proof that pr-ready (or issue-to-pr's mark_ready.py) verified and signed it. A
 Ready PR without one is `unverified` and is never acted on; the runner carries a signal across nothing (neither a
 base import nor an evidence-only commit; the merge-train integration commit is the train's business) and writes
 nothing to GitHub.
+
+The one thing the runner writes to GitHub is a Draft, through the Ready skill's guarded actor (apply_decision.py --execute,
+never `gh` directly) and only when that actor's own live gate says DRAFT: for a Ready PR that GitHub reports as conflicting
+with its base, and for a Ready agent that confirmed a Draft and could not run the actor (it publishes `draft_evidence`, the
+path of the evidence it gave the actor, in its WAITING result). The actor is always run with `--draft-only`: it writes to
+the PR only when its own live gate decides DRAFT, and for any other decision (a merge, an enqueue, a hand-off) it writes
+nothing. `--no-auto-draft` turns both off.
+
+A Draft agent's result is written once, so a `DRAFT-BLOCKED` it reports cannot be taken back when the agent then recovers
+(a check that timed out on the CI runner and is re-run, with a gate waiting to mark the PR Ready once it passes). The runner
+reads only GitHub for that: after the report it keeps waiting while a check of the PR's HEAD is running (or was less than
+`--blocked-quiet` seconds ago), up to the phase timeout, and goes on when the PR turns Ready with a valid signal, in the
+merge train or merged; when nothing runs for `--blocked-quiet` seconds, the agent has exited or GitHub cannot be read, it
+stops on the agent's report as before. `--no-blocked-wait` stops at once. It writes nothing to GitHub either way.
+
+A run is given PR numbers, or Issues (`--issue N`, repeated; the two do not mix). For an Issue the runner starts its skill
+(issue-to-pr, `--issue-command`, in a window `<N>-issue`) with a task and waits for the one result the skill publishes
+(`--issue-timeout`), and the PR the skill hands over (if it does) is driven to merge exactly as a PR given on the command
+line is; only then does the next Issue start, from origin's tip, which the runner fast-forwards the checkout to first. The
+skill's outcomes are three kinds: a handed-over PR (READY_FOR_REVIEW, READY_UNVERIFIED, DRAFT_PR_CREATED, DRAFT_CI_BLOCKED,
+DRAFT_PENDING) is checked against this run (this repository's, not a fork, on the branch the task started from, a branch
+named `issue/<N>-`, at the reported HEAD, in this checkout, containing the commit the Issue started from) and then driven; an
+outcome with nothing to drive (INVALID, NEEDS_DECISION, EXISTING_PR, EXISTING_WORK, CLOSED) is recorded and the batch goes
+on; BLOCKED, a timeout, an agent that exits, a result that is not this task's or not valid, or a PR that is not the Issue's
+stops the batch, with the windows open. An Issue that an umbrella handled for an earlier one is reported as covered. Every
+Issue gets a line in the summary, which a stop prints too. The default branch of origin must carry the Issue phase
+(`pr_loop_result.py`) and the skill's support for it (`.agents/skills/issue-to-pr/SKILL.md`), or the runner refuses to start.
 """
 from __future__ import annotations
 
@@ -73,10 +122,11 @@ sys.path[:0] = [str(SKILLS / skill / "scripts") for skill in ("pr-review-merge",
 import bounded_run  # the one way this runner starts a command (tests/test_bounded_run_lint.py)
 from checkout_preflight import (HEX, GitError, check_checked_out_elsewhere, check_dirty, check_ignored_collisions,
                                 check_in_progress)
-from gh_runtime import GitHubError, Repo, issue_comments, pr_view, timeline_events, viewer_login
+from gh_runtime import GitHubError, Repo, issue_comments, pr_checks, pr_view, timeline_events, viewer_login
 from list_ready import QUEUE_LABEL
 from needs_person import LABEL as PERSON_LABEL, latest_marker
-from pr_loop_result import NONCE, OUTCOMES, SHA, TASK_DIR
+from pr_loop_result import (ISSUE_PHASE, ISSUE_PHASE_MARKER, NONCE, OUTCOMES, PHASE_OUTCOMES, SHA, TASK_DIR, issue_group,
+                            issue_result_problem, valid_evidence_path)
 import ready_signal  # only LABEL, assess and SignalError: this runner reads the signal, it never writes one
 
 
@@ -89,6 +139,15 @@ READ_ATTEMPTS = 3
 # finding, runs the checks and waits for CI took about two and a half hours in a real run, and 7200 seconds gave up on an agent
 # that was still working.
 PHASE_TIMEOUT = 14400
+# What `--blocked-quiet` defaults to, in seconds: how long a PR may show no sign of recovery (no check of its HEAD running,
+# still a Draft) after its Draft agent reported DRAFT-BLOCKED before the run stops on that report. Fifteen minutes, because
+# between two attempts at a failed check (an agent re-runs it, sees it fail, runs it again) and between the last check
+# going green and the gate marking the PR Ready, nothing is running on GitHub for a few minutes.
+BLOCKED_QUIET = 900
+# What `--issue-timeout` defaults to, in seconds: the wait for ONE Issue agent's result. Twelve hours, because a run of
+# issue-to-pr covers the analysis, the fix, the independent review, the repository's own evidence runs (target runs included)
+# and CI before it reports, so it takes longer than any phase of a PR.
+ISSUE_TIMEOUT = 43200
 
 # What `--checkout` defaults to, in the words of its help text and of `.agents/skills/_shared/pr-loop.md`.
 CHECKOUT_DEFAULT = "the root of the git work tree that contains the current directory"
@@ -114,10 +173,50 @@ GIT_CHANGES = {"fetch": 600, "merge": 120, "switch": 120}
 KILL_AFTER = 30
 DRAIN = 5
 POLL = 1
+# The guarded actor of the Ready skill, which the runner runs itself, and only for a Draft (see `Batch.draft_conflict` and
+# `Batch.draft_pending`), and how long one run of it may take (it holds the repository's mutation lock and reads the PR back up
+# to six times, five seconds apart, after each write), in seconds; and the most the runner reads of an evidence file an agent
+# named, in bytes. Module constants.
+ACTOR = SKILLS / "pr-review-merge" / "scripts" / "apply_decision.py"
+ACTOR_TIMEOUT = 600
+EVIDENCE_LIMIT = 1 << 20
 
 
 class Stop(RuntimeError):
     pass
+
+
+class DraftPending(Stop):
+    """A Ready-phase `WAITING` result that carries `draft_evidence`: the agent confirmed a Draft and could not run the guarded
+    actor (the approval of its own sandbox refused it). `evidence` is the path it named and `head` the HEAD it judged. A Stop,
+    so that a caller that does not handle it stops with the same words as for any other `WAITING` result."""
+
+    def __init__(self, message, evidence, head):
+        super().__init__(message)
+        self.evidence, self.head = evidence, head
+
+
+class Blocked(Stop):
+    """A Draft-phase `DRAFT-BLOCKED` result at the PR's current HEAD: the agent could not finish and said why (`reason`).
+    A Stop, so that a caller that does not handle it stops with the same words as for any other result; `Batch.run_pr` waits
+    a while for the PR to recover (`Batch.blocked_wait`) unless `--no-blocked-wait` says not to."""
+
+    def __init__(self, message, head, reason):
+        super().__init__(message)
+        self.head, self.reason = head, reason
+
+
+class Dispatch:
+    """One task given to one agent, from the moment it is submitted until the run hands over from that phase or the runner
+    takes the PR back (`Batch.run_pr`). What belongs to a dispatch lives here and nowhere else, so that it ends with it: the
+    task (`task_path`, `task`), how many polls found the agent gone (`exited`) and the state of `Batch.blocked_wait`
+    (`idle_since`: when the checks were first seen idle, None while one runs; `said`: the last thing told, so a change is
+    told once)."""
+    __slots__ = ("role", "agent", "task_path", "task", "exited", "idle_since", "said")
+
+    def __init__(self, role, agent, task_path, task):
+        self.role, self.agent, self.task_path, self.task = role, agent, task_path, task
+        self.exited, self.idle_since, self.said = 0, None, None
 
 
 class ForwardInterrupted(KeyboardInterrupt):
@@ -384,8 +483,8 @@ LIST_FORMAT = "|".join(("#{pane_id}", "#{window_id}", "#{pane_dead}", "#{pane_in
                         "#{start_time}", *(f"#{{q:{name}}}" for name in LIST_TEXT)))
 _SHAPES = (re.compile(r"%[0-9]+"), re.compile(r"@[0-9]+"), re.compile(r"[01]"), re.compile(r"[01]"), re.compile(r"[0-9]*"),
            re.compile(r"[0-9]+"), re.compile(r"[0-9]+"))
-# The windows the runner names for its agents: `<PR>-draft` and `<PR>-ready`.
-AGENT_WINDOW = re.compile(r"[1-9][0-9]*-(?:draft|ready)")
+# The windows the runner names for its agents: `<PR>-draft`, `<PR>-ready` and (Issue mode) `<N>-issue`.
+AGENT_WINDOW = re.compile(r"[1-9][0-9]*-(?:draft|ready|issue)")
 
 
 class Pane(NamedTuple):
@@ -498,12 +597,30 @@ def started_with(shown):
     return None
 
 
+def agent_role(window):
+    """`(number, phase)` of a window named for an agent (AGENT_WINDOW), else None: `(PR number, "draft")` for `<PR>-draft`,
+    `(PR number, "ready")` for `<PR>-ready`, and `(Issue number, ISSUE_PHASE)` for the `<N>-issue` window of an Issue run (the
+    number is an Issue's there, not a PR's). The one place that reads such a name."""
+    if AGENT_WINDOW.fullmatch(window) is None:
+        return None
+    number, phase = window.split("-")
+    return int(number), phase
+
+
+def agent_path(executable):
+    """The absolute path an agent is started with (`exec <path>`), or None when `executable` is not found. The one place that
+    says it: `Agent` starts that path, and `--reuse-idle-agents` adopts only a pane that was started with exactly it."""
+    found = shutil.which(executable)
+    return os.path.abspath(found) if found else None
+
+
 def runners_own(pane, top, session):
     """Whether `pane` is one this runner started for the checkout `top`: all of them on one row of the listing. Its session
-    is exactly `session`, its window is named `<PR>-draft` or `<PR>-ready`, it was started in `top` itself (not below it, not
-    a sibling whose name starts the same: the real paths are equal), and with the command `exec <absolute path>`, which is
-    how the runner starts every agent and not how a pane you open is started. The tmux server comes from the same row."""
-    return pane.session == session and AGENT_WINDOW.fullmatch(pane.window) is not None and \
+    is exactly `session`, its window is named `<PR>-draft`, `<PR>-ready` or `<N>-issue` (`agent_role`), it was started in `top`
+    itself (not below it, not a sibling whose name starts the same: the real paths are equal), and with the command `exec
+    <absolute path>`, which is how the runner starts every agent and not how a pane you open is started. The tmux server comes
+    from the same row."""
+    return pane.session == session and agent_role(pane.window) is not None and \
         bool(pane.start_path) and os.path.realpath(pane.start_path) == os.path.realpath(top) and \
         started_with(pane.start_command) is not None
 
@@ -523,18 +640,40 @@ def blocking_panes(top, panes=None):
     return list(found.values())
 
 
+def pane_refusal(pane, top, why=""):
+    """The refusal for the live pane `pane` in the checkout `top`. `why` (only with `--reuse-idle-agents`, which tries to use
+    such a pane first) is why it cannot be reused; without it this is the text of every run that does not ask for reuse."""
+    return (f"agent pane {pane.pane} (session {printable(pane.session)}) is still running in {top}"
+            + (f" and cannot be reused: {why}" if why else "")
+            + "; inspect and close it before starting the runner again "
+              "(python3 scripts/pr_loop.py --clean lists what an earlier run left)")
+
+
 def check_panes(top):
     """A pane an earlier run kept (`pilot-pr-*`, still alive) in the checkout is a second user of it: the next run refuses,
     and says that `--clean` lists it."""
     blocking = blocking_panes(top)
     if blocking:
-        raise Stop(f"agent pane {blocking[0].pane} (session {printable(blocking[0].session)}) is still running in {top}; "
-                   "inspect and close it before starting the runner again "
-                   "(python3 scripts/pr_loop.py --clean lists what an earlier run left)")
+        raise Stop(pane_refusal(blocking[0], top))
 
 
 def printable(text):
     return "".join(char if char.isprintable() else "?" for char in text)
+
+
+def write_task(top, build):
+    """Make the task file of a new nonce in the task directory of the checkout `top`, holding `build(nonce)` (a task is
+    created once and never rewritten), and return `(path, task)`. The one place that writes a task."""
+    nonce = uuid.uuid4().hex
+    base = top / TASK_DIR
+    base.mkdir(mode=0o700, exist_ok=True)
+    directory = base / nonce
+    directory.mkdir(mode=0o700)
+    task = build(nonce)
+    path = directory / "task.json"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(task))
+    return path, task
 
 
 class Checkout:
@@ -543,11 +682,17 @@ class Checkout:
     evidence directories yet, two lines appended to its git exclude file; and, only when the checkout is strictly
     behind origin's tip or on another branch, the fast-forward and switch to exactly that tip: the objects and the remote-tracking ref
     `git fetch` writes, the default branch that `git merge --ff-only` (on it) or a local `git fetch .` (from another
-    branch) moves, and the index, work tree and HEAD that the merge or `git switch` change. `dry_run` inspects without any
-    of them (and without tmux); a refusal is a Stop."""
+    branch) moves, and the index, work tree and HEAD that the merge or `git switch` change; a run given Issues does that
+    fast-forward again between two Issues (`refresh`). `dry_run` inspects without any of them (and without tmux); a refusal is
+    a Stop. `reuse` (a `Reuse`, only with `--reuse-idle-agents`) makes the first step, the look at the panes an earlier run
+    left, `reserve_panes` instead of `check_panes`: the panes it accepts are kept in `reserved` for the dispatch to adopt."""
 
-    def __init__(self, repo, directory=None, *, dry_run=False):
+    def __init__(self, repo, directory=None, *, dry_run=False, reuse=None, issue_mode=False):
         self.repo, self.dry_run, self.lock_fd, self.would_add = repo, dry_run, None, []
+        self.reuse, self.reserved = reuse, {}
+        # Issue mode (`--issue`): the tip must also carry what the Issue phase needs (`check_issue_support`), and the checkout is
+        # fast-forwarded again between two Issues (`refresh`; `refreshed` lists each of those: `(from, to)`).
+        self.issue_mode, self.refreshed = issue_mode, []
         # What the fast-forward is doing or did: `forwarding` is set before the fetch starts, `forwarded` when the merge
         # has landed on the tip, `would_forward` is what a dry run found: `(local, tip, whether the tip is in the checkout)`.
         self.forwarding = self.forwarded = self.would_forward = None
@@ -580,8 +725,11 @@ class Checkout:
             self.lock_fd = None
 
     def inspect(self):
-        if not self.dry_run:
-            check_panes(self.path)
+        if not self.dry_run:  # (a dry run reads no tmux, and `--reuse-idle-agents` has no effect on it)
+            if self.reuse is None:
+                check_panes(self.path)
+            else:
+                self.reserved = reserve_panes(self.path, self.session, self.reuse)
         self.check_origin()
         self.check_operation()
         self.check_clean()
@@ -688,8 +836,9 @@ class Checkout:
     def check_tip(self, branch, tip):
         """The skills run from this checkout, so it must be origin's default branch AT origin's tip, or strictly behind it:
         then (a real run) it is fast-forwarded to that tip, see `forward`. Ahead, diverged and without a commit are
-        refused. Checked at startup only: the merge train moves origin during a batch, and that must not refuse the next
-        PR, nor update the checkout between two of them."""
+        refused. In a run given PR numbers it is checked at startup only: the merge train moves origin during a batch, and that
+        must not refuse the next PR, nor update the checkout between two of them. A run given Issues asks again between two of
+        them (`refresh`), because the next Issue starts from what the last one merged."""
         local = git(self.path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
                     ok=(0, 1)).stdout.strip()
         if local == tip:
@@ -739,6 +888,20 @@ class Checkout:
             if git(self.path, "cat-file", "-e", f"{tip}:{where}", ok=(0, 128), env={"GIT_NO_LAZY_FETCH": "1"}).returncode != 0:
                 raise Stop(f"origin's default branch {branch} at {tip[:12]} lacks {where}; "
                            "the skills it hosts could not report or sign")
+        if self.issue_mode:
+            self.check_issue_support(branch, tip)
+
+    def check_issue_support(self, branch, tip):
+        """Issue mode only: the tip must say that it can run the Issue phase, in the two files the phase needs (each carries
+        `ISSUE_PHASE_MARKER`): the result helper, which the Issue skill publishes through, and the Issue skill's own SKILL.md,
+        which is where it learns of `--pr-loop-task`. A default branch that predates either would start an agent that cannot
+        report, and the run would wait for `--issue-timeout`. Read on the tip itself, like the two helpers."""
+        for where, what in ((".agents/skills/_shared/scripts/pr_loop_result.py", "the issue phase of the result helper"),
+                            (".agents/skills/issue-to-pr/SKILL.md", "the Issue skill's support for --pr-loop-task")):
+            found = git(self.path, "cat-file", "-p", f"{tip}:{where}", ok=(0, 128), env={"GIT_NO_LAZY_FETCH": "1"})
+            if found.returncode != 0 or ISSUE_PHASE_MARKER not in found.stdout:
+                raise Stop(f"origin's default branch {branch} at {tip[:12]} lacks {what} ({where} does not say "
+                           f"{ISSUE_PHASE_MARKER}); an Issue agent could not report, or the runner could not read it")
 
     def check_forward(self, branch, base, tip, doing=None):
         """What must hold before the work tree at commit `base` becomes `tip`'s (which is in the checkout): the two helpers
@@ -1005,8 +1168,9 @@ class Checkout:
                 target = self.would_switch[2] if self.would_switch else branch
                 tell(f"would fetch origin's {target} at {tip[:12]} and fast-forward {target} from {local[:12]} to it")
                 if not known:
-                    unchecked = (f"; whether origin's {target} at {tip[:12]} is a fast-forward of {target}, has the two "
-                                 f"helpers{', moves no submodule' * bool(self.would_switch)} and leaves ignored files "
+                    helpers = "the two helpers" + (" and the Issue phase's support" if self.issue_mode else "")
+                    unchecked = (f"; whether origin's {target} at {tip[:12]} is a fast-forward of {target}, has "
+                                 f"{helpers}{', moves no submodule' * bool(self.would_switch)} and leaves ignored files "
                                  f"alone, because {tip[:12]} is not in the checkout and a dry run does not fetch it")
             if self.would_switch:
                 other, sha, target = self.would_switch
@@ -1024,7 +1188,8 @@ class Checkout:
         """Before every dispatch: back on the branch and commit the run started on (the default branch at the tip after the
         startup fast-forward or switch, when there was one), clean, no git operation in progress. The tip of origin is
         not read again, the checkout is not fast-forwarded again and not switched back: origin moves while a batch runs,
-        and a skill that leaves another branch stops the run."""
+        and a skill that leaves another branch stops the run. (`refresh`, which an Issue run calls between two Issues, is the
+        one thing that moves the checkout again, and it begins with this.)"""
         suffix = "; nothing was dispatched"
         self.check_operation(suffix)
         ref, sha = self.current()
@@ -1036,17 +1201,61 @@ class Checkout:
         self.check_clean(suffix)
 
     def task(self, repo, number, phase, head):
-        nonce = uuid.uuid4().hex
-        base = self.path / TASK_DIR
-        base.mkdir(mode=0o700, exist_ok=True)
-        directory = base / nonce
-        directory.mkdir(mode=0o700)
-        task = dict(version=1, repo=f"{repo.owner}/{repo.name}", pr=number, phase=phase,
-                    nonce=nonce, start_head=head)
-        path = directory / "task.json"
-        with path.open("x", encoding="utf-8") as stream:
-            stream.write(json.dumps(task))
-        return path, task
+        return write_task(self.path, lambda nonce: dict(version=1, repo=f"{repo.owner}/{repo.name}", pr=number, phase=phase,
+                                                        nonce=nonce, start_head=head))
+
+    def issue_task(self, repo, issue):
+        """The task of an Issue run (`pr_loop_result.ISSUE_TASK_KEYS`): the repository, the Issue, and the branch and commit
+        the checkout is on, which the Issue's PR must have started from (`Batch.check_issue_pr`). Nothing of the Issue's text
+        is in it."""
+        return write_task(self.path, lambda nonce: dict(version=1, repo=f"{repo.owner}/{repo.name}", issue=issue,
+                                                        phase=ISSUE_PHASE, nonce=nonce,
+                                                        base_branch=self.branch.removeprefix("refs/heads/"),
+                                                        base_sha=self.head))
+
+    def refresh(self):
+        """Issue mode, between two Issues: put the checkout at origin's tip again, with the startup fast-forward's own checks and
+        refusals (`check_tip`: fetch of exactly the tip by its SHA, `git merge --ff-only`, nothing but a checkout strictly
+        behind the tip is moved, the two helpers and the Issue phase's support on the tip, no submodule, no ignored path), after
+        `verify` (back on the branch and commit the run is at, clean, nothing in progress). The merge train moved origin since
+        the last Issue, and the next one must start from what it merged: the task records this commit, and the skills the agents
+        run come from this tree. A refusal, or a default branch that origin now calls something else, is a Stop."""
+        self.verify()
+        branch, tip = self.origin_head()
+        if f"refs/heads/{branch}" != self.branch:
+            raise Stop(f"origin's default branch is now {printable(branch)}, not {self.branch.removeprefix('refs/heads/')}, "
+                       f"which this run's checkout {self.path} is on; start the runner again")
+        startup, self.forwarded, self.forwarding = self.forwarded, None, None
+        try:
+            self.check_tip(branch, tip)
+        except KeyboardInterrupt as exc:
+            if isinstance(exc, ForwardInterrupted) or not self.forwarding:
+                raise
+            was, local, target = self.forwarding
+            raise ForwardInterrupted(f"Interrupted while fast-forwarding {was} in {self.path} (from {local[:12]} to "
+                                     f"{target[:12]}); check it with git status before the next run. The task files under "
+                                     f"{self.path / TASK_DIR} and any agent window still open in tmux session {self.session} "
+                                     "were kept.") from None
+        else:
+            if self.forwarded:
+                self.refreshed.append(self.forwarded)
+            self.head = tip
+        finally:
+            self.forwarded = startup
+
+    def contains(self, sha, of=None):
+        """Whether the commit `sha` is in the history of the commit `of` (default: the one the checkout is at, `self.head`).
+        False also when the checkout does not have `sha` (yet): it is never fetched."""
+        done = git(self.path, "merge-base", "--is-ancestor", sha, of or self.head, ok=(0, 1, 128),
+                   env={"GIT_NO_LAZY_FETCH": "1"})
+        return done.returncode == 0
+
+    def local_branch(self, name):
+        """The commit the local branch `name` is at in this checkout, or None when there is no such branch (or `name` is not a
+        valid branch name: it comes from GitHub, and is judged by git before it is used)."""
+        if git(self.path, "check-ref-format", f"refs/heads/{name}", ok=(0, 1)).returncode != 0:
+            return None
+        return git(self.path, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", ok=(0, 1)).stdout.strip() or None
 
     def finish(self):
         """The run is over: say what it left where. It deletes nothing; the lock goes with the process."""
@@ -1062,8 +1271,10 @@ class Checkout:
             changed = (f"The runner changed {self.path} only by fast-forwarding {branch} from "
                        f"{self.forwarded[0][:12]} to {self.forwarded[1][:12]} at the start; nothing else in it was deleted "
                        "or reset.")
+        between = (f" Between Issues it fast-forwarded {branch} {len(self.refreshed)} time(s), from "
+                   f"{self.refreshed[0][0][:12]} to {self.refreshed[-1][1][:12]}.") if self.refreshed else ""
         tell(f"Kept: the task files under {self.path / TASK_DIR} and any agent window still open in tmux session "
-             f"{self.session}; close the agents still running in {self.path} before the next run. {changed}")
+             f"{self.session}; close the agents still running in {self.path} before the next run. {changed}{between}")
 
 
 PROMPT = re.compile(r"^(?:[›❯](?:\s.*)?|>)$")
@@ -1114,23 +1325,49 @@ def probe_pane(pane, server):
     return "ours", (parts[0] == "1", parts[1] == "1", parts[2].lstrip("-"), parts[3])
 
 
+class Judged(NamedTuple):
+    """What a caller decided to act on a pane on (`gate_pane`'s `expect`): `fields`, the dead flag, copy mode, foreground command
+    and process of `probe_pane`, and `screen`, the exact text of `capture_pane` the decision rested on, or None when it did not rest
+    on the screen (a dead pane; a busy pane closed because of `--include-busy`)."""
+    fields: tuple
+    screen: str | None = None
+
+
+def gate_pane(pane, server, expect=None):
+    """The read that gates an act on `pane` (`close_pane`'s `kill-pane`, `Agent.submit`'s `load-buffer`): `ours` when the pane is
+    still a pane of `server` and, with `expect` (a `Judged`), is what it says, else why not: `gone`, `no server`, `other server`
+    (`probe_pane`'s answers) or `changed`. THE one place `expect` is compared: a caller that compared in a read of its own would
+    leave a gap between that read and this one, and one that compared only `fields` would act on a pane whose screen shows that
+    it started working (the PID, the foreground command and the copy mode of an agent do not change when it does). With
+    `expect.screen` the pane is captured first, in the form `read_states` read it with, and then probed; the screen must be the
+    same text, byte for byte (not merely a screen that still looks like a prompt: `❯ typed text` is not what was judged). Without
+    `expect` nothing is captured: the tmux call is `display-message` alone. Only tmux commands follow this gate (the caller's
+    `kill-pane`, or `load-buffer` and `paste-buffer`): the milliseconds from the capture to them are not covered."""
+    seen = capture_pane(pane) if expect is not None and expect.screen is not None else None
+    state, fields = probe_pane(pane, server)
+    if state != "ours":
+        return state
+    if expect is not None and (fields != expect.fields or (expect.screen is not None and seen != expect.screen)):
+        return "changed"
+    return "ours"
+
+
 def close_pane(pane, server, expect=None):
     """Close `pane`, and only the pane (`kill-pane` on its ID; never its window or its session, so that a pane you split off
-    in the window survives), and only after `probe_pane` found it is still a pane of `server`. With `expect`, the `fields`
-    a caller decided to close it on (dead flag, copy mode, foreground command, the pane's process), the read that gates
-    the `kill-pane` must show exactly those: this is the only read right before the kill, so it is the one that has to
-    agree with the decision, and a caller that compared in a read of its own would leave a gap between the two reads. Returns
+    in the window survives), and only after `gate_pane` found it is still a pane of `server`. With `expect` (a `Judged`: the
+    `fields`, and for an idle pane the screen, a caller decided to close it on), the read that gates the `kill-pane` must show
+    exactly those: this is the only read right before the kill, so it is the one that has to agree with the decision, and a
+    caller that compared in a read of its own would leave a gap between the two reads. A pane that was judged idle on its screen
+    and shows another one now (it started working) is not closed: busy panes are closed only with `--include-busy`. Returns
     `ours` when it was closed, which is what a pane that vanished meanwhile counts as, else why it was not: `gone` (already
     closed), `no server` (the server is gone, which closes everything), `other server` (a server that did not make this pane:
     the ID may belong to another pane) or `changed` (it is not what `expect` says any more), and `kill-pane` is not sent. Any
     other failure is a Stop. Without `expect` (the agent of a run is closed whatever its state) any pane of `server` is
-    closed. The read and the `kill-pane` are two tmux commands (the runner never sends `if-shell`, which could make them one):
-    the milliseconds between them are not covered."""
-    state, fields = probe_pane(pane, server)
+    closed and its screen is not read. The gate and the `kill-pane` are tmux commands (the runner never sends `if-shell`, which
+    could make them one): the milliseconds from the capture to the kill are not covered."""
+    state = gate_pane(pane, server, expect)
     if state != "ours":
         return state
-    if expect is not None and fields != expect:
-        return "changed"
     done = run(["tmux", "kill-pane", "-t", pane])
     if done.returncode != 0 and (done.returncode, done.stderr.strip()) != (1, f"can't find pane: {pane}") and \
        not (done.returncode == 1 and no_tmux_server(done.stderr)):
@@ -1139,18 +1376,28 @@ def close_pane(pane, server, expect=None):
 
 
 class Agent:
-    def __init__(self, executable, checkout, number, phase):
-        path = shutil.which(executable)
+    def __init__(self, executable, checkout, number, phase, *, adopt=None):
+        """The agent of PR `number` in `phase`: a new window of the runner's session, in the checkout, started with `exec` and the
+        absolute path of `executable`. With `adopt`, the listing row (`Pane`) of an agent pane an earlier run left that
+        `--reuse-idle-agents` proved the runner's and idle (`Batch.adopt`), nothing is started: the agent takes that pane and the
+        tmux server that listed it, and `status`, `wait_for_prompt`, `submit` and `close` act on it as on a pane it started."""
+        self.session, self.window = checkout.session, f"{number}-{phase}"
+        if adopt is not None:
+            self.pane, self.server = adopt.pane, adopt.server
+            tell(f"PR #{number} {phase} agent: {self.pane} in window {self.window} of tmux session {self.session} "
+                 "(adopted from an earlier run)")
+            command("tmux", "set-option", "-w", "-t", self.pane, "remain-on-exit", "on")
+            return
+        path = agent_path(executable)
         if not path:
             raise Stop(f"agent executable not found: {executable}")
-        self.session, self.window = checkout.session, f"{number}-{phase}"
-        made = re.fullmatch(r"(%\d+)\|(\d+)\|(\d+)",
-                            self.start(checkout.path, "exec " + shlex.quote(os.path.abspath(path))))
+        made = re.fullmatch(r"(%\d+)\|(\d+)\|(\d+)", self.start(checkout.path, "exec " + shlex.quote(path)))
         if not made:
             raise Stop("tmux did not return a pane ID")
         # The pane, and the tmux server that made it: a pane ID means this pane only on that server.
         self.pane, self.server = made[1], (made[2], made[3])
-        tell(f"PR #{number} {phase} agent: {self.pane} in window {self.window} of tmux session {self.session}")
+        tell(f"{'Issue' if phase == ISSUE_PHASE else 'PR'} #{number} {phase} agent: {self.pane} in window {self.window} of "
+             f"tmux session {self.session}")
         command("tmux", "set-option", "-w", "-t", self.pane, "remain-on-exit", "on")
 
     def start(self, directory, shell_command):
@@ -1193,15 +1440,24 @@ class Agent:
         """`(state, fields)` of this agent's pane, as `probe_pane` reads it against the tmux server that made it."""
         return probe_pane(self.pane, self.server)
 
-    def status(self):
-        """`(dead, in_mode, foreground command)` of the pane (not its process: `probe_pane` reads that too). A pane that is gone, or a tmux server that is not the one the
-        agent was started on, is a Stop that names the pane: nothing is ever done to the pane that now has the ID."""
+    def lost(self):
+        """The Stop for a pane that is not the pane this agent was started in: it is gone, or the tmux server it was started on is,
+        or the pane was replaced. Nothing is ever done to the pane that now has the ID."""
+        return Stop(f"agent pane {self.pane} (window {self.window} of tmux session {self.session}) is not the pane "
+                    "this agent was started in: the tmux server it was started on or the pane itself is gone or was "
+                    "replaced; nothing was done to it")
+
+    def fields(self):
+        """The `fields` of `probe_pane` for this agent's pane: `(dead, in_mode, foreground command, the pane's process)`. A pane
+        that is gone, or a tmux server that is not the one the agent was started on, is the Stop of `lost`."""
         state, fields = self.probe()
         if state != "ours":
-            raise Stop(f"agent pane {self.pane} (window {self.window} of tmux session {self.session}) is not the pane "
-                       "this agent was started in: the tmux server it was started on or the pane itself is gone or was "
-                       "replaced; nothing was done to it")
-        return fields[:3]
+            raise self.lost()
+        return fields
+
+    def status(self):
+        """`(dead, in_mode, foreground command)` of the pane (not its process: `fields` has that too), or the Stop of `fields`."""
+        return self.fields()[:3]
 
     def wait_for_prompt(self, timeout, *, allow_exit=False):
         end = time.monotonic() + timeout
@@ -1218,8 +1474,20 @@ class Agent:
         raise Stop(f"agent did not return to its input prompt in {self.pane}; inspect window {self.window} of tmux "
                    f"session {self.session}")
 
-    def submit(self, text):
-        self.status()  # still this pane, on the same tmux server, before anything is loaded or pasted
+    def submit(self, text, expect=None):
+        """Paste `text` into the pane and press Enter. The pane is read first (`gate_pane`): still this pane on the same tmux
+        server, before anything is loaded or pasted. With `expect` (a `Judged`: what the first paste into an adopted pane rests on,
+        `Batch.prove_idle`), that read must show exactly those `fields` and the screen that decision was made on: it is the only
+        read right before the `load-buffer`, so it is the one that has to agree with the decision (as `close_pane`'s does for the
+        kill), and a pane that changed since (put in copy mode, started again, given another foreground command, or started
+        working: its screen is another one) gets nothing. Without `expect` nothing is captured. From the capture to the paste there
+        are tmux commands only (the runner never sends `if-shell`): the milliseconds between them are not covered."""
+        state = gate_pane(self.pane, self.server, expect)
+        if state == "changed":
+            raise Stop(f"agent pane {self.pane} (window {self.window} of tmux session {self.session}) is not what it was when "
+                       "it was judged idle: it changed right before the task was to be pasted; nothing was sent to it")
+        if state != "ours":
+            raise self.lost()
         buffer = "pilot-pr-" + uuid.uuid4().hex
         command("tmux", "load-buffer", "-b", buffer, "-", data=text)
         try:
@@ -1256,14 +1524,45 @@ def check_result(path, task, head):
     if not isinstance(report, dict) or any(report.get(key) != value for key, value in task.items()):
         raise Stop("skill result does not belong to this dispatch")
     judged, outcome, reason = report.get("head_sha"), report.get("outcome"), report.get("reason")
+    evidence = report.get("draft_evidence")
     if not isinstance(judged, str) or not SHA.fullmatch(judged) or \
        not isinstance(outcome, str) or outcome not in OUTCOMES[task["phase"]] or \
-       not isinstance(reason, str) or (reason and not reason.isprintable()):
+       not isinstance(reason, str) or (reason and not reason.isprintable()) or \
+       (evidence is not None and (outcome != "WAITING" or not valid_evidence_path(evidence))):
         raise Stop("invalid skill result")
     if judged.lower() == head and outcome not in ("READY", "DRAFT", "ENQUEUED", "MERGED"):
         kind = report.get("wait_kind")
         detail = f" ({kind})" if kind in ("person", "transient") else ""
-        raise Stop(f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}")
+        message = f"PR #{task['pr']} {outcome}{detail} at {head[:12]}: {reason}"
+        if evidence is not None:
+            raise DraftPending(message, evidence, head)
+        if outcome == "DRAFT-BLOCKED":
+            raise Blocked(message, head, reason)
+        raise Stop(message)
+
+
+def check_issue_result(path, task):
+    """The result an Issue agent published beside its task: None while there is none, the report (a dict) when it is a valid
+    one for this task, else a Stop. What a valid result is lives in `pr_loop_result.issue_result_problem`, the function the
+    skill's helper checks it with before it publishes, so the two cannot disagree. A result of another dispatch (another
+    repository, Issue or nonce, or a PR phase's: its keys are another set) is refused as it is by `check_result`."""
+    result = path.with_name("result.json")
+    if not result.exists():
+        return None
+    with result.open("rb") as stream:
+        data = stream.read(READ_LIMIT)
+    if len(data) > READ_LIMIT - 1:
+        raise Stop("skill result exceeded the size limit")
+    try:
+        report = json.loads(data)
+    except ValueError:
+        raise Stop("skill result is not valid JSON") from None
+    if not isinstance(report, dict) or any(report.get(key) != value for key, value in task.items()):
+        raise Stop("skill result does not belong to this dispatch")
+    problem = issue_result_problem(report)
+    if problem:
+        raise Stop(f"invalid skill result: {printable(problem)[:200]}")
+    return report
 
 
 # ---- `--clean`: what a stopped or interrupted run left -----------------------------------------------------------------
@@ -1380,6 +1679,106 @@ def ancestors():
     return found
 
 
+class Ancestry:
+    """The PIDs of this process and of every process above it, read from /proc on first use and then kept (`ancestors`)."""
+
+    def __init__(self):
+        self.read, self.pids = False, None
+
+    def get(self):
+        if not self.read:
+            self.read, self.pids = True, ancestors()
+        return self.pids
+
+
+def holds_the_command(pane, ancestry):
+    """Why this command must not close, or paste into, `pane`, or None: it runs in it (its $TMUX_PANE, on the same tmux server),
+    one of its processes is above this one, or that cannot be told (an alive pane whose process is unknown, /proc unreadable).
+    `ancestry` is an `Ancestry`. `--clean` and `--reuse-idle-agents` both ask this."""
+    mine = tmux_client()
+    if mine and mine[0] == pane.pane and mine[1] in (None, pane.server[0]):
+        return "the command runs in this pane"
+    if pane.dead:
+        return None
+    if not pane.pid:
+        return "its process is unknown, so it cannot be told whether the command runs in it"
+    above = ancestry.get()
+    if above is None:
+        return "/proc cannot be read, so it cannot be told whether the command runs in it"
+    return "the command runs below this pane's process" if int(pane.pid) in above else None
+
+
+def look(pane, screen):
+    """The State of an alive pane from ONE read of its screen (None: it could not be read): busy with the reason, or None
+    when it may be idle, which takes a second read."""
+    text = screen or ""
+    if pane.in_mode:
+        return State("busy", "copy-mode", text)
+    if not pane.command or pane.command.lstrip("-") in SHELLS:
+        return State("busy", "unknown: no agent in the foreground", text)
+    if screen is None:
+        return State("busy", "unknown: its screen could not be read", text)
+    seen = screen_state(screen, strict=True)
+    if seen == "unknown":
+        return State("busy", "unknown: no input prompt on the screen", text)
+    return None if seen == "prompt" else State("busy", seen, text)
+
+
+def read_states(ours):
+    """`{pane ID: State}` of the panes of the runner's. A dead pane is dead. An alive one is read; one that is at its
+    prompt is read again SETTLE seconds after the last first read, and is idle only when the second read is the first:
+    an agent that is working changes its screen (a spinner, an elapsed time). The ONE definition of idle, strict: `--clean` and
+    `--reuse-idle-agents` both read it (the runner's own wait for a prompt, `wait_for_prompt`, is lenient and is not it)."""
+    states, first = {}, {}
+    for pane in ours:
+        if pane.dead:
+            states[pane.pane] = State("dead", "", capture_pane(pane.pane) or "")  # what it showed last, for the listing
+            continue
+        first[pane.pane] = capture_pane(pane.pane)
+        states[pane.pane] = look(pane, first[pane.pane])
+    maybe = [pane for pane in ours if states[pane.pane] is None]
+    if maybe:
+        time.sleep(max(0.0, SETTLE))
+    for pane in maybe:
+        again = capture_pane(pane.pane)
+        states[pane.pane] = State("idle", "at its prompt", again) if again == first[pane.pane] else \
+            State("busy", "the screen is still changing", again or "")
+    return states
+
+
+def listed_identity(pane):
+    """What makes a pane the pane that was listed, besides its server and ID: its session, window (ID and name), start
+    directory and start command. `--clean` and `--reuse-idle-agents` both compare it, in `still_listed`."""
+    return pane.session, pane.window_id, pane.window, pane.start_path, pane.start_command
+
+
+def still_listed(now, listed, top, session):
+    """Whether `now`, the row of the pane `listed` read again, is still that pane and still provably the runner's: the same
+    identity, and `runners_own` of the checkout `top` and its `session`."""
+    return listed_identity(now) == listed_identity(listed) and runners_own(now, top, session)
+
+
+def decided(pane):
+    """The `fields` `probe_pane` returns for `pane`, from a row of the listing: the first part of what a caller that decided on that
+    row passes as `expect` (`Judged(fields, screen)`: `close_pane`, `Agent.submit`), so that the read that comes with the act must
+    show the same. The screen the decision rested on, when it did, is the caller's to add."""
+    return pane.dead, pane.in_mode, pane.command.lstrip("-"), pane.pid
+
+
+def reread(listed, session):
+    """`(panes, now, gone)`: the listing of the tmux server as it is NOW, and the row of the pane `listed` in it (one row for each
+    pane, that of `session` first: `distinct`). `gone` is None when there is such a row, else why there is not: `no server` (none
+    runs), `other server` (the one that answers is not the one that listed the pane, and the ID may be another pane's there) or
+    `gone` (no such pane)."""
+    panes, said = list_panes()
+    if said:
+        return panes, None, "no server"
+    if panes and panes[0].server != listed.server:
+        return panes, None, "other server"
+    now = next((pane for pane in distinct(panes, session) if pane.pane == listed.pane), None)
+    return panes, now, None if now else "gone"
+
+
 def lock_state(path):
     """None when nobody holds the checkout's lock `path`, else what the probe found. The probe is a shared, non-blocking
     `flock` on a read-only descriptor that does not create the file: a missing file is a lock nobody holds."""
@@ -1432,6 +1831,17 @@ def read_small(dir_fd, name):
         os.close(fd)
 
 
+def task_subject(task):
+    """What a task names, as the listing of `--clean` says it: `PR #N <phase>` for a task of a PR phase, `Issue #N issue` for
+    one of the Issue phase; None for anything else (a task of no phase this runner writes)."""
+    phase = task.get("phase")
+    if phase == ISSUE_PHASE and type(task.get("issue")) is int:
+        return f"Issue #{task['issue']} {phase}"
+    if isinstance(phase, str) and phase in OUTCOMES and type(task.get("pr")) is int:
+        return f"PR #{task['pr']} {phase}"
+    return None
+
+
 def read_task_directory(fd, nonce):
     """The TaskDir of the directory `nonce`, opened as `fd` (read through descriptors: nothing here follows a symlink). `problem`
     is why it must not be removed, the first of: it is not the user's, `task.json` is missing, unreadable or another task's,
@@ -1444,12 +1854,12 @@ def read_task_directory(fd, nonce):
     try:
         data, stamp = read_small(fd, "task.json")
         task = json.loads(data) if len(data) < READ_LIMIT else None
-        if not isinstance(task, dict) or task.get("nonce") != nonce or type(task.get("pr")) is not int or \
-           task.get("phase") not in OUTCOMES:
+        named = task_subject(task) if isinstance(task, dict) and task.get("nonce") == nonce else None
+        if named is None:
             subject = "task.json is not this directory's task"
             problems.append("its task.json is not this directory's task")
         else:
-            subject = f"PR #{task['pr']} {task['phase']}"
+            subject = named
     except FileNotFoundError:
         subject = "no task.json"
         problems.append("it has no task.json")
@@ -1461,7 +1871,8 @@ def read_task_directory(fd, nonce):
         data, _ = read_small(fd, "result.json")
         report = json.loads(data) if len(data) < READ_LIMIT else None
         outcome = report.get("outcome") if isinstance(report, dict) else None
-        result = outcome if isinstance(task, dict) and outcome in OUTCOMES.get(task.get("phase"), ()) else "unreadable"
+        phase = task.get("phase") if isinstance(task, dict) else None
+        result = outcome if isinstance(phase, str) and outcome in PHASE_OUTCOMES.get(phase, ()) else "unreadable"
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -1515,7 +1926,7 @@ class Clean:
         self.session = session_name(self.top)
         self.lock_path = git_path(self.top, LOCK_NAME)
         self.held, self.worktree = None, []  # what `notes` found: the lock's state, and what is in the checkout's way
-        self.above, self.above_us = False, None  # whether `ancestors` has been read, and what it said
+        self.ancestry = Ancestry()  # what `holds_the_command` reads of /proc, once
 
     def run(self):
         """The whole command: the lock first when acting, then the report."""
@@ -1536,7 +1947,7 @@ class Clean:
         for note in self.notes():
             tell(note)
         ours = [pane for pane in distinct(panes, self.session) if runners_own(pane, self.top, self.session)]
-        states = self.read_states(ours)
+        states = read_states(ours)
         closed = self.close_panes(ours, states, panes)
         listed = {pane.pane for pane in ours}
         for pane in blocking_panes(self.top, panes):
@@ -1554,61 +1965,9 @@ class Clean:
         return ([f"lock {self.lock_path}: {self.held}; --clean --yes would be refused"] if self.held else []) + self.worktree
 
     # ---- the panes -----------------------------------------------------------------------------------------------
-    @staticmethod
-    def look(pane, screen):
-        """The State of an alive pane from ONE read of its screen (None: it could not be read): busy with the reason, or None
-        when it may be idle, which takes a second read."""
-        text = screen or ""
-        if pane.in_mode:
-            return State("busy", "copy-mode", text)
-        if not pane.command or pane.command.lstrip("-") in SHELLS:
-            return State("busy", "unknown: no agent in the foreground", text)
-        if screen is None:
-            return State("busy", "unknown: its screen could not be read", text)
-        seen = screen_state(screen, strict=True)
-        if seen == "unknown":
-            return State("busy", "unknown: no input prompt on the screen", text)
-        return None if seen == "prompt" else State("busy", seen, text)
-
-    def read_states(self, ours):
-        """`{pane ID: State}` of the panes of the runner's. A dead pane is dead. An alive one is read; one that is at its
-        prompt is read again SETTLE seconds after the last first read, and is idle only when the second read is the first:
-        an agent that is working changes its screen (a spinner, an elapsed time)."""
-        states, first = {}, {}
-        for pane in ours:
-            if pane.dead:
-                states[pane.pane] = State("dead", "", capture_pane(pane.pane) or "")  # what it showed last, for the listing
-                continue
-            first[pane.pane] = capture_pane(pane.pane)
-            states[pane.pane] = self.look(pane, first[pane.pane])
-        maybe = [pane for pane in ours if states[pane.pane] is None]
-        if maybe:
-            time.sleep(max(0.0, SETTLE))
-        for pane in maybe:
-            again = capture_pane(pane.pane)
-            states[pane.pane] = State("idle", "at its prompt", again) if again == first[pane.pane] else \
-                State("busy", "the screen is still changing", again or "")
-        return states
-
-    def holds_the_command(self, pane):
-        """Why this command must not close `pane`, or None: it runs in it (its $TMUX_PANE, on the same tmux server), one of its
-        processes is above this one, or that cannot be told (an alive pane whose process is unknown, /proc unreadable)."""
-        mine = tmux_client()
-        if mine and mine[0] == pane.pane and mine[1] in (None, pane.server[0]):
-            return "the command runs in this pane"
-        if pane.dead:
-            return None
-        if not pane.pid:
-            return "its process is unknown, so it cannot be told whether the command runs in it"
-        if not self.above:
-            self.above, self.above_us = True, ancestors()
-        if self.above_us is None:
-            return "/proc cannot be read, so it cannot be told whether the command runs in it"
-        return "the command runs below this pane's process" if int(pane.pid) in self.above_us else None
-
     def plan(self, pane, state):
         """`(close, why)`: whether the pane is to be closed, and the reason either way."""
-        refusal = self.holds_the_command(pane)
+        refusal = holds_the_command(pane, self.ancestry)
         if refusal:
             return False, refusal
         if state.kind == "dead":
@@ -1657,21 +2016,20 @@ class Clean:
         """Close the pane `listed`, after checking it again right before: the same tmux server, still a pane of the runner's
         with what it was listed with (not renamed, not started again: its process is the same, and a dead pane has not come
         alive), not the pane the command runs in, and read again: it must still be dead, or idle, or busy with
-        `--include-busy`. That second reading is what the decision rests on, and `close_pane` is told it (`expect`): the read
-        that comes with `kill-pane` must show the same dead flag, copy mode, foreground command and process, or the pane is
-        `left open` (a pane started again, put in copy mode or given another foreground command since is not the pane that was
-        judged). `(verdict, why, what closing it ended, the State)`: `closed` or `left open`."""
-        panes, said = list_panes()
-        if said:
+        `--include-busy`. That second reading is what the decision rests on, and `close_pane` is told it (`expect`, a `Judged`):
+        the read that comes with `kill-pane` must show the same dead flag, copy mode, foreground command and process, and, for a
+        pane judged idle (not when `--include-busy` was given: that closes a busy pane too, so no screen is part of the decision),
+        the same screen, byte for byte, or the pane is `left open` (a pane started again, put in copy mode or given another
+        foreground command since is not the pane that was judged, and one that started working shows another screen: busy panes
+        are closed only with `--include-busy`). `(verdict, why, what closing it ended, the State)`: `closed` or `left open`."""
+        panes, now, gone = reread(listed, self.session)
+        if gone == "no server":
             return "closed", "it was already gone: no tmux server runs any more", "", state
-        if panes and panes[0].server != listed.server:
+        if gone == "other server":
             return "left open", "another tmux server answers now, and the pane ID may belong to another pane", "", state
-        now = next((pane for pane in distinct(panes, self.session) if pane.pane == listed.pane), None)
-        if now is None:
+        if gone:
             return "closed", "it was already gone", "", state
-        same = (now.session, now.window_id, now.window, now.start_path, now.start_command) == \
-            (listed.session, listed.window_id, listed.window, listed.start_path, listed.start_command)
-        if not same or not runners_own(now, self.top, self.session):
+        if not still_listed(now, listed, self.top, self.session):
             return "left open", "it is not the pane that was listed any more", "", state
         if listed.dead and not now.dead:
             return "left open", "it was dead when it was listed and runs again", "", state
@@ -1686,14 +2044,16 @@ class Clean:
                 return self.outcome(gone, "", "", state)  # it went while it was being read
             # Idle again only if it was idle when listed and has not changed since: a pane that was not at rest then is not
             # shown to be at rest by a second read that may follow the first at once (and is not reported as idle).
-            state = self.look(now, screen) or (State("idle", "at its prompt", screen)
-                                               if state.kind == "idle" and screen == state.screen else
-                                               State("busy", "the screen is still changing", screen or ""))
+            state = look(now, screen) or (State("idle", "at its prompt", screen)
+                                          if state.kind == "idle" and screen == state.screen else
+                                          State("busy", "the screen is still changing", screen or ""))
         closing, why = self.plan(now, state)
         if not closing:
             return "left open", why, "", state
-        decided = (now.dead, now.in_mode, now.command.lstrip("-"), now.pid)  # what `probe_pane` returns for the same pane
-        return self.outcome(close_pane(now.pane, listed.server, decided), why, self.ends(now, panes), state)
+        # What the pane was judged on: an idle one on its screen, which the read that comes with `kill-pane` must show again (a pane
+        # that started working meanwhile is busy, and busy panes are closed only with `--include-busy`, which judges on no screen).
+        judged = Judged(decided(now), state.screen if state.kind == "idle" and not self.args.include_busy else None)
+        return self.outcome(close_pane(now.pane, listed.server, judged), why, self.ends(now, panes), state)
 
     @staticmethod
     def outcome(done, why, ends, state):
@@ -1776,6 +2136,177 @@ class Clean:
         return removed
 
 
+def conflicting(view):
+    """GitHub says the PR cannot be merged into its base as it stands."""
+    return view.get("mergeable") == "CONFLICTING" or view.get("mergeStateStatus") == "DIRTY"
+
+
+def read_evidence(path):
+    """The evidence file an agent named, as the JSON object it holds, read once through one descriptor: a regular file that
+    is not a symlink, owned by the user the runner runs as, at most EVIDENCE_LIMIT bytes. A Stop says what is wrong. The
+    guarded actor judges its content again; this only decides whether the runner may hand it over."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Stop(f"cannot open {printable(path)}: {exc.strerror}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > EVIDENCE_LIMIT:
+            raise Stop(f"{printable(path)} is not a regular file of yours of at most {EVIDENCE_LIMIT} bytes")
+        data = os.read(fd, EVIDENCE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    try:
+        evidence = json.loads(data)
+    except ValueError:
+        raise Stop(f"{printable(path)} is not JSON") from None
+    if not isinstance(evidence, dict):
+        raise Stop(f"{printable(path)} is not a JSON object")
+    return evidence
+
+
+def run_actor(repo, number, evidence, directory):
+    """One `apply_decision.py --execute --draft-only` of the Ready skill on `evidence` (a dict), with the checkout `directory`
+    as its worktree, and the report it prints. The evidence goes in on the actor's standard input (`--evidence /dev/stdin`,
+    which the actor reads once): no file is made and none is left, and what the actor judges is exactly what the runner read.
+    The actor judges the live gate again and, because of `--draft-only`, writes to the PR only when that gate decides DRAFT: a
+    gate that decides anything else (a MERGE included: no queue label) writes nothing and is reported as a dry run is
+    (`DRY_RUN_MERGE`, or `WAITING`). It reads the PR back before it reports a Draft. A run that prints no report is an ERROR
+    report."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    done = run([sys.executable, "-s", "-B", str(ACTOR), "--repo", repo.raw, "--pr", str(number), "--evidence", "/dev/stdin",
+                "--worktree", str(directory), "--execute", "--draft-only"], cwd=directory, env=env, data=json.dumps(evidence),
+               timeout=ACTOR_TIMEOUT)
+    try:
+        report = json.loads(done.stdout)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict) or not isinstance(report.get("outcome"), str):
+        return {"outcome": "ERROR", "error": f"the actor exited {done.returncode} without a report: "
+                                             f"{done.stderr.strip()[:300]}"}
+    return report
+
+
+def actor_said(report):
+    """What the actor's report says, in one line: its outcome and its error, or the first reason of its gate."""
+    gate = report.get("gate") if isinstance(report.get("gate"), dict) else {}
+    reasons = gate.get("reasons") if isinstance(gate.get("reasons"), list) else []
+    text = report.get("error") or (reasons[0] if reasons else "")
+    return f"{report['outcome']}: {printable(str(text))[:300]}"
+
+
+class IssueOutcome(NamedTuple):
+    """What one Issue came to: its line in the summary, the HEAD of the PR that was merged (the HEAD of the view in which GitHub
+    said MERGED; None only when the Issue handed over no PR, never for a merged PR whose HEAD is unknown), and the umbrella
+    the skill handled with its sub-issues (None and an empty list outside umbrella mode)."""
+    line: str
+    merged_head: object
+    umbrella: object
+    members: list
+
+
+# What the summary of an Issue run says of an Issue (`Batch.say_summary`), one function for each way it can end, so that the
+# lines are written once and `.agents/skills/_shared/pr-loop.md` can be held to them.
+NOT_STARTED = "not started"
+
+
+def merged_line(pr):
+    return f"PR #{pr} merged"
+
+
+def skipped_line(outcome, reason, pr=None):
+    return f"skipped {outcome}: {printable(reason)}" + (f"; PR #{pr} is not driven" if pr else "")
+
+
+def covered_line(umbrella):
+    return f"covered by umbrella #{umbrella}"
+
+
+def stopped_line(reason):
+    return f"stopped: {reason}"
+
+
+# ---- `--reuse-idle-agents`: the agents an earlier run left ---------------------------------------------------------------
+
+class Reuse(NamedTuple):
+    """What `--reuse-idle-agents` adopts a pane against: the numbers of the PRs of the batch, and the absolute path of the agent
+    each phase starts (`agent_path`: None when that executable is not found)."""
+    prs: tuple
+    paths: dict
+
+
+def unfit(row, panes, top, session, reuse):
+    """Why the live pane `row` (a row of `panes`, a listing of the server) cannot be reused by this run, or None when it can: it
+    is provably the runner's (`runners_own`, the proof `--clean` closes on); it was started with exactly `exec <the absolute path
+    of the agent this run starts for its phase>` (`runners_own` accepts any absolute path, this is stricter, never weaker); its
+    PR is in the batch; and it is the only live pane with that window name that passes all of this. Idleness is not judged here
+    (`read_states`), and neither is whether the command runs in the pane (`holds_the_command`)."""
+    if not runners_own(row, top, session):
+        return "it is not provably the runner's"
+    number, phase = agent_role(row.window)
+    if phase == ISSUE_PHASE:
+        return f"it is the Issue agent of Issue #{number}, and --reuse-idle-agents reuses only draft and ready agents"
+    wanted = reuse.paths.get(phase)
+    if wanted is None:
+        return f"the {phase} agent of this run cannot be found, so it cannot be told whether the pane runs it"
+    started = started_with(row.start_command)
+    if started != wanted:
+        return f"it was started with {printable(started)}, not with {printable(wanted)}, the {phase} agent of this run"
+    if number not in reuse.prs:
+        return f"PR #{number} is not in this batch"
+    same = [other for other in distinct(panes, session)
+            if not other.dead and other.window == row.window and runners_own(other, top, session)
+            and started_with(other.start_command) == wanted]
+    if len(same) > 1:
+        return f"{len(same)} live panes ({', '.join(other.pane for other in same)}) are named {printable(row.window)} and started " \
+               "with that agent, and it cannot be told which one is the agent"
+    return None
+
+
+def reserve_panes(top, session, reuse):
+    """What `Checkout` does with `--reuse-idle-agents`, in the place and at the time `check_panes` runs and instead of it: one
+    look at the server, then every pane that makes the run refuse (`blocking_panes`, so that every user agrees on what is in the
+    way) must be one this run can reuse (`unfit`, not the pane the command runs in, and idle by the strict read, `read_states`,
+    for all of them together). `{window: row}` of the panes the dispatch may adopt, which may be none; a pane that cannot be
+    reused refuses the run with the text `check_panes` gives and why, before anything is written. Nothing is sent to a pane."""
+    panes, _ = list_panes()
+    blocking = blocking_panes(top, panes)
+    if not blocking:
+        return {}
+    rows = {pane.pane: pane for pane in distinct(panes, session)}
+    ancestry, candidates = Ancestry(), []
+    for found in blocking:
+        row = rows[found.pane]
+        why = unfit(row, panes, top, session, reuse) or holds_the_command(row, ancestry)
+        if why:
+            raise Stop(pane_refusal(row, top, why))
+        candidates.append(row)
+    states = read_states(candidates)
+    for row in candidates:
+        if states[row.pane].kind != "idle":
+            raise Stop(pane_refusal(row, top, f"it is {states[row.pane].kind} ({states[row.pane].reason})"))
+    return {row.window: row for row in candidates}
+
+
+def relist(row, top, session, reuse):
+    """The pane `row`, which `reserve_panes` reserved, as the server lists it NOW, for the dispatch that is about to use it. None
+    when it is gone (no server runs, another one answers, no such pane: a pane ID means a pane only on the server that listed
+    it) or dead. The fresh row when it is still that pane (the same identity and process, `still_listed`) and still fit
+    (`unfit`). A Stop when it is alive but is not: a pane that changed is not the pane that was judged, and nothing is sent to it."""
+    panes, now, gone = reread(row, session)
+    if gone or now.dead:
+        return None
+    where = f"agent pane {row.pane} (window {printable(row.window)} of tmux session {printable(session)})"
+    if not still_listed(now, row, top, session) or now.pid != row.pid:
+        raise Stop(f"{where} is not the pane that was reserved for this run any more: its window, start directory, start "
+                   "command or process changed; nothing was sent to it")
+    why = unfit(now, panes, top, session, reuse)
+    if why:
+        raise Stop(f"{where} cannot be reused any more: {why}; nothing was sent to it")
+    return now
+
+
 class Batch:
     def __init__(self, repo, args):
         self.repo, self.args = repo, args
@@ -1785,6 +2316,20 @@ class Batch:
         # closed once the next agent exists, or when the run ends, so the session lives from the first dispatch to the
         # end of the batch instead of being torn down and made again between two PRs.
         self.finished = []
+        # With `--reuse-idle-agents`: what a pane is adopted against, and the agents adopted that have not been given a task yet,
+        # each with the row it was reserved as (`adopt`, `prove_idle`).
+        self.reuse, self.unproven = None, {}
+        # Issue mode: the line of the summary for each Issue, in the order they were given (`run_issues`).
+        self.status = {}
+
+    @property
+    def issues(self):
+        """The Issues of an Issue run, as given (`--issue`); empty in a run given PR numbers."""
+        return list(getattr(self.args, "issue", None) or [])
+
+    def checkout_options(self):
+        """What a `Checkout` is told beyond the usual: that the run is given Issues, and so needs more of the default branch."""
+        return {"issue_mode": True} if self.issues else {}
 
     def account(self):
         """The login `gh` runs as: asked once per Batch, a login does not change while the runner works."""
@@ -1795,13 +2340,21 @@ class Batch:
     def run(self):
         if self.args.dry_run:
             return self.dry_run()
+        if self.args.reuse_idle_agents and self.issues:
+            raise Stop("--reuse-idle-agents does not go with --issue: an Issue run starts its own agents")
+        if self.args.reuse_idle_agents:
+            self.reuse = Reuse(tuple(self.args.pr), {phase: agent_path(getattr(self.args, phase + "_agent"))
+                                                      for phase in ("draft", "ready")})
         # The checkout is inspected before the first PR is read and before an agent is started: a refusal costs nothing.
-        self.checkout = Checkout(self.repo, self.args.checkout)
+        self.checkout = Checkout(self.repo, self.args.checkout, reuse=self.reuse, **self.checkout_options())
         self.checkout.announce()
         interrupted = False
         try:
-            for number in self.args.pr:
-                self.drive(number)
+            if self.issues:
+                self.run_issues()
+            else:
+                for number in self.args.pr:
+                    self.drive(number)
         except KeyboardInterrupt:
             interrupted = True  # main says what was kept
             raise
@@ -1809,6 +2362,7 @@ class Batch:
             self.release_finished()
             if not interrupted:
                 self.checkout.finish()
+            self.say_summary()
 
     def close_finished(self):
         """Close the agents the runner is done with, each one once, in the order they finished. A failure is a Stop;
@@ -1826,14 +2380,46 @@ class Batch:
             except (Stop, OSError, subprocess.SubprocessError) as exc:
                 tell(f"could not close the agent pane {agent.pane}: {exc}")
 
+    def adopt(self, number, phase):
+        """The agent of PR `number` in `phase` that the startup reserved for this run (`reserve_panes`), as an adopted `Agent`, or
+        None when there is none, or it is gone or dead by now (a new agent is started, as without the option; a dead pane stays
+        where it is, and so does a reserved pane this is never asked for: the run closes only what it started or adopted and
+        used). The pane is listed again first (`relist`): it must still be that pane on that server and still fit, or the run
+        stops with nothing sent to it. Its screen is not read here: `prove_idle` does that right before the first task."""
+        row = self.checkout.reserved.pop(f"{number}-{phase}", None)
+        if row is None or relist(row, self.checkout.path, self.checkout.session, self.reuse) is None:
+            return None
+        agent = Agent(getattr(self.args, phase + "_agent"), self.checkout, number, phase, adopt=row)
+        self.unproven[agent] = row
+        return agent
+
+    def prove_idle(self, agent):
+        """What the first task pasted into the adopted `agent` rests on, a `Judged`: the `fields` of the pane listed again (`relist`) and
+        the screen the strict read of `--clean` (`read_states`: not the lenient one `wait_for_prompt` waits with) found it idle on,
+        the second of its two captures. Run after the confirming read of GitHub and before the task directory is written, so that a
+        refusal here leaves nothing behind. `Agent.submit` is given it as `expect`: the read that comes with the paste, which is after
+        the task directory is written, has to show the same fields and the same screen (a refusal there leaves that task directory:
+        nobody has seen its nonce; `--clean --remove-task-dirs` removes it)."""
+        row = self.unproven.pop(agent)
+        now = relist(row, self.checkout.path, self.checkout.session, self.reuse)
+        where = f"agent pane {agent.pane} (window {agent.window} of tmux session {agent.session})"
+        if now is None:
+            raise Stop(f"{where} is gone or dead; nothing was sent to it")
+        state = read_states([now])[now.pane]
+        if state.kind != "idle":
+            raise Stop(f"{where} is not idle: it is {state.kind} ({state.reason}); nothing was sent to it")
+        return Judged(decided(now), state.screen)
+
     def dry_run(self):
         """The PR phases, then the same inspection of the checkout the real run starts with, read-only: no lock, no
         tmux, nothing written. A refusal is reported after the phases, so that one run shows both."""
         refusal, checkout = None, None
         try:
-            checkout = Checkout(self.repo, self.args.checkout, dry_run=True)
+            checkout = Checkout(self.repo, self.args.checkout, dry_run=True, **self.checkout_options())
         except Stop as exc:
             refusal = exc
+        if self.issues:
+            self.dry_issues()
         for number in self.args.pr:
             self.drive(number)
         if refusal is not None:
@@ -1842,9 +2428,95 @@ class Batch:
 
     def drive(self, number):
         try:
-            self.run_pr(number)
+            return self.run_pr(number)
         except (Stop, GitHubError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise Stop(f"PR #{number}: {exc}") from exc
+
+    def draft_conflict(self, number):
+        """A Ready PR that GitHub reports as conflicting with its base needs no review to be sent back: the Ready skill's gate
+        decides DRAFT before it looks at any evidence (`review_gate.train_alignment`), so dispatching the agent only costs a
+        round, and, where the approval of the agent's sandbox refuses the actor, ends in a stop. The runner runs the guarded
+        actor itself. True when the PR is a Draft now; False (the PR changed, a fresh read says otherwise, the actor does not
+        decide DRAFT) and the Ready agent is dispatched as it always was."""
+        view, phase, _ = self.read(number)
+        if phase != "ready" or not conflicting(view):
+            return False
+        head = head_of(view)
+        tell(f"PR #{number}: Ready, and GitHub reports a merge conflict with {printable(str(view.get('baseRefName', 'its base')))}; "
+             "the runner converts it to Draft with the guarded actor, for pr-ready to integrate the base")
+        report = run_actor(self.repo, number, {
+            "observed_head": head, "observed_base": view.get("baseRefOid"),
+            "summary": "Operational base-alignment gate only: GitHub reports a merge conflict; scripts/pr_loop.py found no "
+                       "review to save and ran none."}, self.checkout.path)
+        if report["outcome"] == "DRAFT-BLOCKED":
+            tell(f"PR #{number}: converted to Draft by the guarded actor")
+            return True
+        tell(f"PR #{number}: the guarded actor did not convert it to Draft ({actor_said(report)}); dispatching the Ready agent")
+        return False
+
+    def draft_pending(self, number, pending):
+        """The Ready agent confirmed a Draft and could not run the guarded actor (`DraftPending`). The runner runs it on a
+        copy of the evidence the agent named: the actor judges the live gate again, so a PR that is no longer the one the agent
+        judged is left as it is. Returns when the PR is a Draft or has moved on; a Stop, in the words of the agent's result and
+        of the actor's report, when the actor does not convert it. The caller has dropped the dispatch by then, so a PR that
+        has moved on is read like one the run has not seen: a Draft gets the Draft agent, a Ready PR at a new HEAD with a valid
+        signal gets a Ready agent for that HEAD (counted by `--max-actions`), one without a valid signal is a Stop, and the
+        merge train and a merge are what they always were."""
+        view, phase, _ = self.read(number)
+        if phase != "ready" or head_of(view) != pending.head:
+            tell(f"PR #{number}: the PR is {phase} or has a new HEAD since the agent judged it; the runner does not run the actor")
+            return
+        self.checkout.verify()
+        try:
+            evidence = read_evidence(pending.evidence)
+        except Stop as exc:
+            raise Stop(f"{pending}; the runner cannot use the evidence the agent named: {exc}") from None
+        tell(f"PR #{number}: running the guarded actor on the evidence the agent named, for the Draft it confirmed")
+        report = run_actor(self.repo, number, evidence, self.checkout.path)
+        if report["outcome"] != "DRAFT-BLOCKED":
+            raise Stop(f"{pending}; the runner ran the guarded actor on the agent's evidence and it reported {actor_said(report)}")
+        tell(f"PR #{number}: converted to Draft by the guarded actor")
+
+    def checks_running(self, number):
+        """True when a check of the PR's HEAD is queued or running (`gh pr checks` bucket `pending`), False when none is, None
+        when GitHub cannot be read (the reads are retried like `read`)."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                return any(check.get("bucket") == "pending" for check in pr_checks(self.repo, number))
+            except GitHubError as exc:
+                if attempt == READ_ATTEMPTS:
+                    tell(f"PR #{number}: cannot read the PR's checks ({exc})")
+                    return None
+                tell(f"PR #{number}: GitHub read of the checks failed ({attempt}/{READ_ATTEMPTS}): {exc}")
+                time.sleep(self.args.poll_interval)
+
+    def blocked_wait(self, number, blocked, dispatch):
+        """The Draft agent reported `DRAFT-BLOCKED` at the PR's current HEAD (`Blocked`), and the PR may still recover without
+        it: the agent can be re-running a check that timed out (an infrastructure failure, not the PR's), with a gate waiting
+        to mark the PR Ready once it passes, and a result is written once and cannot say so. A PR whose HEAD has a check
+        running, or that was seen running one less than `--blocked-quiet` seconds ago, is waited for, up to the phase timeout
+        like any Draft; the caller then reads the next state of the PR as always, and a PR that turns Ready with a valid signal
+        is dispatched. When nothing runs for `--blocked-quiet` seconds, or GitHub cannot be read, this raises `blocked` itself:
+        the run stops on the agent's report, as it did before. The state it keeps (when the checks were first seen idle, and the
+        last thing said) lives on the `dispatch`: every Draft dispatch starts its own quiet window and tells its own news."""
+        running = self.checks_running(number)
+        if running is None:
+            raise blocked
+        now = time.monotonic()
+        if running:
+            dispatch.idle_since = None
+        elif dispatch.idle_since is None:
+            dispatch.idle_since = now
+        if dispatch.said != running:
+            dispatch.said = running
+            tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}); "
+                 + ("a check of this HEAD is still running, so the runner waits for the PR to become Ready with a valid signal"
+                    if running else f"no check of this HEAD is running, so the runner waits up to {self.args.blocked_quiet:g} "
+                                    "seconds for something to change")
+                 + " (--no-blocked-wait stops at once)")
+        if dispatch.idle_since is not None and now - dispatch.idle_since >= self.args.blocked_quiet:
+            tell(f"PR #{number}: nothing changed in {self.args.blocked_quiet:g} seconds; stopping on the Draft agent's report")
+            raise blocked
 
     def read(self, number):
         """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried; a Stop (a PR that
@@ -1859,16 +2531,27 @@ class Batch:
                 time.sleep(self.args.poll_interval)
 
     def run_pr(self, number):
+        """Drive one PR to merge. Returns the view GitHub answered in the observation that said MERGED (None for `--dry-run`,
+        which drives nothing), so that a caller that needs the merged HEAD takes it from that answer and never reads the PR
+        again afterwards."""
         agents = {}
-        active = None
-        current, task_path, task = None, None, None
+        active = None  # the `Dispatch` under way, or None: everything that belongs to one dispatch lives on it
+        current = None  # the phase the run is occupied with: the one `active` is working on, or the merge train
         candidate, seen = None, 0
-        actions, exited = 0, 0
+        actions = 0  # run-wide on purpose, like `agents`: `--max-actions` counts per PR, and an idle agent is reused
         deadline = time.monotonic() + self.args.phase_timeout
         while True:
+            stuck = None  # the DRAFT-BLOCKED report this poll is waiting past, if it is
             view, phase, detail = self.read(number)
+            if active is None and current != "queued":
+                # With no dispatch running no phase is occupied (the merge train is the one phase that has no agent). A PR
+                # the runner took back from an agent (`draft_pending`, `draft_conflict`) is then read like a new one: its
+                # next phase is believed over STABLE_POLLS reads and dispatched, not mistaken for the one that was left.
+                current = None
             if self.args.dry_run:
-                tell(f"PR #{number}: {phase}" + (f" ({detail})" if phase == "unverified" else ""))
+                note = " (conflicts with its base: a run converts it to Draft first)" \
+                    if phase == "ready" and self.args.auto_draft and conflicting(view) else ""
+                tell(f"PR #{number}: {phase}" + (f" ({detail})" if phase == "unverified" else "") + note)
                 return
             # What a timeout says about a PR that was Ready without a signal when it ran out (the signal's author may be
             # another account than this runner's: the reason is in `detail`).
@@ -1881,10 +2564,30 @@ class Batch:
             if phase == current:
                 candidate, seen = None, 0
                 if active is not None and phase != "queued":
-                    check_result(task_path, task, head_of(view))
-                    dead, _, foreground = active[1].status()
-                    exited = exited + 1 if dead or foreground in SHELLS else 0
-                    if exited >= 2:
+                    try:
+                        check_result(active.task_path, active.task, head_of(view))
+                    except Blocked as blocked:
+                        if not self.args.blocked_wait:
+                            raise
+                        stuck = blocked
+                        self.blocked_wait(number, blocked, active)
+                    except DraftPending as pending:
+                        if not self.args.auto_draft:
+                            raise
+                        role, agent = active.role, active.agent
+                        tell(f"PR #{number}: the {role} agent confirmed a Draft it could not execute; waiting for it in "
+                             f"{agent.pane} to return to its prompt, then the runner runs the guarded actor")
+                        if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
+                            self.finished.append(agents.pop(role))
+                        active = None
+                        self.draft_pending(number, pending)
+                        deadline = time.monotonic() + self.args.phase_timeout
+                        continue
+                    dead, _, foreground = active.agent.status()
+                    active.exited = active.exited + 1 if dead or foreground in SHELLS else 0
+                    if active.exited >= 2:
+                        if stuck is not None:
+                            raise stuck  # nobody is left to mark the PR Ready: stop on what the agent reported
                         raise Stop(f"{phase} agent exited before GitHub confirmed a state change{unsigned}")
             else:
                 seen = seen + 1 if phase == candidate else 1
@@ -1894,14 +2597,24 @@ class Batch:
                 if current == "queued" and phase in ("ready", "unverified"):
                     raise Stop("left the merge train while still Ready; inspect the PR conversation")
                 if phase != "queued" and active is not None:
-                    role, agent = active
+                    role, agent = active.role, active.agent
                     tell(f"PR #{number}: waiting for the {role} agent in {agent.pane} to return to its prompt")
                     if not agent.wait_for_prompt(self.args.phase_timeout, allow_exit=True):
                         self.finished.append(agents.pop(role))
                     # The agent publishes its result before it returns to its prompt, and GitHub may already show
                     # the next phase (a gate can mark the PR Ready and then report a blocker): read the result
                     # against a fresh HEAD before another role starts or the PR is reported done.
-                    check_result(task_path, task, head_of(self.read(number)[0]))
+                    try:
+                        check_result(active.task_path, active.task, head_of(self.read(number)[0]))
+                    except Blocked as blocked:
+                        # The PR recovered after the agent's report: GitHub shows it Ready with a valid signal at this HEAD
+                        # (`observe` read it), in the merge train or merged, and the guarded gate, not the agent's report,
+                        # is what says so.
+                        if not (self.args.blocked_wait and phase in ("ready", "queued", "merged")):
+                            raise
+                        tell(f"PR #{number}: the Draft agent reported DRAFT-BLOCKED ({blocked.reason}) at {blocked.head[:12]}, "
+                             f"but GitHub now shows the PR {phase}"
+                             + (" with a valid Ready signal" if phase == "ready" else "") + "; the runner goes on")
                     active = None
                 if phase == "unverified":
                     raise Stop(f"PR #{number} is Ready without a valid {ready_signal.LABEL} signal at HEAD "
@@ -1910,7 +2623,7 @@ class Batch:
                 if phase == "merged":
                     self.finished.extend(agents.values())
                     tell(f"PR #{number}: merged")
-                    return
+                    return view
                 deadline = time.monotonic() + self.args.phase_timeout
                 current = phase
                 if phase == "queued":
@@ -1920,11 +2633,17 @@ class Batch:
                         raise Stop("maximum agent dispatches reached")
                     check_pr_url(view, self.repo)
                     self.checkout.verify()
+                    if phase == "ready" and self.args.auto_draft and conflicting(view) and self.draft_conflict(number):
+                        deadline = time.monotonic() + self.args.phase_timeout
+                        continue
                     agent, replaced = agents.get(phase), None
                     if agent is not None and agent.status()[0]:
                         agent, replaced = None, agent
                     if agent is None:
-                        agent = Agent(getattr(self.args, phase + "_agent"), self.checkout, number, phase)
+                        if self.args.reuse_idle_agents:
+                            agent = self.adopt(number, phase)
+                        if agent is None:
+                            agent = Agent(getattr(self.args, phase + "_agent"), self.checkout, number, phase)
                         agents[phase] = agent
                         # The new agent comes first: closing the dead one (or a merged PR's) while it was the last window
                         # would end the session and detach whoever watches it.
@@ -1936,15 +2655,194 @@ class Batch:
                     view, now, _ = self.read(number)
                     if now != phase:
                         raise Stop("GitHub state changed before dispatch; retry against the current PR")
+                    # The first task of an adopted agent: it must be idle by the strict read before a task directory exists.
+                    expect = self.prove_idle(agent) if agent in self.unproven else None
                     task_path, task = self.checkout.task(self.repo, number, phase, head_of(view))
                     prompt = getattr(self.args, phase + "_command").replace("{pr}", str(number))
                     actions += 1
-                    agent.submit(prompt + " --pr-loop-task=" + json.dumps(str(task_path), ensure_ascii=False))
-                    active, exited = (phase, agent), 0
+                    agent.submit(prompt + " --pr-loop-task=" + json.dumps(str(task_path), ensure_ascii=False), expect)
+                    active = Dispatch(phase, agent, task_path, task)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if stuck is not None:
+                    raise Stop(f"timed out in {phase}{unsigned}, waiting past the Draft agent's report: {stuck}")
                 raise Stop(f"timed out in {phase}{unsigned}")
             time.sleep(min(self.args.poll_interval, remaining))
+
+    # ---- Issue mode (`--issue N ...`): each Issue is run by its skill, and the PR it hands over is driven to merge ------------
+    #
+    # One Issue at a time: its agent (`<N>-issue`, the Issue skill) is given a task and publishes one result; a result that
+    # hands over a PR is checked against what this run did (`check_issue_pr`) and then driven by `run_pr` from what GitHub says
+    # of the PR, until it is merged (the PR's merged HEAD is the one in the view `run_pr` returns, never read again); only then
+    # does the next Issue start, from origin's tip (`Checkout.refresh`).
+    # `pr_loop_result.issue_group` says what each outcome means: `handoff` goes on to the PR, `skip` is recorded and the batch
+    # goes on, `stop` (BLOCKED) stops it, with the windows open.
+
+    def dry_issues(self):
+        """What a run would do for each Issue, one line each. Nothing is started, read or written."""
+        for number in self.issues:
+            command = printable(self.args.issue_command.replace("{issue}", str(number)))
+            tell(f"Issue #{number}: would run {command} in window {number}-{ISSUE_PHASE} (up to {self.args.issue_timeout:g} s), "
+                 "then drive its PR to merge")
+        if len(self.issues) > 1:
+            tell("before every Issue after the first, the checkout's default branch is fast-forwarded to origin's tip")
+
+    def say_summary(self):
+        """Issue mode: one line for each Issue, however the run ended."""
+        if self.status:
+            tell("Issues:")
+            for number, line in self.status.items():
+                tell(f"  Issue #{number}: {line}")
+
+    def run_issues(self):
+        """Every Issue, in order, one after the other: the first from where the checkout is, each of the others after the
+        checkout is at origin's tip again (and, when the Issue before was merged, after that tip contains the PR). An Issue
+        that an umbrella handled for an earlier one (the skill's result names the umbrella and its sub-issues) is reported as
+        covered and is not run. The first Stop ends the run; `status` says what became of each Issue."""
+        issues = self.issues
+        self.status = {number: NOT_STARTED for number in issues}
+        covered, began, merged = {}, False, None
+        for number in issues:
+            if number in covered:
+                self.status[number] = covered_line(covered[number])
+                tell(f"Issue #{number}: {self.status[number]}")
+                continue
+            try:
+                outcome = self.drive_issue(number, refresh=began, merged=merged)
+            except BaseException as exc:
+                self.status[number] = "interrupted" if isinstance(exc, KeyboardInterrupt) else \
+                    stopped_line(str(exc).removeprefix(f"Issue #{number}: "))
+                raise
+            began, merged = True, outcome.merged_head
+            self.status[number] = outcome.line
+            if outcome.umbrella is not None:
+                covered.update({other: outcome.umbrella for other in [outcome.umbrella, *outcome.members] if other != number})
+
+    def drive_issue(self, number, *, refresh, merged):
+        try:
+            if refresh:
+                self.refresh_checkout(merged)
+            return self.run_issue(number)
+        except (Stop, GitHubError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise Stop(f"Issue #{number}: {exc}") from exc
+
+    def refresh_checkout(self, merged):
+        """Before an Issue that is not the first: the checkout at origin's tip again. When the Issue before was merged (`merged`
+        is the HEAD of the view in which GitHub said the PR was MERGED), the tip must also contain that HEAD; `merged` is None
+        only when the Issue before handed over no PR (it was skipped), never for a PR that was merged with an unknown HEAD.
+        GitHub may say `merged` a moment before `git ls-remote` shows the merge, so the tip is read again, up to
+        READ_ATTEMPTS times, `--poll-interval` apart, before the run stops.
+        The merge train merges with merge commits, which is what makes the HEAD part of the tip."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            self.checkout.refresh()
+            if merged is None or self.checkout.contains(merged):
+                return
+            said = (f"origin's default branch is at {self.checkout.head[:12]}, which does not contain {merged[:12]}, the HEAD of "
+                    "the PR that was just merged")
+            if attempt == READ_ATTEMPTS:
+                raise Stop(f"{said}, after {READ_ATTEMPTS} reads; nothing was dispatched")
+            tell(f"{said} ({attempt}/{READ_ATTEMPTS}); reading it again")
+            time.sleep(self.args.poll_interval)
+
+    def run_issue(self, number):
+        """One Issue: its agent, its result, and the PR it handed over driven to merge. The IssueOutcome; a Stop (the
+        result is BLOCKED or not what it must be, the PR is not the one this run's agent made, the agent exited or ran out
+        of time, or the PR does not get merged) leaves the agent's window open."""
+        args = self.args
+        self.checkout.verify()
+        agent = Agent(args.issue_agent, self.checkout, number, ISSUE_PHASE)
+        # The new agent comes first, as in `run_pr`; then what is done with is closed, so that two agents never write in the
+        # checkout together (the Issue agent of an earlier Issue, the PR agents of its merged PR).
+        self.close_finished()
+        agent.wait_for_prompt(args.startup_timeout)
+        task_path, task = self.checkout.issue_task(self.repo, number)
+        agent.submit(args.issue_command.replace("{issue}", str(number)) + " --pr-loop-task="
+                     + json.dumps(str(task_path), ensure_ascii=False))
+        result = self.wait_for_issue_result(number, agent, task_path, task)
+        outcome, pr, reason = result["outcome"], result["pr"], printable(result["reason"])
+        umbrella, members = result["umbrella"], result["members"]
+        group = issue_group(outcome)
+        if group == "stop":
+            raise Stop(f"the Issue agent reported {outcome}" + (f" (PR #{pr})" if pr else "") + f": {reason}")
+        if group == "skip":
+            self.finished.append(agent)
+            line = skipped_line(outcome, reason, pr)
+            tell(f"Issue #{number}: {line}")
+            return IssueOutcome(line, None, umbrella, members)
+        self.check_issue_pr(number, task, result)
+        if outcome == "READY_FOR_REVIEW":
+            self.wait_for_signal(pr)
+        tell(f"Issue #{number}: {outcome} ({reason}); driving PR #{pr} to merge")
+        self.finished.append(agent)
+        # The HEAD the PR was merged at is taken from the view in which GitHub said MERGED, not from a later read (which can
+        # fail): the next Issue's checkout must contain it. A view without a valid HEAD is a Stop: the next Issue is not started.
+        merged = head_of(self.drive(pr))
+        return IssueOutcome(merged_line(pr), merged, umbrella, members)
+
+    def wait_for_issue_result(self, number, agent, task_path, task):
+        """The agent's result, once it is published and the agent has returned to its prompt (or exited). What counts is the
+        result file: an agent at its prompt without one is not finished (it is asked something, or it works in a way the screen
+        does not show), and the wait for it ends only at `--issue-timeout`; an agent that has exited (its pane is dead, or a shell
+        runs in it) on two reads in a row without a result is a Stop."""
+        args = self.args
+        deadline = time.monotonic() + args.issue_timeout
+        exited = 0
+        while True:
+            result = check_issue_result(task_path, task)
+            if result is not None:
+                break
+            dead, _, foreground = agent.status()
+            exited = exited + 1 if dead or foreground in SHELLS else 0
+            if exited >= 2:
+                raise Stop("the Issue agent exited before publishing a result")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Stop(f"timed out after {args.issue_timeout:g} seconds waiting for the Issue agent's result")
+            time.sleep(min(args.poll_interval, remaining))
+        tell(f"Issue #{number}: the agent published {result['outcome']}; waiting for it in {agent.pane} to return to its prompt")
+        agent.wait_for_prompt(args.phase_timeout, allow_exit=True)
+        return result
+
+    def check_issue_pr(self, number, task, result):
+        """The PR an Issue agent handed over must be the one this run's Issue produced, in this checkout, before `run_pr` acts
+        on it. Each of these is a Stop, and nothing is dispatched: the PR is this repository's pull request (not another host
+        or repository, not a fork); it targets the branch the Issue task started from; its branch is named for the Issue
+        (`issue/<N>-`, or the umbrella's number when the skill handled an umbrella); it is at the HEAD the agent reported; the
+        checkout has that branch at that very commit; and the commit the checkout started the Issue from is in its history."""
+        pr, head = result["pr"], result["head_sha"]
+        view = self.read(pr)[0]
+        check_pr_url(view, self.repo)
+        if view.get("isCrossRepository") is not False:
+            raise Stop(f"PR #{pr} is not from a branch of {repo_identity(self.repo)}; nothing was dispatched for it")
+        if view.get("baseRefName") != task["base_branch"]:
+            raise Stop(f"PR #{pr} targets {printable(str(view.get('baseRefName')))}, not {task['base_branch']}, the branch this "
+                       "Issue started from; nothing was dispatched for it")
+        name, prefix = view.get("headRefName"), f"issue/{result['umbrella'] or number}-"
+        if not isinstance(name, str) or not name.startswith(prefix):
+            raise Stop(f"PR #{pr} is from the branch {printable(str(name))}, which is not named {prefix}...; the Issue agent's "
+                       "PR is not one this run made for this Issue; nothing was dispatched for it")
+        if head_of(view) != head:
+            raise Stop(f"PR #{pr} is at HEAD {head_of(view)[:12]}, not at {head[:12]}, where the Issue agent reported it; "
+                       "nothing was dispatched for it")
+        local = self.checkout.local_branch(name)
+        if local != head:
+            raise Stop(f"the branch {printable(name)} is " + (f"at {local[:12]}" if local else "not") + f" in {self.checkout.path}"
+                       f", not at {head[:12]}: the PR was not made in this run's checkout; nothing was dispatched for it")
+        if not self.checkout.contains(task["base_sha"], head):
+            raise Stop(f"PR #{pr}'s HEAD {head[:12]} does not contain {task['base_sha'][:12]}, the commit the Issue started "
+                       "from; nothing was dispatched for it")
+
+    def wait_for_signal(self, pr):
+        """The Issue agent reported READY_FOR_REVIEW: it wrote the Ready signal (a comment, then a label) a moment ago, and GitHub
+        may not show it yet. Read the PR again, up to READ_ATTEMPTS times, `--poll-interval` apart, until it is not `unverified`
+        before `run_pr` judges it: `run_pr` stops on a Ready PR without a valid signal, and does so for good."""
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            _, phase, detail = self.read(pr)
+            if phase != "unverified" or attempt == READ_ATTEMPTS:
+                return
+            tell(f"PR #{pr}: GitHub does not show a valid Ready signal yet ({detail}); reading it again "
+                 f"({attempt}/{READ_ATTEMPTS})")
+            time.sleep(self.args.poll_interval)
 
 
 def seconds(value):
@@ -1957,16 +2855,36 @@ def seconds(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pr", metavar="PR", type=int, nargs="*")
+    parser.add_argument("--issue", metavar="N", type=int, action="append",
+                        help="an Issue to run with its skill (issue-to-pr) and whose PR to drive to merge, one after the other "
+                             "(repeat it; instead of PR numbers, not with them): the next Issue starts when the PR of this one "
+                             "is merged (or the Issue ended with no PR), from origin's tip")
     parser.add_argument("--repo", default="kjelly/pilot", help="GitHub repository (default: kjelly/pilot)")
     parser.add_argument("--draft-agent", default="claude")
     parser.add_argument("--ready-agent", default="codex")
     parser.add_argument("--draft-command", default="/pr-ready {pr}")
     parser.add_argument("--ready-command", default="$pr-review-merge {pr}")
+    parser.add_argument("--issue-agent", default="claude", help="the agent that runs an Issue (default: claude)")
+    parser.add_argument("--issue-command", default="/issue-to-pr {issue}",
+                        help="the prompt of an Issue's agent, which must contain {issue} (default: /issue-to-pr {issue})")
+    parser.add_argument("--issue-timeout", type=seconds, default=ISSUE_TIMEOUT,
+                        help=f"seconds waiting for an Issue agent's result (default: {ISSUE_TIMEOUT})")
     parser.add_argument("--phase-timeout", type=seconds, default=PHASE_TIMEOUT,
                         help=f"seconds waiting per phase (default: {PHASE_TIMEOUT})")
     parser.add_argument("--startup-timeout", type=seconds, default=60, help="seconds waiting for a newly started agent's prompt (default: 60)")
     parser.add_argument("--poll-interval", type=seconds, default=10, help="seconds between GitHub reads (default: 10)")
     parser.add_argument("--max-actions", type=int, default=20, help="maximum dispatches per PR (default: 20)")
+    parser.add_argument("--no-auto-draft", dest="auto_draft", action="store_false",
+                        help="do not run the Ready skill's guarded actor yourself to convert a Ready PR to Draft: neither one "
+                             "GitHub reports as conflicting with its base, nor one whose agent confirmed a Draft and could "
+                             "not execute it (the default does both; the actor runs with --draft-only, so it never merges or queues)")
+    parser.add_argument("--no-blocked-wait", dest="blocked_wait", action="store_false",
+                        help="stop at once when the Draft agent reports DRAFT-BLOCKED (the default waits while a check of "
+                             "the PR's HEAD is running, or was less than --blocked-quiet seconds ago, for the PR to become "
+                             "Ready with a valid signal: a check that timed out and was re-run, say)")
+    parser.add_argument("--blocked-quiet", type=seconds, default=BLOCKED_QUIET,
+                        help=f"seconds a PR whose Draft agent reported DRAFT-BLOCKED may show no sign of recovery (no check "
+                             f"of its HEAD running, still a Draft) before the run stops on that report (default: {BLOCKED_QUIET})")
     parser.add_argument("--checkout", metavar="DIR",
                         help="the checkout the agents start in: the ROOT of a git work tree that is clean, on origin's "
                              "default branch at or strictly behind origin's tip (the runner fast-forwards it), or on a "
@@ -1974,6 +2892,14 @@ def main():
                              f"origin's tip), whose origin is --repo (default: {CHECKOUT_DEFAULT})")
     parser.add_argument("--dry-run", action="store_true", help="show current PR states and whether the checkout would be "
                                                               "accepted, without starting agents or writing anything")
+    parser.add_argument("--reuse-idle-agents", action="store_true",
+                        help="use the idle agents an earlier run left instead of refusing to start because of them: a pane of "
+                             "the runner's own (the --clean proof) in a window <PR>-<phase> of a PR in the batch, started with "
+                             "exactly this run's agent for that phase and idle (by --clean's strict read, also right before "
+                             "the task is pasted, when its screen must also be the screen it was judged idle on), is given "
+                             "the next task; any other live pane in the checkout still refuses "
+                             "the run, and a pane that is not used stays open (--clean closes it); not with --issue (an Issue "
+                             "run starts its own agents), not with --clean, and no effect with --dry-run")
     parser.add_argument("--clean", action="store_true",
                         help="list what earlier runs left in the checkout: the agent panes that are provably this runner's "
                              "(dead, idle or busy), the task directories, and the panes that would stop the next run; it "
@@ -1990,15 +2916,30 @@ def main():
     if args.clean:
         if args.pr or args.dry_run:
             parser.error("--clean takes no PR numbers and no --dry-run: without --yes it only lists")
+        if args.issue:
+            parser.error("--clean takes no --issue: it lists what a run left, whichever Issues or PRs it was given")
+        if args.reuse_idle_agents:
+            parser.error("--reuse-idle-agents goes with a run, not with --clean: --clean closes what an earlier run left, "
+                         "--reuse-idle-agents uses it")
     else:
-        if not args.pr:
+        if args.issue and args.pr:
+            parser.error("PR numbers and --issue go in separate runs")
+        if args.issue and args.reuse_idle_agents:
+            parser.error("--reuse-idle-agents does not go with --issue: an Issue run starts its own agents and does not adopt the "
+                         "ones an earlier run left (reusing them in the Issue phase is not built)")
+        if not args.pr and not args.issue:
             parser.error("the following arguments are required: PR")
         if args.yes or args.include_busy or args.remove_task_dirs:
             parser.error("--yes, --include-busy and --remove-task-dirs go with --clean")
         if any(n <= 0 for n in args.pr) or len(set(args.pr)) != len(args.pr) or args.max_actions <= 0:
             parser.error("PR numbers must be positive and unique, and --max-actions must be positive")
-        if any(not template.strip() or not template.isprintable() for template in (args.draft_command, args.ready_command)):
+        if any(n <= 0 for n in args.issue or ()) or len(set(args.issue or ())) != len(args.issue or ()):
+            parser.error("--issue numbers must be positive and unique")
+        if any(not template.strip() or not template.isprintable()
+               for template in (args.draft_command, args.ready_command, args.issue_command)):
             parser.error("agent commands must be nonempty single lines")
+        if "{issue}" not in args.issue_command:
+            parser.error("--issue-command must contain {issue}, where the Issue number goes")
     os.environ.setdefault("GH_PROMPT_DISABLED", "1")
     batch = None
     try:

@@ -614,11 +614,14 @@ class RealTree(unittest.TestCase):
 
     def test_a_change_to_the_shared_bounded_runner_selects_the_suites_that_import_it(self):
         result = self.select(("M", ".agents/skills/_shared/scripts/bounded_run.py"))
-        self.assertEqual(["_shared", "issue-to-pr", "pr-ready", "pr-review-merge"], result["selection"])
-        for suite in ("issue-batch-planner", "issue-filing"):
+        # issue-batch-planner loads issue_gate.py by path, and issue_gate.py (and repo_evidence.py) import bounded_run since #428
+        self.assertEqual(["_shared", "issue-batch-planner", "issue-to-pr", "pr-ready", "pr-review-merge"], result["selection"])
+        for suite in ("issue-filing",):
             self.assertNotEqual("all", result["selection"])         # a substring test on the string "all" proves nothing
             self.assertNotIn(suite, result["selection"])
         self.assertTrue(any("bounded_run.py" in why for why in result["reasons"]["pr-ready"]), result["reasons"]["pr-ready"])
+        self.assertTrue(any("bounded_run.py" in why for why in result["reasons"]["issue-batch-planner"]),
+                        result["reasons"]["issue-batch-planner"])
 
     def test_a_change_to_the_root_readme_selects_the_suite_that_reads_it(self):
         self.assertEqual(["_shared"], self.select(("M", "README.md"))["selection"])
@@ -886,6 +889,57 @@ class MakefileTests(unittest.TestCase):
                        "for skill in .agents/skills/*/; do", "printf '── %s\\n' \"$$skill\""):
             self.assertIn(needle, "\n".join(block), needle)
         self.assertNotIn("$(SKILL_SUITES)", text)                               # the value is read by the shell, not by make
+
+    # What `make help` reads from the Makefile: `grep -E '^[a-zA-Z_-]+:.*?## .*$'`, then awk with FS=":.*?## ".
+    HELP_LINE = re.compile(r"^([a-zA-Z_-]+):.*## (.*)$")
+
+    def help_lines(self, text):
+        """{target: description} for every line `make help` lists (a help text holds no `## `, so the first and last one agree)."""
+        found = {}
+        for line in text.split("\n"):
+            m = self.HELP_LINE.match(line)
+            if m:
+                found[m.group(1)] = m.group(2)
+        return found
+
+    def test_the_help_text_does_not_say_that_ci_runs_the_suites_because_ci_skips_them_for_a_docs_change(self):
+        # kjelly/pilot#507: the `skills` job runs `make skill-test` only when the profile is not `docs` (ci.yml), so
+        # "CI runs this" in the help was false for a docs-only change; the one place that says which changes
+        # (.agents/skills/_shared/local-validation.md) is named instead of a second copy of the claim.
+        helps = self.help_lines(MAKEFILE.read_text())
+        self.assertIn("skill-test", helps)
+        text = helps["skill-test"]
+        self.assertIsNone(re.search(r"CI runs", text, re.IGNORECASE), text)
+        self.assertIn("SKILL_SUITES", text)                                      # the variable stays documented
+        named = re.findall(r"\.agents/skills/_shared/[A-Za-z0-9_.-]+\.md", text)
+        self.assertEqual([".agents/skills/_shared/local-validation.md"], named, text)
+        for path in named:                                                       # a path the help names has to exist
+            self.assertTrue((REPO / path).is_file(), path)
+        # control: the claim the help made before is what the check above rejects, and the pointer that replaced it passes
+        before = 'Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI runs this)'
+        self.assertIsNotNone(re.search(r"CI runs", before, re.IGNORECASE))
+        self.assertIsNone(re.search(r"CI runs", "(.agents/skills/*/tests; CI coverage: .agents/skills/_shared/local-validation.md)",
+                                    re.IGNORECASE))
+
+    def test_make_help_lists_skill_test_once_with_the_text_the_makefile_gives_it_and_loses_no_other_target(self):
+        # The real entry (AGENTS.md section 5.15): `make help` itself, from the repository root, not the Makefile text.
+        environ = {k: v for k, v in os.environ.items() if k not in ("SKILL_SUITES", "MAKEFLAGS", "MFLAGS")}
+        done = subprocess.run(["make", "--no-print-directory", "-f", "Makefile", "help"], cwd=str(REPO), env=environ,
+                              capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual(0, done.returncode, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertEqual("Available targets:", lines[0])
+        listed = {}
+        for line in lines[1:]:
+            m = re.match(r"^  (\S+) +(.*)$", line)
+            self.assertIsNotNone(m, line)
+            self.assertNotIn(m.group(1), listed, f"{m.group(1)} is listed twice")
+            listed[m.group(1)] = m.group(2)
+        self.assertEqual([m for m in listed if m == "skill-test"], ["skill-test"])
+        expected = self.help_lines(MAKEFILE.read_text())
+        self.assertEqual(expected["skill-test"], listed["skill-test"])
+        self.assertIn("skill-repo-lint", listed)
+        self.assertEqual(expected, listed, "`make help` lists exactly the targets whose Makefile line has a ## text")
 
 
 def observed(path, kind="file", site=None, phase="test", test="t.T.test_x"):
@@ -1282,7 +1336,8 @@ class SuiteReadsModuleTests(Tree):
         # A change that no suite reads through the recorder keeps its precision: skill_suites is run in a child, never
         # imported by a suite other than `_shared`, so the tree walks of its derivation do not become sources of the others
         self.assertEqual(["_shared", "pr-ready"], ss.select([("M", ".agents/skills/pr-ready/SKILL.md")], deps)["selection"])
-        self.assertEqual(["_shared", "issue-to-pr", "pr-ready", "pr-review-merge"],
+        # (issue-batch-planner is in this list since #428: it loads issue_gate.py by path, which imports bounded_run)
+        self.assertEqual(["_shared", "issue-batch-planner", "issue-to-pr", "pr-ready", "pr-review-merge"],
                          ss.select([("M", f"{shared}/scripts/bounded_run.py")], deps)["selection"])
         # the two edges every suite gets from the recorder are those two files and nothing else (no glob, no unbounded read)
         for suite in sorted(deps):

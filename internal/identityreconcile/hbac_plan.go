@@ -50,6 +50,10 @@ const (
 	hbacFieldName             = "name"
 	hbacDetailAfterPlaybook   = "declared in the roster, but FreeIPA does not have it after the playbook phase"
 	hbacDetailNotDeclaredHere = "neither in FreeIPA nor declared in the roster"
+	// hbacDetailNotInRoster is for a user or a group: the plan checks those against the roster's own
+	// declarations (present or marked absent) and not against FreeIPA, because the users and groups
+	// phase of the same run creates the declared ones first.
+	hbacDetailNotInRoster = "not declared in the roster (a user or group a rule names is checked against the roster's declarations, not against FreeIPA)"
 )
 
 // HBACKinds is every HBAC operation kind, in plan order.
@@ -319,13 +323,13 @@ func (b *hbacBuilder) rule(r DesiredHBACRule, key string) {
 		// rule loses it with it (K8), and adding it again fails on the server, as it
 		// does for the playbook (spec Q1, P2 E49).
 		if u != hbacAdminUser && !b.declUsr[u] && !b.absentUsr[u] {
-			b.block(BlockedHBACReference, r.Name, fmt.Sprintf("user %s is %s", u, hbacDetailNotDeclaredHere))
+			b.block(BlockedHBACReference, r.Name, fmt.Sprintf("user %s is %s", u, hbacDetailNotInRoster))
 			problems++
 		}
 	}
 	for _, g := range r.Groups {
 		if !b.declGrp[g] && !b.absentGrp[g] {
-			b.block(BlockedHBACReference, r.Name, fmt.Sprintf("group %s is %s", g, hbacDetailNotDeclaredHere))
+			b.block(BlockedHBACReference, r.Name, fmt.Sprintf("group %s is %s", g, hbacDetailNotInRoster))
 			problems++
 		}
 	}

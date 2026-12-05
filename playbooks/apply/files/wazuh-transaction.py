@@ -8,7 +8,11 @@ path. The invariant for every agent with an observed manager M: installed agent 
 and after apply. A fresh install is exactly the requested release, or M; a compatible
 installed agent is kept as-is. A release change of an agent or of an existing central stack
 is a typed refusal before the first mutation unless the operator authorized a controlled
-upgrade (wazuh_upgrade, 4.14.1 -> 4.14.9 only), which runs as a durable transaction below.
+upgrade (wazuh_upgrade). A central stack may only move along CENTRAL_TRANSITIONS; an agent upgrade
+is only ever to 4.14.9. An authorized upgrade runs as a durable transaction below. A caller that confirmed
+a specific source release with its operator (the hotfix) passes it as upgrade_only_from and the coordinator
+re-checks it under the writer lock: the release found there decides between "upgrade", "already at the
+target, change nothing" and a typed refusal, so a release that moved in between is never acted on.
 
 Central transactions hold flock for their complete lifetime. Agent transactions
 span Ansible package tasks: a durable owner/phase journal reserves the resource,
@@ -36,10 +40,12 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -61,6 +67,12 @@ AGENT_RECOVERY = {
     'restored': 'verify-old', 'committed': 'verify-target', 'recovered': 'verify-old',
     'recovered-before-install': 'resume-old',
 }
+# The only central release changes an explicit upgrade (wazuh_upgrade) may perform, as (source, target).
+# It is the single source: the transition rule, the Compose directory an upgraded stack may keep and the image
+# selectors that are rewritten are all derived from it. The hotfix's target constant, the typed refusal text
+# in Central.execute and the spec/runbook/example tables are kept equal to it by tests (Issue #488). Agents
+# are a separate rule (agent_plan) and are not listed here.
+CENTRAL_TRANSITIONS = (('4.14.1', '4.14.9'), ('4.14.1', '4.14.11'))
 
 
 class Refused(RuntimeError):
@@ -94,6 +106,11 @@ def desired(common='', legacy=''):
     result = common or legacy or '4.14.1'
     version(result)
     return result
+
+
+def central_sources(target):
+    """Every release from which an explicit central upgrade to target is listed."""
+    return tuple(source for source, destination in CENTRAL_TRANSITIONS if destination == target)
 
 
 def agent_plan(installed, manager, requested='', upgrade=False):
@@ -1910,16 +1927,257 @@ class Transaction:
 
 
 
-# These descriptors are software qualifications, not operator-supplied passes.
-# V4 demonstrated only this native classic LinkedList mechanism. Systemd and
-# integrated producer/recovery evidence is separately required for a candidate.
-READER_ENGINES = {
-    'd6ae52a9a0b5451ba10f3e936e81a10ddae8c0acc0f9618c54544dad2af9e3c8':
-        {
-            'version': '8.2312.0', 'package': '8.2312.0-3ubuntu9.2',
-            'imfile_sha256': '8117d858deb8bbaef7c967e3af128fab5cd08ad930ffa943824c737a723f3c1b',
-            'engine': 'classic-linked-list', 'transport': 'tcp'},
-}
+class PackageIntegrity:
+    """Package-database evidence that governed files are what their Ubuntu package shipped.
+
+    The evidence is collected once (collect) and judged by pure code (judge), so the
+    same decision runs over native captures. What each fact does and does not prove
+    was measured on Ubuntu 24.04 (dpkg 1.22.6) and is the reason for the shape below:
+
+    * ``dpkg --verify`` always exits 0; the printed lines are the only signal. It
+      compares md5 sums (and file type), so it reports a changed, missing or
+      symlink-replaced file but NOT a mode-only change, an owner-only change, an
+      extra hard link, or a file edited together with its md5sums list. Owner, mode
+      and link count are therefore read from the file itself (node), and the file is
+      hashed against its package checksum here as well, so a package whose checksum
+      list is absent cannot pass by being silently skipped.
+    * It honours a diversion silently: a third-party package diverting a governed
+      path leaves the verification output empty while the file at the path is not
+      the package's. ``dpkg-divert --truename`` and the ``diversion by`` lines of
+      ``dpkg-query -S`` expose it.
+    * usrmerge: dpkg may list /usr/sbin/apparmor_parser as /sbin/apparmor_parser
+      (verify output and ``dpkg-query -S`` use that spelling), so both are tried.
+    The behavior probe is the backstop for what a package database cannot prove.
+    """
+    STATUS = ('ii ', 'hi ')  # installed, or installed and held (the hold the runbook asks for)
+    ARCH = 'amd64'
+    ROOT_UID = 0
+    INFO = Path('/var/lib/dpkg/info')
+    LINE = re.compile(r'(missing|[?.A-Za-z0-9]{9}) +(?:c )?(/.+)')
+
+    def __init__(self, runner):
+        self.r = runner
+
+    @staticmethod
+    def merged(path):
+        """The /usr spelling of a usrmerge path."""
+        return '/usr' + path if path.startswith(('/bin/', '/sbin/', '/lib/', '/lib64/')) else path
+
+    @staticmethod
+    def spellings(path):
+        return [path, path[4:]] if path.startswith(('/usr/bin/', '/usr/sbin/', '/usr/lib/', '/usr/lib64/')) else [path]
+
+    def packages(self, names):
+        result = {}
+        for name in sorted(names):
+            text = self.r.run(['dpkg-query', '-W', '-f=${Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\t'
+                               '${db:Status-Status}\t${Multi-Arch}\n', name], allowed=(0, 1), timeout=15,
+                              operation='reader native package state').stdout
+            for line in text.splitlines():
+                fields = line.split('\t')
+                if len(fields) == 6 and fields[0] == name:
+                    result[name] = {'version': fields[1], 'arch': fields[2], 'status': fields[3]}
+        return result
+
+    @staticmethod
+    def node(path):
+        try:
+            info = Path(canonical(path)).lstat()
+        except OSError:
+            return None
+        return {'regular': stat.S_ISREG(info.st_mode), 'uid': info.st_uid,
+                'mode': stat.S_IMODE(info.st_mode), 'nlink': info.st_nlink}
+
+    def checksums(self, governed):
+        """The package checksum of every governed path: md5sums lines, else the Conffiles field."""
+        table = {}
+        for package in sorted(set(governed.values())):
+            listed = {}
+            for name in (package, package + ':' + self.ARCH):
+                try:
+                    text = (self.INFO / (name + '.md5sums')).read_text()
+                except OSError:
+                    continue
+                for line in text.splitlines():
+                    checksum, _, name = line.partition('  ')
+                    if re.fullmatch('[0-9a-f]{32}', checksum) and name:
+                        listed['/' + name] = checksum
+            if any(path.startswith('/etc/') and owner == package for path, owner in governed.items()):
+                text = self.r.run(['dpkg-query', '-W', '-f=${Conffiles}\n', package], allowed=(0, 1), timeout=15,
+                                  operation='reader package conffiles').stdout
+                for line in text.splitlines():
+                    fields = line.split()
+                    # ` <path> <md5>` is a conffile the installed version ships. A third token is a dpkg flag:
+                    # ` obsolete` keeps the md5 an EARLIER version shipped for a file the package no longer owns
+                    # (dpkg --verify stays silent for a file put back to that content), and
+                    # ` newconffile remove-on-upgrade` has no md5 at all. Neither says what the installed package shipped.
+                    if len(fields) == 2 and re.fullmatch('[0-9a-f]{32}', fields[1]):
+                        listed.setdefault(fields[0], fields[1])
+            for path, owner in governed.items():
+                if owner == package:
+                    table[path] = next((listed[name] for name in self.spellings(path) + [self.merged(path)] if name in listed), None)
+        return table
+
+    def md5(self, path):
+        try:
+            with open(canonical(path), 'rb') as stream:
+                return hashlib.md5(stream.read(), usedforsecurity=False).hexdigest()
+        except OSError:
+            return None
+
+    def collect(self, governed):
+        """The dpkg facts for ``governed`` (path -> owning package), one command per question."""
+        facts = {'packages': self.packages(set(governed.values())), 'owners': {}, 'truename': {}, 'nodes': {}, 'md5': {}}
+        expected = self.checksums(governed)
+        for path in governed:
+            facts['md5'][path] = {'actual': self.md5(path), 'expected': expected[path]}
+            facts['owners'][path] = [
+                result.stdout for result in (
+                    self.r.run(['dpkg-query', '-S', name], allowed=(0, 1), timeout=15, operation='reader file ownership')
+                    for name in self.spellings(path)) if result.returncode == 0]
+            facts['truename'][path] = self.r.run(['dpkg-divert', '--truename', path], timeout=15,
+                                                 operation='reader file diversion').stdout.strip()
+            facts['nodes'][path] = self.node(path)
+        facts['verify'] = self.r.run(['dpkg', '--verify', *sorted(set(governed.values()))], timeout=300,
+                                     operation='reader package verification').stdout.splitlines()
+        return facts
+
+    @classmethod
+    def installed(cls, facts, packages):
+        for name in sorted(packages):
+            state = facts['packages'].get(name)
+            if not state or state['status'] not in cls.STATUS:
+                raise Refused('reader governed package is not cleanly installed')
+            if state['arch'] != cls.ARCH:
+                raise Refused('reader governed package architecture is not qualified')
+
+    @classmethod
+    def files(cls, facts, governed):
+        for path, package in governed.items():
+            owners = facts['owners'].get(path) or []
+            if not owners:
+                raise Refused('reader governed file is not owned by an installed package')
+            for text in owners:
+                lines = text.splitlines()
+                if any(line.startswith('diversion by ') for line in lines):
+                    raise Refused('reader governed file is diverted by another package')
+                names = {name.strip() for line in lines for name in line.split(': ', 1)[0].split(',')}
+                if names != {package}:
+                    raise Refused('reader governed file is owned by an unexpected package')
+            if facts['truename'].get(path) != path:
+                raise Refused('reader governed file is diverted by another package')
+            node = facts['nodes'].get(path)
+            if (not node or not node['regular'] or node['uid'] != cls.ROOT_UID
+                    or node['mode'] & 0o022 or node['nlink'] != 1):
+                raise Refused('reader governed file is missing or has an unsafe type, owner or link count')
+            checksum = facts['md5'].get(path) or {}
+            if not checksum.get('expected'):
+                raise Refused('reader governed file has no package checksum')
+            if checksum.get('actual') != checksum['expected']:
+                raise Refused('reader governed file does not match its package checksum')
+        merged = {cls.merged(path) for path in governed}
+        for line in facts['verify']:
+            match = cls.LINE.fullmatch(line)
+            if not match:
+                raise Refused('reader package verification output is not understood')
+            if cls.merged(match[2]) in merged:
+                raise Refused('reader package verification reports a governed file as changed')
+
+    @classmethod
+    def judge(cls, facts, governed):
+        cls.installed(facts, set(governed.values()))
+        cls.files(facts, governed)
+
+    def check(self, governed):
+        self.judge(self.collect(governed), governed)
+
+
+class RsyslogBuild:
+    """Which native rsyslog builds may govern retained Wazuh reader data, by behavior and integrity.
+
+    A build is qualified by its series and package integrity, not by an exact build hash: the
+    series 8.2312.0 with an Ubuntu 3ubuntuN revision (security updates keep the file formats), amd64,
+    classic-linked-list queue files, tcp transport, whose governed files are the package's own
+    (PackageIntegrity), and which passes the admission-time behavior probe (RsyslogProbe). Anything
+    else is refused before any effect: a new series (the queue and cursor formats changed in 8.2610)
+    is qualified by capturing the same probe against it, never by widening this pattern.
+    """
+    PACKAGE, SERIES = 'rsyslog', '8.2312.0'
+    REVISION = re.compile(r'8\.2312\.0-3ubuntu[0-9]+(?:\.[0-9]+)*')
+    EXE = '/usr/sbin/rsyslogd'
+    DIRECTORY = '/usr/lib/x86_64-linux-gnu/rsyslog/'
+    IMFILE = DIRECTORY + 'imfile.so'
+    # The modules omfwd (tcp) and imfile load, from the captured probe maps; the integrity-checked set.
+    MODULES = tuple(map(DIRECTORY.__add__, ('imfile.so', 'lmnet.so', 'lmnetstrms.so', 'lmtcpclt.so', 'lmnsd_ptcp.so')))
+    ENGINE, TRANSPORT = 'classic-linked-list', 'tcp'
+    GOVERNED = dict.fromkeys((EXE, *MODULES), PACKAGE)
+
+    def __init__(self, runner):
+        self.r = runner
+
+    def banner(self):
+        """The first line of ``rsyslogd -v``: this EXECUTES the governed binary, so it is asked last (static)."""
+        lines = self.r.run([canonical(self.EXE), '-v'], timeout=15, operation='reader software build').stdout.splitlines()
+        return lines[0] if lines else ''
+
+    @classmethod
+    def judge_package(cls, integrity):
+        """What the package database and the files say, judged before anything of the build is executed."""
+        PackageIntegrity.installed(integrity, {cls.PACKAGE})
+        if not cls.REVISION.fullmatch(integrity['packages'][cls.PACKAGE]['version']):
+            raise Refused('reader rsyslog series or Ubuntu revision has not been qualified')
+        PackageIntegrity.files(integrity, cls.GOVERNED)
+
+    @classmethod
+    def judge_banner(cls, banner):
+        if not re.fullmatch(re.escape('rsyslogd') + r'\s+' + re.escape(cls.SERIES) + r'\s.*', banner):
+            raise Refused('reader native software identity differs from qualification')
+
+    @classmethod
+    def judge(cls, facts):
+        cls.judge_package(facts['integrity'])
+        cls.judge_banner(facts['banner'])
+
+    def static(self):
+        """Verify, then execute: the binary is run for its banner only after the package evidence passed.
+
+        ``rsyslogd -v`` runs the file at /usr/sbin/rsyslogd as root, so an unqualified file (an edited,
+        diverted, replaced or foreign build) must be refused from the package database and the file's own
+        metadata and checksum first; nothing the static check does executes a build it has not already accepted.
+        """
+        integrity = PackageIntegrity(self.r).collect(self.GOVERNED)
+        self.judge_package(integrity)
+        self.judge_banner(self.banner())
+
+    def identity(self):
+        """What a later boundary compares: the observed build, cheap and free of dpkg verification."""
+        state = PackageIntegrity(self.r).packages({self.PACKAGE}).get(self.PACKAGE)
+        if not state:
+            raise Refused('reader governed package is not cleanly installed')
+        try:
+            hashes = {path: digest(canonical(path)) for path in (self.EXE, *self.MODULES)}
+        except OSError as exc:
+            raise Refused('reader governed file is missing or has an unsafe type, owner or link count') from exc
+        return {'schema': 2, 'series': self.SERIES, 'package': state['version'], 'engine': self.ENGINE,
+                'transport': self.TRANSPORT, 'sha256': hashes[self.EXE], 'imfile_sha256': hashes[self.IMFILE],
+                'modules': {Path(path).name: value for path, value in hashes.items()
+                            if path not in (self.EXE, self.IMFILE)}}
+
+    @staticmethod
+    def same(recorded, observed):
+        """The build recorded at admission is still the build on disk.
+
+        A journal written before series qualification carries the version 1 identity (exact package,
+        imfile and engine digests): it is compared on exactly those fields, so a transaction admitted
+        by the earlier code is still protected against a build change and never loosened.
+        """
+        if recorded.get('schema') == 2:
+            return recorded == observed
+        return recorded == {'version': observed['series'], 'package': observed['package'],
+                            'imfile_sha256': observed['imfile_sha256'], 'engine': observed['engine'],
+                            'transport': observed['transport'], 'sha256': observed['sha256']}
+
+
 READER_PHASES = {
     'admitted', 'producer-stop-intent', 'producers-stopped', 'drained',
     'reader-stop-intent', 'reader-stopped', 'queue-sealed', 'cursor-prepare-intent',
@@ -1930,11 +2188,13 @@ READER_PHASES = {
 
 
 def imfile_id(data):
-    """Exact Ubuntu8.2312 imfile SipHash2-4, key00..0f, output LE bytes.
+    """The 8.2312 imfile file identifier: SipHash2-4, key 00..0f, output as little-endian bytes.
 
-    Authenticated orig77403200... member plugins/imfile/siphash.c SHA5a26dbc0...
-    and imfile.c SHA7cf15f39... get_file_id_hash/getFileID1315-1348. A short
-    read has NO suffix; this identifier disambiguates, it does not authenticate.
+    Ported from plugins/imfile/siphash.c and imfile.c get_file_id_hash/getFileID of the Ubuntu 8.2312
+    orig tarball (authenticated members siphash.c SHA5a26dbc0..., imfile.c SHA7cf15f39...). It is the
+    series' state file format, not a property of one build; the admission behavior probe (RsyslogProbe)
+    compares it with the state file name the real rsyslogd writes, so a series that changes it is
+    refused. A short read has NO suffix; this identifier disambiguates, it does not authenticate.
     """
     if len(data) < 512:
         return ''
@@ -2172,6 +2432,12 @@ class NativeCursor:
             raise Refused('unsupported native cursor schema/types')
         return value
 
+    @staticmethod
+    def at_eof(value, size):
+        """The one definition of a complete end position of a source of ``size`` bytes."""
+        return (value['curr_offs'] == size and value['strt_offs'] == size and value['prev_was_nl'] == 0
+                and not value.get('prev_line_segment') and not value.get('prev_msg_segment'))
+
     @classmethod
     def read(cls, data, source, required, eof=False, frozen=None):
         with data.directory() as directory:
@@ -2210,8 +2476,7 @@ class NativeCursor:
                 size = group['identity'][6]
                 if not 0 <= value['strt_offs'] <= value['curr_offs'] <= size:
                     raise Refused('native cursor logical range differs from source')
-                if (eof or key not in required) and (not group['complete'] or value['curr_offs'] != size or value['strt_offs'] != size
-                            or value['prev_was_nl'] != 0 or value.get('prev_line_segment') or value.get('prev_msg_segment')):
+                if (eof or key not in required) and (not group['complete'] or not cls.at_eof(value, size)):
                     raise Refused('native logical input has not reached a complete EOF')
                 if frozen is not None and frozen.get(identifier) != group:
                     raise Refused('frozen source changed before native cursor witness')
@@ -2372,22 +2637,764 @@ class ReaderData:
 
 
 class ReaderInputProfile:
-    @staticmethod
-    def qualify(observed, source, spool, owner):
+    # The fixed attributes of the production imfile input (wazuh-alert-forward.yml). The input qualifier
+    # below and the admission behavior probe (RsyslogProbe) both read these, so the probe exercises the
+    # configuration the reader really runs; ProbeConfigMatchesProductionTests (wazuh_rsyslog_qualification_test.py)
+    # parses the rendered task template and fails if either side drifts.
+    INPUT = (('Tag', 'pilot-wazuh-alert:'), ('Facility', 'local5'), ('Severity', 'info'),
+             ('PersistStateInterval', '1'), ('freshStartTail', 'off'), ('reopenOnTruncate', 'on'),
+             ('addMetadata', 'off'), ('ruleset', 'pilotWazuhForward'))
+
+    @classmethod
+    def input_attrs(cls, filename):
+        return {'type': 'imfile', 'file': str(filename), **{name.lower(): value for name, value in cls.INPUT}}
+
+    @classmethod
+    def qualify(cls, observed, source, spool, owner):
         inputs, modules = [], []
         for entry in observed['resources']:
             attrs = entry['attrs']
             if entry['file'] == owner and entry['kind'] == 'input' and attrs.get('type', '').lower() == 'imfile': inputs.append(entry)
             if entry['file'] == owner and entry['kind'] == 'module' and Path(attrs.get('load', '')).name in ('imfile', 'imfile.so'): modules.append(entry)
-        expected = {'type':'imfile', 'file':str(Path(source) / 'alerts/alerts.json'),
-                    'tag':'pilot-wazuh-alert:', 'facility':'local5', 'severity':'info',
-                    'persiststateinterval':'1', 'freshstarttail':'off', 'reopenontruncate':'on',
-                    'addmetadata':'off', 'ruleset':'pilotWazuhForward'}
+        expected = cls.input_attrs(Path(source) / 'alerts/alerts.json')
         module = {'load':'imfile', 'statefile.directory':str(Path(spool) / 'state')}
         if (len(inputs) != 1 or len(modules) != 1 or inputs[0]['file'] != owner
                 or modules[0]['file'] != owner or inputs[0]['attrs'] != expected or modules[0]['attrs'] != module):
             raise Refused('unqualified complete native imfile input/module semantics')
         return {'schema':1, 'input':expected, 'module':module}
+
+
+class RsyslogProbe:
+    """Admission-time behavior probe: does THIS rsyslog replay a saved queue after a restart?
+
+    A private rsyslogd (a transient systemd unit, its own configuration and spool directory under
+    /var/spool/rsyslog) loads only the production imfile input and a tcp omfwd action with the
+    production queue attributes (ACTION, ReaderInputProfile.INPUT), reads six nonce lines to the end
+    of a private file while the receiver port is closed, is stopped with SIGTERM, and is started
+    again with a listener up. The build is accepted only when the evidence of that run (judge) shows
+    what the coordinator relies on: the cursor file in the format NativeCursor reads, the classic
+    LinkedList queue file family saved at stop, every nonce delivered exactly once after the restart,
+    an unchanged cursor, an empty queue afterwards, only package-checked modules loaded, and the
+    stock AppArmor profile enforced. The production reader is never touched: it keeps its own
+    process, spool and port.
+
+    Privilege boundary (the class this probe must not reopen): the coordinator runs as root, but
+    /var/spool/rsyslog belongs to the account the private rsyslogd drops privileges to (syslog), and so
+    does the probe's directory from the moment it is handed over. That account can rename, replace or
+    delete any name in a directory it owns (a symlink, a FIFO, a directory of its own), at any time.
+    The probe therefore keeps to one invariant: root writes only to objects it created itself, verified
+    and held by descriptor; it hands the spool directory over as its very last write and afterwards
+    only reads, never following a link or waiting on a FIFO, within a bound; and the root rsyslogd
+    (-N1 and both starts, before it drops privileges) reads its configuration only from a directory
+    that root controls (CONFIG_ROOT/<probe name>/probe.conf, the root and every ancestor checked at
+    run time), never from a name the syslog account can replace. Every path below is resolved from
+    the two pinned roots, no root operation resolves a name in a directory that account owns, and
+    removal (sweep and teardown) unlinks below a descriptor and never follows. Known limit: a
+    compromised syslog account can still forge what the daemon reports, so the verdict is not
+    evidence against that account; it cannot, through the probe, gain any effect outside the probe's
+    own objects.
+
+    Crash safety (AGENTS.md section 5.14): the unit carries RuntimeMaxSec, so an interrupted
+    coordinator leaves no running rsyslogd, and the next probe (sweep, under the coordinator lock)
+    removes any leftover directory (in both roots) or unit. The probe is deterministic on the three
+    qualified 8.2312 builds and refuses the 8.2610 build on its cursor schema and queue files
+    (captured in internal/spec/testdata/native-captures); it adds about ten seconds to a real
+    admission.
+    """
+    ROOT = Path('/var/spool/rsyslog')
+    # The directory root controls: the private configuration of each probe lives in CONFIG_ROOT/<name>/. The
+    # production reader's own files are there too (31-pilot-wazuh.conf), the stock AppArmor profile lets
+    # rsyslogd read it, and no $IncludeConfig glob of the stock rsyslog.conf matches a directory without a
+    # .conf suffix. CONFIG_ANCHOR is where the ownership walk starts: the root directory.
+    CONFIG_ROOT = Path('/etc/rsyslog.d')
+    CONFIG_ANCHOR = Path('/')
+    PREFIX = 'pilot-wazuh-probe-'
+    PROC = Path('/proc')
+    # Every descriptor the probe opens below another one: never a link, never waiting on a FIFO.
+    DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    # What may be listed or removed below a directory the syslog account owns: a probe tree is a handful of
+    # entries three levels deep; anything beyond this bound is residue, not work for the coordinator.
+    ENTRIES, DEPTH, BUDGET = 256, 4, 1024
+    LINES, WIDTH = 6, 560
+    # What the probe's private receiver accepts. Its port is random but any local user can find it, and the syslog
+    # account is a legitimate client of it, so the receiver is bounded: the traffic of a correct daemon is LINES lines
+    # of WIDTH bytes, each wrapped by the action template in an RFC 5424 header (FRAME bytes are allowed per line, the
+    # header fields are bounded) on one connection. COPIES times that much, over at most CONNECTIONS connections, is
+    # the headroom for a daemon that replays more than once (still counted, and refused by judge as such); more of
+    # either ends the probe. The buffer, the decoding and the number of threads are bounded by these three.
+    FRAME, COPIES, CONNECTIONS = 512, 16, 4
+    RECEIVED_LIMIT = COPIES * LINES * (WIDTH + FRAME)
+    PROPERTIES = ('Type=simple', 'RuntimeMaxSec=300', 'KillMode=control-group', 'SendSIGKILL=yes',
+                  'TimeoutStopSec=30', 'LogRateLimitIntervalSec=5', 'LogRateLimitBurst=40')
+    # The omfwd action of wazuh-alert-forward.yml for the tcp transport and the auto queue engine, in
+    # its order. None is the private spool directory (production: /var/spool/rsyslog/pilot-wazuh).
+    ACTION = (('template', 'RSYSLOG_SyslogProtocol23Format'), ('protocol', 'tcp'), ('ResendLastMSGOnReconnect', 'on'),
+              ('action.resumeRetryCount', '-1'), ('action.resumeInterval', '1'), ('action.resumeIntervalMax', '10'),
+              ('queue.type', 'LinkedList'), ('queue.filename', 'wazuh_alerts'), ('queue.spoolDirectory', None),
+              ('queue.size', '10000'), ('queue.highWatermark', '8000'), ('queue.lowWatermark', '2000'),
+              ('queue.maxDiskSpace', '256m'), ('queue.maxFileSize', '1m'), ('queue.saveOnShutdown', 'on'),
+              ('queue.discardSeverity', '8'))
+    REQUIRED = frozenset(RsyslogBuild.DIRECTORY + name for name in ('imfile.so', 'lmnet.so', 'lmnetstrms.so', 'lmtcpclt.so'))
+    QUEUE = re.compile(r'wazuh_alerts\.(?:qi|[0-9]+)')
+    QUEUE_HEAD = '<OPB:1:qqueue:1:'
+    POLL, SETTLE, DUPLICATES, CURSOR_DEADLINE, DELIVERY_DEADLINE, START_DEADLINE = 0.1, 1.0, 4.0, 40, 60, 10
+
+    def __init__(self, runner):
+        self.r = runner
+
+    # --- pure judgement over the observations -----------------------------------------------
+    @classmethod
+    def judge(cls, obs):
+        if not isinstance(obs, dict) or obs.get('schema') != 1 or type(obs.get('config_rc')) is not int:
+            raise Refused('reader behavior probe observations are malformed')
+        if obs['config_rc'] != 0:
+            raise Refused('reader behavior probe configuration was rejected by rsyslogd')
+        if (len(obs.get('starts', ())) != 2 or not isinstance(obs.get('cursor'), dict)
+                or not isinstance(obs.get('queue'), dict) or not isinstance(obs.get('received'), dict)
+                or not isinstance(obs.get('residue'), dict)
+                or not {'directory', 'config', 'units'} <= set(obs['residue'])):
+            raise Refused('reader behavior probe observations are malformed')
+        if any(start['exe'] != RsyslogBuild.EXE or start['mac'] != 'rsyslogd (enforce)' for start in obs['starts']):
+            raise Refused('reader behavior probe ran an unexpected executable or AppArmor profile')
+        mapped = {path for start in obs['starts'] for path in start['modules']}
+        if not mapped <= set(RsyslogBuild.MODULES) or not cls.REQUIRED <= set(obs['starts'][1]['modules']):
+            raise Refused('reader behavior probe loaded modules other than the package checked set')
+        cursor = obs['cursor']
+        if not cursor['reached']:
+            raise Refused('reader behavior probe input never reached a complete end position')
+        if cursor['error'] or cursor['value'] is None or not cursor['eof']:
+            raise Refused('reader behavior probe cursor is not the qualified native format')
+        if cursor['names'] != [cursor['expected']]:
+            raise Refused('reader behavior probe cursor name is not the qualified native identifier')
+        queue = obs['queue']['stopped']
+        if (len(queue) < 2 or any(not cls.QUEUE.fullmatch(name) or entry['kind'] != 'file' for name, entry in queue.items())
+                or queue.get('wazuh_alerts.qi', {}).get('head') != cls.QUEUE_HEAD):
+            raise Refused('reader behavior probe queue is not the qualified classic file family')
+        if cursor['digests']['stopped'] != cursor['digests']['drained']:
+            raise Refused('reader behavior probe changed its cursor across a restart')
+        received = obs['received']
+        if (sorted(received) != sorted(obs['nonces']) or any(count != 1 for count in received.values())
+                or obs['received_lines'] != len(obs['nonces'])):
+            raise Refused('reader behavior probe did not replay each queued message exactly once')
+        if obs['queue']['drained']:
+            raise Refused('reader behavior probe left queue files after the replay')
+        if obs['residue']['directory'] or obs['residue']['config'] or obs['residue']['units']:
+            raise Refused('reader behavior probe residue could not be removed')
+
+    def run(self):
+        self.judge(self.observe())
+
+    # --- private configuration --------------------------------------------------------------
+    @classmethod
+    def config(cls, directory, port):
+        directory = Path(directory)
+        action = [('name', 'wazuh_alerts'), ('type', 'omfwd'), ('target', '127.0.0.1'), ('port', str(port)),
+                  *((name, str(directory) if value is None else value) for name, value in cls.ACTION)]
+        entry = [('type', 'imfile'), ('File', str(directory / 'src/alerts/alerts.json')), *ReaderInputProfile.INPUT]
+        render = lambda pairs: ' '.join(name + '="' + value + '"' for name, value in pairs)
+        return '\n'.join([
+            '# Private behavior probe of the Wazuh reader. Managed by wazuh-transaction.py; removed after the run.',
+            '$FileOwner syslog', '$FileGroup adm', '$FileCreateMode 0640', '$DirCreateMode 0755', '$Umask 0022',
+            '$PrivDropToUser syslog', '$PrivDropToGroup syslog', '$WorkDirectory ' + str(directory),
+            'module(load="imfile" statefile.directory="' + str(directory / 'state') + '")',
+            'ruleset(name="pilotWazuhForward") {', '  action(' + render(action) + ')', '  stop', '}',
+            'input(' + render(entry) + ')', ''])
+
+    # --- unit and process facts -------------------------------------------------------------
+    def show(self, unit):
+        text = self.r.run(['systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'MainPID'], timeout=20,
+                          operation='reader behavior probe unit state').stdout
+        return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+
+    def start(self, config, unit):
+        self.r.run(['systemd-run', '--unit', unit, '--collect', '--quiet',
+                    *[value for prop in self.PROPERTIES for value in ('-p', prop)],
+                    RsyslogBuild.EXE, '-n', '-f', str(config), '-iNONE'],
+                   timeout=30, operation='reader behavior probe start')
+        deadline = time.monotonic() + self.START_DEADLINE
+        while True:
+            state = self.show(unit)
+            if state.get('ActiveState') == 'active' and state.get('MainPID', '0').isdigit() and int(state['MainPID']) > 0:
+                return int(state['MainPID'])
+            if time.monotonic() >= deadline:
+                raise Refused('reader behavior probe did not start')
+            time.sleep(self.POLL)
+
+    def process(self, pid):
+        folder = self.PROC / str(pid)
+        try:
+            maps = (folder / 'maps').read_text().splitlines()
+            return {'exe': os.readlink(folder / 'exe'), 'mac': (folder / 'attr/current').read_text().strip(),
+                    'modules': sorted({line.split()[-1] for line in maps
+                                       if '/rsyslog/' in line and line.split()[-1].endswith('.so')})}
+        except OSError as exc:
+            raise Refused('reader behavior probe process is not observable') from exc
+
+    def stop(self, unit):
+        self.r.run(['systemctl', 'stop', unit], timeout=60, operation='reader behavior probe stop')
+
+    # --- directories, cursor, queue and delivery -------------------------------------------------
+    class Bound(OSError):
+        """A directory the syslog account can fill held more names than the probe allows itself to list."""
+
+    @classmethod
+    def listing(cls, fd, limit=None):
+        """The sorted names in the directory ``fd``, at most ``limit`` of them (the bound is a Bound, not a prefix).
+
+        The descriptor is listed, not a path, and the listing stops at the bound, so a directory the syslog
+        account stuffed with names costs the coordinator a bounded amount of work.
+        """
+        limit = cls.ENTRIES if limit is None else limit
+        names = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > limit:
+                    raise cls.Bound('directory exceeds the probe bound')
+        return sorted(names)
+
+    @staticmethod
+    def read_owned(anchor, parts, limit):
+        """At most ``limit`` bytes of the regular file ``parts`` below the directory descriptor ``anchor``.
+
+        The probe runs as root; the private directory, its state directory and the spool files belong to the
+        account the private rsyslogd drops to, so any name there may be whatever that account made it: a
+        symlink to a file root can read, or a FIFO or device that would block or never end. Every component is
+        opened with O_NOFOLLOW below the descriptor of the previous one (the anchor is the pinned directory,
+        never a name resolved again), O_NONBLOCK keeps a FIFO from blocking the open, and the type is judged on
+        the open descriptor, so nothing swapped in after a check is read. The anchor stays open and belongs to
+        the caller; every descriptor opened here is closed. None means "not a regular file we may read": the
+        caller records an observation the judge refuses.
+        """
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd, owned = anchor, False
+        try:
+            for index, part in enumerate(parts):
+                inner = os.open(part, flags | (os.O_DIRECTORY if index < len(parts) - 1 else 0), dir_fd=fd)
+                if owned:
+                    os.close(fd)
+                fd, owned = inner, True
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                return stream.read(limit)
+        except OSError:
+            return None
+        finally:
+            if owned:
+                os.close(fd)
+
+    @classmethod
+    def read_cursor(cls, anchor, written):
+        """The cursor files as the coordinator reads them (NativeCursor.json, then NativeCursor.at_eof)."""
+        result = {'names': [], 'value': None, 'error': '', 'eof': False, 'sha256': ''}
+        try:
+            state = os.open('state', cls.DIRECTORY, dir_fd=anchor)
+        except OSError:
+            result['error'] = 'native cursor state directory is not a directory'
+            return result
+        try:
+            try:
+                result['names'] = cls.listing(state)
+            except OSError:
+                result['error'] = 'native cursor state directory cannot be listed'
+                return result
+            if len(result['names']) != 1:
+                return result
+            data = cls.read_owned(state, (result['names'][0],), NativeCursor.LIMIT + 1)
+            if data is None or len(data) > NativeCursor.LIMIT:
+                result['error'] = 'native cursor is not a bounded regular file'
+                return result
+            result['sha256'] = hashlib.sha256(data).hexdigest()
+            try:
+                result['value'] = NativeCursor.json(data)
+            except Refused as exc:
+                result['error'] = str(exc)
+                return result
+            except RecursionError:  # content nested deeper than the parser allows: not a ValueError, and not a cursor
+                result['error'] = 'incoherent native cursor JSON'
+                return result
+            result['eof'] = NativeCursor.at_eof(result['value'], written['size'])
+            return result
+        finally:
+            os.close(state)
+
+    @classmethod
+    def read_queue(cls, anchor):
+        family = {}
+        try:
+            names = cls.listing(anchor)
+        except OSError:
+            return {'unlisted': {'kind': 'other', 'head': ''}}
+        for name in names:
+            if name.startswith('wazuh_alerts'):
+                try:
+                    info = os.stat(name, dir_fd=anchor, follow_symlinks=False)
+                except OSError:
+                    family[name] = {'kind': 'other', 'head': ''}
+                    continue
+                kind = 'file' if stat.S_ISREG(info.st_mode) else ('dir' if stat.S_ISDIR(info.st_mode) else 'other')
+                head = ''
+                if kind == 'file':
+                    data = cls.read_owned(anchor, (name,), 16)
+                    if data is None:  # replaced after the type check: no longer the regular file that was seen
+                        kind = 'other'
+                    else:
+                        head = data.decode('ascii', errors='replace')
+                family[name] = {'kind': kind, 'head': head}
+        return family
+
+    def wait_for_cursor(self, anchor, written):
+        deadline = time.monotonic() + self.CURSOR_DEADLINE
+        while time.monotonic() < deadline:
+            try:
+                state = os.open('state', self.DIRECTORY, dir_fd=anchor)
+            except OSError:
+                state = None
+            if state is not None:
+                try:
+                    for name in self.listing(state):
+                        data = self.read_owned(state, (name,), NativeCursor.LIMIT)
+                        try:
+                            value = None if data is None else json.loads(data)
+                        except (ValueError, RecursionError):  # unparseable, or nested deeper than the parser allows
+                            continue
+                        if isinstance(value, dict) and value.get('curr_offs') == written['size']:
+                            return True
+                except OSError:
+                    pass
+                finally:
+                    os.close(state)
+            time.sleep(self.POLL)
+        return False
+
+    def receive(self, port, nonces, observe):
+        """Listen on the probe port; ``observe`` runs while the listener is up and returns after delivery.
+
+        The receiver is bounded (RECEIVED_LIMIT bytes in all, CONNECTIONS connections, one thread each): more of
+        either is not the probe's own daemon, and the next ``counts()`` raises the typed refusal that ends the
+        probe. ``counts()`` decodes and counts again only when data arrived since its last answer. Every thread
+        and socket the receiver opened is closed when this returns or raises.
+        """
+        received, lock, stopping, excess = bytearray(), threading.Lock(), threading.Event(), threading.Event()
+        workers, answer, server = [], {'size': -1, 'value': None}, None
+        try:
+            server = socket.socket()
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(('127.0.0.1', port))
+            server.listen(8)
+            server.settimeout(0.2)
+        except OSError as exc:
+            if server is not None:
+                server.close()
+            raise Refused('reader behavior probe could not listen on its private port') from exc
+
+        def pump(connection):
+            try:
+                connection.settimeout(0.2)
+                while not stopping.is_set() and not excess.is_set():
+                    try:
+                        chunk = connection.recv(65536)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    with lock:
+                        if len(received) + len(chunk) > self.RECEIVED_LIMIT:
+                            excess.set()
+                            break
+                        received.extend(chunk)
+            finally:
+                connection.close()
+
+        def accept():
+            while not stopping.is_set() and not excess.is_set():
+                try:
+                    connection, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if len(workers) >= self.CONNECTIONS:
+                    excess.set()
+                    connection.close()
+                    break
+                workers.append(threading.Thread(target=pump, args=(connection,), daemon=True))
+                workers[-1].start()
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+
+        def counts():
+            with lock:
+                if excess.is_set():
+                    raise Refused('reader behavior probe receiver got more than the probe sent')
+                if len(received) != answer['size']:
+                    text = bytes(received).decode('utf-8', errors='replace')
+                    answer['size'] = len(received)
+                    answer['value'] = ({nonce: text.count(nonce) for nonce in nonces}, len([line for line in text.split('\n') if line]))
+                return dict(answer['value'][0]), answer['value'][1]
+        try:
+            observe(counts)
+            return counts()
+        finally:
+            stopping.set()
+            server.close()
+            thread.join(5)
+            for worker in workers:
+                worker.join(5)
+
+    # --- the probe --------------------------------------------------------------------------
+    class Roots:
+        """The spool and the configuration directory, each held by one descriptor for the whole probe."""
+        def __init__(self, spool, config):
+            self.spool, self.config = spool, config
+
+        def close(self):
+            for fd in (self.spool, self.config):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    @classmethod
+    def pin_roots(cls):
+        """Open the spool and the configuration directory once, as descriptors; a typed refusal for anything else."""
+        try:
+            spool = os.open(canonical(cls.ROOT), cls.DIRECTORY)
+        except (Refused, OSError) as exc:
+            raise Refused('reader behavior probe spool is not available') from exc
+        try:
+            return cls.Roots(spool, cls.pin_config_root())
+        except BaseException:
+            os.close(spool)
+            raise
+
+    @classmethod
+    def pin_config_root(cls):
+        """A descriptor of CONFIG_ROOT, after checking that only root can change what its name leads to.
+
+        The anchor, every directory below it down to CONFIG_ROOT, and CONFIG_ROOT itself must belong to root (or
+        the effective user) and must not be writable by group or others; a sticky directory that others can write
+        (a /tmp) is acceptable only as an ancestor whose next component belongs to root or the effective user.
+        Each component is opened with O_NOFOLLOW below the descriptor of the previous one, so a link anywhere on
+        the path is a refusal too, and what is judged is the directory that is then used, not a name.
+        """
+        trusted = (0, os.geteuid())
+
+        def sound(info, child):
+            if info.st_uid not in trusted:
+                return False
+            if not info.st_mode & 0o022:
+                return True
+            return bool(info.st_mode & stat.S_ISVTX) and child is not None and child.st_uid in trusted
+        try:
+            parts = Path(cls.CONFIG_ROOT).relative_to(cls.CONFIG_ANCHOR).parts
+        except ValueError as exc:
+            raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+        if '..' in parts:
+            raise Refused('reader behavior probe configuration directory is not root controlled')
+        fd = None
+        try:
+            fd = os.open(cls.CONFIG_ANCHOR, cls.DIRECTORY)
+            info = os.fstat(fd)
+            for part in parts:
+                inner = os.open(part, cls.DIRECTORY, dir_fd=fd)
+                child = os.fstat(inner)
+                good = sound(info, child)
+                os.close(fd)
+                fd, info = inner, child
+                if not good:
+                    raise Refused('reader behavior probe configuration directory is not root controlled')
+            if not sound(info, None):
+                raise Refused('reader behavior probe configuration directory is not root controlled')
+            kept, fd = fd, None
+            return kept
+        except OSError as exc:
+            raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @staticmethod
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+
+    def write_config(self, roots, name, port):
+        """CONFIG_ROOT/<name>/probe.conf: created by root below the pinned root, and never handed to anyone.
+
+        The root rsyslogd reads this file before it drops privileges (-N1 and both starts), so no name the syslog
+        account can replace may lead to it. Returns the path the daemon is given with -f.
+        """
+        text = self.config(self.ROOT / name, port).encode()
+        directory = None
+        try:
+            os.mkdir(name, 0o755, dir_fd=roots.config)
+            directory = os.open(name, self.DIRECTORY, dir_fd=roots.config)
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_nlink not in (1, 2) or self.listing(directory):
+                raise Refused('reader behavior probe configuration directory is not root controlled')
+            os.fchmod(directory, 0o755)
+            fd = os.open('probe.conf', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                         dir_fd=directory)
+            try:
+                self.write_all(fd, text)
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+        finally:
+            if directory is not None:
+                os.close(directory)
+        return Path(self.CONFIG_ROOT) / name / 'probe.conf'
+
+    def make_tree(self, roots, name, nonces, owner, group):
+        """The private spool directory and everything in it, built while it is root's alone and then handed over.
+
+        The directory is created below the pinned spool, pinned itself with O_NOFOLLOW, and checked to be what
+        mkdir made (owned by root, mode 0700, nothing in it); anything else is a typed refusal. While it is
+        root-only the state directory, src/alerts and alerts.json are built through descriptors, the source is
+        measured once from the descriptor and the bytes written, and the state directory is given to the
+        syslog account. Handing over the directory itself is the last write root makes in the spool; from then
+        on root only reads (anchored on the returned descriptor, which the caller closes) and removes.
+        Returns that descriptor and the measurement of the source.
+        """
+        opened, kept = [], None
+
+        def below(parent, folder, mode):
+            os.mkdir(folder, mode, dir_fd=parent)
+            fd = os.open(folder, self.DIRECTORY, dir_fd=parent)
+            opened.append(fd)
+            os.fchmod(fd, mode)
+            return fd
+        try:
+            os.mkdir(name, 0o700, dir_fd=roots.spool)
+            directory = os.open(name, self.DIRECTORY, dir_fd=roots.spool)
+            opened.append(directory)
+            info = os.fstat(directory)
+            # btrfs reports 1 for every directory, other filesystems 2 for an empty one
+            if info.st_uid != os.geteuid() or info.st_nlink not in (1, 2) or self.listing(directory):
+                raise Refused('reader behavior probe private directory changed before it was handed over')
+            os.fchmod(directory, 0o700)
+            if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+                raise Refused('reader behavior probe private directory changed before it was handed over')
+            state = below(directory, 'state', 0o700)
+            alerts = below(below(directory, 'src', 0o755), 'alerts', 0o755)
+            lines = []
+            for index, nonce in enumerate(nonces):
+                head = '{"probe":"pilot-wazuh-probe","seq":%d,"nonce":"%s","pad":"' % (index, nonce)
+                lines.append(head + 'x' * (self.WIDTH - len(head) - 3) + '"}\n')
+            data = ''.join(lines).encode()
+            fd = os.open('alerts.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                         dir_fd=alerts)
+            try:
+                self.write_all(fd, data)
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+                written = {'ino': os.fstat(fd).st_ino, 'size': len(data), 'head': data[:512]}
+            finally:
+                os.close(fd)
+            os.fchown(state, owner.pw_uid, group.gr_gid)
+            os.fchown(directory, owner.pw_uid, group.gr_gid)  # the handover: the last write root makes in the spool
+            kept = directory
+        except OSError as exc:
+            raise Refused('reader behavior probe private directory changed before it was handed over') from exc
+        finally:
+            for fd in opened:
+                if fd != kept:
+                    os.close(fd)
+        return kept, written
+
+    @classmethod
+    def purge(cls, parent, name, depth=0, budget=None):
+        """Remove ``name`` below the directory descriptor ``parent``; already gone is success.
+
+        unlink first: it never follows a link and never blocks, whatever the name was swapped for. Only a
+        directory (EISDIR) is entered, with a descriptor opened O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK, so a link or
+        a FIFO put there after the unlink is refused instead of followed; the directory is emptied below that
+        descriptor and removed by name. Depth and the number of entries are bounded: what exceeds a bound is
+        left as residue (an OSError), which the caller reports. This replaces shutil.rmtree, which resolves
+        every name from the path and so reaches wherever a replaced name points.
+        """
+        if not name or name in ('.', '..') or '/' in name:
+            raise OSError('not a single path component')
+        budget = [cls.BUDGET] if budget is None else budget
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise OSError('removal exceeds the probe bound')
+        try:
+            os.unlink(name, dir_fd=parent)
+            return
+        except FileNotFoundError:
+            return
+        except IsADirectoryError:
+            pass
+        if depth >= cls.DEPTH:
+            raise OSError('removal is nested deeper than a probe tree')
+        try:
+            fd = os.open(name, cls.DIRECTORY, dir_fd=parent)
+        except FileNotFoundError:
+            return
+        try:
+            for child in cls.listing(fd):
+                cls.purge(fd, child, depth + 1, budget)
+        finally:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.rmdir(name, dir_fd=parent)
+
+    def sweep(self, roots):
+        """Remove what an interrupted earlier probe left, in both roots. The coordinator lock makes any such leftover stale."""
+        text = self.r.run(['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
+                          timeout=20, operation='reader behavior probe leftovers').stdout
+        for line in text.splitlines():
+            if line.split() and line.split()[0].startswith(self.PREFIX):
+                self.r.run(['systemctl', 'stop', line.split()[0]], allowed=(0, 5), timeout=60,
+                           operation='reader behavior probe leftover stop')
+                self.r.run(['systemctl', 'reset-failed', line.split()[0]], allowed=(0, 1, 5), timeout=20,
+                           operation='reader behavior probe reset')
+        for fd, own in ((roots.spool, False), (roots.config, True)):
+            try:
+                names = self.listing(fd, 4096)
+            except self.Bound as exc:  # more names than any probe leaves behind: not residue the sweep can account for
+                raise Refused('reader behavior probe found foreign residue in the spool or the configuration directory') from exc
+            except OSError as exc:
+                if own:
+                    raise Refused('reader behavior probe configuration directory is not root controlled') from exc
+                raise Refused('reader behavior probe spool is not available') from exc
+            for name in names:
+                if not name.startswith(self.PREFIX):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise Refused('reader behavior probe found foreign residue in the spool or the configuration directory') from exc
+                if not stat.S_ISDIR(info.st_mode) or (own and info.st_uid != os.geteuid()):
+                    raise Refused('reader behavior probe found foreign residue in the spool or the configuration directory')
+                try:
+                    self.purge(fd, name)
+                except OSError as exc:
+                    raise Refused('reader behavior probe residue could not be removed') from exc
+
+    def teardown(self, directory, units, roots=None):
+        """Try every cleanup step whatever the others did, then report what is still there.
+
+        A failed ``systemctl stop`` must not leave the other unit running or the private directories behind
+        (AGENTS.md section 5.14): each unit is stopped, each reset, the spool directory and the configuration
+        directory removed (already gone is success, teardown is idempotent) and the leftovers listed. When any
+        step failed, one typed refusal says so after all were tried; the next admission's sweep removes what is
+        left. The judge still refuses any residue a successful teardown reports. ``roots`` are the pinned
+        roots of the probe; a teardown that is not part of a probe pins its own.
+        """
+        failed = []
+        name = Path(directory).name
+
+        def attempt(step, *arguments, **options):
+            try:
+                return step(*arguments, **options)
+            except (Refused, OSError):
+                failed.append(step)
+                return None
+
+        def present(fd):
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+            return True
+        own = roots is None
+        if own:
+            roots = attempt(self.pin_roots)
+        try:
+            for unit in units:
+                attempt(self.r.run, ['systemctl', 'stop', unit], allowed=(0, 5), timeout=60, operation='reader behavior probe stop')
+            for unit in units:
+                attempt(self.r.run, ['systemctl', 'reset-failed', unit], allowed=(0, 1, 5), timeout=20,
+                        operation='reader behavior probe reset')
+            if roots is not None:
+                attempt(self.purge, roots.spool, name)
+                attempt(self.purge, roots.config, name)
+            listing = attempt(self.r.run, ['systemctl', 'list-units', '--all', '--no-legend', '--plain', self.PREFIX + '*'],
+                              timeout=20, operation='reader behavior probe leftovers')
+            if failed or listing is None:
+                raise Refused('reader behavior probe residue could not be removed')
+            return {'directory': present(roots.spool), 'config': present(roots.config), 'units': listing.stdout.strip()}
+        finally:
+            if own and roots is not None:
+                roots.close()
+
+    def observe(self):
+        """Run the probe and return its observations. The directories and units never outlive this call."""
+        try:
+            owner, group = pwd.getpwnam('syslog'), grp.getgrnam('syslog')
+        except KeyError as exc:
+            raise Refused('reader behavior probe needs the syslog account') from exc
+        roots = self.pin_roots()
+        try:
+            self.sweep(roots)
+            name = self.PREFIX + uuid.uuid4().hex[:8]
+            units = [name + '-1', name + '-2']
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1', 0))
+                port = probe.getsockname()[1]
+            obs = {'schema': 1, 'nonces': [uuid.uuid4().hex for _ in range(self.LINES)], 'starts': [], 'cursor': {}, 'queue': {}}
+            try:
+                self.exercise(obs, name, units, port, owner, group, roots)
+            except BaseException:
+                # The refusal that ended the probe is what the operator must see. A cleanup that fails here is
+                # left to the next admission, whose sweep removes it before anything else runs.
+                with contextlib.suppress(Refused, OSError):
+                    self.teardown(name, units, roots)
+                raise
+            obs['residue'] = self.teardown(name, units, roots)
+            return obs
+        finally:
+            roots.close()
+
+    def exercise(self, obs, name, units, port, owner, group, roots):
+        config = self.write_config(roots, name, port)
+        anchor, written = self.make_tree(roots, name, obs['nonces'], owner, group)
+        try:
+            obs['config_rc'] = self.r.run([canonical(RsyslogBuild.EXE), '-N1', '-f', str(config)], allowed=(0, 1), timeout=30,
+                                          operation='reader behavior probe configuration check').returncode
+            if obs['config_rc'] != 0:
+                return
+            with socket.socket() as closed:
+                if closed.connect_ex(('127.0.0.1', port)) == 0:
+                    raise Refused('reader behavior probe port is not free')
+            # Run 1: the receiver is down, so the action queue must hold everything the input read.
+            pid = self.start(config, units[0])
+            reached = self.wait_for_cursor(anchor, written)
+            time.sleep(self.SETTLE)
+            obs['starts'].append(self.process(pid))
+            self.stop(units[0])
+            cursor = self.read_cursor(anchor, written)
+            obs['cursor'] = {'reached': reached, 'names': cursor['names'], 'value': cursor['value'], 'error': cursor['error'],
+                             'eof': cursor['eof'], 'digests': {'stopped': cursor['sha256']},
+                             'expected': 'imfile-state:%d:%s' % (written['ino'], imfile_id(written['head']))}
+            obs['queue']['stopped'] = self.read_queue(anchor)
+
+            # Run 2: the receiver is up; every saved message must arrive exactly once.
+            def deliver(counts):
+                pid2 = self.start(config, units[1])
+                deadline = time.monotonic() + self.DELIVERY_DEADLINE
+                while time.monotonic() < deadline and not all(count >= 1 for count in counts()[0].values()):
+                    time.sleep(self.POLL)
+                time.sleep(self.DUPLICATES)
+                obs['starts'].append(self.process(pid2))
+            obs['received'], obs['received_lines'] = self.receive(port, obs['nonces'], deliver)
+            obs['cursor']['digests']['drained'] = self.read_cursor(anchor, written)['sha256']
+            self.stop(units[1])
+            obs['queue']['drained'] = self.read_queue(anchor)
+        finally:
+            os.close(anchor)
 
 
 class ReaderNamespace:
@@ -2521,19 +3528,22 @@ class ReaderNamespace:
 class ReaderPrestart:
     """Qualified Ubuntu vendor hook; OS loader/runtime remains the trusted baseline.
 
-    Pins originate in official Ubuntu snapshot 20260610T120000Z signed indexes
-    (noble/noble-updates), not a hash learned from the running host. The full
-    policy tree is sealed conservatively; unrelated static edits also refuse.
-    Compiled cache bytes are outputs of -W/-T, never immutable input authority.
+    The governed members are the files the stock prestart reads or runs. At admission each must be
+    the file its Ubuntu package shipped (PackageIntegrity: owned by that package, undiverted, intact
+    under dpkg --verify, root owned, not writable by others, one link), not a hash of one build, so a
+    package security update does not refuse a transaction. Within a transaction the recorded node of
+    every member (content digest included) is compared again at each boundary, so a build change
+    after admission still refuses. The full policy tree is sealed conservatively; unrelated static
+    edits also refuse. Compiled cache bytes are outputs of -W/-T, never immutable input authority.
     """
     HOOK = '/usr/lib/rsyslog/reload-apparmor-profile'
-    PINS = {
-        '/usr/lib/systemd/system/rsyslog.service': '2728f43f3e86d6eb2480d6cbc38a977e185b369c3733351459f40a9fc7581b2c',
-        HOOK: 'eec0bf16836e34f166fb5da22836bd65676e5b670152a00c257f24d4176b2cac',
-        '/usr/bin/dash': '86d31f6fb799e91fa21bad341484564510ca287703a16e9e46c53338776f4f42',
-        '/usr/sbin/aa-status': 'af9f579ad039f0e669bfb15735c55efd17896f838d684e7f9be15b09fa1e2dd4',
-        '/usr/sbin/apparmor_parser': '6bc852b37807961c14976be9a227ae96bd817f73b5189cb0e0ff5eca4448c01c',
-        '/etc/apparmor/parser.conf': 'f8586f1c3bfd7abac6a182c1b45d22a8397c0db5a737b54bc8f9fc48da53d5bd',
+    GOVERNED = {
+        '/usr/lib/systemd/system/rsyslog.service': 'rsyslog',
+        HOOK: 'rsyslog',
+        '/usr/bin/dash': 'dash',
+        '/usr/sbin/aa-status': 'apparmor',
+        '/usr/sbin/apparmor_parser': 'apparmor',
+        '/etc/apparmor/parser.conf': 'apparmor',
     }
     CONTEXT = ('Environment', 'EnvironmentFiles', 'PassEnvironment', 'UnsetEnvironment',
                'ExecSearchPath', 'RootDirectory', 'RootImage', 'WorkingDirectory',
@@ -2686,7 +3696,9 @@ class ReaderPrestart:
             result[name] = [info.st_dev, info.st_ino, target]
         return result
 
-    def inspect(self, service, protected):
+    def inspect(self, service, protected, qualify=False):
+        """The static prestart closure. ``qualify`` also demands package integrity of the governed
+        members (admission); a boundary recomputes the closure and compares it with the recorded one."""
         if (any(service.get(name, '') for name in self.CONTEXT)
                 or service.get('DynamicUser') != 'no' or service.get('ProtectSystem') != 'no'
                 or service.get('FragmentPath') != '/usr/lib/systemd/system/rsyslog.service'):
@@ -2694,11 +3706,13 @@ class ReaderPrestart:
         if not protected:
             raise Refused('prestart namespace lacks actual protected transaction roots')
         files = {}
-        for name, expected in self.PINS.items():
+        for name in self.GOVERNED:
             files[name] = self.node(name)
             member_mode = 0o644 if name.endswith(('rsyslog.service', 'parser.conf')) else 0o755
-            if (files[name][-1] != expected or files[name][4:6] != [0, member_mode]):
+            if files[name][4:6] != [0, member_mode]:
                 raise Refused('reader prestart differs from authenticated Ubuntu member')
+        if qualify:
+            PackageIntegrity(self.r).check(self.GOVERNED)
         # Deliberately finite stock usrmerge/interpreter aliases, not arbitrary
         # resolution followed by trusting whatever target happens to exist.
         aliases = self.aliases()
@@ -2724,7 +3738,7 @@ class ReaderPrestart:
             if any(row['point'] != root and root in row['point'].parents for row in table.rows):
                 raise Refused('prestart namespace contains a foreign mount')
         ancestry = {}
-        for root in [*roots, *(Path(name).parent for name in self.PINS)]:
+        for root in [*roots, *(Path(name).parent for name in self.GOVERNED)]:
             ancestry.update(self.ancestry(root))
         if not table.containing(cache)['writable']:
             raise Refused('prestart cache output filesystem is read-only')
@@ -2832,7 +3846,7 @@ class ReaderUnits:
                       gid=re.search(r'^Gid:\s+(.+)$', status, re.M)[1].split())
         return result
 
-    def admit(self, protected=()):
+    def admit(self, protected=(), qualify=True):
         release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                        if '=' in line)
         if release.get('ID', '').strip('"') != 'ubuntu' or release.get('VERSION_ID', '').strip('"') != '24.04':
@@ -2871,7 +3885,7 @@ class ReaderUnits:
         if controls[self.SERVICE]['ExecStartPre']:
             if controls[self.SERVICE]['ExecStartPre'] != [command(ReaderPrestart.HOOK, [ReaderPrestart.HOOK])]:
                 raise Refused('unsupported reader declared prestart commands')
-            prestart = ReaderPrestart(self.r).inspect(service, protected)
+            prestart = ReaderPrestart(self.r).inspect(service, protected, qualify=qualify)
         if service['ControlGroup'] != '/system.slice/rsyslog.service':
             raise Refused('reader cgroup escaped qualified service scope')
         process = self.process(int(service['MainPID']))
@@ -3259,39 +4273,35 @@ class Reader:
                 if time.monotonic() >= deadline: raise
                 time.sleep(0.05)
 
-    def qualify(self, baseline, mode):
-        """Qualify the native rsyslog engine that governs this reader's retained data.
+    def qualify(self, baseline, mode, admission=False, preview=False):
+        """Qualify the native rsyslog build that governs this reader's retained data.
 
-        ``mode`` is the reader state being qualified and is deliberately mandatory:
-        the on-disk rsyslogd, package and imfile.so identities are compared for
-        every mode (they govern the later replay of a kept cursor or queue), but a
-        live process can only be compared against them when an enabled reader is
-        running. A disabled or never-configured reader has no owned input loaded,
-        so its rsyslogd legitimately maps no imfile.so; its "unloaded" state is
-        proven by FD exclusion, not by this identity check. Admission, every later
-        boundary and recovery call this with the same mode, so a state the
-        ordinary apply converged to cannot be accepted at admission and then
-        refused at the first boundary (native run 19cfe69b, R2c/R2d).
+        ``mode`` is the reader state being qualified and is deliberately mandatory. Only a reader
+        with retained data (disabled with a kept cursor or queue) or an enabled one has an identity:
+        a never-configured reader or a disabled one without retained data keeps nothing the engine
+        governs, so its ordinary enable and migration paths stay unqualified (the old exact-build
+        gate also refused every other build before the reader was ever enabled).
+
+        ``admission`` runs the full qualification once, when the transaction is admitted: series and
+        package integrity (RsyslogBuild), and, unless ``preview`` (a check run changes nothing and
+        must not start a daemon), the behavior probe (RsyslogProbe). Every later boundary and both
+        recovery entries call this without ``admission``: they recompute only the cheap identity and
+        the caller compares it with the recorded one (RsyslogBuild.same), so a build that changed
+        during the transaction is refused. For an enabled reader the live process is also compared
+        with the on-disk imfile.so; a disabled or never-configured reader has no owned input loaded,
+        so its rsyslogd legitimately maps no imfile.so (native run 19cfe69b, R2c/R2d).
         """
-        if mode not in ('never', 'disabled', 'enabled'):
+        if mode not in ('disabled', 'enabled'):
             raise Refused('unknown reader baseline mode')
-        engine = canonical('/usr/sbin/rsyslogd')
-        qualification = READER_ENGINES.get(digest(engine))
         action = baseline.get('action', {})
-        if (not qualification or baseline['profile']['transport'] != qualification['transport']
-                or action.get('queue.diskqueuetype') is not None
-                or qualification['engine'] != 'classic-linked-list'):
+        if baseline['profile']['transport'] != RsyslogBuild.TRANSPORT or action.get('queue.diskqueuetype') is not None:
             raise Refused('actual native reader queue engine has not been qualified')
-        # New software/file engines are not inferred from a familiar selector.
-        native = self.r.run([engine, '-v'], timeout=15, operation='reader software build').stdout
-        if qualification['version'] not in native:
-            raise Refused('reader native software identity differs from qualification')
-        package = self.r.run(['dpkg-query', '-W', '-f=$' + '{Version}', 'rsyslog'], timeout=15,
-                             operation='reader native package build').stdout.strip()
-        module = canonical('/usr/lib/x86_64-linux-gnu/rsyslog/imfile.so')
-        if package != qualification['package'] or digest(module) != qualification['imfile_sha256']:
-            raise Refused('reader package/module differs from qualified software build')
+        build = RsyslogBuild(self.r)
+        if admission:
+            build.static()
+        identity = build.identity()
         if mode == 'enabled' and baseline['pid']:
+            module = canonical(RsyslogBuild.IMFILE)
             info = module.stat()
             maps = (self.PROC / str(baseline['pid']) / 'maps').read_text().splitlines()
             entries = [line.split() for line in maps if str(module) in line]
@@ -3300,7 +4310,9 @@ class Reader:
                                   or entry[4] != str(info.st_ino) or entry[5] != str(module)
                                   for entry in entries):
                 raise Refused('loaded imfile module differs from qualified on-disk identity')
-        return dict(qualification, sha256=digest(engine))
+        if admission and not preview:
+            RsyslogProbe(self.r).run()
+        return identity
 
     def admit(self, state, preview=False):
         observed = self.inspect(state)
@@ -3340,6 +4352,7 @@ class Reader:
                                 raise Refused('mixed TLS material and version transition refused')
                         if observed['action'].get('tls.permittedpeer') != self.request.get('peer'):
                             raise Refused('mixed TLS peer and version transition refused')
+        # checker_sha256 and request.tools pin helper bytes into the journal: never edit the three helpers, see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502)
         result = {'schema': 1, 'protocol': 2, 'source_epoch': uuid.uuid4().hex,
                   'mode': mode, 'phase': 'admitted', 'cycle': 0,
                   'generation': None, 'checkpoints': [], 'checker_sha256': self.checker_hash,
@@ -3390,7 +4403,7 @@ class Reader:
             result.update(spool_identity=None, cursor_present=False, queue_present=False, cursor_identity=None)
         if mode == 'disabled':
             if result['cursor_present'] or result['queue_present']:
-                result['engine'] = self.qualify(observed, mode)
+                result['engine'] = self.qualify(observed, mode, admission=True, preview=preview)
                 if any(name.endswith(('.da-engine', '.segq')) for name in names):
                     raise Refused('retained disabled queue uses an unqualified engine')
             if self.fds(observed['pid'], source):
@@ -3400,7 +4413,7 @@ class Reader:
             return result
         if not self.ack and not preview:
             raise Refused('configured version upgrade requires rsyslog downtime and replay acknowledgement')
-        result['engine'] = self.qualify(observed, mode)
+        result['engine'] = self.qualify(observed, mode, admission=True, preview=preview)
         if not result.get('spool_identity') or not result.get('cursor_present'):
             raise Refused('enabled native input lacks a qualified nonempty cursor baseline')
         native = self.cursor(dict(state, reader=result), pid=observed['pid'], retry=True)
@@ -3412,6 +4425,7 @@ class Reader:
         return result
 
     def verify_tools(self):
+        # The journal's request.tools pins these helpers by sha256: see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502)
         tools = self.request.get('tools', {})
         for name in ('pilot-wazuh-delivery', 'pilot-siem-relp-check'):
             path = preview_tool(self.preview_tools,name,tools.get(name)) if self.preview_tools else Path('/usr/local/libexec') / name
@@ -3483,7 +4497,7 @@ class Reader:
             self.units.boundary(value['units'])
         if value.get('engine'):
             software = current if current else dict(baseline, pid=0)
-            if self.qualify(software, value['mode']) != value['engine']:
+            if not RsyslogBuild.same(value['engine'], self.qualify(software, value['mode'])):
                 raise Refused('native reader software/engine changed before an effect')
 
 
@@ -3694,7 +4708,7 @@ class Reader:
                 expected = value.get('resumed_process', value['units']['process'])
                 if process != expected and value['phase'] != 'exposure-intent':
                     raise Refused('reader invocation changed outside a recorded exposure')
-                proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)])
+                proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)], qualify=False)
                 if ReaderUnits.static(proof) != ReaderUnits.static(value['units']):
                     raise Refused('recovery reader differs from the admitted native policy')
                 value['units'] = proof
@@ -4749,17 +5763,37 @@ class Central(Transaction):
         return {}
 
     def expect_directory(self, state, target):
-        """The active Compose project must be the requested release's own directory. A controlled
-        4.14.1 -> 4.14.9 upgrade retains the original directory, so that one is also accepted for 4.14.9."""
-        allowed = {canonical(self.managed_root / ('wazuh-docker-' + target) / 'single-node')}
-        if target == '4.14.9':
-            allowed.add(canonical(self.managed_root / 'wazuh-docker-4.14.1' / 'single-node'))
+        """The active Compose project must be the requested release's own directory. A controlled upgrade
+        retains the SOURCE release's directory, so the directory of every release the transition table lists as
+        a source of this target is accepted too (an upgraded 4.14.11 stack may still live in wazuh-docker-4.14.1);
+        any other directory is refused."""
+        allowed = {canonical(self.managed_root / ('wazuh-docker-' + release) / 'single-node')
+                   for release in (target, *central_sources(target))}
         if Path(state['directory']) not in allowed:
             raise Refused('active Compose directory does not match the requested release')
 
     def execute(self, target, upgrade=False, preview=False, recover=False, owner='',
-                reader_request=None, reader_checker='', reader_ack=False, preview_assets=None):
+                reader_request=None, reader_checker='', reader_ack=False, preview_assets=None,
+                upgrade_only_from=''):
+        """Run (or preview) the central version operation under the host writer.
+
+        upgrade_only_from is the release a caller (pilot hotfix wazuh-manager-upgrade) observed BEFORE it took
+        the writer and confirmed with the operator. It turns the call into a version-only operation whose
+        decision is made here, under the lock, against the release actually found: found == upgrade_only_from
+        runs the listed upgrade, found == target changes nothing and reports `version_only`, anything else
+        (a stack that is absent, a third release, a recovery) is refused before any change and before the
+        reader admission. The result then names the `outcome` and the `source` release so the caller can tell
+        an upgrade it performed from one somebody else already performed. Without it nothing here differs.
+        """
         version(target)
+        if upgrade_only_from:
+            version(upgrade_only_from)
+            if not upgrade:
+                raise Refused('upgrade-only requires the explicit upgrade authorization')
+            if recover:
+                raise Refused('upgrade-only cannot be combined with recovery')
+            if (upgrade_only_from, target) not in CENTRAL_TRANSITIONS:
+                raise Refused('upgrade-only source is not a listed central transition source of the target')
         if preview_assets and (not preview or recover):
             raise Refused('transient assets cannot authorize apply or recovery')
         if preview and recover:
@@ -4787,14 +5821,21 @@ class Central(Transaction):
             self.idle()
             state = self.discover()
             if not state:
+                if upgrade_only_from:
+                    raise Refused('upgrade-only found no central stack; a fresh install is not a version-only operation')
                 return {'changed': False, 'fresh': True, 'version': target}
+            if upgrade_only_from and state['version'] not in (upgrade_only_from, target):
+                raise Refused('manager release changed since it was confirmed')
             state['registry'] = self.check_agents(target)
             if state['version'] == target:
                 self.expect_directory(state, target)
+                if upgrade_only_from:
+                    return {'changed': False, 'fresh': False, 'version': target, 'directory': state['directory'],
+                            'version_only': True, 'outcome': 'already-target', 'source': target}
                 return {'changed': False, 'fresh': False, 'version': target,
                         'directory': state['directory']}
-            if not upgrade or (state['version'], target) != ('4.14.1', '4.14.9'):
-                raise Refused('only explicit central 4.14.1 -> 4.14.9 upgrade is supported')
+            if not upgrade or (state['version'], target) not in CENTRAL_TRANSITIONS:
+                raise Refused('only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported')
             state['reader'] = self.reader.admit(state, preview)
             state['previous_reader_receipt'] = ReplayReceipt(self).inspect()
             state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root)
@@ -4807,13 +5848,16 @@ class Central(Transaction):
             text = old_text
             for service in SERVICES:
                 repo = 'wazuh/' + service.replace('.', '-')
-                text, count = re.subn(re.escape(repo) + r':4\.14\.1(?=[\s\"\']|$)', repo + ':' + target, text)
+                text, count = re.subn(re.escape(repo) + ':' + re.escape(state['version']) + r'(?=[\s\"\']|$)', repo + ':' + target, text)
                 if count != 1:
                     raise Refused('expected exactly one pinned image selector per central component')
             state['target_compose_sha256'] = hashlib.sha256(text.encode('utf-8')).hexdigest()
             self.validate_compose_transition(state, old_text, text, target)
             if preview:
-                return {'changed': False, 'planned_upgrade': True, 'directory': state['directory'], 'version': target}
+                result = {'changed': False, 'planned_upgrade': True, 'directory': state['directory'], 'version': target}
+                if upgrade_only_from:
+                    result.update(version_only=True, outcome='planned-upgrade', source=state['version'])
+                return result
             # Prove the old pipeline works before accepting downtime. A failed
             # preflight never grants restore or stop authority.
             self.canary()
@@ -4875,7 +5919,10 @@ class Central(Transaction):
                 ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
                 self.final_reader(item)
                 self.finish(item, 'committed')
-                return {'changed': True, 'version': target, 'directory': item['directory'], 'backup': item['backup']}
+                result = {'changed': True, 'version': target, 'directory': item['directory'], 'backup': item['backup']}
+                if upgrade_only_from:
+                    result.update(version_only=True, outcome='upgraded', source=state['version'])
+                return result
             except Exception as failure:
                 try:
                     if item['phase'] in ('backed-up', 'switching', 'validating', 'recovering'):
@@ -5951,6 +6998,7 @@ def main():
     parser.add_argument('--agent-id', default='')
     parser.add_argument('--agent-name', default='')
     parser.add_argument('--upgrade', action='store_true')
+    parser.add_argument('--upgrade-only-from', default='')
     parser.add_argument('--preview', action='store_true')
     parser.add_argument('--recover', action='store_true')
     parser.add_argument('--canary', action='store_true')
@@ -5969,6 +7017,8 @@ def main():
         parser.error('Wazuh transactions require root')
     try:
         assets=None
+        if args.upgrade_only_from and args.action != 'central':
+            raise Refused('--upgrade-only-from is only valid for the central action')
         if args.preview_tools_json:
             if not args.preview or args.recover or args.action not in ('central','reader-enable-admit'):
                 raise Refused('preview tool context is forbidden for this operation')
@@ -6000,7 +7050,7 @@ def main():
         elif args.action == 'central':
             value = Central().execute(desired(args.version, args.legacy), args.upgrade, args.preview, args.recover, args.owner,
                                       json.loads(args.reader_desired_json), args.reader_checker_sha256,
-                                      args.ack_rsyslog_downtime_and_replay,assets)
+                                      args.ack_rsyslog_downtime_and_replay,assets,upgrade_only_from=args.upgrade_only_from)
         elif args.action == 'reader-tools-check':
             with HostWriter().guard(args.owner, 'central'):
                 value = Reader.check_tool_destinations()

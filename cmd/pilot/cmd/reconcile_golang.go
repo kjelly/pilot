@@ -190,16 +190,18 @@ func golangPreview(cmd *cobra.Command) error {
 	if err != nil {
 		return err // gate: preview-preflight
 	}
-	_, err = golangPreviewPlan(ctx, out, prep, planOut)
+	_, err = golangPreviewPlan(ctx, out, prep, planOut, golangHBACOff)
 	return err // gate: preview-plan-passthrough
 }
 
 // golangPreviewPlan is the read-only plan of the Go engine for a prepared run (spec §2.2 steps 7
 // to 15): it connects with a read-only client, reads, plans, prints the plan and writes the plan
 // file. It sends no write, and no ssh it started outlives it. The preview is this function, and
-// so are the preview and the idempotency check of the mixed run (--scope full). It returns the
-// plan document, and the error of a plan with blocked objects (exit code 3).
-func golangPreviewPlan(ctx context.Context, out io.Writer, prep *golangPrep, planOut *outputFile) (identityreconcile.Document, error) {
+// so are the preview and the idempotency check of the mixed run (--scope full), which also read and
+// plan the roster's HBAC on the same session (hbac says how; golangHBACOff, the users-groups scope's,
+// leaves the document what it was). It returns the plan document, and the error of a plan with
+// blocked objects (exit code 3), the HBAC plan's included.
+func golangPreviewPlan(ctx context.Context, out io.Writer, prep *golangPrep, planOut *outputFile, hbac golangHBACMode) (identityreconcile.Document, error) {
 	dialer := newGolangDialer(prep.target)
 	// The first deferred call here, so the last to run: after the logout
 	// and CloseIdleConnections it ends what is still running, among it a
@@ -219,6 +221,12 @@ func golangPreviewPlan(ctx context.Context, out io.Writer, prep *golangPrep, pla
 		return identityreconcile.Document{}, err // gate: observe
 	}
 	plan := identityreconcile.Build(desired, obs.Users, obs.Groups)
+	var hbacDoc *identityreconcile.HBACPlanDoc
+	if hbac != golangHBACOff {
+		if hbacDoc, err = mixedHBACPlanDoc(ctx, client, prep, hbac == golangHBACPreview); err != nil {
+			return identityreconcile.Document{}, err // gate: preview-hbac
+		}
+	}
 	stats := client.Stats()
 	if stats.Writes != 0 {
 		// Before anything is printed or written: a preview that sent a write
@@ -229,7 +237,11 @@ func golangPreviewPlan(ctx context.Context, out io.Writer, prep *golangPrep, pla
 		pilotRevision(), observedAt,
 		identityreconcile.Stats{HTTPRequests: stats.HTTPRequests, Reads: stats.Reads, Writes: stats.Writes, Relogins: stats.Relogins, ReadRetries: stats.ReadRetries},
 	)
+	doc = doc.WithHBAC(hbacDoc)
 	printGolangPreview(out, doc, prep.stage)
+	if doc.HBAC != nil {
+		printHBACPreview(out, doc.HBAC)
+	}
 	if planOut != nil {
 		data, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
@@ -241,7 +253,7 @@ func golangPreviewPlan(ctx context.Context, out io.Writer, prep *golangPrep, pla
 		fmt.Fprintf(out, "plan JSON：%s\n", planOut.path)
 	}
 	if doc.Result == identityreconcile.ResultBlocked {
-		return doc, &golangPreviewError{err: fmt.Errorf("--engine %s 預覽：%d 個物件被阻擋，見上方清單", reconcileEngineGolang, len(doc.Blocked)), code: golangPreviewBlockedExitCode} // gate: blocked-plan
+		return doc, &golangPreviewError{err: fmt.Errorf("--engine %s 預覽：%d 個物件被阻擋，見上方清單", reconcileEngineGolang, doc.BlockedCount()), code: golangPreviewBlockedExitCode} // gate: blocked-plan
 	}
 	return doc, nil
 }
@@ -256,6 +268,9 @@ type golangPrep struct {
 	groups     map[string][]string
 	hostVars   map[string]any
 	rosterData []byte
+	// root is the roster as it was decoded: the mixed run's HBAC part is read from it
+	// (identityreconcile.HBACFromRoster), the users and groups part is desired.
+	root map[string]any
 	// runVars are the variables of the run the Ansible engine would make for host
 	// (golangRunVars), read once here and only when a user's password.initial is a
 	// bare reference: nil for every other roster, and for a run whose variables
@@ -327,7 +342,13 @@ func golangPreflightFor(ctx context.Context, runtime deployAnsibleRuntime, in go
 	if err != nil {
 		return nil, err // gate: stage-gate
 	}
-	hostVars := snapshot.HostVars[host]
+	// A host whose entry Ansible masked (a vault value in its name or in the name of one of its
+	// variables, issue #456) is read as "no variables" by a plain index and then as an unset
+	// freeipa_roster_file, or worse, as an ssh target with no settings.
+	hostVars, _, err := snapshot.hostVarsOf(host)
+	if err != nil {
+		return nil, fmt.Errorf("讀不出 %s 的 inventory 變數：%w", host, err) // gate: masked-host-vars
+	}
 
 	rosterPath, _ := hostVars["freeipa_roster_file"].(string)
 	if strings.TrimSpace(rosterPath) == "" {
@@ -366,7 +387,7 @@ func golangPreflightFor(ctx context.Context, runtime deployAnsibleRuntime, in go
 		return nil, fmt.Errorf("--engine %s 不支援這台主機的 SSH 連線設定：%w", reconcileEngineGolang, err) // gate: ssh-target
 	}
 	return &golangPrep{
-		inv: inv, host: host, stage: stage, groups: snapshot.Groups, hostVars: hostVars, rosterData: rosterData,
+		inv: inv, host: host, stage: stage, groups: snapshot.Groups, hostVars: hostVars, rosterData: rosterData, root: root,
 		runVars: runVars, desired: desired, declaredServer: declaredServer, password: password, target: target,
 	}, nil
 }
@@ -411,7 +432,12 @@ func golangRunVarsArgs(vault vaultInput, root string) []string {
 // reference is then refused by name, and only when a password operation is planned for it), when
 // the workspace has no vault vars file or ansible-inventory cannot list the variables with it.
 // ansible-inventory's own error is dropped on purpose: with a vault argument it can quote the
-// plaintext of the file it failed to parse. The listing is used for nothing else: not for the SSH
+// plaintext of the file it failed to parse. What it does say of a masked listing (ansible-core 2.22
+// and later print a placeholder for a vault value, issue #456) is the cause and nothing else: a
+// listing that did not parse because of the masking, or a host whose name or variable name is
+// masked, is a RosterRunVars with Masked set, so the reference is refused as masked and not as
+// "not read" or "undefined"; a value that holds the placeholder is refused by the resolver. The
+// listing is used for nothing else: not for the SSH
 // target (#322) and not for freeipa_roster_file, which keep the listing without the vault, and
 // its raw text, which holds every decrypted value of every host, is not kept.
 func golangRunVars(ctx context.Context, inv, host string, rosterData []byte) *inventory.RosterRunVars {
@@ -439,9 +465,19 @@ func golangRunVars(ctx context.Context, inv, host string, rosterData []byte) *in
 	}
 	snapshot, err := loadDeployInventorySnapshotWithArgs(ctx, inv, golangRunVarsArgs(vault, root))
 	if err != nil {
+		if errors.Is(err, errAnsibleMasked) {
+			// The listing was not read because Ansible masked a number or a name in it (issue
+			// #456): that is the cause a password reference is refused for, not "not read".
+			return &inventory.RosterRunVars{Masked: true, Consumer: inventory.RosterConsumerFreeIPAIdentity}
+		}
 		return nil
 	}
-	vars, ok := snapshot.HostVars[host]
+	vars, ok, err := snapshot.hostVarsOf(host)
+	if err != nil {
+		// The host's name or one of its variable names is masked: no variable of it can be told
+		// from one Ansible hid, and a name that is not held is not undefined.
+		return &inventory.RosterRunVars{Masked: true, Consumer: inventory.RosterConsumerFreeIPAIdentity}
+	}
 	if !ok {
 		return nil
 	}

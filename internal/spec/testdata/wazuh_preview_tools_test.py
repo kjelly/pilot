@@ -438,10 +438,10 @@ class TypedRefusalDisclosureTests(unittest.TestCase):
 
     def test_central_and_both_admissions_are_each_disclosed_with_their_typed_kind(self):
         text=self.disclosed({
-            'wazuh_central_transaction':{'rc':1,'stdout':self.printed('refused','only explicit central 4.14.1 -> 4.14.9 upgrade is supported',preview_children_settled=True,preview_owner=OWNER)},
+            'wazuh_central_transaction':{'rc':1,'stdout':self.printed('refused','only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported',preview_children_settled=True,preview_owner=OWNER)},
             'wazuh_reader_preview_admit':{'rc':1,'stdout':self.printed('native','native transaction probe or state operation failed; private journal retained if present')},
             'wazuh_reader_admit':{'rc':1,'stdout':self.printed('refused','mixed forwarding/profile and version transition refused')}})
-        self.assertEqual(text,'central refused: only explicit central 4.14.1 -> 4.14.9 upgrade is supported'
+        self.assertEqual(text,'central refused: only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported'
             ' ; preview reader admission native: native transaction probe or state operation failed; private journal retained if present'
             ' ; reader admission refused: mixed forwarding/profile and version transition refused')
 
@@ -737,7 +737,7 @@ class PreviewModuleTests(unittest.TestCase):
             for stream in (result.stdout,result.stderr):self.assertNotIn(self.SENTINEL,stream,'SECRET_LEAKED_TO_ANSIBLE_OUTPUT')
             self.assertIn('Wazuh coordinator refusal: central refused: operation failed: native sentinel probe rc=1',result.stdout)
         if failure=='version-gate':
-            self.assertIn('Wazuh coordinator refusal: central refused: only explicit central 4.14.1 -> 4.14.9 upgrade is supported',result.stdout)
+            self.assertIn('Wazuh coordinator refusal: central refused: only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported',result.stdout)
             self.assertNotIn('Preview cleanup retained',result.stdout)
             self.assertIn('writer-release',(root/'events').read_text())
         if failure in ('observer','allocation-lost','cleanup-lost') or shape:

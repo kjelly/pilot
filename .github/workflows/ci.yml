@@ -16,6 +16,15 @@ permissions:
   contents: read
   actions: read
 
+# Pull requests share a group per PR number so a new push cancels the superseded
+# run. Every other event gets a group of its own (github.run_id): a push to main
+# must never queue behind, or cancel, another main run, because each main commit
+# needs its CI result and its :sha- image (the promote job's `queue: max` is the
+# one place main runs are deliberately serialised; TestCIWorkflowConcurrencyIsPerRunOutsidePullRequests).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Check candidate CI validation
@@ -68,7 +77,7 @@ jobs:
       - name: Install Python (for ansible_callback tests)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       # Every Go test group runs against the Ansible the delivery image ships, never
       # the one the runner image carries: cmd and rest used to take the image's pipx
@@ -107,13 +116,24 @@ jobs:
           done
           ANSIBLE_HOME="$(mktemp -d)" ANSIBLE_LOAD_CALLBACK_PLUGINS=1 ANSIBLE_STDOUT_CALLBACK=ansible.posix.json ansible localhost -c local -m ping >/dev/null
 
+      # internal/spec's restic tests (kjelly/pilot#473) run the real restic against a
+      # throwaway local repository: that is what proves the maintainer never trims
+      # another host's snapshots. They skip where restic is missing, except under CI,
+      # where a missing binary fails them (requireRestic), so this step cannot rot into
+      # a silent skip. No `if:`: the shard that runs internal/spec may move. Ubuntu's
+      # restic is enough; the tests use --retry-lock, --time, --host and --dry-run.
+      - name: Install restic (real-restic behavior tests, kjelly/pilot#473)
+        run: command -v restic || (sudo apt-get update && sudo apt-get install -y --no-install-recommends restic)
+
       - name: Download Go modules
         run: go mod download
 
       - name: go vet
+        if: matrix.group == 'rest'
         run: go vet ./...
 
       - name: go build
+        if: matrix.group == 'rest'
         run: go build ./...
 
       # The live driver of the Go identity reconcile builds pilot with this tag
@@ -125,6 +145,7 @@ jobs:
       # driver's arms rely on, and it is a test of the tagged build only, so
       # nothing else runs it (TestCITaggedStepRunsThePlacementTests).
       - name: go build, vet and test with the live-driver hooks
+        if: matrix.group == 'rest'
         run: |
           go build -tags identity_live_hooks ./...
           go vet -tags identity_live_hooks ./internal/livehooks/ ./internal/identityreconcile/ ./internal/freeiparpc/ ./cmd/...
@@ -170,12 +191,7 @@ jobs:
 
       - name: ansible_callback unit tests
         if: matrix.group == 'rest'
-        working-directory: ansible_callback
-        run: python3 -m unittest test_pilot_diagnose.py -v
-
-      - name: Duplicate YAML key check (repo-wide)
-        if: matrix.group == 'rest'
-        run: python3 scripts/check-yaml-duplicate-keys.py
+        run: make test-callback
 
       - name: Go CI evidence runtime tests
         if: matrix.group == 'rest'
@@ -195,19 +211,56 @@ jobs:
           cache: true
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           pattern: go-shard-${{ github.run_attempt }}-*
           path: .verification/go-shards
       - name: Verify actual Go execution
         run: python3 scripts/ci-go-test-shards.py verify-run .verification/go-shards --artifact-prefix "go-shard-${GITHUB_RUN_ATTEMPT}-" --output .verification/go-shards-summary.json
+      # Diagnosis only (TESTING.md section 1.1). The check above is deliberately
+      # exact (one attempt, the whole matrix), so re-running only the failed jobs can
+      # never satisfy it, and its "exit code 2" says nothing about why. After a
+      # failure this lists the run's artifacts and names the shards that only have an
+      # older attempt's artifact. It cannot change the verdict: it never reads or
+      # writes the downloaded evidence, never calls verify-run, and always ends with
+      # exit 0 (a listing it cannot read is a notice, not a second failure). The one
+      # network call is bounded by coreutils timeout (AGENTS.md 5.8): a hang takes the
+      # else branch like any other listing failure. There is deliberately no step-level
+      # timeout-minutes, which would add a failed or cancelled step of its own.
+      - name: Explain a rejected Go shard set (diagnosis only)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if timeout 60 gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" > "${RUNNER_TEMP}/run-artifacts.json"; then
+            code=0
+            python3 scripts/ci-go-test-shards.py explain-rerun --artifacts "${RUNNER_TEMP}/run-artifacts.json" || code=$?
+            case "$code" in
+              0) ;;
+              2) echo "::notice::could not explain the rejection: explain-rerun could not use its input, the artifact listing or the run attempt (see its message above and the Verify actual Go execution step)" ;;
+              *) echo "::notice::could not explain the rejection: the explanation step itself failed with exit code ${code} (see the Verify actual Go execution step)" ;;
+            esac
+          else
+            echo "::notice::could not list this run's artifacts (gh failed or did not answer in time), so a partial rerun can be neither claimed nor ruled out (see the Verify actual Go execution step)"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: go-shards-summary-${{ github.run_attempt }}
           path: .verification/go-shards-summary.json
           if-no-files-found: error
           retention-days: 7
+      # Stale-weights check (TESTING.md section 1.1). The verification above already
+      # printed a warning when the committed shard weights have gone stale; this
+      # turns the same numbers into a failure, on main only. A pull request that
+      # does not touch the Go tests cannot be asked to refresh weights, and a stale
+      # weights file is only dangerous once it is on main (it shards the next
+      # run's tests badly). It reads the summary written above and nothing else, so
+      # it cannot change what the verification decided; it is the last step so the
+      # summary artifact is uploaded either way.
+      - name: Enforce fresh Go shard weights (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json
 
   playbook-lint:
     # L1 syntax (blocking) + duplicate-key check + L2 ansible-lint (advisory)
@@ -246,7 +299,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [alert-rules-test, identity-noop-test, identity-ssh-cache-test, identity-secret-test, freeipa-server-pool-test, site-day2-roles-test]
+        target: [alert-rules-test, identity-noop-test, identity-ssh-cache-test, identity-secret-test, freeipa-server-pool-test, site-day2-roles-test, container-host-alias-test]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -375,7 +428,7 @@ jobs:
       - name: Set up Python (for the pinned Ansible)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install Ansible toolchain and PyYAML (pinned like the delivery image)
         run: |
@@ -411,7 +464,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

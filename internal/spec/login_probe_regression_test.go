@@ -204,7 +204,12 @@ func TestRegression_LoginProbeTargetListRendering(t *testing.T) {
 		args := append([]string{"-i", "inv.yml", "play.yml"}, extra...)
 		cmd := exec.Command("ansible-playbook", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "ANSIBLE_NOCOLOR=1", "ANSIBLE_LOCALHOST_WARNING=False")
+		cmd.Env = append(os.Environ(),
+			"ANSIBLE_NOCOLOR=1",
+			"ANSIBLE_LOCALHOST_WARNING=False",
+			"ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "ansible-tmp"),
+			"ANSIBLE_REMOTE_TEMP="+filepath.Join(dir, "ansible-remote"),
+		)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("ansible-playbook %v: %v\n%s", extra, err, out)
@@ -373,11 +378,21 @@ func runLocalPlays(t *testing.T, inv string, plays []map[string]any, extra ...st
 			t.Fatal(err)
 		}
 	}
+	ansibleTmp, err := os.MkdirTemp("", "ans-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(ansibleTmp) })
 	for attempt := 1; ; attempt++ {
 		ctx, cancel := context.WithTimeout(t.Context(), localPlayTimeout)
 		cmd := exec.CommandContext(ctx, "ansible-playbook", append([]string{"-i", invArg, "play.yml"}, extra...)...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "ANSIBLE_NOCOLOR=1", "ANSIBLE_LOCALHOST_WARNING=False")
+		cmd.Env = append(os.Environ(),
+			"ANSIBLE_NOCOLOR=1",
+			"ANSIBLE_LOCALHOST_WARNING=False",
+			"ANSIBLE_LOCAL_TEMP="+filepath.Join(ansibleTmp, "local"),
+			"ANSIBLE_REMOTE_TEMP="+filepath.Join(ansibleTmp, "remote"),
+		)
 		// A worker that outlives the killed parent must not keep the
 		// pipes, and so the test, open.
 		cmd.WaitDelay = 10 * time.Second

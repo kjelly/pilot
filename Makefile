@@ -146,8 +146,21 @@ ci-workflow-test: ## Verify CI impact selection, candidate reuse and shard evide
 ci-go-runtime-test: ## Verify Go CI evidence against small real race binaries
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_ci_go_test_shards_runtime.py'
 
+# Re-measure scripts/ci-go-test-weights.json from the shard artifacts of the newest completed ci.yml push runs of
+# kjelly/pilot's main. A run counts when its spec and cmd shards all passed and the set is whole, whether the run ended
+# success or failure (a cancelled, timed out or skipped run never counts): a run that went red only because
+# enforce-freshness failed is exactly the run to refresh from, and a run with a failed or missing shard is skipped and
+# said so. Artifacts expire after 7 days, so run this while they exist. Needs an authenticated gh. Run it whenever the
+# Go test summary warns "Go shard weights are stale" or the "Enforce fresh Go shard weights (main only)" step fails; see
+# TESTING.md 1.1 for the whole procedure.
+GO_WEIGHTS_RUNS ?= 5
+GO_WEIGHTS_MIN_RUNS ?= 3
+.PHONY: ci-go-weights-refresh
+ci-go-weights-refresh: ## Rewrite scripts/ci-go-test-weights.json from the last GO_WEIGHTS_RUNS (5) completed main CI runs whose shard artifacts verify; fails when fewer than GO_WEIGHTS_MIN_RUNS (3) are usable
+	python3 scripts/ci-go-test-shards.py refresh-weights --runs $(GO_WEIGHTS_RUNS) --min-runs $(GO_WEIGHTS_MIN_RUNS)
+
 .PHONY: skill-test
-skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI runs this); SKILL_SUITES="a b" on the command line runs only those suites
+skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI coverage: .agents/skills/_shared/local-validation.md); SKILL_SUITES="a b" on the command line runs only those suites
 	@set -f; \
 	if [ "$(origin SKILL_SUITES)" = "environment" ] || [ "$(origin SKILL_SUITES)" = "environment override" ]; then \
 	  echo "skill-test: SKILL_SUITES is set in the environment; pass it on the command line: make skill-test SKILL_SUITES=\"a b\"" >&2; exit 2; \
@@ -178,7 +191,7 @@ test-prereq: ## Check go / docker / ansible availability
 
 playbook-lint: ## L1 syntax (blocking) + L2 lint (advisory) over ALL playbooks — no VM needed
 	@fail=0; \
-	for pb in playbooks/apply/*.yml playbooks/verify/*.yml playbooks/check/*.yml; do \
+	for pb in playbooks/site.yml playbooks/preflight.yml playbooks/apply/*.yml playbooks/decommission/*.yml playbooks/verify/*.yml playbooks/check/*.yml; do \
 	  [ -e "$$pb" ] || continue; \
 	  printf '── syntax-check %s\n' "$$pb"; \
 	  ansible-playbook --syntax-check "$$pb" || fail=1; \
@@ -213,7 +226,7 @@ identity-ssh-cache-live-test: ## Require an external private fixture config for 
 .PHONY: identity-ssh-cache-test identity-ssh-cache-live-test
 
 identity-secret-test: ## Require real Ansible for password transport, failure, cleanup and rerun regressions (issue 118).
-	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^(TestRegression_(IdentitySecret.*|IdentityPassword.*|IdentityPasswdFailureFailsTheRun|FreeIPAKinitTasksPassPasswordUnchanged|StdinHarnessDetectsAShellSpelling|KadminCpwOutcomesAreJudgedFromItsOutput|AuditLogDummyWrite.*|AuditFileStatsSkipTheChecksum|HostauthzDemoPasswordDefaultsResolveOnce|NoSecretInCommandText|FreeIPANFSServerAdminPasswordDriftGate|FreeIPANFSServerAdminPasswordGateIsVisible)|TestIdentityDriftSharedNormalizationInAnsible)$$' ./internal/spec/
+	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^(TestRegression_(IdentitySecret.*|IdentityPassword.*|IdentityPasswdFailureFailsTheRun|FreeIPAKinitTasksPassPasswordUnchanged|StdinHarnessDetectsAShellSpelling|FreeIPAInstallerArgvPassesPasswordUnchanged|InstallerArgvHarnessDetectsExpansion|KadminCpwOutcomesAreJudgedFromItsOutput|AuditLogDummyWrite.*|AuditFileStatsSkipTheChecksum|HostauthzDemoPasswordDefaultsResolveOnce|NoSecretInCommandText|FreeIPANFSServerAdminPasswordDriftGate|FreeIPANFSServerAdminPasswordGateIsVisible)|TestIdentityDriftSharedNormalizationInAnsible)$$' ./internal/spec/
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 5m -run '^(TestYAML11NonStringMatchesAnsible|TestAnsibleTagsMatchTheClassifier|TestRosterRenderedFieldsMatchAnsible|TestRosterUnsafeScopeMatchesAnsible|TestImplicitVarNamesAreNeverUndefinedInAnsible|TestRosterUserPasswordValuesMatchAnsible|TestRosterUserPasswordValuesInIsolatedRuns)$$' ./internal/inventory/
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestRegression_IdentitySecretDriftProbe' ./internal/accessgrants/
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 8m -run '^(TestIdentitySecretDriftCommands|TestPrecheckRosterReferencesFactsMatchAnsible|TestRosterReferencesHonorUnsafeAboveTheValue|TestRosterPasswordReference|TestGolangRunVars)' ./cmd/pilot/cmd/
@@ -236,6 +249,11 @@ freeipa-server-pool-test: ## Include tasks/freeipa-server-pool.yml twice on one 
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 5m -run '^TestRegression_FreeIPAServerPool' ./internal/spec/
 
 .PHONY: freeipa-server-pool-test
+
+container-host-alias-test: ## Run the Prometheus sidecar, pilot-prometheus, Thanos Store/Compactor and Promtail containers against real Docker (issue 506: an alias pinned only in the host /etc/hosts is invisible to a container on a user-defined bridge) with a resolver-independent alias, plus the alias-mode and IP-literal gates in real Ansible, with mandatory Docker and Ansible.
+	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 20m -run '^(TestRegression_ContainerHostAlias|TestRegression_AliasModeFollowsTheEndpointHost$$|TestRegression_S3AliasModeIsOneDefinition$$|TestRegression_S3DestinationGateFollowsTheAliasMode$$|TestRegression_ContainerAlias)' ./internal/spec/
+
+.PHONY: container-host-alias-test
 
 site-day2-roles-test: ## Run the real freeipa-server-replica pre_tasks (G-ip, G-pool and G-resolve gates and its serial: 1, issue 362) and its rsyslog-follows-the-hostname probe and restart (round-32 F3, issue 343), and ask real ansible-playbook which tasks the site.yml tags of the two imported day-2 roles select, with mandatory real Ansible.
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestRegression_SiteDay2Roles' ./internal/spec/

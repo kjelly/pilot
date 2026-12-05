@@ -33,6 +33,11 @@ prometheus_site_label: ""
 # 的 SeaweedFS S3 gateway),或改用下面註解的 thanos_s3_endpoint 完全覆寫成
 # 外部/獨立 S3。兩者都不填,apply 會在任何 mutation 前直接 fail。
 #
+# 別名 thanos_s3_alias(預設 thanos-s3-backend)解析出的 IP 會 pin 進主機的
+# /etc/hosts,也會以 etc_hosts 寫進 pilot-thanos-sidecar 容器:容器用 Docker
+# 內建 DNS,讀不到主機的 /etc/hosts。走外部 S3(thanos_s3_endpoint 的 host 不是
+# thanos_s3_alias)時容器不加別名。
+#
 # **必須跟 thanos-query.example.yml 那台指到同一個 S3 服務、同一個
 # thanos_s3_bucket**,否則中央的 Store Gateway 讀不到這一站上傳的資料。
 thanos_s3_target_host: ""
@@ -138,6 +143,9 @@ thanos_s3_target_host: ""
 # apply playbook 就不會 render `alerting.alertmanagers` 區塊(escape hatch,
 # 見 spec §1.5),Prometheus 仍會評估 seed rules 但告警推不出去——適合
 # 「先起 Prometheus、後再上 Alertmanager」的階段性部署。
+#
+# 別名 alertmanager_alias(預設 alertmanager-backend)解析出的 IP 會 pin 進主機的
+# /etc/hosts,也會以 etc_hosts 寫進 pilot-prometheus 容器(原因同上)。
 #
 # 留空等於 `prometheus.md` C11 預期 fail,見 spec §5 例外。
 # alertmanager_target_host: ""

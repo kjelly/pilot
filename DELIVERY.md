@@ -659,7 +659,8 @@ docker run --rm -it \
 | Wazuh 中央伺服器(FIM/who-data 告警引擎 + CVE 弱點掃描；Docker 部署，主機需先過 docker preflight) | `playbooks/apply/wazuh-manager-apply.yml` | `wazuh-manager`（需至少 4 vCPU/8GB RAM/50GB 磁碟，見 `docs/runbooks/wazuh-manager.md` §5） |
 | Wazuh agent(檔案完整性監控 FIM + auditd who-data) | `playbooks/apply/wazuh-fim-apply.yml` | `wazuh-fim` |
 | S3 相容物件儲存(SeaweedFS) | `playbooks/apply/seaweedfs-s3-apply.yml` | `seaweedfs-s3` |
-| 跨主機通用備份到 S3(restic) | `playbooks/apply/restic-backup-apply.yml` | `restic-backup`（需先有 S3 目的地，見 `docs/runbooks/restic-backup.md` §5 的 SeaweedFS 匿名模式/簽章相容性注意事項） |
+| 跨主機通用備份到 S3(restic) | `playbooks/apply/restic-backup-apply.yml` | `restic-backup`（需先有 S3 目的地，見 `docs/runbooks/restic-backup.md` §5 的 SeaweedFS 匿名模式/簽章相容性注意事項；備份 timer 預設不安裝，要排程請設 `restic_backup_timer_enabled: true`；client 不再執行 forget/prune） |
+| 共用 restic repository 的集中保留與修剪 | `playbooks/apply/restic-maintenance-apply.yml` | `restic-maintainer`（只需一台，且必須同時屬於 `restic-backup`；沒有這一台，repository 不會被修剪，見 `docs/verification/restic-maintenance.md`） |
 | OS 補丁 SLA | `playbooks/apply/os-patch-sla-apply.yml` | 依 `-e patch_stage=` |
 
 > 每支 apply playbook 的檔頭註解都有完整的參數與範例（用 `docker run --rm pilot-cli:latest cat playbooks/apply/<role>-apply.yml | head -50` 看）；
@@ -741,7 +742,7 @@ docker run --rm -it -v "$HOME/.ssh:/root/.ssh:ro" -v "$(pwd)/inventory.yml:/pilo
 > 換句話說:**「指定 stage」不是永遠的必要條件,只有在機器已經被歸進 `staging`/
 > `prod` 時才變成必填**;「服務角色 group 有填這台機器」則永遠必要。
 
-**`playbooks/apply/*.yml` 全部 20 支都有這個 gate,規則一致,沒有例外**
+**`playbooks/apply/*.yml` 的每一個 play 都有這個 gate,規則一致**(規則與檢查見 AGENTS.md §4.3)
 （`os-patch-sla-apply.yml` 的旗標名稱不同,是 `-e patch_stage=`，不是
 `-e stage=`,其餘用法一致,詳見該檔頭部註解）:
 

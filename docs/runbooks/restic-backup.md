@@ -1,7 +1,8 @@
 # Runbook — restic-backup（跨主機通用 restic 備份到 S3）
 
 > 撰寫日期：2026-07-06 (UTC)；v1.1 補 FreeIPA 災難復原演練（見 §6）
-> 對齊：`docs/verification/restic-backup.md`（v1.1）、`playbooks/apply/restic-backup-apply.yml`
+> 對齊：`docs/verification/restic-backup.md`（v1.6，見 §5.1）、`playbooks/apply/restic-backup-apply.yml`、
+> `docs/verification/restic-maintenance.md`、`playbooks/apply/restic-maintenance-apply.yml`
 > 維護者：sre
 >
 > v1.2 (2026-07-17)：原本獨立的可重複步驟清單
@@ -280,6 +281,49 @@ restic 的快照是累加的，不是覆寫的，這也是選它而非單純 `ta
 | **Bug 3 — apply playbook 原本只支援 Debian（`apt`），對 EL 系（FreeIPA server 用的 AlmaLinux 9）100% 會 fail** | `docs/verification/restic-backup.md` C1 原本用 `dpkg -s restic`，EL 系沒有 `dpkg` 指令，會直接以 rc=127 誤判成「沒裝」；EL9 BaseOS/AppStream 也沒有 `restic` 套件本身，需要 EPEL。這是本次拿真實 FreeIPA server（EL9）當備份對象才第一次踩到的組合——先前所有實測都在 Ubuntu vm-target 上做 | `restic-backup-apply.yml` 新增 `ansible_os_family` 分流：`Debian`→`apt`；`RedHat`→先 `dnf install epel-release` 再 `dnf install restic`。checklist C1 改成套件管理器中立的 `command -v restic`（見 spec v1.1 變更紀錄）|
 | **Bug 4 — systemd oneshot service 底下 `restic` 找不到 `$HOME`，備份直接失敗** | `Fatal: ... unable to open cache: unable to locate cache directory: neither $XDG_CACHE_HOME nor $HOME are defined`。systemd 啟動的 service（即使 `User=root` 隱含執行）預設不帶 `$HOME`，跟互動式 shell 不同；`restic` 需要 `$HOME` 定位本機 metadata cache 目錄 | 備份腳本（`pilot-restic-backup.sh`）開頭補 `export HOME=/root`；Step 10 的唯讀 precheck 也補上同一行，兩處呼叫 `restic` 的地方都要一致 |
 | **Bug 5 — 目的地 bucket 若從未存在，`restic`（`restic snapshots`／`restic init`）不會快速失敗，而是用遞增 backoff 重試到看起來像卡死** | SeaweedFS S3 gateway **不會**在 `PutObject`/`CreateBucket` 時自動生出不存在的 bucket（跟部分「隱式建立 bucket」的 S3 相容實作行為不同）；`restic` 的 S3 後端把「bucket does not exist」歸類成可重試錯誤，backoff 從 1s 開始每次翻倍，真的等到失敗可能要數十分鐘，观察上跟「hang 住」幾乎沒有分別。本次 FreeIPA 演練第一次 apply 就撞到——因為 `restic_s3_bucket` 預設值 `pilot-restic-backup` 從未在 SeaweedFS 上建立過（`seaweedfs-s3-apply.yml` 只會建它自己的 smoke bucket `pilot-s3-smoke`）| **兩層修法**：(1) 操作面——走本專案 SeaweedFS 目的地時，首次套用 `restic-backup-apply.yml` 前，先在該 SeaweedFS host 用 `weed shell` 手動建好 `restic_s3_bucket`（預設 `pilot-restic-backup`）：`sudo docker exec pilot-seaweedfs sh -c "echo 's3.bucket.create -name pilot-restic-backup' \| weed shell"`（跟 `seaweedfs-s3-apply.yml` 建自己 smoke bucket 用的是同一招）；(2) 程式面防禦——`restic-backup-apply.yml` 的 Step 10 precheck 與腳本內的 `restic snapshots`/`restic init` 呼叫全部包一層 `timeout 60`，即使真的忘記先建 bucket，也會在 60 秒內乾淨失敗並留下清楚的 rc 而不是無限期看似卡住 |
+| **升級注意（#360）— 既有 repository 的 `restic_password` 含偶數個單引號 `'` 時，升級到修正後的 playbook，下一次 apply 會 fail closed（apply 持續失敗，直到加好 key）** | 修正前 Step 4 把每個值包成 `export RESTIC_PASSWORD='<值>'`。密碼裡的 `'` 成對（例如 `a''b`）時，這一行對 shell 仍是合法語法：`.` 讀進來不報錯，但 shell 讀到的不是設定的位元組：成對的引號被吃掉，落在引號之外的部分被 shell 處理（空白斷詞、`$`／`\`／反引號展開，`x'$(...)'y` 這種值裡的指令還會由讀這個檔的 root shell 執行）。所以那組密碼先前已經 `restic init` 過的 repository，實際是用**被改寫後的有效密碼**初始化的，不是 inventory／vault 裡設定的那串。奇數個 `'` 在修正前一般會讓檔案在結尾留下未結束的引號（syntax error），Step 10a 在 `restic init` 之前就失敗，所以通常沒有 repository 是用那種密碼建立的。修正後 Step 4 以 `quote` 輸出，shell 讀回的就是設定的位元組；Step 10a 的 `restic snapshots` 因此用設定的密碼開不了既有 repository，印出 `restic repository exists but could not be opened; refusing to initialize over it` 並失敗（fail closed：不會在既有 repository 上另外 `restic init`，也不會用設定的密碼對它備份）；apply 持續失敗直到加好 key。rescue 只還原這次 run 改過的東西：env 檔、備份腳本與 unit 檔回到升級前的內容，timer 只在這次 run 動過它時才還原成記錄的狀態，所以升級前已經在跑的備份仍用升級前的 env 檔（也就是舊的有效密碼）繼續，不會停擺 | 升級**之前**，先用舊的有效密碼（修正前 apply 渲染出的 env 檔被 shell 讀進來之後 `RESTIC_PASSWORD` 的值）對既有 repository 做 `restic key add`，把 inventory／vault 設定的密碼新增為第二把 key，再 apply 修正後的 playbook；兩把 key 都開得了 repository，備份不中斷。新 key 確認可用、不再需要舊的有效密碼之後，才考慮用 `restic key remove` 移掉舊 key。已經升級並撞到上述失敗的主機，復原做法相同（rescue 已把 env 檔還原成升級前的內容，舊的有效密碼就是 shell 讀進那個檔案之後 `RESTIC_PASSWORD` 的值；全新主機的第一次 apply 失敗時 env 檔則被移除），加完 key 再重跑 apply。密碼不含 `'` 的 repository 不受影響：修正前整個值落在單引號內、被原樣保留，修正後也是，兩邊讀到的值相同 |
+
+### 5.1 v1.6 行為變更（kjelly/pilot#473、#360、#399）
+
+> **狀態**：本節是 `restic-backup-apply.yml` v1.6 與新 component `restic-maintenance` 的**操作契約**。
+> 行為已用真實 ansible（假 `systemctl`）與真實 restic 在本機測過（`internal/spec/restic_*_test.go`），
+> 並依 AGENTS.md §1.4 在 vm-target 的多節點拓樸實跑（L3 check-mode、apply、verify、冪等、失敗注入、鎖行為量測與
+> decommission）；目前有效的節點、OS、verdict 與未涵蓋範圍只在
+> [LATEST.md](../evidence/restic-maintenance/LATEST.md)，這裡不重複數字。§1–§6 其餘內容描述的是 v1.5 以前的實測，節內凡提到
+> 「每台自己 `forget --prune`」「apply 後自動排程」之處，以本節為準。
+
+| 項目 | v1.5 以前 | v1.6 | 操作者要做什麼 |
+|------|-----------|------|----------------|
+| 備份排程 | 每台 `restic-backup` 主機 apply 後自動安裝並啟用 timer | **預設不安裝** timer；只裝 restic、env 檔、備份腳本與 `restic-backup.service`，備份只能手動 `systemctl start restic-backup.service`。`restic_backup_timer_enabled: true` 才安裝；明確 `false` 移除既有 timer；未設定時不動既有 timer | 要排程的主機在 host_vars 或 group_vars 明確設 `restic_backup_timer_enabled: true` |
+| 保留與修剪 | 每台 client 備份腳本結尾都跑 `forget --keep-* --prune`，**沒有 `--host`**，共用 repository 時每台用自己的保留數修剪全部主機的快照（#473） | client 只做 `restic backup --host <inventory 名稱，小寫>`，不再 forget／prune。由 inventory 裡**唯一一台** `restic-maintainer` 主機，對每個 member 各跑一次 `restic forget --host <member>`（套用該 member 自己的 `restic_retention_*`），最後只 `restic prune` 一次 | 把一台 `restic-backup` member 同時加進 inventory 的 `restic-maintainer` group（見 `group_vars/restic-maintainer.example.yml`）；沒有 maintainer 時 apply 只警告，repository 不會被修剪 |
+| env 檔寫法 | 每個值以單引號包住（`export X='…'`），含 `'` 的秘密會讓 `. /etc/pilot/restic-env` 語法錯誤，精心構造的值能在 root shell 執行指令（#360）| 每個值經 `quote` filter 寫成 shell 安全的字串，sh／dash／bash 讀回的位元組與設定一致 | 不需動作；既有主機下次 apply 會重寫 env 檔 |
+| 失敗時的 rescue | 不論哪一步失敗，一律停用 timer、刪掉 env 檔（#399）| 只還原**這次 run 改過的東西**：env 檔、備份腳本與兩個 unit 檔回到執行前記錄的內容（執行前不存在就移除）；timer 只在這次 run 動過它時才還原成記錄的 enabled／active 狀態。沒改到任何東西的失敗（例如 S3 暫時連不上）完全不動健康主機的 timer 與憑證 | 不需動作；rescue 的最終訊息會如實說明做了什麼、沒動什麼 |
+
+**既有環境升級**（v1.5 以前已經有排程的主機）：
+
+1. 第一次套用 v1.6 時，沒有設定 `restic_backup_timer_enabled` 的主機會輸出
+   `WARN(restic_legacy_timer_untouched)`：舊 timer 被**保留不動**（它改跑 backup-only 腳本），沒有被移除。
+   同時 `docs/verification/restic-backup.md` 的 C8／C9 會對這台主機 fail——這是刻意的，讓「舊 timer 還在、意圖未宣告」的狀態可見。
+   C8／C9 輸出 `1` 是「已讀到 timer 的狀態、與意圖不同」；輸出 `2` 是讀不到狀態（`systemctl show` 失敗）、值不在白名單，或 `RESTIC_TIMER_ENABLED` 不是 `true`／`false`，這兩種都是 FAIL。
+2. 決定每台主機的意圖：要保留排程就設 `restic_backup_timer_enabled: true`，不要就設 `false`（會移除既有 timer）。
+   值必須是布林，打錯字（例如 `ture`）會在任何變更之前被 gate 擋下，不會被當成 `false` 而移除 timer。
+3. 指定 maintainer。沒有時，只要有任何 member 在跑 timer，apply 就輸出 `WARN(restic_no_maintainer)`。
+4. 已知未涵蓋：v1.5 以前記錄的快照，`host` 欄位是 OS hostname，與 v1.6 起固定的 `--host <inventory 名稱>`
+   不同時，maintainer 的 `forget --host` 比對不到那些舊快照，也就不會修剪它們（遷移方式待實測，
+   見 `docs/verification/restic-maintenance.md` §5）。
+
+**退役 maintainer（`restic-maintenance` decommission）**：`restic-maintenance.service` 是 oneshot，修剪可能跑很久。
+decommission 會先停 timer，再把正在執行的 service 以 `systemctl stop` 停掉，兩個 unit 的 `ActiveState` 都是
+`inactive` 或 `failed` 之後才移除腳本與 unit 檔；停不掉、或 `systemctl show` 回答不了，整次 decommission 失敗、
+檔案保留，`pilot host decommission resume` 會重試，`inspect` 也不會把仍在執行的主機報成已完成。
+已記錄的限制（**尚未實測**，待在 VM 上擷取後補進 evidence）：systemd 的預設停止流程是先 SIGTERM、`TimeoutStopSec`
+（預設 90 秒）之後 SIGKILL，被 SIGKILL 的 `restic prune` 可能在 repository 留下一把過期的獨占鎖，
+其他 member 的備份會被擋到 restic 判定這把鎖過期為止；這是文件化的限制，不是已證實的行為，也沒有程式去清它。
+被停掉的執行中 service 會以 `failed` 狀態結束（真實 systemd 實測），移除 unit 檔之後仍殘留為 not-found／failed，讓 `systemctl is-system-running` 回 `degraded`；decommission 移除檔案後會對 `failed` 的 unit 執行 `systemctl reset-failed` 清掉它。
+
+**範圍之外**：systemd `EnvironmentFile=` 的同類問題（agent-controller、detection-engine）追蹤在 #390，
+S3 秘密寫進手寫 JSON／YAML（SeaweedFS `s3.json`、Thanos／Prometheus `objstore.yml`）追蹤在 #391。#399 的另一半
+`host-monitoring`（rescue 無條件停用 node_exporter）在同一個 PR 處理，見 `docs/runbooks/host-monitoring.md` §4b。
 
 ---
 
@@ -684,3 +728,5 @@ go run ./cmd/pilot vm-target list   # 確認為空
 | 2026-07-06 | v1.0 | 初版：restic 備份到 S3（預設本專案自建 SeaweedFS S3 gateway），實測踩到「匿名 S3 gateway 對簽章 client 拒絕」的真事故，修法為掛 SeaweedFS identity 設定；驗證通過 10/10、冪等重跑 changed=0、逐主機自訂路徑正確累加快照、負向測試（無目的地）在任何 mutation 前乾淨失敗 | sre |
 | 2026-07-06 | v1.1 | 新增 §6：用 FreeIPA server/client 做完整的備份/故障/還原演練，實測踩到並修好 3 個真事故（EL9 不支援、systemd oneshot 缺 `$HOME`、SeaweedFS bucket 不存在時的 retry storm，見 §5 Bug 3–5），演練最終 PASS：server/client/restic-backup 三份 spec 故障前後皆綠燈 | sre |
 | 2026-07-17 | v1.2 | 文件整併：`restic-backup-dr-drill-test-plan.md` 併入 §6（該檔已歸檔），§6 從「證據記錄」升級為「證據記錄+可重跑步驟清單」二合一。§6.3 起（FreeIPA 部署、restic apply、故障注入、還原、三份 spec 重驗）於本次整併時重新實跑，全部 PASS；發現並記錄 2 個新事項：(1) C16 verify 緊接 apply 之後有短暫 race，重跑即過；(2) `ipa_setup_dns`/`ipa_setup_ntp` 實際預設 `true`，跟 `freeipa-server.md` 文件記載的 `false` 不一致——已在同一次整併作業修好 `freeipa-server.md`（v1.3）。新增建立可辨識標記檔、確認其被最新快照收錄的步驟，加強 DR 證據力；新增 §6.9 統一 DR 專屬 gotcha 表 | sre |
+| 2026-11-19 | v1.3 | §5 新增「升級注意（#360）」：Step 4 的 env 檔改用 `quote` 輸出後，含偶數個 `'` 的既有 `restic_password` 會讓 Step 10a 以 fail closed 結束、備份停擺；升級前須先用舊的有效密碼對既有 repository `restic key add` 加入設定的密碼 | pilot |
+| 2026-12-01 | v1.6 | **目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`**（kjelly/pilot#473、#360、#399）：新增 §5.1。client 備份腳本不再執行 `forget --prune`，改由新 component `restic-maintenance` 對每個 member 逐主機套用保留；備份 timer 預設不安裝（`restic_backup_timer_enabled`）；env 檔改用 `quote` filter；rescue 只還原這次 run 改過的東西。以真實 restic 與真實 ansible（假 `systemctl`）的本機行為測試證明：maintainer 不會修剪其他主機的快照（突變驗證：拿掉 `--host` 會得到 host-a=3、host-b=3，即 #473 的原始症狀）、20 種含引號／`$()`／反引號的秘密原樣讀回且不執行指令、失敗在變更前發生時健康主機的 timer 與憑證不動 | pilot（草稿）|

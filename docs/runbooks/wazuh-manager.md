@@ -113,3 +113,223 @@ while containers remain running. Official image default credentials must be
 rotated before production. Manager configuration injection requires container
 recreation; the official initialization path is unsafe to assume on a plain
 restart.
+
+### 3.1 Controlled upgrade of the central stack
+
+An existing stack changes release only through the coordinator's controlled upgrade (cold backup of every
+persistent volume, switch, verification, rollback). The supported transitions are listed once, in the
+coordinator's `CENTRAL_TRANSITIONS`, and repeated here and in the spec:
+
+| 來源 | 目標 | 入口 |
+|------|------|------|
+| 4.14.1 | 4.14.9 | 直接以 `ansible-playbook` 帶單次 `-e wazuh_upgrade=true`（既有入口，已有 candidate evidence） |
+| 4.14.1 | 4.14.11 | `pilot hotfix wazuh-manager-upgrade`（目標與授權由 pilot 固定帶入） |
+
+The single-use authorization must never be an inventory or contract variable, and `pilot deploy` has no entry of
+its own for it (its generic `-e` and vars-file inputs would pass whatever an operator wrote there, so keep it out
+of vars files too). For 4.14.1 to 4.14.11 (the fix for the authd registration
+race of #476) run the hotfix, see [hotfix-wazuh-manager-upgrade](hotfix-wazuh-manager-upgrade.md): it observes the
+manager, previews the upgrade with `--check --diff`, asks for confirmation, applies, and reads the native release
+back. Its fixed input includes the rsyslog acknowledgement, so running it confirms the shared-rsyslog downtime and
+possible replay for a manager that already has a host reader; it never migrates or changes forwarding settings.
+
+Before upgrading, the manager registry must hold no agent whose version is `(null)` (never connected), pre-4.14 or
+newer than the target (see section 3). After the upgrade, set `wazuh_docker_version` of the manager group to
+`4.14.11` with a configuration change; otherwise a later ordinary deployment is refused at wazuh-manager by the
+downgrade protection. Each attempt keeps a cold backup under `/var/backups/pilot/wazuh` that is never cleaned
+automatically (spec section 2, known limitation). An interrupted upgrade leaves a journal that blocks ordinary runs;
+it is recovered only with the break-glass parameters of the spec, on the deployment host.
+
+## 4. 版本交易與 rsyslog 資格化（Issue #491）
+
+中央版本交易會暫停共用的 rsyslog，並把保留的 cursor／queue 交給**同一個 native rsyslog** 日後重播。因此交易在
+停機前先資格化這個 rsyslog；契約見 [wazuh-manager spec](../verification/wazuh-manager.md) 的「rsyslog build 的資格化」。
+這一節寫操作者需要知道的規則與處置，不累積執行紀錄：最多附一兩句目前有效的實跑摘要，真實主機上的 probe 與真實 SRU 交易的日期、
+revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.md) 為準。
+
+### 4.1 合格的 build 是「系列＋套件完整性＋行為」，不是 hash 清單
+
+- 合格範圍很窄，不是「任何 rsyslog」：Ubuntu 24.04、套件 `rsyslog` 版本 `8.2312.0-3ubuntu<N>`（SRU 會帶 `.<M>`）、amd64、
+  classic linked-list queue、tcp transport。仍不支援 `queue.diskqueuetype`。其他一律在任何停機或 mutation 之前被拒絕。
+- 被治理的檔案（rsyslogd、`imfile.so` 與其他經 omfwd／imfile 載入的 rsyslog 模組；reader 啟動前會執行或讀取的
+  `rsyslog.service`、`reload-apparmor-profile`、`dash`、`aa-status`、`apparmor_parser`、`parser.conf`）必須是各自
+  Ubuntu 套件出貨的檔案：由該套件擁有、沒有被別的套件 divert、root 擁有、不可被他人寫入、單一 hard link、內容 md5 與套件的
+  checksum 清單相符，且 `dpkg --verify` 沒有回報它們。
+- admission 另外跑一次行為 probe（約十秒）：用一個私有的 rsyslogd 實際驗證「寫入 queue、停止、再啟動後每筆訊息恰好重播一次、
+  cursor 不變」。probe 不碰 production reader 的 process、spool 與 port；中途被中斷（例如 coordinator 被 SIGKILL）時，殘留的 probe transient unit 最多再存活
+  `RuntimeMaxSec=300` 秒，這段期間下一次 admission 以 `unknown additional native reader invocation` 拒絕（fail closed：不停機、不碰 Wazuh stack 與 reader；playbook 仍會先冪等地重新複製 coordinator 與 helper 檔案），
+  等幾分鐘再重試即可；unit 結束後，下一次 admission 的 sweep 會清掉殘留（`/var/spool/rsyslog` 與 `/etc/rsyslog.d` 兩處名稱以
+  `pilot-wazuh-probe-` 開頭的目錄）。
+- probe 執行時 kernel log 會出現 AppArmor `DENIED` 行，每個 probe rsyslogd 啟動約 3 行（`profile="rsyslogd"`、`comm="in:imfile"`，open `/`、`/var/`、`/var/spool/`）。
+  production reader 每次（重新）啟動也有 3 行（同樣的 profile 與 comm，open `/`、`/var/`、`/var/lib/`，pid 是 production rsyslog 的 MainPID），
+  所以 reader 已啟用時，一次版本交易通常多出 9 行（兩個 probe 加上 production reader 的重新啟動）；reader 已停用、有保留資料（probe 會執行）時沒有 imfile，只有兩個 probe 的 6 行；已停用且沒有保留資料時不跑 probe，不會多出任何一行。它們不影響 probe 或 reader 的結果，不需要處理。
+- probe 的權限邊界：coordinator 以 root 執行，但 `/var/spool/rsyslog` 與交出之後的 probe 私有目錄屬於私有 rsyslogd 降權後的 `syslog` 帳號，
+  那個帳號隨時能改名、替換（symlink、FIFO、它自己的目錄）或刪除那裡的任何名稱。所以 probe 只做三件事：(1) 設定檔放在 root 控制的
+  `/etc/rsyslog.d/pilot-wazuh-probe-<id>/probe.conf`，`-N1` 與兩次啟動（都以 root 讀設定，之後才降權）只讀它，而且在任何指令、
+  任何目錄建立之前先確認 `/etc/rsyslog.d` 與每一層上層目錄由 root 擁有、群組與其他人不可寫、不是 symlink（唯一的例外：帶 sticky bit、
+  群組或其他人可寫的上層目錄，例如 `/tmp`，而且只有在路徑上的下一層也由 root 擁有時才接受；`/etc/rsyslog.d` 本身沒有例外，實際主機的 `/`
+  與 `/etc` 也不會用到這個例外）；(2) spool 內 root 的每一次
+  寫入都經由已開啟的目錄描述子，並在把私有目錄交給 `syslog` 之前完成（交出是最後一次寫入），來源檔只在寫入當下量測一次，之後不再開啟；
+  (3) 交出之後 root 只讀（不跟隨 symlink、不等待 FIFO、有上限）與移除（同樣在描述子之下、不跟隨、有深度與項目數上限）。
+  probe 自己的接收端（本機隨機 port，任何本機使用者都找得到）也有上限：資料總量上限由 probe 送出的內容推導（`LINES × (WIDTH + FRAME) × COPIES`，
+  約 100 KiB，是正常流量的二十倍以上，讓重複重播的 rsyslogd 仍被計數並由 judge 以「恰好一次」拒絕），整個接收期間累計接受的連線最多 4 條（已關閉的連線也算，不是同時連線數）；超過任一個就以固定字面值拒絕，而且接收端的 thread 與 socket 一律關閉。
+  cursor 的內容也是外來輸入：巢狀深度超過 JSON parser 上限的檔案（遠小於大小上限）與其他無法解析的內容一樣，當作不是 cursor。
+  已知限制：被入侵的 `syslog` 帳號仍能偽造私有 rsyslogd 回報的內容（它本來就控制 production reader 的 spool），所以 probe 的判定
+  不是對抗那個帳號的證據；它做不到的是經由 probe 對 probe 自己物件以外的東西造成 root 的效果、讓 root 的 rsyslogd 讀到它改過的設定，
+  或讓 coordinator 卡住或耗盡資源。
+- FIM 可能會看到 probe：manager 本身跑在容器裡，它自己的 syscheck 看不到主機的 `/etc`；但同一台主機若也套用了 `wazuh-fim`
+  （`wazuh_fim_directories` 預設含 `/etc`，開 who-data），主機的 FIM 會看到 `/etc/rsyslog.d`。每次 admission 都會在 `/etc/rsyslog.d` 下建立
+  `pilot-wazuh-probe-<id>/probe.conf`，並在 probe 結束時移除（被中斷時，殘留 unit 結束後由下一次 admission 的 sweep 移除），所以在這種主機上每次 admission 會
+  留下成對的新增與刪除事件。這是預期的，不是設定被竄改；名稱前綴 `pilot-wazuh-probe-` 可用來辨認。
+
+### 4.2 什麼時候會資格化
+
+| reader 狀態 | 資格化 | 原因 |
+|-------------|--------|------|
+| 從未設定 | 不資格化 | 沒有 engine 保留的資料 |
+| 已停用、沒有保留 cursor／queue | 不資格化 | 同上；一般 enable／migration 路徑維持原樣 |
+| 已停用、保留 cursor 或 queue | 資格化 | 日後重播這些資料的是這個 build |
+| 已啟用 | 資格化 | 同上，另要求 live process 映射的 `imfile.so` 與磁碟上的一致 |
+
+「保留 cursor」以 reader spool 裡的 `state/` 目錄是否存在判斷，不看裡面有沒有 cursor 檔：只刪掉 cursor 檔、留下空的 `state/`，
+版本交易仍會跑 probe（保守的方向：多跑一次 probe，不會漏掉資格化）；`state/` 與 queue 檔（spool 裡名稱以 `wazuh_alerts` 開頭的檔案）都不存在時才不資格化。
+
+`--check`／preview 只做靜態檢查（系列與套件完整性），不啟動 probe，也不改變 Wazuh stack、reader 或套件（preview 仍可能建立 writer／lock 與執行 metadata，見 spec）；probe 只在真正的 admission 執行一次。
+
+### 4.3 套件更新（SRU）
+
+- **兩次交易之間**：Ubuntu 的 rsyslog／apparmor／dash 安全更新不需要任何動作。系列不變、套件完整性成立、probe 通過，
+  下一次 admission 就自動資格化新 build；不必擷取新 hash，也不必改 pilot。
+- **交易進行中**：admission 記錄了當時 build 的 identity。交易途中 build 改變（常見原因是 unattended-upgrades 在交易期間
+  安裝了更新）時，下一個 boundary 以 `native reader software/engine changed before an effect`（rsyslog）或
+  `reader prestart execution/input authority changed`（apparmor／dash／unit）fail closed，不會自動重新資格化。處置：
+  沒有 hold 時，交易途中換版之後**沒有可靠的續行路徑**：apt 通常已經點名不到被取代的版本；即使用快取的 `.deb` 裝回 admission 時的版本，
+  prestart 成員的 inode 與 ctime 已經改變，recovery 入口仍以 `reader prestart execution/input authority changed` 拒絕（在拋棄式 target 上實跑過）。
+  已經發生時，保留 journal 與 `/var/backups/pilot/wazuh` 的備份，不要手動改 journal，回報並人工處理（kjelly/pilot#493 追蹤）。
+  可靠的作法是下面的預防。
+- **預防**：版本交易期間，以 apt 的 hold 機制 hold `rsyslog`、`apparmor`、`dash` 三個套件，並暫停 unattended-upgrades 與
+  apt-daily 計時器，交易結束後再解除。套件資格化接受被 hold 的狀態（`hi`）。下面兩個區塊以 root 在 bash 中執行；
+  直接貼進互動式 root shell 或當 script 跑都可以，拒絕時只結束區塊自己的 subshell（exit 1），不會登出。交易前記錄的現況寫在
+  root 專用的 `/root/pilot-wazuh-hold-record`（mode `0600`），解除區塊只讀這個檔案，所以兩個區塊不必在同一個 shell 或同一條連線裡執行。
+
+  交易前：先確認沒有 apt 正在安裝，記錄現況，再 hold 並暫停。`apt-daily.service` 或 `apt-daily-upgrade.service` 為 active、
+  dpkg lock 被持有（`fuser` 只要看到有 process 開著 `/var/lib/dpkg/lock-frontend` 就算，即使它沒有持鎖；這是保守的方向）、`fuser`／`apt-mark`／`systemctl` 不存在、`/var/lib/dpkg/lock-frontend` 不存在（無法判斷 lock），以及記錄檔已經存在
+  （代表上一次的 hold 沒有解除），都會在任何變更之前拒絕。拒絕時先等它結束、補裝 `psmisc`，或處理掉上一次的 hold 再開始：
+
+  ```bash
+  (
+    # root, bash. Every refusal below exits this subshell with 1 before anything is changed.
+    umask 077
+    record=/root/pilot-wazuh-hold-record
+    # 0. a record that is still there belongs to a hold that was never released
+    [ ! -e "$record" ] || { echo "$record exists: release (or inspect and remove) the earlier hold first" >&2; exit 1; }
+    for c in apt-mark systemctl fuser; do
+      command -v "$c" >/dev/null || { echo "$c is missing (fuser: apt-get install psmisc): cannot continue" >&2; exit 1; }
+    done
+    # 1. nothing may be installing right now
+    for u in apt-daily.service apt-daily-upgrade.service; do
+      s=$(systemctl is-active "$u")
+      echo "$u: $s"
+      case $s in active|activating|reloading|deactivating) echo "$u is running: wait for it to finish" >&2; exit 1 ;; esac
+    done
+    [ -e /var/lib/dpkg/lock-frontend ] || { echo "/var/lib/dpkg/lock-frontend is missing: cannot check the dpkg lock" >&2; exit 1; }
+    if fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then echo "dpkg lock is held: wait for the installer to finish" >&2; exit 1; fi
+    echo "dpkg lock: not held"
+    # 2. record what is there now (the release step restores only this record)
+    held_before=$(apt-mark showhold) || { echo "apt-mark showhold failed" >&2; exit 1; }
+    units_before=$(for u in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+      systemctl is-enabled --quiet "$u" && echo "$u"; done)
+    { echo "pilot-wazuh-hold-record v1"
+      printf '%s\n' "$held_before" | sed '/^$/d; s/^/hold /'
+      printf '%s\n' "$units_before" | sed '/^$/d; s/^/unit /'
+      echo end; } > "$record" || { echo "cannot write $record" >&2; exit 1; }
+    echo "recorded in $record:"; cat "$record"
+    # 3. hold the three governed packages and pause the unattended installers
+    apt-mark hold rsyslog apparmor dash || exit 1
+    systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || exit 1
+  )
+  ```
+
+  交易後：**只有交易已經結束時才執行**——交易成功完成，或交易失敗後已用同一個 owner 完成 recovery、journal 已清除
+  （`/usr/local/sbin/pilot-wazuh-transaction writer-inspect` 顯示 `"journals": []`）。recovery 以 `-e wazuh_recover=true -e wazuh_writer_resume_owner=<writer-inspect 顯示的 owner> -e wazuh_confirm_previous_operation_stopped=true`
+  重跑同一個 playbook（不帶這三個旗標時，交易以 `another Wazuh writer owns this host; inspect and explicitly resume if interrupted` 拒絕）。
+  交易失敗而 journal 還在時，先完成 recovery，
+  不要先解除 hold：解除之後 unattended-upgrades 可能更新 rsyslog／apparmor／dash，recovery 會以
+  `reader prestart execution/input authority changed` 拒絕，而且沒有可行的處置（見上）。區塊只解除記錄中原本沒有的 hold、
+  只重新啟用記錄中原本啟用的 unit，成功後移除記錄檔；記錄檔不存在或不完整時以訊息拒絕（exit 1），不解除任何東西。
+  不要憑記憶手動 `apt-mark unhold`：那會把操作者原本就 hold 的套件一併解除。
+
+  ```bash
+  (
+    # root, bash. Run it only when the version transaction is over: finished, or failed and recovered (journal cleared).
+    record=/root/pilot-wazuh-hold-record
+    for c in apt-mark systemctl; do
+      command -v "$c" >/dev/null || { echo "$c is missing: cannot restore the recorded state" >&2; exit 1; }
+    done
+    # no record, no release: nothing is unheld from memory or guesswork
+    [ -f "$record" ] || { echo "$record is missing: nothing recorded, nothing released" >&2; exit 1; }
+    [ "$(head -n1 "$record")" = "pilot-wazuh-hold-record v1" ] && [ "$(tail -n1 "$record")" = end ] ||
+      { echo "$record is incomplete or not a hold record: nothing released" >&2; exit 1; }
+    # release only the holds that were not there before
+    for p in rsyslog apparmor dash; do
+      grep -qxF "hold $p" "$record" || apt-mark unhold "$p" || { echo "cannot unhold $p" >&2; exit 1; }
+    done
+    # re-enable only the units that were enabled before
+    units=$(for u in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+      grep -qxF "unit $u" "$record" && echo "$u"; done)
+    [ -z "$units" ] || systemctl enable --now $units || { echo "cannot re-enable: $units" >&2; exit 1; }
+    rm -f "$record" && echo "released; $record removed"
+  )
+  ```
+
+  實跑摘要：在拋棄式 Ubuntu 24.04.4 target 上，hold 期間 `apt-get -y install rsyslog=<較新版>` 因
+  `E: Held packages were changed and -y was used without --allow-change-held-packages` 失敗、交易照常完成；解除後只還原交易前記錄的狀態
+  （交易前已 hold 的 `dash` 仍被 hold）。tested revision、日期與完整結果見 [current evidence](../evidence/wazuh-manager/LATEST.md)。
+
+### 4.4 要資格化一個新系列
+
+新的 rsyslog 系列（例如 Adiscon 8.2610：cursor schema 與 queue 檔案都已改變，目前 probe 以固定字面值拒絕它）
+**不是放寬 `RsyslogBuild.REVISION` 的 pattern 就能支援**。步驟：在一台拋棄式 target 上對該系列實際跑同一個 probe，
+把真實擷取（套件 dpkg 事實與 probe 觀察）放進 `internal/spec/testdata/native-captures/`；
+確認 probe judge 在該擷取上通過、在 negative control 上失敗；再同時更新 `RsyslogBuild` 的系列與 revision 範圍、
+`wazuh_rsyslog_qualification_test.py` 的案例與 wazuh-manager spec。不得手寫擷取內容代替真實輸出。
+
+### 4.5 拒絕訊息與處置
+
+所有訊息都是固定字面值，出現在 `error_kind=refused` 的 typed 結果中。下表只列與 rsyslog 資格化直接相關者。
+
+| 訊息 | 意義 | 處置 |
+|------|------|------|
+| `reader rsyslog series or Ubuntu revision has not been qualified` | 套件版本不是 `8.2312.0-3ubuntu<N>` | 換回受支援的 Ubuntu 套件；新系列依 4.4 另案資格化 |
+| `reader native software identity differs from qualification` | `rsyslogd -v` 的系列與套件不符（只在套件完整性判斷通過之後才執行 `rsyslogd -v`，被判定不是套件檔案的 `rsyslogd` 不會被執行） | 同上；檢查 `/usr/sbin/rsyslogd` 是否為套件的檔案 |
+| `reader governed package is not cleanly installed` | 被治理的套件不是 installed／hold 狀態（半設定、已移除） | 先修復 dpkg 狀態，再重裝該套件 |
+| `reader governed package architecture is not qualified` | 套件不是 amd64 | 不支援；勿在此主機啟用 forwarding 版本交易 |
+| `reader governed file is not owned by an installed package` | 檔案不屬於任何已安裝套件 | 以套件重裝該檔案 |
+| `reader governed file is owned by an unexpected package` | 路徑由預期以外的套件擁有 | 檢查是哪個套件，移除衝突 |
+| `reader governed file is diverted by another package` | 另一個套件以 dpkg-divert 接管該路徑 | 移除 diversion；不然此主機不在支援範圍 |
+| `reader governed file is missing or has an unsafe type, owner or link count` | 檔案缺失、被 symlink 取代、非 root 擁有、可被他人寫入或有多個 hard link | 重裝套件還原檔案屬性 |
+| `reader governed file has no package checksum` | 套件的 md5sums（套件出貨的檔案）或 `dpkg-query -W -f='${Conffiles}'`（conffile，例如 `/etc/apparmor/parser.conf`，不在 md5sums 裡）沒有這個檔案已安裝版本的 md5。Conffiles 行只有 `<路徑> <md5>` 兩欄才算；帶 `obsolete`（md5 是舊版的、套件已不擁有該檔）或 `newconffile remove-on-upgrade`（沒有 md5）旗標的行不算，因為 `dpkg --verify` 對還原成 `obsolete` md5 的檔案不會回報 | 重裝套件；不會被略過 |
+| `reader governed file does not match its package checksum` | 檔案內容與套件的 checksum 不同 | 重裝套件；若是本地刻意修改，不在支援範圍 |
+| `reader package verification reports a governed file as changed` | `dpkg --verify` 回報被治理的檔案已改 | 同上 |
+| `reader package verification output is not understood` | `dpkg --verify` 的輸出格式不認得 | 回報；不要放寬判斷 |
+| `reader behavior probe configuration was rejected by rsyslogd` | 這個 build 不接受 production 的屬性 | 回報（此 build 不能重播） |
+| `reader behavior probe did not start` / `could not listen on its private port` / `port is not free` | probe 的 unit 或私有 port 起不來 | 檢查 systemd 與本機 port，重試 |
+| `reader behavior probe needs the syslog account` | 主機沒有 `syslog` 帳號 | 不支援 |
+| `reader behavior probe spool is not available` / `found foreign residue in the spool or the configuration directory` | `/var/spool/rsyslog` 不可用，或 `/var/spool/rsyslog`、`/etc/rsyslog.d` 裡有名稱以 `pilot-wazuh-probe-` 開頭、卻不是 probe 留下的東西（symlink、一般檔案、擁有者不是 root 的設定目錄），或其中一個目錄的名稱多到超過 sweep 願意列出的 4096 個（任何一次 probe 都不會留下這麼多）。sweep 只把它列出，不跟隨、不刪除 | 檢查目錄擁有者與內容；不要手動刪不認得的檔案（確認是 `syslog` 帳號放的 symlink 或檔案後，只刪那個名稱）。名稱超過 4096 個時，先查明是什麼程式在那裡大量建立檔案，處理後再重試 |
+| `reader behavior probe configuration directory is not root controlled` | `/etc/rsyslog.d`（或它的任一層上層目錄）不屬於 root、群組或其他人可寫、是 symlink，或 probe 要建立的設定目錄不是剛建出來的空目錄。probe 的 `-N1` 與兩次啟動以 root 讀這份設定，不能經由 `syslog` 帳號或其他人能改名的路徑讀它，所以在任何指令、任何目錄建立之前就拒絕 | 修正 `/etc/rsyslog.d` 與上層目錄的擁有者與權限（root、`0755`）後重試；不要放寬判斷 |
+| `reader behavior probe private directory changed before it was handed over` | probe 在 `/var/spool/rsyslog` 建立私有目錄後、交給 `syslog` 帳號之前，那個名稱被換成別的東西（symlink、FIFO、對方自己的目錄），或建立時已存在、不是空的 root 目錄。probe 在這一步只經由已開啟的目錄描述子操作，不會寫進被換掉的東西，也不會阻塞 | 檢查 `/var/spool/rsyslog` 的擁有者與是否有別的程序在寫入；下一次 admission 的 sweep 會清掉殘留 |
+| `reader behavior probe process is not observable` | 讀不到 probe process 的 maps／exe／AppArmor 狀態 | 重試；重複發生則回報 |
+| `reader behavior probe ran an unexpected executable or AppArmor profile` | probe 不是 `/usr/sbin/rsyslogd`，或 AppArmor profile 不是 enforce | 修復 AppArmor 狀態後重試 |
+| `reader behavior probe loaded modules other than the package checked set` | probe 載入了不受套件檢查的模組 | 檢查 rsyslog 模組目錄是否多了檔案 |
+| `reader behavior probe input never reached a complete end position` | probe 讀不到檔尾 | 重試；重複發生則回報 |
+| `reader behavior probe cursor is not the qualified native format` / `cursor name is not the qualified native identifier` | cursor 格式或名稱與 coordinator 不同，或 cursor 不是一般檔案、超過上限、內容無法解析（含巢狀深度超過 JSON parser 上限；probe 以 root 讀取 `syslog` 帳號寫的檔案，不跟隨 symlink，FIFO、目錄、裝置一律當作不是一般檔案） | 這個 build 的格式已變，不支援，勿繼續；回報 |
+| `reader behavior probe queue is not the qualified classic file family` | queue 檔案家族不是 classic，或其中的檔案不是一般檔案（symlink、FIFO、目錄；讀取同樣不跟隨 symlink） | 同上 |
+| `reader behavior probe changed its cursor across a restart` / `did not replay each queued message exactly once` / `left queue files after the replay` | 此 build 不能證明重啟後恰好一次重播 | 不支援，勿繼續；回報 |
+| `reader behavior probe receiver got more than the probe sent` | probe 的私有接收端收到的資料超過 probe 自己的 rsyslogd 該送的量（總量上限見 4.1），或整個接收期間累計接受的連線超過 4 條。預期正常的 rsyslogd 只開一條連線、送六行（8.2312 上的實際連線數與位元組數以 target evidence 為準）；超過代表別的程式（`syslog` 帳號或任何本機使用者）連上了這個臨時 port，或這個 build 重播的次數遠超過一次。接收端在拒絕前已關閉所有連線與 thread | 重試一次；重複發生就檢查本機有沒有程式在掃 loopback port，仍無法解釋則回報（此 build 不能證明恰好一次重播） |
+| `reader behavior probe residue could not be removed` | probe 的清理有一步失敗（停止 unit、reset-failed、移除 `/var/spool/rsyslog/pilot-wazuh-probe-*` 或 `/etc/rsyslog.d/pilot-wazuh-probe-*`、列出殘留），或回報兩個目錄、unit 之一還在。每一步都會嘗試，一個 `systemctl stop` 或 `reset-failed` 失敗不會讓另一個 unit 或任一個私有目錄留下；全部試過後才回報這個訊息。移除一律在已開啟的目錄描述子之下進行，不跟隨 symlink、不等待 FIFO，目錄深度與項目數有上限，超過上限的留作殘留。probe 本身因別的原因被拒絕時，操作者看到的仍是那個原因 | 下一次 admission 會在 coordinator lock 內清掃兩個目錄；仍殘留則手動確認 `pilot-wazuh-probe-*` 的 unit 與兩個目錄 |
+| `reader behavior probe observations are malformed` | 內部錯誤 | 回報 |
+| `loaded imfile module differs from qualified on-disk identity` | 已啟用的 reader：執行中的 rsyslogd 載入的 `imfile.so` 與磁碟上的不同（套件已更新但 rsyslog 尚未重啟） | 在交易之外重啟 rsyslog 後重試 |
+| `actual native reader queue engine has not been qualified` | transport 不是 tcp，或設定了 `queue.diskqueuetype` | 不支援這個設定 |
+| `native reader software/engine changed before an effect` | 交易途中 rsyslog 的 build 改變 | 見 4.3 |
+| `reader prestart execution/input authority changed` | 交易途中 apparmor／dash／unit 等 prestart 成員改變 | 見 4.3 |
+| `reader prestart differs from authenticated Ubuntu member` | prestart 成員的屬主或權限不是套件預設 | 重裝該套件 |

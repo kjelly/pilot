@@ -98,6 +98,7 @@ class HermeticHarnessTests(unittest.TestCase):
                           lambda: Path('/var/spool/rsyslog/pilot-wazuh').exists(),
                           lambda: os.listdir('/etc/rsyslog.d'),
                           lambda: Path('/etc/apparmor.d/usr.sbin.rsyslogd').read_bytes(),
+                          lambda: Path('/var/lib/dpkg/info/rsyslog.md5sums').read_text(),
                           # Mutations of host state are refused too: as root they would succeed.
                           lambda: os.mkdir('/var/backups/pilot/hermetic-probe'),
                           lambda: Path('/etc/dnf/plugins/versionlock.list').write_text('x'),
@@ -116,6 +117,7 @@ class HermeticHarnessTests(unittest.TestCase):
                       'Reader.RSYSLOG': w.Reader.RSYSLOG}
         for name in ('POLICY', 'CONFIG', 'FEATURES', 'CACHE'):
             redirected['ReaderPrestart.' + name] = getattr(w.ReaderPrestart, name)
+        redirected['PackageIntegrity.INFO'] = w.PackageIntegrity.INFO
         for name, value in redirected.items():
             self.assertIsNone(wazuh_hermetic.offending(value), name + ' still names real host state')
             self.assertTrue(str(value).startswith(str(HERMETIC_ROOT)), name)
@@ -1474,13 +1476,33 @@ class CommonWriterTests(unittest.TestCase):
 
 
 class JournalTests(unittest.TestCase):
+    # The one deletion that is not a durable publication. RsyslogProbe.purge removes the behavior probe's private scratch
+    # tree (a handful of throwaway files in a directory the unprivileged syslog account owns): there is no durability
+    # contract to keep (a removal that does not survive a crash is residue the next admission's sweep removes), and what
+    # it needs from unlink is the opposite of a publication barrier: act only below a pinned descriptor (dir_fd=), never
+    # follow a link and never block, whatever the account swapped a name for. The exemption is this one function and
+    # only for os.unlink with dir_fd; any other deletion anywhere still has to pass durable_unlink.
+    PRIVATE_SCRATCH_REMOVERS = {('RsyslogProbe', 'purge')}
+
     def test_all_direct_file_deletions_use_the_durable_absence_primitive(self):
         import ast
         tree = ast.parse((REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text())
+        owners = {item: node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                  for item in node.body if isinstance(item, ast.FunctionDef)}
+        exempted = []
         for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+            private = (owners.get(function), function.name) in self.PRIVATE_SCRATCH_REMOVERS
             for call in ast.walk(function):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in ('unlink', 'remove'):
+                    if private:
+                        receiver = call.func.value
+                        self.assertTrue(isinstance(receiver, ast.Name) and receiver.id == 'os' and call.func.attr == 'unlink'
+                                        and any(keyword.arg == 'dir_fd' for keyword in call.keywords),
+                                        'the private scratch remover unlinks below a descriptor: os.unlink(name, dir_fd=...)')
+                        exempted.append(function.name)
+                        continue
                     self.assertEqual(function.name, 'durable_unlink', 'native file absence must pass the durable publication barrier')
+        self.assertEqual(exempted, ['purge'], 'the exemption is used exactly where it is written: a stale one is removed')
 
     def test_durable_absence_replay_syncs_parent_even_when_already_absent(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1571,10 +1593,14 @@ class JournalTests(unittest.TestCase):
 
 
 class FakeCentral(w.Central):
-    def __init__(self, workspace, fail=False):
+    def __init__(self, workspace, fail=False, source='4.14.1', migrate=True):
         self.command = Commands()
         self.command.agent_release = '4.14.1'
         super().__init__(runner=self.command, root=workspace / 'backups')
+        self.source = source
+        # migrate: starting the target rewrites the data (what a failed upgrade must restore); a committed
+        # upgrade keeps the data the data oracle captured before the switch.
+        self.migrate = migrate
         self.workspace = workspace
         self.project = workspace / 'project'
         self.volume = workspace / 'volume'
@@ -1582,7 +1608,7 @@ class FakeCentral(w.Central):
         self.volume.mkdir()
         (self.volume / 'document').write_text('original indexed data')
         self.compose = self.project / 'docker-compose.yml'
-        self.compose.write_text('\n'.join('image: wazuh/' + s.replace('.', '-') + ':4.14.1' for s in w.SERVICES))
+        self.compose.write_text('\n'.join('image: wazuh/' + s.replace('.', '-') + ':' + source for s in w.SERVICES))
         self.fail = fail
         self.calls = []
 
@@ -1598,7 +1624,7 @@ class FakeCentral(w.Central):
         reader.source_users = lambda *args, **kwargs: None
         return reader
 
-    def execute(self, target, upgrade=False, preview=False, recover=False, owner=''):
+    def execute(self, target, upgrade=False, preview=False, recover=False, owner='', upgrade_only_from=''):
         # Existing transaction tests enter through the real common owner API.
         # An explicit recovery call in this fixture represents the operator's
         # stopped-operation acknowledgement; production never infers it.
@@ -1613,13 +1639,13 @@ class FakeCentral(w.Central):
             owner = '1' * 32
             writer.claim(owner, 'central')
         try:
-            return super().execute(target, upgrade, preview, recover, owner)
+            return super().execute(target, upgrade, preview, recover, owner, upgrade_only_from=upgrade_only_from)
         finally:
             if not self.active():
                 writer.release(owner)
 
     def discover(self):
-        return {'directory': str(self.project), 'compose': str(self.compose), 'version': '4.14.1',
+        return {'directory': str(self.project), 'compose': str(self.compose), 'version': self.source,
                 'images': {s: {'id': 'sha256:old', 'container': s, 'size': 1} for s in w.SERVICES},
                 'paths': [str(self.project), str(self.volume)], 'compose_sha256': w.digest(self.compose)}
 
@@ -1645,7 +1671,7 @@ class FakeCentral(w.Central):
 
     def compose_run(self, item, *args, **kwargs):
         self.calls.append((item['phase'], args))
-        if args[0] == 'up' and item['phase'] == 'switching':
+        if args[0] == 'up' and item['phase'] == 'switching' and self.migrate:
             (self.volume / 'document').write_text('new schema migrated data')
 
     def validate_restore_scope(self, item):
@@ -1674,7 +1700,7 @@ class FakeCentral(w.Central):
         self.calls.append((item['phase'], ('down',)))
 
     def wait(self, release, images):
-        if release == '4.14.9' and self.fail:
+        if release != self.source and self.fail:
             raise w.Refused('injected failure after data changed')
 
 
@@ -1780,6 +1806,75 @@ class CentralTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(w.Refused, 'AND recovery failed'):
                 central.execute('4.14.9', True)
             self.assertTrue(central.path.exists())
+
+
+    def test_an_authorized_upgrade_to_each_listed_target_rewrites_the_selectors_and_commits(self):
+        # Issue #488: 4.14.1 -> 4.14.11 is listed next to 4.14.1 -> 4.14.9; both run the same durable transaction.
+        for target in ('4.14.9', '4.14.11'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                central = FakeCentral(Path(temp), migrate=False)
+                result = central.execute(target, upgrade=True)
+                self.assertEqual((result['changed'], result['version']), (True, target))
+                self.assertEqual(central.compose.read_text().splitlines(),
+                                 ['image: wazuh/' + service.replace('.', '-') + ':' + target for service in w.SERVICES])
+                self.assertFalse(central.path.exists(), 'a committed transaction leaves no active journal')
+                manifests = list(central.root.glob('central-*/manifest.json'))
+                self.assertEqual([json.loads(m.read_text())['phase'] for m in manifests], ['committed'])
+                self.assertEqual(json.loads(manifests[0].read_text())['target_version'], target)
+
+    def test_a_failed_upgrade_to_4_14_11_restores_the_old_data_and_compose(self):
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp), fail=True)
+            before = central.compose.read_bytes()
+            with self.assertRaisesRegex(w.Refused, 'previous images, data and availability recovered'):
+                central.execute('4.14.11', upgrade=True)
+            self.assertEqual(central.compose.read_bytes(), before)
+            self.assertEqual((central.volume / 'document').read_text(), 'original indexed data')
+            self.assertFalse(central.path.exists())
+
+    def test_the_image_selector_is_rewritten_from_the_observed_source_release_not_a_fixed_one(self):
+        # Nothing but the table may name a source release: one added row must be enough for a new pair, and the
+        # three selectors are matched on the release actually observed (a fixed `:4.14.1` selector finds none).
+        table = w.CENTRAL_TRANSITIONS + (('4.14.6', '4.14.11'),)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(w, 'CENTRAL_TRANSITIONS', table):
+            central = FakeCentral(Path(temp), source='4.14.6', migrate=False)
+            result = central.execute('4.14.11', upgrade=True)
+            self.assertEqual((result['changed'], result['version']), (True, '4.14.11'))
+            self.assertEqual(central.compose.read_text().splitlines(),
+                             ['image: wazuh/' + service.replace('.', '-') + ':4.14.11' for service in w.SERVICES])
+
+    def test_a_pair_outside_the_table_never_reaches_the_selector_rewrite_even_with_the_authorization(self):
+        for source, target in (('4.14.6', '4.14.11'), ('4.14.9', '4.14.11'), ('4.14.1', '4.14.10'), ('4.14.11', '4.14.1')):
+            with self.subTest(source=source, target=target), tempfile.TemporaryDirectory() as temp:
+                central = FakeCentral(Path(temp), source=source)
+                before = central.compose.read_bytes()
+                with self.assertRaisesRegex(w.Refused, TRANSITION_REFUSAL):
+                    central.execute(target, upgrade=True)
+                self.assertEqual(central.calls, [])
+                self.assertEqual(central.compose.read_bytes(), before)
+                self.assertFalse(central.path.exists())
+                self.assertFalse(list(central.root.glob('central-*')))
+
+    def test_a_preview_of_an_authorized_upgrade_only_plans_it(self):
+        # The check-mode preview of the hotfix input (wazuh_upgrade + target): reached the plan, changed nothing.
+        for target in ('4.14.9', '4.14.11'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                central = FakeCentral(Path(temp))
+                before = central.compose.read_bytes()
+                result = central.execute(target, upgrade=True, preview=True)
+                self.assertEqual(result, {'changed': False, 'planned_upgrade': True, 'directory': str(central.project), 'version': target})
+                self.assertEqual(central.calls, [])
+                self.assertEqual(central.compose.read_bytes(), before)
+                self.assertFalse(list(central.root.glob('central-*')), 'a preview creates no backup or journal')
+                self.assertFalse(any(call[:1] == ['docker'] and call[1] in ('pull', 'compose', 'stop', 'rm', 'run', 'up', 'restart')
+                                     for call in central.command.calls), central.command.calls)
+                self.assertEqual((central.volume / 'document').read_text(), 'original indexed data')
+
+    def test_the_preview_of_an_unlisted_pair_is_refused_like_the_real_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp), source='4.14.9')
+            with self.assertRaisesRegex(w.Refused, TRANSITION_REFUSAL):
+                central.execute('4.14.11', upgrade=True, preview=True)
 
 
 class ExactArtifactTests(unittest.TestCase):
@@ -3366,6 +3461,9 @@ class ProtectionFlowTests(unittest.TestCase):
 
 
 CENTRAL_OWNER = 'c' * 32
+# The one typed refusal for every central release change the transition table does not authorize
+# (Issue #488): it names exactly the table's pairs, and a consistency test keeps the two equal.
+TRANSITION_REFUSAL = 'only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported'
 
 
 def central_execute(central, target, **kwargs):
@@ -3501,9 +3599,10 @@ class CentralTests(unittest.TestCase):
         # Without wazuh_upgrade authorization only an exact match passes. An unauthorized 4.14.1 -> 4.14.9
         # (and any other pair) is refused by the upgrade rule; a request below the running release is
         # refused earlier, because the registered agents (running at the manager release) would be newer.
-        reasons = {('4.14.1', '4.14.9'): 'only explicit central 4.14.1 -> 4.14.9 upgrade is supported',
+        reasons = {('4.14.1', '4.14.9'): TRANSITION_REFUSAL,
+                   ('4.14.1', '4.14.11'): TRANSITION_REFUSAL,
                    ('4.14.9', '4.14.1'): 'registered agent is newer than the central release',
-                   ('4.14.6', '4.14.9'): 'only explicit central 4.14.1 -> 4.14.9 upgrade is supported',
+                   ('4.14.6', '4.14.9'): TRANSITION_REFUSAL,
                    ('4.14.9', '4.14.6'): 'registered agent is newer than the central release'}
         for (running, requested), reason in reasons.items():
             with self.subTest(running=running, requested=requested):
@@ -3512,6 +3611,61 @@ class CentralTests(unittest.TestCase):
                     central_execute(central, requested)
                 self.assertFalse(any(call[1] in ('compose', 'pull', 'stop', 'rm', 'run', 'up', 'restart', 'image') and call[:3] != ['docker', 'image', 'inspect']
                                      for call in docker.calls if call[0] == 'docker'), docker.calls)
+
+    def test_execute_refuses_every_pair_outside_the_table_before_any_mutating_docker_call(self):
+        # The transition table (CENTRAL_TRANSITIONS) is the only authority, with or without the authorization.
+        # Agents sit at the source release so the refusal under test is the pair itself, not the registry bound.
+        cases = (('4.14.1', '4.14.11', False), ('4.14.1', '4.14.10', True), ('4.14.6', '4.14.11', True),
+                 ('4.14.9', '4.14.11', True), ('4.14.10', '4.14.11', True), ('4.14.11', '4.14.1', True),
+                 ('4.14.11', '4.14.9', True), ('4.14.11', '4.14.10', True))
+        for running, requested, upgrade in cases:
+            with self.subTest(running=running, requested=requested, upgrade=upgrade):
+                central, docker = self.central(running, agents={'001': '4.14.1'})
+                with self.assertRaisesRegex(w.Refused, TRANSITION_REFUSAL):
+                    central_execute(central, requested, upgrade=upgrade)
+                self.assertFalse(any(call[1] in ('compose', 'pull', 'stop', 'rm', 'run', 'up', 'restart', 'image') and call[:3] != ['docker', 'image', 'inspect']
+                                     for call in docker.calls if call[0] == 'docker'), docker.calls)
+
+    def test_a_stack_at_a_listed_target_is_accepted_in_its_own_or_a_source_release_directory_only(self):
+        # A controlled upgrade keeps the SOURCE release's Compose directory, so the identical rerun at the target
+        # (4.14.11 living in wazuh-docker-4.14.1) must be accepted. The accepted set comes from the table: the
+        # target's own directory plus the directory of each source that can reach it, nothing else.
+        cases = (('4.14.11', '4.14.11', True), ('4.14.11', '4.14.1', True),
+                 ('4.14.11', '4.14.6', False), ('4.14.11', '4.14.9', False), ('4.14.11', '4.14.10', False),
+                 ('4.14.9', '4.14.9', True), ('4.14.9', '4.14.1', True), ('4.14.9', '4.14.11', False),
+                 ('4.14.6', '4.14.6', True), ('4.14.6', '4.14.1', False),
+                 ('4.14.1', '4.14.1', True), ('4.14.1', '4.14.11', False))
+        for release, directory, accepted in cases:
+            with self.subTest(release=release, directory=directory):
+                central, docker = self.central(release, agents={'001': '4.14.1'})
+                other = docker.managed / ('wazuh-docker-' + directory) / 'single-node'
+                if not other.exists():
+                    other.mkdir(parents=True); (other / 'docker-compose.yml').write_text('services: {}\n')
+                docker.project, docker.compose = other, other / 'docker-compose.yml'
+                if accepted:
+                    result = central_execute(central, release)
+                    self.assertEqual((result['changed'], result['version'], result['directory']), (False, release, str(other)))
+                else:
+                    with self.assertRaisesRegex(w.Refused, 'does not match the requested release'):
+                        central_execute(central, release)
+
+    def test_the_transition_table_is_well_formed_and_the_refusal_names_exactly_its_pairs(self):
+        table = w.CENTRAL_TRANSITIONS
+        self.assertIsInstance(table, tuple)
+        self.assertEqual(len(table), len(set(table)), 'a pair is listed once')
+        for source, target in table:
+            self.assertGreater(w.version(target), w.version(source), 'the table only lists upgrades')
+        self.assertIn(('4.14.1', '4.14.9'), table, 'the existing 4.14.1 -> 4.14.9 upgrade must stay supported')
+        self.assertIn(('4.14.1', '4.14.11'), table)
+        self.assertEqual(w.central_sources('4.14.11'), ('4.14.1',))
+        self.assertEqual(w.central_sources('4.14.9'), ('4.14.1',))
+        self.assertEqual(w.central_sources('4.14.1'), (), 'no source reaches 4.14.1')
+        central, docker = self.central('4.14.1')
+        with self.assertRaises(w.Refused) as refusal:
+            central_execute(central, '4.14.11')
+        named = tuple(re.findall(r'([0-9]+[.][0-9]+[.][0-9]+) -> ([0-9]+[.][0-9]+[.][0-9]+)', str(refusal.exception)))
+        self.assertEqual(sorted(named), sorted(table), 'the refusal text and the table must list the same pairs')
+        self.assertEqual(str(refusal.exception), TRANSITION_REFUSAL)
 
     def test_execute_refuses_an_invalid_or_unsupported_target(self):
         central, _ = self.central()
@@ -3600,6 +3754,127 @@ class CentralTests(unittest.TestCase):
             self.assertNotIn(call[1], ('compose', 'pull', 'stop', 'rm', 'up', 'restart'), call)
 
 
+MUTATING_DOCKER = ('compose', 'pull', 'stop', 'rm', 'run', 'up', 'restart', 'image')
+
+
+class UpgradeOnlyTests(unittest.TestCase):
+    """`--upgrade-only-from S` (pilot hotfix wazuh-manager-upgrade, PR 498 round 2): the release found UNDER the writer
+    lock decides, so a manager that moved after the operator confirmed it is never given the ordinary apply or
+    another operation. Without the argument nothing changes (T7)."""
+
+    def docker_central(self, release):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        docker = Docker(w, root, release, None)
+        central = w.Central(root=root / 'private', managed_root=docker.managed, runner=docker)
+        return central, docker
+
+    def spy_on_admission(self, central):
+        admitted = []
+        make = central.make_reader
+        def wrapped(*args, **kwargs):
+            reader = make(*args, **kwargs)
+            def admit(state, preview):
+                admitted.append(preview)
+                raise AssertionError('reader admission must not be reached')
+            reader.admit = admit
+            return reader
+        central.make_reader = wrapped
+        return admitted
+
+    def mutating(self, docker):
+        return [call for call in docker.calls
+                if call[0] == 'docker' and call[1] in MUTATING_DOCKER and call[:3] != ['docker', 'image', 'inspect']]
+
+    # T1
+    def test_a_manager_still_on_the_confirmed_source_is_upgraded_and_reports_who_did_it(self):
+        for target in ('4.14.9', '4.14.11'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                central = FakeCentral(Path(temp), migrate=False)
+                result = central.execute(target, upgrade=True, upgrade_only_from='4.14.1')
+                self.assertEqual((result['changed'], result['version'], result['outcome'], result['source'], result['version_only']),
+                                 (True, target, 'upgraded', '4.14.1', True))
+                self.assertEqual(central.compose.read_text().splitlines(),
+                                 ['image: wazuh/' + service.replace('.', '-') + ':' + target for service in w.SERVICES])
+
+    # T2
+    def test_a_manager_already_at_the_target_changes_nothing_and_never_reaches_admission(self):
+        central, docker = self.docker_central('4.14.11')
+        admitted = self.spy_on_admission(central)
+        for preview in (False, True):
+            result = central_execute(central, '4.14.11', upgrade=True, upgrade_only_from='4.14.1', preview=preview)
+            self.assertEqual(result, {'changed': False, 'fresh': False, 'version': '4.14.11', 'directory': str(docker.project),
+                                      'version_only': True, 'outcome': 'already-target', 'source': '4.14.11'}, preview)
+        self.assertEqual(admitted, [])
+        self.assertEqual(self.mutating(docker), [])
+        self.assertFalse(list((central.root).glob('central-*')), 'no backup or journal')
+
+    # T3
+    def test_a_manager_that_moved_to_any_other_release_is_refused_before_admission_and_any_change(self):
+        for running in ('4.14.9', '4.14.6', '4.14.10'):
+            for preview in (False, True):
+                with self.subTest(running=running, preview=preview):
+                    central, docker = self.docker_central(running)
+                    admitted = self.spy_on_admission(central)
+                    with self.assertRaisesRegex(w.Refused, '^manager release changed since it was confirmed$'):
+                        central_execute(central, '4.14.11', upgrade=True, upgrade_only_from='4.14.1', preview=preview)
+                    self.assertEqual(admitted, [])
+                    self.assertEqual(self.mutating(docker), [])
+
+    # T4
+    def test_an_absent_stack_is_refused_not_installed(self):
+        central, docker = self.docker_central('4.14.1')
+        docker.drop = set(w.SERVICES)
+        for preview in (False, True):
+            with self.assertRaisesRegex(w.Refused, 'found no central stack'):
+                central_execute(central, '4.14.11', upgrade=True, upgrade_only_from='4.14.1', preview=preview)
+        self.assertEqual(self.mutating(docker), [])
+        # The same absence without the argument is still the fresh-install signal the ordinary apply relies on.
+        self.assertEqual(central_execute(central, '4.14.11'), {'changed': False, 'fresh': True, 'version': '4.14.11'})
+
+    # T5
+    def test_the_preview_of_a_confirmed_source_names_the_planned_upgrade(self):
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp))
+            result = central.execute('4.14.11', upgrade=True, preview=True, upgrade_only_from='4.14.1')
+            self.assertEqual(result, {'changed': False, 'planned_upgrade': True, 'directory': str(central.project), 'version': '4.14.11',
+                                      'version_only': True, 'outcome': 'planned-upgrade', 'source': '4.14.1'})
+            self.assertEqual(central.calls, [])
+            self.assertFalse(list(central.root.glob('central-*')))
+
+    # T6
+    def test_the_argument_is_refused_without_the_authorization_with_recovery_or_when_malformed_or_unlisted(self):
+        cases = (
+            ('no authorization', dict(upgrade=False, upgrade_only_from='4.14.1'), 'requires the explicit upgrade authorization'),
+            ('with recovery', dict(upgrade=True, recover=True, upgrade_only_from='4.14.1'), 'cannot be combined with recovery'),
+            ('malformed', dict(upgrade=True, upgrade_only_from='4.14'), 'unsupported Wazuh release'),
+            ('not stable', dict(upgrade=True, upgrade_only_from='4.14.1-1'), 'unsupported Wazuh release'),
+            ('unlisted pair', dict(upgrade=True, upgrade_only_from='4.14.6'), 'not a listed central transition source'),
+            ('the target itself', dict(upgrade=True, upgrade_only_from='4.14.11'), 'not a listed central transition source'),
+        )
+        for name, kwargs, reason in cases:
+            with self.subTest(name):
+                central, docker = self.docker_central('4.14.1')
+                with self.assertRaisesRegex(w.Refused, reason):
+                    central_execute(central, '4.14.11', **kwargs)
+                self.assertEqual(self.mutating(docker), [])
+                self.assertEqual([call for call in docker.calls if call[0] == 'docker'], [], 'refused before it looked at the stack')
+
+    # T7
+    def test_without_the_argument_the_results_are_exactly_what_they_were(self):
+        central, docker = self.docker_central('4.14.11')
+        self.assertEqual(central_execute(central, '4.14.11', upgrade=True),
+                         {'changed': False, 'fresh': False, 'version': '4.14.11', 'directory': str(docker.project)})
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp), migrate=False)
+            result = central.execute('4.14.11', upgrade=True)
+            self.assertEqual(set(result), {'changed', 'version', 'directory', 'backup'})
+        with tempfile.TemporaryDirectory() as temp:
+            central = FakeCentral(Path(temp))
+            self.assertEqual(set(central.execute('4.14.11', upgrade=True, preview=True)), {'changed', 'planned_upgrade', 'directory', 'version'})
+
+
 class CommandLineTests(unittest.TestCase):
     """The real entry point: arguments, exit status and the typed JSON a playbook consumes."""
 
@@ -3657,8 +3932,10 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(run('manager-version'), (0, {'version': '4.14.1'}))
                 self.assertEqual(run('central', '--version', '4.14.1')[1]['fresh'], False)
                 self.assertEqual(run('central-verify'), (0, {'pass': True, 'version': '4.14.1'}))
-                status, value = run('central', '--version', '4.14.9')
-                self.assertEqual((status, value['error']), (1, 'only explicit central 4.14.1 -> 4.14.9 upgrade is supported'))
+                # No authorization, or an authorization for a pair the table does not list: the same typed refusal.
+                for requested, extra in (('4.14.9', ()), ('4.14.11', ()), ('4.14.10', ('--upgrade',))):
+                    status, value = run('central', '--version', requested, *extra)
+                    self.assertEqual((status, value['error'], value['error_kind']), (1, TRANSITION_REFUSAL, 'refused'), (requested, extra))
                 # Without the writer owner the same action is refused before it looks at anything.
                 status, value = self.invoke('central', '--version', '4.14.1', '--owner', CENTRAL_OWNER, commands=docker)
                 self.assertEqual((status, value['error']), (1, 'operation requires the exact host-wide Wazuh writer owner'))
@@ -3672,6 +3949,28 @@ class CommandLineTests(unittest.TestCase):
                     setattr(docker, knob, None)
                 self.assertEqual(run('central-verify'), (0, {'pass': True, 'version': '4.14.1'}))
                 self.assertEqual(run('central')[0], 0, 'the default release is the shipped 4.14.1')
+
+    def test_the_central_action_wires_the_argument_and_refuses_it_on_any_other_action(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            docker = Docker(w, Path(temporary), '4.14.11')
+            root = Path(temporary) / 'p'
+            with mock.patch.object(w.Central, '__init__', lambda self, **kwargs: w.Transaction.__init__(self, 'central', runner=docker, root=root) or setattr(self, 'managed_root', docker.managed)):
+                def run(*action):
+                    w.HostWriter(root).claim(CENTRAL_OWNER, 'central')
+                    try:
+                        return self.invoke(*action, '--owner', CENTRAL_OWNER, commands=docker)
+                    finally:
+                        w.HostWriter(root).release(CENTRAL_OWNER)
+                status, value = run('central', '--version', '4.14.11', '--upgrade', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['outcome'], value['version_only'], value['changed']), (0, 'already-target', True, False))
+                status, value = run('central', '--version', '4.14.11', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['error'], value['error_kind']), (1, 'upgrade-only requires the explicit upgrade authorization', 'refused'))
+                status, value = run('manager-version', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['error']), (1, '--upgrade-only-from is only valid for the central action'))
+                docker.release = '4.14.9'
+                docker.tags.update({service: '4.14.9' for service in w.SERVICES})
+                status, value = run('central', '--version', '4.14.11', '--upgrade', '--upgrade-only-from', '4.14.1')
+                self.assertEqual((status, value['error']), (1, 'manager release changed since it was confirmed'))
 
     def test_the_cli_refuses_to_run_unprivileged_and_unknown_actions(self):
         with mock.patch.object(sys, 'argv', ['x', 'agent-check']), mock.patch.object(w, 'is_root', return_value=False):

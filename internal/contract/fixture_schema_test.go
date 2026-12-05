@@ -211,8 +211,8 @@ func TestFinalContractFixturesStrictAndSemanticallyValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("production loader rejected final fixtures: %v", err)
 	}
-	if len(loaded) != 41 {
-		t.Fatalf("production loader contract count = %d, want 41", len(loaded))
+	if len(loaded) != 42 {
+		t.Fatalf("production loader contract count = %d, want 42", len(loaded))
 	}
 	paths, err := filepath.Glob(filepath.Join(root, "internal", "contract", "testdata", "review-fixtures", "*.yaml"))
 	if err != nil {

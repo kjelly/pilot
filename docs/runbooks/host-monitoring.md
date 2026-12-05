@@ -1,7 +1,7 @@
 # Runbook — host-monitoring（被監控主機的監控 agent：node_exporter）
 
 > 撰寫日期：2026-08-10 (UTC)
-> 對齊規範：`docs/verification/host-monitoring.md`（v1.1）
+> 對齊規範：`docs/verification/host-monitoring.md`（v1.4）
 > 消費端整合證據見 `docs/runbooks/metrics-alerting.md` §7a（`prometheus`
 > 自動探索 + 端到端 `up{job="node"}==1` 證明）
 > 維護者：sre
@@ -200,6 +200,38 @@ hm-k8s-sim                 : ok=19   changed=0    unreachable=0    failed=0    s
 `PASS (pass=10 fail=0 skip=0)`——確認偵測邏輯只在「port 被別人佔用」時
 才會跳過，不會對我們自己上一輪裝好的 node_exporter 誤判成「外部佔用」。
 
+## 4b. apply 失敗時的行為（kjelly/pilot#399）
+
+舊版 rescue 不論哪一步失敗，一律 `stop` 並 `disable` node_exporter。所以一台原本健康的主機，只要 apply 在
+任何一步失敗（apt 下載逾時、GitHub 暫時連不上、`--tags` 只選了某一列後的檢查），監控就中斷，Prometheus 的
+`up` 轉 0 並觸發告警。現在 rescue 只還原**這次 run 改過的東西**：
+
+| 失敗發生在 | rescue 做什麼 |
+|------------|---------------|
+| 任何變更之前（下載、gate、套件） | 什麼都不動，服務維持原狀；最後的訊息會說「沒有啟動、啟用或重啟過它」 |
+| 二進位已換、服務還沒重啟 | 把舊二進位放回去（Step 4 以 `backup: true` 留下的那一份），移除那份備份；執行中的 process 不受影響，**不停服務** |
+| 服務已被這次 run 啟動、啟用或重啟（含重啟失敗） | 先停服務，把二進位、unit 檔、`web-config.yml`、credential fingerprint 放回執行前的內容（執行前不存在的就移除，所以全新主機的失敗不留 unit 與憑證），再依執行前記錄的 enabled／active 狀態重新啟用與啟動 |
+
+幾個實作上的決定，改動時要一起看：
+
+- 「這次 run 動過服務」的判斷是 `changed` **或** `failed`。失敗的 `systemd` task 回報 `changed=false`
+  （ansible-core 2.19.2），但重啟失敗時舊 process 已經被停掉；只看 `changed` 的 rescue 會把「新版起不來」
+  這個最需要 rescue 的情況當成沒動過。
+- 原本的服務狀態與四個檔案的原內容，在 block 之外以 `always` 的唯讀任務記錄（`Step 0`／`0b`／`0c`），
+  只放記憶體；讀不到 `systemctl show` 時在任何變更之前 fail closed，不跑 rescue。`web-config.yml` 與
+  fingerprint 的內容是 bcrypt hash／credential 的雜湊，這些任務與還原任務都是 `no_log`。
+- 二進位檔數十 MB，不放進記憶體，所以 Step 4 的 `copy` 用 `backup: true`；Step 14 在 apply 成功之後把那份備份
+  移除（它不會讓 apply 失敗，否則一次完全成功的升級會被送進 rescue 並被還原）。
+- port 已被別的程式佔用的主機（Kubernetes DaemonSet，§4a）整段跳過，新的探測也跳過：那種主機可能根本沒有
+  systemd（Talos、Flatcar）。
+- 不還原的東西：這次 run 可能新建的 `/etc/node_exporter` 目錄、`node_exporter` 使用者、textfile 目錄與
+  htpasswd 套件。它們無害，也可能被別的服務共用，與舊版相同。
+
+行為由 `internal/spec/host_monitoring_rescue_test.go` 證明（真實 ansible、假 `systemctl`、production 的
+block 與 rescue，並做突變驗證）。vm-target 實跑做過 L3 check-mode、apply、verify、冪等與失敗注入
+（健康主機上的下載失敗與換掉二進位之後的失敗）；目前有效的節點、OS、verdict 與沒有在 VM 上跑的範圍
+只在 [LATEST.md](../evidence/host-monitoring/LATEST.md)，這裡不重複。
+
 ## 5. 跨主機整合證明（`prometheus` 自動探索 + 認證通過的 scrape）
 
 完整證據在 `docs/runbooks/metrics-alerting.md` §7a（含實際渲染的
@@ -247,3 +279,4 @@ apply（§2）與冪等重跑（§4）都乾淨通過，沒有殘留問題。
 |------|------|------|--------|
 | 2026-08-10 | v1.0 | 初版：node_exporter 元件落地，Ubuntu 24.04 + AlmaLinux 9 vm-target 實跑 apply/verify/idempotency 全 PASS，修好 2 個 check-mode 真 bug，跟 `prometheus` 的整合證明見 metrics-alerting.md §7a | sre |
 | 2026-08-10 | v1.1 | 新增 Kubernetes 自動偵測：port 已被非本 playbook 管理的程式佔用時整段跳過原生安裝（不搶 port、不要求密碼、不因為不支援的 OS fail）；vm-target 實測「模擬 DaemonSet 佔用 port」→ 優雅跳過、「port 空出來」→ 恢復正常安裝、冪等重跑不誤判自己剛裝好的 binary 三種情境；修好 1 個 task-name Jinja render 警告 | sre |
+| 2026-12-01 | v1.2 | kjelly/pilot#399：rescue 只還原這次 run 改過的東西，不再無條件停用 node_exporter（新增 §4b）；Step 4 以 `backup: true` 保留舊二進位、Step 14 成功後移除；新增唯讀的 `Step 0`／`0b`／`0c` 記錄原本的服務狀態與檔案內容。checklist 不變 | pilot |

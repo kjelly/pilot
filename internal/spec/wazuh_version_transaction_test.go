@@ -341,6 +341,17 @@ func TestWazuhReaderPrestartAuthority(t *testing.T) {
 	runWazuhHarness(t, "testdata/wazuh_reader_prestart_test.py", "Wazuh prestart authority controls")
 }
 
+// The rsyslog build that governs retained Wazuh reader data is qualified by series, package
+// integrity and a behavior probe, not by exact build hashes (issue #491). Every fact and probe
+// observation judged here is a real capture from a disposable Ubuntu 24.04 VM (native-captures);
+// the judging, collection and probe-driving code is the production code. Whether a real rsyslogd
+// on a target host passes the probe is target evidence this harness does not provide.
+
+func TestWazuhRsyslogQualification(t *testing.T) {
+	// The privilege-boundary controls replace every name the daemon account controls, one step at a time: three shards.
+	runWazuhHarnessSharded(t, "testdata/wazuh_rsyslog_qualification_test.py", "Wazuh rsyslog behavior and integrity qualification controls", 3)
+}
+
 // Kernel FD EOF does not prove imfile's logical or durable queue handoff.
 // Local real proc/files + authenticated reference-C controls remain distinct
 // from the required native unit/queue and receiver target qualification.

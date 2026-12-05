@@ -1,0 +1,32 @@
+# Disposable single-VM target for kjelly/pilot#506: every component that hands a
+# container an alias for another component (the Prometheus sidecar, pilot-
+# prometheus, Thanos Store Gateway/Compactor, Promtail) sits on one host, so the
+# alias targets are all this host's own address. Use it with
+# playbooks/test/container-host-alias-chain.yml, which first turns the host's
+# /etc/resolv.conf into a regular file that lists the real upstream nameservers
+# (the state in which Docker's embedded DNS cannot see the host /etc/hosts).
+# No host cache services: this topology reaches the package mirrors and the
+# image registries directly, so it also runs when the shared dev-lite stack
+# (Harbor) is down. Switch to `services: local` when the stack is healthy.
+services: none
+nodes:
+  - name: i506-alias
+    base_image: ubuntu-24.04
+    memory: 8192
+    vcpus: 4
+    disk: 50
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups:
+      - docker
+      - seaweedfs-s3
+      - alertmanager
+      - prometheus
+      - thanos-query
+      - dashboard
+      # log-server's receiver stores only what arrives over TCP; the same node is
+      # its own audit-log-forwarding client (as log-server-apply.yml documents),
+      # which is what lets log-shipping.md C6/C9 inject a message locally.
+      - log-server
+      - audit-log-forwarding

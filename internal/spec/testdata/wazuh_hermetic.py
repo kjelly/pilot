@@ -28,7 +28,7 @@ import traceback
 # Absolute prefixes that hold state the coordinator inspects or mutates.
 HOST_STATE = (
     '/var/spool/rsyslog', '/var/ossec', '/var/backups/pilot', '/var/lib/docker',
-    '/var/lib/rpm', '/usr/lib/sysimage/rpm', '/var/cache/apparmor',
+    '/var/lib/rpm', '/usr/lib/sysimage/rpm', '/var/lib/dpkg', '/var/cache/apparmor',
     '/etc/rsyslog.d', '/etc/rsyslog.conf', '/etc/audit', '/etc/hosts',
     '/etc/dnf', '/etc/apparmor', '/etc/apparmor.d', '/etc/apt', '/etc/yum.repos.d',
     '/usr/local/libexec', '/usr/local/sbin/pilot-wazuh-transaction', '/opt/pilot', '/run/pilot',
@@ -197,6 +197,17 @@ def sandbox(module):
         prestart.CONFIG = root / 'etc-apparmor'
         prestart.FEATURES = root / 'sys-kernel-security-apparmor-features'
         prestart.CACHE = root / 'var-cache-apparmor'
+    integrity = getattr(module, 'PackageIntegrity', None)
+    if integrity is not None:
+        integrity.INFO = root / 'var-lib-dpkg-info'
+    # The behavior probe creates its private configuration directory below CONFIG_ROOT through directory
+    # descriptors (dir_fd), which the tripwire above cannot see: left at /etc/rsyslog.d, a harness that reaches
+    # the probe without patching it would create a directory in the real one as root. Redirected, and starting
+    # absent, the probe refuses ("configuration directory is not root controlled") before it creates anything.
+    probe = getattr(module, 'RsyslogProbe', None)
+    if probe is not None and hasattr(probe, 'CONFIG_ROOT'):
+        probe.CONFIG_ROOT = root / 'etc-rsyslog.d'
+        probe.CONFIG_ANCHOR = root
     return root
 
 

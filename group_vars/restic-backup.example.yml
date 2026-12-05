@@ -125,15 +125,28 @@ restic_s3_target_host: ""
 #     --output /var/backups/pilot-detection-engine/state.db
 #
 # ansible 的 host_vars 優先權高於這份 group_vars,單一主機的覆寫不影響同
-# group 其他主機。驗證時 docs/verification/restic-backup.md 的 C1-C9 都跟
+# group 其他主機。驗證時 docs/verification/restic-backup.md 的 C1-C12 都跟
 # 具體路徑無關(只檢查「至少一份快照」「完整性驗證通過」等通用條件),所以
 # 不同主機即使備份範圍不同也都能用同一份 spec 驗證。
 
 # 備份前置指令(選填,預設不執行)。見上面各角色範例。
 # restic_backup_pre_hook: ""
 
-# 排程與保留策略,通常不用改,會沿用 playbook 內建預設:
-# restic_backup_schedule: "*-*-* 02:00:00"
+# 備份排程:**預設不安裝 timer**。沒有設定時,這台主機只裝 restic、/etc/pilot/restic-env、
+# 備份腳本與 restic-backup.service,備份只能手動 `systemctl start restic-backup.service`。
+# 要排程才明確設成 true(逐主機設在 host_vars/<主機>.yml,或整個 group 一起設在這裡):
+#   - true   安裝並啟用 restic-backup.timer
+#   - false  移除既有的 timer
+#   - 不設定  不安裝,也不動主機上既有的 timer(已有啟用中的舊 timer 會警告)
+# restic_backup_timer_enabled: true
+# restic_backup_schedule: "*-*-* 02:00:00"   # 只在 timer 啟用時使用
+
+# 保留策略:client **不再**執行 `restic forget`／`prune`(原本每台 client 都用自己的保留數
+# 修剪整個共用 repository,見 kjelly/pilot#473)。下面三個值是「這台主機自己的快照」要保留
+# 的份數,由 restic-maintainer group 的那一台讀取每個 member 的設定、逐主機套用;可以在
+# host_vars 為某台主機設較長的保留。要讓保留與修剪生效,必須有一台 restic-backup member
+# 同時在 inventory 的 restic-maintainer group(見 group_vars/restic-maintainer.example.yml);
+# 否則 repository 不會被修剪、會持續成長,apply 會輸出 WARN(restic_no_maintainer)。
 # restic_retention_daily: 7
 # restic_retention_weekly: 4
 # restic_retention_monthly: 6
