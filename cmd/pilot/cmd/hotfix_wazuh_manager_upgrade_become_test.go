@@ -76,18 +76,18 @@ func hotfixBecomeCalls(t *testing.T, logPath string) []string {
 	return strings.Split(strings.TrimSpace(string(data)), "\n")
 }
 
-func runHotfixBecomeVerify(t *testing.T, askBecome bool, stdin string) ([]tools.VerifyRow, error, string, string) {
+func runHotfixBecomeVerify(t *testing.T, askBecome bool, stdin string) (rows []tools.VerifyRow, logPath, output string, err error) {
 	t.Helper()
 	root := repoRootForTest(t)
 	t.Chdir(filepath.Join(root, "cmd", "pilot", "cmd")) // the fixture is read relative to the package directory
-	logPath := hotfixBecomeFake(t)
+	logPath = hotfixBecomeFake(t)
 	t.Chdir(root) // the spec path the command reads is relative to the repository root
 	var out bytes.Buffer
-	rows, err := hotfixManagerVerify(context.Background(), hotfixManagerVerifyParams{
+	rows, err = hotfixManagerVerify(context.Background(), hotfixManagerVerifyParams{
 		Inventory: filepath.Join(t.TempDir(), "inventory.yml"), Manager: "mgr-1", Stage: "sandbox",
 		Vault: vaultInput{AskBecomePass: askBecome}, Stdin: strings.NewReader(stdin), Out: &out, Timeout: 30 * time.Second,
 	})
-	return rows, err, logPath, out.String()
+	return rows, logPath, out.String(), err
 }
 
 // TestHotfixManagerVerifyKeepsTheSudoPasswordChoice is the regression for the merge review's P2: the acceptance
@@ -95,7 +95,7 @@ func runHotfixBecomeVerify(t *testing.T, askBecome bool, stdin string) ([]tools.
 // upgrade. Every probe is now a become call that carries the one password the operator typed, and the password
 // is on no argv, in no call that is not a probe or the check of the password itself, and not in the output.
 func TestHotfixManagerVerifyKeepsTheSudoPasswordChoice(t *testing.T) {
-	rows, err, logPath, out := runHotfixBecomeVerify(t, true, hotfixBecomeTestPassword+"\n")
+	rows, logPath, out, err := runHotfixBecomeVerify(t, true, hotfixBecomeTestPassword+"\n")
 	if err != nil {
 		t.Fatalf("hotfixManagerVerify: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestHotfixManagerVerifyKeepsTheSudoPasswordChoice(t *testing.T) {
 // A mistyped password is found by the check, before any probe runs, and asked for again; three failures stop
 // the acceptance without running a probe, with an error that says the password was the problem.
 func TestHotfixManagerVerifyAsksAgainOnAWrongSudoPassword(t *testing.T) {
-	rows, err, logPath, out := runHotfixBecomeVerify(t, true, "wrong\n"+hotfixBecomeTestPassword+"\n")
+	rows, logPath, out, err := runHotfixBecomeVerify(t, true, "wrong\n"+hotfixBecomeTestPassword+"\n")
 	if err != nil {
 		t.Fatalf("hotfixManagerVerify after one wrong password: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestHotfixManagerVerifyAsksAgainOnAWrongSudoPassword(t *testing.T) {
 	}
 	_ = logPath
 
-	_, err, logPath, _ = runHotfixBecomeVerify(t, true, "a\nb\nc\n")
+	_, logPath, _, err = runHotfixBecomeVerify(t, true, "a\nb\nc\n")
 	if err == nil || !strings.Contains(err.Error(), "sudo 密碼") {
 		t.Fatalf("three wrong passwords: err = %v, want a sudo password error", err)
 	}
@@ -167,7 +167,7 @@ func TestHotfixManagerVerifyAsksAgainOnAWrongSudoPassword(t *testing.T) {
 
 // Without the choice, nothing changes: no prompt, no password in any environment.
 func TestHotfixManagerVerifyWithoutTheSudoPasswordChoiceCarriesNone(t *testing.T) {
-	rows, err, logPath, _ := runHotfixBecomeVerify(t, false, "must-not-be-read\n")
+	rows, logPath, _, err := runHotfixBecomeVerify(t, false, "must-not-be-read\n")
 	if err != nil {
 		t.Fatalf("hotfixManagerVerify: %v", err)
 	}
