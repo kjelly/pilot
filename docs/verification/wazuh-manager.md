@@ -1,6 +1,6 @@
 # Verification Spec — wazuh-manager（Wazuh 中央伺服器：FIM/who-data 告警引擎 + CVE 弱點掃描 + 選填轉送 SIEM，Docker 部署）
 
-> 版本：v2.2（Issue #211、Issue #244 A 與 B、Issue #491）
+> 版本：v2.2（Issue #211、Issue #244 A 與 B、Issue #491、Issue #488）
 > 對齊規範：pilot 通用 config-only 服務規範；為 `wazuh-fim.md`（agent 端 FIM +
 > auditd who-data）提供中央分析/告警引擎，轉送目標為 `docs/verification/log-server.md`
 > （rsyslog 中央接收端）。三份 spec 搭配構成一組 Shape 3（agent → manager →
@@ -59,7 +59,19 @@
 | `siem_relp_cert_pem` | Client certificate PEM private deployment input | RELP 必填 | 無 |
 | `siem_relp_key_pem` | Client private-key PEM from vault | RELP 必填 | 無 |
 | `wazuh_docker_version` | 官方 `wazuh-docker` 發行包版本（GitHub tag `v<版本>`，同時決定三個官方 image 的 tag） | 否 | `4.14.1`（本 spec 實測版本；見 §7） |
-| `wazuh_version` | 選填的共同 release（與 wazuh-fim agent 共用）；與明示且不同的 `wazuh_docker_version` 衝突時拒絕。新安裝固定該版本；對既有 stack 變更版本需單次 `wazuh_upgrade=true`（只支援 4.14.1 → 4.14.9），否則 typed 拒絕且不改動任何東西 | 否 | 未設定（沿用 `wazuh_docker_version`） |
+| `wazuh_version` | 選填的共同 release（與 wazuh-fim agent 共用）；與明示且不同的 `wazuh_docker_version` 衝突時拒絕。新安裝固定該版本；對既有 stack 變更版本需單次 `wazuh_upgrade=true`（只支援 §2「版本與受控升級驗收契約」的轉換表），否則 typed 拒絕且不改動任何東西 | 否 | 未設定（沿用 `wazuh_docker_version`） |
+
+`wazuh_upgrade`（單次升級授權）**不應是任何持久的輸入**：它不得出現在 contract `groupVars`、任何
+`group_vars/*.example.yml`（含被註解掉、看起來像 key 的 `# wazuh_upgrade: true`）或 operator 維護的 inventory，否則
+單次授權會變成每次部署都生效的永久設定（playbook 讀得到 inventory 的值，所以這是規則，不是機制擋得住的）。`pilot deploy`
+沒有專屬的授權入口，但它仍會把操作者的 `-e` 與 vars 檔原樣交給 Ansible，所以 vars 檔裡也不該放它。中央 4.14.1 → 4.14.11 的受控入口是
+`pilot hotfix wazuh-manager-upgrade`：升級目標版本與授權（`wazuh_upgrade`、
+`wazuh_ack_rsyslog_downtime_and_replay`）與 stage 決定由 pilot 的程式固定帶入，沒有任何旗標或答案可以改變。操作者的 vars 檔
+（`--force` 會自動採用 `<inventory 目錄>/.vault/main.yaml`）仍會被載入，但 pilot 固定的值排在最後、優先序最高（Ansible 以最後一個
+`-e` 為準）：vars 檔裡同名的變數（不同的 `wazuh_docker_version`、`wazuh_upgrade`、`stage`、`confirm_*`）改不了它們，`-e` 的優先序也高於
+inventory 的 group_vars／host_vars。升級完成後，
+用設定變更把 `wazuh_docker_version: "4.14.11"` 補進 manager group 的 inventory；沒補的話，之後的一般部署會因降級保護在
+wazuh-manager 被 typed 拒絕（見 runbook [hotfix-wazuh-manager-upgrade](../runbooks/hotfix-wazuh-manager-upgrade.md)）。
 
 `siem_forward_host` 與 `siem_forward_port` 沿用 audit-log-forwarding 的契約。
 manager 本地告警與 CVE 功能可獨立運作；未指定目的地且 inventory 無 log-server
@@ -107,8 +119,35 @@ manager 讀取 control info、dashboard 讀取 Wazuh plugin package.json、index
 identity 與發行 provenance，不能拿底層 OpenSearch 版本代替 Wazuh release。
 running 或可變 image tag 不足以證明版本與資料健康。
 既有 `wazuh_docker_version` 預設 4.14.1 不變；共同目標 `wazuh_version` 選填，
-同時指定兩者必須一致。升級另需單次 `wazuh_upgrade=true` 授權；
-本次唯一支援的中央轉換為 4.14.1 → 4.14.9，其餘轉換與降級在停機前拒絕。
+同時指定兩者必須一致。升級另需單次 `wazuh_upgrade=true` 授權。支援的中央轉換只有下表
+（coordinator 的 `CENTRAL_TRANSITIONS` 是唯一來源；`pilot hotfix wazuh-manager-upgrade` 的目標版本常數與
+文件列出的轉換，由一致性測試鎖住與它相等）；表外的轉換與降級（例如 4.14.1 到 4.14.10、4.14.6 或
+4.14.9 到 4.14.11）在停機前 typed 拒絕，不改動任何東西：
+
+| 來源 | 目標 | 入口 |
+|------|------|------|
+| 4.14.1 | 4.14.9 | 直接以 `ansible-playbook` 帶單次 `-e wazuh_upgrade=true`（既有入口，已有 candidate evidence） |
+| 4.14.1 | 4.14.11 | `pilot hotfix wazuh-manager-upgrade`（目標與授權由 pilot 固定帶入） |
+
+升級沿用來源版本的 Compose 目錄名，所以升到 4.14.11 的 stack 仍可位於 `wazuh-docker-4.14.1/single-node`。
+已經在目標版本時，active Compose 目錄只接受目標版本自己的目錄，或轉換表中能到達該目標的來源版本的目錄，其餘
+（例如 4.14.11 位於 `wazuh-docker-4.14.6`）在任何變更前拒絕。Compose 改寫只替換「實際觀察到的來源版本」的三個
+官方 image selector，每個元件必須恰好一個。
+
+升級的前置條件，任何一項不成立都在停機前 typed 拒絕、不改動任何東西：
+
+- manager 目前的原生版本是轉換表的來源版本；
+- manager 登記表沒有版本為 `(null)` 的 agent（從未連線，`unknown retained agent version in manager registry`）、
+  pre-4.14 的 agent，或版本高於目標的 agent。處理方式見下方「版本契約細節」（以 `manage_agents -r <ID>` 移除）；
+  「重啟 `wazuh-modulesd` 補回缺列」目前只是開發 VM 上的觀察，尚未以 candidate 在 target 驗證，因此不是本 spec 的處理程序；
+- 沒有未完成的中央 journal 或 host writer（`incomplete Wazuh transaction`）；
+- 磁碟容量足夠容納冷備份（見下方已知限制）。
+
+被中斷的升級（process 被殺、runner 被取消）會留下 journal，阻止任何一般 run 與 hotfix；回復只能在部署主機上
+下節的 break-glass 參數（`wazuh_writer_resume_owner`、`wazuh_confirm_previous_operation_stopped=true`、
+`wazuh_recover=true`）執行。`pilot hotfix` 沒有任何旗標傳遞它們，它們是操作者在部署主機上對 `ansible-playbook` 的明示參數，
+不該放在 vars 檔或 inventory（hotfix 會載入 vars 檔；`wazuh_recover=true` 在 `--check` 預覽會被 playbook 的 pre_task 拒絕，所以即使 vars 檔帶入，
+也到不了 hotfix 的套用）。回復完成後再重跑 hotfix。
 
 交易獨占 inspect、quiesce、backup、switch、verify、rollback 全程。
 停機前先檢查舊版本、目標 images、資料與備份容量。停止三個元件後，
@@ -119,9 +158,12 @@ credentials、憑證及 enrollment identity。成功需驗證有效版本、可�
 舊版可用性及代表性資料。只改回舊 tag 不算恢復，恢復失敗必須明確回報。
 未完成的持久交易阻止一般套用，只能進入明確的同交易 recovery 流程。
 root-only 備份保留於 `/var/backups/pilot/wazuh`，不自動清除。
+`pilot hotfix wazuh-manager-upgrade` 的 `--timeout` 預設是 2h，是每次 ansible 呼叫的上限而不是預期時間：vm-target 上（約 8.7 GiB 的 docker volume，
+冷備份與換 image 在內）實測，主鏈的升級步驟 6 分 53 秒，真實 CLI 的升級 6 分 44 秒到 7 分 38 秒（evidence 見下方 §7 的連結）；正式環境的資料量更大、
+備份時間隨資料量成長。逾時會殺掉 ansible-playbook、把中央交易留在中途（需要上述 break-glass 回復），所以上限寧可寬鬆。
 已知限制：每次中央升級嘗試（含失敗後回復）在 `/var/backups/pilot/wazuh/central-<owner>` 留下一份
 完整冷備份，每次嘗試約 9–11 GiB（4.14.1 → 4.14.9 single-node 測試資料集上的觀察值：備份根目錄增加 8.9–10.6 GiB；
-隨資料量成長），重複嘗試會累積並
+4.14.1 → 4.14.11 在同一個測試資料集上量到約 9.1 GB；隨資料量成長），重複嘗試會累積並
 最終使停機前的備份容量檢查拒絕下一次升級。只有 `writer-inspect` 顯示沒有 journal 與 writer 時，才可以
 **以 owner 目錄為單位**手動刪除已結束嘗試的 `central-<owner>`；不得刪除 `*.lock`、`image-provenance.json`
 或仍被 journal 引用的目錄。納入 restic（見 `group_vars/restic-backup.example.yml`，該範例已建議納入
@@ -157,6 +199,10 @@ entrypoints，其他角色、舊版 controller 或外部 root 修改仍須獨占
 版本升級 run 保留現有設定，只完成版本交易；欲改 forwarding 等設定，必須另跑
 一般 apply。升級完成後以相同參數重跑，第一次重跑即須 changed=0：官方 Docker bundle 只在
 作用中的 project 目錄缺少 compose 檔時才下載，不因請求的版本字串與保留的 project 目錄不同而下載。
+這句話的「相同參數重跑」是指 `pilot hotfix wazuh-manager-upgrade` 自己的 upgrade-only 重跑（帶
+`wazuh_upgrade_only_from`，只走 version-only 路徑，coordinator 回報 `already-target` 後這台主機的 play 即結束，
+指令要求 `changed=0`）；不帶它的一般 apply 重跑會收斂其餘設定，對仍有舊式 `<syslog_output>` 區塊的 manager，
+第一次一般重跑會移除該區塊並重建容器（實測 `changed=2`，見 runbook §4.3），不在這個條件之內。
 C12 是不注入事件的目前狀態原生 oracle，不把「曾產生 backup 檔」
 當作回復已成功的證明。首次開發 probe 已在 4.14.1 disposable manager 真跑；正式
 candidate 驗收須涵蓋 fresh、upgrade、故障回復與 idempotency。canary 以唯一
@@ -176,6 +222,12 @@ canary 涵蓋 analysis → Filebeat → indexer，agent transport 另由 topolog
 沒有跨角色 global lock。boundary fingerprints 可偵測漂移，不能取代此假設。
 ack 不取代 upgrade、exact owner 或 stopped-operation confirmation；同 owner
 journal recovery 沿用原授權。no-op／check 不停 reader，也不要求未使用的 pause 授權。
+
+`pilot hotfix wazuh-manager-upgrade` 固定帶這個 ack：執行該子指令本身（互動確認或 `--force`）即表示確認停機與重送的
+影響，沒有任何旗標可以改變 ack 或目標版本，操作者的 vars 檔與 inventory 也改不了（固定值排在最後，優先序最高）。ack 只對已有 host reader 的 manager 有意義（reader 已啟用，或已停用但保留
+cursor／queue）；從未有 host reader、只用 legacy container `<syslog_output>` 的 manager 只做版本 repair、保留原轉送
+設定，不停 rsyslog。hotfix 絕不遷移或變更轉送設定，preview 要明說這個影響範圍（會停共用 rsyslog 與可能重送，或不會動轉送
+設定）。
 
 preview 可建立已授權 writer／lock 與 Ansible 執行 metadata，及單次 invocation 的 root-private
 /run 工具暫存；不得建立部署目錄、覆寫 installed coordinator／helpers，或改 configuration、
@@ -515,6 +567,25 @@ inventory 內，manager 才會轉送（`siem_forward_host` 由 log-server group 
 manager 與 wazuh-fim 的列；receiver 的 self-forwarding 與 real-alert delivery（上面的 fresh nonce 檢查）
 不在其範圍。
 
+Issue #488（4.14.1 → 4.14.11，入口 `pilot hotfix wazuh-manager-upgrade`）的驗收要看外部行為與目前有效狀態，不重讀
+playbook 剛寫入的檔案；沒有新增 checklist row，沿用 C1–C3 與 C12。candidate 在全新的 4.14.1 manager 上依序要證明：
+
+- 未帶授權的 4.14.1 → 4.14.11 變更被 typed 拒絕且不改動任何東西；表外的轉換（4.14.1 → 4.14.10、4.14.9 → 4.14.11、降級）
+  也被拒絕；登記表有 `(null)` 版本 agent 時被拒絕（要能觸發的案例，不是只看到通過）。
+- hotfix 的 `--preview-only` 不改動任何東西（`--check --diff`，沒有中央交易 journal 與備份目錄、容器或 compose 變更；預覽可建立並釋放
+  writer／lock 與單次 invocation 的 `/run` 暫存，這不算改動）。預覽只涵蓋 coordinator 在預覽階段的判斷（轉換表、登記表、reader 資格、
+  容量、compose 版本一致性），canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行。
+- 操作者的 vars 檔含敵意值（不同的 `wazuh_docker_version`、`wazuh_upgrade` 為 false、另一個 `stage` 與 `confirm_*`）時，實際生效的仍是
+  pilot 固定的值（以真實 `ansible-playbook` 讀回有效值）。
+- 真正的升級：manager 原生版本、三個 image 與 `agent_control -i` 回報的 agent 版本（agent 維持 4.14.1）都符合；
+  C1–C3、C12 PASS（指令在升級後自己執行這四列，缺列、skip、not_applicable 都算失敗）；hotfix 自己以相同參數再套用一次，必須 `changed=0` 且 coordinator 回報 `already-target`
+  （upgrade-only 重跑，見上面的說明；一般 apply 的重跑不在這個條件內）；之後再次執行 hotfix，說明已是目標版本、沒有動作。
+- 升級後以並行註冊（例如 20 個同時）驗證 wazuh-db 的 agent 資料列不再缺少（#476 的根因）。
+- 失敗回復（切換中途停掉 indexer）與被中斷的升級（coordinator 在 `switching` 被殺後依 break-glass 參數回復）。
+
+最近一次 candidate 綁定的實跑與各失敗路徑的結果見 [`docs/evidence/wazuh-manager/LATEST.md`](../evidence/wazuh-manager/LATEST.md)；
+操作步驟與已實跑的指令見 [runbook](../runbooks/hotfix-wazuh-manager-upgrade.md)。
+
 ## 變更紀錄
 
 | 日期 | PR | 驗收語意變更 |
@@ -530,3 +601,4 @@ manager 與 wazuh-fim 的列；receiver 的 self-forwarding 與 real-alert deliv
 | 2026-11-09 | Issue #244 (B) | 以已合併的 A（#271）為基底重新整合受控升級（B）：版本契約由 A 負責、B 只加 writer／transaction／reader／preview；未帶 `wazuh_upgrade=true` 的版本變更仍 typed 拒絕；版本標示加上 B。未放寬任何 Expected。 |
 | 2026-11-10 | Issue #244 (B) | 原生實跑發現：從已停用且收斂的 reader 升級在 pause 之後被拒絕而無法回復（要求 live rsyslogd 映射 `imfile.so`，停用狀態本來就沒有），從未設定的全新 manager 在一般 apply 後無法升級（要求 include／profile 不晚於 rsyslog 啟動，而在沒有先前 reader 設定的主機上，保持 forwarding 關閉的一般 apply 不重啟 rsyslog）。釐清「loaded runtime 一致」依 mode 判斷（既有 reader mode 條文的說明，不是新增或收緊的條件）：停用與從未設定以 live rsyslogd 未映射 imfile 作為 owned input 未載入的證明；engine identity 在資格化執行的地方比對 on-disk identity（已啟用一律、已停用僅在有保留 cursor／queue 時、從未設定不執行），live imfile 映射只對已啟用且執行中的 reader 要求；admission、boundary 與 recovery 共用同一判斷。升級後以相同參數重跑時，官方 Docker bundle 只在作用中的 project 缺少 compose 檔時才下載，第一次重跑即 changed=0（先前第一次重跑會再下載一次不會被使用的 bundle 並回報 changed）。補記備份不自動清除的已知限制。未放寬任何 Expected。 |
 | 2026-12-02 | Issue #491 | 以系列、套件完整性與行為資格化保留 reader 資料的 native rsyslog，取代精確 build hash 表（`READER_ENGINES` 與 `ReaderPrestart.PINS`）：Ubuntu 的 SRU（`8.2312.0-3ubuntu9.x`）與 apparmor／dash 的套件更新不再拒絕交易，系列外、非 Ubuntu 修訂、非 amd64、非 classic linked-list、非 tcp 與任何與套件資料庫不符的檔案仍在停機前以固定字面值拒絕。只有「已停用且保留 cursor／queue」與「已啟用」的 reader 資格化，從未設定與無保留資料者維持不資格化；preview 只做靜態檢查，行為 probe 只在真正的 admission 執行一次；交易途中 build 改變在 boundary fail closed。原因：舊 hash 表在 Ubuntu 3ubuntu9.2 之後的每個 SRU 都使所有交易被拒，只能靠新增 hash 追趕。checklist 的 Command／Expected 不變，未放寬任何 Expected。 |
+| 2026-12-02 | Issue #488 | 新增中央轉換 4.14.1 → 4.14.11（轉換表集中為 coordinator 的 `CENTRAL_TRANSITIONS`，既有 4.14.1 → 4.14.9 維持；Compose 目錄與 image selector 由來源版本推導，不再寫死）；入口為 `pilot hotfix wazuh-manager-upgrade`，目標版本與單次授權（`wazuh_upgrade`、rsyslog 重送確認）由 pilot 固定帶入，`wazuh_upgrade` 不得持久化進 inventory／contract／範例；補記前置條件（`(null)` 版本 agent、未完成 journal）、break-glass 與升級後以設定變更補 `wazuh_docker_version`。agent 側升級目標維持 4.14.9。未新增或放寬任何 Expected。同日 review 後補：hotfix 帶偵測到的來源版本（`wazuh_upgrade_only_from`，`-e` 專用、不得持久化），coordinator 在 writer lock 內重新比對（關閉偵測到套用之間的 TOCTOU，版本已是目標時回報 `already-target` 並結束這台主機）；hotfix 在升級後自動執行 C1–C3、C12 並以相同參數重跑（`changed=0`、`already-target`），整條鏈寫進 pilot 的執行紀錄。更正「相同參數重跑 `changed=0`」的適用範圍：只適用於 hotfix 的 upgrade-only 重跑，不適用於有舊式轉送區塊的 manager 上的一般 apply 重跑。 |

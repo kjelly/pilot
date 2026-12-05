@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +73,11 @@ type VerifySpecTool struct {
 	// VaultArgs contains references such as -e @vault.yml and
 	// --vault-password-file. Plaintext secret values are forbidden.
 	VaultArgs []string
+	// ProbeEnv is extra environment (NAME=value) for the `ansible` invocations that run a row's probe, and only
+	// for those: not for host resolution, inventory reads or the secretRef check. It exists so a caller can hand
+	// the probes a value that must never be an argv element (ansible --ask-become-pass cannot prompt inside a
+	// probe: the probe has no stdin and a timeout), such as ANSIBLE_BECOME_PASS. The values are never recorded.
+	ProbeEnv []string
 	// SelectedRowIDs narrows execution to contract-resolved rows for a partial
 	// deploy. An empty set means every row; unknown IDs are rejected before any
 	// probe runs so a tag mapping can never silently broaden verification.
@@ -131,38 +135,6 @@ type VerifyRow struct {
 	Message       string `json:"message,omitempty"`
 	CleanupStatus string `json:"cleanup_status,omitempty"`
 	CleanupDetail string `json:"cleanup_detail,omitempty"`
-}
-
-// stageVerifyEnv writes /etc/pilot-verify.env on every host reachable
-// from the inventory when KEYCLOAK_ISSUER is set in our env. The spec
-// rows that need to reference the issuer can `source /etc/pilot-verify.env`
-// (ansible ad-hoc does NOT propagate env vars across SSH to the target,
-// so we drop a file). Best-effort: spec rows fall back to the in-spec
-// default if this fails.
-func stageVerifyEnv(invPath string) {
-	(&VerifySpecTool{}).stageVerifyEnv(invPath)
-}
-
-func (t *VerifySpecTool) stageVerifyEnv(invPath string) {
-	val := os.Getenv("KEYCLOAK_ISSUER")
-	if val == "" || invPath == "" {
-		return
-	}
-	content := "KEYCLOAK_ISSUER=" + val + "\n"
-	args := []string{
-		"all", "-i", invPath, "-m", "copy",
-		"-a", fmt.Sprintf("dest=/etc/pilot-verify.env content=%s mode=0644", strconv.Quote(content)),
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ansible", args...)
-	cmd.Env = append(os.Environ(), t.Env...)
-	release, err := ansible.HoldCommandLog(ctx, cmd)
-	if err != nil {
-		return
-	}
-	_ = cmd.Run()
-	release()
 }
 
 // Execute runs every row in the spec and returns the joined NDJSON
@@ -223,11 +195,9 @@ func (t *VerifySpecTool) Execute(ctx context.Context, args json.RawMessage) (*Re
 	if host == "" {
 		host = t.Host
 	}
-	// The legacy v1 issuer staging mechanism mutates targets. Spec v2 has a
-	// declared input transport and must never fall back to this path.
-	if parsed.SchemaVersion == 1 {
-		t.stageVerifyEnv(t.Inventory)
-	}
+	// Verification never writes to targets. The v1 KEYCLOAK_ISSUER staging
+	// (a /etc/pilot-verify.env copy) was retired: it wrote to every inventory
+	// host before Host/Limit/LocalOnly were applied, and no row ever read the file.
 	var remoteHosts []string
 	if !t.LocalOnly && t.Inventory != "" {
 		resolution, err := t.resolveRemoteHosts(ctx, parsed, host)
@@ -733,7 +703,7 @@ func (t *VerifySpecTool) execAnsible(ctx context.Context, args []string, timeout
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "ansible", args...)
-	cmd.Env = append(os.Environ(), t.Env...)
+	cmd.Env = append(append(os.Environ(), t.Env...), t.ProbeEnv...)
 	var out []byte
 	release, err := ansible.HoldCommandLog(cctx, cmd)
 	if err == nil {

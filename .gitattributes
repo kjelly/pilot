@@ -3,3 +3,7 @@
 # so git's whitespace check must not flag them.
 internal/spec/testdata/kadmin-cpw/** -whitespace
 internal/spec/testdata/ldapmodify-ldapi/** -whitespace
+
+# Real Ansible captures that internal/hotfix tests feed to the parsers. A PLAY RECAP line ends in padding
+# spaces and the captured output ends in a blank line; the captures keep those bytes.
+internal/hotfix/testdata/** -whitespace

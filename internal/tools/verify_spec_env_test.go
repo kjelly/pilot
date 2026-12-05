@@ -8,22 +8,9 @@ import (
 	"testing"
 )
 
-// TestVerifySpec_AdHoc_StageEnvIgnoresUnsetEnv ensures stageVerifyEnv
-// is a no-op when KEYCLOAK_ISSUER is unset (no spurious ansible call).
-func TestVerifySpec_AdHoc_StageEnvIgnoresUnsetEnv(t *testing.T) {
-	t.Setenv("KEYCLOAK_ISSUER", "")
-	stageVerifyEnv("/dev/null")
-}
-
-// TestVerifySpec_AdHoc_StageEnvIgnoresEmptyInv ensures stageVerifyEnv
-// is a no-op when there's no inventory.
-func TestVerifySpec_AdHoc_StageEnvIgnoresEmptyInv(t *testing.T) {
-	t.Setenv("KEYCLOAK_ISSUER", "http://idp.infra.internal:8080/realms/master")
-	stageVerifyEnv("")
-}
-
 // TestVerifySpec_AdHoc_LocalModeStillPassesWithEnvSet makes sure
-// having KEYCLOAK_ISSUER set does not break local mode.
+// having KEYCLOAK_ISSUER set does not break local mode (the variable is never staged anywhere; see
+// verify_read_only_test.go for the proof that no target is written).
 func TestVerifySpec_AdHoc_LocalModeStillPassesWithEnvSet(t *testing.T) {
 	tmp := t.TempDir()
 	specPath := filepath.Join(tmp, "x.md")

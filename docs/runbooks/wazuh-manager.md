@@ -114,6 +114,32 @@ rotated before production. Manager configuration injection requires container
 recreation; the official initialization path is unsafe to assume on a plain
 restart.
 
+### 3.1 Controlled upgrade of the central stack
+
+An existing stack changes release only through the coordinator's controlled upgrade (cold backup of every
+persistent volume, switch, verification, rollback). The supported transitions are listed once, in the
+coordinator's `CENTRAL_TRANSITIONS`, and repeated here and in the spec:
+
+| 來源 | 目標 | 入口 |
+|------|------|------|
+| 4.14.1 | 4.14.9 | 直接以 `ansible-playbook` 帶單次 `-e wazuh_upgrade=true`（既有入口，已有 candidate evidence） |
+| 4.14.1 | 4.14.11 | `pilot hotfix wazuh-manager-upgrade`（目標與授權由 pilot 固定帶入） |
+
+The single-use authorization must never be an inventory or contract variable, and `pilot deploy` has no entry of
+its own for it (its generic `-e` and vars-file inputs would pass whatever an operator wrote there, so keep it out
+of vars files too). For 4.14.1 to 4.14.11 (the fix for the authd registration
+race of #476) run the hotfix, see [hotfix-wazuh-manager-upgrade](hotfix-wazuh-manager-upgrade.md): it observes the
+manager, previews the upgrade with `--check --diff`, asks for confirmation, applies, and reads the native release
+back. Its fixed input includes the rsyslog acknowledgement, so running it confirms the shared-rsyslog downtime and
+possible replay for a manager that already has a host reader; it never migrates or changes forwarding settings.
+
+Before upgrading, the manager registry must hold no agent whose version is `(null)` (never connected), pre-4.14 or
+newer than the target (see section 3). After the upgrade, set `wazuh_docker_version` of the manager group to
+`4.14.11` with a configuration change; otherwise a later ordinary deployment is refused at wazuh-manager by the
+downgrade protection. Each attempt keeps a cold backup under `/var/backups/pilot/wazuh` that is never cleaned
+automatically (spec section 2, known limitation). An interrupted upgrade leaves a journal that blocks ordinary runs;
+it is recovered only with the break-glass parameters of the spec, on the deployment host.
+
 ## 4. 版本交易與 rsyslog 資格化（Issue #491）
 
 中央版本交易會暫停共用的 rsyslog，並把保留的 cursor／queue 交給**同一個 native rsyslog** 日後重播。因此交易在
