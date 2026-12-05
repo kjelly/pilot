@@ -562,7 +562,9 @@ var hotfixManagerVerify = func(ctx context.Context, p hotfixManagerVerifyParams)
 	tool := &tools.VerifySpecTool{
 		Inventory: p.Inventory, Limit: p.Manager, Host: p.Manager, EvidenceWriter: p.Writer,
 		Stage: p.Stage, SelectedComponents: map[string]bool{hotfixManagerRecordComponent: true}, SelectedRowIDs: selected,
-		AllowIsolatedMutation: true, VaultArgs: p.Vault.args(), ProbeEnv: probeEnv,
+		// The acceptance is read-only: no effect for a v1 spec, and if the spec ever moves to v2 and a selected row is
+		// isolatedMutation, Execute refuses instead of authorizing it.
+		AllowIsolatedMutation: false, VaultArgs: p.Vault.args(), ProbeEnv: probeEnv,
 		Env: runtime.Env, TempDir: runtime.TempDir,
 	}
 	result, err := tool.Execute(ctx, json.RawMessage(fmt.Sprintf(`{"spec_path":%q}`, hotfix.WazuhManagerUpgradeSpec)))

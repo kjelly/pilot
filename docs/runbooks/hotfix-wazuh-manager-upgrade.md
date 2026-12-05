@@ -47,6 +47,7 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
 4. **事後讀回與驗收**：再讀一次 manager 的原生版本，必須是 4.14.11；接著執行 [wazuh-manager.md](../verification/wazuh-manager.md) 的 **C1、C2、C3、C12**
    （三個容器 running；原生版本、沒有未完成交易、agent 版本不超過 manager、daemon 與 indexer API 健康），四列都要 pass：缺列、skip、not_applicable 不算通過。
    playbook 結束碼 0 但讀回不是 4.14.11、或任何一列沒過，都是失敗，而且**不會自動回復**（升級已經完成，回復要依 §5 的程序判斷）。
+   驗收是唯讀的，只對 manager 做觀察與 probe，不會寫入任何主機的任何檔案，即使操作者的環境設了 `KEYCLOAK_ISSUER` 也一樣。
    這四列都要 `become`。如果這次執行選了「手動輸入 sudo 密碼」（`--ask-become-pass`），偵測與套用由 Ansible 自己提示；驗收的 probe 有逾時、沒有 stdin，
    不能在 probe 裡提示，所以驗收開始時指令**再問一次**密碼（不回顯），先用唯讀的版本偵測確認 manager 的 `sudo` 收這個密碼（最多三次，輸錯在任何 probe 之前就被發現），
    之後只經那幾個 probe 行程的環境變數 `ANSIBLE_BECOME_PASS` 交給 Ansible：不在任何 argv、檔案或執行紀錄裡（它存在那幾個 ansible 行程的環境裡，同一個帳號可從 `/proc/<pid>/environ` 讀到）。沒選的話行為與以前相同（sudo 要密碼的 manager 上這四列會失敗）。
@@ -188,7 +189,7 @@ typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再�
 
 ## 6. 驗收結果
 
-下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。目前的 candidate 是把 main 合併進來之後的 `fcb206b7`：主鏈，以及下表標明「`fcb206b7`」的 `--force` 完整鏈與切換中途失敗回復，在它上面實跑；標明「沿用」的列是在合併前的 candidate `fc14f1bd` 上實跑，沒有在 `fcb206b7` 重跑。兩個 candidate 之間，hotfix 的 Go、coordinator、playbook、拓樸、fixture、contract 與 spec 的位元組相同；差異只有 main 帶進來的 `deploy_completeness.go`／`workspace_completeness.go`（hotfix 不呼叫）與兩個 `group_vars` 範例檔的註解，詳見 evidence 的 closure 與手寫段落。修正前的 binary（review 退回的 `66828498`）在同一個基線上跑同樣的步驟，當作負向對照。
+下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。下表各列標明它實跑的 candidate，標明「沿用」的列沒有在較新的 candidate 重跑。修正前的 binary（review 退回的 `66828498`）在同一個基線上跑同樣的步驟，當作負向對照。
 
 | 項目 | 結果 |
 |------|------|

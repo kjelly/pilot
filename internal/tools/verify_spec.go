@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -138,38 +137,6 @@ type VerifyRow struct {
 	CleanupDetail string `json:"cleanup_detail,omitempty"`
 }
 
-// stageVerifyEnv writes /etc/pilot-verify.env on every host reachable
-// from the inventory when KEYCLOAK_ISSUER is set in our env. The spec
-// rows that need to reference the issuer can `source /etc/pilot-verify.env`
-// (ansible ad-hoc does NOT propagate env vars across SSH to the target,
-// so we drop a file). Best-effort: spec rows fall back to the in-spec
-// default if this fails.
-func stageVerifyEnv(invPath string) {
-	(&VerifySpecTool{}).stageVerifyEnv(invPath)
-}
-
-func (t *VerifySpecTool) stageVerifyEnv(invPath string) {
-	val := os.Getenv("KEYCLOAK_ISSUER")
-	if val == "" || invPath == "" {
-		return
-	}
-	content := "KEYCLOAK_ISSUER=" + val + "\n"
-	args := []string{
-		"all", "-i", invPath, "-m", "copy",
-		"-a", fmt.Sprintf("dest=/etc/pilot-verify.env content=%s mode=0644", strconv.Quote(content)),
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ansible", args...)
-	cmd.Env = append(os.Environ(), t.Env...)
-	release, err := ansible.HoldCommandLog(ctx, cmd)
-	if err != nil {
-		return
-	}
-	_ = cmd.Run()
-	release()
-}
-
 // Execute runs every row in the spec and returns the joined NDJSON
 // stream as the tool Result.
 func (t *VerifySpecTool) Execute(ctx context.Context, args json.RawMessage) (*Result, error) {
@@ -228,11 +195,9 @@ func (t *VerifySpecTool) Execute(ctx context.Context, args json.RawMessage) (*Re
 	if host == "" {
 		host = t.Host
 	}
-	// The legacy v1 issuer staging mechanism mutates targets. Spec v2 has a
-	// declared input transport and must never fall back to this path.
-	if parsed.SchemaVersion == 1 {
-		t.stageVerifyEnv(t.Inventory)
-	}
+	// Verification never writes to targets. The v1 KEYCLOAK_ISSUER staging
+	// (a /etc/pilot-verify.env copy) was retired: it wrote to every inventory
+	// host before Host/Limit/LocalOnly were applied, and no row ever read the file.
 	var remoteHosts []string
 	if !t.LocalOnly && t.Inventory != "" {
 		resolution, err := t.resolveRemoteHosts(ctx, parsed, host)
