@@ -184,21 +184,21 @@ typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再�
 
 ## 6. 驗收結果
 
-下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。除標明「沿用較早 candidate」的兩列外，都在目前這個 candidate 上實跑。修正前的 binary（review 退回的 `66828498`）在同一個基線上跑同樣的步驟，當作負向對照。
+下列是在 candidate 的乾淨隔離 checkout、vm-target 拋棄式 VM 上實跑的結果摘要（candidate、tree 與逐步數字見 [evidence](../evidence/wazuh-manager/LATEST.md)；兩者不一致時以 evidence 為準）。目前的 candidate 是把 main 合併進來之後的 `fcb206b7`：主鏈，以及下表標明「`fcb206b7`」的 `--force` 完整鏈與切換中途失敗回復，在它上面實跑；標明「沿用」的列是在合併前的 candidate `fc14f1bd` 上實跑，沒有在 `fcb206b7` 重跑。兩個 candidate 之間，hotfix 的 Go、coordinator、playbook、拓樸、fixture、contract 與 spec 的位元組相同；差異只有 main 帶進來的 `deploy_completeness.go`／`workspace_completeness.go`（hotfix 不呼叫）與兩個 `group_vars` 範例檔的註解，詳見 evidence 的 closure 與手寫段落。修正前的 binary（review 退回的 `66828498`）在同一個基線上跑同樣的步驟，當作負向對照。
 
 | 項目 | 結果 |
 |------|------|
-| 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | 全部通過（全新 stack）；L4 約 6 分鐘、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 13/0/0。第一次嘗試在剛 rewind 的 stack 上被 coordinator 的 layout 一致性檢查拒絕、自動回復；安定後重跑通過，之後沒有再出現 |
-| 預覽之後別人先升級完（§5.4 的競態） | 這個 candidate：第二個 session 套用時回報已是 4.14.11（coordinator `already-target`）、`changed=0`，manager 容器 id、legacy 轉送區塊、`csyslogd` 都不變。修正前的 binary：同樣步驟 `changed=2`，移除舊式轉送區塊、重建 manager 容器、`csyslogd` 停止，還印出「已升級」 |
-| 預覽之後 manager 被移到第三個版本（4.14.9） | `central refused: manager release changed since it was confirmed`，`changed=0`，oracle 不變 |
-| `--force` 的完整鏈（套用、驗收 C1/C2/C3/C12、相同參數重跑 `already-target`） | 成功（約 5.5 分鐘），執行紀錄有 observe／preview／apply／version-after／verify／idempotency 各一筆與 `success` |
-| 驗收失敗（升級後立刻殺掉 dashboard） | 結束碼 1，訊息指名 C3 與 C12 失敗、不當成功、升級已完成且沒有自動回復；執行紀錄 `failed`，沒有進冪等步驟 |
-| 確認時答 No、`--preview-only` | 各結束碼 0、沒有任何改動；各留一筆 `cancelled` 的執行紀錄 |
-| `--force` 加含敵意值的 `.vault/main.yaml` | 升到 4.14.11，不是 vars 檔要求的 4.14.9 |
+| 主鏈 L1 語法／L3 `--check --diff`／L4 升級／L5 驗收／L6 第二次 apply | `fcb206b7` 全部通過（全新 stack，一次通過）：L3 ok=66 changed=0、L4 ok=46 changed=1（約 5 分鐘）、L6 `changed=0`；manager 12/0/0、wazuh-fim 33/0/0、log-server 13/0/0。`fc14f1bd` 的第一次嘗試曾在剛 rewind 的 stack 上被 coordinator 的 layout 一致性檢查拒絕、自動回復，安定後重跑通過；在 `fcb206b7`，緊接著 rewind 後直接跑的第一次 `--force`（A4）也出現同一個拒絕（`live layout directory membership changed during inspection`、沒有改動），等 2.5 分鐘安定後的兩次升級都沒有再出現 |
+| 預覽之後別人先升級完（§5.4 的競態）（沿用 `fc14f1bd`） | `fc14f1bd`：第二個 session 套用時回報已是 4.14.11（coordinator `already-target`）、`changed=0`，manager 容器 id、legacy 轉送區塊、`csyslogd` 都不變。修正前的 binary：同樣步驟 `changed=2`，移除舊式轉送區塊、重建 manager 容器、`csyslogd` 停止，還印出「已升級」 |
+| 預覽之後 manager 被移到第三個版本（4.14.9）（沿用 `fc14f1bd`） | `central refused: manager release changed since it was confirmed`，`changed=0`，oracle 不變 |
+| `--force` 的完整鏈（套用、驗收 C1/C2/C3/C12、相同參數重跑 `already-target`）（`fcb206b7` 與 `fc14f1bd`） | `fcb206b7`：全新 stack 上成功（369 秒），訊息「已升級 4.14.1 → 4.14.11」、manager 12/0/0 與 wazuh-fim 33/0/0，run 紀錄 `success`，再執行一次回報已是目標版本、沒有任何東西被執行。`fc14f1bd`：成功（約 5.5 分鐘），執行紀錄有 observe／preview／apply／version-after／verify／idempotency 各一筆與 `success` |
+| 驗收失敗（升級後立刻殺掉 dashboard）（沿用 `fc14f1bd`） | 結束碼 1，訊息指名 C3 與 C12 失敗、不當成功、升級已完成且沒有自動回復；執行紀錄 `failed`，沒有進冪等步驟 |
+| 確認時答 No、`--preview-only`（沿用 `fc14f1bd`） | 各結束碼 0、沒有任何改動；各留一筆 `cancelled` 的執行紀錄 |
+| `--force` 加含敵意值的 `.vault/main.yaml`（沿用 `fc14f1bd`） | 升到 4.14.11，不是 vars 檔要求的 4.14.9 |
 | 升級後第一次一般部署（舊式轉送環境） | `changed=2`（移除舊式區塊、重建 manager 容器），第二次 `changed=0`；沒有 receiver 的單節點環境 C10、C11 不會通過（spec 註明），C1–C3、C12 通過 |
-| 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle 與基線相同；`(null)` agent 的案例只差測試用的那一筆登記 |
-| stage 與環境 group | manager 在 `staging` group：預設 stage 被拒絕、`--stage staging` 通過 |
-| 切換中途失敗、被中斷後 break-glass | §5.3、§5.1 |
+| 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle 與基線相同（前三項在 `fcb206b7` 重跑，`(null)` agent 沿用 `fc14f1bd`）；`(null)` agent 的案例只差測試用的那一筆登記 |
+| stage 與環境 group（沿用 `fc14f1bd`） | manager 在 `staging` group：預設 stage 被拒絕、`--stage staging` 通過 |
+| 切換中途失敗、被中斷後 break-glass | §5.3（`fcb206b7` 重跑：升級中途停掉 indexer，結束碼 1、版本回復 4.14.1、manager 12/0/0；與基線的 oracle 差異只有拉下來的 4.14.11 image 與冷備份目錄）、§5.1（沿用 `fc14f1bd`） |
 | 偵測階段失敗形態（coordinator 未安裝、連不上、`--limit` 選不中）、升級後降級保護、已是目標版本時重跑 | 沿用較早 candidate 的紀錄（這些路徑不經過新增的 `--upgrade-only-from` 分支） |
 | 升級後的告警轉送、並行註冊（#476 的根因） | 沿用較早 candidate 的紀錄；並行註冊：4.14.11 175 次缺 0，4.14.1（負向對照）缺 62 |
 
