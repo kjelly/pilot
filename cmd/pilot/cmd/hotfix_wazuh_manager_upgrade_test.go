@@ -36,6 +36,8 @@ type hotfixMgrUpHarness struct {
 	log string
 	// verifyCalls counts the post-upgrade acceptance runs (the seam hotfixManagerVerify stands in for the probes).
 	verifyCalls int
+	// verifyParams is what the entry point handed the acceptance on each call.
+	verifyParams []hotfixManagerVerifyParams
 }
 
 type hotfixMgrUpAdhoc struct {
@@ -182,6 +184,7 @@ esac
 	h := &hotfixMgrUpHarness{t: t, log: logPath}
 	hotfixManagerVerify = func(_ context.Context, p hotfixManagerVerifyParams) ([]tools.VerifyRow, error) {
 		h.verifyCalls++
+		h.verifyParams = append(h.verifyParams, p)
 		if p.Manager != "mgr-1" || p.Inventory == "" || p.Writer == nil {
 			t.Errorf("the acceptance was asked with %+v: it needs the manager, the inventory and the run's evidence writer", p)
 		}
@@ -1381,5 +1384,36 @@ func TestJudgeManagerVerifyRows(t *testing.T) {
 	extra := append(append([]tools.VerifyRow{}, pass...), tools.VerifyRow{ID: "C9", Status: "fail", Host: "mgr-1", Detail: "x"})
 	if err := judgeManagerVerifyRows(extra, "mgr-1", want); err == nil || !strings.Contains(err.Error(), "C9") {
 		t.Errorf("any failing row is a failure: %v", err)
+	}
+}
+
+// The entry point hands the acceptance everything the sudo password prompt needs. The acceptance itself is tested
+// against the real verifier in hotfix_wazuh_manager_upgrade_become_test.go; this is the wiring between the two:
+// without Stdin the real acceptance fails with "no readable input" whenever the operator chose --ask-become-pass,
+// and no other test of the entry point would notice.
+func TestHotfixMgrUpHandsTheAcceptanceTheSudoPasswordPromptInputs(t *testing.T) {
+	yes := true
+	h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{adhoc: []hotfixMgrUpAdhoc{{doc: hotfixMgrUpVersionDoc(t, "4.14.1")}, {doc: hotfixMgrUpVersionDoc(t, "4.14.11")}}})
+	hotfixStdinIsTerminal = func() bool { return true }
+	activePromptAutomation = &promptAutomation{answers: []promptAnswer{
+		{PromptID: promptInventory},
+		{PromptID: promptVaultNeedFile, Select: "不需要"},
+		{PromptID: promptBecomePassword, Confirm: &yes},
+		{PromptID: promptStage, Select: "sandbox"},
+		{PromptID: promptExecutionConfirmApply, Confirm: &yes},
+	}}
+	out, err := h.run()
+	if err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	if len(h.verifyParams) != 1 {
+		t.Fatalf("the acceptance ran %d times, want once:\n%s", len(h.verifyParams), out)
+	}
+	p := h.verifyParams[0]
+	if !p.Vault.AskBecomePass {
+		t.Errorf("the operator's choice of the sudo password did not reach the acceptance: %+v", p.Vault)
+	}
+	if p.Stdin == nil || p.Out == nil || p.Timeout != 30*time.Second {
+		t.Errorf("the acceptance cannot ask for the password: stdin %v, out %v, timeout %v (want the --timeout of 30s)", p.Stdin, p.Out, p.Timeout)
 	}
 }

@@ -530,10 +530,14 @@ func hotfixAcquireBecomePassword(ctx context.Context, p hotfixManagerVerifyParam
 		if ctx.Err() != nil {
 			return "", err
 		}
-		lastErr = err
-		fmt.Fprintf(out, "⚠️  這個密碼沒有通過檢查（第 %d/%d 次）：%v\n", attempt, hotfixBecomePasswordAttempts, err)
+		// The observation's own error is not shown: it is written for the first read of the command ("nothing was
+		// changed", "the coordinator may not be installed") and says the opposite of the truth here, where the
+		// manager is already upgraded and the failure is the password (a real Ansible run reports a wrong sudo
+		// password as a failed task with no return code).
+		lastErr = errors.New("manager 上的 sudo 沒有接受這個密碼，或 manager 暫時連不上")
+		fmt.Fprintf(out, "⚠️  這個密碼沒有通過檢查（第 %d/%d 次）：%v\n", attempt, hotfixBecomePasswordAttempts, lastErr)
 	}
-	return "", fmt.Errorf("sudo 密碼連續 %d 次沒有通過檢查：%w", hotfixBecomePasswordAttempts, lastErr)
+	return "", fmt.Errorf("sudo 密碼連續 %d 次沒有通過檢查（升級已完成，驗收沒有執行）：%w", hotfixBecomePasswordAttempts, lastErr)
 }
 
 // hotfixManagerVerify runs the acceptance rows against the manager and returns every row it observed. It is a
