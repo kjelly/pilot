@@ -1,0 +1,59 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T23:20:51.122826Z",
+                    "start": "2026-12-04T23:20:50.817575Z"
+                },
+                "id": "00000000-0000-c3ed-91a4-000000000004",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "$REDACTED$": "2",
+                            "$REDACTED$_lines": [
+                                "2"
+                            ],
+                            "action": "shell",
+                            "changed": true,
+                            "cmd": "sh -c \"exit 2\"; echo $?",
+                            "delta": "0:00:00.003954",
+                            "end": "2026-12-05 07:20:51.098744",
+                            "msg": "",
+                            "rc": 0,
+                            "start": "2026-12-05 07:20:51.094790",
+                            "stderr": "",
+                            "stderr_lines": []
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T23:20:51.122826Z",
+                            "start": "2026-12-04T23:20:50.823665Z"
+                        },
+                        "id": "00000000-0000-c3ed-91a4-000000000006",
+                        "name": "shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

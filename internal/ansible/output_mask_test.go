@@ -1,9 +1,12 @@
 package ansible
 
 import (
+	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -159,5 +162,64 @@ func TestMaskPlaceholderSpellingCheckFindsACopy(t *testing.T) {
 	got := placeholderSpellings(t, root)
 	if got["internal/x/reader.go"] != 1 || got["internal/ansible/output_mask.go"] != 1 || len(got) != 2 {
 		t.Fatalf("found %v: want the reader and the constant, and neither a test file, testdata nor the tmp module", got)
+	}
+}
+
+// DecodeResult decodes one host's JSON result unless a KEY of it is masked (issue #455): the
+// keys of the real 2.22 captures in internal/tools/testdata/ansible-masked are spelled the way
+// Ansible printed them. A masked VALUE is not the helper's to refuse (a vault value of 2 masks the
+// 2s of a timestamp that nothing reads); the callers check the values they read.
+func TestDecodeResult(t *testing.T) {
+	type result struct {
+		Stdout string `json:"stdout"`
+		RC     *int   `json:"rc"`
+		Failed bool   `json:"failed"`
+		Start  string `json:"start"`
+	}
+	p := MaskPlaceholder
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		masked  bool
+		wantErr bool
+		want    result
+	}{
+		{"nothing masked", `{"stdout":"2","rc":0,"failed":false,"start":"2026-12-05 07:20:51.094790"}`, false, false, result{Stdout: "2", RC: intPtr(0), Start: "2026-12-05 07:20:51.094790"}},
+		{"a masked key", `{"` + p + `":"2","rc":0}`, true, true, result{}},
+		{"the key of a lines field", `{"stdout":"2","` + p + `_lines":["2"]}`, true, true, result{}},
+		{"a partly masked key", `{"std` + p + `":"2","rc":0}`, true, true, result{}},
+		{"a key masked at its start", `{"` + p + `out":"2","rc":0}`, true, true, result{}},
+		{"a collision suffix", `{"` + p + `":"2","` + p + ` (2)":"ERR","rc":0}`, true, true, result{}},
+		{"a key that is not one the decoder reads", `{"stdout":"2","` + p + `":true,"rc":0}`, true, true, result{}},
+		{"only a masked value", `{"stdout":"0","rc":0,"start":"` + p + `0` + p + `6-1` + p + `-05"}`, false, false, result{Stdout: "0", RC: intPtr(0), Start: p + "0" + p + "6-1" + p + "-05"}},
+		{"a masked value that is the whole stdout", `{"stdout":"` + p + `","rc":0}`, false, false, result{Stdout: p, RC: intPtr(0)}},
+		{"a masked key below the top level is a value's own business", `{"stdout":"2","invocation":{"` + p + `":1},"rc":0}`, false, false, result{Stdout: "2", RC: intPtr(0)}},
+		{"null decodes to the zero value, as it always did", `null`, false, false, result{}},
+		{"an array is the decoder's error, not a masked key", `[1]`, false, true, result{}},
+		{"not JSON is the decoder's error", `{"stdout":`, false, true, result{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got result
+			err := DecodeResult(json.RawMessage(tc.raw), &got)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("DecodeResult(%s) error = %v, want error: %v", tc.raw, err, tc.wantErr)
+			}
+			if errors.Is(err, ErrMaskedResultKey) != tc.masked {
+				t.Fatalf("DecodeResult(%s) error = %v, ErrMaskedResultKey: %v, want %v", tc.raw, err, errors.Is(err, ErrMaskedResultKey), tc.masked)
+			}
+			if err == nil && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("DecodeResult(%s) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func intPtr(n int) *int { return &n }
+
+func TestErrMaskedResultKeySaysWhyAndWhatToDo(t *testing.T) {
+	for _, want := range []string{MaskPlaceholder, "field name", "ansible-core 2.22", "ansible-core 2.19"} {
+		if !strings.Contains(ErrMaskedResultKey.Error(), want) {
+			t.Errorf("the message %q does not say %q", ErrMaskedResultKey.Error(), want)
+		}
 	}
 }

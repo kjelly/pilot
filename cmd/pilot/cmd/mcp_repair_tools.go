@@ -547,6 +547,7 @@ type reapplyApplyOutput struct {
 	Result         string                 `json:"result"` // PREVIEW_BLOCKED | PLAN_STALE | APPLY_FAILED_PARTIAL | APPLIED_VERIFIED | APPLIED_VERIFICATION_FAILED
 	ExecutionOK    bool                   `json:"execution_ok"`
 	Changed        int                    `json:"changed"`
+	ChangedNote    string                 `json:"changed_note,omitempty"` // why changed is -1 when the recap could not be counted (masked, issue #455)
 	ExecutionError string                 `json:"execution_error,omitempty"`
 	VerifyPassed   bool                   `json:"verify_passed"`
 	VerifyRows     []diagnoseStepEvidence `json:"verify_rows,omitempty"`
@@ -595,7 +596,7 @@ func repairReapplyApplyHandler(opts repairMCPToolsOptions) mcp.ToolHandlerFor[re
 		}
 
 		execResult := repair.ReapplyExecute(ctx, reapplyExecuteRunner(opts), opts.Inventory, p)
-		out := reapplyApplyOutput{AuditDirectory: auditDir, Changed: execResult.Changed}
+		out := reapplyApplyOutput{AuditDirectory: auditDir, Changed: execResult.Changed, ChangedNote: execResult.ChangedNote}
 		out.diagnoseAuditStatus = auditStatusFor(writeReapplyAuditRecord(auditDir, sessionID, req, opts, p, start))
 		if execResult.Result != "" {
 			out.Result, out.ExecutionError = execResult.Result, execResult.Error

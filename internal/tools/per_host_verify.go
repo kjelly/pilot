@@ -197,6 +197,13 @@ func (t *VerifySpecTool) listAnsibleHostInputs(ctx context.Context, host string)
 	var hostVars struct {
 		PilotInputs map[string]any `json:"pilot_inputs"`
 	}
+	if ansible.Masked(stdout) {
+		// The listing is written with --output (ansible.InventoryArgs), which ansible-core 2.22 does
+		// not mask; a document that holds the placeholder anyway (an Ansible that masks that
+		// channel too) holds no real pilot_inputs value, and a probe that ran with the placeholder
+		// would judge the wrong thing. Nothing of the document is echoed: a part of it may be real.
+		return nil, fmt.Errorf("ansible-inventory --host %s: the document holds %s, so pilot_inputs is not what the inventory says: %s", host, ansible.MaskPlaceholder, ansible.MaskedCause)
+	}
 	if err := json.Unmarshal([]byte(stdout), &hostVars); err != nil {
 		return nil, fmt.Errorf("ansible-inventory --host %s returned invalid JSON: %w (stderr: %s)", host, err, strings.TrimSpace(stderr))
 	}
@@ -212,7 +219,7 @@ func (t *VerifySpecTool) listAnsibleHostInputs(ctx context.Context, host string)
 }
 
 func (t *VerifySpecTool) runAnsibleInventoryHost(ctx context.Context, inventory, host string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, "ansible-inventory", "-i", inventory, "--host", host)
+	cmd := exec.CommandContext(ctx, "ansible-inventory", ansible.InventoryArgs("-i", inventory, "--host", host)...)
 	cmd.Env = append(os.Environ(), t.Env...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout

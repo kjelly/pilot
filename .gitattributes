@@ -3,3 +3,9 @@
 # so git's whitespace check must not flag them.
 internal/spec/testdata/kadmin-cpw/** -whitespace
 internal/spec/testdata/ldapmodify-ldapi/** -whitespace
+# Real ansible-playbook PLAY RECAP captures (2.19 and 2.22): the recap pads the host
+# column with trailing spaces, and the captures keep those bytes.
+internal/ansible/testdata/masked-recap/** -whitespace
+internal/ansible/testdata/masked-markers/** -whitespace
+internal/hotfix/testdata/ansible-2.22-masked-*.txt -whitespace
+internal/tools/testdata/ansible-masked/** -whitespace

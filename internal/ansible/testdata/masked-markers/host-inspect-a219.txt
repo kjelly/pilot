@@ -1,0 +1,16 @@
+
+PLAY [Inspect the host] ********************************************************
+
+TASK [host object] *************************************************************
+ok: [h1] => {
+    "msg": "HOST_INSPECT[client1.example.test]: Host name: client1.example.test\nMember of host-groups: web\n"
+}
+
+TASK [sudo rules] **************************************************************
+ok: [h1] => {
+    "msg": "HOST_INSPECT[client1.example.test]: Rule name: allow_all\n  Hosts: client1.example.test\nNumber of entries returned 1\n"
+}
+
+PLAY RECAP *********************************************************************
+h1                         : ok=2    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

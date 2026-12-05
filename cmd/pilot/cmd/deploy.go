@@ -1639,9 +1639,9 @@ func executeDeploymentTransaction(ctx context.Context, runner *ansible.Runner, o
 			if res.ExitCode != 0 {
 				return fmt.Errorf("冪等性檢查失敗(結束碼 %d)", res.ExitCode)
 			}
-			changed, ok := idempotencyChangedCount(res.Stdout)
-			if !ok {
-				return fmt.Errorf("冪等性檢查無 PLAY RECAP，無法確認 changed=0")
+			changed, err := idempotencyChangedCount(res.Stdout)
+			if err != nil {
+				return fmt.Errorf("冪等性檢查無法確認 changed=0：%w", err)
 			}
 			if changed != 0 {
 				return fmt.Errorf("冪等性檢查失敗：第二次套用仍有 %d 個變更", changed)
@@ -2860,7 +2860,9 @@ func loadDeployInventorySnapshotWithArgs(ctx context.Context, inventory string, 
 	if err := validateInventorySecretStorage(filepath.Dir(inventory)); err != nil {
 		return deployInventorySnapshot{}, err
 	}
-	args := append([]string{"-i", inventory, "--list"}, extraArgs...)
+	// ansible.InventoryArgs: the listing is written by ansible-inventory itself (--output), not
+	// displayed, so ansible-core 2.22's masking of a displayed vault value does not reach it.
+	args := ansible.InventoryArgs(append([]string{"-i", inventory, "--list"}, extraArgs...)...)
 	command := deployAnsibleCommand(ctx, "ansible-inventory", args...)
 	if slices.Contains(extraArgs, "--ask-vault-pass") {
 		// The only prompt that can come from this command, as in
@@ -3334,7 +3336,7 @@ func resolveDeploymentInputs(ctx context.Context, selected []contract.Contract, 
 func resolveInventoryVariables(ctx context.Context, inventory string, extraVars []string, vault vaultInput) (map[string]map[string]any, error) {
 	args := []string{"-i", inventory, "--list"}
 	args = append(args, ansibleExtraVarArgs(extraVars, vault)...)
-	command := deployAnsibleCommand(ctx, "ansible-inventory", args...)
+	command := deployAnsibleCommand(ctx, "ansible-inventory", ansible.InventoryArgs(args...)...)
 	command.Stdin = os.Stdin
 	var stdout, stderr strings.Builder
 	command.Stdout = &stdout
