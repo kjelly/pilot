@@ -8,22 +8,30 @@
 # Access Denied after the gateway restarts, while the apply is green (the buckets
 # are created by `weed shell`, which does not go through an identity). This file
 # finds those users so the caller can refuse before anything is written.
+# It is included in per-repository mode only; legacy mode never reads it.
 #
-# Inputs (facts of the including play):
-#   restic_repo_members   from tasks/restic-repositories.yml, which the caller
-#                         includes first
-#   this S3 server's own names, every one read with a default (a play without
-#   gathered facts, such as the unit-test harness, has none of the ansible_*):
-#     inventory_hostname, ansible_host, ansible_fqdn, ansible_hostname,
-#     ansible_all_ipv4_addresses, ansible_all_ipv6_addresses, and
-#     <inventory_hostname>.<freeipa_domain> when freeipa_domain is set.
-#   The set is best effort: a name this play cannot know (a DNS alias, a CNAME)
-#   is not in it. Not being in it only matters for a non-alias endpoint, which is
-#   a legitimate way to reach an external S3 server and so cannot be refused on
-#   suspicion.
+# Inputs:
+#   restic_repo_members, restic_repo_s3_names   from tasks/restic-repositories.yml,
+#                         which the caller includes first. They are the ONE place
+#                         that decides which S3 server a member uses and what an S3
+#                         host is called in the inventory (store_host, url_host)
+#
+# This server's names are NOT read from gathered facts. The repo's Ansible config
+# gathers `smart` into a one-hour jsonfile cache, so an address that appeared after
+# the cache was written (a docker bridge, a second NIC) is missing from
+# `ansible_all_ipv4_addresses`, and a consumer that already uses that address would
+# be waved through and lose its access. The names are
+#   - what the inventory calls this host (restic_repo_s3_names[inventory_hostname]), and
+#   - the addresses and names the host reports NOW: an ansible.builtin.setup run in
+#     this play with a narrow subset and filter, read from its registered result
+#     only (a bare ansible_* variable may be the cache, and the result is never
+#     stored with cacheable: true). If the host reports no address at all the apply
+#     stops (FATAL(seaweedfs_s3_server_names_unreadable)): an empty set would let
+#     every consumer through.
 #
 # Output (no secret, no value derived from a secret):
-#   seaweedfs_s3_consumers  [{host, group, uses_this_server}]
+#   seaweedfs_s3_server_names  [lower-cased names]
+#   seaweedfs_s3_consumers     [{host, group, uses_this_server}]
 #
 # The registry below lists the S3 users that are not restic members. It is task
 # data, not an inventory input. An entry is the consumer playbook's own names and
@@ -32,36 +40,67 @@
 # listed) and to the defaults in prometheus-apply.yml and thanos-query-apply.yml.
 #
 # A registered host uses this server when
-#   - its endpoint's host part is one of this server's names, or
+#   - its endpoint's host part (a bracketed IPv6 literal included) is one of this
+#     server's names, or
+#   - its endpoint is a loopback address (127.0.0.0/8, ::1, localhost) and the
+#     consumer is this very machine (its inventory name is this host, or its
+#     ansible_host is one of this server's names), or
 #   - it is in alias mode (the endpoint's host part IS the alias, the
 #     consumers' own thanos_s3_alias_mode, issue #506), WHATEVER its
 #     thanos_s3_target_host says. The alias is resolved on the consumer to the
-#     target host, and the target host may be this server under any name (an IP, an
-#     FQDN, a short name) that this play cannot enumerate, so a target that does
-#     not match one of the names above proves nothing. The consumer's own gate
+#     target host, and the target host may be this server under any name, so a
+#     target that matches nothing proves nothing. The consumer's own gate
 #     separately requires a non-empty target in alias mode; nothing detects the S3
 #     host for it. An inventory with several S3 servers that points Prometheus or
 #     Thanos at another one through the alias is therefore refused too (PR 2 does
 #     not support per-repository mode next to such a consumer; use a non-alias
 #     external endpoint for it, or drop restic_s3_prefix and the extra keys).
-# A restic-backup member that is NOT self-hosted (its repository does not go
-# through the alias) uses this server when its repository URL's host is one of
-# this server's names; self-hosted members are the ones the identities cover.
+# A restic-backup member that is NOT self-hosted (its repository URL's host is not
+# the alias) uses this server when that URL host (restic_repo_members.url_host, the
+# one parser) is one of this server's names, or is loopback on this machine.
 #
 # The accumulators are reset first: set_fact outlives an include and the play,
 # and a host in several groups includes this file more than once in one
 # site.yml run (AGENTS.md section 4.5 point 2).
 ---
+# The current addresses of this host. Read-only (setup changes nothing), so it
+# also runs under --check and is never reported as changed.
+- name: "S3 consumers — read this host's current addresses and names"
+  ansible.builtin.setup:
+    gather_subset: ['!all', '!min', 'network', 'platform']
+    filter:
+      - ansible_all_ipv4_addresses
+      - ansible_all_ipv6_addresses
+      - ansible_fqdn
+      - ansible_hostname
+  register: seaweedfs_s3_name_facts
+  tags: [always]
+
+- name: "S3 consumers — gate: the host reported at least one address"
+  ansible.builtin.assert:
+    that:
+      - (seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv4_addresses is defined
+      - (seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv6_addresses is defined
+      - >-
+        (((seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv4_addresses | default([]))
+         + ((seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv6_addresses | default([]))) | length > 0
+    fail_msg: >-
+      FATAL(seaweedfs_s3_server_names_unreadable) {{ inventory_hostname }} did not report its network addresses
+      (ansible_all_ipv4_addresses and ansible_all_ipv6_addresses are missing or both empty), so it cannot be told which
+      services use this S3 server. Per-repository mode would remove the single shared identity those services
+      depend on, so the apply stops before anything is written.
+  tags: [always]
+
 - name: "S3 consumers — reset per-include state"
   ansible.builtin.set_fact:
     seaweedfs_s3_consumer_candidates: []
     seaweedfs_s3_consumers: []
     seaweedfs_s3_server_names: >-
-      {{ ([inventory_hostname, (ansible_host | default(inventory_hostname, true)),
-           (ansible_fqdn | default('', true)), (ansible_hostname | default('', true))]
-          + (ansible_all_ipv4_addresses | default([], true))
-          + (ansible_all_ipv6_addresses | default([], true))
-          + ([inventory_hostname ~ '.' ~ freeipa_domain] if ((freeipa_domain | default('', true)) | string) != '' else []))
+      {{ ((restic_repo_s3_names.get(inventory_hostname, []))
+          + [(seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_fqdn | default(''),
+             (seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_hostname | default('')]
+          + ((seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv4_addresses | default([]))
+          + ((seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv6_addresses | default([])))
          | map('string') | map('lower') | reject('equalto', '') | unique | list }}
   tags: [always]
 
@@ -94,6 +133,7 @@
            'host': item.0,
            'group': item.1.group,
            'uses_this_server': ((_endpoint_host in seaweedfs_s3_server_names)
+                                or (_loopback and _consumer_here)
                                 or (_alias_mode | bool))
          }] }}
   vars:
@@ -107,6 +147,10 @@
     _endpoint_host: >-
       {{ _endpoint_text.split(']')[0][1:] if _endpoint_text.startswith('[')
          else (_endpoint_text if _endpoint_text.count(':') > 1 else _endpoint_text.split(':')[0]) }}
+    _loopback: "{{ _endpoint_host in ['localhost', '::1'] or _endpoint_host.startswith('127.') }}"
+    _consumer_here: >-
+      {{ item.0 == inventory_hostname
+         or ((hostvars[item.0].ansible_host | default('', true) | string | lower) in seaweedfs_s3_server_names) }}
     _alias_mode: "{{ (_endpoint | string | split(':') | first | lower) == (_alias | string | lower) }}"
   loop: "{{ seaweedfs_s3_consumer_candidates }}"
   loop_control:
@@ -119,8 +163,11 @@
       {{ seaweedfs_s3_consumers + [{
            'host': item.host,
            'group': 'restic-backup',
-           'uses_this_server': (((item.repository | regex_search('^s3:https?://([^/:]+)', '\1')) | default([''], true) | first | lower)
-                                in seaweedfs_s3_server_names)
+           'uses_this_server': ((item.url_host in seaweedfs_s3_server_names)
+                                or ((item.url_host in ['localhost', '::1'] or item.url_host.startswith('127.'))
+                                    and (item.host == inventory_hostname
+                                         or ((hostvars[item.host].ansible_host | default('', true) | string | lower)
+                                             in seaweedfs_s3_server_names))))
          }] }}
   loop: "{{ restic_repo_members | rejectattr('selfhosted') | list }}"
   loop_control:

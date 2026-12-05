@@ -98,7 +98,9 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 			"Resolve which restic-backup members use this S3 server",
 			"Reset the S3 identity state",
 			"Decide the S3 identity mode",
+			"Gate: per-repository mode needs every self-hosted member placed",
 			"Find the other services that use this S3 server",
+			"Gate: a member placed on another gateway",
 			"Gate: per-repository mode must not take access away from another S3 user",
 			"Derive one S3 identity per access key id",
 			"Gate: per-repository mode has at least one credential",
@@ -107,6 +109,7 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 			"Resolve the buckets the members need",
 			"SeaweedFS — render s3.json credentials",
 			"SeaweedFS — render s3.json with one limited identity",
+			"ZZ cached facts",
 			"ZZ probe",
 		},
 		Transform: func(play map[string]any) {
@@ -129,19 +132,36 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 					strip(tasks)
 				}
 			}
+			// What the play reads from a bare ansible_all_ipv4_addresses BEFORE the gate
+			// refreshes anything: the fact cache's, when a cache is on. (The gate's own
+			// setup run replaces it for the rest of the play.)
+			pre, _ := play["pre_tasks"].([]any)
+			play["pre_tasks"] = append([]any{map[string]any{
+				"name":                  "ZZ cached facts",
+				"ansible.builtin.debug": map[string]any{"msg": "CACHEDV4={{ ansible_all_ipv4_addresses | default([]) | to_json }}"},
+			}}, pre...)
 			tasks := play["tasks"].([]any)
 			play["tasks"] = append(tasks, map[string]any{
 				"name":                  "ZZ probe the identity facts",
-				"ansible.builtin.debug": map[string]any{"msg": "S3FACTS={{ {'mode': seaweedfs_s3_mode, 'buckets': seaweedfs_s3_member_buckets, 'names': (seaweedfs_s3_server_names | default([]))} | to_json }}"},
+				"ansible.builtin.debug": map[string]any{"msg": "S3FACTS={{ {'mode': seaweedfs_s3_mode, 'buckets': seaweedfs_s3_member_buckets, 'names': (seaweedfs_s3_server_names | default([])), 'local': (seaweedfs_s3_local_hosts | default([])), 'uncertain': (seaweedfs_s3_uncertain_hosts | default([])), 'fresh': ((seaweedfs_s3_name_facts | default({})).ansible_facts | default({}))} | to_json }}"},
 			})
 		},
 	}
 }
 
 type s3Facts struct {
-	Mode    string   `json:"mode"`
-	Buckets []string `json:"buckets"`
-	Names   []string `json:"names"`
+	Mode      string   `json:"mode"`
+	Buckets   []string `json:"buckets"`
+	Names     []string `json:"names"`
+	Local     []string `json:"local"`
+	Uncertain []string `json:"uncertain"`
+	// Fresh is the registered result of the gate's own network read.
+	Fresh struct {
+		V4       []string `json:"ansible_all_ipv4_addresses"`
+		V6       []string `json:"ansible_all_ipv6_addresses"`
+		FQDN     string   `json:"ansible_fqdn"`
+		Hostname string   `json:"ansible_hostname"`
+	} `json:"fresh"`
 }
 
 func readS3Config(t *testing.T, h *resticHarness) (s3Config, string) {
@@ -155,6 +175,22 @@ func readS3Config(t *testing.T, h *resticHarness) (s3Config, string) {
 		t.Fatalf("s3.json is not valid JSON (%v):\n%s", err, raw)
 	}
 	return cfg, raw
+}
+
+// readCachedV4 is the bare ansible_all_ipv4_addresses the play saw before the
+// gate's own network read: the fact cache's value when a cache is on.
+func readCachedV4(t *testing.T, run resticRun) []string {
+	t.Helper()
+	task, ok := run.task("ZZ cached facts")
+	if !ok {
+		t.Fatalf("cached-facts probe did not run:\n%s", run.Raw)
+	}
+	_, after, _ := strings.Cut(task.Msg, "CACHEDV4=")
+	var v []string
+	if err := json.Unmarshal([]byte(after), &v); err != nil {
+		t.Fatalf("parse %q: %v", after, err)
+	}
+	return v
 }
 
 func readS3Facts(t *testing.T, run resticRun) s3Facts {

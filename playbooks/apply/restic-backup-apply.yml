@@ -251,7 +251,7 @@
              | default(groups.get('seaweedfs-s3', []) | first, true) }}
       when: >-
         (restic_s3_target_host | default('') | length == 0)
-        and (restic_s3_alias in restic_repository_effective)
+        and (restic_repo_members | selectattr('host', 'equalto', inventory_hostname) | first).selfhosted
         and (groups.get('seaweedfs-s3', []) | length > 0)
 
     # restic_s3_target_host is NOT optional-in-the-usual-sense: unlike
@@ -265,7 +265,9 @@
       tags: [always]
       ansible.builtin.assert:
         that:
-          - (restic_s3_target_host | default('') | length > 0) or (restic_s3_alias not in restic_repository_effective)
+          - >-
+            (restic_s3_target_host | default('') | length > 0)
+            or not (restic_repo_members | selectattr('host', 'equalto', inventory_hostname) | first).selfhosted
         fail_msg: >-
           restic_s3_target_host is empty AND restic_repository still uses
           the default s3-backup-server alias — the backup would have no

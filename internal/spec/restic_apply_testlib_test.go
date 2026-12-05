@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -366,7 +367,16 @@ type resticRunOpts struct {
 	HostVars map[string]map[string]any // per inventory host (other hosts need no connection: they are not run)
 	Extra    map[string]any            // extra vars (-e), over the redirected paths
 	Env      []string                  // extra environment for ansible-playbook
-	Check    bool                      // --check
+	// FactCacheDir turns on what the repo's Ansible config does in production:
+	// gathering smart into a one-hour jsonfile fact cache in this directory. The
+	// cached facts of a host are visible to the play even without fact gathering,
+	// so a stale entry (seedFactCache) is what a deployed host's play would read.
+	FactCacheDir string
+	// GatherFacts keeps the play's fact gathering on under OnlyTasks (which turns it
+	// off). With FactCacheDir it is what loads the cached facts into the play, the
+	// way `gathering = smart` does in production.
+	GatherFacts bool
+	Check       bool // --check
 	// FakeRestic puts the fake restic shim first in PATH. Leave false to use the
 	// real restic (or none).
 	FakeRestic bool
@@ -494,7 +504,7 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 		})
 		delete(play, "pre_tasks")
 		play["tasks"] = picked
-		play["gather_facts"] = false
+		play["gather_facts"] = o.GatherFacts
 	}
 
 	hosts := map[string]map[string]any{host: localHostVars()}
@@ -573,6 +583,10 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 		"PATH="+path,
 		"FAKE_SYSTEMCTL_DIR="+h.state, "FAKE_UNIT_DIR="+h.p("etc/systemd/system"),
 	)
+	if o.FactCacheDir != "" {
+		cmd.Env = append(cmd.Env, "ANSIBLE_GATHERING=smart", "ANSIBLE_CACHE_PLUGIN=jsonfile",
+			"ANSIBLE_CACHE_PLUGIN_CONNECTION="+o.FactCacheDir, "ANSIBLE_CACHE_PLUGIN_TIMEOUT=3600")
+	}
 	cmd.Env = append(cmd.Env, o.Env...)
 	out, runErr := cmd.Output()
 	if _, isExit := runErr.(*exec.ExitError); runErr != nil && !isExit {
@@ -795,4 +809,61 @@ func absoluteSharedTask(t *testing.T, file string) string {
 		t.Fatal(err)
 	}
 	return abs
+}
+
+// seedFactCache fills a jsonfile fact cache directory with one REAL gather of
+// localhost (so the file has the format and key names this ansible-core writes),
+// then overwrites the given facts in it. The play it seeds for must name the host
+// "localhost". It returns nothing: the test reads the stale value back through the
+// run itself and fails when the cache was not loaded.
+func seedFactCache(t *testing.T, dir string, override map[string]any) {
+	t.Helper()
+	seed := filepath.Join(t.TempDir(), "seed.yml")
+	if err := os.WriteFile(seed, []byte("- hosts: localhost\n  connection: local\n  gather_facts: true\n  tasks: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ansible-playbook", "-i", "localhost,", seed)
+	cmd.Env = append(os.Environ(), "ANSIBLE_GATHERING=smart", "ANSIBLE_CACHE_PLUGIN=jsonfile",
+		"ANSIBLE_CACHE_PLUGIN_CONNECTION="+dir, "ANSIBLE_CACHE_PLUGIN_TIMEOUT=3600", "ANSIBLE_LOCALHOST_WARNING=False")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seeding the fact cache: %v\n%s", err, out)
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(files) != 1 {
+		t.Fatalf("want one cache file for localhost, got %v", files)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatalf("cache file %s: %v", files[0], err)
+	}
+	payload, ok := envelope["__payload__"].(string)
+	if !ok {
+		t.Fatalf("this ansible-core's jsonfile cache has no __payload__ envelope (keys %v); update seedFactCache", mapKeys(envelope))
+	}
+	var facts map[string]any
+	if err := json.Unmarshal([]byte(payload), &facts); err != nil {
+		t.Fatalf("cache payload: %v", err)
+	}
+	for k, v := range override {
+		facts[k] = v
+	}
+	body, _ := json.Marshal(facts)
+	envelope["__payload__"] = string(body)
+	out, _ := json.Marshal(envelope)
+	if err := os.WriteFile(files[0], out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

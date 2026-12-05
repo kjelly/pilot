@@ -123,18 +123,37 @@
         seaweedfs_s3_member_buckets: []
       no_log: true
 
+    # Which members are THIS gateway's. restic_repo_members carries store_host, the
+    # one seaweedfs-s3 inventory host a self-hosted member really uses (decided once,
+    # in tasks/restic-repositories.yml, from inventory data only):
+    #
+    #   local      self-hosted and store_host is this host. Only these get an identity,
+    #              a scope, a bucket or a vote in the mode: a member that uses another
+    #              gateway (restic_s3_target_host names another seaweedfs-s3 host) is
+    #              that gateway's, even when its bucket and prefix are spelled the same
+    #   uncertain  self-hosted and store_host is '' (its target names no seaweedfs-s3
+    #              host, or several): it may be this gateway's. It counts for the mode,
+    #              so it cannot keep the mode in legacy by hiding, and per-repository
+    #              mode refuses it (FATAL(seaweedfs_s3_member_unresolved)) rather than
+    #              guess which gateway should carry its credential
     - name: "Decide the S3 identity mode"
       tags: [always]
       ansible.builtin.set_fact:
-        seaweedfs_s3_selfhosted_hosts: "{{ _hosts }}"
+        seaweedfs_s3_local_hosts: "{{ _local | map(attribute='host') | list }}"
+        seaweedfs_s3_uncertain_hosts: "{{ _uncertain | map(attribute='host') | list }}"
         seaweedfs_s3_mode: >-
           {{ 'per-repository'
-             if ((_hosts | length > 0)
-                 and ((restic_repo_members | selectattr('selfhosted') | selectattr('prefix', 'ne', '') | list | length > 0)
+             if ((_voters | length > 0)
+                 and ((_voters | selectattr('prefix', 'ne', '') | list | length > 0)
                       or (_pairs | length > 1)))
              else 'legacy' }}
       vars:
-        _hosts: "{{ restic_repo_members | selectattr('selfhosted') | map(attribute='host') | list }}"
+        _local: >-
+          {{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname) | list }}
+        _uncertain: >-
+          {{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', '') | list }}
+        _voters: "{{ _local + _uncertain }}"
+        _hosts: "{{ _voters | map(attribute='host') | list }}"
         _keys: >-
           {{ _hosts | map('extract', hostvars, ['restic_aws_access_key_id']) | map('default', '', true) | list }}
         _secrets: >-
@@ -142,6 +161,19 @@
         _pairs: >-
           {{ _keys | zip(_secrets) | rejectattr('0', 'equalto', '') | map('join', ':') | map('hash', 'sha256') | unique | list }}
       no_log: true
+
+    - name: "Gate: per-repository mode needs every self-hosted member placed on a gateway"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - seaweedfs_s3_mode != 'per-repository' or (seaweedfs_s3_uncertain_hosts | length == 0)
+        fail_msg: >-
+          FATAL(seaweedfs_s3_member_unresolved) the restic-backup members {{ seaweedfs_s3_uncertain_hosts | join(', ') }}
+          use the self-hosted S3 alias, but their restic_s3_target_host is the name of no seaweedfs-s3 host in this
+          inventory (or of several), so it cannot be told which S3 gateway must carry their credential. Per-repository
+          mode builds one identity per gateway from the members that use it, and would otherwise leave them out.
+          Set restic_s3_target_host to the inventory name, the ansible_host, <inventory name>.<freeipa_domain> or the
+          ipa_client_fqdn of exactly one seaweedfs-s3 host (or leave it unset for the first one). Nothing was written.
 
     # Per-repository mode replaces the single `pilot` identity (Admin/Read/Write,
     # not limited to a bucket) with identities derived from the restic members
@@ -179,6 +211,26 @@
           external endpoint (thanos_s3_endpoint=<that server's host>:<port>); a service that reaches an S3 server
           through the alias is always counted as a user of this one. Nothing was written.
 
+    # A member placed on ANOTHER gateway (store_host is a different seaweedfs-s3 host)
+    # whose target is also a name this host really has (read fresh, above) is
+    # ambiguous: the inventory says it uses the other gateway, the host itself says
+    # the target is here. Neither is trusted; the operator names it unambiguously.
+    - name: "Gate: a member placed on another gateway must not name an address of this one"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - seaweedfs_s3_mode != 'per-repository' or (_ambiguous | length == 0)
+        fail_msg: >-
+          FATAL(seaweedfs_s3_member_ambiguous) the restic-backup members {{ _ambiguous | map(attribute='host') | join(', ') }}
+          are placed on another seaweedfs-s3 host by the inventory, but their restic_s3_target_host is also an address or
+          name of {{ inventory_hostname }} as this host reports it now. It cannot be told which gateway they use, so no
+          identity is written for them here. Set restic_s3_target_host to one name of exactly one seaweedfs-s3 host.
+          Nothing was written.
+      vars:
+        _ambiguous: >-
+          {{ restic_repo_members | selectattr('selfhosted') | rejectattr('store_host', 'in', ['', inventory_hostname])
+             | rejectattr('target', 'equalto', '') | selectattr('target', 'in', seaweedfs_s3_server_names | default([])) | list }}
+
     # One identity per access key id. The name carries a hash of the key, never
     # the key; the secret is the one G4 guarantees the key has.
     - name: "Derive one S3 identity per access key id (per-repository mode)"
@@ -192,15 +244,15 @@
              }] }}
       vars:
         _members: >-
-          {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars) | list
+          {{ seaweedfs_s3_local_hosts | map('extract', hostvars) | list
              | selectattr('restic_aws_access_key_id', 'defined')
              | selectattr('restic_aws_access_key_id', 'equalto', item) | list }}
         _scopes: >-
-          {{ restic_repo_members | selectattr('selfhosted')
+          {{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname)
              | selectattr('host', 'in', _members | map(attribute='inventory_hostname') | list)
              | map(attribute='scope') | unique | sort | list }}
       loop: >-
-        {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
+        {{ seaweedfs_s3_local_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
            | map('default', '', true) | reject('equalto', '') | unique | sort | list }}
       loop_control:
         label: "{{ item | hash('sha256') | truncate(8, True, '') }}"
@@ -227,13 +279,13 @@
         seaweedfs_s3_key_sharing: "{{ seaweedfs_s3_key_sharing + [_hosts | join(', ')] }}"
       vars:
         _hosts: >-
-          {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars) | list
+          {{ seaweedfs_s3_local_hosts | map('extract', hostvars) | list
              | selectattr('restic_aws_access_key_id', 'defined')
              | selectattr('restic_aws_access_key_id', 'equalto', item) | map(attribute='inventory_hostname') | list }}
         _repos: >-
           {{ restic_repo_members | selectattr('host', 'in', _hosts) | map(attribute='repo_key') | unique | list }}
       loop: >-
-        {{ seaweedfs_s3_selfhosted_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
+        {{ seaweedfs_s3_local_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
            | map('default', '', true) | reject('equalto', '') | unique | sort | list }}
       loop_control:
         label: "{{ item | hash('sha256') | truncate(8, True, '') }}"
@@ -256,7 +308,8 @@
       tags: [always]
       ansible.builtin.set_fact:
         seaweedfs_s3_member_buckets: >-
-          {{ restic_repo_members | selectattr('selfhosted') | map(attribute='bucket') | unique | sort | list }}
+          {{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname)
+             | map(attribute='bucket') | unique | sort | list }}
 
     - name: "Gate: prod must not run with anonymous S3 access"
       tags: [always]

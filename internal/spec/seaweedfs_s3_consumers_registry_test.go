@@ -297,3 +297,104 @@ func TestRegression_SeaweedS3ConsumerGateIsBeforeAnyRender(t *testing.T) {
 	}
 	t.Fatal("the render tasks are not in tasks: any more; revisit this test")
 }
+
+// The consumers task must read this host's addresses from a fresh setup run and
+// never from the bare ansible_* facts (the repo caches gathered facts for an hour,
+// so a bare fact is what an earlier run saw). Structure only; the behaviour is
+// TestRegression_SeaweedS3ServerNamesComeFromAFreshRead and ...UnreadableFailsClosed
+// (kjelly/pilot#473 PR 2, merge-gate P2-A).
+func TestRegression_SeaweedS3ServerNamesAreReadFresh(t *testing.T) {
+	list, _ := loadYAML(t, s3ConsumersTaskFile).([]any)
+	byName := map[string]map[string]any{}
+	var order []string
+	for _, it := range list {
+		m, _ := it.(map[string]any)
+		n := fmt.Sprint(m["name"])
+		byName[n] = m
+		order = append(order, n)
+	}
+	setup := byName["S3 consumers — read this host's current addresses and names"]
+	assertTask := byName["S3 consumers — gate: the host reported at least one address"]
+	reset := byName["S3 consumers — reset per-include state"]
+	if setup == nil || assertTask == nil || reset == nil {
+		t.Fatalf("the setup, the assert or the names task is missing from %s: %v", s3ConsumersTaskFile, order)
+	}
+	// 1. the setup task: narrow, always, not cached, not a no-op under --check.
+	mod, _ := setup["ansible.builtin.setup"].(map[string]any)
+	if mod == nil {
+		t.Fatal("the fresh read must be ansible.builtin.setup")
+	}
+	if got := yamlText(mod["gather_subset"]); !strings.Contains(got, "network") || !strings.Contains(got, "!all") {
+		t.Errorf("setup gather_subset must be narrowed to network (and platform) with !all: %s", got)
+	}
+	filter := yamlText(mod["filter"])
+	for _, f := range []string{"ansible_all_ipv4_addresses", "ansible_all_ipv6_addresses", "ansible_fqdn", "ansible_hostname"} {
+		if !strings.Contains(filter, f) {
+			t.Errorf("setup filter must keep %s: %s", f, filter)
+		}
+	}
+	if !strings.Contains(yamlText(setup["tags"]), "always") {
+		t.Error("the setup task must be tagged always")
+	}
+	if setup["register"] != "seaweedfs_s3_name_facts" {
+		t.Errorf("the setup result must be registered as seaweedfs_s3_name_facts, got %v", setup["register"])
+	}
+	for _, k := range []string{"check_mode", "when", "cacheable"} {
+		if _, bad := setup[k]; bad {
+			t.Errorf("the setup task must not set %s (a skipped or cached read is a stale read)", k)
+		}
+		if _, bad := mod[k]; bad {
+			t.Errorf("the setup module must not take %s", k)
+		}
+	}
+	// 2. the assert: always, and it requires both address lists to be defined and
+	// at least one address.
+	if !strings.Contains(yamlText(assertTask["tags"]), "always") {
+		t.Error("the unreadable-names gate must be tagged always")
+	}
+	aText := yamlText(assertTask["ansible.builtin.assert"])
+	for _, want := range []string{"ansible_all_ipv4_addresses is defined", "ansible_all_ipv6_addresses is defined", "length > 0", "seaweedfs_s3_server_names_unreadable"} {
+		if !strings.Contains(aText, want) {
+			t.Errorf("the unreadable-names gate lost %q: %s", want, aText)
+		}
+	}
+	if i, j := slices.Index(order, "S3 consumers — read this host's current addresses and names"), slices.Index(order, "S3 consumers — gate: the host reported at least one address"); i != 0 || j != 1 {
+		t.Errorf("the fresh read and its gate must be the first two tasks (got %d, %d)", i, j)
+	}
+	// 3. the names: no bare ansible_* address or name fact anywhere in the file's
+	// tasks (comments are not tasks), only the registered result. A fact reached
+	// through a dot (the result's ansible_facts, hostvars[...]) is not bare.
+	bare := regexp.MustCompile(`(^|[^.\w])ansible_(all_ipv4_addresses|all_ipv6_addresses|fqdn|hostname|default_ipv4|default_ipv6)\b`)
+	for n, task := range byName {
+		text := yamlText(withoutMessages(task))
+		if n == "S3 consumers — read this host's current addresses and names" {
+			continue // the filter lists the fact names it asks setup for
+		}
+		if bare.MatchString(text) {
+			t.Errorf("task %q reads a bare ansible_* address or name fact; use the registered setup result: %s", n, text)
+		}
+	}
+	nameText := yamlText(reset["ansible.builtin.set_fact"])
+	if !strings.Contains(nameText, "seaweedfs_s3_name_facts") || !strings.Contains(nameText, "restic_repo_s3_names") {
+		t.Errorf("the names must come from restic_repo_s3_names and the fresh setup result: %s", nameText)
+	}
+}
+
+// withoutMessages drops the prose of a task (fail_msg and friends): a message may
+// name a fact without reading it.
+func withoutMessages(task map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range task {
+		if m, ok := v.(map[string]any); ok && k == "ansible.builtin.assert" {
+			c := map[string]any{}
+			for ak, av := range m {
+				if ak != "fail_msg" && ak != "success_msg" && ak != "msg" {
+					c[ak] = av
+				}
+			}
+			v = c
+		}
+		out[k] = v
+	}
+	return out
+}

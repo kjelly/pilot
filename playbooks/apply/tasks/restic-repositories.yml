@@ -17,14 +17,36 @@
 # fact the member's play set: the consumers run in different plays and orders.
 #
 # Outputs (facts; no secret value, no value derived from a secret):
+#   restic_repo_s3_names  {<seaweedfs-s3 inventory host>: [names]}: every name the
+#                         inventory gives that host (its inventory name, ansible_host,
+#                         <name>.<freeipa_domain> when freeipa_domain is set, and
+#                         ipa_client_fqdn when set), lower-cased. Inventory data only,
+#                         never a gathered fact: every play computes the same answer.
 #   restic_repo_members  one entry per member, sorted by name:
-#       {host, repository, repo_key, store, selfhosted, bucket, prefix, scope, ambiguous, parsed}
+#       {host, repository, repo_key, store, store_host, store_id, url_host, target,
+#        selfhosted, bucket, prefix, scope, ambiguous, parsed}
 #     repository  the effective restic_repository (alias form)
-#     repo_key    the repository with the alias replaced by the S3 target host:
-#                 two members share a repository exactly when their keys are equal
+#     url_host    the host part of the repository URL, lower-cased, without the
+#                 brackets of an IPv6 literal ('' when it is not an s3 URL). The ONE
+#                 parser: every caller reads this, not its own regex
+#     selfhosted  url_host is the alias (an equality, not a substring: an external URL
+#                 such as s3://s3-backup-server.corp.example/x is NOT self-hosted)
+#     target      the operator's restic_s3_target_host, lower-cased ('' when unset)
+#     store_host  which seaweedfs-s3 inventory host a self-hosted member really uses:
+#                 the first seaweedfs-s3 host when no target is set, otherwise the one
+#                 host any of whose names is the target. '' when it cannot be told (a
+#                 target that is no name of any host, or of several): "unresolved".
+#                 '' for a member that is not self-hosted. Every caller that asks "is
+#                 this member on THIS gateway" compares store_host with
+#                 inventory_hostname; nothing else decides it
+#     repo_key    the repository with the alias replaced by the store's address
+#                 (ansible_host of store_host; the raw target while unresolved): two
+#                 members share a repository exactly when their keys are equal, however
+#                 each of them wrote the S3 server's name
 #     store       the S3 server of a self-hosted repository (repo_key without the bucket
 #                 and prefix): two buckets with the same name on different servers are
 #                 different object stores
+#     store_id    store_host when it is known, store otherwise: the identity G2 compares
 #     bucket/prefix  only for a self-hosted repository; prefix is "" at the bucket root
 #     scope       what an S3 identity action names for this repository: "<bucket>" at
 #                 the bucket root, "<bucket>/<prefix>/*" for a prefix
@@ -34,8 +56,10 @@
 # Gates (all `always`, all before the caller changes anything; messages name
 # hosts, never a password, key or secret):
 #   G1 members of one repository must use the same restic_password
-#   G2 in one bucket: not a bucket-root repository next to prefixed ones, and no
-#      repository inside another's prefix (the outer identity would read it)
+#   G2 in one bucket of one S3 server (store_id, so the same server written two ways
+#      is one server, and the port is not compared): not a bucket-root repository next
+#      to prefixed ones, and no repository inside another's prefix (the outer identity
+#      would read it)
 #   G3 a self-hosted repository must parse into bucket and prefix, use safe
 #      characters (the prefix goes into an S3 identity action: a wildcard would
 #      widen it), and not set both restic_repository and restic_s3_prefix
@@ -47,11 +71,31 @@
 ---
 - name: "Restic repositories — reset per-include state"
   ansible.builtin.set_fact:
+    restic_repo_s3_names: {}
     restic_repo_members: []
     restic_repo_groups: []
     restic_repo_layout_conflicts: []
     restic_repo_password_conflicts: []
     restic_repo_key_conflicts: []
+  tags: [always]
+
+# Every name the inventory gives each seaweedfs-s3 host. A member's
+# restic_s3_target_host is matched against these, so "which S3 server is this
+# member on" does not depend on how the operator spelled it.
+- name: "Restic repositories — list the names of every seaweedfs-s3 host"
+  ansible.builtin.set_fact:
+    restic_repo_s3_names: >-
+      {{ restic_repo_s3_names | combine({item: _names}) }}
+  vars:
+    _domain: "{{ hostvars[item].freeipa_domain | default('', true) | string }}"
+    _ipa_fqdn: "{{ hostvars[item].ipa_client_fqdn | default('', true) | string }}"
+    _names: >-
+      {{ ([item, (hostvars[item].ansible_host | default('', true)), _ipa_fqdn]
+          + ([item ~ '.' ~ _domain] if _domain != '' else []))
+         | map('string') | map('lower') | reject('equalto', '') | unique | list }}
+  loop: "{{ groups.get('seaweedfs-s3', []) }}"
+  loop_control:
+    label: "{{ item }}"
   tags: [always]
 
 - name: "Restic repositories — resolve every member's repository location"
@@ -60,15 +104,20 @@
       {{ restic_repo_members + [{
            'host': item,
            'repository': _repo,
-           'repo_key': _repo | replace(_alias, _target),
-           'selfhosted': (_alias in _repo),
-           'store': ((_repo | replace(_alias, _target) | regex_replace('^(s3:https?://[^/]+)/.*$', '\1')) if (_alias in _repo) else ''),
+           'url_host': _url_host,
+           'target': _explicit,
+           'selfhosted': _selfhosted,
+           'store_host': _store_host,
+           'repo_key': (_repo | replace(_alias, _canonical)) if _selfhosted else _repo,
+           'store': ((_repo | replace(_alias, _canonical) | regex_replace('^(s3:https?://[^/]+)/.*$', '\1')) if _selfhosted else ''),
+           'store_id': (_store_host if _store_host != ''
+                        else ((_repo | replace(_alias, _canonical) | regex_replace('^(s3:https?://[^/]+)/.*$', '\1')) if _selfhosted else '')),
            'bucket': ((_parts[0] | default('', true)) if _parsed else ''),
            'prefix': ((_parts[1] | default('', true)) if _parsed else ''),
            'scope': (((_parts[0] | default('', true)) ~ (('/' ~ _parts[1] ~ '/*') if (_parts[1] | default('', true)) else '')) if _parsed else ''),
            'ambiguous': ((hostvars[item].restic_repository | default('', true)) != ''
                          and (hostvars[item].restic_s3_prefix | default('', true)) != ''),
-           'parsed': (_parsed or (_alias not in _repo))
+           'parsed': (_parsed or (not _selfhosted))
          }] }}
   vars:
     _alias: "{{ restic_repo_alias | default('s3-backup-server') }}"
@@ -77,13 +126,30 @@
          or ('s3:http://' ~ _alias ~ ':' ~ (hostvars[item].restic_s3_port | default(8333, true)) ~ '/'
              ~ (hostvars[item].restic_s3_bucket | default('pilot-restic-backup', true))
              ~ (('/' ~ hostvars[item].restic_s3_prefix) if (hostvars[item].restic_s3_prefix | default('', true)) else '')) }}
-    _target: >-
-      {{ (hostvars[item].restic_s3_target_host | default('', true))
-         or ((hostvars[groups['seaweedfs-s3'][0]].ansible_host | default(groups['seaweedfs-s3'][0], true))
-             if (groups.get('seaweedfs-s3', []) | length > 0) else _alias) }}
+    # The one URL host-part parser (a bracketed IPv6 literal included).
+    _url_host: >-
+      {{ ((_repo | regex_search('^s3:https?://(\[[^\]]+\]|[^/:]+)', '\1')) | default([''], true) | first) | string | lower | replace('[', '') | replace(']', '') }}
+    _selfhosted: "{{ _url_host == (_alias | string | lower) }}"
+    _explicit: "{{ hostvars[item].restic_s3_target_host | default('', true) | string | lower }}"
+    _s3_hosts: "{{ groups.get('seaweedfs-s3', []) }}"
+    _named: >-
+      {{ restic_repo_s3_names | dict2items | selectattr('value', 'contains', _explicit) | map(attribute='key') | list }}
+    # No target: the first seaweedfs-s3 host (the same default restic-backup-apply.yml
+    # auto-detects). A target: the one host it names, or '' when it names none or
+    # several (it cannot be told which server the member uses).
+    _store_host: >-
+      {{ '' if (not _selfhosted or (_s3_hosts | length == 0))
+         else (_s3_hosts[0] if _explicit == ''
+               else (_named[0] if (_named | length == 1) else '')) }}
+    # The address the alias stands for: the store host's ansible_host (its inventory
+    # name without one) once the host is known, otherwise what the operator wrote.
+    _canonical: >-
+      {{ (hostvars[_store_host].ansible_host | default(_store_host, true)) if _store_host != ''
+         else (hostvars[item].restic_s3_target_host | default('', true)
+               or ((hostvars[_s3_hosts[0]].ansible_host | default(_s3_hosts[0], true)) if (_s3_hosts | length > 0) else _alias)) }}
     _parts: >-
       {{ _repo | regex_search('^s3:https?://' ~ (_alias | regex_escape) ~ '(?::[0-9]+)?/([^/]+)(?:/(.+))?$', '\1', '\2') }}
-    _parsed: "{{ (_alias in _repo) and (_parts is not none) and (_parts | length == 2) }}"
+    _parsed: "{{ _selfhosted and (_parts is not none) and (_parts | length == 2) }}"
   loop: >-
     {{ (groups.get('restic-backup', []) + ([inventory_hostname] if (restic_repo_include_self | default(false) | bool) else []))
        | unique | sort }}
@@ -166,7 +232,7 @@
     label: "{{ item.0.host }} / {{ item.1.host }}"
   when:
     - item.0.repo_key != item.1.repo_key
-    - item.0.store == item.1.store
+    - item.0.store_id == item.1.store_id
     - item.0.bucket == item.1.bucket
     - item.0.prefix == '' or (item.1.prefix | string).startswith(item.0.prefix ~ '/')
   tags: [always]
