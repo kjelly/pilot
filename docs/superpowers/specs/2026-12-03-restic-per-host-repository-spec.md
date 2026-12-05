@@ -61,7 +61,8 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 - 撤銷：member 從 `restic-backup` 移走（或換了 access key）後，下一次 seaweedfs-s3 apply 的 `s3.json` 不再有它的 identity，容器因 `s3.json` 變更而重啟（現有行為）。它的 repository 資料**不會被刪**。
 - 警告 `WARN(restic_shared_key_across_repositories)`：同一個 access key 被用在不同 repository 時，那個 identity 會得到這些 repository 的聯集，彼此讀得到。不 fail：現有部署常用全域 `-e restic_aws_*`，一換 prefix 就 fail 會擋死遷移。
 - **其他 S3 使用者的 fail-closed gate（PR 2 review，P2）**：legacy 的單一 `pilot` identity（`Admin`/`Read`/`Write`，不限 bucket）同時是 Prometheus（`thanos_aws_*`，bucket `pilot-thanos-metrics`）與 thanos-query 的 identity，因為 thanos 的 key 必須等於 restic 的 key；`seaweedfs-s3-apply.yml` 是 `s3.json` 唯一的寫入者，per-repository 模式只從 restic member 推導 identity，所以那個 identity 被拿掉之後，這些使用者在 gateway 重啟時全部 `Access Denied`，而 apply 全綠（bucket 由 `weed shell` 建立，不經 identity）。保守預設：**per-repository 模式下，只要有任何非 restic 的 S3 使用者在用這台 S3，就在寫入任何檔案之前 `FATAL(seaweedfs_s3_unmanaged_consumer)`**（只列 `主機 (group)`，不含 key 或 secret）。
-  - 誰算「使用這台」：登記表（`playbooks/apply/tasks/seaweedfs-s3-consumers.yml`，目前登記 `prometheus`、`thanos-query`）的主機，其 endpoint 的主機部分是這台的名稱（盡力而為的名稱集合：`inventory_hostname`、`ansible_host`、`ansible_fqdn`、`ansible_hostname`、`ansible_all_ipv4_addresses`、`ansible_all_ipv6_addresses`，以及 `freeipa_domain` 有設時的 `<inventory 名稱>.<freeipa_domain>`；全部轉小寫，每個來源都用 `default` 保護；無法確認就不算，因為非 alias 的外部 endpoint 是合法放行情境；IPv6 endpoint 要用 `[addr]:port` 才能帶 port），或處於 alias 模式（endpoint 的主機部分**等於** alias，與 consumer playbook 的 `thanos_s3_alias_mode` 同一個判斷，不是子字串，#506）。**alias 模式的已登記使用者一律算使用這台，不看 `thanos_s3_target_host`**：alias 在 consumer 上被解析成 target host，而 target 可以是這台的任何名稱（IP、FQDN、短名），gate 列舉不完，所以「target 與名稱集合不符」不能證明它不是這台；consumer 自己的 gate 另外要求 alias 模式的 target 非空，沒有任何自動偵測 S3 主機的機制。因此多台 S3 的 inventory 若讓 Prometheus／thanos-query 經 alias 指到另一台 S3，這個 PR 在 per-repository 模式下也一律拒絕（要共存請改用非 alias 的外部 endpoint，或移除 prefix／多 key）。restic 端：不經 alias（非自建）、但 repository URL 的主機是這台的 member 也算。這些使用者的 key 是否被 restic member 涵蓋，一律視為未涵蓋（不去比對）。
+  - 誰算「使用這台」：登記表（`playbooks/apply/tasks/seaweedfs-s3-consumers.yml`，目前登記 `prometheus`、`thanos-query`）的主機，其 endpoint 的主機部分是這台的名稱（名稱集合見下一點；無法確認就不算，因為非 alias 的外部 endpoint 是合法放行情境；IPv6 endpoint 要用 `[addr]:port` 才能帶 port），或 endpoint 是 loopback（`127.0.0.0/8`、`::1`、`localhost`）而該 consumer 就是這台機器（它的 inventory 名稱是這台，或它的 `ansible_host` 在這台的名稱集合內），或處於 alias 模式（endpoint 的主機部分**等於** alias，與 consumer playbook 的 `thanos_s3_alias_mode` 同一個判斷，不是子字串，#506）。**alias 模式的已登記使用者一律算使用這台，不看 `thanos_s3_target_host`**：alias 在 consumer 上被解析成 target host，而 target 可以是這台的任何名稱（IP、FQDN、短名），gate 列舉不完，所以「target 與名稱集合不符」不能證明它不是這台；consumer 自己的 gate 另外要求 alias 模式的 target 非空，沒有任何自動偵測 S3 主機的機制。因此多台 S3 的 inventory 若讓 Prometheus／thanos-query 經 alias 指到另一台 S3，這個 PR 在 per-repository 模式下也一律拒絕（要共存請改用非 alias 的外部 endpoint，或移除 prefix／多 key）。restic 端：不經 alias（非自建）、但 repository URL 的主機（`restic_repo_members.url_host`，唯一的 URL 解析器）是這台的名稱或這台機器上的 loopback 的 member 也算。這些使用者的 key 是否被 restic member 涵蓋，一律視為未涵蓋（不去比對）。
+  - **這台的名稱集合（merge-gate P2-A）**：(1) inventory 對這台的所有稱呼（`restic_repo_s3_names[inventory_hostname]`：inventory 名稱、`ansible_host`、`ipa_client_fqdn`、`freeipa_domain` 有設時的 `<inventory 名稱>.<freeipa_domain>`），加上 (2) 這個 play **此刻**向主機重讀的位址與名稱：`ansible.builtin.setup`（`gather_subset: ['!all','!min','network','platform']`，filter 只留 `ansible_all_ipv4_addresses`、`ansible_all_ipv6_addresses`、`ansible_fqdn`、`ansible_hostname`，`always`，不加 `cacheable`、不設 `check_mode: false`）的 registered 結果。**不讀裸的 `ansible_*` 變數**：repo 的 Ansible 設定是 `gathering = smart` 加一小時 jsonfile 快取，快取寫入之後才出現的位址（docker bridge、第二張網卡）不在快取裡，已經用那個位址的 consumer 會被放行，gateway 重啟後它靜默失去存取。重讀得到的 IPv4 與 IPv6 位址清單都沒有定義、或兩者都是空的，`FATAL(seaweedfs_s3_server_names_unreadable)`：空集合會讓每個 consumer 都通過。
   - 沒有 prefix、但有多把 key 的 inventory（base 是 legacy、HEAD 會變 per-repository）也在這個 gate 範圍內，同樣一律 FATAL（保守預設）。
   - legacy 模式完全不動（D8）：不評估使用者、`s3.json` 與 gateway 行為不變。
   - 登記表是 task 內部資料，不是 inventory 輸入；它與 contract bindings、consumer playbook 預設值的一致性由 `internal/spec/seaweedfs_s3_consumers_registry_test.go` 鎖住（§5.7）。
@@ -82,6 +83,18 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 | `restic-maintenance.md`（v0.3） | 說明與變更紀錄；cardinality 改變不新增 row。 |
 | `seaweedfs-s3.md` | 變更紀錄與 §5 已知偏差：per-repository 模式是簽章模式，C6–C8 的匿名探測在該模式下不適用（與現有「簽章模式」的既有偏差同一類）。 |
 
+### 3.7 member 用哪一台 S3：一個解析器（merge-gate round 3）
+
+`playbooks/apply/tasks/restic-repositories.yml` 是唯一回答「這個 restic-backup member 用哪一台 S3、它的 repository 是哪一個」的地方（AGENTS.md §5.10：先前 restic-backup、restic-maintenance、seaweedfs-s3 與 consumer gate 各自用字串或子字串猜，分出了四個缺陷）。
+
+- 輸入只有 inventory 資料（hostvars、groups），不讀任何 gathered fact；每個 play 算出同一個答案。
+- `url_host`：repository URL 的主機部分（小寫、去掉 IPv6 的方括號）。`selfhosted` ＝ `url_host` **等於** alias（不是子字串）：外部 URL 如 `s3:https://s3-backup-server.corp.example/ext` 不是自建，不經過 alias 的 gate（原 P2-D：舊的子字串判斷讓所有 playbook `FATAL(restic_repository_unparsable)`，是相對 base 的回歸）。
+- `store_host`：自建 member 實際使用的 seaweedfs-s3 inventory host。沒有 target 時是第一台 seaweedfs-s3 host（與 restic-backup 的自動偵測相同）；有 `restic_s3_target_host` 時是**名稱之一等於它**的那台（名稱＝`restic_repo_s3_names`，大小寫不分）；target 不是任何一台的名稱、或同時是兩台的名稱，就是 `''`（未解析）。非自建一律 `''`。
+- `repo_key`／`store`／`store_id` 以 `store_host` 的 `ansible_host` 正規化：同一台 server 無論寫成 IP、短名還是 FQDN，都是同一個 repository／store；G1、G2、G4 的分組、restic-backup 的 init 與 bucket、maintainer 的分組都只讀這些欄位。G2 比較 `store_id`（原 P2-C：G2 原本比較原始字串，同一台 server 的另一種寫法繞過它）。
+- 「這台 gateway 的 member」＝ `selfhosted` 且 `store_host == inventory_hostname`。seaweedfs-s3 的模式判斷、identity 的 credential、scope 與 bucket 都只看這些 member（原 P2-B：原本把每個 alias member 都算進來，另一台 gateway 的 member 會在這台 `s3.json` 得到同樣的授權）。
+- 兩個 fail-closed：per-repository 模式下有自建 member 的 `store_host` 是 `''` → `FATAL(seaweedfs_s3_member_unresolved)`；別台 gateway 的 member，其 target 同時也是這台的位址（此刻重讀的位址包含它）→ `FATAL(seaweedfs_s3_member_ambiguous)`。legacy 模式不評估這兩項，`s3.json` 與重啟行為與先前逐 byte 相同。
+- restic-backup 的目的地自動偵測與 gate 讀同一個 member 的 `selfhosted`（原本各用 `alias in repository` 子字串）。
+
 ## 4. 驗收標準
 
 | ID | 驗收 | 證明方式 |
@@ -94,6 +107,7 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 | AC6 | 撤銷：member 移走或換 key 後，`s3.json` 不再含其 identity；那台的 credential 之後被拒絕 | 行為測試（JSON）；vm-target（真實 403）；AGENTS §5.14 |
 | AC7 | 每個 repository 一台 maintainer：兩個 repository 各自的 maintainer 只修剪自己 repository 的 member（真實 restic、兩個暫存 repository，各 member 不同保留數）；同一個 repository 兩台 maintainer → `FATAL`；有 member 啟用 timer 而該 repository 沒有 maintainer → `WARN` | 行為測試（有觸發與不觸發案例）；vm-target |
 | AC8 | 全新 VM：`--check --diff`、apply、verify、第二次 apply `changed=0`；含 EL9 member | `vm-target topology test`（AGENTS §1.4、§4.0） |
+| AC9 | 一個 member 用哪一台 S3 只有一個答案：同一台 server 的不同寫法是同一個 repository／store（G2 擋得到）；外部 URL 含 alias 字串不被當成自建；另一台 gateway 的 member 不會在這台 `s3.json` 得到 identity；快取過期的位址事實不會讓 consumer gate 放行；重讀不到位址時 fail closed | 真實 ansible 的行為測試（含突變驗證）；`TestRegression_S3StoreResolutionIsOneDefinition`（AGENTS §5.10） |
 
 ## 5. 假設、未知項與風險
 
@@ -105,8 +119,9 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 - **A13** identity 名稱用 access key id 的雜湊前綴，不用主機名：同一把 key 被多台共用時只有一個 identity。
 - **A14** 把既有主機改成有 prefix 會在新位置建立**新的空 repository**；舊位置的快照不會自動搬（要用 `restic copy` 手動遷移），runbook 要寫清楚。
 - **A15** 不處理 repository 內容的遷移，也不處理 U3（舊快照的 `host` 欄位是 OS hostname）。
-- **A16（實作時加入）** G2 只比較**同一個 S3 server** 的同一個 bucket：兩台主機用同名 bucket 但 `restic_s3_target_host` 不同，是兩個不同的物件儲存，不衝突（`restic_repo_members` 的 `store` 欄位）。PR 1 的測試原本就有「同一個預設 alias 指向兩個不同 S3 host」的案例。
+- **A16（實作時加入，merge-gate round 3 改寫）** G2 只比較**同一個 S3 server** 的同一個 bucket，而且「同一個 server」由 `store_id`（見 §3.7）判斷，不是比對操作者寫的字串：同一台 server 寫成 IP、短名、FQDN 或 `ipa_client_fqdn` 是同一個 store，G2 一樣擋；兩台主機用同名 bucket 但指向不同的 S3 host，是兩個不同的物件儲存，不衝突。PR 1 的測試原本就有「同一個預設 alias 指向兩個不同 S3 host」的案例。
 - **A17（實作時加入）** legacy 模式只在「這台 S3 主機自己有 `restic_aws_*`」時才渲染 `s3.json`（與 v1.84 相同）；member 有 key 但 S3 主機沒有時仍是匿名模式，不改變既有行為。per-repository 模式不依賴 S3 主機自己的 key。
+- **A19（merge-gate round 3 加入）** 「這個 member 用哪一台 gateway」只由 `restic_repo_members.store_host` 決定（§3.7）：`restic_s3_target_host` 指到**另一台** seaweedfs-s3 host 的 member，不會在這台的 `s3.json` 得到 identity，也不會改變這台的模式、bucket 或 scope。per-repository 模式下，無法確定在哪台 gateway 的自建 member 一律 `FATAL(seaweedfs_s3_member_unresolved)`（寧可擋下，也不把某台的授權寫到猜的那台）。
 - **A18（PR 2 review 加入）** per-repository 模式只支援「restic member 是這台 S3 唯一的使用者」。同一台 S3 上還有 Prometheus／thanos-query 等其他使用者時，gate 拒絕（§3.4），因為本 PR 不為它們推導 identity。
 
 ### 5.2 未知項
@@ -146,4 +161,6 @@ PR 1 的 D1–D6 仍然有效。PR 2 新增：
 - 既有 repository 的快照搬遷（`restic copy`）與 U3。
 - 舊模式 `s3.json` 的 JSON 注入問題（#391）。
 - 為其他 S3 使用者推導 identity（例如把 Prometheus／Thanos 的 key 與 `pilot-thanos-metrics` 也寫進 per-repository 的 `s3.json`，讓 per-repository 模式能與它們共存）：不在本 PR，本 PR 只做 §3.4 的 fail-closed gate；minimal PoC（nexus 同機有 Prometheus 與 thanos-query）在這個做完之前不能設 `restic_s3_prefix`。
-- 用 `restic_s3_target_host` 指到「另一台」S3 的 member：它的 key 與 secret 仍會被寫進這台 S3 的 `s3.json`（`tasks/restic-repositories.yml` 的 `_target` 與 `seaweedfs-s3-apply.yml` 的 identity 推導只看 restic member，不看它的 repository 實際指向哪台 S3）。這是 P3、本輪沒有修。
+- 用 `restic_s3_target_host` 指到「另一台」S3 的 member 的 key 寫進這台 `s3.json`（原 P3）：已在 merge-gate round 3 修正（§3.7，A19）。
+- Step 2b 的 bucket 建立委派給 `groups['seaweedfs-s3'][0]`（不看 `store_host`）：多台 S3 時，另一台 gateway 的 bucket 會建在第一台上。不在本 PR，runbook 的「未涵蓋」列出。
+- audit-log-forwarding、wazuh-manager、dns 等 playbook 對自己的 S3／服務位址的同型解析：不在本 PR。

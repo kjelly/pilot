@@ -147,8 +147,16 @@ apply playbook 對 `stage=prod` 有 `assert` 擋著，沒帶這個變數不給�
   `playbooks/apply/tasks/seaweedfs-s3-consumers.yml`），apply 在寫入任何檔案之前就 `FATAL(seaweedfs_s3_unmanaged_consumer)`，
   訊息只列 `主機 (group)`。沒有 prefix 但有多把 key 的 inventory（原本是 legacy）也一樣。legacy 模式完全不受影響。
   走 alias 的 Prometheus／thanos-query 一律視為這台的使用者（不看 `thanos_s3_target_host`，因為 target 可以是這台的任何名稱）；endpoint 則與這台的
-  所有名稱（inventory 名稱、`ansible_host`、FQDN、短名、任一 IP）比對。做法：拿掉 prefix 並讓所有 restic member 共用一把 key，或把那些服務改成
+  所有名稱比對：inventory 對這台的稱呼（inventory 名稱、`ansible_host`、`ipa_client_fqdn`、`<名稱>.<freeipa_domain>`）加上 apply 當下向主機
+  **重讀**的 FQDN、短名與所有 IPv4／IPv6 位址（`ansible.builtin.setup`，不讀 `gathering = smart` 的一小時 fact 快取：快取之後才出現的位址不會讓
+  consumer 被放行而失去存取）；重讀不到任何位址時 `FATAL(seaweedfs_s3_server_names_unreadable)`。endpoint 是 loopback 而 consumer 就是這台機器也算。做法：拿掉 prefix 並讓所有 restic member 共用一把 key，或把那些服務改成
   非 alias 的外部 endpoint 指到另一台 S3。minimal PoC 與多台 S3 的 inventory 在 per-repository 模式下因此不能讓 Prometheus／Thanos 走 alias。
+- **只有「用這台 gateway」的 member 才在這台得到 identity**：每個自建 member 用哪一台 seaweedfs-s3 由
+  `restic_repo_members.store_host`（`tasks/restic-repositories.yml` 唯一的解析器）決定：沒有 `restic_s3_target_host` 時是第一台，有的話是名稱之一
+  等於它的那台。指到另一台 gateway 的 member，它的 key／scope／bucket 不會寫進這台的 `s3.json`，也不會讓這台改成 per-repository 模式。
+  per-repository 模式下說不出是哪一台的 member（target 不是任何一台的名稱，或是兩台的名稱）`FATAL(seaweedfs_s3_member_unresolved)`；
+  解析到另一台、但 target 同時是這台此刻的位址 `FATAL(seaweedfs_s3_member_ambiguous)`。legacy 模式不評估這些，`s3.json` 與重啟行為不變。
+  未涵蓋：restic-backup 的 Step 2b 把 bucket 建在 `groups['seaweedfs-s3'][0]`，不看 `store_host`。
 - 同一把 key 用在不同的 repository：identity 是它們的聯集，apply 輸出 `WARN(restic_shared_key_across_repositories)`。
 - `s3.json` 內容改變（新增、移除成員或換 key，包含從 legacy 搬到 per-repository 而移除 Admin identity）會重啟 S3 gateway，
   因為 SeaweedFS 只在啟動時讀它；撤銷因此在重啟後生效。
@@ -239,3 +247,4 @@ go run ./cmd/pilot vm-target verify --name s3 \
 | 2026-07-04 | v1.0 | 初版：SeaweedFS S3 gateway spec + apply playbook，單一 `weed server -s3` container；vm-target `s3` 7/7 PASS，`pilot vm-target test` 全套（apply/verify/idempotency）跑過 | sre |
 | 2026-07-27 | v1.1 | 修正：`restic_aws_access_key_id`/`secret` 輪替後 `s3.json` 內容雖已更新，已在跑的容器不會重新讀取，簽章 client 認證失敗（見 §5）。render s3.json 任務加 `register`，容器任務加 `restart: "{{ ... is changed }}"` 讓身份異動時強制重啟生效 | sre |
 | 2026-12-03 | v1.2 | 新增 §1.3：`s3.json` 可依 restic-backup member 衍生每把 key 一個限定 `<bucket>[/<prefix>/*]` 的 identity（kjelly/pilot#473 PR 2），預設 legacy 單一 `pilot` identity 不變；撤銷在 gateway 重啟後生效 | pilot |
+| 2026-12-06 | v1.3 | 補 §1.3：consumer gate 的「這台的名稱」改成 inventory 名稱加 apply 當下重讀的位址（不讀 fact 快取），重讀不到時 fail closed；只有 `store_host` 等於這台的 member 才得到 identity；`seaweedfs_s3_member_unresolved`／`_ambiguous`／`_server_names_unreadable`（kjelly/pilot#473 PR 2 merge-gate round 3） | pilot |

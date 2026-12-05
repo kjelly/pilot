@@ -351,7 +351,10 @@ decommission 會先停 timer，再把正在執行的 service 以 `systemctl stop
 | G2 `FATAL(restic_repository_layout)` | 同一個 S3 server 的同一個 bucket 內，bucket 根目錄的 repository 與 prefix 的 repository 並存，或一個 prefix 在另一個之內（外層的 identity 讀得到內層） |
 | G3 `FATAL(restic_repository_unsafe)`／`_unparsable`／`_ambiguous` | prefix 或 bucket 含不允許的字元（萬用字元、空白、`.`／`..` 片段、前後斜線等；prefix 會寫進 S3 identity 的 action）、自建 S3 的 repository 不是 `s3:http(s)://s3-backup-server[:port]/<bucket>[/<prefix>]`、同時設 `restic_repository` 與 `restic_s3_prefix` |
 | G4 `FATAL(restic_s3_key_mismatch)` | 同一把 access key id 對應到不同的 secret |
-| G5 `FATAL(seaweedfs_s3_unmanaged_consumer)`（seaweedfs-s3 apply） | per-repository 模式（有 `restic_s3_prefix`，或有多把 key）下，還有其他服務在用這台 S3：Prometheus／thanos-query（endpoint 的主機部分是這台的任一名稱〔inventory 名稱、`ansible_host`、FQDN、短名、任一 IP、`<名稱>.<freeipa_domain>`〕，或 endpoint 走 alias：alias 模式一律算使用者，不看 `thanos_s3_target_host`；consumer 自己的 gate 另外要求 alias 模式的 target 非空），或經 IP／主機名（不經 alias）連到這台的 restic member。訊息只列 `主機 (group)`。原因：per-repository 的 `s3.json` 沒有 `pilot` Admin identity，這些使用者會在 gateway 重啟後全部 `Access Denied`，apply 卻是綠的 |
+| G5 `FATAL(seaweedfs_s3_unmanaged_consumer)`（seaweedfs-s3 apply） | per-repository 模式（有 `restic_s3_prefix`，或有多把 key）下，還有其他服務在用這台 S3：Prometheus／thanos-query（endpoint 的主機部分是這台的任一名稱〔inventory 的名稱：inventory 名稱、`ansible_host`、`ipa_client_fqdn`、`<名稱>.<freeipa_domain>`；加上 apply 當下向主機重讀的 FQDN、短名與所有 IPv4／IPv6 位址，不讀一小時的 fact 快取〕，或 endpoint 是 loopback 而該 consumer 就是這台機器，或 endpoint 走 alias：alias 模式一律算使用者，不看 `thanos_s3_target_host`；consumer 自己的 gate 另外要求 alias 模式的 target 非空），或經 IP／主機名（不經 alias）連到這台的 restic member。訊息只列 `主機 (group)`。原因：per-repository 的 `s3.json` 沒有 `pilot` Admin identity，這些使用者會在 gateway 重啟後全部 `Access Denied`，apply 卻是綠的 |
+| `FATAL(seaweedfs_s3_server_names_unreadable)`（seaweedfs-s3 apply，per-repository 模式） | 這台主機此刻沒有回報任何 IPv4 或 IPv6 位址（`setup` 重讀的 `ansible_all_ipv4_addresses`／`ansible_all_ipv6_addresses` 沒有定義或兩者皆空）：名稱集合為空會讓每個 consumer 都通過，所以拒絕。檢查主機的網路與 `ip` 指令，再重跑；不要靠清 fact 快取繞過 |
+| `FATAL(seaweedfs_s3_member_unresolved)`（seaweedfs-s3 apply，per-repository 模式） | 有自建的 restic member（repository 的主機是 alias）無法確定它用哪一台 seaweedfs-s3：它的 `restic_s3_target_host` 不是任何一台 seaweedfs-s3 host 的名稱（inventory 名稱、`ansible_host`、`ipa_client_fqdn`、`<名稱>.<freeipa_domain>`），或同時是兩台的名稱；或 inventory 沒有 seaweedfs-s3 host。把 `restic_s3_target_host` 改成 inventory 認得的那台的名稱，或在 inventory 補上 `ansible_host` |
+| `FATAL(seaweedfs_s3_member_ambiguous)`（seaweedfs-s3 apply，per-repository 模式） | 一個 member 解析到**另一台** gateway，但它的 `restic_s3_target_host` 同時也是這台此刻的位址：無法確定它要的是哪一台，兩邊都不替它寫授權 |
 
 **seaweedfs-s3 的兩種模式**（見 `docs/verification/seaweedfs-s3.md` §5）：所有使用這台 S3 的 member 只有一組 key 且都在 bucket
 根目錄時，維持單一 `pilot` identity（`s3.json` 與 v1.6 逐 byte 相同）；有 member 設了 prefix 或用了不同的 key 時，改成每把 key 一個
@@ -365,7 +368,13 @@ thanos-query 的 identity（`thanos_aws_*` 必須等於 `restic_aws_*`）；per-
 原本是 legacy，現在會變成 per-repository）。可行做法：拿掉所有 `restic_s3_prefix`、所有 restic member 共用一把 key（回到 legacy，行為與
 v1.6 完全相同）；或把 Prometheus／thanos-query 的 `thanos_s3_endpoint` 改成指到另一台 S3 的**非 alias** endpoint（走 alias 的 consumer 一律被視為這台的使用者，所以多台 S3 的 inventory 在 per-repository 模式下不能讓它們經 alias 用另一台）。minimal PoC（nexus 同機有 Prometheus 與
 thanos-query）在為其他使用者推導 identity 完成之前不能設 `restic_s3_prefix`（見 `docs/runbooks/minimal-poc-configuration.md`）。
-已知未涵蓋（P3，沒有修）：用 `restic_s3_target_host` 指到「另一台」S3 的 member，它的 key 與 secret 仍會被寫進這台 S3 的 `s3.json`。
+**member 用哪一台 S3（`store_host`）的規則**（`tasks/restic-repositories.yml` 是唯一的解析器；restic-backup、restic-maintenance、seaweedfs-s3 都讀它的結果）：
+
+- repository 的 URL 主機部分**等於** `restic_repo_alias`（預設 `s3-backup-server`）才是自建；`s3:https://s3-backup-server.corp.example/ext` 這類只是「含有」alias 字串的外部 URL 是外部 S3，不受 prefix／identity／G2 影響，也不會觸發 `restic_repository_unparsable`。
+- 自建 member 沒有 `restic_s3_target_host` 時用 inventory 的**第一台** seaweedfs-s3 host（與 restic-backup 的目的地自動偵測相同）；有的話，用「名稱之一等於它」的那台（大小寫不分）。同一台 S3 寫成 IP、短名、FQDN、`ipa_client_fqdn` 都認得，也算同一個 repository／store（G2 與分組都用正規化後的值）。
+- `restic_s3_target_host` 指到另一台 seaweedfs-s3 的 member，它的 key／scope／bucket **不會**寫進這台的 `s3.json`，也不會讓這台改成 per-repository 模式；只有 `store_host` 等於這台的 member 才會在這台得到 identity。
+- 說不出是哪一台時（target 不是任何一台的名稱、或是兩台的名稱）：per-repository 模式 `FATAL(seaweedfs_s3_member_unresolved)`；legacy 模式不評估，`s3.json` 與 gateway 行為與 v1.6 逐 byte 相同。
+- 多台 gateway 的 inventory 仍有未涵蓋的部分：restic-backup 的 Step 2b 把 bucket 建在 `groups['seaweedfs-s3'][0]`，不看 `store_host`（另一台 gateway 的 bucket 要自己建，或把那台排在第一）；audit-log-forwarding、wazuh-manager、dns 對自己的 S3／服務位址的同型解析不在這個修正的範圍。
 
 **撤銷**：把一台主機從 `restic-backup` 移除、或換掉它的 key，下一次 seaweedfs-s3 apply 的 `s3.json` 就不再有舊 identity，
 S3 gateway 會重啟（SeaweedFS 只在啟動時讀 `s3.json`），舊 key 隨即失效。已經 decommission 的主機要記得重跑 seaweedfs-s3 apply。

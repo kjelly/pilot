@@ -642,18 +642,20 @@ func TestRegression_SeaweedS3LoopbackEndpointIsThisServerOnlyOnThisMachine(t *te
 				t.Fatalf("a consumer on the S3 machine using %s uses this server: want %s, failed=%v %q", ep, unmanagedConsumerTag, run.Failed(), run.failureMsg())
 			}
 		})
+		if ep == "localhost:8333" {
+			// Not a case here: the S3 host is itself named "localhost" in this
+			// harness, so "localhost" is one of this server's own names.
+			continue
+		}
 		t.Run("a consumer on another machine: "+ep, func(t *testing.T) {
 			t.Parallel()
-			if ep == "localhost:8333" {
-				t.Skip(`the S3 host is itself named "localhost" in this harness`)
-			}
 			k1, s1, k2, s2 := randHex(t), randHex(t), randHex(t), randHex(t)
 			h := newResticHarness(t)
 			o := s3ConsumerOpts(h, perRepoMembers(k1, s1, k2, s2), nil,
 				s3Consumer{"prometheus-1", "prometheus", map[string]any{"thanos_s3_endpoint": ep}})
 			run := h.run(o)
 			if run.Failed() {
-				t.Fatalf("127.0.0.1 on another machine is that machine's own S3: %s\n%s", run.failureMsg(), run.Raw)
+				t.Fatalf("%s on another machine is that machine's own S3: %s\n%s", ep, run.failureMsg(), run.Raw)
 			}
 		})
 	}
@@ -713,6 +715,11 @@ func TestRegression_SeaweedS3LegacyIgnoresOtherConsumers(t *testing.T) {
 	}
 	if run.ran("Find the other services that use this S3 server") {
 		t.Error("legacy mode must not evaluate the consumers")
+	}
+	// Nor read the host's addresses: legacy mode must stay as it was, including on a
+	// host whose network read would fail.
+	if run.ran("S3 consumers — read this host's current addresses and names") || run.ran("S3 consumers — gate: the host reported at least one address") {
+		t.Error("legacy mode must not run the fresh address read or its gate")
 	}
 	if f := readS3Facts(t, run); f.Mode != "legacy" {
 		t.Fatalf("mode = %q, want legacy", f.Mode)
