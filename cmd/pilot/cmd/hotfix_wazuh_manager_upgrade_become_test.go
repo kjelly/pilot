@@ -22,20 +22,14 @@ import (
 
 const hotfixBecomeTestPassword = "s3cret-pw"
 
-// hotfixBecomeFake installs the fake ansible and returns the file it logs to. A call is logged as
+// hotfixBecomeFakeMode installs the fake ansible and returns the file it logs to. A call is logged as
 // `<argv> | become_env=<1|0|wrong>` (never the value). It answers `--list-hosts` like Ansible does, the sudo
 // check (the read-only manager-version observation) with the captured document of a 4.14.11 manager when the
 // password is right, and every other call (the probes) with a passing `0` when it is a become call carrying the
-// right password; a become call without it fails as sudo does.
-func hotfixBecomeFake(t *testing.T) string {
-	t.Helper()
-	return hotfixBecomeFakeMode(t, false)
-}
-
-// hotfixBecomeFakeMode is hotfixBecomeFake; passwordlessSudo makes it accept a become call without a password,
-// like a manager whose sudo is NOPASSWD. A `--list-hosts` for the whole inventory (`all`, no -l) answers with
-// three hosts, so a call that is not scoped to the manager is visible to the tests; every narrower pattern, or
-// `-l`, answers with the manager only.
+// right password; a become call without it fails as sudo does. passwordlessSudo makes it accept a become call
+// without a password, like a manager whose sudo is NOPASSWD. A `--list-hosts` for the whole inventory (`all`, no
+// -l) answers with three hosts, so a call that is not scoped to the manager is visible to the tests; every
+// narrower pattern, or `-l`, answers with the manager only.
 func hotfixBecomeFakeMode(t *testing.T, passwordlessSudo bool) string {
 	t.Helper()
 	passwordless := "0"
