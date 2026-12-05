@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/delivery"
@@ -328,7 +329,7 @@ func runHotfixWazuhManagerUpgrade(cmd *cobra.Command, _ []string) error {
 			if err := note(ctx, "hotfix-version-after", "version-after", map[string]any{"release": after}); err != nil {
 				return fmt.Errorf("寫不下事後版本的執行紀錄：%w", err)
 			}
-			rows, err := hotfixManagerVerify(ctx, hotfixManagerVerifyParams{Inventory: inv, Manager: manager, Stage: decision.Stage, Vault: vault, Writer: writer})
+			rows, err := hotfixManagerVerify(ctx, hotfixManagerVerifyParams{Inventory: inv, Manager: manager, Stage: decision.Stage, Vault: vault, Writer: writer, Stdin: stdin, Out: out, Timeout: timeout})
 			if err != nil {
 				return fmt.Errorf("manager 已回報 %s，但 %s 的驗收沒能執行，不當作成功（沒有自動回復）：%w", after, hotfix.WazuhManagerUpgradeSpec, err)
 			}
@@ -443,6 +444,96 @@ type hotfixManagerVerifyParams struct {
 	Stage     string
 	Vault     vaultInput
 	Writer    *store.RunWriter
+	// Stdin, Out and Timeout are for the sudo password prompt of the acceptance (Vault.AskBecomePass): where the
+	// password is read from, where the question is written, and the ceiling of the one Ansible call that checks it.
+	Stdin   io.Reader
+	Out     io.Writer
+	Timeout time.Duration
+}
+
+// hotfixBecomePasswordAttempts is how many times the acceptance asks for the sudo password before it gives up.
+const hotfixBecomePasswordAttempts = 3
+
+// hotfixBecomeEnvName is the environment variable the sudo become plugin reads the password from (ansible-core
+// 2.19 `ansible-doc -t become sudo`, `become_pass`).
+const hotfixBecomeEnvName = "ANSIBLE_BECOME_PASS"
+
+// hotfixReadBecomePassword reads the sudo password for the acceptance probes: without echo from a terminal,
+// otherwise one line from the reader, byte by byte so nothing meant for a later reader is consumed. It is a
+// variable so a test can stand in for the terminal.
+var hotfixReadBecomePassword = func(in io.Reader, out io.Writer) (string, error) {
+	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprint(out, "sudo(become)密碼（驗收用，只存在這次執行的記憶體，不寫入任何檔案）：")
+		raw, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(out)
+		if err != nil {
+			return "", err
+		}
+		return string(raw), nil
+	}
+	var line []byte
+	one := make([]byte, 1)
+	for {
+		n, err := in.Read(one)
+		if n == 1 {
+			if one[0] == '\n' {
+				break
+			}
+			line = append(line, one[0])
+		}
+		if err != nil {
+			if err == io.EOF && len(line) > 0 {
+				break
+			}
+			return "", err
+		}
+	}
+	return strings.TrimSuffix(string(line), "\r"), nil
+}
+
+// hotfixAcquireBecomePassword asks for the sudo password once for the whole acceptance and proves it works on
+// the manager before any probe uses it, so a typo is found here and not as four failed rows after the upgrade.
+// The acceptance probes run with a timeout and without a stdin, so `--ask-become-pass` cannot prompt inside them
+// (and concurrent probes would fight over the terminal): the password goes to them through the environment of
+// the probe processes only (tools.VerifySpecTool.ProbeEnv), never through an argv element, a file or the record.
+func hotfixAcquireBecomePassword(ctx context.Context, p hotfixManagerVerifyParams) (string, error) {
+	if p.Stdin == nil {
+		return "", errors.New("要輸入 sudo 密碼，但這次執行沒有可讀的輸入")
+	}
+	out := p.Out
+	if out == nil {
+		out = io.Discard
+	}
+	timeout := p.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	check := p.Vault
+	check.AskBecomePass = false
+	var lastErr error
+	for attempt := 1; attempt <= hotfixBecomePasswordAttempts; attempt++ {
+		password, err := hotfixReadBecomePassword(p.Stdin, out)
+		if err != nil {
+			return "", fmt.Errorf("讀不到 sudo 密碼：%w", err)
+		}
+		if password == "" {
+			lastErr = errors.New("sudo 密碼是空的")
+			fmt.Fprintf(out, "⚠️  %v（第 %d/%d 次）\n", lastErr, attempt, hotfixBecomePasswordAttempts)
+			continue
+		}
+		// The same read-only observation the command starts with, now under the password: it passes only when
+		// `sudo` on the manager accepts it.
+		_, err = hotfixManagerObserveEnv(ctx, timeout, p.Inventory, p.Manager, check, p.Stdin, []string{hotfixBecomeEnvName + "=" + password})
+		if err == nil {
+			return password, nil
+		}
+		if ctx.Err() != nil {
+			return "", err
+		}
+		lastErr = err
+		fmt.Fprintf(out, "⚠️  這個密碼沒有通過檢查（第 %d/%d 次）：%v\n", attempt, hotfixBecomePasswordAttempts, err)
+	}
+	return "", fmt.Errorf("sudo 密碼連續 %d 次沒有通過檢查：%w", hotfixBecomePasswordAttempts, lastErr)
 }
 
 // hotfixManagerVerify runs the acceptance rows against the manager and returns every row it observed. It is a
@@ -454,10 +545,20 @@ var hotfixManagerVerify = func(ctx context.Context, p hotfixManagerVerifyParams)
 		selected[id] = true
 	}
 	runtime := deployAnsibleRuntimeFromContext(ctx)
+	// The acceptance rows C1-C3 and C12 need `become`. When the operator chose to type the sudo password for this
+	// run, the probes get it too: the choice must hold from the observation to the last row.
+	var probeEnv []string
+	if p.Vault.AskBecomePass {
+		password, err := hotfixAcquireBecomePassword(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		probeEnv = []string{hotfixBecomeEnvName + "=" + password}
+	}
 	tool := &tools.VerifySpecTool{
 		Inventory: p.Inventory, Limit: p.Manager, Host: p.Manager, EvidenceWriter: p.Writer,
 		Stage: p.Stage, SelectedComponents: map[string]bool{hotfixManagerRecordComponent: true}, SelectedRowIDs: selected,
-		AllowIsolatedMutation: true, VaultArgs: p.Vault.args(),
+		AllowIsolatedMutation: true, VaultArgs: p.Vault.args(), ProbeEnv: probeEnv,
 		Env: runtime.Env, TempDir: runtime.TempDir,
 	}
 	result, err := tool.Execute(ctx, json.RawMessage(fmt.Sprintf(`{"spec_path":%q}`, hotfix.WazuhManagerUpgradeSpec)))
@@ -609,6 +710,12 @@ func hotfixManagerFailure(res *ansible.Result, phase string) error {
 // reached, a coordinator that is not installed or refuses, a report that is not one stable 4.14.x release)
 // is a refusal: the command never acts on a guess.
 func hotfixManagerObserve(ctx context.Context, timeout time.Duration, inv, manager string, vault vaultInput, stdin io.Reader) (string, error) {
+	return hotfixManagerObserveEnv(ctx, timeout, inv, manager, vault, stdin, nil)
+}
+
+// hotfixManagerObserveEnv is hotfixManagerObserve with extra environment for the one ansible process (the sudo
+// password check of the acceptance passes ANSIBLE_BECOME_PASS here).
+func hotfixManagerObserveEnv(ctx context.Context, timeout time.Duration, inv, manager string, vault vaultInput, stdin io.Reader, extraEnv []string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	args := []string{manager, "-i", inv}
@@ -623,6 +730,7 @@ func hotfixManagerObserve(ctx context.Context, timeout time.Duration, inv, manag
 		command.Env = os.Environ()
 	}
 	command.Env = append(command.Env, "ANSIBLE_LOAD_CALLBACK_PLUGINS=1", "ANSIBLE_STDOUT_CALLBACK=ansible.posix.json", "ANSIBLE_NOCOLOR=1")
+	command.Env = append(command.Env, extraEnv...)
 	if len(vault.args()) > 0 {
 		// The -e and vault arguments carry decrypted values: not into the controller log.
 		keepValuesOutOfAnsibleLog(command)

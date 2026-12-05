@@ -74,6 +74,11 @@ type VerifySpecTool struct {
 	// VaultArgs contains references such as -e @vault.yml and
 	// --vault-password-file. Plaintext secret values are forbidden.
 	VaultArgs []string
+	// ProbeEnv is extra environment (NAME=value) for the `ansible` invocations that run a row's probe, and only
+	// for those: not for host resolution, inventory reads or the secretRef check. It exists so a caller can hand
+	// the probes a value that must never be an argv element (ansible --ask-become-pass cannot prompt inside a
+	// probe: the probe has no stdin and a timeout), such as ANSIBLE_BECOME_PASS. The values are never recorded.
+	ProbeEnv []string
 	// SelectedRowIDs narrows execution to contract-resolved rows for a partial
 	// deploy. An empty set means every row; unknown IDs are rejected before any
 	// probe runs so a tag mapping can never silently broaden verification.
@@ -733,7 +738,7 @@ func (t *VerifySpecTool) execAnsible(ctx context.Context, args []string, timeout
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "ansible", args...)
-	cmd.Env = append(os.Environ(), t.Env...)
+	cmd.Env = append(append(os.Environ(), t.Env...), t.ProbeEnv...)
 	var out []byte
 	release, err := ansible.HoldCommandLog(cctx, cmd)
 	if err == nil {

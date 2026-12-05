@@ -47,6 +47,9 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
 4. **事後讀回與驗收**：再讀一次 manager 的原生版本，必須是 4.14.11；接著執行 [wazuh-manager.md](../verification/wazuh-manager.md) 的 **C1、C2、C3、C12**
    （三個容器 running；原生版本、沒有未完成交易、agent 版本不超過 manager、daemon 與 indexer API 健康），四列都要 pass：缺列、skip、not_applicable 不算通過。
    playbook 結束碼 0 但讀回不是 4.14.11、或任何一列沒過，都是失敗，而且**不會自動回復**（升級已經完成，回復要依 §5 的程序判斷）。
+   這四列都要 `become`。如果這次執行選了「手動輸入 sudo 密碼」（`--ask-become-pass`），偵測與套用由 Ansible 自己提示；驗收的 probe 有逾時、沒有 stdin，
+   不能在 probe 裡提示，所以驗收開始時指令**再問一次**密碼（不回顯），先用唯讀的版本偵測確認 manager 的 `sudo` 收這個密碼（最多三次，輸錯在任何 probe 之前就被發現），
+   之後只經那幾個 probe 行程的環境變數 `ANSIBLE_BECOME_PASS` 交給 Ansible：不在任何 argv、檔案或執行紀錄裡。沒選的話行為與以前相同（sudo 要密碼的 manager 上這四列會失敗）。
 5. **相同參數重跑**：以完全相同的 `-e` 與 stage 再套用一次，必須結束碼 0、PLAY RECAP 有 manager、`changed=0`，而且 coordinator 回報 `already-target`
    （此時 manager 已在 4.14.11，所以只走 version-only 路徑）。重跑失敗也是失敗（升級與驗收已完成，沒有自動回復）。
 6. **只有全部通過才印「已升級」**：偵測、預覽、套用的回報、讀回、C1/C2/C3/C12 與重跑任何一項沒過，指令都以非零結束，訊息指出是哪一步。
