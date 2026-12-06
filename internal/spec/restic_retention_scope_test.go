@@ -109,9 +109,6 @@ func TestRegression_ResticMaintenanceScriptScopesEveryForgetToItsMember(t *testi
 	if len(forgets) != 3 {
 		t.Errorf("want one forget per member (3), got %d", len(forgets))
 	}
-	if strings.Contains(run.messages(), "WARN(restic_maintenance_foreign_member)") {
-		t.Errorf("members sharing the repository must not be reported as foreign:\n%s", run.messages())
-	}
 	if !h.flag("restic-maintenance.timer", "enabled") || !h.flag("restic-maintenance.timer", "active") {
 		t.Error("the maintenance timer must be installed, enabled and active")
 	}
@@ -133,7 +130,8 @@ func TestRegression_ResticMaintenanceGates(t *testing.T) {
 		{"a maintainer that is not a restic-backup member", func(o *resticRunOpts) {
 			o.Groups["restic-backup"] = []string{"host-b"}
 		}, "FATAL(restic_maintainer_not_member)"},
-		{"two maintainers in the inventory, even when only one is run", func(o *resticRunOpts) {
+		{"two maintainers of the same repository, even when only one is run", func(o *resticRunOpts) {
+			o.Groups["restic-backup"] = append(o.Groups["restic-backup"], "other-m")
 			o.Groups["restic-maintainer"] = []string{"localhost", "other-m"}
 		}, "FATAL(restic_multiple_maintainers)"},
 		{"a retention that is not a number", func(o *resticRunOpts) {
@@ -162,25 +160,34 @@ func TestRegression_ResticMaintenanceGates(t *testing.T) {
 	}
 }
 
-func TestRegression_ResticMaintenanceSkipsMembersOfAnotherRepository(t *testing.T) {
+// One maintainer per repository (kjelly/pilot#473 PR 2): a maintainer prunes the
+// members that share ITS repository and never touches another repository, which
+// has a maintainer of its own. Two repositories with one maintainer each are fine.
+func TestRegression_ResticMaintenanceOwnsOnlyItsOwnRepository(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name        string
-		local, b    map[string]any
-		wantForeign bool
+		name      string
+		local, b  map[string]any
+		wantShare bool
 	}{
 		{"different explicit repositories",
 			map[string]any{"restic_repository": "s3:https://a.invalid/x"},
-			map[string]any{"restic_repository": "s3:https://b.invalid/y"}, true},
+			map[string]any{"restic_repository": "s3:https://b.invalid/y"}, false},
 		{"the same default alias pointing at different S3 hosts",
 			map[string]any{"restic_s3_target_host": "10.0.0.1"},
-			map[string]any{"restic_s3_target_host": "10.0.0.2"}, true},
+			map[string]any{"restic_s3_target_host": "10.0.0.2"}, false},
 		{"the same default alias pointing at the same S3 host",
 			map[string]any{"restic_s3_target_host": "10.0.0.1"},
-			map[string]any{"restic_s3_target_host": "10.0.0.1"}, false},
+			map[string]any{"restic_s3_target_host": "10.0.0.1"}, true},
 		{"the same explicit repository",
 			map[string]any{"restic_repository": "s3:https://a.invalid/x"},
-			map[string]any{"restic_repository": "s3:https://a.invalid/x"}, false},
+			map[string]any{"restic_repository": "s3:https://a.invalid/x"}, true},
+		{"different prefixes in the same bucket",
+			map[string]any{"restic_s3_prefix": "host-a"},
+			map[string]any{"restic_s3_prefix": "host-b"}, false},
+		{"the same prefix in the same bucket",
+			map[string]any{"restic_s3_prefix": "shared"},
+			map[string]any{"restic_s3_prefix": "shared"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -196,22 +203,24 @@ func TestRegression_ResticMaintenanceSkipsMembersOfAnotherRepository(t *testing.
 			}
 			script, _ := h.read("usr/local/bin/pilot-restic-maintenance.sh")
 			hasB := strings.Contains(script, "--host host-b ")
-			warned := strings.Contains(run.messages(), "WARN(restic_maintenance_foreign_member)")
-			if tc.wantForeign && (hasB || !warned) {
-				t.Fatalf("a member of another repository must be skipped with a warning (script has it: %v, warned: %v)\n%s", hasB, warned, script)
+			hasSelf := strings.Contains(script, "--host localhost ")
+			if !hasSelf {
+				t.Fatalf("a maintainer always maintains itself\n%s", script)
 			}
-			if !tc.wantForeign && (!hasB || warned) {
-				t.Fatalf("members of the same repository must be maintained without a warning (script has it: %v, warned: %v)\n%s", hasB, warned, script)
+			if tc.wantShare != hasB {
+				t.Fatalf("members of the same repository are maintained, members of another are not (want shared=%v, script has host-b: %v)\n%s", tc.wantShare, hasB, script)
+			}
+			if strings.Contains(run.messages(), "foreign_member") {
+				t.Fatalf("a member of another repository is no longer a warning here (it has its own maintainer):\n%s", run.messages())
 			}
 			// Boundary of this check: it reads only the tasks' own messages (the
-			// foreign-member warning and failure texts), not the task facts. The
-			// repository string itself does appear in the facts of "Compute each
-			// restic-backup member's repository key" (restic_member_repo_keys):
-			// restic_repository is declared secret: false, as it already was in
-			// restic-backup-apply.yml, and a URL with userinfo would be visible
-			// there. What stays true is that the warning text does not repeat it.
+			// failure texts), not the task facts. The repository string does appear
+			// in the facts of "Resolve every member's repository location": a
+			// repository is non-secret by contract (secret: false), and a URL with
+			// userinfo would be visible there. What stays true is that the gate
+			// messages do not repeat it.
 			if strings.Contains(run.messages(), "s3:https://") {
-				t.Fatal("the foreign-member warning and failure messages must not repeat a repository string (it is non-secret by contract, but a URL with userinfo would leak through them)")
+				t.Fatal("the gate messages must not repeat a repository string (it is non-secret by contract, but a URL with userinfo would leak through them)")
 			}
 		})
 	}

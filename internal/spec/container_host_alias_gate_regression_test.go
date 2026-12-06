@@ -34,12 +34,48 @@ import (
 
 type aliasModeSite struct {
 	src, modeFact, aliasVar, endpointVar string
+	// taskVar marks a shared task file whose copy of the predicate is a task-level
+	// var (modeFact) of one task, not a set_fact of a play: the S3 consumer scan of
+	// seaweedfs-s3-apply.yml asks the same question about every consumer host
+	// (issue #473 review, internal/spec/seaweedfs_s3_consumers_registry_test.go).
+	taskVar bool
 }
 
+// The first two entries are the S3 sites the gate and bucket tests index with
+// [:2]; new copies go after them.
 var aliasModeSites = []aliasModeSite{
-	{aliasLabPlaybooks + "/prometheus-apply.yml", "thanos_s3_alias_mode", "thanos_s3_alias", "thanos_s3_endpoint"},
-	{aliasLabPlaybooks + "/thanos-query-apply.yml", "thanos_s3_alias_mode", "thanos_s3_alias", "thanos_s3_endpoint"},
-	{aliasLabPlaybooks + "/log-shipping-apply.yml", "loki_alias_mode", "loki_alias", "loki_endpoint"},
+	{src: aliasLabPlaybooks + "/prometheus-apply.yml", modeFact: "thanos_s3_alias_mode", aliasVar: "thanos_s3_alias", endpointVar: "thanos_s3_endpoint"},
+	{src: aliasLabPlaybooks + "/thanos-query-apply.yml", modeFact: "thanos_s3_alias_mode", aliasVar: "thanos_s3_alias", endpointVar: "thanos_s3_endpoint"},
+	{src: aliasLabPlaybooks + "/log-shipping-apply.yml", modeFact: "loki_alias_mode", aliasVar: "loki_alias", endpointVar: "loki_endpoint"},
+	{src: aliasLabPlaybooks + "/tasks/seaweedfs-s3-consumers.yml", modeFact: "_alias_mode", aliasVar: "_alias", endpointVar: "_endpoint", taskVar: true},
+}
+
+// aliasModeTasks returns the tasks that set the site's alias-mode fact. For a
+// taskVar site it builds one set_fact from the predicate text of the real task's
+// var, so the test evaluates the production expression with the site's own
+// variable names set as facts.
+func aliasModeTasks(t *testing.T, site aliasModeSite) []any {
+	t.Helper()
+	if !site.taskVar {
+		tasks := findLabTasks(t, site.src, func(task map[string]any) bool { return setsFact(task, site.modeFact) })
+		if len(tasks) != 1 {
+			t.Fatalf("%s: want exactly one task setting %s, found %d", site.src, site.modeFact, len(tasks))
+		}
+		return tasks
+	}
+	list, _ := loadYAML(t, site.src).([]any)
+	var found []any
+	for _, item := range list {
+		task, _ := item.(map[string]any)
+		vars, _ := task["vars"].(map[string]any)
+		if expr, ok := vars[site.modeFact]; ok {
+			found = append(found, map[string]any{"ansible.builtin.set_fact": map[string]any{site.modeFact: expr}})
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%s: want exactly one task with the var %s, found %d", site.src, site.modeFact, len(found))
+	}
+	return found
 }
 
 // findLabTasks returns the tasks of the first play's pre_tasks and tasks
@@ -154,10 +190,7 @@ func TestRegression_AliasModeFollowsTheEndpointHost(t *testing.T) {
 	requireAnsible(t)
 	for _, site := range aliasModeSites {
 		t.Run(filepath.Base(site.src), func(t *testing.T) {
-			tasks := findLabTasks(t, site.src, func(task map[string]any) bool { return setsFact(task, site.modeFact) })
-			if len(tasks) != 1 {
-				t.Fatalf("%s: want exactly one task setting %s, found %d", site.src, site.modeFact, len(tasks))
-			}
+			tasks := aliasModeTasks(t, site)
 			const alias = "backend-x"
 			cases := []struct {
 				endpoint string
@@ -199,10 +232,7 @@ func TestRegression_AliasModeFollowsTheEndpointHost(t *testing.T) {
 // compared as text.
 func aliasModeText(t *testing.T, site aliasModeSite) string {
 	t.Helper()
-	tasks := findLabTasks(t, site.src, func(task map[string]any) bool { return setsFact(task, site.modeFact) })
-	if len(tasks) != 1 {
-		t.Fatalf("%s: want exactly one task setting %s, found %d", site.src, site.modeFact, len(tasks))
-	}
+	tasks := aliasModeTasks(t, site)
 	m := aliasTaskArgs(tasks[0].(map[string]any), "ansible.builtin.set_fact", "set_fact")
 	text := strings.Join(strings.Fields(yamlText(m[site.modeFact])), " ")
 	text = strings.ReplaceAll(text, site.endpointVar, "<endpoint>")

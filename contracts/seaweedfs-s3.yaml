@@ -8,6 +8,9 @@ playbooks:
   apply: playbooks/apply/seaweedfs-s3-apply.yml
 regressionTests:
   - internal/spec/seaweedfs_s3_regression_test.go
+  - internal/spec/seaweedfs_s3_identities_test.go
+  - internal/spec/seaweedfs_s3_consumers_test.go
+  - internal/spec/seaweedfs_s3_consumers_registry_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies:
   - {component: docker, required: true, relation: sameHosts}

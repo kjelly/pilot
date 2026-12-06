@@ -295,7 +295,7 @@ restic 的快照是累加的，不是覆寫的，這也是選它而非單純 `ta
 | 項目 | v1.5 以前 | v1.6 | 操作者要做什麼 |
 |------|-----------|------|----------------|
 | 備份排程 | 每台 `restic-backup` 主機 apply 後自動安裝並啟用 timer | **預設不安裝** timer；只裝 restic、env 檔、備份腳本與 `restic-backup.service`，備份只能手動 `systemctl start restic-backup.service`。`restic_backup_timer_enabled: true` 才安裝；明確 `false` 移除既有 timer；未設定時不動既有 timer | 要排程的主機在 host_vars 或 group_vars 明確設 `restic_backup_timer_enabled: true` |
-| 保留與修剪 | 每台 client 備份腳本結尾都跑 `forget --keep-* --prune`，**沒有 `--host`**，共用 repository 時每台用自己的保留數修剪全部主機的快照（#473） | client 只做 `restic backup --host <inventory 名稱，小寫>`，不再 forget／prune。由 inventory 裡**唯一一台** `restic-maintainer` 主機，對每個 member 各跑一次 `restic forget --host <member>`（套用該 member 自己的 `restic_retention_*`），最後只 `restic prune` 一次 | 把一台 `restic-backup` member 同時加進 inventory 的 `restic-maintainer` group（見 `group_vars/restic-maintainer.example.yml`）；沒有 maintainer 時 apply 只警告，repository 不會被修剪 |
+| 保留與修剪 | 每台 client 備份腳本結尾都跑 `forget --keep-* --prune`，**沒有 `--host`**，共用 repository 時每台用自己的保留數修剪全部主機的快照（#473） | client 只做 `restic backup --host <inventory 名稱，小寫>`，不再 forget／prune。由與它共用同一個 repository 的 `restic-maintainer` 主機（v1.7 起每個 repository 一台，見 §5.2），對每個 member 各跑一次 `restic forget --host <member>`（套用該 member 自己的 `restic_retention_*`），最後只 `restic prune` 一次 | 把一台 `restic-backup` member 同時加進 inventory 的 `restic-maintainer` group（見 `group_vars/restic-maintainer.example.yml`）；沒有 maintainer 時 apply 只警告，repository 不會被修剪 |
 | env 檔寫法 | 每個值以單引號包住（`export X='…'`），含 `'` 的秘密會讓 `. /etc/pilot/restic-env` 語法錯誤，精心構造的值能在 root shell 執行指令（#360）| 每個值經 `quote` filter 寫成 shell 安全的字串，sh／dash／bash 讀回的位元組與設定一致 | 不需動作；既有主機下次 apply 會重寫 env 檔 |
 | 失敗時的 rescue | 不論哪一步失敗，一律停用 timer、刪掉 env 檔（#399）| 只還原**這次 run 改過的東西**：env 檔、備份腳本與兩個 unit 檔回到執行前記錄的內容（執行前不存在就移除）；timer 只在這次 run 動過它時才還原成記錄的 enabled／active 狀態。沒改到任何東西的失敗（例如 S3 暫時連不上）完全不動健康主機的 timer 與憑證 | 不需動作；rescue 的最終訊息會如實說明做了什麼、沒動什麼 |
 
@@ -307,7 +307,7 @@ restic 的快照是累加的，不是覆寫的，這也是選它而非單純 `ta
    C8／C9 輸出 `1` 是「已讀到 timer 的狀態、與意圖不同」；輸出 `2` 是讀不到狀態（`systemctl show` 失敗）、值不在白名單，或 `RESTIC_TIMER_ENABLED` 不是 `true`／`false`，這兩種都是 FAIL。
 2. 決定每台主機的意圖：要保留排程就設 `restic_backup_timer_enabled: true`，不要就設 `false`（會移除既有 timer）。
    值必須是布林，打錯字（例如 `ture`）會在任何變更之前被 gate 擋下，不會被當成 `false` 而移除 timer。
-3. 指定 maintainer。沒有時，只要有任何 member 在跑 timer，apply 就輸出 `WARN(restic_no_maintainer)`。
+3. 指定 maintainer（每個 repository 一台，見 §5.2）。某個 repository 沒有時，只要它有任何 member 在跑 timer，apply 就輸出 `WARN(restic_no_maintainer)`。
 4. 已知未涵蓋：v1.5 以前記錄的快照，`host` 欄位是 OS hostname，與 v1.6 起固定的 `--host <inventory 名稱>`
    不同時，maintainer 的 `forget --host` 比對不到那些舊快照，也就不會修剪它們（遷移方式待實測，
    見 `docs/verification/restic-maintenance.md` §5）。
@@ -320,6 +320,83 @@ decommission 會先停 timer，再把正在執行的 service 以 `systemctl stop
 （預設 90 秒）之後 SIGKILL，被 SIGKILL 的 `restic prune` 可能在 repository 留下一把過期的獨占鎖，
 其他 member 的備份會被擋到 restic 判定這把鎖過期為止；這是文件化的限制，不是已證實的行為，也沒有程式去清它。
 被停掉的執行中 service 會以 `failed` 狀態結束（真實 systemd 實測），移除 unit 檔之後仍殘留為 not-found／failed，讓 `systemctl is-system-running` 回 `degraded`；decommission 移除檔案後會對 `failed` 的 unit 執行 `systemctl reset-failed` 清掉它。
+
+### 5.2 v1.7 每台主機各自的 repository（kjelly/pilot#473 PR 2）
+
+> **狀態**：操作契約。行為已用真實 ansible、真實 restic 在本機測過（`internal/spec/restic_per_host_repository_test.go`、
+> `seaweedfs_s3_identities_test.go`）；C13 對真實 SeaweedFS 的拒絕輸出來自一次真實擷取
+> （`internal/spec/testdata/restic-s3-isolation/`）。vm-target 實跑結果只在
+> [LATEST.md](../evidence/restic-maintenance/LATEST.md)，這裡不重複。
+
+**預設不變**：沒有設定 `restic_s3_prefix` 的主機，repository、bucket、`s3.json` 與 v1.6 完全一樣
+（所有 member 共用 bucket 根目錄的同一個 repository、一組 key）。逐台 opt-in：
+
+| 想要 | 怎麼設（host_vars） | 結果 |
+|------|---------------------|------|
+| 這台主機有自己的 repository | `restic_s3_prefix: "<名稱>"`，並給它自己的 `restic_password`、`restic_aws_access_key_id`、`restic_aws_secret_access_key` | repository 是 `s3:http://s3-backup-server:<port>/<bucket>/<prefix>`，apply 時對它 `restic init` 一次；seaweedfs-s3 為這把 key 產生只能讀寫 `<bucket>/<prefix>/*` 的 identity（沒有 Admin），別台主機的 key 打不進來 |
+| 幾台主機共用一個 repository | 設同一個 `restic_s3_prefix`（或都不設）、同一個 `restic_password` | 它們是同一個 repository，可以共用同一把 key；該 repository 要有一台 `restic-maintainer` |
+| 某台主機用另一個 bucket | `restic_s3_bucket: "<bucket>"` | seaweedfs-s3 apply 會建立它（每個 bucket 在 SeaweedFS 是一個 collection，小機器的 volume 數有限，優先用 prefix） |
+| 外部 S3 | 自訂 `restic_repository` | 不受 prefix／identity 影響；不能同時設 `restic_s3_prefix`（`FATAL(restic_repository_ambiguous)`） |
+
+**每個 repository 一台 maintainer**：`restic-maintainer` 主機只維護與它共用同一個 repository 的 member（維護腳本沿用它自己的
+`/etc/pilot/restic-env`，所以只握有自己那個 repository 的 credential）。同一個 repository 有兩台以上會
+`FATAL(restic_multiple_maintainers)`；不同 repository 各一台不衝突；某個 repository 沒有 maintainer 時只有
+`WARN(restic_no_maintainer)`。這樣不需要任何主機持有別的 repository 的密碼。
+
+**apply 在任何變更前就會拒絕的設定**（錯誤訊息只列主機名稱，不印密碼、key 或 secret）：
+
+| Gate | 擋什麼 |
+|------|--------|
+| G1 `FATAL(restic_password_mismatch)` | 同一個 repository 的 member 用了不同的 `restic_password` |
+| G2 `FATAL(restic_repository_layout)` | 同一個 S3 server 的同一個 bucket 內，bucket 根目錄的 repository 與 prefix 的 repository 並存，或一個 prefix 在另一個之內（外層的 identity 讀得到內層） |
+| G3 `FATAL(restic_repository_unsafe)`／`_unparsable`／`_ambiguous` | prefix 或 bucket 含不允許的字元（萬用字元、空白、`.`／`..` 片段、前後斜線等；prefix 會寫進 S3 identity 的 action）、自建 S3 的 repository 不是 `s3:http(s)://s3-backup-server[:port]/<bucket>[/<prefix>]`、同時設 `restic_repository` 與 `restic_s3_prefix` |
+| G4 `FATAL(restic_s3_key_mismatch)` | 同一把 access key id 對應到不同的 secret |
+| G5 `FATAL(seaweedfs_s3_unmanaged_consumer)`（seaweedfs-s3 apply） | per-repository 模式（有 `restic_s3_prefix`，或有多把 key）下，還有其他服務在用這台 S3：Prometheus／thanos-query（endpoint 的主機部分是這台的任一名稱〔inventory 的名稱：inventory 名稱、`ansible_host`、`ipa_client_fqdn`、`<名稱>.<freeipa_domain>`；加上 apply 當下向主機重讀的 FQDN、短名與所有 IPv4／IPv6 位址，不讀一小時的 fact 快取〕，或 endpoint 是 loopback 而該 consumer 就是這台機器，或 endpoint 走 alias：alias 模式一律算使用者，不看 `thanos_s3_target_host`；consumer 自己的 gate 另外要求 alias 模式的 target 非空），或經 IP／主機名（不經 alias）連到這台的 restic member。訊息只列 `主機 (group)`。原因：per-repository 的 `s3.json` 沒有 `pilot` Admin identity，這些使用者會在 gateway 重啟後全部 `Access Denied`，apply 卻是綠的 |
+| `FATAL(seaweedfs_s3_server_names_unreadable)`（seaweedfs-s3 apply，per-repository 模式） | 這台主機此刻沒有回報任何 IPv4 或 IPv6 位址（`setup` 重讀的 `ansible_all_ipv4_addresses`／`ansible_all_ipv6_addresses` 沒有定義或兩者皆空）：名稱集合為空會讓每個 consumer 都通過，所以拒絕。檢查主機的網路與 `ip` 指令，再重跑；不要靠清 fact 快取繞過 |
+| `FATAL(seaweedfs_s3_member_unresolved)`（seaweedfs-s3 apply，per-repository 模式） | 有自建的 restic member（repository 的主機是 alias）無法確定它用哪一台 seaweedfs-s3：它的 `restic_s3_target_host` 不是任何一台 seaweedfs-s3 host 的名稱（inventory 名稱、`ansible_host`、`ipa_client_fqdn`、`<名稱>.<freeipa_domain>`），或同時是兩台的名稱；或 inventory 沒有 seaweedfs-s3 host。把 `restic_s3_target_host` 改成 inventory 認得的那台的名稱，或在 inventory 補上 `ansible_host` |
+| `FATAL(seaweedfs_s3_member_ambiguous)`（seaweedfs-s3 apply，per-repository 模式） | 一個 member 解析到**另一台** gateway，但它的 `restic_s3_target_host` 同時也是這台此刻的位址：無法確定它要的是哪一台，兩邊都不替它寫授權 |
+
+**seaweedfs-s3 的兩種模式**（見 `docs/verification/seaweedfs-s3.md` §5）：所有使用這台 S3 的 member 只有一組 key 且都在 bucket
+根目錄時，維持單一 `pilot` identity（`s3.json` 與 v1.6 逐 byte 相同）；有 member 設了 prefix 或用了不同的 key 時，改成每把 key 一個
+identity（`restic-<key 的 sha256 前 8 碼>`，只有 `Read`／`Write`／`List`，限定在該 key 的 member 的 bucket 或 `bucket/prefix/*`）。
+**同一把 key 用在不同的 repository 時是它們的聯集**，apply 輸出 `WARN(restic_shared_key_across_repositories)`：
+那些主機彼此讀得到、也刪得到對方的備份；要隔離就給每台（或每個 repository）自己的 key。
+
+**per-repository 模式只支援「restic member 是這台 S3 唯一的使用者」**（G5）。legacy 的單一 `pilot` identity 同時是 Prometheus 與
+thanos-query 的 identity（`thanos_aws_*` 必須等於 `restic_aws_*`）；per-repository 模式沒有它，也還沒有替 Prometheus／Thanos 推導 identity，
+所以同一台 S3 上有它們時，`seaweedfs-s3-apply.yml` 會在寫入任何檔案之前拒絕（沒有 prefix、但有多把 key 的 inventory 也一樣：
+原本是 legacy，現在會變成 per-repository）。可行做法：拿掉所有 `restic_s3_prefix`、所有 restic member 共用一把 key，**並且給這台 S3 主機自己的 `restic_aws_access_key_id`／
+`restic_aws_secret_access_key`**（回到 legacy，行為與 v1.6 完全相同；只有 S3 主機自己有 key 時才成立，見下面的「撤銷」——pilot 已經寫過
+per-repository 的 `s3.json` 時，只拿掉 prefix 會因為黏著規則而留在 per-repository）；或刪掉那台的 `s3.json` 並取消設定
+`seaweedfs_s3_config_path`（匿名存取，是刻意的選擇）；或把 Prometheus／thanos-query 的 `thanos_s3_endpoint` 改成指到另一台 S3 的**非 alias** endpoint（走 alias 的 consumer 一律被視為這台的使用者，所以多台 S3 的 inventory 在 per-repository 模式下不能讓它們經 alias 用另一台）。minimal PoC（nexus 同機有 Prometheus 與
+thanos-query）在為其他使用者推導 identity 完成之前不能設 `restic_s3_prefix`（見 `docs/runbooks/minimal-poc-configuration.md`）。
+**member 用哪一台 S3（`store_host`）的規則**（`tasks/restic-repositories.yml` 是唯一的解析器；restic-backup、restic-maintenance、seaweedfs-s3 都讀它的結果）：
+
+- repository 的 URL 主機部分**等於** `restic_repo_alias`（預設 `s3-backup-server`）才是自建；`s3:https://s3-backup-server.corp.example/ext` 這類只是「含有」alias 字串的外部 URL 是外部 S3，不受 prefix／identity／G2 影響，也不會觸發 `restic_repository_unparsable`。
+- **repository 的身分**＝ `(scheme, 正規化後的 authority, ":port" 與路徑原樣)`：只有 authority 被正規化（host 轉小寫、alias 換成 S3 gateway 的位址、IPv6 位址加方括號、port 照寫），**bucket 與 prefix 一個字都不改**。所以：prefix 或 bucket 剛好寫成 alias 字串（`s3-backup-server`）或 gateway 的位址，是資料，不會被當成 alias 改寫，兩個這樣的 repository 不會被併成一個（它們各自 `restic init`、各自有 maintainer、G1 不要求它們同密碼）；只差大小寫的 prefix（`Data` 與 `data`）是兩個 repository（S3 key 分大小寫），只差大小寫的 access key id 是兩個 identity。副作用：host 以大小寫不同的方式寫的兩個**外部** repository（`S3.Example.COM` 與 `s3.example.com`）現在是同一個 repository，G1（同一個 repository 要同一個 `restic_password`）與 maintainer 的「一個 repository 一台」閘門會把它們當成同一個。寫成大寫的 alias（`S3-Backup-Server`）不是 alias，仍是 `FATAL(restic_repository_unparsable)`。
+- 自建 member 沒有 `restic_s3_target_host` 時用 inventory 的**第一台** seaweedfs-s3 host（與 restic-backup 的目的地自動偵測相同）；有的話，用「名稱之一等於它」的那台（大小寫不分）。同一台 S3 寫成 IP、短名、FQDN、`ipa_client_fqdn` 都認得，也算同一個 repository／store（G2 與分組都用正規化後的值）。
+- `restic_s3_target_host` 指到另一台 seaweedfs-s3 的 member，它的 key／scope／bucket **不會**寫進這台的 `s3.json`，也不會讓這台改成 per-repository 模式；只有 `store_host` 等於這台的 member 才會在這台得到 identity。
+- 說不出是哪一台時（target 不是任何一台的名稱、或是兩台的名稱）：per-repository 模式 `FATAL(seaweedfs_s3_member_unresolved)`；legacy 模式不評估，`s3.json` 與 gateway 行為與 v1.6 逐 byte 相同。
+- 多台 gateway 的 inventory 仍有未涵蓋的部分：restic-backup 的 Step 2b 把 bucket 建在 `groups['seaweedfs-s3'][0]`，不看 `store_host`（另一台 gateway 的 bucket 要自己建，或把那台排在第一）；audit-log-forwarding、wazuh-manager、dns 對自己的 S3／服務位址的同型解析不在這個修正的範圍。
+
+**撤銷**：把一台主機從 `restic-backup` 移除、或換掉它的 key，下一次 seaweedfs-s3 apply 的 `s3.json` 就不再有舊 identity，
+S3 gateway 會重啟（SeaweedFS 只在啟動時讀 `s3.json`），舊 key 隨即失效。已經 decommission 的主機要記得重跑 seaweedfs-s3 apply。
+從 legacy 搬到 prefix 的部署，下一次 apply 也會把單一 `pilot` Admin identity 一併撤掉。
+
+**最後一個 member（或最後一個 prefix）離開之後**：pilot 寫的 per-repository `s3.json` 最後一個 identity 是**標記**
+（`seaweedfs_s3_managed_marker`，預設 `pilot-per-repository`，沒有 credential、沒有 action）。這台 S3 主機自己沒有
+`restic_aws_*` 時，只要檔案含這個標記，模式就維持 per-repository（黏著）：沒有 member 時檔案只剩標記，所有 credential 被撤銷，
+驗證仍然開著（SeaweedFS 的 `identities` 為空會關掉驗證，所以不能渲染空清單）；只剩一把共用 key、全在 bucket 根目錄時，檔案是那把 key
+的一個根目錄範圍 identity，被移走的 key 不在檔案裡。apply 會輸出 `WARN(seaweedfs_s3_per_repository_kept)`（不含 key），`--check` 會預測
+這個變更。**只拿掉 prefix 不會回到單一 `pilot` identity**；要交還給 legacy，給這台 S3 主機自己的 `restic_aws_access_key_id`／
+`restic_aws_secret_access_key`，下一次 apply 就渲染 legacy 的檔案（標記消失）；或刪掉檔案並取消設定 `seaweedfs_s3_config_path`（匿名）。
+黏著規則不會接管手寫的 `s3.json`（沒有標記）：沒有 member 需要 per-repository identity、這台也沒有自己的 `restic_aws_*` 時原樣不動；member 帶 prefix 或用不同 key 時，那個路徑本來就由 per-repository 渲染寫入（PR 2 既有設計）。已知未涵蓋：舊模式下 S3 主機自己的 key 被拿掉、檔案已掛進容器但磁碟上的檔案不見、
+把標記手動複製進一個檔案（等於把它交給 pilot 管）。
+
+**搬遷既有 repository**：加上 `restic_s3_prefix` 會指向一個全新的 repository，不會搬動 bucket 根目錄裡原有的資料；
+要保留舊快照，請先用 `restic copy` 把它們複製進新 repository，或讓該主機繼續用 bucket 根目錄的 repository。
+
+**未涵蓋（#473 PR 2 的已知缺口）**：(1) `-e restic_s3_target_host=…` 這種 extra var 會蓋掉每台主機自己的 target，所有 member 因而落在同一台 gateway（Ansible 變數優先序，既有行為）；(2) restic-backup 的 Step 2b、prometheus、thanos-query 用子字串判斷 bucket 是否已存在，bucket 名稱互為子字串時會誤判，Step 2b 的 bucket 一律建在第一台 seaweedfs-s3；(3) 以 `join(':')` 組合的比對（key／secret）在值含 `:` 時有歧義，只用於比較、不寫入檔案；(4) `contracts/restic-backup.yaml` 以 `notContains s3-backup-server` 當第三種「自建」的定義，沒有改成讀解析器；(5) 其他 playbook 的 `unique`／`groupby` 預設不分大小寫（約 40 處，多數是 `unique|length` 的唯一性 gate），只登記在 ratchet allowlist，沒有改行為。
 
 **範圍之外**：systemd `EnvironmentFile=` 的同類問題（agent-controller、detection-engine）追蹤在 #390，
 S3 秘密寫進手寫 JSON／YAML（SeaweedFS `s3.json`、Thanos／Prometheus `objstore.yml`）追蹤在 #391。#399 的另一半
@@ -730,3 +807,4 @@ go run ./cmd/pilot vm-target list   # 確認為空
 | 2026-07-17 | v1.2 | 文件整併：`restic-backup-dr-drill-test-plan.md` 併入 §6（該檔已歸檔），§6 從「證據記錄」升級為「證據記錄+可重跑步驟清單」二合一。§6.3 起（FreeIPA 部署、restic apply、故障注入、還原、三份 spec 重驗）於本次整併時重新實跑，全部 PASS；發現並記錄 2 個新事項：(1) C16 verify 緊接 apply 之後有短暫 race，重跑即過；(2) `ipa_setup_dns`/`ipa_setup_ntp` 實際預設 `true`，跟 `freeipa-server.md` 文件記載的 `false` 不一致——已在同一次整併作業修好 `freeipa-server.md`（v1.3）。新增建立可辨識標記檔、確認其被最新快照收錄的步驟，加強 DR 證據力；新增 §6.9 統一 DR 專屬 gotcha 表 | sre |
 | 2026-11-19 | v1.3 | §5 新增「升級注意（#360）」：Step 4 的 env 檔改用 `quote` 輸出後，含偶數個 `'` 的既有 `restic_password` 會讓 Step 10a 以 fail closed 結束、備份停擺；升級前須先用舊的有效密碼對既有 repository `restic key add` 加入設定的密碼 | pilot |
 | 2026-12-01 | v1.6 | **目前有效的 vm-target 實跑結果見 `docs/evidence/restic-maintenance/LATEST.md`**（kjelly/pilot#473、#360、#399）：新增 §5.1。client 備份腳本不再執行 `forget --prune`，改由新 component `restic-maintenance` 對每個 member 逐主機套用保留；備份 timer 預設不安裝（`restic_backup_timer_enabled`）；env 檔改用 `quote` filter；rescue 只還原這次 run 改過的東西。以真實 restic 與真實 ansible（假 `systemctl`）的本機行為測試證明：maintainer 不會修剪其他主機的快照（突變驗證：拿掉 `--host` 會得到 host-a=3、host-b=3，即 #473 的原始症狀）、20 種含引號／`$()`／反引號的秘密原樣讀回且不執行指令、失敗在變更前發生時健康主機的 timer 與憑證不動 | pilot（草稿）|
+| 2026-12-03 | v1.7 | 新增 §5.2：每台主機可以有自己的 repository（`restic_s3_prefix`，預設不變）、每個 repository 一台 maintainer、apply 前的 gate G1–G4、seaweedfs-s3 依 member 衍生每把 key 一個限定範圍的 identity、撤銷與搬遷注意事項（kjelly/pilot#473 PR 2） | pilot |

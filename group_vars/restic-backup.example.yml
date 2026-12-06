@@ -26,6 +26,25 @@ restic_s3_target_host: ""
 # 走外部 S3 時,取消註解並覆寫(此時上面的 restic_s3_target_host 留空即可):
 # restic_repository: "s3:https://s3.amazonaws.com/my-real-bucket"
 
+# 每台主機各用自己的 repository(選填;預設仍是全部主機共用同一個 bucket 根目錄):
+# 在 host_vars/<主機短名>.yml 設 restic_s3_prefix,repository 就變成
+# s3:http://s3-backup-server:<port>/<bucket>/<prefix>。每個 prefix 是一個獨立的 restic
+# repository(各自 `restic init`),seaweedfs-s3 會為每把不同的 access key 產生只能讀寫
+# 自己 prefix 的 identity,別台主機的 key 打不進來。規則(任何一項不符,apply 在任何變更前
+# 就 fail):
+#   - 同一個 repository 的主機要用同一組 restic_password;
+#   - 同一把 access key id 只能對應一個 secret;
+#   - 同一個 bucket 裡不能同時有 bucket 根目錄的 repository 與 prefix 的 repository,
+#     prefix 之間也不能互相包含(a 與 a/b);
+#   - prefix 只能是 A-Z a-z 0-9 . _ - 與 / 分隔的片段,不能是 . 或 ..;
+#   - 自訂 restic_repository 時不能再設 restic_s3_prefix(兩者擇一)。
+# 共用同一個 prefix(或都不設)的主機仍是「共用 repository」,可以沿用同一把 key。
+# host_vars/ipa-1.yml:
+#   restic_s3_prefix: "ipa-1"
+#   restic_aws_access_key_id: "{{ vault_ipa1_restic_key }}"
+#   restic_aws_secret_access_key: "{{ vault_ipa1_restic_secret }}"
+#   restic_password: "{{ vault_ipa1_restic_password }}"
+
 # S3 credentials 與 repository 加密密碼 —— 全部必填、沒有預設值,一律用
 # ansible-vault 加密檔帶入,不要明文寫在這裡或用 -e 帶(Vault 檔必須放在 group_vars/、host_vars/ 以外)。
 # restic_aws_access_key_id: "{{ vault_restic_aws_access_key_id }}"
