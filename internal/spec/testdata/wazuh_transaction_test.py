@@ -510,6 +510,83 @@ class NativeComposeControlTests(unittest.TestCase):
             self.assertFalse(central.root.exists())
 
 
+class IndexerHeapUpgradeTests(unittest.TestCase):
+    """Issue #505: an Indexer heap rendered by wazuh-manager-apply.yml survives the supported patch upgrades.
+
+    Real Compose parser and config hashing (no daemon); the coordinator is not modified. The compose text is the
+    sanitized upstream v4.14.1 single-node file (the three supported releases are identical apart from the image
+    tags); the heap line is rewritten the way the apply playbook's Step 7b does, and the image selectors the way the
+    coordinator's upgrade path does (the re.subn loop over w.SERVICES in Central's central upgrade).
+    """
+    FIXTURE = REPO / 'internal/spec/testdata/wazuh-indexer-heap/upstream-single-node-4.14.1.docker-compose.yml'
+    LINE = '      - "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g"'
+
+    def upstream(self):
+        return self.FIXTURE.read_text()
+
+    def rendered(self, options):
+        text = self.upstream()
+        self.assertEqual(text.count(self.LINE), 1)
+        return text.replace(self.LINE, '      - "OPENSEARCH_JAVA_OPTS=' + options + '"')
+
+    def retarget(self, text, version, target):
+        for service in w.SERVICES:
+            repository = 'wazuh/' + service.replace('.', '-')
+            text, count = re.subn(re.escape(repository) + ':' + re.escape(version) + r'(?=[\s\"\']|$)',
+                                  repository + ':' + target, text)
+            self.assertEqual(count, 1, service)
+        return text
+
+    def running_state(self, central, directory, running_text):
+        return {'directory': directory, 'version': '4.14.1',
+                'images': {s: {'config_hash': central.service_hash(directory, running_text, s)} for s in w.SERVICES}}
+
+    def indexer_options(self, central, directory, text):
+        return central.compose_graph(directory, text)['services']['wazuh.indexer']['environment']['OPENSEARCH_JAVA_OPTS']
+
+    def test_the_rendered_heap_is_in_the_target_graph_of_both_supported_upgrades(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central = w.Central(root=Path(temporary) / 'private')
+            for options in ('-Xms4g -Xmx4g', '-Xms3000m -Xmx3000m'):
+                for target in ('4.14.9', '4.14.11'):
+                    old = self.rendered(options)
+                    new = self.retarget(old, '4.14.1', target)
+                    state = self.running_state(central, temporary, old)
+                    central.validate_compose_transition(state, old, new, target)
+                    self.assertEqual(self.indexer_options(central, temporary, new), options, (options, target))
+                    # The indexer is recreated with the rendered heap, not with the upstream 1g one.
+                    pristine = self.retarget(self.upstream(), '4.14.1', target)
+                    self.assertNotEqual(state['target_config_hashes']['wazuh.indexer'],
+                                        central.service_hash(temporary, pristine, 'wazuh.indexer'), (options, target))
+                    self.assertEqual(state['target_config_hashes']['wazuh.indexer'],
+                                     central.service_hash(temporary, new, 'wazuh.indexer'))
+
+    def test_a_pending_heap_edit_is_refused_before_any_mutation(self):
+        # Trigger: the file says 4g but the running container was created from the 1g file (the heap was rendered
+        # and the indexer not yet recreated); the upgrade must not start from that state.
+        with tempfile.TemporaryDirectory() as temporary:
+            central = w.Central(root=Path(temporary) / 'private')
+            running = self.upstream()
+            pending = self.rendered('-Xms4g -Xmx4g')
+            for target in ('4.14.9', '4.14.11'):
+                state = self.running_state(central, temporary, running)
+                with self.assertRaisesRegex(w.Refused, 'rendered Compose control differs from the running container'):
+                    central.validate_compose_transition(state, pending, self.retarget(pending, '4.14.1', target), target)
+            self.assertFalse(central.root.exists())
+
+    def test_an_upgrade_that_would_drop_the_rendered_heap_is_refused(self):
+        # Trigger: a target compose rebuilt from the pristine upstream file (the heap line back at 1g) is a change
+        # outside the image fields; the coordinator's own guard refuses it, which is why it need not be modified.
+        with tempfile.TemporaryDirectory() as temporary:
+            central = w.Central(root=Path(temporary) / 'private')
+            old = self.rendered('-Xms4g -Xmx4g')
+            for target in ('4.14.9', '4.14.11'):
+                state = self.running_state(central, temporary, old)
+                dropped = self.retarget(self.upstream(), '4.14.1', target)
+                with self.assertRaisesRegex(w.Refused, 'outside image fields'):
+                    central.validate_compose_transition(state, old, dropped, target)
+
+
 class DiscoveryFilesystemTests(unittest.TestCase):
     """Production discover call chain with real filesystem ownership aliases.
 

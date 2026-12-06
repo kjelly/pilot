@@ -1,0 +1,37 @@
+# Disposable Issue #505 topology: a Wazuh manager and the central receiver it forwards
+# to, used to prove the Indexer JVM heap input (wazuh_indexer_heap_mb) on a real
+# single-node stack with the same integrated wrapper as the alert-delivery test
+# (playbooks/test/wazuh-alert-delivery.yml). The node names below must be unique on the
+# machine that builds the VMs: a name that an existing VM already uses collides with it, so
+# check `pilot vm-target list` first and rename the nodes here if one is taken.
+#
+# - hp505-manager carries docker and the manager. Guest-visible RAM is 12288 MiB, above
+#   the central contract's 8192 MiB, so a 4096 MiB heap (the production mitigation) stays
+#   under the 50% headroom line and leaves room for the CVE feed and the page cache.
+# - hp505-receiver is the real log-server receiver (and its own audit/auth sender): the
+#   manager's C10/C11 rows need a destination alias and a forwarding reader to pass.
+#
+# This descriptor uses direct upstream services:none, not inherited cache consumers;
+# native evidence must bind the actual inventory/proxy state.
+services: none
+nodes:
+  - name: hp505-manager
+    base_image: ubuntu-24.04
+    memory: 12288
+    vcpus: 4
+    disk: 100
+    ssh_user: root
+    boot_timeout: 8m
+    ssh_timeout: 5m
+    groups: [docker, wazuh-manager]
+    wire: ["hp505-receiver=siem-log-server"]
+  - name: hp505-receiver
+    base_image: ubuntu-24.04
+    memory: 2304
+    vcpus: 2
+    disk: 24
+    ssh_user: root
+    boot_timeout: 8m
+    ssh_timeout: 5m
+    groups: [log-server, audit-log-forwarding]
+    wire: [hp505-manager]
