@@ -93,6 +93,17 @@ func TestRegression_IdentitySudoRefreshPlannerReadsRealResultShapes(t *testing.T
 	restartFailed := map[string]any{"failed": true, "msg": "non-zero return code", "rc": 1,
 		"stdout": `{"ok": false, "reason": "restart-failed", "retry": "none", "message": "systemctl restart sssd failed (rc=5); SSSD is active"}`,
 		"stderr": "systemctl restart sssd failed (rc=5); SSSD is active"}
+	// The client's process ended before the helper printed anything, after the
+	// become plugin had its success marker (a fake sudo that grants the shell and
+	// then refuses like sudo for an unknown user, exit 1), recorded from
+	// ansible-core 2.19.2: no stdout/stderr, the output is module_stdout or
+	// module_stderr next to a return code.
+	notInSudoersStderr := map[string]any{"failed": true, "changed": false, "rc": 1,
+		"msg":           "Module result deserialization failed: No start of json char found",
+		"module_stderr": "sudo: sorry, you are not in the sudoers file\n", "module_stdout": ""}
+	notInSudoersStdout := map[string]any{"failed": true, "changed": false, "rc": 1,
+		"msg":           "Module result deserialization failed: No start of json char found",
+		"module_stdout": "sudo: sorry, you are not in the sudoers file\n", "module_stderr": ""}
 	// A helper reason the planner does not know must not read as a retryable one.
 	unknownReason := map[string]any{"failed": true, "rc": 1, "stdout": `{"ok": false, "reason": "something-new", "retry": "retrigger"}`, "stderr": "x"}
 
@@ -113,6 +124,10 @@ func TestRegression_IdentitySudoRefreshPlannerReadsRealResultShapes(t *testing.T
 		{"the refresh did not show in time: confirm it with the attempt's own evidence", refreshTimeout, "refresh-timeout", "confirm",
 			map[string]any{"host": "c1", "mode": "confirm", "before": float64(5), "restarted": float64(100)}, "did not complete"},
 		{"restart failed: stop", restartFailed, "restart-failed", "none", nil, "systemctl restart sssd failed (rc=5)"},
+		{"process ended without JSON, output in module_stderr: stop, with sudo's own words", notInSudoersStderr, "helper-no-output", "none", nil,
+			"Module result deserialization failed: No start of json char found; sudo: sorry, you are not in the sudoers file"},
+		{"process ended without JSON, output in module_stdout: stop, with sudo's own words", notInSudoersStdout, "helper-no-output", "none", nil,
+			"Module result deserialization failed: No start of json char found; sudo: sorry, you are not in the sudoers file"},
 		{"a reason the planner does not know: stop", unknownReason, "helper-no-output", "none", nil, "x"},
 		{"skipped: stop (never counted as done)", map[string]any{"skipped": true}, "skipped", "none", nil, "skipped"},
 		{"no result for an attempt that was given: stop", nil, "no-result", "none", nil, "registered no result"},
@@ -221,6 +236,70 @@ func TestRegression_IdentitySudoRefreshPlannerAcrossRounds(t *testing.T) {
 	_, stderr, rc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 1})
 	if rc != 1 || !strings.Contains(stderr, "clients") {
 		t.Fatalf("a plan without clients must fail: rc=%d stderr=%q", rc, stderr)
+	}
+}
+
+// A confirmation only reads the marker, so when it could not run (the client was
+// unreachable, the task timed out) it is confirmed again with the same evidence
+// instead of turning into a second restart; what it found out when it did run is
+// decided as before. Every case is bounded by the number of attempts.
+func TestRegression_IdentitySudoRefreshConfirmRoundKeepsConfirming(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	confirmTodo := map[string]any{"host": "c1", "mode": "confirm", "before": float64(5), "restarted": float64(100)}
+	unreachable := map[string]any{"msg": "Task failed: Timed out waiting for become success.", "unreachable": true}
+	taskTimeout := map[string]any{"failed": true, "msg": "Task failed: Timed out after 1 second(s).", "timedout": map[string]any{"period": 1}}
+	notConfirmed := map[string]any{"failed": true, "rc": 1, "stderr": "not confirmed",
+		"stdout": `{"before": 5, "restarted": 100, "ok": false, "reason": "refresh-not-confirmed", "retry": "retrigger", "message": "not confirmed"}`}
+	refused := map[string]any{"failed": true, "msg": "Task failed: Premature end of stream waiting for become success.\n>>> Standard Error\nsudo: a password is required"}
+	cases := []struct {
+		name   string
+		given  map[string]any // the entry the client was given this round
+		result map[string]any
+		round  int
+		reason string
+		retry  string
+		next   map[string]any // nil = nothing planned
+	}{
+		{"confirmation unreachable: confirm again, same evidence", confirmTodo, unreachable, 2, "unreachable", "confirm", confirmTodo},
+		{"confirmation timed out as a task: confirm again, same evidence", confirmTodo, taskTimeout, 2, "task-timeout", "confirm", confirmTodo},
+		{"confirmation ran and found no evidence: only now trigger again", confirmTodo, notConfirmed, 2, "refresh-not-confirmed", "retrigger", refreshTodo("c1")},
+		{"confirmation refused: stop", confirmTodo, refused, 2, "task-failed", "none", nil},
+		{"the first attempt unreachable stays a full attempt", refreshTodo("c1"), unreachable, 1, "unreachable", "retrigger", refreshTodo("c1")},
+		{"the last allowed attempt plans nothing, whatever kind", confirmTodo, unreachable, 3, "unreachable", "confirm", nil},
+		// A confirmation entry without its evidence cannot be repeated.
+		{"confirmation without a restart time: full attempt instead", map[string]any{"host": "c1", "mode": "confirm"}, unreachable, 2, "unreachable", "retrigger", refreshTodo("c1")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			row := map[string]any{"item": tc.given}
+			for k, v := range tc.result {
+				row[k] = v
+			}
+			out, stderr, rc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": tc.round, "max_rounds": 3, "clients": []string{"c1"},
+				"state": map[string]any{"todo": []any{tc.given}, "attempts": map[string]any{"c1": tc.round - 1}}, "results": []any{row}})
+			if rc != 0 {
+				t.Fatalf("plan rc=%d stderr=%q", rc, stderr)
+			}
+			last, _ := out["last"].(map[string]any)["c1"].(map[string]any)
+			if last["reason"] != tc.reason || last["retry"] != tc.retry {
+				t.Fatalf("last = %v; want reason %q retry %q", last, tc.reason, tc.retry)
+			}
+			todo, _ := out["todo"].([]any)
+			switch {
+			case tc.next == nil && len(todo) != 0:
+				t.Fatalf("nothing may be planned, got %v", todo)
+			case tc.next != nil && (len(todo) != 1 || fmt.Sprint(todo[0]) != fmt.Sprint(tc.next)):
+				t.Fatalf("next = %v; want [%v]", todo, tc.next)
+			}
+		})
+	}
+	// And a confirmation that ran and found the refresh is simply done.
+	out, _, _ := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 2, "max_rounds": 3, "clients": []string{"c1"},
+		"state": planState(confirmTodo), "results": []any{map[string]any{"item": confirmTodo, "rc": 0, "stdout": `{"converged": true, "confirmed": true}`}}})
+	if fmt.Sprint(out["done"]) != "[c1]" || fmt.Sprint(out["todo"]) != "[]" {
+		t.Fatalf("a confirmed refresh is finished: %v", out)
 	}
 }
 
@@ -342,15 +421,22 @@ func TestRegression_IdentitySudoRefreshConfirmReadsOnly(t *testing.T) {
 	}
 	program := readSudoRefreshProgram(t)
 	for _, tc := range []struct {
-		name   string
-		marker string // the marker the cache holds now ("" = the fake's default, 1)
-		before string
-		want   bool
+		name      string
+		marker    string // the marker the cache holds now ("" = the fake's default, 1)
+		before    string
+		restarted string // "" = 100
+		want      bool
 	}{
-		{"the refresh landed after the earlier attempt gave up", "4000000000", "1", true},
-		{"the marker is still the one from before the restart", "1", "1", false},
-		{"a marker not later than the restart is not the start-up refresh", "50", "1", false},
-		{"no refresh ever completed before and none has now", "", "null", false},
+		{"the refresh landed after the earlier attempt gave up", "4000000000", "1", "", true},
+		{"the marker is still the one from before the restart", "1", "1", "", false},
+		{"a marker not later than the restart is not the start-up refresh", "50", "1", "", false},
+		{"no refresh ever completed before and none has now", "", "null", "", false},
+		// The marker before the restart (T) is later than the restart (T-5: the clock
+		// was stepped back). A marker that is still T is not the start-up refresh
+		// however late it looks, only the `before` guard says so; the same attempt
+		// accepts T+1.
+		{"clock stepped back: the marker is still the one from before, later than the restart", "1000", "1000", "995", false},
+		{"clock stepped back: the same attempt once the marker has moved on", "1001", "1000", "995", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -362,7 +448,11 @@ func TestRegression_IdentitySudoRefreshConfirmReadsOnly(t *testing.T) {
 			if tc.before == "null" {
 				write("ldb-mode-h", "ldbsearch-no-container")
 			}
-			input := fmt.Sprintf(`{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2, "before": %s, "restarted": 100}`, tc.before)
+			restarted := tc.restarted
+			if restarted == "" {
+				restarted = "100"
+			}
+			input := fmt.Sprintf(`{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2, "before": %s, "restarted": %s}`, tc.before, restarted)
 			stdout, stderr, rc := runSudoRefreshHelper(t, program, "h", input)
 			if tc.want != (rc == 0 && strings.Contains(stdout, `"confirmed": true`)) {
 				t.Fatalf("rc=%d stdout=%q stderr=%q; want accepted=%v", rc, stdout, stderr, tc.want)
@@ -461,6 +551,40 @@ func (e *sudoRefreshRetryEnv) calls() (become map[string]int, restarts map[strin
 		writes = len(strings.Fields(string(raw)))
 	}
 	return becomeCallsOf(e.t, e.dir), restarts, expiries, writes
+}
+
+// executedTasks counts how many times a task of that name ran on a host (was
+// not skipped), from the JSON callback: a task an include runs once per round
+// appears once per round.
+func executedTasks(t *testing.T, raw, name string) int {
+	t.Helper()
+	var cb struct {
+		Plays []struct {
+			Tasks []struct {
+				Task  struct{ Name string } `json:"task"`
+				Hosts map[string]struct {
+					Skipped bool `json:"skipped"`
+				} `json:"hosts"`
+			} `json:"tasks"`
+		} `json:"plays"`
+	}
+	if err := json.Unmarshal([]byte(raw), &cb); err != nil {
+		t.Fatalf("parse JSON callback output: %v", err)
+	}
+	ran := 0
+	for _, play := range cb.Plays {
+		for _, task := range play.Tasks {
+			if task.Task.Name != name {
+				continue
+			}
+			for _, host := range task.Hosts {
+				if !host.Skipped {
+					ran++
+				}
+			}
+		}
+	}
+	return ran
 }
 
 // The scenarios of the Issue. Each failure that must be retried is injected
@@ -599,6 +723,201 @@ func TestRegression_IdentitySudoRefreshRetriesWithinTheApply(t *testing.T) {
 			}
 			if !e.pending() {
 				t.Fatal("the obligation must stay owed")
+			}
+		})
+	}
+
+	// The marker before the restart is in the future (the clock was stepped back,
+	// or a refresh that predates the restart is stamped later than it): a read that
+	// still finds that very value is not the start-up refresh, however late it
+	// looks. Only the guard on the marker from before the restart says so, since the
+	// value is later than the restart; without it the confirmation is accepted and
+	// the apply succeeds on a client that never refreshed.
+	t.Run("AC2: the marker from before the restart is later than the restart and is still there: not a refresh", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("marker-client-b", "4000000000")
+		e.write("no-refresh-client-b", "")
+		result := e.run(nil)
+		become, restarts, expiries, _ := e.calls()
+		message := gate(result)
+		// Round 1 restarts, round 2 only reads and finds the old value, round 3 restarts again.
+		if result.rc == 0 || counts(restarts) != "map[client-a:1 client-b:2]" || counts(expiries) != "map[client-a:1 client-b:2]" || counts(become) != "map[client-a:1 client-b:3]" {
+			t.Fatalf("rc=%d restarts %v expiries %v sudo calls %v\n%s", result.rc, restarts, expiries, become, result.raw)
+		}
+		for _, want := range []string{`[\"client-b\"]`, "PARTIAL", "sudoLastFullRefreshTime before=4000000000"} {
+			if !strings.Contains(message, want) {
+				t.Fatalf("the gate message lacks %q: %s", want, message)
+			}
+		}
+		if !e.pending() {
+			t.Fatal("the obligation must stay owed")
+		}
+	})
+
+	t.Run("AC2: the marker from before the restart is later than the restart, a refresh lands late: confirmed", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("marker-client-b", "4000000000")
+		e.write("late-refresh-client-b", "4.5")
+		result := e.run(nil)
+		become, restarts, _, _ := e.calls()
+		if result.rc != 0 || gate(result) != "" || counts(restarts) != "map[client-a:1 client-b:1]" || counts(become) != "map[client-a:1 client-b:2]" || e.pending() {
+			t.Fatalf("rc=%d restarts %v sudo calls %v pending=%v\n%s", result.rc, restarts, become, e.pending(), result.raw)
+		}
+	})
+
+	// A confirmation reads and touches nothing, so when it could not run the
+	// refresh of the earlier attempt may well have landed: confirm again, do not
+	// restart SSSD a second time. The attempts still bound it.
+	t.Run("AC2: the confirmation is unreachable once, the next one confirms: still one restart", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("late-refresh-client-b", "4.5")
+		e.write("become-client-b", "sleep-call-2")
+		result := e.run(nil)
+		become, restarts, expiries, writes := e.calls()
+		if result.rc != 0 || gate(result) != "" {
+			t.Fatalf("rc=%d failures=%v\n%s", result.rc, result.failures, result.raw)
+		}
+		if counts(become) != "map[client-a:1 client-b:3]" || counts(restarts) != "map[client-a:1 client-b:1]" || counts(expiries) != "map[client-a:1 client-b:1]" || writes != 1 {
+			t.Fatalf("sudo calls %v restarts %v expiries %v writes %d: an unreachable confirmation must be confirmed again, not restarted", become, restarts, expiries, writes)
+		}
+		if e.pending() {
+			t.Fatal("confirmed: the obligation must be acknowledged")
+		}
+	})
+
+	t.Run("AC2: a confirmation that stays unreachable is bounded by the attempts and never restarts SSSD again", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("late-refresh-client-b", "4.5")
+		e.write("become-client-b", "sleep-from-2")
+		result := e.run(nil)
+		become, restarts, _, _ := e.calls()
+		message := gate(result)
+		if result.rc == 0 || counts(become) != "map[client-a:1 client-b:3]" || counts(restarts) != "map[client-a:1 client-b:1]" {
+			t.Fatalf("rc=%d sudo calls %v restarts %v\n%s", result.rc, become, restarts, result.raw)
+		}
+		for _, want := range []string{`[\"client-b\"]`, "PARTIAL", `\"reason\": \"unreachable\"`, `\"retry\": \"confirm\"`, `\"attempts\": 3`, "Timed out waiting for become success"} {
+			if !strings.Contains(message, want) {
+				t.Fatalf("the gate message lacks %q: %s", want, message)
+			}
+		}
+		if !e.pending() {
+			t.Fatal("the obligation must stay owed")
+		}
+	})
+
+	// A process that ends before the helper prints anything leaves Ansible's own
+	// "Module result deserialization failed" and, in module_stdout/module_stderr, the
+	// only words there are about why: they must reach the gate, and it is not retried.
+	for _, mode := range []string{"not-in-sudoers", "not-in-sudoers-stdout"} {
+		t.Run("AC3: the client's process ends without JSON ("+mode+"): not retried, its own words are kept", func(t *testing.T) {
+			e := newSudoRefreshRetryEnv(t)
+			e.write("become-client-b", mode)
+			result := e.run(nil)
+			become, restarts, _, _ := e.calls()
+			message := gate(result)
+			if result.rc == 0 || counts(become) != "map[client-a:1 client-b:1]" || counts(restarts) != "map[client-a:1]" {
+				t.Fatalf("rc=%d sudo calls %v restarts %v\n%s", result.rc, become, restarts, result.raw)
+			}
+			for _, want := range []string{`[\"client-b\"]`, "PARTIAL", "sudo: sorry, you are not in the sudoers file", "Module result deserialization failed",
+				`\"reason\": \"helper-no-output\"`, `\"retry\": \"none\"`, `\"attempts\": 1`} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("the gate message lacks %q: %s", want, message)
+				}
+			}
+			if !e.pending() {
+				t.Fatal("the obligation must stay owed")
+			}
+		})
+	}
+
+	// The pause comes only before a round that has work: not before the first, and
+	// not before one with nothing left to do.
+	t.Run("retry delay: nothing failed, no wait runs at all", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		result := e.run(map[string]any{"ipa_identity_sudo_refresh_retry_delay": 2})
+		if result.rc != 0 || gate(result) != "" {
+			t.Fatalf("rc=%d failures=%v", result.rc, result.failures)
+		}
+		if ran := executedTasks(t, result.raw, sudoRefreshWait); ran != 0 {
+			t.Fatalf("the wait ran %d time(s) although every client finished in the first round", ran)
+		}
+	})
+
+	t.Run("retry delay: one client retried, exactly one wait, before its second round", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("become-client-b", "sleep-once")
+		result := e.run(map[string]any{"ipa_identity_sudo_refresh_retry_delay": 1})
+		if result.rc != 0 || gate(result) != "" {
+			t.Fatalf("rc=%d failures=%v", result.rc, result.failures)
+		}
+		if ran := executedTasks(t, result.raw, sudoRefreshWait); ran != 1 {
+			t.Fatalf("the wait ran %d time(s); want one, before round 2 (none before round 1, none before the empty round 3)", ran)
+		}
+	})
+}
+
+// ipa_identity_sudo_refresh_attempts and ipa_identity_sudo_refresh_retry_delay
+// are operator inputs read by the production resolving task, which clamps them
+// (rounds 1..10, pause 0..60 s) and reads a value it cannot turn into a number
+// as 0, so as the lower bound. The runbook states these ranges, so they are
+// checked on the production task, with real Ansible.
+func TestRegression_IdentitySudoRefreshOptionsAreClamped(t *testing.T) {
+	read := func(t *testing.T, extra map[string]any) [2]int {
+		t.Helper()
+		dir := t.TempDir()
+		tasks := sudoRefreshProductionTasks(t, dir, sudoRefreshResolve)
+		tasks = append(tasks, map[string]any{"name": "report the resolved options", "tags": []string{"always"},
+			"ansible.builtin.debug": map[string]any{"msg": "{{ [ipa_sudo_refresh_attempts | int, ipa_sudo_refresh_retry_delay | int] | to_json }}"}})
+		vars := map[string]any{"ipa_identity_refresh_sssd_cache": true, "stage": "sandbox"}
+		result := runGatewayTasksWithFiles(t, dir, tasks, vars, extra, nil)
+		if result.rc != 0 {
+			t.Fatalf("rc=%d\n%s", result.rc, result.raw)
+		}
+		var cb struct {
+			Plays []struct {
+				Tasks []struct {
+					Task  struct{ Name string } `json:"task"`
+					Hosts map[string]struct {
+						Msg string `json:"msg"`
+					} `json:"hosts"`
+				} `json:"tasks"`
+			} `json:"plays"`
+		}
+		if err := json.Unmarshal([]byte(result.raw), &cb); err != nil {
+			t.Fatal(err)
+		}
+		for _, play := range cb.Plays {
+			for _, task := range play.Tasks {
+				if task.Task.Name == "report the resolved options" {
+					var got [2]int
+					if err := json.Unmarshal([]byte(task.Hosts["localhost"].Msg), &got); err != nil {
+						t.Fatalf("the options %q are not [rounds, pause]: %v", task.Hosts["localhost"].Msg, err)
+					}
+					return got
+				}
+			}
+		}
+		t.Fatalf("the report task did not run\n%s", result.raw)
+		return [2]int{}
+	}
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  [2]int
+	}{
+		{"unset: the defaults, 3 rounds and 5 s", nil, [2]int{3, 5}},
+		{"in range", map[string]any{"ipa_identity_sudo_refresh_attempts": 4, "ipa_identity_sudo_refresh_retry_delay": 7}, [2]int{4, 7}},
+		{"the upper bounds are kept", map[string]any{"ipa_identity_sudo_refresh_attempts": 10, "ipa_identity_sudo_refresh_retry_delay": 60}, [2]int{10, 60}},
+		{"0 runs one round with no pause", map[string]any{"ipa_identity_sudo_refresh_attempts": 0, "ipa_identity_sudo_refresh_retry_delay": 0}, [2]int{1, 0}},
+		{"a negative number is read as the lower bound", map[string]any{"ipa_identity_sudo_refresh_attempts": -4, "ipa_identity_sudo_refresh_retry_delay": -4}, [2]int{1, 0}},
+		{"99 is cut to 10 rounds and a 60 s pause", map[string]any{"ipa_identity_sudo_refresh_attempts": 99, "ipa_identity_sudo_refresh_retry_delay": 99}, [2]int{10, 60}},
+		{"a number written as a string is read as that number", map[string]any{"ipa_identity_sudo_refresh_attempts": "7", "ipa_identity_sudo_refresh_retry_delay": "9"}, [2]int{7, 9}},
+		{"a value that is not a number is read as 0, so one round and no pause", map[string]any{"ipa_identity_sudo_refresh_attempts": "abc", "ipa_identity_sudo_refresh_retry_delay": "abc"}, [2]int{1, 0}},
+		{"an empty value is read as 0 as well", map[string]any{"ipa_identity_sudo_refresh_attempts": "", "ipa_identity_sudo_refresh_retry_delay": ""}, [2]int{1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := read(t, tc.extra); got != tc.want {
+				t.Fatalf("[rounds, pause] = %v, want %v", got, tc.want)
 			}
 		})
 	}

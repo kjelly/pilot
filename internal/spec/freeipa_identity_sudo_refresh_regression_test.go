@@ -637,9 +637,15 @@ func sudoRefreshRoundFiles(t *testing.T, dir string, keepBecome bool) map[string
 // timeout. What it does is read from become-<host> in dir: "sleep" never grants
 // the privilege (the plugin gives up: Ansible's own "Timed out waiting for become
 // success", an unreachable result), "sleep-once" does that for the first call
-// only, "deny" and "deny-once" refuse like sudo without a password (a failed
-// result without a return code). Anything else runs the command. Every call is
-// logged to become-calls, one host per line.
+// only, "sleep-call-N" for the Nth call only and "sleep-from-N" from the Nth call
+// on, "deny" and "deny-once" refuse like sudo without a password (a failed
+// result without a return code). "not-in-sudoers" grants the shell (prints the
+// become success marker the plugin waits for) and then answers like sudo for a
+// user it does not know, on stderr, and exits 1: Ansible reports the client's
+// output as module_stderr with a return code ("Module result deserialization
+// failed"), and "not-in-sudoers-stdout" says it on stdout (module_stdout).
+// Anything else runs the command. Every call is logged to become-calls, one host
+// per line.
 func installFakeSudo(t *testing.T, dir string, hosts ...string) func(host string) map[string]any {
 	t.Helper()
 	script := `#!/bin/sh
@@ -647,9 +653,12 @@ d=$(dirname "$0")
 host=$(basename "$0" | sed s/^fake-sudo-//)
 echo "$host" >> "$d/become-calls"
 mode=$(cat "$d/become-$host" 2>/dev/null)
+call=$(grep -c "^$host$" "$d/become-calls")
 case "$mode" in
   sleep) sleep 4; exit 0 ;;
   sleep-once) : > "$d/become-$host"; sleep 4; exit 0 ;;
+  sleep-call-*) [ "$call" = "${mode#sleep-call-}" ] && { sleep 4; exit 0; } ;;
+  sleep-from-*) [ "$call" -ge "${mode#sleep-from-}" ] && { sleep 4; exit 0; } ;;
   deny) echo "sudo: a password is required" >&2; exit 1 ;;
   deny-once) : > "$d/become-$host"; echo "sudo: a password is required" >&2; exit 1 ;;
 esac
@@ -660,6 +669,12 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+for last; do :; done
+marker=$(printf '%s' "$last" | sed -n 's/.*\(BECOME-SUCCESS-[a-z]*\).*/\1/p')
+case "$mode" in
+  not-in-sudoers) echo "$marker"; echo "sudo: sorry, you are not in the sudoers file" >&2; exit 1 ;;
+  not-in-sudoers-stdout) echo "$marker"; echo "sudo: sorry, you are not in the sudoers file"; exit 1 ;;
+esac
 exec "$@"
 `
 	if err := os.WriteFile(filepath.Join(dir, "fake-sudo"), []byte(script), 0o755); err != nil {

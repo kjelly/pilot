@@ -32,6 +32,10 @@ and the planner that reads them cannot drift apart:
                      marker before the restart and the second it finished) been
                      recorded since? Touches nothing, so a refresh that landed
                      after the earlier attempt gave up costs no second restart.
+                     Because it touches nothing, a confirmation that could not
+                     run (the client was unreachable, the task timed out) is
+                     confirmed again with the same evidence instead of being
+                     turned into a second restart (CONFIRM_AGAIN).
   plan               runs on the controller. Reads the results of one round of
                      attempts and says which clients are done, which get another
                      attempt (and which kind) and why the others stopped.
@@ -79,6 +83,12 @@ REASONS = {
     "skipped": "none",
     "no-result": "none",
 }
+# A confirmation only reads, so when it could not run at all the attempt it
+# confirms is exactly as it was: confirm again, with the same evidence, and keep
+# a restart for when a confirmation that did run found no evidence. Both are still
+# bounded by the number of rounds. (Any other failure of a confirmation keeps the
+# table's decision above.)
+CONFIRM_AGAIN = ("unreachable", "task-timeout")
 MESSAGE_LIMIT = 600
 
 
@@ -260,6 +270,27 @@ def clip(text):
     return text if len(text) <= MESSAGE_LIMIT else text[:MESSAGE_LIMIT] + "..."
 
 
+def no_output_message(row, rc):
+    """What a client that ended without the helper's JSON said, for the operator.
+
+    The process can end before the helper prints anything (a privilege
+    escalation that grants the shell and then refuses, a missing interpreter), and
+    then Ansible reports the output as module_stdout/module_stderr and not as
+    stdout/stderr ("Module result deserialization failed" with an rc). That text
+    is the only diagnosis there is, so it goes into the message after Ansible's
+    own: the whole is clipped like every other message.
+    """
+    output = ""
+    for key in ("stderr", "module_stderr", "module_stdout", "stdout"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            output = value.strip()
+            break
+    said = row.get("msg") if isinstance(row.get("msg"), str) else ""
+    parts = [part for part in (said, output) if part]
+    return clip("; ".join(parts) if parts else "rc=%d" % rc)
+
+
 def classify(row):
     """Say what one client's attempt came to: (None, {}) when it finished.
 
@@ -286,7 +317,7 @@ def classify(row):
                 if key in out:
                     evidence[key] = out[key]
             return reason, evidence
-        return "helper-no-output", {"message": clip(row.get("stderr") or row.get("msg") or "rc=%d" % rc)}
+        return "helper-no-output", {"message": no_output_message(row, rc)}
     if row.get("timedout"):
         return "task-timeout", {"message": clip(row.get("msg") or "the task timed out")}
     return "task-failed", {"message": clip(row.get("msg") or "the task failed before the helper ran")}
@@ -325,6 +356,10 @@ def plan(data):
                 last.pop(host, None)
                 continue
             retry = REASONS[reason]
+            if given.get("mode") == "confirm" and reason in CONFIRM_AGAIN:
+                # The confirmation did not run: what it was to confirm is unchanged.
+                retry = "confirm"
+                evidence = dict(evidence, before=given.get("before"), restarted=given.get("restarted"))
             if retry == "confirm" and not is_epoch(evidence.get("restarted")):
                 retry = "retrigger"
             last[host] = {"reason": reason, "retry": retry, "attempts": attempts[host],
