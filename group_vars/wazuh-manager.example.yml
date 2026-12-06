@@ -66,6 +66,9 @@ siem_forward_host: ""
 # indexer container (the data volume is kept).
 #   - a plain decimal whole number from 1024 to 31744 (no 4g, 4096m, decimals or
 #     leading zeros); above 31744 the JVM loses compressed object pointers;
+#   - a multiple of 16: the JVM rounds its heap up to a multiple of its region size,
+#     so any other value runs with a different heap than the one rendered (5001
+#     ran as 5004 MiB) and the apply refuses it; use 4992 or 5008, not 5001;
 #   - at most 75% of the host's MemTotal, otherwise the apply is refused; more than
 #     50% is applied with a warning. The filesystem cache, the manager, the dashboard
 #     and the OS share the rest: see docs/runbooks/wazuh-manager.md section 5;

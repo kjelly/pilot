@@ -377,19 +377,26 @@ dashboard、Docker 與同機的其他 role 也要 RAM。heap 吃掉主機的記�
 | heap > `MemTotal` 的 50%（且 ≤ 75%） | 套用，但印出 `WARN(wazuh_indexer_heap_over_half)` |
 | 取不到 `ansible_memtotal_mb` | 拒絕（fail closed）；play 必須蒐集 facts |
 | heap < 1024 或 > 31744 | 拒絕；超過 31744 MiB（31 GiB）JVM 會失去 compressed object pointers |
+| heap 不是 16 的倍數 | 拒絕；JVM 會把 heap 向上對齊到 region 大小，實際生效值與渲染值不同（見 5.3） |
 
 因為 `MemTotal` 比標稱容量略小，標稱 8 GiB 的主機上，剛好是標稱容量一半的 4096 會觸發 50% 警告。專用的 indexer 主機維持在 50% 以下；
 與 manager、dashboard 同機（本 role 的預設拓樸）時要留更多，實際值以 5.8 在目標主機上的量測決定。
 
 ### 5.3 輸入格式
 
-只接受十進位整數 MiB（整數，或只含數字的字串）：`4096` 可以；`4g`、`4096m`、`4096.0`、`04096`、`-4096`、`0`、`true` 都在任何
-docker 指令之前被拒絕。YAML 的 `0x1000`、`010` 在 Ansible 讀到時已是另一個數字，請寫十進位。N 能被 1024 整除時渲染成
+只接受 1024 到 31744 之間、**16 的倍數**的十進位整數 MiB（整數，或只含數字的字串）：`4096`、`5008` 可以；`4g`、`4096m`、`4096.0`、`04096`、`-4096`、`0`、`true`、
+`5001` 都在任何 docker 指令之前被拒絕。YAML 的 `0x1000`、`010` 在 Ansible 讀到時已是另一個數字，請寫十進位。N 能被 1024 整除時渲染成
 `-Xms<N/1024>g -Xmx<N/1024>g`，否則 `-Xms<N>m -Xmx<N>m`；初始與最大值永遠相同（`1024` 渲染成與官方逐字相同的 `1g`）。
+
+為什麼是 16 的倍數：JVM（G1）把 `-Xms`／`-Xmx` 向上對齊到 heap region 大小的倍數，這個範圍內最大 16 MiB。不對齊的值不是被拒絕，而是實際
+跑出較大的 heap，與渲染的值不同；apply 在 indexer 重建之後的生效值檢查（Step 11d）要求 JVM 的 heap 與渲染值逐位元組相等，因此會失敗並
+觸發 rescue 再重建一次。為了不在重建之後才發現，入口直接拒絕。在 wazuh-indexer 4.14.1 實測：請求 `5001` MiB，JVM 回報
+`heap_init_in_bytes` 與 `heap_max_in_bytes` 都是 5247074304，即 5004 MiB；請求 `5008` 則剛好是 5251268608（5008 MiB），`4096` 剛好是 4294967296。
+拒絕訊息會列出往下與往上最近的合法值，例如 `5001` 的訊息是 `The nearest valid values to 5001 are 4992 and 5008.`
 
 ### 5.4 套用時發生什麼
 
-1. **驗證**（`always`，任何 mutation 之前，`--check` 也執行）：格式、範圍、headroom。
+1. **驗證**（`always`，任何 mutation 之前，`--check` 也執行）：格式、範圍、16 的倍數、headroom。
 2. **讀**（`--check` 也執行）：確認作用中的 `docker-compose.yml` 裡 `OPENSEARCH_JAVA_OPTS` 恰好出現一次，且是
    `- "OPENSEARCH_JAVA_OPTS=-Xms<n><g|m> -Xmx<n><g|m>"` 這種清單項目，沒有其他 JVM 選項，而且就是 `docker compose config` 對
    `wazuh.indexer` 解析出的值。不符合（缺少、重複、map 語法、額外選項、寫在 indexer 以外的 service）一律 fail closed，檔案不變，
@@ -442,6 +449,11 @@ failed 與 changed 都算「動過」：改寫失敗也要重建，與 AGENTS.md
 - 同一個值再套一次、完全不設定：`changed=0`，indexer 容器 id 與 Compose 檔的 SHA-256 都不變。
 - 拒絕案例（都在任何 docker 指令之前被拒，容器與 Compose 檔不變）：`"4g"`、`0`、`1023`、`31745`、`"04096"`、`4096.5`、`true`，以及超過
   MemTotal 75% 的 `10000`（這台主機 MemTotal 11961 MiB）。
+- 不是 16 的倍數的值（用入口收緊**之前**的版本觀察，那時任何 1024–31744 的整數都放行）：請求 `5001` 時入口通過、indexer 被重建，
+  Step 11d 失敗，訊息是 `The Indexer JVM does not run with the rendered heap of 5001 MiB: heap_init_in_bytes=5247074304, heap_max_in_bytes=5247074304, compressed oops=true.`
+  （5247074304 位元組是 5004 MiB）；rescue 之後 indexer 回到 `-Xms4g -Xmx4g`、cluster green。另在 target 上手動改 Compose 檔的 heap 行、只重建 indexer，再讀同一組欄位：
+  `5008` 剛好是 5251268608 位元組（5008 MiB），parent breaker 上限 4988705177；`5001` 是 5247074304、breaker 上限 4984720588，`tripped` 都是 0。
+  入口因此改成只接受 16 的倍數（5.3）；這個新規則對 `5001` 的拒絕目前只有本機測試，尚未在 target 重跑。
 - 失敗回復（5.5）：在 Step 11c 讀 JVM 的那一次呼叫注入失敗（只擋 `_nodes/_local/jvm`，其餘照常），apply 結束碼 2；rescue 把 Compose 檔還原
   成改動前的內容（SHA-256 與改動前相同）、重建 indexer，生效 heap 回到 3 GiB，volume 與文件完整，cluster green。
 - 與受控升級的銜接（5.6）：heap 為 3072 時，`pilot hotfix wazuh-manager-upgrade` 的預覽通過、實際升級 4.14.1 → 4.14.11 成功；之後

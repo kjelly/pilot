@@ -60,14 +60,20 @@
 | `siem_relp_key_pem` | Client private-key PEM from vault | RELP 必填 | 無 |
 | `wazuh_docker_version` | 官方 `wazuh-docker` 發行包版本（GitHub tag `v<版本>`，同時決定三個官方 image 的 tag） | 否 | `4.14.1`（本 spec 實測版本；見 §7） |
 | `wazuh_version` | 選填的共同 release（與 wazuh-fim agent 共用）；與明示且不同的 `wazuh_docker_version` 衝突時拒絕。新安裝固定該版本；對既有 stack 變更版本需單次 `wazuh_upgrade=true`（只支援 §2「版本與受控升級驗收契約」的轉換表），否則 typed 拒絕且不改動任何東西 | 否 | 未設定（沿用 `wazuh_docker_version`） |
-| `wazuh_indexer_heap_mb` | Wazuh Indexer（OpenSearch）JVM heap，單位 MiB 的十進位整數，同時是初始（`-Xms`）與最大（`-Xmx`）值，渲染進**作用中**的官方 Compose 檔的 indexer `OPENSEARCH_JAVA_OPTS`；範圍 1024–31744（31 GiB 是 JVM compressed oops 的上限邊界）；不可寫成 `4g`、`4096m`、小數、前導 0、布林或 0。未設定（或空字串、null）時 pilot **完全不管理**這個值：Compose 檔不改、indexer 不重建，沿用官方的 `1g`（既有主機行為不變）。需 `ansible_memtotal_mb` 事實：heap 超過主機 MemTotal 的 75% 時拒絕，超過 50% 時警告（見 §5） | 否 | 未設定（不管理，官方 `-Xms1g -Xmx1g`） |
+| `wazuh_indexer_heap_mb` | Wazuh Indexer（OpenSearch）JVM heap，單位 MiB 的十進位整數，同時是初始（`-Xms`）與最大（`-Xmx`）值，渲染進**作用中**的官方 Compose 檔的 indexer `OPENSEARCH_JAVA_OPTS`；範圍 1024–31744（31 GiB 是 JVM compressed oops 的上限邊界）且必須是 16 的倍數（JVM 會把 `-Xms`/`-Xmx` 向上對齊到 heap region 大小，這個範圍內最大 16 MiB；不對齊的值實際跑出另一個 heap，見下方說明）；不可寫成 `4g`、`4096m`、小數、前導 0、布林或 0。未設定（或空字串、null）時 pilot **完全不管理**這個值：Compose 檔不改、indexer 不重建，沿用官方的 `1g`（既有主機行為不變）。需 `ansible_memtotal_mb` 事實：heap 超過主機 MemTotal 的 75% 時拒絕，超過 50% 時警告（見 §5） | 否 | 未設定（不管理，官方 `-Xms1g -Xmx1g`） |
 
 `wazuh_indexer_heap_mb`（Issue #505）：官方 single-node bundle 的 indexer 寫死 `OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g`，三個服務都沒有 `mem_limit`，
 資料量成長後 1 GiB heap 的 parent circuit breaker（約 973 MiB，即 heap 的 95%）會拒絕 vulnerability index 的 bulk request。設定這個變數後，
 pilot 把它渲染進**作用中**的 Compose 檔（`<project>/docker-compose.yml`；不用 `docker-compose.override.yml`：中央 coordinator 遇到多個 config
 檔會 fail closed，`compose_graph` 也只讀主檔）的 indexer `OPENSEARCH_JAVA_OPTS`：N 能被 1024 整除時是 `-Xms<N/1024>g -Xmx<N/1024>g`
-（1024 渲染成與上游原文逐字相同的 `1g`，4096 是 `4g`），否則是 `-Xms<N>m -Xmx<N>m`；初始與最大值永遠相同。輸入必須是 1024–31744 的十進位整數
-（整數或純數字字串），其餘（`4g`、`4096m`、小數、前導 0、負數、0、布林）在任何變更前、含任何 docker 指令前被拒絕。
+（1024 渲染成與上游原文逐字相同的 `1g`，4096 是 `4g`），否則是 `-Xms<N>m -Xmx<N>m`；初始與最大值永遠相同。輸入必須是 1024–31744、且是 16 的倍數的十進位整數
+（整數或純數字字串），其餘（`4g`、`4096m`、小數、前導 0、負數、0、布林，以及不是 16 的倍數的整數）在任何變更前、含任何 docker 指令前被拒絕。
+拒絕訊息說明規則，並對範圍內的整數給出往下與往上最近的合法值（5001 → 4992 或 5008）。為什麼是 16 的倍數：JVM（G1）把 `-Xms`/`-Xmx` 向上對齊到 heap
+region 大小的倍數，不對齊的請求實際跑出較大的 heap。在 wazuh-indexer 4.14.1 實測：請求 5001 MiB，JVM 的 `heap_init_in_bytes`
+與 `heap_max_in_bytes` 都是 5247074304（5004 MiB）；請求 4096 與 5008 則分別剛好是 4294967296 與 5251268608。Step 11d 與 C13 要求 JVM 的生效值
+與渲染值逐位元組相等（這個比較不放寬），所以不對齊的值若放行，會在 indexer 已被重建之後才被生效值 gate 擋下並觸發 rescue 再重建一次。
+在入口擋掉不花任何代價。這個 gate 以觀察為準：一組 JDK 21 的對齊量測（1025→1026、4097→4100、8500→8504、10500→10504、17000→17008、
+25000→25008、31743→31744，而 4096、6000、8192、10000、16384、20000、24576、31744 完全相等）與 wazuh-indexer 4.14.1 的實測一致，16 的倍數在這些樣本裡永遠對齊。
 YAML 的 `0x1000` 或 `010` 在 Ansible 讀到時已是另一個數字，請寫十進位。
 
 - 改寫只作用在 indexer service 內「恰好一行」可辨識格式的 `OPENSEARCH_JAVA_OPTS=-Xms<n><g|m> -Xmx<n><g|m>`；該行缺少、重複、寫成 map 語法、
@@ -565,8 +571,10 @@ automatically unless that inventory omits the optional dependency.
   `MemTotal >= heap + manager + dashboard + OS/Docker + co-located roles + filesystem cache`, and measure the other terms on the actual host
   (runbook section 5). pilot enforces only two guard rails on `MemTotal` (`ansible_memtotal_mb`, slightly below the nominal size, #257): it
   refuses a heap above 75% of it and warns above 50%. They are limits, not recommendations; a dedicated Indexer host should stay near or below
-  50%, and a heap above 31744 MiB is refused because the JVM loses compressed object pointers there. A heap change recreates the Indexer, which
-  interrupts indexing and queries for that restart; the data volume is kept.
+  50%, and a heap above 31744 MiB is refused because the JVM loses compressed object pointers there. A heap that is not a multiple of 16 MiB is
+  refused too: the JVM rounds it up to a multiple of its region size and would run a different heap than the one rendered (5001 MiB ran as
+  5004 MiB on wazuh-indexer 4.14.1). A heap change recreates the Indexer, which interrupts indexing and queries for that restart; the data
+  volume is kept.
 - Official Wazuh single-node 4.14.1 images include default credentials. Production
   operators must rotate those under the official Wazuh procedure.
 - Keep at least 50GB disk / 8GB RAM / 4 vCPU; a full Docker data filesystem can
@@ -637,7 +645,7 @@ Issue #505（`wazuh_indexer_heap_mb`）新增 C13；驗收一樣看外部行為�
 - 設定 4096：`--check --diff` 只回報 heap 變化、不改任何東西；apply 後 Compose 渲染 `-Xms4g -Xmx4g`、indexer 重建而 manager 與 dashboard 的
   容器 id 不變、named volume 與既有索引（以一筆代表性文件的 hash）保留；JVM 實際 `heap_init`=`heap_max`=4 GiB，C4（401）、C12 與 C13 PASS；
   相同輸入第二次 apply `changed=0`（indexer 不再重建）。
-- 要能觸發的案例：輸入非法值（`4g`、0、1023、31745、布林）在任何 docker 指令之前被拒絕；heap 超過 MemTotal 的 75% 被拒絕；Compose 的 heap
+- 要能觸發的案例：輸入非法值（`4g`、0、1023、31745、布林，以及不是 16 的倍數的 5001、1025、31743）在任何 docker 指令之前被拒絕；heap 超過 MemTotal 的 75% 被拒絕；Compose 的 heap
   那行缺少、重複或帶額外 JVM 選項時 fail closed 且檔案不變；Compose 改了卻沒重建 indexer 時 C13 為 FAIL。
 - 與受控升級的銜接：設定 heap 後，以 `pilot hotfix wazuh-manager-upgrade`（4.14.1 → 4.14.11）與既有的 4.14.1 → 4.14.9 入口升級，三個 image
   更新後 heap 仍是設定值（C13 PASS）；失敗回復後 heap 仍是升級前的值。
@@ -666,4 +674,4 @@ Issue #505（`wazuh_indexer_heap_mb`）新增 C13；驗收一樣看外部行為�
 | 2026-11-10 | Issue #244 (B) | 原生實跑發現：從已停用且收斂的 reader 升級在 pause 之後被拒絕而無法回復（要求 live rsyslogd 映射 `imfile.so`，停用狀態本來就沒有），從未設定的全新 manager 在一般 apply 後無法升級（要求 include／profile 不晚於 rsyslog 啟動，而在沒有先前 reader 設定的主機上，保持 forwarding 關閉的一般 apply 不重啟 rsyslog）。釐清「loaded runtime 一致」依 mode 判斷（既有 reader mode 條文的說明，不是新增或收緊的條件）：停用與從未設定以 live rsyslogd 未映射 imfile 作為 owned input 未載入的證明；engine identity 在資格化執行的地方比對 on-disk identity（已啟用一律、已停用僅在有保留 cursor／queue 時、從未設定不執行），live imfile 映射只對已啟用且執行中的 reader 要求；admission、boundary 與 recovery 共用同一判斷。升級後以相同參數重跑時，官方 Docker bundle 只在作用中的 project 缺少 compose 檔時才下載，第一次重跑即 changed=0（先前第一次重跑會再下載一次不會被使用的 bundle 並回報 changed）。補記備份不自動清除的已知限制。未放寬任何 Expected。 |
 | 2026-12-02 | Issue #491 | 以系列、套件完整性與行為資格化保留 reader 資料的 native rsyslog，取代精確 build hash 表（`READER_ENGINES` 與 `ReaderPrestart.PINS`）：Ubuntu 的 SRU（`8.2312.0-3ubuntu9.x`）與 apparmor／dash 的套件更新不再拒絕交易，系列外、非 Ubuntu 修訂、非 amd64、非 classic linked-list、非 tcp 與任何與套件資料庫不符的檔案仍在停機前以固定字面值拒絕。只有「已停用且保留 cursor／queue」與「已啟用」的 reader 資格化，從未設定與無保留資料者維持不資格化；preview 只做靜態檢查，行為 probe 只在真正的 admission 執行一次；交易途中 build 改變在 boundary fail closed。原因：舊 hash 表在 Ubuntu 3ubuntu9.2 之後的每個 SRU 都使所有交易被拒，只能靠新增 hash 追趕。checklist 的 Command／Expected 不變，未放寬任何 Expected。 |
 | 2026-12-02 | Issue #488 | 新增中央轉換 4.14.1 → 4.14.11（轉換表集中為 coordinator 的 `CENTRAL_TRANSITIONS`，既有 4.14.1 → 4.14.9 維持；Compose 目錄與 image selector 由來源版本推導，不再寫死）；入口為 `pilot hotfix wazuh-manager-upgrade`，目標版本與單次授權（`wazuh_upgrade`、rsyslog 重送確認）由 pilot 固定帶入，`wazuh_upgrade` 不得持久化進 inventory／contract／範例；補記前置條件（`(null)` 版本 agent、未完成 journal）、break-glass 與升級後以設定變更補 `wazuh_docker_version`。agent 側升級目標維持 4.14.9。未新增或放寬任何 Expected。同日 review 後補：hotfix 帶偵測到的來源版本（`wazuh_upgrade_only_from`，`-e` 專用、不得持久化），coordinator 在 writer lock 內重新比對（關閉偵測到套用之間的 TOCTOU，版本已是目標時回報 `already-target` 並結束這台主機）；hotfix 在升級後自動執行 C1–C3、C12 並以相同參數重跑（`changed=0`、`already-target`），整條鏈寫進 pilot 的執行紀錄。更正「相同參數重跑 `changed=0`」的適用範圍：只適用於 hotfix 的 upgrade-only 重跑，不適用於有舊式轉送區塊的 manager 上的一般 apply 重跑。 |
-| 2026-12-06 | Issue #505 | 新增 `wazuh_indexer_heap_mb`（選填，單位 MiB，1024–31744 的十進位整數）與 C13：官方 single-node bundle 把 indexer 寫死 `-Xms1g -Xmx1g` 且 contract／spec／playbook 沒有任何 heap 輸入，資料量成長後 parent circuit breaker（heap 的 95%，1 GiB 時約 973 MiB）拒絕 vulnerability index 的 bulk request（kjelly/pilot#505）。設定後 pilot 把值渲染進作用中 Compose 檔 indexer 的 `OPENSEARCH_JAVA_OPTS`（只改寫「恰好一行」可辨識格式，缺少、重複、map 語法、額外 JVM 選項一律 fail closed 不改檔），Step 8 依 config hash 只重建 indexer（named volume 保留），重建後有上限地等 cluster health 並斷言 JVM 實際 heap；未設定時完全不管理（既有主機行為不變）。headroom：heap 超過 `ansible_memtotal_mb` 的 75% 拒絕、超過 50% 警告。受控升級只改 image selector，heap 隨 Compose 保留，升級不改 coordinator。C13 以 JVM 的 `heap_init`/`heap_max` 對照作用中 Compose 的生效值（外部生效狀態，不重讀 playbook 寫的檔案）；其欄位與位元組值待 target 真實擷取校準。row C1–C12 的 Command 與 Expected 不變，未放寬任何 Expected。 |
+| 2026-12-06 | Issue #505 | 新增 `wazuh_indexer_heap_mb`（選填，單位 MiB，1024–31744 且為 16 的倍數的十進位整數）與 C13：官方 single-node bundle 把 indexer 寫死 `-Xms1g -Xmx1g` 且 contract／spec／playbook 沒有任何 heap 輸入，資料量成長後 parent circuit breaker（heap 的 95%，1 GiB 時約 973 MiB）拒絕 vulnerability index 的 bulk request（kjelly/pilot#505）。設定後 pilot 把值渲染進作用中 Compose 檔 indexer 的 `OPENSEARCH_JAVA_OPTS`（只改寫「恰好一行」可辨識格式，缺少、重複、map 語法、額外 JVM 選項一律 fail closed 不改檔），Step 8 依 config hash 只重建 indexer（named volume 保留），重建後有上限地等 cluster health 並斷言 JVM 實際 heap；未設定時完全不管理（既有主機行為不變）。headroom：heap 超過 `ansible_memtotal_mb` 的 75% 拒絕、超過 50% 警告。受控升級只改 image selector，heap 隨 Compose 保留，升級不改 coordinator。C13 以 JVM 的 `heap_init`/`heap_max` 對照作用中 Compose 的生效值（外部生效狀態，不重讀 playbook 寫的檔案）；其欄位與位元組值已在 wazuh-indexer 4.14.1 實測確認。輸入必須是 16 的倍數：JVM 把 `-Xms`/`-Xmx` 向上對齊到 heap region 大小，實測請求 5001 MiB 時生效 heap 是 5004 MiB（`heap_init_in_bytes`＝`heap_max_in_bytes`＝5247074304），不對齊的值會通過入口驗證、indexer 被重建之後才被生效值 gate 擋下並 rescue 再重建一次；入口 gate 因此收緊成 16 的倍數（拒絕訊息給出最近的合法值），Step 11d 與 C13 的逐位元組相等比較不變、也沒有放寬。row C1–C12 的 Command 與 Expected 不變，未放寬任何 Expected。 |

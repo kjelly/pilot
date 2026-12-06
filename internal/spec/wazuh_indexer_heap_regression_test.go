@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,10 +25,16 @@ const fakeDockerIndexerOneGiB = `echo '{"services":{"wazuh.indexer":{"environmen
 
 // TestRegression_WazuhIndexerHeapInputGate: the input is validated before
 // any task that touches Docker or the compose file. Accepted: a decimal whole
-// number of MiB from 1024 to 31744, given as an integer or a string of digits;
-// unset, "" and null mean "not managed". Everything else is refused by the gate
-// with a sentinel task after it never reached and the (fake) Docker CLI never
-// called; the accepted managed values do reach both, so the oracle can see.
+// number of MiB from 1024 to 31744 that is a multiple of 16, given as an
+// integer or a string of digits; unset, "" and null mean "not managed".
+// Everything else is refused by the gate with a sentinel task after it never
+// reached and the (fake) Docker CLI never called; the accepted managed values
+// do reach both, so the oracle can see.
+//
+// The multiple of 16 is not a style rule. The JVM rounds -Xms and -Xmx up to a
+// multiple of its region size, so an unaligned request runs with a larger heap
+// than the one rendered (5001 MiB ran as 5004 MiB on a real wazuh-indexer
+// 4.14.1), which Step 11d and C13 refuse only after the indexer was recreated.
 func TestRegression_WazuhIndexerHeapInputGate(t *testing.T) {
 	t.Parallel()
 	type accept struct {
@@ -42,8 +49,16 @@ func TestRegression_WazuhIndexerHeapInputGate(t *testing.T) {
 		{name: "1024 renders as the upstream text", value: 1024, set: true, managed: true, mib: 1024, opts: "-Xms1g -Xmx1g"},
 		{name: "string of digits", value: "4096", set: true, managed: true, mib: 4096, opts: "-Xms4g -Xmx4g"},
 		{name: "31744 is the top of the range", value: 31744, set: true, managed: true, mib: 31744, opts: "-Xms31g -Xmx31g"},
-		{name: "not a whole GiB renders in MiB", value: 3000, set: true, managed: true, mib: 3000, opts: "-Xms3000m -Xmx3000m"},
+		{name: "not a whole GiB renders in MiB", value: 3008, set: true, managed: true, mib: 3008, opts: "-Xms3008m -Xmx3008m"},
 		{name: "1536 is not a whole GiB either", value: "1536", set: true, managed: true, mib: 1536, opts: "-Xms1536m -Xmx1536m"},
+		// A multiple of 16 that the JVM keeps as it is (the real capture: 5008 MiB runs as exactly 5008 MiB).
+		{name: "5008 is a multiple of 16 and renders in MiB", value: 5008, set: true, managed: true, mib: 5008, opts: "-Xms5008m -Xmx5008m"},
+		{name: "1040 is the first multiple of 16 above the minimum", value: 1040, set: true, managed: true, mib: 1040, opts: "-Xms1040m -Xmx1040m"},
+		{name: "8512 as a string", value: "8512", set: true, managed: true, mib: 8512, opts: "-Xms8512m -Xmx8512m"},
+		{name: "10000", value: 10000, set: true, managed: true, mib: 10000, opts: "-Xms10000m -Xmx10000m"},
+		{name: "17008", value: 17008, set: true, managed: true, mib: 17008, opts: "-Xms17008m -Xmx17008m"},
+		{name: "25008", value: 25008, set: true, managed: true, mib: 25008, opts: "-Xms25008m -Xmx25008m"},
+		{name: "31728 is the last multiple of 16 below the top", value: 31728, set: true, managed: true, mib: 31728, opts: "-Xms31728m -Xmx31728m"},
 		{name: "unset", managed: false},
 		{name: "empty string", value: "", set: true, managed: false},
 		{name: "null", value: nil, set: true, managed: false},
@@ -82,30 +97,56 @@ func TestRegression_WazuhIndexerHeapInputGate(t *testing.T) {
 		})
 	}
 
+	const rule = "multiple of 16"
 	refused := []struct {
 		name  string
 		value any
+		// want are the substrings the refusal message must contain; wantNot the ones it must not. A value
+		// that is not a plain in-range integer gets the rule but no "nearest valid values" (that arithmetic
+		// would be meaningless), and the message must still render.
+		want, wantNot []string
 	}{
-		{"zero", 0},
-		{"negative", -1},
-		{"below the minimum", 1023},
-		{"above 31744", 31745},
-		{"five digits above the range", 99999},
-		{"six digits", 100000},
-		{"4g", "4g"},
-		{"4096m", "4096m"},
-		{"leading zero", "04096"},
-		{"float", 4096.5},
-		{"decimal string", "4096.0"},
-		{"true", true},
-		{"false", false},
-		{"text", "abc"},
-		{"hex", "0x1000"},
-		{"leading space", " 4096"},
-		{"trailing space", "4096 "},
-		{"plus sign", "+4096"},
-		{"list", []any{4096}},
-		{"mapping", map[string]any{"mb": 4096}},
+		{name: "zero", value: 0},
+		{name: "negative", value: -1},
+		{name: "below the minimum", value: 1023},
+		{name: "above 31744", value: 31745},
+		{name: "five digits above the range", value: 99999},
+		{name: "six digits", value: 100000},
+		{name: "4g", value: "4g"},
+		{name: "4096m", value: "4096m"},
+		{name: "leading zero", value: "04096"},
+		{name: "float", value: 4096.5},
+		{name: "decimal string", value: "4096.0"},
+		{name: "true", value: true},
+		{name: "false", value: false},
+		{name: "text", value: "abc"},
+		{name: "hex", value: "0x1000"},
+		{name: "leading space", value: " 4096"},
+		{name: "trailing space", value: "4096 "},
+		{name: "plus sign", value: "+4096"},
+		{name: "list", value: []any{4096}},
+		{name: "mapping", value: map[string]any{"mb": 4096}},
+		// In range, whole, decimal, and not a multiple of 16: the JVM would run another heap than the rendered one.
+		// The first five are the values the JVM was observed to round up (see the alignment test below).
+		{name: "5001 (observed to run as 5004 MiB)", value: 5001, want: []string{"5001", "4992 and 5008"}},
+		{name: "1025", value: 1025, want: []string{"1024 and 1040"}},
+		{name: "3001", value: 3001, want: []string{"2992 and 3008"}},
+		{name: "4097", value: 4097, want: []string{"4096 and 4112"}},
+		{name: "8500", value: 8500, want: []string{"8496 and 8512"}},
+		{name: "10500", value: 10500, want: []string{"10496 and 10512"}},
+		{name: "17000", value: 17000, want: []string{"16992 and 17008"}},
+		{name: "25000", value: 25000, want: []string{"24992 and 25008"}},
+		{name: "31743 (the nearest legal value above is the top of the range)", value: 31743, want: []string{"31728 and 31744"}},
+		{name: "1041 is one above the first multiple of 16", value: 1041, want: []string{"1040 and 1056"}},
+		{name: "3000, the value an earlier revision accepted", value: 3000, want: []string{"2992 and 3008"}},
+		{name: "unaligned as a string", value: "5001", want: []string{"4992 and 5008"}},
+	}
+	// Every refusal states the rule; only plain in-range integers get a suggestion.
+	for i := range refused {
+		refused[i].want = append(refused[i].want, rule)
+		if len(refused[i].want) == 1 {
+			refused[i].wantNot = append(refused[i].wantNot, "nearest valid values")
+		}
 	}
 	for _, tc := range refused {
 		t.Run("refuse/"+tc.name, func(t *testing.T) {
@@ -116,6 +157,16 @@ func TestRegression_WazuhIndexerHeapInputGate(t *testing.T) {
 				sentinel: true})
 			if res.failedName != heapInputGate {
 				t.Fatalf("value %v: failed task = %q (%s), want the input gate", tc.value, res.failedName, res.failedMsg)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(res.failedMsg, want) {
+					t.Errorf("the refusal %q does not contain %q", res.failedMsg, want)
+				}
+			}
+			for _, bad := range tc.wantNot {
+				if strings.Contains(res.failedMsg, bad) {
+					t.Errorf("the refusal %q contains %q, which is meaningless for %v", res.failedMsg, bad, tc.value)
+				}
 			}
 			if res.ran(heapSentinelTask) {
 				t.Error("the sentinel after the gate ran")
@@ -130,13 +181,76 @@ func TestRegression_WazuhIndexerHeapInputGate(t *testing.T) {
 	}
 }
 
+// heapObservedJVMHeap is one observation of what a JVM does with -Xms=-Xmx=requested.
+type heapObservedJVMHeap struct {
+	requested, effective int // MiB
+	source               string
+}
+
+const (
+	heapObservedIndexer = "wazuh-indexer 4.14.1"
+	heapObservedJDK     = "JDK 21 PrintFlagsFinal"
+)
+
+// heapObservedJVMHeaps: the "wazuh-indexer 4.14.1" rows come from the capture in
+// testdata/wazuh-indexer-heap/ (the real indexer's heap_max_in_bytes); the "JDK 21" rows were
+// measured with `java -Xms<N>m -Xmx<N>m -XX:+PrintFlagsFinal` by the independent reviewer on
+// 2026-12-06 (MaxHeapSize), not with the indexer's bundled JVM. Within 1024..31744 the JVM's
+// region size is at most 16 MiB, so a multiple of 16 always survives; the aligned rows
+// (4096, 5008, 6000, 8192, 10000, 16384, 20000, 24576, 31744) are the only evidence for that
+// upper bound, and the gate is as strong as those samples.
+var heapObservedJVMHeaps = []heapObservedJVMHeap{
+	{4096, 4096, heapObservedIndexer}, {5001, 5004, heapObservedIndexer}, {5008, 5008, heapObservedIndexer},
+	{1025, 1026, heapObservedJDK}, {3001, 3002, heapObservedJDK}, {4097, 4100, heapObservedJDK}, {8500, 8504, heapObservedJDK},
+	{10500, 10504, heapObservedJDK}, {17000, 17008, heapObservedJDK}, {25000, 25008, heapObservedJDK}, {31743, 31744, heapObservedJDK},
+	{6000, 6000, heapObservedJDK}, {8192, 8192, heapObservedJDK}, {10000, 10000, heapObservedJDK}, {16384, 16384, heapObservedJDK},
+	{20000, 20000, heapObservedJDK}, {24576, 24576, heapObservedJDK}, {31744, 31744, heapObservedJDK},
+}
+
+// TestRegression_WazuhIndexerHeapGateAcceptsExactlyWhatTheJVMKeeps ties the input
+// gate to what the JVM really does, not to the rule the gate states: for every
+// observed request, the gate accepts it if and only if the JVM's effective heap
+// equals the request (which is what Step 11d and C13 require, byte for byte).
+// A gate that accepted an unaligned value, or refused an aligned one, would
+// disagree with an observation here. The observations are heapObservedJVMHeaps.
+func TestRegression_WazuhIndexerHeapGateAcceptsExactlyWhatTheJVMKeeps(t *testing.T) {
+	t.Parallel()
+	aligned, unaligned := 0, 0
+	for _, o := range heapObservedJVMHeaps {
+		if o.effective == o.requested {
+			aligned++
+		} else {
+			unaligned++
+		}
+		t.Run(fmt.Sprintf("%d MiB runs as %d MiB (%s)", o.requested, o.effective, o.source), func(t *testing.T) {
+			t.Parallel()
+			res := runHeap(t, heapCase{vars: map[string]any{"ansible_memtotal_mb": heapDefaultMemMiB, "wazuh_indexer_heap_mb": o.requested},
+				tasks: heapInputTasks, sentinel: true})
+			accepted := res.failedName == ""
+			if accepted != (o.effective == o.requested) {
+				t.Errorf("gate accepted=%v for a request the JVM runs as %d MiB (failed %q: %s)", accepted, o.effective, res.failedName, res.failedMsg)
+			}
+			if !accepted && res.failedName != heapInputGate {
+				t.Errorf("refused at %q, want the input gate", res.failedName)
+			}
+		})
+	}
+	// The oracle can see both outcomes: a table with only one kind would prove nothing.
+	if aligned < 5 || unaligned < 5 {
+		t.Fatalf("the observation table needs both outcomes (aligned %d, unaligned %d)", aligned, unaligned)
+	}
+}
+
 // TestRegression_WazuhIndexerHeapHeadroom: more than 75% of MemTotal is
 // refused, more than 50% is a warning that changes nothing, and missing host
 // facts fail closed. MemTotal is a little below the nominal size of the VM
-// (#257): the boundary is on MemTotal as the kernel reports it.
+// (#257): the boundary is on MemTotal as the kernel reports it. Every heap here
+// is a multiple of 16 (the input gate refuses the others before the headroom
+// gate is reached), so the smallest step over a boundary is 16 MiB, and the
+// MemTotal values that probe a boundary exactly are multiples of 16 as well.
 func TestRegression_WazuhIndexerHeapHeadroom(t *testing.T) {
 	t.Parallel()
-	// 7940 MiB is what an 8 GiB guest typically reports: 75% is 5955, 50% is 3970.
+	// 7936 MiB is what an 8 GiB guest can report: 75% is 5952, 50% is 3968.
 	for _, tc := range []struct {
 		name         string
 		mem          any // nil: facts missing
@@ -146,12 +260,12 @@ func TestRegression_WazuhIndexerHeapHeadroom(t *testing.T) {
 		wantMessages []string
 	}{
 		{name: "exactly 75 percent passes", mem: 8192, heap: 6144, warned: true},
-		{name: "one MiB over 75 percent is refused", mem: 8192, heap: 6145, refused: true, wantMessages: []string{"75% of MemTotal", "6145", "8192"}},
-		{name: "guest MemTotal below nominal: 5955 passes", mem: 7940, heap: 5955, warned: true},
-		{name: "guest MemTotal below nominal: 5956 is refused", mem: 7940, heap: 5956, refused: true},
-		{name: "nominal 8 GiB would have allowed 6144 but MemTotal does not", mem: 7940, heap: 6144, refused: true},
-		{name: "exactly 50 percent is not warned", mem: 7940, heap: 3970},
-		{name: "one MiB over 50 percent is warned", mem: 7940, heap: 3971, warned: true},
+		{name: "one step (16 MiB) over 75 percent is refused", mem: 8192, heap: 6160, refused: true, wantMessages: []string{"75% of MemTotal", "6160", "8192"}},
+		{name: "guest MemTotal below nominal: exactly 75 percent (5952) passes", mem: 7936, heap: 5952, warned: true},
+		{name: "guest MemTotal below nominal: one step over (5968) is refused", mem: 7936, heap: 5968, refused: true},
+		{name: "nominal 8 GiB would have allowed 6144 but MemTotal does not", mem: 7936, heap: 6144, refused: true},
+		{name: "exactly 50 percent is not warned", mem: 7936, heap: 3968},
+		{name: "one step (16 MiB) over 50 percent is warned", mem: 7936, heap: 3984, warned: true},
 		{name: "well under half: no warning", mem: 65536, heap: 4096},
 		{name: "the default 1g on a 2 GiB host passes without a warning", mem: 2048, heap: 1024},
 		{name: "1g on a 1 GiB host is refused", mem: 1024, heap: 1024, refused: true},
@@ -301,7 +415,7 @@ func TestRegression_WazuhIndexerHeapRendersIntoCompose(t *testing.T) {
 		opts string
 	}{
 		{"4096 renders whole GiB", 4096, `      - "OPENSEARCH_JAVA_OPTS=-Xms4g -Xmx4g"`, "-Xms4g -Xmx4g"},
-		{"3000 renders in MiB", "3000", `      - "OPENSEARCH_JAVA_OPTS=-Xms3000m -Xmx3000m"`, "-Xms3000m -Xmx3000m"},
+		{"3008 renders in MiB", "3008", `      - "OPENSEARCH_JAVA_OPTS=-Xms3008m -Xmx3008m"`, "-Xms3008m -Xmx3008m"},
 		{"31744 renders 31g", 31744, `      - "OPENSEARCH_JAVA_OPTS=-Xms31g -Xmx31g"`, "-Xms31g -Xmx31g"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

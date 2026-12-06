@@ -173,6 +173,81 @@ func TestRegression_WazuhIndexerHeapNamesAgreeEverywhere(t *testing.T) {
 	}
 }
 
+// TestRegression_WazuhIndexerHeapValueDomainAgreesEverywhere (§5.7): the accepted
+// values of wazuh_indexer_heap_mb (a range and a multiple) are written in five
+// places - the playbook's own header, the spec's variable table and operational
+// section, the runbook and the example group_vars. The playbook's input gate is
+// the single source: its three numbers are read from it, and every other place
+// must state each of them. Before the multiple of 16 existed, four of the five
+// places said "any whole number" without anyone noticing that the rule had changed.
+func TestRegression_WazuhIndexerHeapValueDomainAgreesEverywhere(t *testing.T) {
+	t.Parallel()
+	read := func(path string) string {
+		raw, err := os.ReadFile(filepath.Join("..", "..", path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	_, by := heapTaskList(t)
+	assertion, _ := by[heapInputGate]["ansible.builtin.assert"].(map[string]any)
+	that, _ := assertion["that"].([]any)
+	numbers := map[string]string{}
+	for key, re := range map[string]*regexp.Regexp{
+		"minimum":  regexp.MustCompile(`\| int\) >= (\d+)$`),
+		"maximum":  regexp.MustCompile(`\| int\) <= (\d+)$`),
+		"multiple": regexp.MustCompile(`\| int\) % (\d+) == 0$`),
+	} {
+		for _, cond := range that {
+			if m := re.FindStringSubmatch(fmt.Sprint(cond)); m != nil {
+				numbers[key] = m[1]
+			}
+		}
+		if numbers[key] == "" {
+			t.Fatalf("the input gate has no %s condition of the expected shape: %v", key, that)
+		}
+	}
+
+	between := func(path, from, to string) string {
+		text := read(path)
+		i := strings.Index(text, from)
+		if i < 0 {
+			t.Fatalf("%s has no %q", path, from)
+		}
+		j := strings.Index(text[i:], to)
+		if j < 0 {
+			t.Fatalf("%s has no %q after %q", path, to, from)
+		}
+		return text[i : i+j]
+	}
+	lo, hi, multiple := numbers["minimum"], numbers["maximum"], numbers["multiple"]
+	for _, place := range []struct {
+		where, text string
+		want        []string
+	}{
+		{"the playbook header", between("playbooks/apply/wazuh-manager-apply.yml", "#   wazuh_indexer_heap_mb  optional", "# Stage gating"),
+			[]string{lo, hi, "multiple of " + multiple}},
+		{"the spec variable table row", between("docs/verification/wazuh-manager.md", "| `"+heapVariable+"` |", "\n"),
+			[]string{lo, hi, multiple + " 的倍數"}},
+		{"the spec variable paragraph", between("docs/verification/wazuh-manager.md", "輸入必須是 ", "被拒絕"),
+			[]string{lo, hi, multiple + " 的倍數"}},
+		{"the spec operational section", between("docs/verification/wazuh-manager.md", "- Indexer heap and headroom (Issue #505)", "- Official Wazuh single-node"),
+			[]string{hi, "multiple of " + multiple + " MiB"}},
+		{"the runbook headroom table", between("docs/runbooks/wazuh-manager.md", "| heap < "+lo+" 或 > "+hi+" |", "\n\n"),
+			[]string{lo, hi, multiple + " 的倍數"}},
+		{"the runbook input format", between("docs/runbooks/wazuh-manager.md", "### 5.3 ", "### 5.4 "),
+			[]string{lo, hi, multiple + " 的倍數"}},
+		{"the example group_vars", between("group_vars/wazuh-manager.example.yml", "# Indexer JVM heap in MiB", "# wazuh_indexer_heap_mb:"),
+			[]string{lo, hi, "multiple of " + multiple}},
+	} {
+		for _, want := range place.want {
+			if !strings.Contains(place.text, want) {
+				t.Errorf("%s does not state %q, which the input gate enforces (range %s..%s, multiple of %s)", place.where, want, lo, hi, multiple)
+			}
+		}
+	}
+}
+
 func TestRegression_WazuhIndexerHeapTasksAreTaggedAndPlaced(t *testing.T) {
 	t.Parallel()
 	names, by := heapTaskList(t)

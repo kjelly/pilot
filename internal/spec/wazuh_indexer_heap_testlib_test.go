@@ -34,7 +34,7 @@ const (
 var (
 	heapInputTasks = []string{
 		"Resolve the optional Indexer heap setting (spec C13)",
-		"Gate: wazuh_indexer_heap_mb is a whole number of MiB from 1024 to 31744 (spec C13)",
+		"Gate: wazuh_indexer_heap_mb is a whole number of MiB from 1024 to 31744 and a multiple of 16 (spec C13)",
 		"Derive the Indexer JVM options from the validated heap (spec C13)",
 		"Gate: the Indexer heap leaves headroom for the OS, the other services and the file cache (spec C13)",
 		"Warn: the Indexer heap is more than half of the memory (spec C13)",

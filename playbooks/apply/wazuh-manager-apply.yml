@@ -43,8 +43,11 @@
 #   wazuh_docker_version   default: "4.14.1" (official wazuh-docker tag,
 #                           also pins the three official image tags)
 #   wazuh_indexer_heap_mb  optional — Indexer JVM heap in MiB (whole number
-#                           1024..31744; initial and maximum are rendered
-#                           equal). Unset/""/null: the official 1g compose line
+#                           1024..31744 and a multiple of 16: the JVM rounds
+#                           its heap up to a region size, so any other value
+#                           runs with a different heap than the one rendered;
+#                           initial and maximum are rendered equal).
+#                           Unset/""/null: the official 1g compose line
 #                           is left alone (no edit, no recreate). Set: written
 #                           into the active compose file, only the indexer is
 #                           recreated, its data volume is kept (spec C13, §1.5;
@@ -637,17 +640,34 @@
                 wazuh_indexer_heap_rewrite: {changed: false, skipped: true}
               tags: [always]
 
-            - name: "Gate: wazuh_indexer_heap_mb is a whole number of MiB from 1024 to 31744 (spec C13)"
+            # A multiple of 16: the JVM (G1) rounds -Xms and -Xmx up to a multiple of its heap region size, which is
+            # at most 16 MiB in this range. A value that is not aligned would run with a larger heap than the one
+            # rendered (observed on wazuh-indexer 4.14.1: 5001 MiB runs as 5004 MiB), so Step 11d and spec C13, which
+            # require the JVM's heap to equal the rendered value byte for byte, would refuse it only after the
+            # indexer was already recreated. Refusing it here costs nothing.
+            # The suggestion in fail_msg is computed only for a plain in-range integer, so a non-numeric input still
+            # gets a message instead of an arithmetic error (fail_msg is only evaluated when the assertion fails).
+            - name: "Gate: wazuh_indexer_heap_mb is a whole number of MiB from 1024 to 31744 and a multiple of 16 (spec C13)"
               ansible.builtin.assert:
                 that:
                   - (wazuh_indexer_heap_requested | string) is match('^[1-9][0-9]{3,4}\Z')
                   - (wazuh_indexer_heap_requested | string | int) >= 1024
                   - (wazuh_indexer_heap_requested | string | int) <= 31744
+                  - (wazuh_indexer_heap_requested | string | int) % 16 == 0
                 quiet: true
                 fail_msg: >-
                   wazuh_indexer_heap_mb must be a plain decimal whole number of MiB from 1024 to 31744 (31 GiB:
-                  above that the JVM stops using compressed object pointers). Leave it unset to keep the official
-                  1g default untouched. Got {{ wazuh_indexer_heap_requested | to_json | truncate(40, True) }}
+                  above that the JVM stops using compressed object pointers) and a multiple of 16: the JVM rounds its
+                  heap up to a multiple of its region size (at most 16 MiB here), so any other value runs with a
+                  different heap than the one rendered and the apply cannot confirm it.
+                  {% if (wazuh_indexer_heap_requested | string) is match('^[1-9][0-9]{3,4}\Z')
+                        and 1024 <= (wazuh_indexer_heap_requested | string | int) <= 31744 -%}
+                  The nearest valid values to {{ wazuh_indexer_heap_requested | string | int }} are
+                  {{ (wazuh_indexer_heap_requested | string | int) - ((wazuh_indexer_heap_requested | string | int) % 16) }} and
+                  {{ (wazuh_indexer_heap_requested | string | int) - ((wazuh_indexer_heap_requested | string | int) % 16) + 16 }}.
+                  {% endif -%}
+                  Leave it unset to keep the official 1g default untouched. Got
+                  {{ wazuh_indexer_heap_requested | to_json | truncate(40, True) }}
                   (not 4g, 4096m, a decimal, a leading zero, a negative number, 0 or a boolean).
               when: wazuh_indexer_heap_managed | bool
               tags: [always]
