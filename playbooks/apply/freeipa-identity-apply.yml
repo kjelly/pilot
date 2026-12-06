@@ -4279,12 +4279,32 @@
         # own sudoLastFullRefreshTime is a new value later than the restart
         # (issue #214), not merely not older than it: the stopping SSSD
         # instance's own write in the restart's second must not count.
-        # ipa_identity_sudo_refresh_timeout is the per-client bound (default
-        # 60 s; about 10 s measured on SSSD 2.9.4 and 2.9.8). It is read with
-        # default() where used, not declared in play vars, so an inventory
-        # value is honoured.
+        # ipa_identity_sudo_refresh_timeout is the per-client bound of one
+        # attempt (default 60 s; about 10 s measured on SSSD 2.9.4 and 2.9.8).
+        # It is read with default() where used, not declared in play vars, so an
+        # inventory value is honoured.
         #
-        # The clients to refresh are resolved once, here, and both the loop
+        # One attempt per client is not enough (issue #470): a client that is
+        # briefly slow to grant sudo (the ssh plugin waits 7 s for the become
+        # prompt) or whose refresh lands after the wait gave up made the whole
+        # apply PARTIAL, and only repeating the whole apply cured it. The
+        # attempts are therefore run in rounds
+        # (tasks/freeipa-identity-sudo-refresh-round.yml, one include per
+        # round), inside this apply, so the FreeIPA writes and the user
+        # reconcile above do not repeat. Each round contacts only the clients
+        # that still owe a refresh, and a planner (the helper's `plan` mode)
+        # decides per client from the structure of Ansible's result: finished;
+        # another full attempt (unreachable, task timeout, a restart or an
+        # expiry that timed out); a confirmation (the restart happened and the
+        # refresh did not show in time: read the marker again, restart again only
+        # without evidence); or stop with the original diagnostics (a refused
+        # sudo, a missing tool, a failing restart: retrying cannot help).
+        # ipa_identity_sudo_refresh_attempts (default 3, 1..10) is the number of
+        # rounds and ipa_identity_sudo_refresh_retry_delay (default 5 s, 0..60)
+        # the pause before each later round; both are read with default() in the
+        # resolving task below for the same reason as the timeout.
+        #
+        # The clients to refresh are resolved once, here, and both the rounds
         # and the gate below read that result. pilot passes the deferred hosts
         # as `-e pilot_deferred_hosts=["a","b"]` (key=value), which Ansible
         # types as a string: `reject('in', <that string>)` is then a substring
@@ -4305,6 +4325,10 @@
               {{ groups.get('freeipa-client', []) |
                  reject('in', ipa_sudo_deferred_hosts) |
                  reject('in', ipa_ssh_cache_retiring_aliases | default([])) | list }}
+            ipa_sudo_refresh_attempts: >-
+              {{ [[ipa_identity_sudo_refresh_attempts | default(3) | int, 1] | max, 10] | min }}
+            ipa_sudo_refresh_retry_delay: >-
+              {{ [[ipa_identity_sudo_refresh_retry_delay | default(5) | int, 0] | max, 60] | min }}
           vars:
             ipa_sudo_deferred_hosts: >-
               {{ (pilot_deferred_hosts | default([]) | from_json)
@@ -4316,35 +4340,58 @@
             - pilot_identity_cache_settle | default('now') != 'defer'
           tags: [identity, client-cache]
 
-        - name: "Refresh SSSD caches on enrolled FreeIPA clients"
+        # The plan is the one record of this refresh: which clients finished,
+        # which are still owed an attempt (and of which kind), and why the
+        # others stopped. The gate, and the observation for pilot, read it and
+        # nothing else. Round 0 only creates the first round's work, so a client
+        # that no round ever reports on is unfinished, never done.
+        - name: "Plan the first sudo full refresh round"
           ansible.builtin.command:
             argv:
               - python3
               - -c
               - "{{ ipa_sudo_refresh_program }}"
-            stdin: "{{ {'domain': ipa_domain, 'timeout': ipa_identity_sudo_refresh_timeout | default(60) | int} | to_json }}"
-          delegate_to: "{{ item }}"
-          become: true
-          become_method: ansible.builtin.sudo
+            stdin: >-
+              {{ {'mode': 'plan', 'round': 0, 'max_rounds': ipa_sudo_refresh_attempts | int,
+                  'clients': ipa_sudo_refresh_clients} | to_json }}
+          delegate_to: localhost
+          become: false
           vars:
-            ansible_connect_timeout: 5
-            ansible_ssh_timeout: 5
-          timeout: "{{ (ipa_identity_sudo_refresh_timeout | default(60) | int) + 30 }}"
-          # `--limit` does not constrain delegated connections.  pilot passes
-          # pilot_deferred_hosts after availability resolution so intentionally
-          # offline optional clients are not re-contacted by this cross-host task.
-          # default([]): the resolving task is skipped in --check and with the
-          # refresh option off, and an undefined loop makes this task fail with
-          # "'item' is undefined" before `when` is read (ignored here, but a
-          # failure in every preview). With the list empty the task is skipped.
-          # The gate has no default: if its list is missing it fails, closed.
-          loop: "{{ ipa_sudo_refresh_clients | default([]) }}"
-          loop_control:
-            label: "{{ item }}"
-          register: ipa_sudo_refresh_results
+            ansible_become: false
+          register: ipa_sudo_refresh_plan_first
           changed_when: false
-          ignore_errors: true
-          ignore_unreachable: true
+          check_mode: false
+          when:
+            - not ansible_check_mode
+            - ipa_identity_refresh_sssd_cache | bool
+            - pilot_identity_cache_settle | default('now') != 'defer'
+            - (ipa_auth_cache_settle.stdout | from_json).dirty
+          tags: [identity, client-cache]
+
+        - name: "Record the first sudo full refresh round"
+          ansible.builtin.set_fact:
+            ipa_sudo_refresh_plan: "{{ ipa_sudo_refresh_plan_first.stdout | from_json }}"
+          when:
+            - not ansible_check_mode
+            - ipa_identity_refresh_sssd_cache | bool
+            - pilot_identity_cache_settle | default('now') != 'defer'
+            - (ipa_auth_cache_settle.stdout | from_json).dirty
+          tags: [identity, client-cache]
+
+        - name: "Refresh SSSD caches on enrolled FreeIPA clients"
+          ansible.builtin.include_tasks:
+            file: tasks/freeipa-identity-sudo-refresh-round.yml
+            apply:
+              tags: [identity, client-cache]
+          loop: "{{ range(1, (ipa_sudo_refresh_attempts | default(1) | int) + 1) | list }}"
+          loop_control:
+            loop_var: ipa_sudo_refresh_round
+            label: "round {{ ipa_sudo_refresh_round }}"
+          # default(1): the resolving task is skipped in --check and with the
+          # refresh option off, and an undefined loop makes this task fail with
+          # "'item' is undefined" before `when` is read (a failure in every
+          # preview). The round file reads the plan, which exists only when the
+          # first round was planned, so these are the conditions of that task.
           when:
             - not ansible_check_mode
             - ipa_identity_refresh_sssd_cache | bool
@@ -4359,21 +4406,23 @@
               Authorization cache refresh PARTIAL; FreeIPA changes are retained
               and the next apply that selects identity or client-cache repeats
               the refresh on every enrolled client. Clients without a completed
-              sudo full refresh (see the ignored failures above):
+              sudo full refresh (attempts made, last reason and message of
+              each in the details; a reason with retry none was not retried
+              because trying again cannot help):
               {{ ipa_sudo_refresh_unfinished | to_json }}
+              Details: {{ ipa_sudo_refresh_details | to_json }}
           vars:
             # What was expected is derived from the loop's own inputs, not
-            # from the shape of the registered result: a task-level failure
-            # registers no `results` at all and must not read as success. An
-            # unreachable item has no rc, and reading it directly raises, so
-            # only finished items with rc 0 count as done.
+            # from the shape of any registered result: a failure before the
+            # rounds registered anything must not read as success. Only a
+            # client the planner recorded as finished is done.
             ipa_sudo_refresh_expected: "{{ ipa_sudo_refresh_clients }}"
             ipa_sudo_refresh_unfinished: >-
               {{ ipa_sudo_refresh_expected
-                 | difference(ipa_sudo_refresh_results.results | default([])
-                  | rejectattr('skipped', 'defined') | rejectattr('unreachable', 'defined')
-                  | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0)
-                  | map(attribute='item') | list) }}
+                 | difference((ipa_sudo_refresh_plan | default({})).get('done', [])) }}
+            ipa_sudo_refresh_details: >-
+              {{ (ipa_sudo_refresh_plan | default({})).get('last', {}) | dict2items
+                 | selectattr('key', 'in', ipa_sudo_refresh_unfinished) | list | items2dict }}
           when:
             - not ansible_check_mode
             - ipa_identity_refresh_sssd_cache | bool
@@ -4442,7 +4491,8 @@
         # the clients' authorization caches are no longer owed a refresh. prepared:
         # the prepare task ran and succeeded. dirty: what the settle task reported,
         # null when it did not run. refreshed: the refresh ran for at least one
-        # client and every one finished (the same test the gate above makes). The
+        # client and every one finished (the plan's own list of finished clients,
+        # which is also all the gate above reads). The
         # run is at the end of the block: an earlier failure leaves no observation,
         # and none is the right answer for a run that failed.
         #
@@ -4472,8 +4522,7 @@
             # ansible_become set for localhost in the inventory is a variable and
             # beats the keyword, the same value here.
             ansible_become: false
-            ipa_auth_cache_observe_refresh_items: >-
-              {{ ((ipa_sudo_refresh_results | default({})).get('results', []) if ipa_sudo_refresh_results is defined else []) }}
+            ipa_auth_cache_observe_refresh_plan: "{{ ipa_sudo_refresh_plan if ipa_sudo_refresh_plan is defined else {} }}"
             ipa_auth_cache_observation:
               schema: pilot.identity-auth-cache/v1
               action: observe
@@ -4484,10 +4533,9 @@
                 {{ ((ipa_auth_cache_settle.get('stdout', '{}') | from_json).get('dirty')
                     if ipa_auth_cache_settle is defined else none) }}
               refreshed: >-
-                {{ ipa_auth_cache_observe_refresh_items | length > 0 and
-                   (ipa_auth_cache_observe_refresh_items | rejectattr('skipped', 'defined') | rejectattr('unreachable', 'defined')
-                    | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0) | list | length)
-                   == (ipa_auth_cache_observe_refresh_items | length) }}
+                {{ ipa_auth_cache_observe_refresh_plan.get('clients', []) | length > 0 and
+                   ipa_auth_cache_observe_refresh_plan.get('clients', [])
+                   | difference(ipa_auth_cache_observe_refresh_plan.get('done', [])) | length == 0 }}
               acked: "{{ ipa_auth_cache_ack is defined and ipa_auth_cache_ack.get('rc', 1) == 0 }}"
           delegate_to: localhost
           become: false

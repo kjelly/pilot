@@ -303,7 +303,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshHelper(t *testing.T) {
 	// rejected by the helper's own check, because the marker never moves.
 	t.Run("mutation: expire without restart is not convergence", func(t *testing.T) {
 		dir, _ := setup(t)
-		mutated := strings.Replace(program, `, ["systemctl", "restart", "sssd"])`, `,)`, 1)
+		mutated := strings.Replace(program, `, (["systemctl", "restart", "sssd"], "restart"))`, `,)`, 1)
 		if mutated == program {
 			t.Fatal("mutation did not apply: helper no longer lists the restart command")
 		}
@@ -423,11 +423,13 @@ func TestRegression_IdentitySSHCacheSudoRefreshToolIsInstalledByClientApply(t *t
 	}
 }
 
-// The refresh task's own settings, parsed (substring checks would be satisfied
+// The refresh tasks' own settings, parsed (substring checks would be satisfied
 // by the SSH-key refresh task's identical lines): bounded connect and task time
-// (a suspended client otherwise hangs the apply), errors collected for the gate,
-// a gate that derives the clients it expects from the loop's inputs (one
-// resolved list, shared), and a timeout that an inventory value can still change.
+// (a suspended client otherwise hangs the apply), errors collected for the
+// planner and the gate, a gate that derives the clients it expects from the
+// loop's inputs (one resolved list, shared), and a timeout, a number of
+// attempts and a delay that an inventory value can still change. Since #470 the
+// attempts are the tasks of a round file, included once per round.
 func TestRegression_IdentitySSHCacheSudoRefreshTaskShape(t *testing.T) {
 	raw, err := os.ReadFile(sshKeysPlaybook)
 	if err != nil {
@@ -437,60 +439,108 @@ func TestRegression_IdentitySSHCacheSudoRefreshTaskShape(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &plays); err != nil {
 		t.Fatal(err)
 	}
-	if _, shadowed := plays[0]["vars"].(map[string]any)["ipa_identity_sudo_refresh_timeout"]; shadowed {
-		t.Error("ipa_identity_sudo_refresh_timeout is a play var: it would shadow an inventory value (AGENTS.md 4.5 item 3)")
+	for _, name := range []string{"ipa_identity_sudo_refresh_timeout", "ipa_identity_sudo_refresh_attempts", "ipa_identity_sudo_refresh_retry_delay"} {
+		if _, shadowed := plays[0]["vars"].(map[string]any)[name]; shadowed {
+			t.Errorf("%s is a play var: it would shadow an inventory value (AGENTS.md 4.5 item 3)", name)
+		}
 	}
-	var resolve, refresh, gate, ack map[string]any
+	found := map[string]map[string]any{}
 	var walk func([]any)
 	walk = func(all []any) {
 		for _, value := range all {
 			task, _ := value.(map[string]any)
-			switch task["name"] {
-			case "Acknowledge legacy authorization cache recovery":
-				ack = task
-			case sudoRefreshResolve:
-				resolve = task
-			case "Refresh SSSD caches on enrolled FreeIPA clients":
-				refresh = task
-			case sudoRefreshGate:
-				gate = task
-			}
+			found[taskName(task)] = task
 			if inner, ok := task["block"].([]any); ok {
 				walk(inner)
 			}
 		}
 	}
 	walk(plays[0]["tasks"].([]any))
-	if refresh == nil || gate == nil {
-		t.Fatalf("refresh task=%v gate=%v", refresh != nil, gate != nil)
+	ack := found["Acknowledge legacy authorization cache recovery"]
+	resolve, firstPlan, firstRecord, include, gate := found[sudoRefreshResolve], found[sudoRefreshFirstPlan],
+		found[sudoRefreshFirstRecord], found[sudoRefreshInclude], found[sudoRefreshGate]
+	for name, task := range map[string]map[string]any{"resolve": resolve, "first plan": firstPlan, "first record": firstRecord,
+		"include": include, "gate": gate, "acknowledgement": ack} {
+		if task == nil {
+			t.Fatalf("the %s task is missing", name)
+		}
 	}
-	taskVars, _ := refresh["vars"].(map[string]any)
+	roundRaw, err := os.ReadFile(sudoRefreshRoundPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTasks []map[string]any
+	if err := yaml.Unmarshal(roundRaw, &roundTasks); err != nil {
+		t.Fatal(err)
+	}
+	var roundNames []string
+	round := map[string]map[string]any{}
+	for _, task := range roundTasks {
+		roundNames = append(roundNames, taskName(task))
+		round[taskName(task)] = task
+	}
+	if want := []string{sudoRefreshWait, sudoRefreshAttempt, sudoRefreshPlanRound, sudoRefreshRecordRound}; !slices.Equal(roundNames, want) {
+		t.Fatalf("round file tasks = %q; want %q (the plan is recorded last, because every task before it reads it)", roundNames, want)
+	}
+	attempt := round[sudoRefreshAttempt]
+	taskVars, _ := attempt["vars"].(map[string]any)
 	if fmt.Sprint(taskVars["ansible_connect_timeout"]) != "5" || fmt.Sprint(taskVars["ansible_ssh_timeout"]) != "5" {
-		t.Errorf("refresh connect timeouts = %v", taskVars)
+		t.Errorf("attempt connect timeouts = %v", taskVars)
 	}
-	if !strings.Contains(fmt.Sprint(refresh["timeout"]), "ipa_identity_sudo_refresh_timeout | default(60)") {
-		t.Errorf("refresh task timeout must derive from the per-client bound, got %v", refresh["timeout"])
+	if !strings.Contains(fmt.Sprint(attempt["timeout"]), "ipa_identity_sudo_refresh_timeout | default(60)") {
+		t.Errorf("attempt task timeout must derive from the per-client bound, got %v", attempt["timeout"])
 	}
-	if refresh["ignore_errors"] != true || refresh["ignore_unreachable"] != true {
-		t.Errorf("refresh must collect failures for the gate: ignore_errors=%v ignore_unreachable=%v", refresh["ignore_errors"], refresh["ignore_unreachable"])
+	if attempt["ignore_errors"] != true || attempt["ignore_unreachable"] != true {
+		t.Errorf("attempts must collect failures for the planner: ignore_errors=%v ignore_unreachable=%v", attempt["ignore_errors"], attempt["ignore_unreachable"])
 	}
-	// The clients to refresh are resolved once and the loop and the gate both
-	// read that result: two copies of the expression drifted apart before
-	// (a substring test on the deferred hosts hid client-1 behind client-10 in
-	// both). The resolving task is a setter for tasks carrying the same tags
-	// and conditions, so it runs whenever they do (AGENTS.md 4.4).
-	// default([]) on the loop only: an undefined loop fails the task with
-	// "'item' is undefined" even when its `when` is false (--check, option off).
-	// The gate must stay strict so a missing list fails the apply.
-	if got := strings.TrimSpace(fmt.Sprint(refresh["loop"])); got != "{{ ipa_sudo_refresh_clients | default([]) }}" {
-		t.Errorf("refresh loop must read the resolved client list (empty when it was not resolved), got %q", got)
+	if attempt["become"] != true || attempt["become_method"] != "ansible.builtin.sudo" || attempt["delegate_to"] != "{{ item.host }}" {
+		t.Errorf("attempt must run as root on the client it is for: become=%v method=%v delegate_to=%v", attempt["become"], attempt["become_method"], attempt["delegate_to"])
 	}
+	// The round's work is what the plan says is still owed, not the resolved list:
+	// that is how a client that finished is not contacted again.
+	if got := strings.TrimSpace(fmt.Sprint(attempt["loop"])); got != "{{ ipa_sudo_refresh_plan.todo }}" {
+		t.Errorf("attempt loop must read the plan's todo list, got %q", got)
+	}
+	for name, task := range round {
+		conditions := whenList(task)
+		for _, need := range []string{"not ansible_check_mode", "ipa_sudo_refresh_plan.todo | length > 0"} {
+			if !slices.Contains(conditions, need) {
+				t.Errorf("round task %q must carry %q (every task is guarded by the work still owed; a looped include decides its own when before any round runs): %v", name, need, conditions)
+			}
+		}
+		if fmt.Sprint(task["tags"]) != fmt.Sprint(resolve["tags"]) {
+			t.Errorf("round task %q tags = %v; want the resolving task's %v", name, task["tags"], resolve["tags"])
+		}
+	}
+	// The rounds: an include per round, with the tags of the tasks it replaces
+	// (apply: the tags of an include are not inherited by the tasks it includes,
+	// AGENTS.md 4.5 item 8), and the conditions of the task that creates the plan
+	// they read.
+	includeArgs, _ := include["ansible.builtin.include_tasks"].(map[string]any)
+	apply, _ := includeArgs["apply"].(map[string]any)
+	if includeArgs["file"] != sudoRefreshRoundRel || fmt.Sprint(apply["tags"]) != fmt.Sprint(resolve["tags"]) {
+		t.Errorf("the include must read %s with apply tags %v: %v", sudoRefreshRoundRel, resolve["tags"], includeArgs)
+	}
+	loopControl, _ := include["loop_control"].(map[string]any)
+	if loopControl["loop_var"] != "ipa_sudo_refresh_round" || !strings.Contains(fmt.Sprint(include["loop"]), "ipa_sudo_refresh_attempts | default(1)") {
+		t.Errorf("one include per round, over the attempts (default(1): undefined in --check): loop=%v loop_control=%v", include["loop"], loopControl)
+	}
+	if fmt.Sprint(include["when"]) != fmt.Sprint(firstPlan["when"]) || fmt.Sprint(firstRecord["when"]) != fmt.Sprint(firstPlan["when"]) {
+		t.Errorf("the include and the tasks that plan the first round must share their conditions: %v / %v / %v", include["when"], firstPlan["when"], firstRecord["when"])
+	}
+	// The clients to refresh are resolved once and the plan, the loop's expectation
+	// and the gate all read that result: two copies of the expression drifted apart
+	// before (a substring test on the deferred hosts hid client-1 behind client-10
+	// in both). The resolving task is a setter for tasks carrying the same tags and
+	// conditions, so it runs whenever they do (AGENTS.md 4.4). The gate must stay
+	// strict (no default on the list) so a missing list fails the apply.
 	gateVars, _ := gate["vars"].(map[string]any)
 	if got := strings.TrimSpace(fmt.Sprint(gateVars["ipa_sudo_refresh_expected"])); got != "{{ ipa_sudo_refresh_clients }}" {
-		t.Errorf("gate must expect exactly the clients the loop was given, got %q", got)
+		t.Errorf("gate must expect exactly the clients the rounds were given, got %q", got)
 	}
-	if resolve == nil {
-		t.Fatal("the task resolving the clients to refresh is missing")
+	unfinished := fmt.Sprint(gateVars["ipa_sudo_refresh_unfinished"])
+	if !strings.Contains(unfinished, "difference(") || !strings.Contains(unfinished, "ipa_sudo_refresh_plan") || strings.Contains(unfinished, "results") {
+		t.Errorf("gate must subtract the clients the plan recorded as finished from the expected ones, and read nothing else: %v", unfinished)
 	}
 	setFact, _ := resolve["ansible.builtin.set_fact"].(map[string]any)
 	resolveVars, _ := resolve["vars"].(map[string]any)
@@ -506,23 +556,27 @@ func TestRegression_IdentitySSHCacheSudoRefreshTaskShape(t *testing.T) {
 			t.Errorf("deferred hosts passed as a string must be parsed as JSON (missing %q): %s", want, deferred)
 		}
 	}
+	// The attempts and the delay are inventory inputs read with default(), through
+	// differently named facts so that an inventory value is honoured and the fact
+	// does not shadow it.
+	for fact, input := range map[string]string{"ipa_sudo_refresh_attempts": "ipa_identity_sudo_refresh_attempts | default(3)",
+		"ipa_sudo_refresh_retry_delay": "ipa_identity_sudo_refresh_retry_delay | default(5)"} {
+		if !strings.Contains(fmt.Sprint(setFact[fact]), input) {
+			t.Errorf("%s must read the inventory input with its default (%s): %v", fact, input, setFact[fact])
+		}
+	}
 	// The acknowledgement clears the obligation only when no client was left
 	// out, judged from the same list. It runs without the dirty condition the
 	// refresh and the gate have, so the resolving task must not have it either
 	// (the list would be undefined for the acknowledgement), and every
 	// condition of the resolving task must be one the acknowledgement also has.
-	if ack == nil {
-		t.Fatal("the acknowledgement task is missing")
-	}
 	ackWhen := fmt.Sprint(ack["when"])
 	if !strings.Contains(ackWhen, "difference(ipa_sudo_refresh_clients)") || strings.Contains(ackWhen, "pilot_deferred_hosts") {
 		t.Errorf("the acknowledgement must judge deferred clients from the resolved list, got %s", ackWhen)
 	}
-	for _, key := range []string{"tags"} {
-		for name, task := range map[string]map[string]any{"refresh": refresh, "gate": gate, "acknowledgement": ack} {
-			if fmt.Sprint(resolve[key]) != fmt.Sprint(task[key]) {
-				t.Errorf("resolve and %s must share %s: %v / %v", name, key, resolve[key], task[key])
-			}
+	for name, task := range map[string]map[string]any{"include": include, "gate": gate, "acknowledgement": ack, "first plan": firstPlan} {
+		if fmt.Sprint(resolve["tags"]) != fmt.Sprint(task["tags"]) {
+			t.Errorf("resolve and %s must share tags: %v / %v", name, resolve["tags"], task["tags"])
 		}
 	}
 	resolveWhen, _ := resolve["when"].([]any)
@@ -530,7 +584,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshTaskShape(t *testing.T) {
 		t.Fatal("the resolving task has no conditions")
 	}
 	for _, condition := range resolveWhen {
-		for name, task := range map[string]map[string]any{"refresh": refresh, "gate": gate, "acknowledgement": ack} {
+		for name, task := range map[string]map[string]any{"include": include, "gate": gate, "acknowledgement": ack, "first plan": firstPlan} {
 			if conditions, _ := task["when"].([]any); !slices.Contains(conditions, condition) {
 				t.Errorf("resolve has the condition %v that the %s task does not: the %s task could run without the list", condition, name, name)
 			}
@@ -539,15 +593,109 @@ func TestRegression_IdentitySSHCacheSudoRefreshTaskShape(t *testing.T) {
 			t.Errorf("the resolving task must not wait for dirty (the acknowledgement does not): %v", condition)
 		}
 	}
-	if !strings.Contains(fmt.Sprint(gateVars["ipa_sudo_refresh_unfinished"]), "difference(") {
-		t.Errorf("gate must subtract the converged clients from the expected ones: %v", gateVars["ipa_sudo_refresh_unfinished"])
+}
+
+// sudoRefreshRoundFiles returns the round file as runGatewayTasksWithFiles wants
+// it, adapted to the fakes in dir: the attempt task gets the fake host's
+// environment and, unless keepBecome, loses become (the test runs unprivileged;
+// production uses root). The scenarios about a refused or slow sudo keep it and
+// give each client a fake sudo (installFakeSudo).
+func sudoRefreshRoundFiles(t *testing.T, dir string, keepBecome bool) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(sudoRefreshRoundPath)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var tasks []map[string]any
+	if err := yaml.Unmarshal(raw, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	var seen bool
+	for _, task := range tasks {
+		if taskName(task) != sudoRefreshAttempt {
+			continue
+		}
+		seen = true
+		if !keepBecome {
+			delete(task, "become")
+		}
+		task["environment"] = map[string]any{"CACHE_TEST_HOST": "{{ item.host }}", "CACHE_TEST_DIR": dir}
+	}
+	if !seen {
+		t.Fatalf("round file has no task %q", sudoRefreshAttempt)
+	}
+	out, err := yaml.Marshal(tasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{sudoRefreshRoundRel: string(out)}
+}
+
+// installFakeSudo gives each host its own stand-in for sudo (fake-sudo-<host>,
+// all the same script) and returns the inventory variables that make Ansible's
+// real sudo become plugin run it on a local connection with a 1 s become
+// timeout. What it does is read from become-<host> in dir: "sleep" never grants
+// the privilege (the plugin gives up: Ansible's own "Timed out waiting for become
+// success", an unreachable result), "sleep-once" does that for the first call
+// only, "deny" and "deny-once" refuse like sudo without a password (a failed
+// result without a return code). Anything else runs the command. Every call is
+// logged to become-calls, one host per line.
+func installFakeSudo(t *testing.T, dir string, hosts ...string) func(host string) map[string]any {
+	t.Helper()
+	script := `#!/bin/sh
+d=$(dirname "$0")
+host=$(basename "$0" | sed s/^fake-sudo-//)
+echo "$host" >> "$d/become-calls"
+mode=$(cat "$d/become-$host" 2>/dev/null)
+case "$mode" in
+  sleep) sleep 4; exit 0 ;;
+  sleep-once) : > "$d/become-$host"; sleep 4; exit 0 ;;
+  deny) echo "sudo: a password is required" >&2; exit 1 ;;
+  deny-once) : > "$d/become-$host"; echo "sudo: a password is required" >&2; exit 1 ;;
+esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|-u) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+`
+	if err := os.WriteFile(filepath.Join(dir, "fake-sudo"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range hosts {
+		if err := os.Symlink(filepath.Join(dir, "fake-sudo"), filepath.Join(dir, "fake-sudo-"+host)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func(host string) map[string]any {
+		return map[string]any{"ansible_become_exe": filepath.Join(dir, "fake-sudo-"+host), "ansible_local_become_success_timeout": 1}
+	}
+}
+
+// becomeCallsOf returns how many times each host's fake sudo was called.
+func becomeCallsOf(t *testing.T, dir string) map[string]int {
+	t.Helper()
+	counts := map[string]int{}
+	raw, err := os.ReadFile(filepath.Join(dir, "become-calls"))
+	if os.IsNotExist(err) {
+		return counts
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range strings.Fields(string(raw)) {
+		counts[host]++
+	}
+	return counts
 }
 
 // sudoRefreshProductionTasks returns the production tasks of the given names
 // from the identity playbook, in playbook order, adapted to run unprivileged
-// against the fakes in dir: no become, and the refresh task gets the fake
-// host's environment.
+// against the fakes in dir (no become). The refresh attempts themselves are in
+// the round file the looped include reads: see sudoRefreshRoundFiles.
 func sudoRefreshProductionTasks(t *testing.T, dir string, names ...string) []any {
 	t.Helper()
 	raw, err := os.ReadFile(sshKeysPlaybook)
@@ -565,9 +713,6 @@ func sudoRefreshProductionTasks(t *testing.T, dir string, names ...string) []any
 			task := value.(map[string]any)
 			if name, _ := task["name"].(string); slices.Contains(names, name) {
 				delete(task, "become") // test runs unprivileged; production uses root
-				if name == "Refresh SSSD caches on enrolled FreeIPA clients" {
-					task["environment"] = map[string]any{"CACHE_TEST_HOST": "{{ item }}", "CACHE_TEST_DIR": dir}
-				}
 				tasks = append(tasks, task)
 			}
 			if inner, ok := task["block"].([]any); ok {
@@ -618,8 +763,13 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	tasks = append(tasks, map[string]any{"name": "settlement", "tags": []string{"always"},
 		"ansible.builtin.set_fact": map[string]any{"ipa_auth_cache_settle": map[string]any{"stdout": "{{ {'dirty': sudo_test_dirty} | to_json }}"}}})
 	inventory := slices.Clone(tasks)
-	production := sudoRefreshProductionTasks(t, dir, sudoRefreshResolve, "Refresh SSSD caches on enrolled FreeIPA clients", sudoRefreshGate)
+	production := sudoRefreshProductionTasks(t, dir, sudoRefreshPlaybookTasks...)
 	tasks = append(tasks, production...)
+	files := sudoRefreshRoundFiles(t, dir, false)
+	runTasks := func(tasks []any, vars, extra map[string]any, args ...string) ag82Run {
+		t.Helper()
+		return runGatewayTasksWithFiles(t, dir, tasks, vars, extra, files, args...)
+	}
 	vars := withSudoRefresh(t, map[string]any{"ipa_domain": "ipa.pilot.internal", "stage": "sandbox",
 		"ipa_identity_refresh_sssd_cache": true, "sudo_test_dirty": true})
 	// The fake's start-up refresh lands about 1.5 s after the restart and the
@@ -641,7 +791,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	run := func(extra map[string]any, args ...string) ag82Run {
 		t.Helper()
 		reset()
-		return runGatewayTasks(t, dir, tasks, vars, extra, args...)
+		return runTasks(tasks, vars, extra, args...)
 	}
 	expect := func(label string, result ag82Run, success bool, restarted ...string) {
 		t.Helper()
@@ -675,7 +825,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	// was still refreshed.
 	reset()
 	write("no-refresh-client-b", "")
-	partial := runGatewayTasks(t, dir, tasks, vars, nil)
+	partial := runTasks(tasks, vars, nil)
 	if partial.rc == 0 {
 		t.Fatalf("a client without a completed refresh must fail the apply\n%s", partial.raw)
 	}
@@ -697,7 +847,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	reset()
 	write("stale-refresh-client-b", "")
 	write("no-refresh-client-b", "")
-	stale := runGatewayTasks(t, dir, tasks, vars, nil)
+	stale := runTasks(tasks, vars, nil)
 	if stale.rc == 0 {
 		t.Fatalf("a marker written by the stopping instance must not count as the refresh\n%s", stale.raw)
 	}
@@ -707,13 +857,13 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	expect("the stopping instance writes, then the start-up refresh lands", func() ag82Run {
 		reset()
 		write("stale-refresh-client-b", "")
-		return runGatewayTasks(t, dir, tasks, vars, nil)
+		return runTasks(tasks, vars, nil)
 	}(), true, "client-a", "client-b")
 
 	// An unreachable client registers no rc. Real SSH to a closed port, as in
 	// the live run where a suspended client produced this failure.
 	reset()
-	unreachable := runGatewayTasks(t, dir, tasks, vars, map[string]any{"sudo_test_unreachable": true})
+	unreachable := runTasks(tasks, vars, map[string]any{"sudo_test_unreachable": true})
 	if unreachable.rc == 0 {
 		t.Fatalf("an unreachable client must fail the apply\n%s", unreachable.raw)
 	}
@@ -727,7 +877,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	// A deferred-hosts value that cannot be read must fail the apply before
 	// any client is touched, never be read as "nothing deferred".
 	reset()
-	broken := runGatewayTasks(t, dir, tasks, vars, map[string]any{"pilot_deferred_hosts": 5})
+	broken := runTasks(tasks, vars, map[string]any{"pilot_deferred_hosts": 5})
 	if broken.rc == 0 {
 		t.Fatalf("an unreadable pilot_deferred_hosts must fail the apply\n%s", broken.raw)
 	}
@@ -740,7 +890,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	// results. The gate must fail the apply, not read that as nothing to do.
 	reset()
 	withoutResolve := append(slices.Clone(inventory), production[1:]...)
-	starved := runGatewayTasks(t, dir, withoutResolve, vars, nil)
+	starved := runTasks(withoutResolve, vars, nil)
 	if starved.rc == 0 {
 		t.Fatalf("a refresh that could not even start must fail the apply\n%s", starved.raw)
 	}
@@ -751,7 +901,7 @@ func TestRegression_IdentitySSHCacheSudoRefreshPlaybook(t *testing.T) {
 	// A failing restart is the same PARTIAL outcome.
 	reset()
 	write("fail-restart-client-a", "")
-	if r := runGatewayTasks(t, dir, tasks, vars, nil); r.rc == 0 || !strings.Contains(unfinishedClients(r.failures), `[\"client-a\"]`) {
+	if r := runTasks(tasks, vars, nil); r.rc == 0 || !strings.Contains(unfinishedClients(r.failures), `[\"client-a\"]`) {
 		t.Fatalf("restart failure: rc=%d failures=%v", r.rc, r.failures)
 	}
 	_ = os.Remove(filepath.Join(dir, "fail-restart-client-a"))
@@ -784,8 +934,12 @@ func TestRegression_IdentitySSHCacheSudoRefreshDeferredHosts(t *testing.T) {
 	write := installSSHCacheFakes(t, dir)
 	hosts := []string{"client-1", "client-10", "client-2"}
 	tasks := localSudoRefreshClients(hosts...)
-	tasks = append(tasks, sudoRefreshProductionTasks(t, dir, sudoRefreshResolve, "Refresh SSSD caches on enrolled FreeIPA clients",
-		sudoRefreshGate, "Acknowledge legacy authorization cache recovery")...)
+	tasks = append(tasks, sudoRefreshProductionTasks(t, dir, append(slices.Clone(sudoRefreshPlaybookTasks), "Acknowledge legacy authorization cache recovery")...)...)
+	files := sudoRefreshRoundFiles(t, dir, false)
+	runTasks := func(tasks []any, vars, extra map[string]any, args ...string) ag82Run {
+		t.Helper()
+		return runGatewayTasksWithFiles(t, dir, tasks, vars, extra, files, args...)
+	}
 	cacheHelper, err := os.ReadFile("../../playbooks/apply/files/freeipa-ssh-key-cache.py")
 	if err != nil {
 		t.Fatal(err)
@@ -795,20 +949,34 @@ func TestRegression_IdentitySSHCacheSudoRefreshDeferredHosts(t *testing.T) {
 		"ipa_identity_refresh_sssd_cache": true, "sudo_test_dirty": true,
 		"ipa_ssh_cache_program": string(cacheHelper), "ipa_identity_ssh_cache_state_file": statePath})
 	// A refresh that records the host it ran on and fails when no-refresh-<host>
-	// exists, standing in for the helper (same stdin, same exit contract).
+	// exists, standing in for the helper (same stdin and exit contract: JSON with
+	// the result on stdout). Its `plan` mode is the production planner, loaded from
+	// the production file, so only the part that talks to SSSD is replaced.
+	real, err := json.Marshal(readSudoRefreshProgram(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	vars["ipa_sudo_refresh_program"] = `import json, os, sys
-json.load(sys.stdin)
+ns = {"__name__": "production"}
+exec(compile(` + string(real) + `, "production", "exec"), ns)
+data = json.load(sys.stdin)
+if data.get("mode") == "plan":
+    print(json.dumps(ns["plan"](data)))
+    sys.exit(0)
 host, d = os.environ['CACHE_TEST_HOST'], os.environ['CACHE_TEST_DIR']
 with open(d + '/restarts', 'a') as f:
     f.write(host + '\n')
-sys.exit(1 if os.path.exists(d + '/no-refresh-' + host) else 0)
+if os.path.exists(d + '/no-refresh-' + host):
+    print(json.dumps({"ok": False, "reason": "restart-failed", "retry": "none", "message": "stand-in failure"}))
+    sys.exit(1)
+print(json.dumps({"converged": True}))
 `
 	// Every run starts with the obligation recorded, as after a change.
 	runFrom := func(pending bool, args ...string) ag82Run {
 		t.Helper()
 		_ = os.Remove(filepath.Join(dir, "restarts"))
 		write("journal.json", fmt.Sprintf(`{"version": 1, "domain": "ipa.pilot.internal", "users": {}, "auth_pending": %v}`, pending))
-		return runGatewayTasks(t, dir, tasks, vars, nil, args...)
+		return runTasks(tasks, vars, nil, args...)
 	}
 	run := func(args ...string) ag82Run { t.Helper(); return runFrom(true, args...) }
 	pending := func() bool {

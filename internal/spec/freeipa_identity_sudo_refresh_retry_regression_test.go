@@ -1,0 +1,605 @@
+package spec
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// Issue #470: the sudo full refresh made one attempt per client, so a client
+// that was briefly slow to grant sudo (the ssh plugin waits 7 s for the become
+// prompt: an unreachable result) or whose refresh landed after the wait gave up
+// made the whole apply PARTIAL, and only repeating the whole apply cured it. The
+// attempts now run in rounds inside the apply (tasks/freeipa-identity-sudo-
+// refresh-round.yml): a planner (the helper's `plan` mode) reads each round's
+// results, from the structure of Ansible's result and the helper's own JSON,
+// and says which clients are finished, which get another attempt (a full one,
+// or a confirmation that reads the marker again before restarting SSSD again),
+// and which stop with the original diagnostics because trying again cannot
+// help. These tests cover, in order: the planner on result shapes captured from
+// real Ansible (ansible-core 2.19.2: a become timeout, a refused sudo, a task
+// timeout, a missing program), every reason the helper reports read back by the
+// planner, the confirm mode, and the production tasks end to end with real
+// Ansible and its real sudo become plugin pointed at a fake sudo. The shape of
+// an unreachable/refused sudo over real ssh is the same structure (unreachable;
+// failed without a return code) and is captured on a vm-target by the evidence
+// run, not here.
+
+// planSudoRefresh runs the production file in plan mode and returns its JSON.
+func planSudoRefresh(t *testing.T, input map[string]any) (out map[string]any, stderr string, rc int) {
+	t.Helper()
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, rc := runSudoRefreshHelper(t, readSudoRefreshProgram(t), "controller", string(body))
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("plan printed %q (stderr %q): %v", stdout, stderr, err)
+	}
+	return out, stderr, rc
+}
+
+// sudoRefreshReasons reads REASONS from the production file.
+func sudoRefreshReasons(t *testing.T) map[string]string {
+	t.Helper()
+	script := `import json, sys
+ns = {"__name__": "production"}
+exec(compile(open(sys.argv[1]).read(), sys.argv[1], "exec"), ns)
+print(json.dumps(ns["REASONS"]))`
+	out, err := exec.Command("python3", "-B", "-c", script, sudoRefreshProgram).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasons := map[string]string{}
+	if err := json.Unmarshal(out, &reasons); err != nil {
+		t.Fatal(err)
+	}
+	return reasons
+}
+
+func planState(todo ...map[string]any) map[string]any {
+	given := []any{}
+	for _, entry := range todo {
+		given = append(given, entry)
+	}
+	return map[string]any{"todo": given}
+}
+
+func refreshTodo(host string) map[string]any { return map[string]any{"host": host, "mode": "refresh"} }
+
+func TestRegression_IdentitySudoRefreshPlannerReadsRealResultShapes(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	// Result shapes recorded from ansible-core 2.19.2 running this task (a loop
+	// item, ignore_errors and ignore_unreachable) against a local connection whose
+	// sudo is a script: the plugin's own messages, not text written for this test.
+	becomeTimeout := map[string]any{"msg": "Task failed: Timed out waiting for become success.", "unreachable": true}
+	becomeDenied := map[string]any{"failed": true,
+		"msg": "Task failed: Premature end of stream waiting for become success.\n>>> Standard Error\nsudo: a password is required"}
+	taskTimeout := map[string]any{"failed": true, "msg": "Task failed: Timed out after 1 second(s).", "timedout": map[string]any{"period": 1}}
+	programMissing := map[string]any{"failed": true, "msg": "Error executing command.", "rc": 2, "stdout": "", "stderr": ""}
+	helperRC1NoJSON := map[string]any{"failed": true, "msg": "non-zero return code", "rc": 1, "stderr": "boom", "stdout": ""}
+	converged := map[string]any{"rc": 0, "stdout": `{"converged": true, "waited": 2.1}`, "stderr": ""}
+	notConverged := map[string]any{"rc": 0, "stdout": `{"converged": false}`, "stderr": ""}
+	refreshTimeout := map[string]any{"failed": true, "msg": "non-zero return code", "rc": 1,
+		"stdout": `{"before": 5, "restarted": 100, "ok": false, "reason": "refresh-timeout", "retry": "confirm", "message": "did not complete"}`,
+		"stderr": "did not complete"}
+	restartFailed := map[string]any{"failed": true, "msg": "non-zero return code", "rc": 1,
+		"stdout": `{"ok": false, "reason": "restart-failed", "retry": "none", "message": "systemctl restart sssd failed (rc=5); SSSD is active"}`,
+		"stderr": "systemctl restart sssd failed (rc=5); SSSD is active"}
+	// A helper reason the planner does not know must not read as a retryable one.
+	unknownReason := map[string]any{"failed": true, "rc": 1, "stdout": `{"ok": false, "reason": "something-new", "retry": "retrigger"}`, "stderr": "x"}
+
+	cases := []struct {
+		name   string
+		result map[string]any // nil: the task registered nothing for the client
+		reason string         // "" = finished
+		retry  string
+		next   map[string]any // the entry for the next round; nil = none
+		inMsg  string
+	}{
+		{"become timeout (unreachable): another full attempt", becomeTimeout, "unreachable", "retrigger", refreshTodo("c1"), "Timed out waiting for become success"},
+		{"refused sudo (failed, no return code): stop with the diagnostics", becomeDenied, "task-failed", "none", nil, "sudo: a password is required"},
+		{"task timeout: another full attempt", taskTimeout, "task-timeout", "retrigger", refreshTodo("c1"), "Timed out after 1 second"},
+		{"program not found (rc 2, no helper output): stop", programMissing, "helper-no-output", "none", nil, "Error executing command"},
+		{"helper failed without JSON: stop, with its stderr", helperRC1NoJSON, "helper-no-output", "none", nil, "boom"},
+		{"helper exited 0 without a finished refresh: stop", notConverged, "helper-no-output", "none", nil, "without reporting a finished refresh"},
+		{"the refresh did not show in time: confirm it with the attempt's own evidence", refreshTimeout, "refresh-timeout", "confirm",
+			map[string]any{"host": "c1", "mode": "confirm", "before": float64(5), "restarted": float64(100)}, "did not complete"},
+		{"restart failed: stop", restartFailed, "restart-failed", "none", nil, "systemctl restart sssd failed (rc=5)"},
+		{"a reason the planner does not know: stop", unknownReason, "helper-no-output", "none", nil, "x"},
+		{"skipped: stop (never counted as done)", map[string]any{"skipped": true}, "skipped", "none", nil, "skipped"},
+		{"no result for an attempt that was given: stop", nil, "no-result", "none", nil, "registered no result"},
+		{"finished", converged, "", "", nil, ""},
+	}
+	reasons := sudoRefreshReasons(t)
+	covered := map[string]bool{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			results := []any{}
+			if tc.result != nil {
+				row := map[string]any{"item": refreshTodo("c1")}
+				for k, v := range tc.result {
+					row[k] = v
+				}
+				results = append(results, row)
+			}
+			out, stderr, rc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 1, "max_rounds": 3,
+				"clients": []string{"c1"}, "state": planState(refreshTodo("c1")), "results": results})
+			if rc != 0 {
+				t.Fatalf("plan rc=%d stderr=%q out=%v", rc, stderr, out)
+			}
+			todo, _ := out["todo"].([]any)
+			if tc.reason == "" {
+				if fmt.Sprint(out["done"]) != "[c1]" || len(todo) != 0 || fmt.Sprint(out["unfinished"]) != "[]" {
+					t.Fatalf("a finished attempt must be done with nothing left: %v", out)
+				}
+				return
+			}
+			covered[tc.reason] = true
+			last, _ := out["last"].(map[string]any)["c1"].(map[string]any)
+			if last["reason"] != tc.reason || last["retry"] != tc.retry || reasons[tc.reason] != tc.retry && tc.reason != "helper-no-output" {
+				t.Fatalf("last = %v; want reason %q retry %q (table says %q)", last, tc.reason, tc.retry, reasons[tc.reason])
+			}
+			if !strings.Contains(fmt.Sprint(last["message"]), tc.inMsg) {
+				t.Fatalf("the original diagnostics were lost: message %q lacks %q", last["message"], tc.inMsg)
+			}
+			if fmt.Sprint(out["unfinished"]) != "[c1]" || fmt.Sprint(out["done"]) != "[]" {
+				t.Fatalf("an attempt that did not finish must leave the client unfinished: %v", out)
+			}
+			switch {
+			case tc.next == nil && len(todo) != 0:
+				t.Fatalf("no further attempt may be planned, got %v", todo)
+			case tc.next != nil && (len(todo) != 1 || fmt.Sprint(todo[0]) != fmt.Sprint(tc.next)):
+				t.Fatalf("next round = %v; want [%v]", todo, tc.next)
+			}
+		})
+	}
+	// Every reason the planner itself decides on has a case above; the ones the
+	// helper reports are covered by the next test.
+	for _, reason := range []string{"unreachable", "task-timeout", "task-failed", "helper-no-output", "skipped", "no-result"} {
+		if !covered[reason] {
+			t.Errorf("planner-side reason %q has no case", reason)
+		}
+	}
+}
+
+// Rounds: finished clients stay finished and are not contacted again, a client
+// that finishes on a later round is done whatever the earlier rounds saw, and
+// the last allowed attempt plans nothing but keeps the reason.
+func TestRegression_IdentitySudoRefreshPlannerAcrossRounds(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	row := func(host string, extra map[string]any) map[string]any {
+		r := map[string]any{"item": refreshTodo(host)}
+		for k, v := range extra {
+			r[k] = v
+		}
+		return r
+	}
+	unreachable := map[string]any{"msg": "Task failed: Timed out waiting for become success.", "unreachable": true}
+	converged := map[string]any{"rc": 0, "stdout": `{"converged": true}`}
+	clients := []string{"a", "b", "c"}
+	round0, _, rc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 0, "max_rounds": 3, "clients": clients})
+	if rc != 0 || fmt.Sprint(round0["todo"]) != "[map[host:a mode:refresh] map[host:b mode:refresh] map[host:c mode:refresh]]" {
+		t.Fatalf("round 0 must give every client a full first attempt: rc=%d %v", rc, round0)
+	}
+	round1, _, _ := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 1, "max_rounds": 3, "clients": clients, "state": round0,
+		"results": []any{row("a", converged), row("b", unreachable), row("c", unreachable)}})
+	if fmt.Sprint(round1["done"]) != "[a]" || fmt.Sprint(round1["todo"]) != "[map[host:b mode:refresh] map[host:c mode:refresh]]" {
+		t.Fatalf("after round 1: %v", round1)
+	}
+	round2, _, _ := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 2, "max_rounds": 3, "clients": clients, "state": round1,
+		"results": []any{row("b", converged), row("c", unreachable)}})
+	if fmt.Sprint(round2["done"]) != "[a b]" || fmt.Sprint(round2["todo"]) != "[map[host:c mode:refresh]]" || fmt.Sprint(round2["attempts"]) != "map[a:1 b:2 c:2]" {
+		t.Fatalf("after round 2 (b finished on its second attempt, c did not): %v", round2)
+	}
+	if _, stale := round2["last"].(map[string]any)["b"]; stale {
+		t.Fatalf("a client that finished still carries its earlier failure: %v", round2["last"])
+	}
+	round3, _, _ := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 3, "max_rounds": 3, "clients": clients, "state": round2,
+		"results": []any{row("c", unreachable)}})
+	last, _ := round3["last"].(map[string]any)["c"].(map[string]any)
+	if fmt.Sprint(round3["todo"]) != "[]" || fmt.Sprint(round3["unfinished"]) != "[c]" || last["attempts"] != float64(3) || last["reason"] != "unreachable" {
+		t.Fatalf("the last attempt must plan nothing and keep the reason: %v", round3)
+	}
+	// A client the plan does not know about is never reported as done, and a
+	// result the plan did not ask for does not make a client done.
+	stray, _, _ := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 1, "max_rounds": 3, "clients": []string{"a"},
+		"state": planState(refreshTodo("a")), "results": []any{row("stranger", converged)}})
+	if fmt.Sprint(stray["done"]) != "[]" || fmt.Sprint(stray["unfinished"]) != "[a]" {
+		t.Fatalf("a result for a client that was not asked cannot finish another: %v", stray)
+	}
+	// Malformed input fails loudly (a planner that guessed would let the apply pass).
+	_, stderr, rc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 1})
+	if rc != 1 || !strings.Contains(stderr, "clients") {
+		t.Fatalf("a plan without clients must fail: rc=%d stderr=%q", rc, stderr)
+	}
+}
+
+// Every reason the helper reports, produced by the real helper against the fakes
+// and read back by the planner: the table in REASONS (one file for both) says
+// what happens next, and a reason added to one side without the other fails.
+func TestRegression_IdentitySudoRefreshHelperReasonsAreReadByThePlanner(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	program := readSudoRefreshProgram(t)
+	const input = `{"domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2}`
+	future := "9999999999"
+	cases := []struct {
+		reason string
+		retry  string
+		input  string
+		setup  map[string]string
+	}{
+		{"invalid-input", "none", `{"domain": "x;rm -rf /"}`, nil},
+		{"marker-unreadable", "none", input, map[string]string{"ldb-mode-h": "ldbsearch-no-db"}},
+		{"marker-read-timeout", "retrigger", input, map[string]string{"hang-ldb-before-h": ""}},
+		{"expire-failed", "none", input, map[string]string{"fail-global-h": ""}},
+		{"expire-timeout", "retrigger", input, map[string]string{"hang-global-h": ""}},
+		{"restart-failed", "none", input, map[string]string{"fail-restart-h": ""}},
+		{"restart-timeout", "retrigger", input, map[string]string{"hang-restart-h": ""}},
+		{"refresh-timeout", "confirm", input, map[string]string{"no-refresh-h": ""}},
+		{"refresh-not-confirmed", "retrigger", `{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2, "before": 1, "restarted": ` + future + `}`, nil},
+	}
+	reasons := sudoRefreshReasons(t)
+	covered := map[string]bool{}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			dir := t.TempDir()
+			write := installSSHCacheFakes(t, dir)
+			write("calls", "")
+			for name, value := range tc.setup {
+				write(name, value)
+			}
+			stdout, stderr, rc := runSudoRefreshHelper(t, program, "h", tc.input)
+			var reported map[string]any
+			if err := json.Unmarshal([]byte(stdout), &reported); err != nil || rc != 1 {
+				t.Fatalf("rc=%d stdout=%q stderr=%q: want exit 1 and one JSON object", rc, stdout, stderr)
+			}
+			if reported["ok"] != false || reported["reason"] != tc.reason || reported["retry"] != tc.retry || reasons[tc.reason] != tc.retry {
+				t.Fatalf("helper reported %v; want reason %q retry %q (table %q)", reported, tc.reason, tc.retry, reasons[tc.reason])
+			}
+			if strings.TrimSpace(stderr) != reported["message"] {
+				t.Fatalf("stderr %q and the JSON message %q must say the same thing", stderr, reported["message"])
+			}
+			out, _, prc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": 1, "max_rounds": 3, "clients": []string{"h"},
+				"state": planState(refreshTodo("h")), "results": []any{map[string]any{"item": refreshTodo("h"), "failed": true, "rc": 1,
+					"msg": "non-zero return code", "stdout": stdout, "stderr": stderr}}})
+			todo, _ := out["todo"].([]any)
+			last, _ := out["last"].(map[string]any)["h"].(map[string]any)
+			if prc != 0 || last["reason"] != tc.reason || last["retry"] != tc.retry {
+				t.Fatalf("the planner read %v; want reason %q retry %q", last, tc.reason, tc.retry)
+			}
+			switch tc.retry {
+			case "none":
+				if len(todo) != 0 {
+					t.Fatalf("a reason with retry none planned %v", todo)
+				}
+			case "retrigger":
+				if len(todo) != 1 || todo[0].(map[string]any)["mode"] != "refresh" {
+					t.Fatalf("retrigger must plan a full attempt, got %v", todo)
+				}
+			case "confirm":
+				entry, _ := todo[0].(map[string]any)
+				if len(todo) != 1 || entry["mode"] != "confirm" || entry["before"] != reported["before"] || entry["restarted"] != reported["restarted"] || reported["restarted"] == nil {
+					t.Fatalf("confirm must plan a read of the same attempt's marker (before %v, restarted %v), got %v", reported["before"], reported["restarted"], todo)
+				}
+			}
+			covered[tc.reason] = true
+		})
+	}
+	// tool-missing needs a PATH without the tool, so it is its own case.
+	t.Run("tool-missing", func(t *testing.T) {
+		python, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip(err)
+		}
+		dir := t.TempDir()
+		installSSHCacheFakes(t, dir)
+		bin := t.TempDir()
+		for _, name := range []string{"sss_cache", "systemctl"} {
+			if err := os.Symlink(filepath.Join(dir, name), filepath.Join(bin, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(python, "-c", program)
+		cmd.Stdin = strings.NewReader(input)
+		cmd.Env = append(os.Environ(), "PATH="+bin, "CACHE_TEST_HOST=h")
+		out, _ := cmd.Output()
+		var reported map[string]any
+		if err := json.Unmarshal(out, &reported); err != nil || reported["reason"] != "tool-missing" || reported["retry"] != "none" ||
+			!strings.Contains(fmt.Sprint(reported["message"]), "ldbsearch not found") {
+			t.Fatalf("reported %q: %v", out, err)
+		}
+		covered["tool-missing"] = true
+	})
+	for reason := range reasons {
+		switch reason {
+		case "unreachable", "task-timeout", "task-failed", "helper-no-output", "skipped", "no-result":
+			continue // decided by the planner from Ansible's result, covered above
+		}
+		if !covered[reason] {
+			t.Errorf("the helper reason %q has no case: a reason nobody produces is a retry decision nobody tested", reason)
+		}
+	}
+}
+
+// Confirm mode reads the marker and touches nothing: an earlier attempt's
+// refresh that landed after it gave up is accepted without another restart, one
+// that never landed is not, and neither is the stopping instance's own write.
+func TestRegression_IdentitySudoRefreshConfirmReadsOnly(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	program := readSudoRefreshProgram(t)
+	for _, tc := range []struct {
+		name   string
+		marker string // the marker the cache holds now ("" = the fake's default, 1)
+		before string
+		want   bool
+	}{
+		{"the refresh landed after the earlier attempt gave up", "4000000000", "1", true},
+		{"the marker is still the one from before the restart", "1", "1", false},
+		{"a marker not later than the restart is not the start-up refresh", "50", "1", false},
+		{"no refresh ever completed before and none has now", "", "null", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := installSSHCacheFakes(t, dir)
+			write("calls", "")
+			if tc.marker != "" {
+				write("marker-h", tc.marker)
+			}
+			if tc.before == "null" {
+				write("ldb-mode-h", "ldbsearch-no-container")
+			}
+			input := fmt.Sprintf(`{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2, "before": %s, "restarted": 100}`, tc.before)
+			stdout, stderr, rc := runSudoRefreshHelper(t, program, "h", input)
+			if tc.want != (rc == 0 && strings.Contains(stdout, `"confirmed": true`)) {
+				t.Fatalf("rc=%d stdout=%q stderr=%q; want accepted=%v", rc, stdout, stderr, tc.want)
+			}
+			if !tc.want && !strings.Contains(stderr, "was not confirmed within 2s") {
+				t.Fatalf("a refusal must say it was not confirmed: %q", stderr)
+			}
+			if got := readSSHCacheCalls(t, dir); len(got) != 0 || len(restartsOf(t, dir)) != 0 || len(systemctlCallsOf(t, dir)) != 0 {
+				t.Fatalf("confirm touched SSSD: sss_cache %v, systemctl %v", got, systemctlCallsOf(t, dir))
+			}
+		})
+	}
+	t.Run("it needs the restart time of the attempt it confirms", func(t *testing.T) {
+		dir := t.TempDir()
+		installSSHCacheFakes(t, dir)
+		_, stderr, rc := runSudoRefreshHelper(t, program, "h", `{"mode": "confirm", "domain": "ipa.pilot.internal"}`)
+		if rc != 1 || !strings.Contains(stderr, "restart time") {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr)
+		}
+	})
+}
+
+// sudoRefreshRetryEnv is the production refresh tasks run through real Ansible
+// against the fakes, with the real become plugin on a fake sudo per client.
+type sudoRefreshRetryEnv struct {
+	t       *testing.T
+	dir     string
+	write   func(name, value string)
+	tasks   []any
+	files   map[string]string
+	vars    map[string]any
+	journal string
+}
+
+func newSudoRefreshRetryEnv(t *testing.T) *sudoRefreshRetryEnv {
+	t.Helper()
+	dir := t.TempDir()
+	e := &sudoRefreshRetryEnv{t: t, dir: dir, write: installSSHCacheFakes(t, dir), journal: filepath.Join(dir, "journal.json")}
+	sudoVars := installFakeSudo(t, dir, "client-a", "client-b")
+	for _, host := range []string{"client-a", "client-b"} {
+		vars := map[string]any{"name": host, "groups": "freeipa-client", "ansible_connection": "local"}
+		for k, v := range sudoVars(host) {
+			vars[k] = v
+		}
+		e.tasks = append(e.tasks, map[string]any{"name": "test inventory " + host, "tags": []string{"always"}, "ansible.builtin.add_host": vars})
+	}
+	e.tasks = append(e.tasks,
+		map[string]any{"name": "settlement", "tags": []string{"always"},
+			"ansible.builtin.set_fact": map[string]any{"ipa_auth_cache_settle": map[string]any{"stdout": "{{ {'dirty': true} | to_json }}"}}},
+		// Stands for everything that precedes the refresh in a real apply (the FreeIPA
+		// writes, the user reconcile): it must run once however many rounds follow.
+		map[string]any{"name": "stand-in for the FreeIPA writes", "tags": []string{"always"}, "changed_when": false,
+			"ansible.builtin.shell": "echo write >> " + filepath.Join(dir, "writes")})
+	e.tasks = append(e.tasks, sudoRefreshProductionTasks(t, dir, append(slices.Clone(sudoRefreshPlaybookTasks), "Acknowledge legacy authorization cache recovery")...)...)
+	e.files = sudoRefreshRoundFiles(t, dir, true)
+	cacheHelper, err := os.ReadFile("../../playbooks/apply/files/freeipa-ssh-key-cache.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.vars = withSudoRefresh(t, map[string]any{"ipa_domain": "ipa.pilot.internal", "stage": "sandbox", "ipa_identity_refresh_sssd_cache": true,
+		"ipa_ssh_cache_program": string(cacheHelper), "ipa_identity_ssh_cache_state_file": e.journal})
+	// The fake start-up refresh lands 1.5 s after the restart and the helper polls
+	// once a second: three seconds leave room for the second poll.
+	e.vars["ipa_identity_sudo_refresh_timeout"] = 3
+	e.vars["ipa_identity_sudo_refresh_attempts"] = 3
+	return e
+}
+
+func (e *sudoRefreshRetryEnv) run(extra map[string]any) ag82Run {
+	e.t.Helper()
+	e.write("journal.json", `{"version": 1, "domain": "ipa.pilot.internal", "users": {}, "auth_pending": true}`)
+	return runGatewayTasksWithFiles(e.t, e.dir, e.tasks, e.vars, extra, e.files)
+}
+
+func (e *sudoRefreshRetryEnv) pending() bool {
+	e.t.Helper()
+	raw, err := os.ReadFile(e.journal)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return strings.Contains(string(raw), `"auth_pending": true`)
+}
+
+// calls says, per host, how often sudo was asked for, SSSD was restarted and its
+// cache expired, and how many times the FreeIPA stand-in ran.
+func (e *sudoRefreshRetryEnv) calls() (become map[string]int, restarts map[string]int, expiries map[string]int, writes int) {
+	e.t.Helper()
+	restarts, expiries = map[string]int{}, map[string]int{}
+	for _, host := range restartsOf(e.t, e.dir) {
+		restarts[host]++
+	}
+	for _, call := range readSSHCacheCalls(e.t, e.dir) {
+		expiries[strings.TrimSuffix(call, "/*")]++
+	}
+	if raw, err := os.ReadFile(filepath.Join(e.dir, "writes")); err == nil {
+		writes = len(strings.Fields(string(raw)))
+	}
+	return becomeCallsOf(e.t, e.dir), restarts, expiries, writes
+}
+
+// The scenarios of the Issue. Each failure that must be retried is injected
+// into the client's sudo or SSSD; only Ansible and the processes SSSD tools
+// would be are real or fakes of real captures, the decisions are the production
+// tasks' own.
+func TestRegression_IdentitySudoRefreshRetriesWithinTheApply(t *testing.T) {
+	gate := func(result ag82Run) string { return unfinishedClients(result.failures) }
+	counts := func(m map[string]int) string { return fmt.Sprint(m) }
+
+	t.Run("AC1: one client's first attempt times out becoming root, its second succeeds", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("become-client-b", "sleep-once")
+		result := e.run(nil)
+		become, restarts, expiries, writes := e.calls()
+		if result.rc != 0 || gate(result) != "" {
+			t.Fatalf("a transient become timeout must be absorbed by the retry: rc=%d failures=%v\n%s", result.rc, result.failures, result.raw)
+		}
+		// Only the client that failed is contacted again; the client that finished
+		// is not, and neither is anything before the refresh.
+		if counts(become) != "map[client-a:1 client-b:2]" || counts(restarts) != "map[client-a:1 client-b:1]" || counts(expiries) != "map[client-a:1 client-b:1]" || writes != 1 {
+			t.Fatalf("sudo calls %v, restarts %v, expiries %v, FreeIPA stand-in ran %d times", become, restarts, expiries, writes)
+		}
+		if e.pending() {
+			t.Fatal("every client finished: the obligation must be acknowledged")
+		}
+	})
+
+	t.Run("AC1 control: with one attempt the same failure is PARTIAL (the behaviour before #470)", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("become-client-b", "sleep-once")
+		result := e.run(map[string]any{"ipa_identity_sudo_refresh_attempts": 1})
+		become, _, _, _ := e.calls()
+		if result.rc == 0 || !strings.Contains(gate(result), `[\"client-b\"]`) || counts(become) != "map[client-a:1 client-b:1]" || !e.pending() {
+			t.Fatalf("rc=%d become=%v pending=%v failures=%v", result.rc, become, e.pending(), result.failures)
+		}
+	})
+
+	t.Run("AC3: a client that keeps timing out is retried a bounded number of times, then PARTIAL names it", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("become-client-b", "sleep")
+		result := e.run(nil)
+		become, restarts, _, writes := e.calls()
+		message := gate(result)
+		if result.rc == 0 || counts(become) != "map[client-a:1 client-b:3]" || counts(restarts) != "map[client-a:1]" || writes != 1 {
+			t.Fatalf("rc=%d sudo calls %v restarts %v writes %d\n%s", result.rc, become, restarts, writes, result.raw)
+		}
+		for _, want := range []string{`[\"client-b\"]`, "PARTIAL", `\"reason\": \"unreachable\"`, `\"attempts\": 3`, "Timed out waiting for become success", "FreeIPA changes are retained"} {
+			if !strings.Contains(message, want) {
+				t.Fatalf("the gate message lacks %q: %s", want, message)
+			}
+		}
+		if strings.Contains(message, "client-a") {
+			t.Fatalf("the client that finished is listed as unfinished: %s", message)
+		}
+		if !e.pending() {
+			t.Fatal("a client never finished: FreeIPA changes stay owed (the journal obligation must not be acknowledged)")
+		}
+	})
+
+	t.Run("AC3: a refused sudo is not retried and keeps its diagnostics", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("become-client-b", "deny")
+		result := e.run(nil)
+		become, restarts, _, _ := e.calls()
+		message := gate(result)
+		if result.rc == 0 || counts(become) != "map[client-a:1 client-b:1]" || counts(restarts) != "map[client-a:1]" {
+			t.Fatalf("a refused sudo must not be tried again: rc=%d sudo calls %v restarts %v\n%s", result.rc, become, restarts, result.raw)
+		}
+		for _, want := range []string{`[\"client-b\"]`, "PARTIAL", "sudo: a password is required", `\"reason\": \"task-failed\"`, `\"retry\": \"none\"`, `\"attempts\": 1`} {
+			if !strings.Contains(message, want) {
+				t.Fatalf("the gate message lacks %q: %s", want, message)
+			}
+		}
+		if !e.pending() {
+			t.Fatal("the obligation must stay owed")
+		}
+	})
+
+	t.Run("AC3: a failing restart is not retried either", func(t *testing.T) {
+		e := newSudoRefreshRetryEnv(t)
+		e.write("fail-restart-client-b", "")
+		result := e.run(nil)
+		become, restarts, _, _ := e.calls()
+		if result.rc == 0 || counts(become) != "map[client-a:1 client-b:1]" || counts(restarts) != "map[client-a:1 client-b:1]" ||
+			!strings.Contains(gate(result), `\"reason\": \"restart-failed\"`) {
+			t.Fatalf("rc=%d sudo calls %v restarts %v failures=%v", result.rc, become, restarts, result.failures)
+		}
+	})
+
+	// The refresh lands after the first attempt gave up waiting (3 s): the next
+	// round reads the marker first and finds it, so SSSD is not restarted twice.
+	// With the pause long enough the refresh is there on the first read; with no
+	// pause it lands while the confirmation is still waiting.
+	for _, delay := range []int{0, 3} {
+		t.Run(fmt.Sprintf("AC2: the refresh lands after the first wait gave up, pause %d s: confirmed, no second restart", delay), func(t *testing.T) {
+			e := newSudoRefreshRetryEnv(t)
+			e.write("late-refresh-client-b", "4.5")
+			result := e.run(map[string]any{"ipa_identity_sudo_refresh_retry_delay": delay})
+			become, restarts, expiries, _ := e.calls()
+			if result.rc != 0 || gate(result) != "" {
+				t.Fatalf("rc=%d failures=%v\n%s", result.rc, result.failures, result.raw)
+			}
+			if counts(restarts) != "map[client-a:1 client-b:1]" || counts(expiries) != "map[client-a:1 client-b:1]" || counts(become) != "map[client-a:1 client-b:2]" {
+				t.Fatalf("restarts %v, expiries %v, sudo calls %v: the confirmation must read, not restart", restarts, expiries, become)
+			}
+			if e.pending() {
+				t.Fatal("confirmed: the obligation must be acknowledged")
+			}
+		})
+	}
+
+	// No evidence of a refresh at all (SSSD cannot reach FreeIPA, or the only write
+	// is the stopping instance's own): the confirmation fails and only then is the
+	// refresh triggered again, once, with the attempts bounded.
+	for name, setup := range map[string][]string{
+		"SSSD never refreshes":               {"no-refresh-client-b"},
+		"only the stopping instance's write": {"no-refresh-client-b", "stale-refresh-client-b"},
+	} {
+		t.Run("AC2: no evidence of the refresh, "+name+": confirm, then trigger again, then PARTIAL", func(t *testing.T) {
+			e := newSudoRefreshRetryEnv(t)
+			for _, file := range setup {
+				e.write(file, "")
+			}
+			result := e.run(nil)
+			become, restarts, expiries, _ := e.calls()
+			message := gate(result)
+			// Round 1 restarts, round 2 only reads, round 3 (no evidence) restarts again.
+			if result.rc == 0 || counts(restarts) != "map[client-a:1 client-b:2]" || counts(expiries) != "map[client-a:1 client-b:2]" || counts(become) != "map[client-a:1 client-b:3]" {
+				t.Fatalf("rc=%d restarts %v expiries %v sudo calls %v\n%s", result.rc, restarts, expiries, become, result.raw)
+			}
+			for _, want := range []string{`[\"client-b\"]`, "PARTIAL", `\"attempts\": 3`, "sudoLastFullRefreshTime before="} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("the gate message lacks %q: %s", want, message)
+				}
+			}
+			if !e.pending() {
+				t.Fatal("the obligation must stay owed")
+			}
+		})
+	}
+}

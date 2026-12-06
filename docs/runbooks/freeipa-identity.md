@@ -567,12 +567,24 @@ clients 執行快取更新：`sss_cache -E`、重啟 SSSD，並等到該 client 
 `sudoLastFullRefreshTime` 變成一個重啟前沒有的新值、且晚於重啟完成的那一秒（每台上限 60 秒，
 `ipa_identity_sudo_refresh_timeout`；只有 `sss_cache -E` 不會讓新套用的 sudo 規則出現，見
 issue #214。舊的 SSSD 實例在重啟當秒寫入的值、或時鐘往回調之後比重啟時間還新的舊值，都不算完成）。
-任何一台沒完成就以
-`Authorization cache refresh PARTIAL` 失敗並列出那些 client，下一次相同的 apply 會重做。
+同一次 apply 裡，每台
+client 最多嘗試 `ipa_identity_sudo_refresh_attempts` 次（預設 3，範圍 1–10；設成 1 就是只試一次的舊行為），
+每輪之間等 `ipa_identity_sudo_refresh_retry_delay` 秒（預設 5，範圍 0–60）。只有暫時性的失敗才會再試：
+成為 root 逾時（`Timed out waiting for become success`，Ansible 把它當成 unreachable，`until`／`retries`
+不會重跑它）、連不上、task 逾時、`sss_cache -E`／重啟／讀 marker 逾時，以及重啟後 60 秒內沒看到刷新。
+已完成的 client 保留成功、不再被連線；FreeIPA 的寫入與使用者 reconcile 也不會因為重試而重做。重啟之後
+「刷新沒在等待時間內出現」時，下一輪先只讀 marker 確認，不再 `sss_cache -E`、也不再重啟 SSSD：那次
+刷新已經完成就算成功；讀不到任何證據才整個重做一次（含重啟）。明確的拒絕不重試，原始診斷原樣留在訊息裡：
+`sudo: a password is required`、找不到 `sss_cache` 或 `ldbsearch`、`sss_cache -E` 或重啟失敗、輸入無效、
+helper 沒有輸出。嘗試用完或不可重試的 client 讓 apply 以
+`Authorization cache refresh PARTIAL` 失敗，訊息列出尚未完成的 client、嘗試次數與最後一次的原因；
+FreeIPA 的變更保留，journal 的待更新義務不 ack，下一次相同的 apply 補做。
 client 需要 `ldb-tools`（`freeipa-client-apply.yml` 安裝；較舊的 client 沒有它時，這一步會以
 `ldbsearch not found; … re-run freeipa-client-apply.yml` 失敗並列為 PARTIAL，重跑一次 client apply 即可）。
 成本：clients 是逐台序列處理，每台約 10 秒（SSSD 啟動後約 10 秒才做 sudo full refresh）；一台無回應
-最多 90 秒、SSSD 連不上 FreeIPA 最多 60 秒。`sss_cache -E` 或重啟失敗（含逾時）時，helper 會再用
+最多 90 秒、SSSD 連不上 FreeIPA 最多 60 秒。每多一輪重試，那些還沒完成的 client 最多再多一次這個
+時間，再加上輪與輪之間的等待；已經完成的 client 沒有額外成本，所以一台持續逾時的 client 最壞約
+`attempts` 倍（預設 3 倍）的單台時間，加上 `attempts - 1` 次等待。`sss_cache -E` 或重啟失敗（含逾時）時，helper 會再用
 `systemctl is-active sssd` 檢查 SSSD 的實際狀態，沒在跑就啟動它，並把結果寫進錯誤訊息
 （`SSSD is active`、`SSSD was inactive and was started`、`… could not be started`）；該 client 仍然列為
 PARTIAL，不會因此被當成已完成。每次有授權變更的 apply 都會重啟每台 client 的 SSSD。重啟期間實測
@@ -1425,3 +1437,4 @@ refresh`，或以 `PARTIAL` 失敗，重跑相同的 apply（或 `--tags client-
 | 2026-10-31 | v1.6 | §3 名冊範例與說明改為 schema v3（`schema_version: 3`、`grants: []`，netgroups 註明 v2 起支援），新增第 5 步 `pilot roster lint --vault-password-file`（加密名冊在記憶體內解密），附本機實跑輸出；§4.1 編輯後先跑該步；§0.5 補上範例名冊與該步的事實。未重跑目標主機：v2 → v3 只改版本號並加空的 `grants: []`，與 `EnsureRosterCurrent` 載入時套用的升級相同，apply playbook 對 v2/v3 的差別只在允許的頂層 key | pilot |
 | 2026-11-16 | v1.7 | §3 新增「名冊裡的 `{{ 變數 }}` 引用」（issue #165）：`pilot roster lint --vars-file` 與 `pilot deploy`／`pilot reconcile` 對 `freeipa-identity`、`freeipa-nfs-server` 的前置檢查，名冊密碼欄位引用的變數沒有任何地方定義就在計畫、預覽與連線之前拒絕（只列名稱，不印值）。apply 對這類引用是在 no_log task 失敗、`fatal:` 結果行被遮蔽，所以是執行到一半、前面的相依元件已套用完才失敗；這個檢查把失敗移到任何東西執行之前。判斷只看 playbook 真的會展開的欄位（`freeipa.server: null` 算已宣告、空字串不算）、兩支 playbook 自己定義的名稱（`stage`、`ipa_realm`…）算已定義，lint 對每個 admin／user 引用都報、deploy／reconcile 只判斷這次會展開的欄位；以上都對 ansible-core 2.19.2 實跑 oracle 驗證，附本機實跑輸出。沒有對 vm-target 重跑 apply：檢查不改變 playbook 的行為 | pilot |
 | 2026-11-17 | v1.8 | §3「名冊裡的 `{{ 變數 }}` 引用」修正 PR #341 review 的兩個 P2（原則：寧可不判斷，也不拒絕一個能跑的 run）。(1) `!unsafe` 標在包住值的任何 mapping／list 上（`users:`、使用者、`password:`、`freeipa:`、`admin:`、整份名冊 `--- !unsafe`）時值是字面文字，原本只看值自己的 tag，會誤擋；經 alias 或 merge key 被 `!unsafe` 與一般部分共用的值，Ansible 展不展開取決於載入器建構文件的順序（對 2.19.2 與 2.19.15 實測兩個方向都存在），改為「不判斷」並印一行略過（`internal/inventory/roster_yaml_trust.go` 的信任圖，每份文件算一次、線性時間；單純沿查找路徑往下傳 `!unsafe` 不夠，`TestRosterUnsafeScopeMatchesAnsible` 有分開兩種作法的列）。(2) identity 是否展開 admin 密碼取決於兩個 fact，現在是三態（是／否／無法判斷）：`freeipa.server` 是單獨的 `{{ name }}` 時，與 `ipa_admin_password`（`default(x, true)` 的真值規則）一樣，用這次執行實際生效的變數（`ansible-inventory --list` 的原始值）解開，連續 `{{ name }}` 最多 8 層，結尾是字面值、`!unsafe` 值或沒人定義的名稱；其他（filter、前後有文字、行內 `!vault`、playbook 自己定義的名稱、只用 `-e` 傳入、循環）是「無法判斷」，不拒絕，印一行 `roster 變數引用檢查已略過：…` 只列欄位與變數名稱。原本把任何樣板都當成「已宣告」、把原始值的樣板字串當成「有提供」，會漏掉 `{{ srv }}` 展開成空字串、`ipa_admin_password: '{{ empty }}'` 這類 apply 會失敗的 run；blank 改用 Python `str.strip` 的空白定義。同一批也處理：沒有 `schema_version` 的名冊 identity playbook 整份忽略（oracle 實測 PASS，原本誤擋使用者密碼引用）、無法判斷的欄位（filter、區塊、被共用的值）與 `freeipa_roster_file` 不是字串現在都印略過行（原本靜默）。oracle 對 ansible-core 2.19.2 與 2.19.15 實跑：inventory 套件的 `TestRosterUnsafeScopeMatchesAnsible`（鑑別性列：certain 列與 Ansible 完全一致，ambiguous 列只可能是 Ansible 失敗集合的子集）、`TestAnsibleTagsMatchTheClassifier` 的 unsafe scope 子測試（用載入器本身驗證分類，並證明兩種結果都存在）、cmd 的 `TestPrecheckRosterReferencesFactsMatchAnsible`（真的 `ansible-inventory` 加 `precheckRosterReferences`，對同一組檔案跑真的 playbook pre_tasks；共用 harness 抽到 `internal/rosteroracletest`）；這三個都進了 `make identity-secret-test`。未動 playbook、contract、spec；沒有對 vm-target 重跑 apply（檢查不改變 playbook 的行為）；其他只看葉節點的呼叫端（名冊 admin 密碼的比對、同步、使用者初始密碼檢查等八處）維持原行為 | pilot |
+| 2026-12-07 | v1.9 | §4.4（issue #470）：clients 的 sudo 快取更新在同一次 apply 內對每台 client 有限次重試（`ipa_identity_sudo_refresh_attempts`，預設 3，範圍 1–10；`ipa_identity_sudo_refresh_retry_delay`，預設 5 秒，範圍 0–60），原本每台只試一次，成為 root 逾時（Ansible 視為 unreachable）或重啟後 60 秒內沒看到刷新就以 `Authorization cache refresh PARTIAL` 結束，要完整重跑才補得回。只有暫時性的失敗才重試；已完成的 client 不再連線、FreeIPA 寫入與使用者 reconcile 不重做；重啟後刷新沒在時限內出現時，下一輪先只讀 marker 確認，不再重啟 SSSD；明確的拒絕、缺工具、`sss_cache -E` 或重啟失敗不重試且保留原始診斷。全部 client 驗證才算成功，否則保留 FreeIPA 變更與待更新義務並列出未完成的 client 與最後的原因。vm-target 實跑待 candidate 凍結後由 Root 產生，見 `docs/evidence/freeipa-identity-sudo-cache/LATEST.md` 與 `issue-470.md`；§0.5 的快照仍是 issue #214 的那一次實跑，沒有更新 | pilot |

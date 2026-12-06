@@ -1,0 +1,114 @@
+---
+# One round of the SSSD sudo full refresh on the enrolled clients
+# (freeipa-identity-apply.yml, "Refresh SSSD caches on enrolled FreeIPA
+# clients"; issue #470). Included once per round by a looped include_tasks, so
+# a client that failed for a transient reason gets another attempt in the same
+# apply, while the FreeIPA writes and the user reconcile before it do not run
+# again and clients that already finished are not contacted again.
+#
+# Why rounds and not `until`/`retries`: Ansible does not re-run an unreachable
+# result (the connection error is raised outside the retry loop, and a become
+# timeout is exactly that), and a refused privilege escalation has no return
+# code to test. So every round runs the attempts, then `plan` (the same helper
+# file the clients run, so the reasons it reports and the planner that reads them
+# cannot drift apart) classifies each result from the structure of Ansible's
+# result and decides, per client: finished, another attempt of the same kind
+# ("refresh": expire, restart, wait), a confirmation ("confirm": the restart
+# happened and the refresh did not show in time, so read the marker again and
+# restart again only without evidence), or stop with the original diagnostics
+# (a refused sudo, a missing tool, a failing restart).
+#
+# Every task here is guarded by the same fact, ipa_sudo_refresh_plan.todo, which
+# only the last task changes. A looped include evaluates its own `when` for all
+# rounds before the first included task runs, so the per-round decision is made
+# by these tasks, at run time. Input facts (set by the resolving task and the
+# first-round plan in the playbook): ipa_sudo_refresh_clients,
+# ipa_sudo_refresh_attempts, ipa_sudo_refresh_retry_delay,
+# ipa_sudo_refresh_plan; the round number is ipa_sudo_refresh_round.
+
+- name: "Wait before the next sudo full refresh attempt"
+  ansible.builtin.wait_for:
+    timeout: "{{ ipa_sudo_refresh_retry_delay | int }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - ipa_sudo_refresh_round | int > 1
+    - ipa_sudo_refresh_retry_delay | int > 0
+    - ipa_sudo_refresh_plan.todo | length > 0
+  tags: [identity, client-cache]
+
+- name: "Run one sudo full refresh attempt on each client that still owes one"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ ipa_sudo_refresh_program }}"
+    stdin: >-
+      {{ {'mode': item.mode, 'domain': ipa_domain,
+          'timeout': ipa_identity_sudo_refresh_timeout | default(60) | int,
+          'before': item.before | default(none),
+          'restarted': item.restarted | default(none)} | to_json }}
+  delegate_to: "{{ item.host }}"
+  become: true
+  become_method: ansible.builtin.sudo
+  vars:
+    ansible_connect_timeout: 5
+    ansible_ssh_timeout: 5
+  timeout: "{{ (ipa_identity_sudo_refresh_timeout | default(60) | int) + 30 }}"
+  # `--limit` does not constrain delegated connections. pilot passes
+  # pilot_deferred_hosts after availability resolution, and the resolving task
+  # leaves those clients out of the list, so intentionally offline optional
+  # clients are not re-contacted by this cross-host task.
+  loop: "{{ ipa_sudo_refresh_plan.todo }}"
+  loop_control:
+    label: "{{ item.host }} ({{ item.mode }})"
+  register: ipa_sudo_refresh_results
+  changed_when: false
+  # Collected for `plan`, which decides what each failure means. The gate in the
+  # playbook fails the apply for every client that did not finish.
+  ignore_errors: true
+  ignore_unreachable: true
+  when:
+    - not ansible_check_mode
+    - ipa_sudo_refresh_plan.todo | length > 0
+  tags: [identity, client-cache]
+
+# Only what `plan` needs of each result: the whole registered result carries the
+# helper program in its invocation, once per client.
+- name: "Plan the next sudo full refresh round"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ ipa_sudo_refresh_program }}"
+    stdin: >-
+      {{ {'mode': 'plan', 'round': ipa_sudo_refresh_round | int,
+          'max_rounds': ipa_sudo_refresh_attempts | int,
+          'clients': ipa_sudo_refresh_clients, 'state': ipa_sudo_refresh_plan,
+          'results': ipa_sudo_refresh_results.results | map('dict2items')
+            | map('selectattr', 'key', 'in', ipa_sudo_refresh_result_keys)
+            | map('list') | map('items2dict') | list} | to_json }}
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+    ipa_sudo_refresh_result_keys: [item, rc, stdout, stderr, msg, unreachable, skipped, timedout]
+  register: ipa_sudo_refresh_plan_call
+  changed_when: false
+  check_mode: false
+  when:
+    - not ansible_check_mode
+    - ipa_sudo_refresh_plan.todo | length > 0
+  tags: [identity, client-cache]
+
+- name: "Record the sudo full refresh plan"
+  ansible.builtin.set_fact:
+    ipa_sudo_refresh_plan: "{{ ipa_sudo_refresh_plan_call.stdout | from_json }}"
+  when:
+    - not ansible_check_mode
+    - ipa_sudo_refresh_plan.todo | length > 0
+  tags: [identity, client-cache]

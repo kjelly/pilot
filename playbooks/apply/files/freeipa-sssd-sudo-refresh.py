@@ -22,6 +22,26 @@ If sss_cache or the restart fails or times out, SSSD may be stopped, so the
 helper reads `systemctl is-active sssd`, starts it when it is down, and says
 which in the error. A read that fails after the restart is retried until the
 deadline and the last error is reported. Every failure exits 1.
+
+Three modes (stdin key "mode"), one file so that the reasons a helper reports
+and the planner that reads them cannot drift apart:
+
+  refresh (default)  expire, restart, wait. Used for the first attempt on a
+                     client and when an earlier attempt left no evidence.
+  confirm            read only: has the refresh of an earlier attempt (its
+                     marker before the restart and the second it finished) been
+                     recorded since? Touches nothing, so a refresh that landed
+                     after the earlier attempt gave up costs no second restart.
+  plan               runs on the controller. Reads the results of one round of
+                     attempts and says which clients are done, which get another
+                     attempt (and which kind) and why the others stopped.
+
+A failed refresh/confirm prints one JSON object on stdout in addition to the
+message on stderr: {"ok": false, "reason": <REASONS key>, "retry": ...,
+"message": ..., "before": ..., "restarted": ...}. Ansible does not retry an
+unreachable result and a refused privilege escalation has no return code, so
+`until`/`retries` cannot do this; the playbook runs rounds and asks `plan`
+what the next round does.
 """
 
 import json
@@ -31,6 +51,44 @@ import sys
 import time
 
 MARKER = re.compile(r"^sudoLastFullRefreshTime: (\d+)$", re.MULTILINE)
+
+# Why an attempt did not finish, and what the next round does about it.
+#   none       the cause will not go away by itself (a refused sudo, a missing
+#              tool, a failing restart): keep the original diagnostics, no retry.
+#   retrigger  nothing was left half done (or the state is unknown): run the
+#              whole refresh again.
+#   confirm    the restart happened and the refresh did not show in time: read
+#              the marker again first, restart again only without evidence.
+# The first group is reported by this helper, the second is decided by `plan`
+# from the shape of the Ansible result (unreachable, no return code, ...).
+REASONS = {
+    "invalid-input": "none",
+    "tool-missing": "none",
+    "marker-unreadable": "none",
+    "marker-read-timeout": "retrigger",
+    "expire-failed": "none",
+    "expire-timeout": "retrigger",
+    "restart-failed": "none",
+    "restart-timeout": "retrigger",
+    "refresh-timeout": "confirm",
+    "refresh-not-confirmed": "retrigger",
+    "unreachable": "retrigger",
+    "task-timeout": "retrigger",
+    "task-failed": "none",
+    "helper-no-output": "none",
+    "skipped": "none",
+    "no-result": "none",
+}
+MESSAGE_LIMIT = 600
+
+
+class Failure(Exception):
+    """An attempt that did not finish; reason is a key of REASONS."""
+
+    def __init__(self, reason, message, **evidence):
+        super().__init__(message)
+        self.reason = reason
+        self.evidence = evidence
 
 
 def run(argv, deadline, floor=2.0):
@@ -43,7 +101,7 @@ def run(argv, deadline, floor=2.0):
         # A client enrolled before ldb-tools joined freeipa-client-apply.yml.
         hint = ("; ldb-tools is installed by freeipa-client-apply.yml, re-run it "
                 "on this client" if argv[0] == "ldbsearch" else "")
-        raise RuntimeError("%s not found%s" % (argv[0], hint))
+        raise Failure("tool-missing", "%s not found%s" % (argv[0], hint))
 
 
 def marker(domain, deadline):
@@ -51,9 +109,10 @@ def marker(domain, deadline):
                "-b", "cn=sudorules,cn=custom,cn=%s,cn=sysdb" % domain,
                "-s", "base", "sudoLastFullRefreshTime"], deadline)
     if out.returncode != 0:
-        raise RuntimeError("cannot read the SSSD sudo cache (ldbsearch rc=%d); "
-                           "ldb-tools is installed by freeipa-client-apply.yml"
-                           % out.returncode)
+        raise Failure("marker-unreadable",
+                      "cannot read the SSSD sudo cache (ldbsearch rc=%d); "
+                      "ldb-tools is installed by freeipa-client-apply.yml"
+                      % out.returncode)
     # An empty container (no refresh has ever completed) has no attribute.
     found = MARKER.search(out.stdout)
     return int(found.group(1)) if found else None
@@ -88,71 +147,223 @@ def sssd_state(deadline):
                 % (word, started.returncode))
     except subprocess.TimeoutExpired as exc:
         return "SSSD state is unknown (%s timed out)" % " ".join(exc.cmd)
-    except RuntimeError as exc:
+    except Failure as exc:
         return "SSSD state is unknown (%s)" % exc
 
 
-def converge(data):
+def settings(data):
     domain = data["domain"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", domain):
-        raise ValueError("invalid domain")
+    if not isinstance(domain, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", domain):
+        raise Failure("invalid-input", "invalid domain")
     timeout = int(data.get("timeout", 60))
     interval = float(data.get("interval", 1))
     start = time.monotonic()
-    deadline = start + timeout
+    return domain, timeout, interval, start, start + timeout
 
-    # Read before touching SSSD: a missing reader fails here, and the value is
-    # what a refresh that predates the restart would leave behind.
-    before = marker(domain, deadline)
-    for argv in (["sss_cache", "-E"], ["systemctl", "restart", "sssd"]):
-        name = " ".join(argv)
-        try:
-            done = run(argv, deadline)
-            failure = "%s failed (rc=%d)" % (name, done.returncode) if done.returncode != 0 else None
-        except subprocess.TimeoutExpired:
-            failure = "%s timed out" % name
-        except RuntimeError as exc:
-            # The command is missing: SSSD was not touched by it.
-            failure = str(exc)
-        if failure:
-            raise RuntimeError("%s; %s" % (failure, sssd_state(deadline)))
-    # After both returned: the old instance has stopped, so its last write is
-    # at or before this second.
-    restarted = int(time.time())
+
+def is_epoch(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def await_refresh(domain, before, restarted, interval, deadline):
+    """Poll until the start-up refresh is recorded; return (done, seen, error).
+
+    A refresh counts only when the marker is a value that was not there before
+    the restart and is later than the second the restart finished. Only the read
+    before the restart fails fast. SSSD is restarting now: a read can fail while
+    it comes up, so keep polling to the deadline and report the last error if the
+    refresh never shows.
+    """
     seen, error = None, None
     while True:
-        # Only the read before the restart fails fast. SSSD is restarting now:
-        # a read can fail while it comes up, so keep polling to the deadline and
-        # report the last error if the refresh never shows.
         try:
             seen = marker(domain, deadline)
-        except RuntimeError as exc:
+        except Failure as exc:
             error = str(exc)
         except subprocess.TimeoutExpired as exc:
             error = "%s timed out" % exc.cmd[0]
         else:
             if seen is not None and seen != before and seen > restarted:
-                return {"converged": True, "waited": round(time.monotonic() - start, 1)}
+                return True, seen, None
         if time.monotonic() + interval >= deadline:
-            raise RuntimeError(
-                "SSSD sudo full refresh did not complete within %ds "
-                "(sudoLastFullRefreshTime before=%s, restarted at %d, now=%s%s); "
-                "is the host offline from FreeIPA?"
-                % (timeout, before, restarted, seen,
-                   "; last read error: " + error if error else ""))
+            return False, seen, error
         time.sleep(interval)
+
+
+def converge(data):
+    domain, timeout, interval, start, deadline = settings(data)
+
+    # Read before touching SSSD: a missing reader fails here, and the value is
+    # what a refresh that predates the restart would leave behind.
+    try:
+        before = marker(domain, deadline)
+    except subprocess.TimeoutExpired as exc:
+        raise Failure("marker-read-timeout", "timed out running %s" % exc.cmd[0])
+    for argv, step in ((["sss_cache", "-E"], "expire"), (["systemctl", "restart", "sssd"], "restart")):
+        name = " ".join(argv)
+        try:
+            done = run(argv, deadline)
+            problem = "%s failed (rc=%d)" % (name, done.returncode) if done.returncode != 0 else None
+            reason = step + "-failed"
+        except subprocess.TimeoutExpired:
+            problem, reason = "%s timed out" % name, step + "-timeout"
+        except Failure as exc:
+            # The command is missing: SSSD was not touched by it.
+            problem, reason = str(exc), "tool-missing"
+        if problem:
+            raise Failure(reason, "%s; %s" % (problem, sssd_state(deadline)))
+    # After both returned: the old instance has stopped, so its last write is
+    # at or before this second.
+    restarted = int(time.time())
+    done, seen, error = await_refresh(domain, before, restarted, interval, deadline)
+    if done:
+        return {"converged": True, "waited": round(time.monotonic() - start, 1)}
+    raise Failure(
+        "refresh-timeout",
+        "SSSD sudo full refresh did not complete within %ds "
+        "(sudoLastFullRefreshTime before=%s, restarted at %d, now=%s%s); "
+        "is the host offline from FreeIPA?"
+        % (timeout, before, restarted, seen,
+           "; last read error: " + error if error else ""),
+        before=before, restarted=restarted)
+
+
+def confirm(data):
+    """Has the refresh of an earlier attempt been recorded since? Touches nothing."""
+    domain, timeout, interval, start, deadline = settings(data)
+    before, restarted = data.get("before"), data.get("restarted")
+    if not is_epoch(restarted) or not (before is None or is_epoch(before)):
+        raise Failure("invalid-input", "confirm needs the restart time and the marker "
+                      "before the restart of the attempt it confirms")
+    done, seen, error = await_refresh(domain, before, restarted, interval, deadline)
+    if done:
+        return {"converged": True, "confirmed": True, "waited": round(time.monotonic() - start, 1)}
+    raise Failure(
+        "refresh-not-confirmed",
+        "SSSD sudo full refresh was not confirmed within %ds "
+        "(sudoLastFullRefreshTime before=%s, restarted at %d, now=%s%s)"
+        % (timeout, before, restarted, seen,
+           "; last read error: " + error if error else ""),
+        before=before, restarted=restarted)
+
+
+def parse_object(text):
+    try:
+        value = json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def clip(text):
+    text = text if isinstance(text, str) else json.dumps(text)
+    return text if len(text) <= MESSAGE_LIMIT else text[:MESSAGE_LIMIT] + "..."
+
+
+def classify(row):
+    """Say what one client's attempt came to: (None, {}) when it finished.
+
+    Judged from the structure of Ansible's result, never from the wording of a
+    message: unreachable (no return code), a task that timed out, a task that
+    failed without running the helper (a refused sudo has no return code
+    either), or the helper's own exit code and JSON.
+    """
+    if row.get("skipped"):
+        return "skipped", {"message": "the refresh task was skipped for this client"}
+    if row.get("unreachable"):
+        return "unreachable", {"message": clip(row.get("msg") or "unreachable")}
+    out = parse_object(row.get("stdout"))
+    rc = row.get("rc")
+    if is_epoch(rc):
+        if rc == 0:
+            if out.get("converged") is True:
+                return None, {}
+            return "helper-no-output", {"message": "the helper exited 0 without reporting a finished refresh"}
+        reason = out.get("reason")
+        if out.get("ok") is False and reason in REASONS:
+            evidence = {"message": clip(out.get("message") or row.get("stderr") or "")}
+            for key in ("before", "restarted"):
+                if key in out:
+                    evidence[key] = out[key]
+            return reason, evidence
+        return "helper-no-output", {"message": clip(row.get("stderr") or row.get("msg") or "rc=%d" % rc)}
+    if row.get("timedout"):
+        return "task-timeout", {"message": clip(row.get("msg") or "the task timed out")}
+    return "task-failed", {"message": clip(row.get("msg") or "the task failed before the helper ran")}
+
+
+def plan(data):
+    """Fold one round of results into the plan and say what the next round does.
+
+    State in, state out (the playbook keeps it in one fact): clients, done,
+    attempts, last (per unfinished client: reason, retry, attempts, message),
+    todo (the next round's work), unfinished. Round 0 only creates the first
+    round's work. A client with no result for an attempt it was given is
+    unfinished (no-result), never done.
+    """
+    clients = [str(c) for c in data["clients"]]
+    max_rounds = max(1, int(data["max_rounds"]))
+    state = data.get("state") or {}
+    done = [c for c in clients if c in state.get("done", [])]
+    attempts = {c: int(state.get("attempts", {}).get(c, 0)) for c in clients}
+    last = {c: v for c, v in state.get("last", {}).items() if c in clients and c not in done}
+    if int(data["round"]) == 0:
+        todo = [{"host": c, "mode": "refresh"} for c in clients]
+    else:
+        rows = {}
+        for result in data.get("results") or []:
+            item = result.get("item")
+            rows[item.get("host") if isinstance(item, dict) else item] = result
+        todo = []
+        for given in state.get("todo", []):
+            host = given["host"]
+            attempts[host] = attempts.get(host, 0) + 1
+            reason, evidence = classify(rows[host]) if host in rows else (
+                "no-result", {"message": "the refresh task registered no result for this client"})
+            if reason is None:
+                done.append(host)
+                last.pop(host, None)
+                continue
+            retry = REASONS[reason]
+            if retry == "confirm" and not is_epoch(evidence.get("restarted")):
+                retry = "retrigger"
+            last[host] = {"reason": reason, "retry": retry, "attempts": attempts[host],
+                          "message": evidence["message"]}
+            if retry == "none" or attempts[host] >= max_rounds:
+                continue
+            if retry == "confirm":
+                todo.append({"host": host, "mode": "confirm", "before": evidence.get("before"),
+                             "restarted": evidence["restarted"]})
+            else:
+                todo.append({"host": host, "mode": "refresh"})
+    done = [c for c in clients if c in done]
+    return {"clients": clients, "done": done, "attempts": attempts, "last": last, "todo": todo,
+            "unfinished": [c for c in clients if c not in done], "round": int(data["round"]),
+            "max_rounds": max_rounds}
+
+
+MODES = {"refresh": converge, "confirm": confirm, "plan": plan}
 
 
 def main():
     try:
-        print(json.dumps(converge(json.load(sys.stdin))))
+        data = json.load(sys.stdin)
+        action = MODES.get(data.get("mode", "refresh"))
+        if action is None:
+            raise Failure("invalid-input", "unknown mode")
+        print(json.dumps(action(data)))
     except subprocess.TimeoutExpired as exc:
-        print("timed out running %s" % exc.cmd[0], file=sys.stderr)
-        return 1
-    except (RuntimeError, ValueError, KeyError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    return 0
+        failure = Failure("marker-read-timeout", "timed out running %s" % exc.cmd[0])
+    except Failure as exc:
+        failure = exc
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        failure = Failure("invalid-input", str(exc))
+    else:
+        return 0
+    print(str(failure), file=sys.stderr)
+    print(json.dumps(dict(failure.evidence, ok=False, reason=failure.reason,
+                          retry=REASONS[failure.reason], message=str(failure))))
+    return 1
 
 
 if __name__ == "__main__":
