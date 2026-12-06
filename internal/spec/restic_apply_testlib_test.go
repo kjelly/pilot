@@ -385,6 +385,10 @@ type resticRunOpts struct {
 	// in order, without fact gathering. pickTasks drops no_log from them, so use
 	// it only with throwaway test values.
 	OnlyTasks []string
+	// KeepNoLog names (prefixes) of the picked tasks that keep no_log: true, for a
+	// test that checks a task hides what it handles. Everything else picked still
+	// loses it (see OnlyTasks).
+	KeepNoLog []string
 	// Transform, when set, rewrites the loaded production play before it runs:
 	// the host-monitoring tests use it to drop the steps that install packages,
 	// create users or download a release, and to remove the root ownership the
@@ -502,6 +506,15 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 			}
 			return false
 		})
+		for _, task := range picked {
+			m, _ := task.(map[string]any)
+			name, _ := m["name"].(string)
+			for _, prefix := range o.KeepNoLog {
+				if strings.HasPrefix(name, prefix) {
+					m["no_log"] = true
+				}
+			}
+		}
 		delete(play, "pre_tasks")
 		play["tasks"] = picked
 		play["gather_facts"] = o.GatherFacts

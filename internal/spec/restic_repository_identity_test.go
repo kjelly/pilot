@@ -340,9 +340,10 @@ func TestRegression_SeaweedS3CaseDistinctScopesAndKeys(t *testing.T) {
 		}
 		cfg, raw := readS3Config(t, h)
 		id, ok := identityByKey(cfg, k)
-		if want := scopedActions("pilot-restic-backup/Data/*", "pilot-restic-backup/data/*"); !ok || len(cfg.Identities) != 1 || !slices.Equal(id.Actions, want) {
+		if want := scopedActions("pilot-restic-backup/Data/*", "pilot-restic-backup/data/*"); !ok || len(credentialIdentities(cfg)) != 1 || !slices.Equal(id.Actions, want) {
 			t.Fatalf("one identity with both scopes, want %v:\n%s", want, raw)
 		}
+		requireOneMarker(t, cfg, raw)
 		if !strings.Contains(run.messages(), "WARN(restic_shared_key_across_repositories)") {
 			t.Errorf("a key over two repositories is warned about, however the prefixes are spelled:\n%s", run.messages())
 		}
@@ -357,9 +358,10 @@ func TestRegression_SeaweedS3CaseDistinctScopesAndKeys(t *testing.T) {
 			t.Fatalf("%s\n%s", run.failureMsg(), run.Raw)
 		}
 		cfg, raw := readS3Config(t, h)
-		if len(cfg.Identities) != 2 {
+		if len(credentialIdentities(cfg)) != 2 {
 			t.Fatalf("two key ids, two identities:\n%s", raw)
 		}
+		requireOneMarker(t, cfg, raw)
 		for _, tc := range []struct{ key, secret, scope string }{{ka, s1, "pilot-restic-backup/a/*"}, {kb, s2, "pilot-restic-backup/b/*"}} {
 			id, ok := identityByKey(cfg, tc.key)
 			if !ok || id.Credentials[0].SecretKey != tc.secret || !slices.Equal(id.Actions, scopedActions(tc.scope)) {

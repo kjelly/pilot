@@ -97,6 +97,11 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 		OnlyTasks: []string{
 			"Resolve which restic-backup members use this S3 server",
 			"Reset the S3 identity state",
+			"Find the s3.json this host serves",
+			"Read the s3.json this host serves",
+			"Parse the identity names of a marked s3.json",
+			"Gate: a marked s3.json must be readable",
+			"Decide whether pilot manages that s3.json per repository",
 			"Decide the S3 identity mode",
 			"Gate: per-repository mode needs every self-hosted member placed",
 			"Find the other services that use this S3 server",
@@ -104,6 +109,7 @@ func s3Opts(h *resticHarness, members []s3Member, seaweedHostVars map[string]any
 			"Gate: per-repository mode must not take access away from another S3 user",
 			"Derive one S3 identity per access key id",
 			"Gate: per-repository mode has at least one credential",
+			"Warn: this host stays in per-repository mode",
 			"Find access keys that are shared across repositories",
 			"Warn: an S3 access key is shared across different repositories",
 			"Resolve the buckets the members need",
@@ -223,6 +229,51 @@ func identityByKey(cfg s3Config, key string) (s3Identity, bool) {
 	return s3Identity{}, false
 }
 
+// s3ManagedMarker is the name of the marker identity, read from the playbook's
+// play vars: the tests never carry a second copy of the literal (AGENTS.md 5.7).
+func s3ManagedMarker(t *testing.T) string {
+	t.Helper()
+	vars, _ := loadFirstPlay(t, "seaweedfs-s3-apply.yml")["vars"].(map[string]any)
+	marker, _ := vars["seaweedfs_s3_managed_marker"].(string)
+	if marker == "" {
+		t.Fatal("seaweedfs_s3_managed_marker is not a play var of seaweedfs-s3-apply.yml")
+	}
+	return marker
+}
+
+// credentialIdentities are the identities of cfg that carry a credential: the
+// ones that can authenticate. The marker identity is not one of them.
+func credentialIdentities(cfg s3Config) []s3Identity {
+	var out []s3Identity
+	for _, id := range cfg.Identities {
+		if len(id.Credentials) > 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// requireOneMarker asserts the file has exactly one marker identity and that it
+// grants nothing: no credential and no action (so authentication stays on and
+// nobody can use it).
+func requireOneMarker(t *testing.T, cfg s3Config, raw string) {
+	t.Helper()
+	marker := s3ManagedMarker(t)
+	n := 0
+	for _, id := range cfg.Identities {
+		if id.Name != marker {
+			continue
+		}
+		n++
+		if len(id.Credentials) != 0 || len(id.Actions) != 0 {
+			t.Errorf("the marker identity must carry no credential and no action:\n%s", raw)
+		}
+	}
+	if n != 1 {
+		t.Errorf("want exactly one marker identity, got %d:\n%s", n, raw)
+	}
+}
+
 func scopedActions(scopes ...string) []string {
 	var out []string
 	for _, verb := range []string{"List", "Read", "Write"} {
@@ -292,9 +343,10 @@ func TestRegression_SeaweedS3PerRepositoryIdentitiesAreScoped(t *testing.T) {
 			t.Fatalf("mode/buckets: %+v", f)
 		}
 		cfg, raw := readS3Config(t, h)
-		if len(cfg.Identities) != 2 {
-			t.Fatalf("want one identity per access key (2), got %d:\n%s", len(cfg.Identities), raw)
+		if n := len(credentialIdentities(cfg)); n != 2 {
+			t.Fatalf("want one identity per access key (2), got %d:\n%s", n, raw)
 		}
+		requireOneMarker(t, cfg, raw)
 		for _, tc := range []struct{ key, secret, prefix string }{{k1, s1, "ipa-1"}, {k2, s2, "ipa-2"}} {
 			id, ok := identityByKey(cfg, tc.key)
 			if !ok {
@@ -391,11 +443,12 @@ func TestRegression_SeaweedS3SharedKeyAcrossRepositories(t *testing.T) {
 		if !strings.Contains(run.messages(), "WARN(restic_shared_key_across_repositories)") || !strings.Contains(run.messages(), "host-a, host-b") {
 			t.Fatalf("the warning must name the hosts:\n%s", run.messages())
 		}
-		cfg, _ := readS3Config(t, h)
+		cfg, raw := readS3Config(t, h)
 		id, ok := identityByKey(cfg, k)
-		if want := scopedActions("pilot-restic-backup/a/*", "pilot-restic-backup/b/*"); !ok || len(cfg.Identities) != 1 || !slices.Equal(id.Actions, want) {
+		if want := scopedActions("pilot-restic-backup/a/*", "pilot-restic-backup/b/*"); !ok || len(credentialIdentities(cfg)) != 1 || !slices.Equal(id.Actions, want) {
 			t.Fatalf("one identity that is the union of both prefixes, want %v: %+v", want, cfg)
 		}
+		requireOneMarker(t, cfg, raw)
 		if strings.Contains(run.messages(), k) || strings.Contains(run.messages(), s) {
 			t.Fatal("the warning must not repeat the key or the secret")
 		}
@@ -408,10 +461,11 @@ func TestRegression_SeaweedS3SharedKeyAcrossRepositories(t *testing.T) {
 		if run.Failed() || strings.Contains(run.messages(), "WARN(restic_shared_key_across_repositories)") {
 			t.Fatalf("members of one repository share its key without a warning: failed=%v\n%s", run.Failed(), run.messages())
 		}
-		cfg, _ := readS3Config(t, h)
-		if id, _ := identityByKey(cfg, k); len(cfg.Identities) != 1 || !slices.Equal(id.Actions, scopedActions("pilot-restic-backup/shared/*")) {
+		cfg, raw := readS3Config(t, h)
+		if id, _ := identityByKey(cfg, k); len(credentialIdentities(cfg)) != 1 || !slices.Equal(id.Actions, scopedActions("pilot-restic-backup/shared/*")) {
 			t.Fatalf("one identity, one prefix: %+v", cfg)
 		}
+		requireOneMarker(t, cfg, raw)
 	})
 }
 
@@ -441,8 +495,10 @@ func TestRegression_SeaweedS3RevokesWhatLeavesTheInventory(t *testing.T) {
 	if run := h.run(s3Opts(h, []s3Member{a, b, c}, nil)); run.Failed() {
 		t.Fatalf("first apply failed: %s\n%s", run.failureMsg(), run.Raw)
 	}
-	if cfg, _ := readS3Config(t, h); len(cfg.Identities) != 3 {
+	if cfg, raw := readS3Config(t, h); len(credentialIdentities(cfg)) != 3 {
 		t.Fatalf("three members, three identities: %+v", cfg)
+	} else {
+		requireOneMarker(t, cfg, raw)
 	}
 
 	// host-c leaves the restic-backup group.
@@ -451,9 +507,10 @@ func TestRegression_SeaweedS3RevokesWhatLeavesTheInventory(t *testing.T) {
 		t.Fatalf("a removed member must change the file: failed=%v changed=%v\n%s", run.Failed(), run.anyChanged(), run.Raw)
 	}
 	cfg, raw := readS3Config(t, h)
-	if _, ok := identityByKey(cfg, k3); ok || strings.Contains(raw, k3) || len(cfg.Identities) != 2 {
+	if _, ok := identityByKey(cfg, k3); ok || strings.Contains(raw, k3) || len(credentialIdentities(cfg)) != 2 {
 		t.Fatalf("the removed member's credential must be gone:\n%s", raw)
 	}
+	requireOneMarker(t, cfg, raw)
 
 	// host-a rotates its key.
 	a2 := s3Member{host: "host-a", prefix: "a", key: rotated, secret: rotatedSecret}
@@ -502,6 +559,9 @@ func TestRegression_SeaweedS3IdentityTasksHideTheirResults(t *testing.T) {
 	play := loadFirstPlay(t, "seaweedfs-s3-apply.yml")
 	want := []string{
 		"Reset the S3 identity state",
+		"Read the s3.json this host serves (read-only)",
+		"Parse the identity names of a marked s3.json (read-only)",
+		"Decide whether pilot manages that s3.json per repository",
 		"Decide the S3 identity mode",
 		"Derive one S3 identity per access key id (per-repository mode)",
 		"Find access keys that are shared across repositories",
