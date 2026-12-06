@@ -415,10 +415,17 @@ dashboard、Docker 與同機的其他 role 也要 RAM。heap 吃掉主機的記�
 
 ### 5.5 失敗與回復
 
-同一次 apply 在改寫之後失敗時，既有的 rescue 把 Compose 檔還原成這次 run 之前的內容，並且在這次 run 改過（或嘗試改過）heap 時
-只重建 indexer，讓執行中的容器與還原後的檔案一致，再等 indexer 的 HTTPS API 回 401。沒設定 heap 的主機不會走到這兩步。
-failed 與 changed 都算「動過」：改寫失敗也要重建，與 AGENTS.md §4.5 第 19 點一致。回復後仍要檢查 indexer 與整體服務是否健康。
-這條路徑的 target 實跑狀態見 5.8。
+同一次 apply 失敗時，既有的 rescue 把 Compose 檔還原成這次 run 之前的內容，之後只重建這次 run 真的動過的容器：
+
+- **indexer**：這次 run 已改寫 heap（Step 7b changed；改寫本身失敗代表檔案沒變，不算）**且** Step 8 的 compose up 已動過（changed 或 failed，
+  因為失敗的 compose up 可能已經停掉舊容器，與 AGENTS.md §4.5 第 19 點一致）時，才只重建 indexer，讓執行中的容器與還原後的檔案一致，再等
+  indexer 的 HTTPS API 回 401。改寫之後、Step 8 之前失敗，或 heap 沒變的 run，indexer 沒被動過，不重建。沒設定 heap 的主機不會走到這兩步。
+- **manager**：只在這次 run 動過 Manager 設定（Step 7 或 7a 改了設定檔，或 Step 9a 重建過 manager）時才重建並等 1514；Step 9 只讀 live 設定，
+  不算動過。只改 heap 的 run 失敗不會中斷 manager 的收件與分析。
+
+Step 11b 的 yellow 等待也只在這次 run 的 Step 8 有變更（重建過 indexer）時執行；沒重建 indexer 的 run 遇到 cluster 因無關原因變紅，由 C13
+與既有的健康檢查回報，不會讓 apply 進 rescue。Step 11c／11d 每次管理 heap 的完整 apply 都執行。
+回復後仍要檢查 indexer 與整體服務是否健康。這條路徑的 target 實跑狀態見 5.8。
 
 ### 5.6 與受控升級的關係
 

@@ -134,14 +134,16 @@ esac
 func TestRegression_WazuhIndexerHeapEffectiveJVMGate(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name       string
-		managed    bool
-		heapMiB    int
-		health     string
-		jvm        string
-		jvmFail    bool
-		wantFailed string // "" = the three tasks pass
-		wantMsg    string
+		name    string
+		managed bool
+		heapMiB int
+		health  string
+		jvm     string
+		jvmFail bool
+		// upUnchanged: Step 8 changed nothing (the indexer was not recreated by this run), so Step 11b does not wait.
+		upUnchanged bool
+		wantFailed  string // "" = the three tasks pass
+		wantMsg     string
 	}{
 		{name: "rendered 4g, running 4g", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true")},
 		{name: "rendered in MiB, running the same", managed: true, heapMiB: 3008, health: "green", jvm: heapJVMDocument(t, 1, 3008*mib, 3008*mib, "true")},
@@ -156,6 +158,12 @@ func TestRegression_WazuhIndexerHeapEffectiveJVMGate(t *testing.T) {
 		{name: "cluster recovers after two red answers", managed: true, heapMiB: 4096, health: "red,red,yellow", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true")},
 		{name: "cluster never leaves red", managed: true, heapMiB: 4096, health: "red", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true"),
 			wantFailed: heapJVMTasks[0]},
+		// The wait belongs to a run that recreated the indexer. A compose up that changed nothing is not waiting for
+		// shards to recover: a cluster that stays red for another reason does not fail the apply, the JVM check still runs.
+		{name: "cluster never leaves red but Step 8 changed nothing: no wait", managed: true, heapMiB: 4096, health: "red", upUnchanged: true,
+			jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true")},
+		{name: "Step 8 changed nothing and the JVM runs the old heap: the check still fails", managed: true, heapMiB: 4096, health: "red", upUnchanged: true,
+			jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"), wantFailed: heapJVMTasks[2]},
 		{name: "initial heap differs from maximum", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 1024*mib, 4096*mib, "true"),
 			wantFailed: heapJVMTasks[2], wantMsg: "heap_init_in_bytes=1073741824"},
 		{name: "the indexer still runs the old heap", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"),
@@ -180,7 +188,8 @@ func TestRegression_WazuhIndexerHeapEffectiveJVMGate(t *testing.T) {
 				env = append(env, "HEAP_JVM_FAIL=1")
 			}
 			res := runHeap(t, heapCase{
-				playVars:   map[string]any{"wazuh_indexer_heap_managed": tc.managed, "wazuh_indexer_heap_mib": tc.heapMiB},
+				playVars: map[string]any{"wazuh_indexer_heap_managed": tc.managed, "wazuh_indexer_heap_mib": tc.heapMiB,
+					"wazuh_compose_result": map[string]any{"changed": !tc.upUnchanged}},
 				tasks:      heapJVMTasks,
 				fakeDocker: fakeDockerIndexerAPI,
 				env:        env,
@@ -201,6 +210,9 @@ func TestRegression_WazuhIndexerHeapEffectiveJVMGate(t *testing.T) {
 					t.Errorf("a host that does not manage the heap called Docker: %v", res.dockerLog)
 				}
 				return
+			}
+			if waited := strings.Contains(strings.Join(res.dockerLog, "\n"), "_cluster/health"); waited == tc.upUnchanged {
+				t.Errorf("cluster health asked = %v, want %v (only a run whose Step 8 changed something waits)", waited, !tc.upUnchanged)
 			}
 			// The calls go into the indexer container and authenticate with the
 			// admin client certificate; no password is on the command line.

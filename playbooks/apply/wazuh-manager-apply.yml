@@ -838,6 +838,10 @@
                 # An empty for-loop renders as None, not "", in ansible-core 2.19.
                 - (siem_forward_log_server | default('', true)) | length > 0
               tags: [always]
+            # The rescue reads the results below to decide what this run really touched. A register
+            # outlives its play and a --tags run never reaches the task that would overwrite it, so each is
+            # reset here to the value a skipped task registers: `is changed` and `is failed` are then false
+            # until the task of this run says otherwise.
             - name: "Reset per-run ACL journal completion state"
               ansible.builtin.set_fact:
                 wazuh_acl_journal_committed: false
@@ -846,6 +850,11 @@
                 wazuh_apparmor_result: {}
                 wazuh_reload_pending: {skipped: true}
                 wazuh_live_config: {skipped: true}
+                wazuh_legacy_forward_conf_result: {skipped: true}
+                wazuh_delivery_probe_conf_result: {skipped: true}
+                wazuh_manager_drift_recreate: {skipped: true}
+                wazuh_indexer_heap_rewrite: {skipped: true}
+                wazuh_compose_result: {skipped: true}
                 wazuh_forward_snapshot: {results: []}
                 wazuh_forward_snapshot_stat: {results: []}
                 wazuh_rescue_syntax: {skipped: true}
@@ -1148,7 +1157,7 @@
                     path: "{{ wazuh_manager_conf }}"
                     marker: "<!-- {mark} ANSIBLE MANAGED BLOCK (wazuh-manager-apply.yml siem forward) -->"
                     state: absent
-                  register: siem_forward_conf_result
+                  register: wazuh_legacy_forward_conf_result
 
                 - name: "Step 7a: Retire the managed development-only delivery localfile"
                   tags: [C11]
@@ -1158,6 +1167,7 @@
                     path: "{{ wazuh_manager_conf }}"
                     marker: "<!-- {mark} PILOT WAZUH DELIVERY PROBE -->"
                     state: absent
+                  register: wazuh_delivery_probe_conf_result
 
                 # Step 7b: the Indexer JVM heap, write side (Issue #505, spec C13). The tags are exactly Step 8's
                 # (plus C13), so every run that brings the stack up also renders the heap first; a run that
@@ -1258,6 +1268,7 @@
                     state: present
                     recreate: always
                     services: [wazuh.manager]
+                  register: wazuh_manager_drift_recreate
                   when: >-
                     'ANSIBLE MANAGED BLOCK (wazuh-manager-apply.yml siem forward)' in wazuh_live_config.stdout
                     or 'PILOT WAZUH DELIVERY PROBE' in wazuh_live_config.stdout
@@ -1304,8 +1315,12 @@
                   retries: 60
                   delay: 5
 
-                # Steps 11b-11d: after a recreate with a new heap (Issue #505, spec C13). A 401 only proves the HTTP
-                # layer is up. The indexer then recovers its shards, and a large data volume can take longer than
+                # Steps 11b-11d (Issue #505, spec C13). Step 11b waits only when this run's Step 8 changed something,
+                # which is the run that recreated the Indexer: a run whose compose up changed nothing is not waiting
+                # for shards to recover, and failing it on a cluster that stays red for another reason would send an
+                # otherwise healthy apply into the rescue. Steps 11c and 11d are the effective-state check of every
+                # run that manages the heap. A 401 only proves the HTTP layer is up. After a recreate the indexer
+                # recovers its shards, and a large data volume can take longer than
                 # C12's 20-second health call allows, so wait here with a bounded retry (60 x 10s) for at least yellow
                 # (a single node keeps its replica shards unassigned, so yellow is the normal healthy state). The
                 # admin client certificate authenticates the call exactly as the coordinator's own indexer probe does:
@@ -1336,7 +1351,9 @@
                     and wazuh_indexer_heap_health.stdout is search('"status"\s*:\s*"(yellow|green)"')
                   retries: 60
                   delay: 10
-                  when: wazuh_indexer_heap_managed | bool
+                  when:
+                    - wazuh_indexer_heap_managed | bool
+                    - (wazuh_compose_result | default({})) is changed
 
                 - name: "Step 11c: Read the JVM the Indexer is running (spec C13)"
                   tags: [C1, C2, C3, C13]
@@ -1478,6 +1495,14 @@
                     - not (wazuh_rescue_syntax is skipped)
                     - wazuh_rescue_syntax.rc == 0
 
+                # The manager runs the ossec.conf injected when its container was created, and a bind mount's
+                # content is not part of Compose's config hash. Only a run that wrote that file (Step 7/7a
+                # changed) can leave the restored file different from what the running manager was created
+                # from, and only Step 9a recreates the manager itself (a process: changed or failed, AGENTS.md
+                # 4.5 point 19; a file: changed only). Nothing else in this block changes the manager's
+                # service definition, its mounts or its environment (Step 7b edits the indexer's line only).
+                # A run that touched none of them leaves a healthy manager alone: recreating it would stop
+                # remoted and analysisd for nothing. The wait below has exactly the same condition.
                 - name: "ROLLBACK — recreate manager with its restored source configuration"
                   tags: [always]
                   community.docker.docker_compose_v2:
@@ -1486,7 +1511,13 @@
                     state: present
                     recreate: always
                     services: [wazuh.manager]
-                  when: wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                  when:
+                    - wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                    - >-
+                      (wazuh_legacy_forward_conf_result is defined and wazuh_legacy_forward_conf_result is changed)
+                      or (wazuh_delivery_probe_conf_result is defined and wazuh_delivery_probe_conf_result is changed)
+                      or (wazuh_manager_drift_recreate is defined
+                          and (wazuh_manager_drift_recreate is changed or wazuh_manager_drift_recreate is failed))
 
                 - name: "ROLLBACK — verify the restored rsyslog service remains active"
                   tags: [always]
@@ -1500,12 +1531,22 @@
                     host: 127.0.0.1
                     port: 1514
                     timeout: 300
-                  when: wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                  when:
+                    - wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                    - >-
+                      (wazuh_legacy_forward_conf_result is defined and wazuh_legacy_forward_conf_result is changed)
+                      or (wazuh_delivery_probe_conf_result is defined and wazuh_delivery_probe_conf_result is changed)
+                      or (wazuh_manager_drift_recreate is defined
+                          and (wazuh_manager_drift_recreate is changed or wazuh_manager_drift_recreate is failed))
 
-                # The restore loop above has put the Compose file back; if this run rendered a heap into it (and
-                # Step 8 may already have recreated the indexer with that heap), the running indexer and the restored
-                # file now disagree. Recreate only the indexer, so the container runs what the file says again; the
-                # data volume is kept. A failed rewrite counts as well as a changed one (AGENTS.md 4.5 point 19).
+                # The restore loop above has put the Compose file back. The running indexer and the restored file
+                # disagree only when this run wrote a heap into the file (Step 7b, a file: `changed` only, a
+                # failed replace changed nothing) AND Step 8 then went on to recreate the indexer from it (Step 8
+                # is a process: `changed or failed`, AGENTS.md 4.5 point 19, a failed compose up may have stopped
+                # the old container already). A failure after the rewrite but before Step 8 leaves the running
+                # indexer on the old heap and the restored file says the same: recreating it would only restart
+                # a healthy Indexer. Recreate only the indexer, so the container runs what the file says again;
+                # the data volume is kept. The wait below has exactly the same condition.
                 # A host that does not manage the heap never reaches these two tasks.
                 - name: "ROLLBACK — recreate the indexer with its restored heap (spec C13)"
                   tags: [always]
@@ -1517,7 +1558,9 @@
                     services: [wazuh.indexer]
                   when:
                     - wazuh_indexer_heap_rewrite is defined
-                    - wazuh_indexer_heap_rewrite is changed or wazuh_indexer_heap_rewrite is failed
+                    - wazuh_indexer_heap_rewrite is changed
+                    - wazuh_compose_result is defined
+                    - wazuh_compose_result is changed or wazuh_compose_result is failed
 
                 - name: "ROLLBACK — wait for the restored indexer HTTPS API (spec C13)"
                   tags: [always]
@@ -1531,7 +1574,9 @@
                   delay: 5
                   when:
                     - wazuh_indexer_heap_rewrite is defined
-                    - wazuh_indexer_heap_rewrite is changed or wazuh_indexer_heap_rewrite is failed
+                    - wazuh_indexer_heap_rewrite is changed
+                    - wazuh_compose_result is defined
+                    - wazuh_compose_result is changed or wazuh_compose_result is failed
 
                 - name: "ROLLBACK — surface the original failure"
                   tags: [always]

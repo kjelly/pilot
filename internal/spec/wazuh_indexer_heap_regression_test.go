@@ -768,9 +768,11 @@ func TestRegression_WazuhIndexerHeapSecretsStayOutOfOutput(t *testing.T) {
 // TestRegression_WazuhIndexerHeapSnapshotAndRescue: the compose file joins the
 // forwarding snapshot only on a host that manages the heap, and always at the
 // end of the list (results[2] is read by position). When a run that rendered a
-// heap fails, the rescue puts the file back and recreates only the indexer; a
-// run that rendered nothing leaves the indexer alone; a host that does not
-// manage the heap restores exactly the files it did before.
+// heap and then brought the stack up fails, the rescue puts the file back and
+// recreates only the indexer; a run that rendered nothing, or failed before the
+// compose up, leaves the indexer alone (the full matrix with the manager is in
+// wazuh_manager_rescue_scope_regression_test.go); a host that does not manage
+// the heap restores exactly the files it did before.
 func TestRegression_WazuhIndexerHeapSnapshotAndRescue(t *testing.T) {
 	t.Parallel()
 	requireDockerCompose(t)
@@ -813,16 +815,19 @@ func TestRegression_WazuhIndexerHeapSnapshotAndRescue(t *testing.T) {
 		name            string
 		heap            any
 		compose         string
-		failRewrite     bool // the compose file is gone when the rewrite runs
+		failRewrite     bool   // the compose file is gone when the rewrite runs
+		step8           string // "" = the block fails before Step 8; "changed", "unchanged" or "fails": what Step 8 does
 		wantRecreate    bool
 		wantRestored    bool
 		wantInSnapshots int
 	}
 	for _, tc := range []rescueCase{
-		{name: "a rendered heap is rolled back and the indexer recreated", heap: 4096, compose: upstream, wantRecreate: true, wantRestored: true, wantInSnapshots: 6},
-		{name: "a heap that was already rendered recreates nothing", heap: 4096, compose: rendered4g, wantRecreate: false, wantRestored: true, wantInSnapshots: 6},
-		{name: "a failed rewrite counts as a touched file", heap: 4096, compose: upstream, failRewrite: true, wantRecreate: true, wantRestored: true, wantInSnapshots: 6},
-		{name: "a host that does not manage the heap restores the five files only", heap: nil, compose: upstream, wantRecreate: false, wantRestored: true, wantInSnapshots: 5},
+		{name: "a rendered heap that the compose up recreated is rolled back and the indexer recreated", heap: 4096, compose: upstream, step8: "changed", wantRecreate: true, wantRestored: true, wantInSnapshots: 6},
+		{name: "a failed compose up after the rewrite recreates the indexer", heap: 4096, compose: upstream, step8: "fails", wantRecreate: true, wantRestored: true, wantInSnapshots: 6},
+		{name: "a failure between the rewrite and the compose up recreates nothing", heap: 4096, compose: upstream, wantRecreate: false, wantRestored: true, wantInSnapshots: 6},
+		{name: "a heap that was already rendered recreates nothing", heap: 4096, compose: rendered4g, step8: "unchanged", wantRecreate: false, wantRestored: true, wantInSnapshots: 6},
+		{name: "a failed rewrite changed nothing and recreates nothing", heap: 4096, compose: upstream, failRewrite: true, wantRecreate: false, wantRestored: true, wantInSnapshots: 6},
+		{name: "a host that does not manage the heap restores the five files only", heap: nil, compose: upstream, step8: "changed", wantRecreate: false, wantRestored: true, wantInSnapshots: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -830,9 +835,9 @@ func TestRegression_WazuhIndexerHeapSnapshotAndRescue(t *testing.T) {
 			conf := filepath.Join(root, "ossec.conf")
 			writeFile(t, conf, "<ossec_config/>\n")
 			log := filepath.Join(root, "recreate.log")
-			res := heapRescueRun(t, tc.compose, conf, log, tc.failRewrite, sandbox(t, root), vars(tc.heap))
+			res := heapRescueRun(t, tc.compose, conf, log, tc.failRewrite, tc.step8, sandbox(t, root), vars(tc.heap))
 			// The block fails on purpose and its rescue handles it: the run must still succeed.
-			if !res.exitOK || !res.ran("Trigger controlled recovery") && !tc.failRewrite {
+			if !res.exitOK || !res.ran("Trigger controlled recovery") && !tc.failRewrite && tc.step8 != "fails" {
 				t.Fatalf("the run did not end in a handled rescue (failed %q: %s)\n%s", res.failedName, res.failedMsg, res.output)
 			}
 			recreated := false
@@ -860,11 +865,12 @@ func TestRegression_WazuhIndexerHeapSnapshotAndRescue(t *testing.T) {
 	}
 }
 
-// heapRescueRun runs the production snapshot and rewrite tasks in a block
+// heapRescueRun runs the production reset, snapshot and rewrite tasks in a block
 // that then fails, with the production restore task in its rescue and a
 // recorder in place of the indexer recreate (the real module needs a daemon;
-// its `when` is the production one).
-func heapRescueRun(t *testing.T, compose, conf, log string, failRewrite bool, sandbox func(string, map[string]any), vars map[string]any) heapResult {
+// its `when` is the production one). step8 says what a recorder standing in
+// for Step 8 reports before the failure ("" leaves it out).
+func heapRescueRun(t *testing.T, compose, conf, log string, failRewrite bool, step8 string, sandbox func(string, map[string]any), vars map[string]any) heapResult {
 	t.Helper()
 	const (
 		statTask    = "Snapshot: inspect files before Wazuh forwarding mutation"
@@ -889,7 +895,11 @@ func heapRescueRun(t *testing.T, compose, conf, log string, failRewrite bool, sa
 		block = append(block, map[string]any{"name": "remove the compose file", "ansible.builtin.file": map[string]any{
 			"path": "{{ wazuh_single_node_dir }}/docker-compose.yml", "state": "absent"}})
 	}
-	block = append(block, rewrite, map[string]any{"name": "Trigger controlled recovery", "ansible.builtin.fail": map[string]any{"msg": "synthetic failure after the rewrite"}})
+	block = append(block, rewrite)
+	if step8 != "" {
+		block = append(block, rsRecorder(pick(rsStep8), step8 == "changed", step8 == "fails"))
+	}
+	block = append(block, map[string]any{"name": "Trigger controlled recovery", "ansible.builtin.fail": map[string]any{"msg": "synthetic failure after the rewrite"}})
 	rescue := []any{pick(restoreTask), recorder}
 	show := "{'snapshots': wazuh_forward_snapshot_stat.results | length, " +
 		"'last': (wazuh_forward_snapshot_stat.results | last).item, " +
@@ -899,6 +909,6 @@ func heapRescueRun(t *testing.T, compose, conf, log string, failRewrite bool, sa
 		// Only the facts the later tasks read are produced up front; the
 		// snapshot, the rewrite and the rescue are in the block.
 		tasks:      heapInputTasks[:3],
-		extraTasks: []any{map[string]any{"block": block, "rescue": rescue}},
+		extraTasks: []any{pick(rsReset), map[string]any{"block": block, "rescue": rescue}},
 		show:       show})
 }

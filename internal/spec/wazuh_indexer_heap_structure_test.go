@@ -405,7 +405,7 @@ func TestRegression_WazuhIndexerHeapTasksAreTaggedAndPlaced(t *testing.T) {
 		t.Errorf("the rewrite must be an ansible.builtin.replace of the main docker-compose.yml, got %v", rewrite)
 	}
 
-	// The rescue recreates only the indexer, only when this run rendered a heap.
+	// The rescue recreates only the indexer, only when this run rendered a heap and Step 8 then went on to use it.
 	recreate, _ := by[rescueRecreate]["community.docker.docker_compose_v2"].(map[string]any)
 	services, _ := recreate["services"].([]any)
 	if recreate["recreate"] != "always" || len(services) != 1 || services[0] != "wazuh.indexer" {
@@ -417,8 +417,11 @@ func TestRegression_WazuhIndexerHeapTasksAreTaggedAndPlaced(t *testing.T) {
 		joined += fmt.Sprint(c) + "\n"
 	}
 	if !strings.Contains(joined, "wazuh_indexer_heap_rewrite is defined") ||
-		!strings.Contains(joined, "wazuh_indexer_heap_rewrite is changed or wazuh_indexer_heap_rewrite is failed") {
-		t.Errorf("the rescue recreate must read the rewrite's result with is defined, changed or failed (AGENTS.md 4.5 point 19), got %q", joined)
+		!strings.Contains(joined, "wazuh_indexer_heap_rewrite is changed\n") ||
+		strings.Contains(joined, "wazuh_indexer_heap_rewrite is failed") ||
+		!strings.Contains(joined, "wazuh_compose_result is defined") ||
+		!strings.Contains(joined, "wazuh_compose_result is changed or wazuh_compose_result is failed") {
+		t.Errorf("the rescue recreate must read the rewrite (a file: changed only) AND Step 8 (the process that recreates the indexer: changed or failed, AGENTS.md 4.5 point 19), got %q", joined)
 	}
 
 	// The compose file is appended to the forwarding snapshot at the END, and only for a managed host:
