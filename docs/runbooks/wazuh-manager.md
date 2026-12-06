@@ -453,7 +453,7 @@ failed 與 changed 都算「動過」：改寫失敗也要重建，與 AGENTS.md
   Step 11d 失敗，訊息是 `The Indexer JVM does not run with the rendered heap of 5001 MiB: heap_init_in_bytes=5247074304, heap_max_in_bytes=5247074304, compressed oops=true.`
   （5247074304 位元組是 5004 MiB）；rescue 之後 indexer 回到 `-Xms4g -Xmx4g`、cluster green。另在 target 上手動改 Compose 檔的 heap 行、只重建 indexer，再讀同一組欄位：
   `5008` 剛好是 5251268608 位元組（5008 MiB），parent breaker 上限 4988705177；`5001` 是 5247074304、breaker 上限 4984720588，`tripped` 都是 0。
-  入口因此改成只接受 16 的倍數（5.3）；這個新規則對 `5001` 的拒絕目前只有本機測試，尚未在 target 重跑。
+  入口因此改成只接受 16 的倍數（5.3）；新規則已在 target 上以 candidate 驗證：`5001`、`1025`、`31743`、`4097`、`8500` 都在任何 docker 指令之前被拒（結束碼 2、`changed=0`），indexer 容器 id、啟動時間與 Compose 檔 SHA-256 前後相同，訊息列出最近的合法值；`5008` 被接受、只重建 indexer，再套用一次 `changed=0`（見 `../evidence/wazuh-manager/LATEST.md`）。
 - 失敗回復（5.5）：在 Step 11c 讀 JVM 的那一次呼叫注入失敗（只擋 `_nodes/_local/jvm`，其餘照常），apply 結束碼 2；rescue 把 Compose 檔還原
   成改動前的內容（SHA-256 與改動前相同）、重建 indexer，生效 heap 回到 3 GiB，volume 與文件完整，cluster green。
 - 與受控升級的銜接（5.6）：heap 為 3072 時，`pilot hotfix wazuh-manager-upgrade` 的預覽通過、實際升級 4.14.1 → 4.14.11 成功；之後
