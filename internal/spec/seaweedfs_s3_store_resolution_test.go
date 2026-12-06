@@ -179,7 +179,11 @@ func TestRegression_ResticStoreHostIsResolvedFromTheInventory(t *testing.T) {
 }
 
 // The default inventory resolves to exactly what it did before the resolver:
-// one shared repository, the repository string unchanged.
+// one shared repository, the repository string unchanged. Two intended exceptions
+// (round 5, D5): a gateway named in capitals (its inventory name, with no
+// ansible_host) or reached by an IPv6 address now gives a lower-cased, bracketed
+// authority; repo_key is a grouping value, never persisted or rendered. Those rows
+// are in TestRegression_ResticResolverKeyForGatewayNames.
 func TestRegression_ResticResolverDefaultIsByteForByteTheOldKey(t *testing.T) {
 	t.Parallel()
 	run, p := resolve(t, nil)
@@ -656,7 +660,33 @@ var (
 	s3SelfhostedRe = regexp.MustCompile(`(select|reject)attr\(\s*['"]selfhosted['"]`)
 	s3GroupRe      = regexp.MustCompile(`groups(\.get\(|\[)\s*['"]seaweedfs-s3['"]`)
 	s3SubstringRe  = regexp.MustCompile(`\b(_alias|restic_s3_alias|thanos_s3_alias|restic_repo_alias)\s+(not\s+)?in\s`)
+	// s3AliasReplaceRe finds a replace()/regex_replace() whose FIRST argument carries the
+	// alias: it rewrites the alias wherever it occurs in the value, not only in the URL's
+	// authority, so a bucket or prefix that spells the alias is rewritten too (round 5, P2-1).
+	s3AliasReplaceRe = regexp.MustCompile(`replace\(\s*[^,)]*(\b(_alias|restic_s3_alias|thanos_s3_alias|restic_repo_alias)\b|s3-backup-server)`)
+	// s3URLSplitRe is the pattern that splits an s3 URL into scheme, authority and path.
+	s3URLSplitRe = regexp.MustCompile(`s3:https\?://`)
+	// s3KeyFieldRe starts one of the three member fields that name a repository or a store.
+	s3KeyFieldRe  = regexp.MustCompile(`'(repo_key|store|store_id)'\s*:`)
+	s3NextFieldRe = regexp.MustCompile(`,\s*'[a-z_]+'\s*:`)
 )
+
+// s3KeyFieldsRewrite returns the member fields repo_key, store and store_id of a task
+// text that are built with a replace()/regex_replace(): they must be assembled from
+// the split fields, never by rewriting the URL.
+func s3KeyFieldsRewrite(text string) []string {
+	var out []string
+	for _, loc := range s3KeyFieldRe.FindAllStringSubmatchIndex(text, -1) {
+		rest := text[loc[1]:]
+		if next := s3NextFieldRe.FindStringIndex(rest); next != nil {
+			rest = rest[:next[0]]
+		}
+		if strings.Contains(rest, "replace(") {
+			out = append(out, text[loc[2]:loc[3]])
+		}
+	}
+	return out
+}
 
 // s3GroupAllowlist: the tasks outside the resolver that read the seaweedfs-s3
 // group, and why none of them decides "which server is this member on".
@@ -684,11 +714,23 @@ func s3Key(tk s3TaskText) string { return filepath.Base(tk.file) + "|" + tk.name
 func s3StoreResolutionProblems(tasks []s3TaskText, groupAllow, selfAllow map[string]string) []string {
 	var problems []string
 	hit := map[string]bool{}
+	resolverSplits := 0
 	for _, tk := range tasks {
 		base := filepath.Base(tk.file)
 		where := fmt.Sprintf("%s: %q", tk.file, tk.name)
+		// Everywhere, the resolver included: how the URL is rewritten.
+		if s3AliasReplaceRe.MatchString(tk.text) {
+			problems = append(problems, where+" rewrites the alias with replace(); canonicalise only the URL authority (the resolver's split fields), a bucket or prefix may spell the alias")
+		}
+		for _, f := range s3KeyFieldsRewrite(tk.text) {
+			problems = append(problems, where+" builds the member field "+f+" with replace(); assemble it from the split fields (scheme, canonical authority, path as written)")
+		}
 		if base == "restic-repositories.yml" {
+			resolverSplits += len(s3URLSplitRe.FindAllString(tk.text, -1))
 			continue
+		}
+		if s3URLSplitRe.MatchString(tk.text) {
+			problems = append(problems, where+" parses an s3 URL outside the resolver; read restic_repo_members (url_host, bucket, prefix, repo_key)")
 		}
 		if s3SelfhostedRe.MatchString(tk.text) && !strings.Contains(tk.text, "store_host") {
 			if _, ok := selfAllow[s3Key(tk)]; ok {
@@ -707,6 +749,9 @@ func s3StoreResolutionProblems(tasks []s3TaskText, groupAllow, selfAllow map[str
 		if s3SubstringRe.MatchString(tk.text) {
 			problems = append(problems, where+" tests the alias by substring (`alias in …`); use restic_repo_members.selfhosted (url_host equality)")
 		}
+	}
+	if resolverSplits > 1 {
+		problems = append(problems, fmt.Sprintf("the resolver splits an s3 URL %d times; it splits it once and every field (url_host, port, repo_key, store, bucket, prefix) reads that one split", resolverSplits))
 	}
 	for key := range groupAllow {
 		if !hit["group|"+key] {
@@ -747,8 +792,15 @@ func TestRegression_S3StoreResolutionIsOneDefinition(t *testing.T) {
 	}
 	// The scan reaches the places it exists for (a walk that finds nothing passes).
 	seen := map[string]bool{}
+	splits := 0
 	for _, tk := range tasks {
 		seen[s3Key(tk)] = true
+		if filepath.Base(tk.file) == "restic-repositories.yml" {
+			splits += len(s3URLSplitRe.FindAllString(tk.text, -1))
+		}
+	}
+	if splits != 1 {
+		t.Errorf("the resolver must split an s3 URL exactly once, found %d (a count of 0 means the scan no longer reads the split)", splits)
 	}
 	for _, want := range []string{"seaweedfs-s3-apply.yml|Decide the S3 identity mode", "seaweedfs-s3-consumers.yml|S3 consumers — restic-backup members that reach this server without the alias",
 		"restic-backup-apply.yml|Resolve the self-hosted buckets this run covers"} {
@@ -771,22 +823,10 @@ func scanYAML(t *testing.T, file, doc string) []string {
 	return s3StoreResolutionProblems(tasks, nil, nil)
 }
 
-// The negative control, through the real scan and the real YAML spellings: each
-// way to decide the question outside the resolver is found however the task is
-// written (one-line quoted, folded, literal, block-nested, unnamed), and the
-// legitimate readers are not flagged.
-func TestS3StoreResolutionCheckFires(t *testing.T) {
-	// Each body is the value of a `set_fact` key; spelled four ways below.
-	bodies := []struct{ name, expr, want string }{
-		{"selfhosted filter without store_host", "{{ restic_repo_members | selectattr('selfhosted') | map(attribute='host') | list }}", "store_host"},
-		{"rejectattr of selfhosted", "{{ restic_repo_members | rejectattr('selfhosted') | list }}", "store_host"},
-		{"selfhosted filter, double quotes", `{{ restic_repo_members | selectattr("selfhosted") | list }}`, "store_host"},
-		{"the seaweedfs-s3 group by index", "{{ groups['seaweedfs-s3'] | first }}", "seaweedfs-s3 group"},
-		{"the seaweedfs-s3 group via groups.get", "{{ groups.get('seaweedfs-s3', []) | first }}", "seaweedfs-s3 group"},
-		{"the alias as a substring", "{{ restic_s3_alias in restic_repository }}", "substring"},
-		{"the alias as a substring, negated", "{{ _alias not in _repo }}", "substring"},
-	}
-	spell := map[string]func(expr string) string{
+// s3Spellings are the ways a one-expression task can be written in YAML; a lint
+// that reads one of them and not the others is not a lint.
+func s3Spellings() map[string]func(expr string) string {
+	return map[string]func(expr string) string{
 		"one-line double-quoted": func(e string) string {
 			return "- name: x\n  ansible.builtin.set_fact:\n    a: " + strconv.Quote(e) + "\n"
 		},
@@ -806,6 +846,24 @@ func TestS3StoreResolutionCheckFires(t *testing.T) {
 			return "- name: wrapper\n  block:\n    - ansible.builtin.set_fact:\n        a: " + strconv.Quote(e) + "\n"
 		},
 	}
+}
+
+// The negative control, through the real scan and the real YAML spellings: each
+// way to decide the question outside the resolver is found however the task is
+// written (one-line quoted, folded, literal, block-nested, unnamed), and the
+// legitimate readers are not flagged.
+func TestS3StoreResolutionCheckFires(t *testing.T) {
+	// Each body is the value of a `set_fact` key; spelled four ways below.
+	bodies := []struct{ name, expr, want string }{
+		{"selfhosted filter without store_host", "{{ restic_repo_members | selectattr('selfhosted') | map(attribute='host') | list }}", "store_host"},
+		{"rejectattr of selfhosted", "{{ restic_repo_members | rejectattr('selfhosted') | list }}", "store_host"},
+		{"selfhosted filter, double quotes", `{{ restic_repo_members | selectattr("selfhosted") | list }}`, "store_host"},
+		{"the seaweedfs-s3 group by index", "{{ groups['seaweedfs-s3'] | first }}", "seaweedfs-s3 group"},
+		{"the seaweedfs-s3 group via groups.get", "{{ groups.get('seaweedfs-s3', []) | first }}", "seaweedfs-s3 group"},
+		{"the alias as a substring", "{{ restic_s3_alias in restic_repository }}", "substring"},
+		{"the alias as a substring, negated", "{{ _alias not in _repo }}", "substring"},
+	}
+	spell := s3Spellings()
 	for spellName, spelling := range spell {
 		for _, b := range bodies {
 			got := scanYAML(t, "x/some-apply.yml", spelling(b.expr))
@@ -838,5 +896,57 @@ func TestS3StoreResolutionCheckFires(t *testing.T) {
 	p := s3StoreResolutionProblems([]s3TaskText{{"x/a.yml", "t", "nothing"}}, map[string]string{"a.yml|t": "why"}, map[string]string{"a.yml|t": "why"})
 	if len(p) != 2 || !strings.Contains(strings.Join(p, "\n"), "remove it") {
 		t.Errorf("stale exemptions went unnoticed: %v", p)
+	}
+}
+
+// The resolver is scanned too: rewriting the URL as a whole (a global replace of the
+// alias) is what collapsed distinct repositories into one key (round 5, P2-1), and
+// only this check sees it. The old text of the resolver is a trigger case, the new
+// text is the clean one, in every YAML spelling.
+func TestS3ResolverRewriteCheckFires(t *testing.T) {
+	const (
+		resolver = "x/tasks/restic-repositories.yml"
+		other    = "x/other-apply.yml"
+	)
+	triggers := []struct{ name, file, expr, want string }{
+		{"the old repo_key", resolver,
+			"{{ m + [{'repo_key': (_repo | replace(_alias, _canonical)) if _selfhosted else _repo, 'store': ''}] }}", "member field repo_key"},
+		{"the old store", resolver,
+			"{{ m + [{'host': item, 'store': ((_repo | replace(_alias, _canonical) | regex_replace('^(s3:https?://[^/]+)/.*$', '\\1')) if _selfhosted else '')}] }}", "member field store"},
+		{"the old store_id (the last field)", resolver,
+			"{{ m + [{'host': item, 'store_id': (_store_host if _store_host != '' else (_repo | regex_replace('^(s3:https?://[^/]+)/.*$', '\\1')))}] }}", "member field store_id"},
+		{"an alias replace under a new name", resolver, "{{ _repo | replace(restic_repo_alias, _canonical) }}", "rewrites the alias"},
+		{"a regex_replace of the alias", other, "{{ x | regex_replace(restic_s3_alias | regex_escape, y) }}", "rewrites the alias"},
+		{"the alias spelled as a literal", other, "{{ x | replace('s3-backup-server', y) }}", "rewrites the alias"},
+		{"an s3 URL parsed outside the resolver", other, "{{ x | regex_search('^s3:https?://([^/]+)', '\\1') }}", "outside the resolver"},
+	}
+	clean := []struct{ name, file, expr string }{
+		{"the new repo_key", resolver,
+			"{{ m + [{'repo_key': ((_split[0] ~ _auth_host ~ _split[2]) if _is_s3 else _repo), 'store': (_store if _selfhosted else '')}] }}"},
+		{"bracket stripping is not an alias rewrite", resolver, "{{ _split[1] | string | lower | replace('[', '') | replace(']', '') }}"},
+		{"the one split", resolver, "{{ (_repo | regex_search('^(s3:https?://)(\\[[^\\]]+\\]|[^/:]+)(.*)$', '\\1', '\\2', '\\3')) or ['', '', ''] }}"},
+		{"a replace that has nothing to do with the alias", other, "{{ x | replace('a', 'b') }}"},
+		{"a replace that puts the alias in", other, "{{ x | replace('host', restic_repo_alias) }}"},
+	}
+	for spellName, spelling := range s3Spellings() {
+		for _, tc := range triggers {
+			got := strings.Join(scanYAML(t, tc.file, spelling(tc.expr)), "\n")
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("%s, written %s, went unnoticed (want %q): %q", tc.name, spellName, tc.want, got)
+			}
+		}
+		for _, tc := range clean {
+			if got := scanYAML(t, tc.file, spelling(tc.expr)); len(got) != 0 {
+				t.Errorf("%s, written %s, was flagged: %v", tc.name, spellName, got)
+			}
+		}
+	}
+	// Two splits in the resolver, in two tasks, are one problem; one split is none.
+	split := s3TaskText{resolver, "a", "x | regex_search('^(s3:https?://)(.*)$', '\\1')"}
+	if p := s3StoreResolutionProblems([]s3TaskText{split, {resolver, "b", split.text}}, nil, nil); len(p) != 1 || !strings.Contains(p[0], "splits an s3 URL 2 times") {
+		t.Errorf("a second split in another resolver task went unnoticed: %v", p)
+	}
+	if p := s3StoreResolutionProblems([]s3TaskText{split}, nil, nil); len(p) != 0 {
+		t.Errorf("one split was flagged: %v", p)
 	}
 }
