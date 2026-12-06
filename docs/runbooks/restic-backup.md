@@ -390,7 +390,7 @@ S3 gateway 會重啟（SeaweedFS 只在啟動時讀 `s3.json`），舊 key 隨�
 的一個根目錄範圍 identity，被移走的 key 不在檔案裡。apply 會輸出 `WARN(seaweedfs_s3_per_repository_kept)`（不含 key），`--check` 會預測
 這個變更。**只拿掉 prefix 不會回到單一 `pilot` identity**；要交還給 legacy，給這台 S3 主機自己的 `restic_aws_access_key_id`／
 `restic_aws_secret_access_key`，下一次 apply 就渲染 legacy 的檔案（標記消失）；或刪掉檔案並取消設定 `seaweedfs_s3_config_path`（匿名）。
-手寫的 `s3.json`（沒有標記）pilot 不會覆寫。已知未涵蓋：舊模式下 S3 主機自己的 key 被拿掉、檔案已掛進容器但磁碟上的檔案不見、
+黏著規則不會接管手寫的 `s3.json`（沒有標記）：沒有 member 需要 per-repository identity、這台也沒有自己的 `restic_aws_*` 時原樣不動；member 帶 prefix 或用不同 key 時，那個路徑本來就由 per-repository 渲染寫入（PR 2 既有設計）。已知未涵蓋：舊模式下 S3 主機自己的 key 被拿掉、檔案已掛進容器但磁碟上的檔案不見、
 把標記手動複製進一個檔案（等於把它交給 pilot 管）。
 
 **搬遷既有 repository**：加上 `restic_s3_prefix` 會指向一個全新的 repository，不會搬動 bucket 根目錄裡原有的資料；

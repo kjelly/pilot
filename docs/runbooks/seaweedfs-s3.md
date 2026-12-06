@@ -164,7 +164,7 @@ apply playbook 對 `stage=prod` 有 `assert` 擋著，沒帶這個變數不給�
   模式**維持 per-repository**：沒有 member 時檔案只剩標記（所有 credential 被撤銷，gateway 重啟後生效）；只剩一把共用 key 時，檔案是那把 key 的根目錄範圍
   identity。以前這時模式掉回 legacy、什麼都不渲染，被移走的 identity 仍然有效，而且沒設路徑時容器會被重建成沒有 `-s3.config`（匿名）。
   apply 會輸出 `WARN(seaweedfs_s3_per_repository_kept)`（說明原因與交還方式，不含 key）。判斷只看檔案內容（唯讀，`--check` 與 `--tags` 也會跑）：
-  **手寫的 `s3.json`（沒有標記）pilot 不會覆寫、也不解析**；含標記卻不是合法 JSON 的檔案 `FATAL(seaweedfs_s3_file_unreadable)`（只印原因，不印內容）。
+  **黏著規則不會接管、也不解析手寫的 `s3.json`（沒有標記）**（沒有 member 需要 per-repository identity、這台也沒有自己的 `restic_aws_*` 時原樣不動；member 帶 prefix 或用不同 key 時，那個路徑本來就由 per-repository 渲染寫入（PR 2 既有設計））；含標記卻不是合法 JSON 的檔案 `FATAL(seaweedfs_s3_file_unreadable)`（只印原因，不印內容；訊息建議的「move it away」只有在有 member 需要 per-repository identity 或這台有自己的 `restic_aws_*` 時才會重新渲染，否則 pilot 什麼都不渲染、路徑沒設時容器會變成沒有 `-s3.config`（匿名），所以先修檔案）。`restic_aws_*` 定義成空字串現在視為沒有 credential（以前 legacy 會渲染出 accessKey 為空的檔案）；這不是支援的用法（contract 要求這兩個變數有值）。
   **交還給 legacy**：給這台 S3 主機自己的 `restic_aws_access_key_id`／`restic_aws_secret_access_key`，下一次 apply 渲染 legacy 的單一 `pilot` identity
   （標記消失）；或刪掉檔案並取消設定 `seaweedfs_s3_config_path`（匿名，是刻意的選擇）。把標記手動複製進別的檔案，等於把它交給 pilot 管。
   未涵蓋：舊模式下 S3 主機自己的 key 被拿掉（base 就有）、檔案已掛進容器但磁碟上的檔案不見。
@@ -263,4 +263,4 @@ go run ./cmd/pilot vm-target verify --name s3 \
 | 2026-07-27 | v1.1 | 修正：`restic_aws_access_key_id`/`secret` 輪替後 `s3.json` 內容雖已更新，已在跑的容器不會重新讀取，簽章 client 認證失敗（見 §5）。render s3.json 任務加 `register`，容器任務加 `restart: "{{ ... is changed }}"` 讓身份異動時強制重啟生效 | sre |
 | 2026-12-03 | v1.2 | 新增 §1.3：`s3.json` 可依 restic-backup member 衍生每把 key 一個限定 `<bucket>[/<prefix>/*]` 的 identity（kjelly/pilot#473 PR 2），預設 legacy 單一 `pilot` identity 不變；撤銷在 gateway 重啟後生效 | pilot |
 | 2026-12-06 | v1.3 | 補 §1.3：consumer gate 的「這台的名稱」改成 inventory 名稱加 apply 當下重讀的位址（不讀 fact 快取），重讀不到時 fail closed；只有 `store_host` 等於這台的 member 才得到 identity；`seaweedfs_s3_member_unresolved`／`_ambiguous`／`_server_names_unreadable`（kjelly/pilot#473 PR 2 merge-gate round 3） | pilot |
-| 2026-12-06 | v1.4 | 補 §1.3：per-repository 的 `s3.json` 以標記 identity 黏著（pilot 寫過、且這台沒有自己的 `restic_aws_*` 時，最後一個 prefix／member 離開後仍維持 per-repository，驗證保持開著，被移走的 credential 被撤銷）；手寫檔案不覆寫；`seaweedfs_s3_file_unreadable`／`seaweedfs_s3_per_repository_kept`；交還 legacy 的方式（kjelly/pilot#473 PR 2 merge-gate round 4） | pilot |
+| 2026-12-06 | v1.4 | 補 §1.3：per-repository 的 `s3.json` 以標記 identity 黏著（pilot 寫過、且這台沒有自己的 `restic_aws_*` 時，最後一個 prefix／member 離開後仍維持 per-repository，驗證保持開著，被移走的 credential 被撤銷）；黏著規則不接管手寫檔案；`seaweedfs_s3_file_unreadable`／`seaweedfs_s3_per_repository_kept`；交還 legacy 的方式（kjelly/pilot#473 PR 2 merge-gate round 4） | pilot |
