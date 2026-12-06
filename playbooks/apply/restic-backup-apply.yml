@@ -183,7 +183,7 @@
     - name: "Resolve the self-hosted buckets this run covers"
       ansible.builtin.set_fact:
         restic_play_buckets: >-
-          {{ restic_play_repo_groups | selectattr('selfhosted') | map(attribute='bucket') | unique | sort | list }}
+          {{ restic_play_repo_groups | selectattr('selfhosted') | map(attribute='bucket') | unique(case_sensitive=true) | sort(case_sensitive=true) | list }}
       tags: [always]
 
     # restic_backup_timer_enabled is deliberately NOT given a default: "unset"

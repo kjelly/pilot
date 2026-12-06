@@ -39,13 +39,19 @@
 #                 '' for a member that is not self-hosted. Every caller that asks "is
 #                 this member on THIS gateway" compares store_host with
 #                 inventory_hostname; nothing else decides it
-#     repo_key    the repository with the alias replaced by the store's address
-#                 (ansible_host of store_host; the raw target while unresolved): two
-#                 members share a repository exactly when their keys are equal, however
-#                 each of them wrote the S3 server's name
-#     store       the S3 server of a self-hosted repository (repo_key without the bucket
-#                 and prefix): two buckets with the same name on different servers are
-#                 different object stores
+#     repo_key    the repository's identity: (scheme, canonical authority, ":port" and
+#                 path exactly as written). Only the authority is canonicalised: the host
+#                 is lower-cased (host names are case-insensitive), the alias becomes the
+#                 store's address (ansible_host of store_host; the lower-cased target
+#                 while unresolved) and an IPv6 literal is bracketed. The bucket and the
+#                 prefix are never rewritten: S3 keys are case-sensitive and may spell
+#                 anything the safe-character gate allows, the alias or an address
+#                 included. Two members share a repository exactly when their keys are
+#                 equal, however each of them wrote the S3 server's name. The key is a
+#                 grouping value, never persisted or rendered
+#     store       the S3 server of a self-hosted repository (scheme, canonical authority,
+#                 port: repo_key without the bucket and prefix): two buckets with the
+#                 same name on different servers are different object stores
 #     store_id    store_host when it is known, store otherwise: the identity G2 compares
 #     bucket/prefix  only for a self-hosted repository; prefix is "" at the bucket root
 #     scope       what an S3 identity action names for this repository: "<bucket>" at
@@ -64,6 +70,17 @@
 #      characters (the prefix goes into an S3 identity action: a wildcard would
 #      widen it), and not set both restic_repository and restic_s3_prefix
 #   G4 one S3 access key id must not carry two different secrets
+#
+# Every operation here that collapses a set (the member list, the repository keys,
+# the access key ids) states `case_sensitive=true`: Jinja's unique, sort and groupby
+# are case-insensitive by default, while members are selected by case-sensitive
+# equality, so two keys that differ only in case would lose one of the two
+# (AGENTS.md section 4.5 point 20, enforced by
+# TestRegression_CollapsingFiltersStateCaseSensitivity).
+#
+# An s3 URL is split once, into scheme, authority and the rest; url_host, port,
+# repo_key, store and the bucket/prefix all read that one split, and nothing rewrites
+# the URL as a whole (TestRegression_S3StoreResolutionIsOneDefinition).
 #
 # The accumulators are reset first: set_fact outlives an include and the play,
 # and a host that is in several groups includes this file more than once in one
@@ -92,7 +109,7 @@
     _names: >-
       {{ ([item, (hostvars[item].ansible_host | default('', true)), _ipa_fqdn]
           + ([item ~ '.' ~ _domain] if _domain != '' else []))
-         | map('string') | map('lower') | reject('equalto', '') | unique | list }}
+         | map('string') | map('lower') | reject('equalto', '') | unique(case_sensitive=true) | list }}
   loop: "{{ groups.get('seaweedfs-s3', []) }}"
   loop_control:
     label: "{{ item }}"
@@ -108,10 +125,9 @@
            'target': _explicit,
            'selfhosted': _selfhosted,
            'store_host': _store_host,
-           'repo_key': (_repo | replace(_alias, _canonical)) if _selfhosted else _repo,
-           'store': ((_repo | replace(_alias, _canonical) | regex_replace('^(s3:https?://[^/]+)/.*$', '\1')) if _selfhosted else ''),
-           'store_id': (_store_host if _store_host != ''
-                        else ((_repo | replace(_alias, _canonical) | regex_replace('^(s3:https?://[^/]+)/.*$', '\1')) if _selfhosted else '')),
+           'repo_key': ((_split[0] ~ _auth_host ~ _split[2]) if _is_s3 else _repo),
+           'store': (_store if _selfhosted else ''),
+           'store_id': (_store_host if _store_host != '' else (_store if _selfhosted else '')),
            'bucket': ((_parts[0] | default('', true)) if _parsed else ''),
            'prefix': ((_parts[1] | default('', true)) if _parsed else ''),
            'scope': (((_parts[0] | default('', true)) ~ (('/' ~ _parts[1] ~ '/*') if (_parts[1] | default('', true)) else '')) if _parsed else ''),
@@ -126,9 +142,16 @@
          or ('s3:http://' ~ _alias ~ ':' ~ (hostvars[item].restic_s3_port | default(8333, true)) ~ '/'
              ~ (hostvars[item].restic_s3_bucket | default('pilot-restic-backup', true))
              ~ (('/' ~ hostvars[item].restic_s3_prefix) if (hostvars[item].restic_s3_prefix | default('', true)) else '')) }}
-    # The one URL host-part parser (a bracketed IPv6 literal included).
-    _url_host: >-
-      {{ ((_repo | regex_search('^s3:https?://(\[[^\]]+\]|[^/:]+)', '\1')) | default([''], true) | first) | string | lower | replace('[', '') | replace(']', '') }}
+    # The ONE split of an s3 URL: [scheme, host as written (a bracketed IPv6 literal
+    # included), the rest: ":port" and the path exactly as written]. Every field below
+    # is read from this split; nothing rewrites the URL as a whole, because a global
+    # replace of the alias would also rewrite a bucket or prefix that happens to
+    # spell it (S3 keys are case-sensitive and may be any allowed string).
+    _split: >-
+      {{ (_repo | regex_search('^(s3:https?://)(\[[^\]]+\]|[^/:]+)(.*)$', '\1', '\2', '\3')) or ['', '', ''] }}
+    _is_s3: "{{ _split[0] != '' }}"
+    _url_host: "{{ _split[1] | string | lower | replace('[', '') | replace(']', '') }}"
+    _port: "{{ _split[2] | regex_search('^:[0-9]+') | default('', true) }}"
     _selfhosted: "{{ _url_host == (_alias | string | lower) }}"
     _explicit: "{{ hostvars[item].restic_s3_target_host | default('', true) | string | lower }}"
     _s3_hosts: "{{ groups.get('seaweedfs-s3', []) }}"
@@ -147,12 +170,21 @@
       {{ (hostvars[_store_host].ansible_host | default(_store_host, true)) if _store_host != ''
          else (hostvars[item].restic_s3_target_host | default('', true)
                or ((hostvars[_s3_hosts[0]].ansible_host | default(_s3_hosts[0], true)) if (_s3_hosts | length > 0) else _alias)) }}
+    # Only the authority is canonicalised (host names are case-insensitive): the
+    # alias becomes the store's address, every host is lower-cased and an IPv6
+    # literal is bracketed. The port stays as written; bucket and prefix are never
+    # touched.
+    _auth_bare: "{{ ((_canonical if _selfhosted else _url_host) | string | lower | replace('[', '') | replace(']', '')) }}"
+    _auth_host: "{{ ('[' ~ _auth_bare ~ ']') if (':' in _auth_bare) else _auth_bare }}"
+    _store: "{{ _split[0] ~ _auth_host ~ _port }}"
+    # bucket and prefix come from the path, and only when the authority host IS the
+    # alias as written (an uppercase alias spelling stays unparsable: FATAL G3).
     _parts: >-
-      {{ _repo | regex_search('^s3:https?://' ~ (_alias | regex_escape) ~ '(?::[0-9]+)?/([^/]+)(?:/(.+))?$', '\1', '\2') }}
+      {{ (_split[2] | regex_search('^(?::[0-9]+)?/([^/]+)(?:/(.+))?$', '\1', '\2')) if (_split[1] == _alias) else none }}
     _parsed: "{{ _selfhosted and (_parts is not none) and (_parts | length == 2) }}"
   loop: >-
     {{ (groups.get('restic-backup', []) + ([inventory_hostname] if (restic_repo_include_self | default(false) | bool) else []))
-       | unique | sort }}
+       | unique(case_sensitive=true) | sort(case_sensitive=true) }}
   loop_control:
     label: "{{ item }}"
   tags: [always]
@@ -170,7 +202,7 @@
          }] }}
   vars:
     _ms: "{{ restic_repo_members | selectattr('repo_key', 'equalto', item) | list }}"
-  loop: "{{ restic_repo_members | map(attribute='repo_key') | unique | sort }}"
+  loop: "{{ restic_repo_members | map(attribute='repo_key') | unique(case_sensitive=true) | sort(case_sensitive=true) }}"
   loop_control:
     label: "{{ item }}"
   tags: [always]
@@ -257,7 +289,7 @@
   vars:
     _digests: >-
       {{ item.hosts | map('extract', hostvars, ['restic_password']) | map('default', '', true)
-         | reject('equalto', '') | map('hash', 'sha256') | unique | list }}
+         | reject('equalto', '') | map('hash', 'sha256') | unique(case_sensitive=true) | list }}
   loop: "{{ restic_repo_groups }}"
   loop_control:
     label: "{{ item.hosts | join(',') }}"
@@ -283,13 +315,13 @@
     _by_key: >-
       {{ _selfhosted_hosts | map('extract', hostvars, ['restic_aws_access_key_id']) | map('default', '', true) | list }}
   loop: >-
-    {{ _selfhosted_hosts | zip(_by_key) | rejectattr('1', 'equalto', '') | groupby('1')
+    {{ _selfhosted_hosts | zip(_by_key) | rejectattr('1', 'equalto', '') | groupby('1', case_sensitive=true)
        | map('last') | map('map', 'first') | map('list') | list }}
   loop_control:
     label: "{{ item | join(',') }}"
   when: >-
     (item | map('extract', hostvars, ['restic_aws_secret_access_key']) | map('default', '', true)
-     | reject('equalto', '') | map('hash', 'sha256') | unique | list | length) > 1
+     | reject('equalto', '') | map('hash', 'sha256') | unique(case_sensitive=true) | list | length) > 1
   no_log: true
   tags: [always]
 

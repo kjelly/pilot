@@ -159,7 +159,7 @@
         _secrets: >-
           {{ _hosts | map('extract', hostvars, ['restic_aws_secret_access_key']) | map('default', '', true) | list }}
         _pairs: >-
-          {{ _keys | zip(_secrets) | rejectattr('0', 'equalto', '') | map('join', ':') | map('hash', 'sha256') | unique | list }}
+          {{ _keys | zip(_secrets) | rejectattr('0', 'equalto', '') | map('join', ':') | map('hash', 'sha256') | unique(case_sensitive=true) | list }}
       no_log: true
 
     - name: "Gate: per-repository mode needs every self-hosted member placed on a gateway"
@@ -240,7 +240,7 @@
           {{ seaweedfs_s3_identities + [{
                'name': 'restic-' ~ (item | hash('sha256'))[:8],
                'credentials': [{'accessKey': item, 'secretKey': _members[0].restic_aws_secret_access_key}],
-               'actions': (['Read:', 'Write:', 'List:'] | product(_scopes) | map('join') | unique | sort | list)
+               'actions': (['Read:', 'Write:', 'List:'] | product(_scopes) | map('join') | unique(case_sensitive=true) | sort(case_sensitive=true) | list)
              }] }}
       vars:
         _members: >-
@@ -250,10 +250,10 @@
         _scopes: >-
           {{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname)
              | selectattr('host', 'in', _members | map(attribute='inventory_hostname') | list)
-             | map(attribute='scope') | unique | sort | list }}
+             | map(attribute='scope') | unique(case_sensitive=true) | sort(case_sensitive=true) | list }}
       loop: >-
         {{ seaweedfs_s3_local_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
-           | map('default', '', true) | reject('equalto', '') | unique | sort | list }}
+           | map('default', '', true) | reject('equalto', '') | unique(case_sensitive=true) | sort(case_sensitive=true) | list }}
       loop_control:
         label: "{{ item | hash('sha256') | truncate(8, True, '') }}"
       when: seaweedfs_s3_mode == 'per-repository'
@@ -283,10 +283,10 @@
              | selectattr('restic_aws_access_key_id', 'defined')
              | selectattr('restic_aws_access_key_id', 'equalto', item) | map(attribute='inventory_hostname') | list }}
         _repos: >-
-          {{ restic_repo_members | selectattr('host', 'in', _hosts) | map(attribute='repo_key') | unique | list }}
+          {{ restic_repo_members | selectattr('host', 'in', _hosts) | map(attribute='repo_key') | unique(case_sensitive=true) | list }}
       loop: >-
         {{ seaweedfs_s3_local_hosts | map('extract', hostvars, ['restic_aws_access_key_id'])
-           | map('default', '', true) | reject('equalto', '') | unique | sort | list }}
+           | map('default', '', true) | reject('equalto', '') | unique(case_sensitive=true) | sort(case_sensitive=true) | list }}
       loop_control:
         label: "{{ item | hash('sha256') | truncate(8, True, '') }}"
       when:
@@ -309,7 +309,7 @@
       ansible.builtin.set_fact:
         seaweedfs_s3_member_buckets: >-
           {{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname)
-             | map(attribute='bucket') | unique | sort | list }}
+             | map(attribute='bucket') | unique(case_sensitive=true) | sort(case_sensitive=true) | list }}
 
     - name: "Gate: prod must not run with anonymous S3 access"
       tags: [always]
@@ -553,7 +553,7 @@
         command: "sh -c \"echo 's3.bucket.create -name {{ item }}' | weed shell\""
       loop: >-
         {{ (seaweedfs_extra_buckets | default([])
-            + (seaweedfs_s3_member_buckets if seaweedfs_s3_mode == 'per-repository' else [])) | unique | sort }}
+            + (seaweedfs_s3_member_buckets if seaweedfs_s3_mode == 'per-repository' else [])) | unique(case_sensitive=true) | sort(case_sensitive=true) }}
       when:
         - not ansible_check_mode
         # A whole-line match of the listing: a substring test treats bucket "a"

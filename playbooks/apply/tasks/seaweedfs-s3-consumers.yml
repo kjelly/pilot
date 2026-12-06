@@ -101,7 +101,7 @@
              (seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_hostname | default('')]
           + ((seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv4_addresses | default([]))
           + ((seaweedfs_s3_name_facts.ansible_facts | default({})).ansible_all_ipv6_addresses | default([])))
-         | map('string') | map('lower') | reject('equalto', '') | unique | list }}
+         | map('string') | map('lower') | reject('equalto', '') | unique(case_sensitive=true) | list }}
   tags: [always]
 
 - name: "S3 consumers — list the hosts of every registered consumer group"
