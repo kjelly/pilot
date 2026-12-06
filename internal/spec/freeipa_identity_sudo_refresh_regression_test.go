@@ -644,6 +644,9 @@ func sudoRefreshRoundFiles(t *testing.T, dir string, keepBecome bool) map[string
 // user it does not know, on stderr, and exits 1: Ansible reports the client's
 // output as module_stderr with a return code ("Module result deserialization
 // failed"), and "not-in-sudoers-stdout" says it on stdout (module_stdout).
+// "non-utf8-stderr" and "non-utf8-stdout" do the same with bytes that are not
+// UTF-8 (\377\376) between two readable words, which Ansible decodes with
+// surrogateescape.
 // Anything else runs the command. Every call is logged to become-calls, one host
 // per line.
 func installFakeSudo(t *testing.T, dir string, hosts ...string) func(host string) map[string]any {
@@ -674,6 +677,8 @@ marker=$(printf '%s' "$last" | sed -n 's/.*\(BECOME-SUCCESS-[a-z]*\).*/\1/p')
 case "$mode" in
   not-in-sudoers) echo "$marker"; echo "sudo: sorry, you are not in the sudoers file" >&2; exit 1 ;;
   not-in-sudoers-stdout) echo "$marker"; echo "sudo: sorry, you are not in the sudoers file"; exit 1 ;;
+  non-utf8-stderr) echo "$marker"; printf 'sudo: before \377\376 after\n' >&2; exit 1 ;;
+  non-utf8-stdout) echo "$marker"; printf 'sudo: before \377\376 after\n'; exit 1 ;;
 esac
 exec "$@"
 `

@@ -266,7 +266,17 @@ def parse_object(text):
 
 
 def clip(text):
+    """Make a message fit and be safe to print as JSON.
+
+    Ansible decodes a client's output with surrogateescape, so bytes that are not
+    UTF-8 arrive as lone surrogates. The plan this message goes into is read back
+    by the playbook's from_json, which refuses a lone surrogate ("Refusing to
+    deserialize an invalid UTF8 string value") and would take the named PARTIAL
+    message with it. A lone surrogate becomes "?", one for one, so the readable
+    text around it stays and the length is the same.
+    """
     text = text if isinstance(text, str) else json.dumps(text)
+    text = text.encode("utf-8", "replace").decode("utf-8")
     return text if len(text) <= MESSAGE_LIMIT else text[:MESSAGE_LIMIT] + "..."
 
 

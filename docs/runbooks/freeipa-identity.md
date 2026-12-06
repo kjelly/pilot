@@ -593,7 +593,14 @@ client 需要 `ldb-tools`（`freeipa-client-apply.yml` 安裝；較舊的 client
 成本：clients 是逐台序列處理，每台約 10 秒（SSSD 啟動後約 10 秒才做 sudo full refresh）；一台無回應
 最多 90 秒、SSSD 連不上 FreeIPA 最多 60 秒。每多一輪重試，那些還沒完成的 client 最多再多一次這個
 時間，再加上輪與輪之間的等待；已經完成的 client 沒有額外成本，所以一台持續逾時的 client 最壞約
-`attempts` 倍（預設 3 倍）的單台時間，加上 `attempts - 1` 次等待。`sss_cache -E` 或重啟失敗（含逾時）時，helper 會再用
+`attempts` 倍（預設 3 倍）的單台時間，加上 `attempts - 1` 次等待。最壞執行時間的上限：一台每一輪都
+`refresh-timeout` 的 client，每輪以 task 自己的上限 `ipa_identity_sudo_refresh_timeout + 30` 計，約
+`attempts × (timeout + 30) + (attempts - 1) × delay`；用預設值（3 輪、`timeout` 60 秒、`delay` 5 秒）是
+3 × 90 + 2 × 5 = 280 秒（約 4 分 40 秒）。clients 是逐台序列處理、等待只在輪與輪之間發生一次，所以
+N 台都這樣時約 N × 3 × 90 + 2 × 5 秒（N = 3 是 820 秒）。這是用 task 上限算出的上界，不是實測值：
+helper 自己的等待上限是 `timeout`，`refresh-timeout` 通常在大約 `timeout` 後就回報，task 上限多出的 30 秒
+只在 client 沒有回應時才會用到。
+`sss_cache -E` 或重啟失敗（含逾時）時，helper 會再用
 `systemctl is-active sssd` 檢查 SSSD 的實際狀態，沒在跑就啟動它，並把結果寫進錯誤訊息
 （`SSSD is active`、`SSSD was inactive and was started`、`… could not be started`）；該 client 仍然列為
 PARTIAL，不會因此被當成已完成。每次有授權變更的 apply 都會重啟每台 client 的 SSSD。重啟期間實測

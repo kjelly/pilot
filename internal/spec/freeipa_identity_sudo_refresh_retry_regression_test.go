@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -830,6 +831,44 @@ func TestRegression_IdentitySudoRefreshRetriesWithinTheApply(t *testing.T) {
 		})
 	}
 
+	// Ansible decodes a client's output with surrogateescape, so bytes that are not
+	// UTF-8 reach the plan as lone surrogates; a plan that carries them cannot be
+	// read back by from_json ("Refusing to deserialize an invalid UTF8 string
+	// value"), and the named PARTIAL message would be lost to that failure.
+	for _, mode := range []string{"non-utf8-stderr", "non-utf8-stdout"} {
+		t.Run("AC3: the client's output is not UTF-8 ("+mode+"): the named PARTIAL keeps the readable words", func(t *testing.T) {
+			e := newSudoRefreshRetryEnv(t)
+			e.write("become-client-b", mode)
+			result := e.run(nil)
+			become, restarts, _, _ := e.calls()
+			message := gate(result)
+			if result.rc == 0 || counts(become) != "map[client-a:1 client-b:1]" || counts(restarts) != "map[client-a:1]" {
+				t.Fatalf("rc=%d sudo calls %v restarts %v\n%s", result.rc, become, restarts, result.raw)
+			}
+			// The raw output carries the helper's source (whose comments quote from_json's
+			// refusal), so a task that could not read the plan back is looked for among
+			// the failed tasks, not in the text.
+			for _, failure := range result.failures {
+				if strings.HasPrefix(failure, sudoRefreshRecordRound+":") || strings.HasPrefix(failure, sudoRefreshPlanRound+":") ||
+					strings.Contains(failure, "Refusing to deserialize") {
+					t.Fatalf("the plan could not be read back (from_json refused it): %s", failure)
+				}
+			}
+			if strings.Contains(result.stderr, "Refusing to deserialize") {
+				t.Fatalf("the plan could not be read back (from_json refused it):\n%s", result.stderr)
+			}
+			for _, want := range []string{`[\"client-b\"]`, "PARTIAL", "sudo: before", "after", "Module result deserialization failed",
+				`\"reason\": \"helper-no-output\"`, `\"retry\": \"none\"`, `\"attempts\": 1`} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("the gate message lacks %q: %s", want, message)
+				}
+			}
+			if !e.pending() {
+				t.Fatal("the obligation must stay owed")
+			}
+		})
+	}
+
 	// The pause comes only before a round that has work: not before the first, and
 	// not before one with nothing left to do.
 	t.Run("retry delay: nothing failed, no wait runs at all", func(t *testing.T) {
@@ -918,6 +957,75 @@ func TestRegression_IdentitySudoRefreshOptionsAreClamped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := read(t, tc.extra); got != tc.want {
 				t.Fatalf("[rounds, pause] = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Ansible decodes a client's output with surrogateescape, so bytes that are not
+// UTF-8 reach the plan as lone surrogates (JSON \udcff escapes in what Ansible's
+// to_json hands over). The plan is read back by the playbook's from_json, which
+// refuses a lone surrogate, so the plan must not print one: it becomes "?" and the
+// readable text around it stays. Every field a message is taken from is covered.
+func TestRegression_IdentitySudoRefreshPlanNeverPrintsALoneSurrogate(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	surrogate := regexp.MustCompile(`(?i)\\ud[89a-f][0-9a-f]{2}`)
+	const readable = "sudo: before \\udcff\\udcfe after"
+	row := func(fields string) string {
+		return `{"mode": "plan", "round": 1, "max_rounds": 3, "clients": ["c1"],
+ "state": {"todo": [{"host": "c1", "mode": "refresh"}], "attempts": {"c1": 0}},
+ "results": [{"item": {"host": "c1", "mode": "refresh"}, ` + fields + `}]}`
+	}
+	deserialization := `"msg": "Module result deserialization failed: No start of json char found"`
+	for _, tc := range []struct {
+		name   string
+		fields string
+		reason string
+		want   string
+	}{
+		{"module_stderr", `"failed": true, "rc": 1, ` + deserialization + `, "module_stdout": "", "module_stderr": "` + readable + `\n"`,
+			"helper-no-output", "Module result deserialization failed: No start of json char found; sudo: before ?? after"},
+		{"module_stdout", `"failed": true, "rc": 1, ` + deserialization + `, "module_stdout": "` + readable + `\n", "module_stderr": ""`,
+			"helper-no-output", "Module result deserialization failed: No start of json char found; sudo: before ?? after"},
+		{"stderr", `"failed": true, "rc": 1, "stdout": "", "stderr": "` + readable + `\n"`, "helper-no-output", "sudo: before ?? after"},
+		{"msg of a task that failed before the helper ran", `"failed": true, "msg": "` + readable + `"`, "task-failed", "sudo: before ?? after"},
+		{"msg of an unreachable client", `"unreachable": true, "msg": "` + readable + `"`, "unreachable", "sudo: before ?? after"},
+		{"the message in the helper's own JSON", `"failed": true, "rc": 1, "stdout": "{\"ok\": false, \"reason\": \"restart-failed\", \"message\": \"restart ` + `\\udcff` + ` failed\"}"`,
+			"restart-failed", "restart ? failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, rc := runSudoRefreshHelper(t, readSudoRefreshProgram(t), "controller", row(tc.fields))
+			if rc != 0 {
+				t.Fatalf("plan rc=%d stderr=%q", rc, stderr)
+			}
+			if surrogate.MatchString(stdout) {
+				t.Fatalf("the plan carries a lone surrogate, which from_json refuses: %s", stdout)
+			}
+			// What reads it back is strict: loading and encoding every string must work.
+			check := exec.Command("python3", "-B", "-c", `import json, sys
+def walk(v):
+    if isinstance(v, str):
+        v.encode("utf-8")
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            walk(k); walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(json.loads(sys.stdin.read()))`)
+			check.Stdin = strings.NewReader(stdout)
+			if out, err := check.CombinedOutput(); err != nil {
+				t.Fatalf("the plan cannot be read back strictly: %v\n%s\n%s", err, out, stdout)
+			}
+			var out map[string]any
+			if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+				t.Fatal(err)
+			}
+			last, _ := out["last"].(map[string]any)["c1"].(map[string]any)
+			if last["reason"] != tc.reason || last["message"] != tc.want {
+				t.Fatalf("last = %v; want reason %q and message %q", last, tc.reason, tc.want)
 			}
 		})
 	}
