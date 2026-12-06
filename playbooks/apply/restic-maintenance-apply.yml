@@ -105,77 +105,47 @@
           reuses the repository, S3 credentials and password that restic-backup
           writes to {{ restic_env_path }}; add this host to restic-backup first.
 
-    # Two pruners would fight over the repository's exclusive lock. Judged from
+    # Where every member keeps its repository comes from one shared computation
+    # (also used by restic-backup-apply.yml and seaweedfs-s3-apply.yml), so the
+    # three agree on which hosts share a repository. It also runs the layout
+    # gates before anything here is changed.
+    - name: "Resolve every member's repository location and check the layout"
+      tags: [always]
+      ansible.builtin.include_tasks:
+        file: tasks/restic-repositories.yml
+        apply:
+          tags: [always]
+      vars:
+        restic_repo_alias: "{{ restic_s3_alias }}"
+
+    # A maintainer prunes ITS OWN repository: the members that share it
+    # (kjelly/pilot#473 PR 2: every repository has its own maintainer, so the
+    # maintainer needs no other repository's credentials). Inventory names are
+    # kept as they are here (hostvars is keyed by them); the snapshot host name is
+    # the lower-cased inventory name, applied when the script is rendered
+    # (restic-backup-apply.yml uses the same rule).
+    - name: "Resolve this maintainer's repository members"
+      tags: [always]
+      ansible.builtin.set_fact:
+        restic_maintenance_members: >-
+          {{ restic_repo_members | selectattr('repo_key', 'equalto', _mine.repo_key) | map(attribute='host') | sort | list }}
+      vars:
+        _mine: "{{ restic_repo_members | selectattr('host', 'equalto', inventory_hostname) | first }}"
+
+    # Two pruners on ONE repository would fight over its exclusive lock. Other
+    # repositories have their own maintainer, so they do not count. Judged from
     # the inventory group, not ansible_play_hosts: a --limit to one maintainer
     # must not hide a second one.
-    - name: "Gate: exactly one restic-maintainer host in the inventory"
+    - name: "Gate: at most one restic-maintainer per repository"
       tags: [always]
       ansible.builtin.assert:
         that:
-          - groups.get('restic-maintainer', []) | length == 1
+          - restic_maintenance_members | intersect(groups.get('restic-maintainer', [])) | length == 1
         fail_msg: >-
-          FATAL(restic_multiple_maintainers) the inventory has
-          {{ groups.get('restic-maintainer', []) | length }} restic-maintainer hosts
-          ({{ groups.get('restic-maintainer', []) | join(', ') }}); keep exactly one.
-          Two hosts pruning the same repository contend for its exclusive lock.
-
-    # ── Which members share this maintainer's repository ─────────────────
-    # A member's repository key is its effective repository with the
-    # s3-backup-server alias replaced by the S3 target host, computed the same
-    # way restic-backup-apply.yml resolves it (the seaweedfs-s3 group's first
-    # host is the fallback target). The key is the effective restic_repository
-    # string itself, so it appears in the facts of the "Compute each
-    # restic-backup member's repository key" task result
-    # (restic_member_repo_keys) and is not hidden by no_log: restic_repository
-    # is declared secret: false (contracts/restic-backup.yaml), and
-    # restic-backup-apply.yml already prints the same value when it resolves the
-    # default. A repository URL with userinfo (for example a REST backend with
-    # credentials in the URL) would therefore be visible; keep credentials in
-    # restic_aws_*/restic_password, which are secret.
-    - name: "Reset the per-member repository keys before computing them"
-      tags: [always]
-      ansible.builtin.set_fact:
-        restic_member_repo_keys: {}
-
-    - name: "Compute each restic-backup member's repository key"
-      tags: [always]
-      ansible.builtin.set_fact:
-        restic_member_repo_keys: >-
-          {{ restic_member_repo_keys | combine({item: (
-               hostvars[item].restic_repository
-               | default('s3:http://' ~ restic_s3_alias ~ ':' ~ (hostvars[item].restic_s3_port | default(8333)) ~ '/' ~ (hostvars[item].restic_s3_bucket | default('pilot-restic-backup')), true)
-             ) | replace(restic_s3_alias,
-               ((hostvars[item].restic_s3_target_host | default('', true))
-                or ((hostvars[groups['seaweedfs-s3'][0]].ansible_host | default(groups['seaweedfs-s3'][0], true))
-                    if (groups.get('seaweedfs-s3', []) | length > 0) else restic_s3_alias)))}) }}
-      loop: "{{ groups.get('restic-backup', []) }}"
-      loop_control:
-        label: "{{ item }}"
-
-    - name: "Resolve this maintainer's members (same repository) and the members it must skip"
-      tags: [always]
-      ansible.builtin.set_fact:
-        # Inventory names are kept as they are here (hostvars is keyed by them);
-        # the snapshot host name is the lower-cased inventory name, applied when
-        # the script is rendered (restic-backup-apply.yml uses the same rule).
-        restic_maintenance_members: >-
-          {{ restic_member_repo_keys | dict2items
-             | selectattr('value', 'equalto', restic_member_repo_keys[inventory_hostname])
-             | map(attribute='key') | unique | sort | list }}
-        restic_maintenance_foreign_members: >-
-          {{ restic_member_repo_keys | dict2items
-             | rejectattr('value', 'equalto', restic_member_repo_keys[inventory_hostname])
-             | map(attribute='key') | unique | sort | list }}
-
-    - name: "Warn: restic-backup members on a different repository are skipped"
-      tags: [always]
-      ansible.builtin.debug:
-        msg: >-
-          WARN(restic_maintenance_foreign_member) {{ restic_maintenance_foreign_members | join(', ') }}
-          use a different repository than {{ inventory_hostname }} and are NOT maintained by
-          this host (one repository per maintainer for now). Their snapshots are never
-          forgotten or pruned until a maintainer is set up for that repository.
-      when: restic_maintenance_foreign_members | length > 0
+          FATAL(restic_multiple_maintainers) this repository has
+          {{ restic_maintenance_members | intersect(groups.get('restic-maintainer', [])) | length }} restic-maintainer hosts
+          ({{ restic_maintenance_members | intersect(groups.get('restic-maintainer', [])) | join(', ') }}); keep exactly one per
+          repository. Two hosts pruning the same repository contend for its exclusive lock.
 
     # Every member's retention must be a plain non-negative integer, and at
     # least one rule must be set: a typo must not render `--keep-daily abc`, and

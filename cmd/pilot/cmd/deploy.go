@@ -905,7 +905,7 @@ func promptSeaweedfsS3Config(out io.Writer, stage string) ([]string, error) {
 
 	idx, err := runSelectPrompt(promptS3AccessMode, "要不要啟用簽章模式 S3 存取？(sandbox 預設可以先跳過，用匿名存取)", []string{
 		"不要 — 先用匿名存取(僅適合 sandbox，不建議正式環境)",
-		"要 — 啟用簽章模式(identity 憑證沿用 restic_aws_access_key_id / restic_aws_secret_access_key，走 vault)",
+		"要 — 啟用簽章模式(預設單一 identity 憑證沿用 restic_aws_access_key_id / restic_aws_secret_access_key，走 vault；restic 設了 restic_s3_prefix 或多把 key 時改成每把 key 一個 identity，且這台 S3 不能同時給 Prometheus／Thanos 使用)",
 	})
 	if err != nil {
 		return nil, err

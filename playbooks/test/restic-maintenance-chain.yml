@@ -112,7 +112,7 @@
         . /etc/pilot/restic-env
         export HOME=/root
         restic snapshots --retry-lock 120s --host "{{ item | lower }}" --json | grep -o '"short_id"' | wc -l
-      loop: "{{ (groups['restic-backup'] + ['foreign-host']) | unique }}"
+      loop: "{{ (groups['restic-backup'] + ['foreign-host']) | unique(case_sensitive=true) }}"
       register: restic_chain_counts
       changed_when: false
       when: not ansible_check_mode

@@ -381,7 +381,9 @@ var playVarsCases = []playVarsCase{
 	{"restic-backup-apply.yml", "restic-backup", map[string]any{
 		"restic_backup_timer_persistent": false, "restic_backup_randomized_delay": "1h", "restic_lock_retry": "120s",
 		"restic_s3_port": 8333, "restic_s3_bucket": "pilot-restic-backup",
-		"restic_repository":   "s3:http://s3-backup-server:8333/pilot-restic-backup",
+		// An input only: the play never sets it (the derived location is
+		// restic_repository_effective, see TestRegression_ResticBackupDefaultIsOneSharedRepository).
+		"restic_repository":   nil,
 		"restic_backup_paths": []any{"/etc"}, "restic_backup_pre_hook": "",
 		"restic_backup_schedule": "*-*-* 02:00:00", "restic_retention_daily": 7,
 		"restic_retention_weekly": 4, "restic_retention_monthly": 6,
@@ -430,7 +432,8 @@ func overrideFor(name string, def any) any {
 func isDefaultsTask(name string) bool {
 	for _, prefix := range []string{
 		"Resolve inventory-overridable defaults",
-		"Resolve the restic_repository default",
+		"Resolve every member's repository location",
+		"Resolve the effective repository",
 		"Resolve the snmp_exporter_credentials default",
 		"Resolve the loki_endpoint and promtail_wazuh_job_label defaults",
 	} {
@@ -561,6 +564,9 @@ func TestRegression_InventoryInputsReachThePlay(t *testing.T) {
 			vars["ansible_hostname"] = "test-node"
 			vars["ipa_admin_password"] = "test-admin-password"
 			resolve := pickTasks(play, isDefaultsTask)
+			// restic-backup derives restic_repository from the shared repository
+			// computation, which is an include_tasks of a real task file.
+			absolutizeTaskIncludes(t, resolve)
 			names := make([]string, 0, len(tc.defaults))
 			for name := range tc.defaults {
 				names = append(names, name)

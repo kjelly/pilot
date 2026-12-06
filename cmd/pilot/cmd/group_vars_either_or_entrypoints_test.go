@@ -31,18 +31,31 @@ thanos_s3_endpoint: "thanos-s3-backend.example.net:443"
 	}
 }
 
-// restic-backup-apply.yml still tests a substring of restic_repository, so the
-// same shape of endpoint is NOT an override there.
-func TestCheckWorkspaceCompleteness_ResticRepositoryThatContainsTheAliasStillNeedsATarget(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "hosts.yml"), "hosts:\n  nexus:\n    ansible_host: 10.0.0.1\n    roles: [restic-backup]\n")
-	writeFile(t, filepath.Join(dir, "group_vars", "restic-backup.yml"), `---
-restic_s3_target_host: ""
-restic_repository: "s3:https://s3-backup-server.example.net:8333/backups"
-`)
-	c := findCheck(t, checkWorkspaceCompleteness(dir), filepath.Join("group_vars", "restic-backup.yml"))
-	if c.OK {
-		t.Fatalf("group_vars/restic-backup.yml = %+v, want not-OK: restic-backup-apply.yml's gate is a substring test and this repository contains the alias", c)
+// restic-backup-apply.yml decides "self-hosted" from the repository URL's host
+// part (the resolver's `selfhosted`, kjelly/pilot#473 PR 2 merge-gate P2-D), so a
+// repository that merely CONTAINS the alias in a longer host name is an external
+// S3 and needs no target, while one whose host IS the alias still does. The
+// substring test this replaces turned the first into a demand for a target (and,
+// in the playbooks, into FATAL(restic_repository_unparsable)).
+func TestCheckWorkspaceCompleteness_ResticRepositoryThatContainsTheAliasIsExternal(t *testing.T) {
+	for _, tc := range []struct {
+		name, repository string
+		wantOK           bool
+	}{
+		{"a longer host name that contains the alias", "s3:https://s3-backup-server.example.net:8333/backups", true},
+		{"a host that is the alias", "s3:https://s3-backup-server:8333/backups", false},
+		{"the alias in another case", "s3:https://S3-Backup-Server:8333/backups", false},
+		{"another host", "s3:https://s3.example.net/backups", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "hosts.yml"), "hosts:\n  nexus:\n    ansible_host: 10.0.0.1\n    roles: [restic-backup]\n")
+			writeFile(t, filepath.Join(dir, "group_vars", "restic-backup.yml"), "---\nrestic_s3_target_host: \"\"\nrestic_repository: \""+tc.repository+"\"\n")
+			c := findCheck(t, checkWorkspaceCompleteness(dir), filepath.Join("group_vars", "restic-backup.yml"))
+			if c.OK != tc.wantOK {
+				t.Fatalf("group_vars/restic-backup.yml = %+v, want OK=%v for %s", c, tc.wantOK, tc.repository)
+			}
+		})
 	}
 }
 

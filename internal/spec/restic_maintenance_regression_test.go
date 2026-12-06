@@ -97,8 +97,10 @@ func TestRegression_ResticMaintenanceSpec(t *testing.T) {
 		// Gates
 		"FATAL(restic_maintainer_not_member)",
 		"FATAL(restic_multiple_maintainers)",
-		"WARN(restic_maintenance_foreign_member)",
-		"groups.get('restic-maintainer', []) | length == 1",
+		// One maintainer per repository (kjelly/pilot#473 PR 2): the gate counts only
+		// the maintainers among the hosts that share THIS host's repository.
+		"restic_maintenance_members | intersect(groups.get('restic-maintainer', [])) | length == 1",
+		"file: tasks/restic-repositories.yml",
 		// One forget per member, scoped by the lower-cased inventory name, then one prune.
 		"restic forget --retry-lock",
 		"--host {{ rule.host | lower | quote }}",
@@ -159,7 +161,9 @@ func TestRegression_ResticMaintenanceSpec(t *testing.T) {
 	contract := mustReadResticFile(t, "../../contracts/restic-maintenance.yaml")
 	for _, want := range []string{
 		"role: restic-maintainer",
-		"hostCardinality: exactly-one",
+		// One maintainer per repository, so several hosts may be maintainers when
+		// they keep different repositories (#473 PR 2, decision D7).
+		"hostCardinality: one-or-more",
 		"{component: restic-backup, required: true, relation: sameHosts}",
 		"decommission: playbooks/decommission/restic-maintenance-decommission.yml",
 	} {
