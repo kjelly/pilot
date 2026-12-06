@@ -423,8 +423,8 @@ dashboard、Docker 與同機的其他 role 也要 RAM。heap 吃掉主機的記�
 - **manager**：只在這次 run 動過 Manager 設定（Step 7 或 7a 改了設定檔，或 Step 9a 重建過 manager）時才重建並等 1514；Step 9 只讀 live 設定，
   不算動過。只改 heap 的 run 失敗不會中斷 manager 的收件與分析。
 
-Step 11b 的 yellow 等待也只在這次 run 的 Step 8 有變更（重建過 indexer）時執行；沒重建 indexer 的 run 遇到 cluster 因無關原因變紅，由 C13
-與既有的健康檢查回報，不會讓 apply 進 rescue。Step 11c／11d 每次管理 heap 的完整 apply 都執行。
+Step 11b 的 yellow 等待也只在這次 run 的 Step 8 有變更（重建過 indexer）時執行；沒重建 indexer 的 run 遇到 cluster 因無關原因變紅，不會讓 apply 進 rescue；
+這個 role 不檢查 cluster 顏色（C13 只讀 JVM 的 heap 欄位），red 要由操作者用 5.8 的 `_cluster/health` 量測指令自己看。Step 11c／11d 每次管理 heap 的完整 apply 都執行。
 回復後仍要檢查 indexer 與整體服務是否健康。這條路徑的 target 實跑狀態見 5.8。
 
 ### 5.6 與受控升級的關係
