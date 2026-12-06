@@ -371,6 +371,7 @@ thanos-query）在為其他使用者推導 identity 完成之前不能設 `resti
 **member 用哪一台 S3（`store_host`）的規則**（`tasks/restic-repositories.yml` 是唯一的解析器；restic-backup、restic-maintenance、seaweedfs-s3 都讀它的結果）：
 
 - repository 的 URL 主機部分**等於** `restic_repo_alias`（預設 `s3-backup-server`）才是自建；`s3:https://s3-backup-server.corp.example/ext` 這類只是「含有」alias 字串的外部 URL 是外部 S3，不受 prefix／identity／G2 影響，也不會觸發 `restic_repository_unparsable`。
+- **repository 的身分**＝ `(scheme, 正規化後的 authority, ":port" 與路徑原樣)`：只有 authority 被正規化（host 轉小寫、alias 換成 S3 gateway 的位址、IPv6 位址加方括號、port 照寫），**bucket 與 prefix 一個字都不改**。所以：prefix 或 bucket 剛好寫成 alias 字串（`s3-backup-server`）或 gateway 的位址，是資料，不會被當成 alias 改寫，兩個這樣的 repository 不會被併成一個（它們各自 `restic init`、各自有 maintainer、G1 不要求它們同密碼）；只差大小寫的 prefix（`Data` 與 `data`）是兩個 repository（S3 key 分大小寫），只差大小寫的 access key id 是兩個 identity。副作用：host 以大小寫不同的方式寫的兩個**外部** repository（`S3.Example.COM` 與 `s3.example.com`）現在是同一個 repository，G1（同一個 repository 要同一個 `restic_password`）與 maintainer 的「一個 repository 一台」閘門會把它們當成同一個。寫成大寫的 alias（`S3-Backup-Server`）不是 alias，仍是 `FATAL(restic_repository_unparsable)`。
 - 自建 member 沒有 `restic_s3_target_host` 時用 inventory 的**第一台** seaweedfs-s3 host（與 restic-backup 的目的地自動偵測相同）；有的話，用「名稱之一等於它」的那台（大小寫不分）。同一台 S3 寫成 IP、短名、FQDN、`ipa_client_fqdn` 都認得，也算同一個 repository／store（G2 與分組都用正規化後的值）。
 - `restic_s3_target_host` 指到另一台 seaweedfs-s3 的 member，它的 key／scope／bucket **不會**寫進這台的 `s3.json`，也不會讓這台改成 per-repository 模式；只有 `store_host` 等於這台的 member 才會在這台得到 identity。
 - 說不出是哪一台時（target 不是任何一台的名稱、或是兩台的名稱）：per-repository 模式 `FATAL(seaweedfs_s3_member_unresolved)`；legacy 模式不評估，`s3.json` 與 gateway 行為與 v1.6 逐 byte 相同。
@@ -382,6 +383,8 @@ S3 gateway 會重啟（SeaweedFS 只在啟動時讀 `s3.json`），舊 key 隨�
 
 **搬遷既有 repository**：加上 `restic_s3_prefix` 會指向一個全新的 repository，不會搬動 bucket 根目錄裡原有的資料；
 要保留舊快照，請先用 `restic copy` 把它們複製進新 repository，或讓該主機繼續用 bucket 根目錄的 repository。
+
+**未涵蓋（#473 PR 2 的已知缺口）**：(1) `-e restic_s3_target_host=…` 這種 extra var 會蓋掉每台主機自己的 target，所有 member 因而落在同一台 gateway（Ansible 變數優先序，既有行為）；(2) restic-backup 的 Step 2b、prometheus、thanos-query 用子字串判斷 bucket 是否已存在，bucket 名稱互為子字串時會誤判，Step 2b 的 bucket 一律建在第一台 seaweedfs-s3；(3) 以 `join(':')` 組合的比對（key／secret）在值含 `:` 時有歧義，只用於比較、不寫入檔案；(4) `contracts/restic-backup.yaml` 以 `notContains s3-backup-server` 當第三種「自建」的定義，沒有改成讀解析器；(5) 其他 playbook 的 `unique`／`groupby` 預設不分大小寫（約 40 處，多數是 `unique|length` 的唯一性 gate），只登記在 ratchet allowlist，沒有改行為。
 
 **範圍之外**：systemd `EnvironmentFile=` 的同類問題（agent-controller、detection-engine）追蹤在 #390，
 S3 秘密寫進手寫 JSON／YAML（SeaweedFS `s3.json`、Thanos／Prometheus `objstore.yml`）追蹤在 #391。#399 的另一半

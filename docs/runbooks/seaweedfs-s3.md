@@ -158,6 +158,10 @@ apply playbook 對 `stage=prod` 有 `assert` 擋著，沒帶這個變數不給�
   解析到另一台、但 target 同時是這台此刻的位址 `FATAL(seaweedfs_s3_member_ambiguous)`。legacy 模式不評估這些，`s3.json` 與重啟行為不變。
   未涵蓋：restic-backup 的 Step 2b 把 bucket 建在 `groups['seaweedfs-s3'][0]`，不看 `store_host`。
 - 同一把 key 用在不同的 repository：identity 是它們的聯集，apply 輸出 `WARN(restic_shared_key_across_repositories)`。
+- **大小寫與 alias 字串**：S3 的 key 分大小寫，所以只差大小寫的兩個 prefix（`Data` 與 `data`）是兩個 repository，只差大小寫的兩個
+  access key id（`AbC` 與 `abc`）是兩個 identity；它們各自有自己的 scope 與 action，不會被收斂成一個。prefix 或 bucket 剛好寫成 alias 字串
+  （`s3-backup-server`）或這台的位址，是資料，不會被當成 alias 改寫。repository 的 host 轉小寫（外部 URL 也是）；規則與測試見
+  `docs/runbooks/restic-backup.md` §5.2 與 AGENTS.md §4.5 第 20 點。
 - `s3.json` 內容改變（新增、移除成員或換 key，包含從 legacy 搬到 per-repository 而移除 Admin identity）會重啟 S3 gateway，
   因為 SeaweedFS 只在啟動時讀它；撤銷因此在重啟後生效。
 
