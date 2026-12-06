@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -587,8 +589,36 @@ func TestRegression_SeaweedS3MemberAmbiguousBetweenGatewaysFailsClosed(t *testin
 
 // ---- one definition (AGENTS.md 5.10) ----
 
-// A task or play-level block, with the keys that hold its own tasks removed, so
-// what is scanned is what that one task says.
+// The scan reads what a task says from the parsed YAML node: every string value
+// and key of the task (its own keys; the keys that hold other tasks are walked
+// separately), joined by newlines. It never re-serializes the node: yaml.Marshal
+// turns a one-line `"{{ ... }}"` into a single-quoted scalar and doubles every
+// quote inside it, so a pattern for `selectattr('selfhosted')` matched nothing in
+// the most common way of writing a task (merge-gate round 5, P2-1). A folded
+// (`>-`), literal (`|`), quoted or multi-line value is one string in the node, so
+// all of them read the same.
+func s3StringLeaves(node any, sb *strings.Builder) {
+	switch v := node.(type) {
+	case string:
+		sb.WriteString(v)
+		sb.WriteByte('\n')
+	case []any:
+		for _, item := range v {
+			s3StringLeaves(item, sb)
+		}
+	case map[string]any:
+		for k, val := range v {
+			sb.WriteString(k)
+			sb.WriteByte('\n')
+			s3StringLeaves(val, sb)
+		}
+	}
+}
+
+// s3ResolutionTaskTexts appends one s3TaskText per task, block and play found in
+// node (a task or play-level map, with the keys that hold its own tasks removed,
+// so what is scanned is what that one task says). A task without a name is scanned
+// too. The name is not part of the text: it is prose.
 func s3ResolutionTaskTexts(t *testing.T, node any, file string, out *[]s3TaskText) {
 	t.Helper()
 	switch v := node.(type) {
@@ -606,13 +636,11 @@ func s3ResolutionTaskTexts(t *testing.T, node any, file string, out *[]s3TaskTex
 			delete(own, k)
 		}
 		name, _ := v["name"].(string)
-		_, hasBlock := v["block"]
-		if name != "" || hasBlock {
-			body, err := yaml.Marshal(own)
-			if err != nil {
-				t.Fatal(err)
-			}
-			*out = append(*out, s3TaskText{file: file, name: name, text: string(body)})
+		delete(own, "name")
+		if len(own) > 0 {
+			var sb strings.Builder
+			s3StringLeaves(own, &sb)
+			*out = append(*out, s3TaskText{file: file, name: name, text: sb.String()})
 		}
 		for _, k := range children {
 			if child, ok := v[k]; ok {
@@ -625,8 +653,8 @@ func s3ResolutionTaskTexts(t *testing.T, node any, file string, out *[]s3TaskTex
 type s3TaskText struct{ file, name, text string }
 
 var (
-	s3SelfhostedRe = regexp.MustCompile(`(select|reject)attr\('selfhosted'`)
-	s3GroupRe      = regexp.MustCompile(`groups(\.get\(|\[)\s*['"]seaweedfs-s3`)
+	s3SelfhostedRe = regexp.MustCompile(`(select|reject)attr\(\s*['"]selfhosted['"]`)
+	s3GroupRe      = regexp.MustCompile(`groups(\.get\(|\[)\s*['"]seaweedfs-s3['"]`)
 	s3SubstringRe  = regexp.MustCompile(`\b(_alias|restic_s3_alias|thanos_s3_alias|restic_repo_alias)\s+(not\s+)?in\s`)
 )
 
@@ -639,12 +667,23 @@ var s3GroupAllowlist = map[string]string{
 	"restic-backup-apply.yml|Auto-detect backup destination host from this inventory's seaweedfs-s3 group":       "the same first-seaweedfs-s3-host default as the resolver's store_host when no target is set",
 }
 
+// s3SelfhostedAllowlist: the tasks that filter members by `selfhosted` without
+// reading store_host, and why that is not a decision about "this gateway".
+var s3SelfhostedAllowlist = map[string]string{
+	"restic-backup-apply.yml|Resolve the self-hosted buckets this run covers":                                  "the bucket list Step 2b creates on the first seaweedfs-s3 host (D10, not covered: it does not look at store_host)",
+	"seaweedfs-s3-consumers.yml|S3 consumers — restic-backup members that reach this server without the alias": "the complement: members that are NOT self-hosted, judged by their own url_host against this server's names",
+}
+
+func s3Key(tk s3TaskText) string { return filepath.Base(tk.file) + "|" + tk.name }
+
 // s3StoreResolutionProblems scans task texts for a decision about "which S3
 // server" made outside the resolver: a selfhosted filter that does not read
-// store_host, the seaweedfs-s3 group read outside the allowlist, or an `alias in`
-// substring test.
-func s3StoreResolutionProblems(tasks []s3TaskText) []string {
+// store_host, the seaweedfs-s3 group read, or an `alias in` substring test; the
+// allowlists above exempt the registered tasks. It also reports a registered
+// task that no longer needs its exemption (a ratchet: stale entries fail).
+func s3StoreResolutionProblems(tasks []s3TaskText, groupAllow, selfAllow map[string]string) []string {
 	var problems []string
+	hit := map[string]bool{}
 	for _, tk := range tasks {
 		base := filepath.Base(tk.file)
 		where := fmt.Sprintf("%s: %q", tk.file, tk.name)
@@ -652,10 +691,16 @@ func s3StoreResolutionProblems(tasks []s3TaskText) []string {
 			continue
 		}
 		if s3SelfhostedRe.MatchString(tk.text) && !strings.Contains(tk.text, "store_host") {
-			problems = append(problems, where+" filters members by `selfhosted` without reading store_host (is this member on THIS gateway?)")
+			if _, ok := selfAllow[s3Key(tk)]; ok {
+				hit["self|"+s3Key(tk)] = true
+			} else {
+				problems = append(problems, where+" filters members by `selfhosted` without reading store_host (is this member on THIS gateway?)")
+			}
 		}
 		if s3GroupRe.MatchString(tk.text) {
-			if _, ok := s3GroupAllowlist[base+"|"+tk.name]; !ok {
+			if _, ok := groupAllow[s3Key(tk)]; ok {
+				hit["group|"+s3Key(tk)] = true
+			} else {
 				problems = append(problems, where+" reads the seaweedfs-s3 group outside the resolver; resolve through restic_repo_members.store_host / restic_repo_s3_names")
 			}
 		}
@@ -663,12 +708,22 @@ func s3StoreResolutionProblems(tasks []s3TaskText) []string {
 			problems = append(problems, where+" tests the alias by substring (`alias in …`); use restic_repo_members.selfhosted (url_host equality)")
 		}
 	}
+	for key := range groupAllow {
+		if !hit["group|"+key] {
+			problems = append(problems, fmt.Sprintf("group allowlist entry %q matches no task that reads the seaweedfs-s3 group any more: remove it", key))
+		}
+	}
+	for key := range selfAllow {
+		if !hit["self|"+key] {
+			problems = append(problems, fmt.Sprintf("selfhosted allowlist entry %q matches no task that filters by selfhosted without store_host any more: remove it", key))
+		}
+	}
+	sort.Strings(problems)
 	return problems
 }
 
 func TestRegression_S3StoreResolutionIsOneDefinition(t *testing.T) {
 	var tasks []s3TaskText
-	seen := map[string]bool{}
 	err := filepath.Walk("../../playbooks/apply", func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".yml") {
 			return err
@@ -681,64 +736,107 @@ func TestRegression_S3StoreResolutionIsOneDefinition(t *testing.T) {
 		if err := yaml.Unmarshal(raw, &doc); err != nil {
 			return nil // a non-playbook yaml (a template) is not scanned
 		}
-		before := len(tasks)
 		s3ResolutionTaskTexts(t, doc, path, &tasks)
-		for _, tk := range tasks[before:] {
-			seen[filepath.Base(tk.file)+"|"+tk.name] = true
-		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range s3StoreResolutionProblems(tasks) {
+	for _, p := range s3StoreResolutionProblems(tasks, s3GroupAllowlist, s3SelfhostedAllowlist) {
 		t.Error(p)
 	}
-	// An allowlist entry for a task that no longer reads the group is stale.
-	for key := range s3GroupAllowlist {
-		if !seen[key] {
-			t.Errorf("allowlist entry %q names a task that no longer exists", key)
-			continue
-		}
-		var hit bool
-		for _, tk := range tasks {
-			if filepath.Base(tk.file)+"|"+tk.name == key && s3GroupRe.MatchString(tk.text) {
-				hit = true
-			}
-		}
-		if !hit {
-			t.Errorf("allowlist entry %q no longer reads the seaweedfs-s3 group: remove it", key)
-		}
+	// The scan reaches the places it exists for (a walk that finds nothing passes).
+	seen := map[string]bool{}
+	for _, tk := range tasks {
+		seen[s3Key(tk)] = true
 	}
-	// The consumers of the resolver are scanned at all (a walk that finds nothing passes).
-	for _, want := range []string{"seaweedfs-s3-apply.yml|Decide the S3 identity mode", "seaweedfs-s3-consumers.yml|S3 consumers — restic-backup members that reach this server without the alias"} {
+	for _, want := range []string{"seaweedfs-s3-apply.yml|Decide the S3 identity mode", "seaweedfs-s3-consumers.yml|S3 consumers — restic-backup members that reach this server without the alias",
+		"restic-backup-apply.yml|Resolve the self-hosted buckets this run covers"} {
 		if !seen[want] {
 			t.Errorf("the scan did not reach %q", want)
 		}
 	}
 }
 
-// The negative control: each way to decide the question outside the resolver is
-// found, and the resolver's own readers are not flagged.
+// scanYAML runs the real scan (parse, s3ResolutionTaskTexts, the checks) over a
+// YAML fragment, as a file of that name.
+func scanYAML(t *testing.T, file, doc string) []string {
+	t.Helper()
+	var node any
+	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
+		t.Fatalf("the fragment is not YAML: %v\n%s", err, doc)
+	}
+	var tasks []s3TaskText
+	s3ResolutionTaskTexts(t, node, file, &tasks)
+	return s3StoreResolutionProblems(tasks, nil, nil)
+}
+
+// The negative control, through the real scan and the real YAML spellings: each
+// way to decide the question outside the resolver is found however the task is
+// written (one-line quoted, folded, literal, block-nested, unnamed), and the
+// legitimate readers are not flagged.
 func TestS3StoreResolutionCheckFires(t *testing.T) {
-	clean := []s3TaskText{
-		{"x/seaweedfs-s3-apply.yml", "ok", "set_fact: {a: \"{{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname) | list }}\"}"},
-		{"x/tasks/restic-repositories.yml", "the resolver", "set_fact: {a: \"{{ groups['seaweedfs-s3'][0] }} {{ x | selectattr('selfhosted') }} {{ _alias in _repo }}\"}"},
+	// Each body is the value of a `set_fact` key; spelled four ways below.
+	bodies := []struct{ name, expr, want string }{
+		{"selfhosted filter without store_host", "{{ restic_repo_members | selectattr('selfhosted') | map(attribute='host') | list }}", "store_host"},
+		{"rejectattr of selfhosted", "{{ restic_repo_members | rejectattr('selfhosted') | list }}", "store_host"},
+		{"selfhosted filter, double quotes", `{{ restic_repo_members | selectattr("selfhosted") | list }}`, "store_host"},
+		{"the seaweedfs-s3 group by index", "{{ groups['seaweedfs-s3'] | first }}", "seaweedfs-s3 group"},
+		{"the seaweedfs-s3 group via groups.get", "{{ groups.get('seaweedfs-s3', []) | first }}", "seaweedfs-s3 group"},
+		{"the alias as a substring", "{{ restic_s3_alias in restic_repository }}", "substring"},
+		{"the alias as a substring, negated", "{{ _alias not in _repo }}", "substring"},
 	}
-	if p := s3StoreResolutionProblems(clean); len(p) != 0 {
-		t.Fatalf("clean tasks flagged: %v", p)
+	spell := map[string]func(expr string) string{
+		"one-line double-quoted": func(e string) string {
+			return "- name: x\n  ansible.builtin.set_fact:\n    a: " + strconv.Quote(e) + "\n"
+		},
+		"one-line single-quoted": func(e string) string {
+			return "- name: x\n  ansible.builtin.set_fact:\n    a: '" + strings.ReplaceAll(e, "'", "''") + "'\n"
+		},
+		"folded": func(e string) string {
+			return "- name: x\n  ansible.builtin.set_fact:\n    a: >-\n      " + e + "\n"
+		},
+		"literal block": func(e string) string {
+			return "- name: x\n  ansible.builtin.set_fact:\n    a: |-\n      " + e + "\n"
+		},
+		"in a when:": func(e string) string {
+			return "- name: x\n  ansible.builtin.debug: {msg: hi}\n  when: >-\n    " + e + "\n"
+		},
+		"unnamed, inside a block": func(e string) string {
+			return "- name: wrapper\n  block:\n    - ansible.builtin.set_fact:\n        a: " + strconv.Quote(e) + "\n"
+		},
 	}
-	for _, tc := range []struct{ name, text, want string }{
-		{"identities from every self-hosted member", "set_fact: {a: \"{{ restic_repo_members | selectattr('selfhosted') | map(attribute='host') | list }}\"}", "store_host"},
-		{"rejectattr of selfhosted", "set_fact: {a: \"{{ restic_repo_members | rejectattr('selfhosted') | list }}\"}", "store_host"},
-		{"the seaweedfs-s3 group read", "set_fact: {a: \"{{ groups['seaweedfs-s3'] | first }}\"}", "seaweedfs-s3 group"},
-		{"the group via groups.get", "when: groups.get('seaweedfs-s3', []) | length > 0", "seaweedfs-s3 group"},
-		{"the alias as a substring", "when: restic_s3_alias in restic_repository_effective", "substring"},
-		{"the alias as a substring, negated", "assert: {that: [\"_alias not in _repo\"]}", "substring"},
-	} {
-		got := s3StoreResolutionProblems([]s3TaskText{{"x/some-apply.yml", "task", tc.text}})
-		if len(got) == 0 || !strings.Contains(strings.Join(got, "\n"), tc.want) {
-			t.Errorf("%s went unnoticed: %v", tc.name, got)
+	for spellName, spelling := range spell {
+		for _, b := range bodies {
+			got := scanYAML(t, "x/some-apply.yml", spelling(b.expr))
+			if len(got) == 0 || !strings.Contains(strings.Join(got, "\n"), b.want) {
+				t.Errorf("%s, written %s, went unnoticed: %v", b.name, spellName, got)
+			}
 		}
+	}
+	// Legitimate: reads store_host (any spelling), the resolver itself, nothing relevant.
+	for spellName, spelling := range spell {
+		for _, expr := range []string{
+			"{{ restic_repo_members | selectattr('selfhosted') | selectattr('store_host', 'equalto', inventory_hostname) | list }}",
+			"{{ restic_repo_members | map(attribute='host') | list }}",
+		} {
+			if got := scanYAML(t, "x/seaweedfs-s3-apply.yml", spelling(expr)); len(got) != 0 {
+				t.Errorf("a legitimate task written %s was flagged: %v", spellName, got)
+			}
+		}
+		resolver := spelling("{{ groups['seaweedfs-s3'][0] }} {{ x | selectattr('selfhosted') }} {{ _alias in _repo }}")
+		if got := scanYAML(t, "x/tasks/restic-repositories.yml", resolver); len(got) != 0 {
+			t.Errorf("the resolver was flagged (%s): %v", spellName, got)
+		}
+	}
+	// The ratchet: an exemption for a task that no longer exists, or no longer
+	// needs it, is a problem; a live one is not.
+	live := []s3TaskText{{"x/a.yml", "t", "selectattr('selfhosted')\ngroups['seaweedfs-s3']"}}
+	if p := s3StoreResolutionProblems(live, map[string]string{"a.yml|t": "why"}, map[string]string{"a.yml|t": "why"}); len(p) != 0 {
+		t.Errorf("live exemptions flagged: %v", p)
+	}
+	p := s3StoreResolutionProblems([]s3TaskText{{"x/a.yml", "t", "nothing"}}, map[string]string{"a.yml|t": "why"}, map[string]string{"a.yml|t": "why"})
+	if len(p) != 2 || !strings.Contains(strings.Join(p, "\n"), "remove it") {
+		t.Errorf("stale exemptions went unnoticed: %v", p)
 	}
 }
