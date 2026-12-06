@@ -1,8 +1,9 @@
 # Disposable Issue #505 topology: a Wazuh manager and the central receiver it forwards
 # to, used to prove the Indexer JVM heap input (wazuh_indexer_heap_mb) on a real
 # single-node stack with the same integrated wrapper as the alert-delivery test
-# (playbooks/test/wazuh-alert-delivery.yml). Root must claim the unique node names
-# before provisioning.
+# (playbooks/test/wazuh-alert-delivery.yml). The node names below must be unique on the
+# machine that builds the VMs: a name that an existing VM already uses collides with it, so
+# check `pilot vm-target list` first and rename the nodes here if one is taken.
 #
 # - hp505-manager carries docker and the manager. Guest-visible RAM is 12288 MiB, above
 #   the central contract's 8192 MiB, so a 4096 MiB heap (the production mitigation) stays
