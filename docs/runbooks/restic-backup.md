@@ -365,8 +365,10 @@ identity（`restic-<key 的 sha256 前 8 碼>`，只有 `Read`／`Write`／`List
 **per-repository 模式只支援「restic member 是這台 S3 唯一的使用者」**（G5）。legacy 的單一 `pilot` identity 同時是 Prometheus 與
 thanos-query 的 identity（`thanos_aws_*` 必須等於 `restic_aws_*`）；per-repository 模式沒有它，也還沒有替 Prometheus／Thanos 推導 identity，
 所以同一台 S3 上有它們時，`seaweedfs-s3-apply.yml` 會在寫入任何檔案之前拒絕（沒有 prefix、但有多把 key 的 inventory 也一樣：
-原本是 legacy，現在會變成 per-repository）。可行做法：拿掉所有 `restic_s3_prefix`、所有 restic member 共用一把 key（回到 legacy，行為與
-v1.6 完全相同）；或把 Prometheus／thanos-query 的 `thanos_s3_endpoint` 改成指到另一台 S3 的**非 alias** endpoint（走 alias 的 consumer 一律被視為這台的使用者，所以多台 S3 的 inventory 在 per-repository 模式下不能讓它們經 alias 用另一台）。minimal PoC（nexus 同機有 Prometheus 與
+原本是 legacy，現在會變成 per-repository）。可行做法：拿掉所有 `restic_s3_prefix`、所有 restic member 共用一把 key，**並且給這台 S3 主機自己的 `restic_aws_access_key_id`／
+`restic_aws_secret_access_key`**（回到 legacy，行為與 v1.6 完全相同；只有 S3 主機自己有 key 時才成立，見下面的「撤銷」——pilot 已經寫過
+per-repository 的 `s3.json` 時，只拿掉 prefix 會因為黏著規則而留在 per-repository）；或刪掉那台的 `s3.json` 並取消設定
+`seaweedfs_s3_config_path`（匿名存取，是刻意的選擇）；或把 Prometheus／thanos-query 的 `thanos_s3_endpoint` 改成指到另一台 S3 的**非 alias** endpoint（走 alias 的 consumer 一律被視為這台的使用者，所以多台 S3 的 inventory 在 per-repository 模式下不能讓它們經 alias 用另一台）。minimal PoC（nexus 同機有 Prometheus 與
 thanos-query）在為其他使用者推導 identity 完成之前不能設 `restic_s3_prefix`（見 `docs/runbooks/minimal-poc-configuration.md`）。
 **member 用哪一台 S3（`store_host`）的規則**（`tasks/restic-repositories.yml` 是唯一的解析器；restic-backup、restic-maintenance、seaweedfs-s3 都讀它的結果）：
 
@@ -380,6 +382,16 @@ thanos-query）在為其他使用者推導 identity 完成之前不能設 `resti
 **撤銷**：把一台主機從 `restic-backup` 移除、或換掉它的 key，下一次 seaweedfs-s3 apply 的 `s3.json` 就不再有舊 identity，
 S3 gateway 會重啟（SeaweedFS 只在啟動時讀 `s3.json`），舊 key 隨即失效。已經 decommission 的主機要記得重跑 seaweedfs-s3 apply。
 從 legacy 搬到 prefix 的部署，下一次 apply 也會把單一 `pilot` Admin identity 一併撤掉。
+
+**最後一個 member（或最後一個 prefix）離開之後**：pilot 寫的 per-repository `s3.json` 最後一個 identity 是**標記**
+（`seaweedfs_s3_managed_marker`，預設 `pilot-per-repository`，沒有 credential、沒有 action）。這台 S3 主機自己沒有
+`restic_aws_*` 時，只要檔案含這個標記，模式就維持 per-repository（黏著）：沒有 member 時檔案只剩標記，所有 credential 被撤銷，
+驗證仍然開著（SeaweedFS 的 `identities` 為空會關掉驗證，所以不能渲染空清單）；只剩一把共用 key、全在 bucket 根目錄時，檔案是那把 key
+的一個根目錄範圍 identity，被移走的 key 不在檔案裡。apply 會輸出 `WARN(seaweedfs_s3_per_repository_kept)`（不含 key），`--check` 會預測
+這個變更。**只拿掉 prefix 不會回到單一 `pilot` identity**；要交還給 legacy，給這台 S3 主機自己的 `restic_aws_access_key_id`／
+`restic_aws_secret_access_key`，下一次 apply 就渲染 legacy 的檔案（標記消失）；或刪掉檔案並取消設定 `seaweedfs_s3_config_path`（匿名）。
+手寫的 `s3.json`（沒有標記）pilot 不會覆寫。已知未涵蓋：舊模式下 S3 主機自己的 key 被拿掉、檔案已掛進容器但磁碟上的檔案不見、
+把標記手動複製進一個檔案（等於把它交給 pilot 管）。
 
 **搬遷既有 repository**：加上 `restic_s3_prefix` 會指向一個全新的 repository，不會搬動 bucket 根目錄裡原有的資料；
 要保留舊快照，請先用 `restic copy` 把它們複製進新 repository，或讓該主機繼續用 bucket 根目錄的 repository。
