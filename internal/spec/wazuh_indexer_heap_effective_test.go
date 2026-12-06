@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,24 +13,95 @@ import (
 // The effective-value side of the Indexer heap (Issue #505, spec C13): what
 // the running indexer JVM reports, compared with what was rendered.
 //
-// NOT YET CAPTURED FROM A REAL INDEXER. The `_nodes/_local/jvm` document below
-// is synthetic: its field names (jvm.mem.heap_init_in_bytes, heap_max_in_bytes,
-// using_compressed_ordinary_object_pointers) follow the documented OpenSearch
-// nodes info API, but no real response has been captured, and the exact byte
-// values and the string-or-boolean type of the compressed-oops field are
-// unconfirmed. These tests prove the logic of the gate and of the C13 row on
-// those synthetic inputs; the byte-exact matcher is calibrated on a real
-// indexer with `pilot verify --probe` (docs/verification/wazuh-manager.md,
-// the note under the row table).
+// The JVM documents come from real captures of a wazuh-indexer 4.14.1
+// (testdata/wazuh-indexer-heap/indexer-jvm-captures-4.14.1.txt, see its README):
+// heap_init_in_bytes and heap_max_in_bytes are integers, using_compressed_ordinary_object_pointers
+// is the string "true", and a request the JVM aligns (5001 MiB) comes back as the
+// larger value it really runs with (5247074304 bytes = 5004 MiB). The cases the real
+// indexer does not produce on demand (two nodes, compressed object pointers off, an
+// initial heap different from the maximum) are the real capture with one field changed,
+// built by heapJVMDocument; the oracle's fields and shapes are the real ones.
 
-// heapJVMDocument is a synthetic `_nodes/_local/jvm` response.
-func heapJVMDocument(nodes int, initBytes, maxBytes int64, compressedOops string) string {
-	var parts []string
-	for i := 0; i < nodes; i++ {
-		parts = append(parts, fmt.Sprintf(`"node%d":{"name":"wazuh.indexer","jvm":{"mem":{"heap_init_in_bytes":%d,"heap_max_in_bytes":%d},"using_compressed_ordinary_object_pointers":%q}}`,
-			i, initBytes, maxBytes, compressedOops))
+// heapCapture is one section of the real capture file: a state of the indexer.
+type heapCapture struct {
+	label, jvm, breaker string
+}
+
+// heapCaptures reads the real captures, keyed by label.
+func heapCaptures(t *testing.T) map[string]heapCapture {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/wazuh-indexer-heap/indexer-jvm-captures-4.14.1.txt")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return fmt.Sprintf(`{"_nodes":{"total":%d,"successful":%d,"failed":0},"cluster_name":"wazuh-cluster","nodes":{%s}}`, nodes, nodes, strings.Join(parts, ","))
+	out := map[string]heapCapture{}
+	var cur *heapCapture
+	var lines int
+	flush := func() {
+		if cur != nil {
+			if lines != 2 {
+				t.Fatalf("capture %q has %d JSON lines, want the jvm and the breaker response", cur.label, lines)
+			}
+			out[cur.label] = *cur
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if label, ok := strings.CutPrefix(line, "== "); ok {
+			flush()
+			cur, lines = &heapCapture{label: label}, 0
+			continue
+		}
+		if cur == nil {
+			t.Fatalf("capture file: a line before the first section: %q", line)
+		}
+		switch lines {
+		case 0:
+			cur.jvm = line
+		case 1:
+			cur.breaker = line
+		}
+		lines++
+	}
+	flush()
+	return out
+}
+
+// heapJVMDocument is the `_nodes/_local/jvm` response of the real aligned-4096 capture with the
+// requested number of nodes and the given heap and compressed-oops values. One node with the real
+// values is the capture itself; any other shape changes only those fields.
+func heapJVMDocument(t *testing.T, nodes int, initBytes, maxBytes int64, compressedOops string) string {
+	t.Helper()
+	var doc struct {
+		Nodes map[string]json.RawMessage `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(heapCaptures(t)["aligned-4096"].jvm), &doc); err != nil || len(doc.Nodes) != 1 {
+		t.Fatalf("the real capture must hold exactly one node (%v)", err)
+	}
+	var template json.RawMessage
+	for _, node := range doc.Nodes {
+		template = node
+	}
+	built := map[string]any{}
+	for i := 0; i < nodes; i++ {
+		var node map[string]any
+		if err := json.Unmarshal(template, &node); err != nil {
+			t.Fatal(err)
+		}
+		jvm, _ := node["jvm"].(map[string]any)
+		mem, _ := jvm["mem"].(map[string]any)
+		mem["heap_init_in_bytes"], mem["heap_max_in_bytes"] = initBytes, maxBytes
+		jvm["using_compressed_ordinary_object_pointers"] = compressedOops
+		id := "NODE_ID"
+		if i > 0 {
+			id = fmt.Sprintf("NODE_ID_%d", i+1)
+		}
+		built[id] = node
+	}
+	out, err := json.Marshal(map[string]any{"nodes": built})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
 }
 
 const mib = int64(1048576)
@@ -71,24 +143,32 @@ func TestRegression_WazuhIndexerHeapEffectiveJVMGate(t *testing.T) {
 		wantFailed string // "" = the three tasks pass
 		wantMsg    string
 	}{
-		{name: "rendered 4g, running 4g", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "true")},
-		{name: "rendered in MiB, running the same", managed: true, heapMiB: 3000, health: "green", jvm: heapJVMDocument(1, 3000*mib, 3000*mib, "true")},
-		{name: "cluster recovers after two red answers", managed: true, heapMiB: 4096, health: "red,red,yellow", jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "true")},
-		{name: "cluster never leaves red", managed: true, heapMiB: 4096, health: "red", jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "true"),
+		{name: "rendered 4g, running 4g", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true")},
+		{name: "rendered in MiB, running the same", managed: true, heapMiB: 3008, health: "green", jvm: heapJVMDocument(t, 1, 3008*mib, 3008*mib, "true")},
+		// The real captures themselves, unmodified.
+		{name: "real capture: 4096 rendered, the indexer runs exactly 4096", managed: true, heapMiB: 4096, health: "yellow", jvm: heapCaptures(t)["aligned-4096"].jvm},
+		{name: "real capture: 5008 rendered, the indexer runs exactly 5008", managed: true, heapMiB: 5008, health: "yellow", jvm: heapCaptures(t)["aligned-5008"].jvm},
+		// The state the entry gate now refuses: 5001 rendered, the JVM runs 5004 MiB. This is the real failure
+		// message of the apply that found it; the byte-for-byte comparison stays strict.
+		{name: "real capture: 5001 rendered, the JVM runs 5004 MiB", managed: true, heapMiB: 5001, health: "yellow", jvm: heapCaptures(t)["unaligned-5001"].jvm,
+			wantFailed: heapJVMTasks[2],
+			wantMsg:    "The Indexer JVM does not run with the rendered heap of 5001 MiB: heap_init_in_bytes=5247074304, heap_max_in_bytes=5247074304, compressed oops=true."},
+		{name: "cluster recovers after two red answers", managed: true, heapMiB: 4096, health: "red,red,yellow", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true")},
+		{name: "cluster never leaves red", managed: true, heapMiB: 4096, health: "red", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true"),
 			wantFailed: heapJVMTasks[0]},
-		{name: "initial heap differs from maximum", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(1, 1024*mib, 4096*mib, "true"),
+		{name: "initial heap differs from maximum", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 1024*mib, 4096*mib, "true"),
 			wantFailed: heapJVMTasks[2], wantMsg: "heap_init_in_bytes=1073741824"},
-		{name: "the indexer still runs the old heap", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(1, 1024*mib, 1024*mib, "true"),
+		{name: "the indexer still runs the old heap", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"),
 			wantFailed: heapJVMTasks[2]},
-		{name: "the maximum is not the rendered value", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(1, 4096*mib, 2048*mib, "true"),
+		{name: "the maximum is not the rendered value", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 4096*mib, 2048*mib, "true"),
 			wantFailed: heapJVMTasks[2]},
-		{name: "compressed object pointers are off", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "false"),
+		{name: "compressed object pointers are off", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "false"),
 			wantFailed: heapJVMTasks[2], wantMsg: "compressed oops=false"},
-		{name: "the response names two nodes", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(2, 4096*mib, 4096*mib, "true"),
+		{name: "the response names two nodes", managed: true, heapMiB: 4096, health: "yellow", jvm: heapJVMDocument(t, 2, 4096*mib, 4096*mib, "true"),
 			wantFailed: heapJVMTasks[2]},
-		{name: "the JVM call fails", managed: true, heapMiB: 4096, health: "yellow", jvmFail: true, jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "true"),
+		{name: "the JVM call fails", managed: true, heapMiB: 4096, health: "yellow", jvmFail: true, jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true"),
 			wantFailed: heapJVMTasks[1]},
-		{name: "a host that does not manage the heap is not checked", managed: false, heapMiB: 0, health: "red", jvm: heapJVMDocument(1, 1024*mib, 4096*mib, "false")},
+		{name: "a host that does not manage the heap is not checked", managed: false, heapMiB: 0, health: "red", jvm: heapJVMDocument(t, 1, 1024*mib, 4096*mib, "false")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -163,8 +243,8 @@ esac
 // the two container calls. It prints a lone 0 only when Compose's resolved
 // -Xms and -Xmx are equal, equal to the JVM's initial and maximum heap, one
 // node answers and compressed object pointers are on; every other state is a
-// lone 1. The JVM documents are synthetic (see the file comment): the real
-// capture is Root's target validation.
+// lone 1. The JVM documents are the real captures or a real capture with one
+// field changed (see the file comment).
 func TestRegression_WazuhManagerC13RowComparesTheLiveJVMWithTheComposeRendering(t *testing.T) {
 	t.Parallel()
 	real := requireDockerCompose(t)
@@ -196,19 +276,26 @@ func TestRegression_WazuhManagerC13RowComparesTheLiveJVMWithTheComposeRendering(
 		inspectFail bool
 		want        string
 	}{
-		{name: "upstream 1g, running 1g", compose: upstream, jvm: heapJVMDocument(1, 1024*mib, 1024*mib, "true"), want: "0"},
-		{name: "4g rendered and running", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "true"), want: "0"},
-		{name: "MiB rendered and running", compose: withOpts("-Xms3000m -Xmx3000m"), jvm: heapJVMDocument(1, 3000*mib, 3000*mib, "true"), want: "0"},
-		{name: "initial differs from maximum in the JVM", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(1, 1024*mib, 4096*mib, "true"), want: "1"},
-		{name: "rendered 4g but the container still runs 1g", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(1, 1024*mib, 1024*mib, "true"), want: "1"},
-		{name: "compressed object pointers off", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "false"), want: "1"},
+		{name: "upstream 1g, running 1g", compose: upstream, jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"), want: "0"},
+		{name: "4g rendered and running", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true"), want: "0"},
+		{name: "MiB rendered and running", compose: withOpts("-Xms3008m -Xmx3008m"), jvm: heapJVMDocument(t, 1, 3008*mib, 3008*mib, "true"), want: "0"},
+		// The real captures. The first two are the states a valid heap gives; in the third the JVM aligned an
+		// unaligned request upwards, so what Compose renders (5001m) is not what runs (5004 MiB): the row, which
+		// reads the live JVM, must report it even though the compose file says what the operator asked for.
+		{name: "real capture: 4g rendered and running", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapCaptures(t)["aligned-4096"].jvm, want: "0"},
+		{name: "real capture: 5008m rendered and running", compose: withOpts("-Xms5008m -Xmx5008m"), jvm: heapCaptures(t)["aligned-5008"].jvm, want: "0"},
+		{name: "real capture: 5001m rendered, the JVM runs 5004 MiB", compose: withOpts("-Xms5001m -Xmx5001m"), jvm: heapCaptures(t)["unaligned-5001"].jvm, want: "1"},
+		{name: "real capture: 4g rendered but the JVM still runs 5008 MiB", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapCaptures(t)["aligned-5008"].jvm, want: "1"},
+		{name: "initial differs from maximum in the JVM", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(t, 1, 1024*mib, 4096*mib, "true"), want: "1"},
+		{name: "rendered 4g but the container still runs 1g", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"), want: "1"},
+		{name: "compressed object pointers off", compose: withOpts("-Xms4g -Xmx4g"), jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "false"), want: "1"},
 		// The JVM here equals -Xms, so the unequal pair is the only reason the row can refuse.
-		{name: "Compose renders unequal -Xms and -Xmx, the JVM matches -Xms", compose: withOpts("-Xms4g -Xmx2g"), jvm: heapJVMDocument(1, 4096*mib, 4096*mib, "true"), want: "1"},
-		{name: "Compose renders unequal -Xms and -Xmx, the JVM matches -Xmx", compose: withOpts("-Xms4g -Xmx2g"), jvm: heapJVMDocument(1, 2048*mib, 2048*mib, "true"), want: "1"},
-		{name: "two nodes answer", compose: upstream, jvm: heapJVMDocument(2, 1024*mib, 1024*mib, "true"), want: "1"},
-		{name: "the JVM call fails", compose: upstream, jvm: heapJVMDocument(1, 1024*mib, 1024*mib, "true"), execFail: true, want: "1"},
-		{name: "the container does not exist", compose: upstream, jvm: heapJVMDocument(1, 1024*mib, 1024*mib, "true"), inspectFail: true, want: "1"},
-		{name: "a rendering the row cannot read", compose: withOpts("-Xms1g -Xmx1g -XX:+UseG1GC"), jvm: heapJVMDocument(1, 1024*mib, 1024*mib, "true"), want: "1"},
+		{name: "Compose renders unequal -Xms and -Xmx, the JVM matches -Xms", compose: withOpts("-Xms4g -Xmx2g"), jvm: heapJVMDocument(t, 1, 4096*mib, 4096*mib, "true"), want: "1"},
+		{name: "Compose renders unequal -Xms and -Xmx, the JVM matches -Xmx", compose: withOpts("-Xms4g -Xmx2g"), jvm: heapJVMDocument(t, 1, 2048*mib, 2048*mib, "true"), want: "1"},
+		{name: "two nodes answer", compose: upstream, jvm: heapJVMDocument(t, 2, 1024*mib, 1024*mib, "true"), want: "1"},
+		{name: "the JVM call fails", compose: upstream, jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"), execFail: true, want: "1"},
+		{name: "the container does not exist", compose: upstream, jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"), inspectFail: true, want: "1"},
+		{name: "a rendering the row cannot read", compose: withOpts("-Xms1g -Xmx1g -XX:+UseG1GC"), jvm: heapJVMDocument(t, 1, 1024*mib, 1024*mib, "true"), want: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -238,5 +325,93 @@ func TestRegression_WazuhManagerC13RowComparesTheLiveJVMWithTheComposeRendering(
 				t.Errorf("row printed %q, want a lone %s", out, tc.want)
 			}
 		})
+	}
+}
+
+// TestRegression_WazuhIndexerHeapCapturesAreWhatTheDocsSay: the fixture is read, not
+// trusted. It holds the states the runbook and the spec quote, every number the other tests
+// derive from it is the real one, and no host identifier survived the redaction.
+func TestRegression_WazuhIndexerHeapCapturesAreWhatTheDocsSay(t *testing.T) {
+	t.Parallel()
+	captures := heapCaptures(t)
+	for _, label := range []string{"aligned-4096", "unaligned-5001", "aligned-5008", "restored-4096"} {
+		if _, ok := captures[label]; !ok {
+			t.Fatalf("the capture file has no %q section", label)
+		}
+	}
+	type document struct {
+		Nodes map[string]struct {
+			JVM struct {
+				Mem struct {
+					Init int64 `json:"heap_init_in_bytes"`
+					Max  int64 `json:"heap_max_in_bytes"`
+				} `json:"mem"`
+				Oops any `json:"using_compressed_ordinary_object_pointers"`
+			} `json:"jvm"`
+			Breakers struct {
+				Parent struct {
+					Limit   int64 `json:"limit_size_in_bytes"`
+					Tripped int64 `json:"tripped"`
+				} `json:"parent"`
+			} `json:"breakers"`
+		} `json:"nodes"`
+	}
+	decode := func(label, raw string) document {
+		var d document
+		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if len(d.Nodes) != 1 {
+			t.Fatalf("%s: %d nodes, want 1", label, len(d.Nodes))
+		}
+		if _, ok := d.Nodes["NODE_ID"]; !ok {
+			t.Fatalf("%s: the node id is not the NODE_ID placeholder: the redaction did not hold", label)
+		}
+		return d
+	}
+	heapMax := map[string]int64{}
+	for label, c := range captures {
+		jvm := decode(label, c.jvm).Nodes["NODE_ID"]
+		breaker := decode(label, c.breaker).Nodes["NODE_ID"]
+		if jvm.JVM.Mem.Init != jvm.JVM.Mem.Max {
+			t.Errorf("%s: heap_init %d != heap_max %d", label, jvm.JVM.Mem.Init, jvm.JVM.Mem.Max)
+		}
+		if jvm.JVM.Oops != "true" {
+			t.Errorf("%s: compressed oops is %#v, the real indexer answers the string \"true\"", label, jvm.JVM.Oops)
+		}
+		if breaker.Breakers.Parent.Tripped != 0 {
+			t.Errorf("%s: parent breaker tripped %d times", label, breaker.Breakers.Parent.Tripped)
+		}
+		// The docs say the parent breaker limit is 95% of the heap.
+		if ratio := float64(breaker.Breakers.Parent.Limit) / float64(jvm.JVM.Mem.Max); ratio < 0.949 || ratio > 0.951 {
+			t.Errorf("%s: breaker limit / heap = %.4f, the docs say 0.95", label, ratio)
+		}
+		heapMax[label] = jvm.JVM.Mem.Max
+	}
+	want := map[string]int64{"aligned-4096": 4096 * mib, "unaligned-5001": 5004 * mib, "aligned-5008": 5008 * mib, "restored-4096": 4096 * mib}
+	for label, bytes := range want {
+		if heapMax[label] != bytes {
+			t.Errorf("%s: heap_max_in_bytes = %d, the docs quote %d", label, heapMax[label], bytes)
+		}
+	}
+	// The observation table of the input-gate test quotes the same real rows.
+	requested := map[string]int{"aligned-4096": 4096, "unaligned-5001": 5001, "aligned-5008": 5008}
+	for _, o := range heapObservedJVMHeaps {
+		if o.source != heapObservedIndexer {
+			continue
+		}
+		var label string
+		for l, r := range requested {
+			if r == o.requested {
+				label = l
+			}
+		}
+		if label == "" {
+			t.Errorf("the observation table has a %s row for %d MiB that no capture holds", heapObservedIndexer, o.requested)
+			continue
+		}
+		if int64(o.effective)*mib != heapMax[label] {
+			t.Errorf("observation %d -> %d MiB disagrees with the capture %s (%d bytes)", o.requested, o.effective, label, heapMax[label])
+		}
 	}
 }

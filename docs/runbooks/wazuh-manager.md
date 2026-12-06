@@ -344,7 +344,7 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
 官方 single-node bundle 把 indexer 寫死為 `OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g`，三個服務都沒有 `mem_limit`。資料量成長後，
 OpenSearch 的 parent circuit breaker（heap 的 95%；1 GiB heap 時約 973 MiB）會拒絕 vulnerability index 的 bulk request，
 弱點資料因此停在舊狀態（Issue #505 的症狀）。`wazuh_indexer_heap_mb` 讓每台主機自己決定 heap。這一節是操作契約；接受條件在
-[spec](../verification/wazuh-manager.md) 的 §1.5 與 C13。本節尚未有 target 實跑證據，見 5.8。
+[spec](../verification/wazuh-manager.md) 的 §1.5 與 C13。target 實跑的摘要見 5.8，完整紀錄見 [LATEST.md](../evidence/wazuh-manager/LATEST.md)。
 
 ### 5.1 沒設定與設定的差別
 

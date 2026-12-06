@@ -1,0 +1,12 @@
+== aligned-4096
+{"nodes":{"NODE_ID":{"jvm":{"mem":{"heap_init_in_bytes":4294967296,"heap_max_in_bytes":4294967296},"using_compressed_ordinary_object_pointers":"true"}}}}
+{"nodes":{"NODE_ID":{"breakers":{"parent":{"limit_size_in_bytes":4080218931,"tripped":0}}}}}
+== unaligned-5001
+{"nodes":{"NODE_ID":{"jvm":{"mem":{"heap_init_in_bytes":5247074304,"heap_max_in_bytes":5247074304},"using_compressed_ordinary_object_pointers":"true"}}}}
+{"nodes":{"NODE_ID":{"breakers":{"parent":{"limit_size_in_bytes":4984720588,"tripped":0}}}}}
+== aligned-5008
+{"nodes":{"NODE_ID":{"jvm":{"mem":{"heap_init_in_bytes":5251268608,"heap_max_in_bytes":5251268608},"using_compressed_ordinary_object_pointers":"true"}}}}
+{"nodes":{"NODE_ID":{"breakers":{"parent":{"limit_size_in_bytes":4988705177,"tripped":0}}}}}
+== restored-4096
+{"nodes":{"NODE_ID":{"jvm":{"mem":{"heap_init_in_bytes":4294967296,"heap_max_in_bytes":4294967296},"using_compressed_ordinary_object_pointers":"true"}}}}
+{"nodes":{"NODE_ID":{"breakers":{"parent":{"limit_size_in_bytes":4080218931,"tripped":0}}}}}

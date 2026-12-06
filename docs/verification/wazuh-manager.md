@@ -537,10 +537,9 @@ stack 也找得到）。要求 Compose 的 `-Xms` 與 `-Xmx` 相同，且 JVM �
 同時抓得到「Compose 改了、容器沒重建」（版本交易會因此拒絕）；沒設定 `wazuh_indexer_heap_mb` 的主機也適用（比對官方的 `1g`）。
 「等於 inventory 設定值」由 playbook 在重建後的 gate 以同一組欄位斷言。
 
-**待 target 校準（尚未以真實 indexer 擷取確認）**：C13 與 playbook 的生效值 gate 讀的欄位名稱與位元組值（`heap_init_in_bytes`、
-`heap_max_in_bytes` 是否恰好等於 `-Xms`/`-Xmx` 的位元組數、`using_compressed_ordinary_object_pointers` 的字串形態）依 OpenSearch nodes info
-API 的文件寫成，還沒有對 4.14.x 的 wazuh-indexer 實跑確認。用 `pilot verify --probe` 在目標上取得真實輸出前，這個 row 的 matcher 不算已驗證；
-校準後只依真實輸出收斂比較式，不放寬 Expected。
+C13 與 playbook 的生效值 gate 讀的欄位名稱與位元組值（`heap_init_in_bytes`、`heap_max_in_bytes`、`using_compressed_ordinary_object_pointers`
+是字串 `"true"`）已在 wazuh-indexer 4.14.1 實測確認，包含 JVM 會把不是 16 的倍數的請求向上對齊（5001 MiB 實際跑 5004 MiB），這是 §1.5 要求
+`wazuh_indexer_heap_mb` 為 16 的倍數的原因；目前有效的實跑結果見 [current evidence](../evidence/wazuh-manager/LATEST.md)。
 
 ## 3. Evidence
 
