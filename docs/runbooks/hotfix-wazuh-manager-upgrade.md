@@ -162,6 +162,8 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 標記清空、manager 12/0/0 與 wazuh-fim 33/0/0；冷備份（約 9.1 GB）與提取到本機的 4.14.11 image 仍留著，rsyslog 行程因暫停而重新啟動。之後再用
 `pilot hotfix wazuh-manager-upgrade --preview-only` 確認狀態，需要時重跑一次本指令。
 
+交易期間 rsyslog 被交易之外重啟或停止（交易尚未暫停 reader 之前，journal 的 `reader.phase` 是 `admitted`、`producer-stop-intent` 或 `producers-stopped`）時，同一個回復指令的行為取決於 rsyslog 當時是否在運作：在運作時，回復採用新的 invocation 並還原 4.14.1；沒有在運作時，回復先還原 4.14.1 stack，再以 `reader stopped outside the transaction before any reader effect; producers restored, start the reader and rerun recovery` 拒絕並保留 journal 與 writer 標記，不替 reader 啟動。先自己啟動 rsyslog（`systemctl start rsyslog.service`，確認它與 `syslog.socket` 都是 active），再以同一組參數重跑回復指令。細節與其他拒絕訊息見 [wazuh-manager runbook](wazuh-manager.md) 的 4.3 與 4.5。
+
 ### 5.2 controller 被殺，但遠端的 coordinator 已經跑完
 
 觀察到（三次，回復都得到退出碼 2，訊息逐字見 [console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)；其中一次用監控確認機制）：hotfix 與 ansible-playbook 被殺後，coordinator 繼續走完 `validating`、`committed`，中央 journal 被收掉，stack 停在 4.14.11，但 `writer-active.json` 留著，
