@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -18,7 +19,23 @@ const (
 	sudoRefreshProgram  = "../../playbooks/apply/files/freeipa-sssd-sudo-refresh.py"
 	sudoRefreshGate     = "Gate: every enrolled client finished a sudo full refresh"
 	sudoRefreshResolve  = "Resolve the enrolled clients for the sudo full refresh"
+	// The refresh is a looped include of the round file (issue #470), and two tasks
+	// plan the first round; the tasks in the round file are named below.
+	sudoRefreshInclude     = "Refresh SSSD caches on enrolled FreeIPA clients"
+	sudoRefreshFirstPlan   = "Plan the first sudo full refresh round"
+	sudoRefreshFirstRecord = "Record the first sudo full refresh round"
+	sudoRefreshRoundPath   = "../../playbooks/apply/tasks/freeipa-identity-sudo-refresh-round.yml"
+	sudoRefreshRoundRel    = "tasks/freeipa-identity-sudo-refresh-round.yml"
+	sudoRefreshAttempt     = "Run one sudo full refresh attempt on each client that still owes one"
+	sudoRefreshWait        = "Wait before the next sudo full refresh attempt"
+	sudoRefreshPlanRound   = "Plan the next sudo full refresh round"
+	sudoRefreshRecordRound = "Record the sudo full refresh plan"
 )
+
+// sudoRefreshPlaybookTasks are the playbook's tasks that refresh the clients,
+// in playbook order: resolve the clients, plan the first round, the rounds, the gate.
+var sudoRefreshPlaybookTasks = []string{sudoRefreshResolve, sudoRefreshFirstPlan, sudoRefreshFirstRecord,
+	sudoRefreshInclude, sudoRefreshGate}
 
 // withSudoRefresh adds the sudo full-refresh helper to a harness's extra vars.
 // The timeout is short so the failure scenarios do not wait a minute.
@@ -30,6 +47,10 @@ func withSudoRefresh(t *testing.T, vars map[string]any) map[string]any {
 	}
 	vars["ipa_sudo_refresh_program"] = string(program)
 	vars["ipa_identity_sudo_refresh_timeout"] = 4
+	// One attempt, as before #470: the scenarios that are about retries ask for
+	// more, and the others would wait a whole timeout per extra attempt.
+	vars["ipa_identity_sudo_refresh_attempts"] = 1
+	vars["ipa_identity_sudo_refresh_retry_delay"] = 0
 	return vars
 }
 
@@ -230,6 +251,7 @@ func TestRegression_IdentitySSHCacheTaggedNonKeyRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	write := installSSHCacheFakes(t, dir)
+	files := sudoRefreshRoundFiles(t, dir, false)
 	raw, err := os.ReadFile(sshKeysPlaybook)
 	if err != nil {
 		t.Fatal(err)
@@ -251,12 +273,9 @@ func TestRegression_IdentitySSHCacheTaggedNonKeyRecovery(t *testing.T) {
 			task := value.(map[string]any)
 			switch task["name"] {
 			case "Prepare legacy authorization cache recovery", userMod, "Settle legacy authorization cache recovery",
-				"Report deferred authorization cache refresh", sudoRefreshResolve, "Refresh SSSD caches on enrolled FreeIPA clients",
-				sudoRefreshGate, "Acknowledge legacy authorization cache recovery":
+				"Report deferred authorization cache refresh", sudoRefreshResolve, sudoRefreshFirstPlan, sudoRefreshFirstRecord,
+				sudoRefreshInclude, sudoRefreshGate, "Acknowledge legacy authorization cache recovery":
 				delete(task, "become") // test runs unprivileged; production uses root
-				if task["name"] == "Refresh SSSD caches on enrolled FreeIPA clients" {
-					task["environment"] = map[string]any{"CACHE_TEST_HOST": "{{ item }}", "CACHE_TEST_DIR": dir}
-				}
 				if task["name"] == userMod {
 					for _, tag := range task["tags"].([]any) {
 						userModTags = append(userModTags, tag.(string))
@@ -270,7 +289,7 @@ func TestRegression_IdentitySSHCacheTaggedNonKeyRecovery(t *testing.T) {
 		}
 	}
 	collect(plays[0]["tasks"].([]any))
-	if len(tasks) != 10 || len(userModTags) == 0 {
+	if len(tasks) != 12 || len(userModTags) == 0 {
 		t.Fatalf("production recovery tasks not found: %d tasks, user-mod tags %v", len(tasks), userModTags)
 	}
 	statePath := filepath.Join(dir, "journal.json")
@@ -287,7 +306,7 @@ func TestRegression_IdentitySSHCacheTaggedNonKeyRecovery(t *testing.T) {
 		t.Helper()
 		write("modified", modified)
 		write("calls", "")
-		result := runGatewayTasks(t, dir, tasks, vars, nil, args...)
+		result := runGatewayTasksWithFiles(t, dir, tasks, vars, nil, files, args...)
 		if (result.rc == 0) != success {
 			t.Fatalf("%s %v: rc=%d failures=%v\n%s", label, args, result.rc, result.failures, result.raw)
 		}
@@ -478,11 +497,12 @@ sys.exit(1)
 		write(name, string(content))
 	}
 	write("sss_cache", `#!/usr/bin/env python3
-import os,sys
+import os,sys,time
 from pathlib import Path
 d=Path(os.environ['CACHE_TEST_DIR']); host=os.environ['CACHE_TEST_HOST']; user=sys.argv[-1]
 if user == '-E':
  with d.joinpath('calls').open('a') as f: f.write(host+'/*\n')
+ if d.joinpath('hang-global-'+host).exists(): time.sleep(30)
  sys.exit(9 if d.joinpath('fail-global-'+host).exists() else 0)
 with d.joinpath('calls').open('a') as f: f.write(host+'/'+user+'\n')
 if d.joinpath('fail-'+host).exists(): sys.exit(9)
@@ -520,8 +540,27 @@ print(d.joinpath('cache',host+'-'+user).read_text(), end='')
 	//   hang-restart-<host>          the restart never returns (the helper kills
 	//                                it); content "down" leaves SSSD stopped
 	//   fail-start-<host>            `systemctl start sssd` exits 1
+	//   late-refresh-<host>          the start-up refresh lands that many seconds after the
+	//                                restart (default 1.5): after the helper gave up waiting
+	//   slow-restart-<host>          the restart job takes that many seconds to complete (the
+	//                                unit is activating meanwhile); systemctl waits for it,
+	//                                and when the helper kills systemctl the job completes
+	//                                anyway and the new instance becomes active then
+	//   queued-restart-<host>        the same, but the job has not started: the old instance
+	//                                stays the active one until the job completes
+	//   late-stale-write-<host>      the old instance records a refresh that many seconds after
+	//                                the restart was issued, whether or not a new instance
+	//                                ever comes up (not a start-up refresh)
+	//   show-mode-<host>             `systemctl show` fails (fail) or prints no properties
+	//                                (garbage)
+	//   active-enter-<host>          the unit's ActiveEnterTimestampMonotonic (default 1000000:
+	//                                shortly after boot); a restart that takes effect sets it
+	//   hang-global-<host>           `sss_cache -E` never returns (the helper kills it)
+	//   hang-ldb-before-<host>       the first marker read, before any restart, never returns
 	// Every systemctl call is logged to dir/systemctl-calls as "<host> <args>";
-	// `is-active sssd` answers from dir/sssd-down-<host>.
+	// `is-active sssd` answers from dir/sssd-down-<host>. A restart that takes effect
+	// completes at once (or after slow-/queued-restart) and then the start-up refresh
+	// is due; hang-restart never takes effect.
 	write("ldbsearch", `#!/usr/bin/env python3
 import os,re,sys,time
 from pathlib import Path
@@ -530,6 +569,7 @@ due=d.joinpath('refresh-due-'+host)
 if due.exists() and time.time() >= float(due.read_text()):
  d.joinpath('marker-'+host).write_text(str(int(float(due.read_text())))); due.unlink()
 fails=d.joinpath('ldb-fail-after-restart-'+host); log=d.joinpath('restarts')
+if d.joinpath('hang-ldb-before-'+host).exists() and not (log.exists() and host in log.read_text().split()): time.sleep(30)
 if fails.exists() and log.exists() and host in log.read_text().split():
  polls=d.joinpath('ldb-polls-'+host); n=int(polls.read_text()) if polls.exists() else 0
  polls.write_text(str(n+1))
@@ -551,11 +591,55 @@ if err.exists(): print(err.read_text(), end='', file=sys.stderr)
 sys.exit(1 if mode == 'ldbsearch-no-db' else 0)
 `)
 	write("systemctl", `#!/usr/bin/env python3
-import os,sys,time
+import os,re,sys,time
 from pathlib import Path
-d=Path(os.environ['CACHE_TEST_DIR']); host=os.environ.get('CACHE_TEST_HOST','')
+d=Path(os.environ['CACHE_TEST_DIR']); host=os.environ.get('CACHE_TEST_HOST',''); fx=Path(os.environ['SUDO_REFRESH_FIXTURES'])
 with d.joinpath('systemctl-calls').open('a') as f: f.write(host+' '+' '.join(sys.argv[1:])+'\n')
 down=d.joinpath('sssd-down-'+host)
+now_us=lambda: time.monotonic_ns()//1000
+# What a job does when it completes: the old instance has stopped, and a new one
+# became active now. It schedules its start-up refresh from that moment (1.5 s
+# keeps the marker's second at least one after the second the new instance became
+# active, even if systemctl returns up to 0.5 s late).
+def complete():
+ # The old instance stops in the next second and records the refresh it was
+ # running; the new instance becomes active right after.
+ if d.joinpath('stale-refresh-'+host).exists():
+  time.sleep(1.05 - time.time() % 1); d.joinpath('marker-'+host).write_text(str(int(time.time())))
+ d.joinpath('active-enter-'+host).write_text(str(now_us()))
+ late=d.joinpath('late-refresh-'+host)
+ if not d.joinpath('no-refresh-'+host).exists(): d.joinpath('refresh-due-'+host).write_text(str(time.time()+(float(late.read_text()) if late.exists() else 1.5)))
+ d.joinpath('restart-pending-'+host).unlink(missing_ok=True)
+ d.joinpath('restart-job-done-'+host).write_text('')
+# A job that goes on without the process that asked for it (systemd keeps the
+# restart job when systemctl is killed). The marker file keeps the test from
+# deleting its directory while the job still writes into it.
+def detach(work):
+ mark=d.joinpath('job-%d-%d' % (os.getpid(), int(time.time()*1e6))); mark.write_text('')
+ if os.fork() != 0: return
+ os.setsid()
+ null=os.open(os.devnull, os.O_RDWR)
+ for fd in (0,1,2): os.dup2(null, fd)
+ try: work()
+ finally:
+  mark.unlink(missing_ok=True); os._exit(0)
+# What systemctl show printed on the real machines (testdata/sssd-sudo-refresh):
+# the state word and the timestamp are the only things that change.
+def show():
+ if sys.argv[1:] != ['show','-p','ActiveState','-p','ActiveEnterTimestampMonotonic','sssd']:
+  print('unexpected systemctl show arguments: %r' % sys.argv[1:], file=sys.stderr); sys.exit(2)
+ mode=d.joinpath('show-mode-'+host).read_text() if d.joinpath('show-mode-'+host).exists() else ''
+ if mode == 'fail': print('Failed to connect to bus', file=sys.stderr); sys.exit(1)
+ if mode == 'garbage': print('not properties'); sys.exit(0)
+ pending=d.joinpath('restart-pending-'+host)
+ state='inactive' if down.exists() else 'active'
+ if pending.exists() and pending.read_text() == 'activating': state='activating'
+ enter=d.joinpath('active-enter-'+host).read_text() if d.joinpath('active-enter-'+host).exists() else '1000000'
+ out=fx.joinpath('systemctl-show-active.stdout').read_text()
+ out=re.sub(r'(ActiveState=)\w+', lambda m: m.group(1)+state, out)
+ out=re.sub(r'(ActiveEnterTimestampMonotonic=)\d+', lambda m: m.group(1)+enter, out)
+ print(out, end=''); sys.exit(0)
+if sys.argv[1:2] == ['show']: show()
 if sys.argv[1:] == ['is-active','sssd']:
  print('inactive' if down.exists() else 'active'); sys.exit(3 if down.exists() else 0)
 if sys.argv[1:] == ['start','sssd']:
@@ -564,26 +648,47 @@ if sys.argv[1:] == ['start','sssd']:
  sys.exit(0)
 if sys.argv[1:] != ['restart','sssd']: sys.exit(0)
 with d.joinpath('restarts').open('a') as f: f.write(host+'\n')
+# The old instance, still running, records a refresh S seconds from now: a write
+# that is not the start-up refresh of any new instance.
+late=d.joinpath('late-stale-write-'+host)
+if late.exists():
+ wait=float(late.read_text())
+ detach(lambda: (time.sleep(wait), d.joinpath('marker-'+host).write_text(str(int(time.time())))))
 for mode in ('hang-restart-', 'fail-restart-'):
  flag=d.joinpath(mode+host)
  if flag.exists():
   if flag.read_text() == 'down': down.write_text('')
   if mode == 'hang-restart-': time.sleep(30)
   sys.exit(5)
-# The old instance stops in the next second and records the refresh it was
-# running; restart returns right after, so the helper reads the same second.
-if d.joinpath('stale-refresh-'+host).exists():
- time.sleep(1.05 - time.time() % 1); d.joinpath('marker-'+host).write_text(str(int(time.time())))
-# The new instance's start-up refresh, scheduled from now. 1.5 s keeps the
-# marker's second at least one after the second the helper reads when restart
-# returns, even if that return is delayed by up to 0.5 s.
-if not d.joinpath('no-refresh-'+host).exists(): d.joinpath('refresh-due-'+host).write_text(str(time.time()+1.5))
+# A restart job that takes S seconds to complete: slow-restart (it has started,
+# the unit is activating) and queued-restart (it has not started: the old instance
+# is still the active one until S). systemctl waits for the job and, killed by the
+# helper's timeout, leaves it running; the job completes on its own.
+for mode, state in (('slow-restart-', 'activating'), ('queued-restart-', 'queued')):
+ flag=d.joinpath(mode+host)
+ if flag.exists():
+  wait=float(flag.read_text())
+  d.joinpath('restart-job-done-'+host).unlink(missing_ok=True)
+  d.joinpath('restart-pending-'+host).write_text(state)
+  detach(lambda: (time.sleep(wait), complete()))
+  while not d.joinpath('restart-job-done-'+host).exists(): time.sleep(0.05)
+  sys.exit(0)
+complete()
 `)
 	for _, binary := range []string{"ipa", "sss_cache", "sss_ssh_authorizedkeys", "ldbsearch", "systemctl"} {
 		if err := os.Chmod(filepath.Join(dir, binary), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A restart job the fake systemctl left running (after the helper killed it)
+	// still writes into dir: wait for it before the directory is removed.
+	t.Cleanup(func() {
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			if jobs, _ := filepath.Glob(filepath.Join(dir, "job-*")); len(jobs) == 0 {
+				return
+			}
+		}
+	})
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CACHE_TEST_DIR", dir)
 	fixtures, err := filepath.Abs(sudoRefreshFixtures)
@@ -626,6 +731,7 @@ func TestRegression_IdentitySSHCacheRuntime(t *testing.T) {
 	}
 	key := strings.TrimSpace(string(pub))
 	write := installSSHCacheFakes(t, dir)
+	files := sudoRefreshRoundFiles(t, dir, false)
 	write("source/alice", key+"\n")
 	write("source/bob", "")
 	write("modified", "yes")
@@ -662,13 +768,10 @@ func TestRegression_IdentitySSHCacheRuntime(t *testing.T) {
 			task := value.(map[string]any)
 			name, _ := task["name"].(string)
 			tags, _ := task["tags"].([]any)
-			if slices.Contains(tags, any("sshkeys")) || strings.Contains(name, "legacy authorization cache recovery") || name == sudoRefreshResolve || name == "Refresh SSSD caches on enrolled FreeIPA clients" || name == sudoRefreshGate {
+			if slices.Contains(tags, any("sshkeys")) || strings.Contains(name, "legacy authorization cache recovery") || slices.Contains(sudoRefreshPlaybookTasks, name) {
 				delete(task, "become") // test runs unprivileged; production uses root
 				if strings.HasPrefix(name, "Invalidate and verify") {
 					task["environment"] = map[string]any{"CACHE_TEST_HOST": "{{ item.host }}", "CACHE_TEST_DIR": dir}
-				}
-				if name == "Refresh SSSD caches on enrolled FreeIPA clients" {
-					task["environment"] = map[string]any{"CACHE_TEST_HOST": "{{ item }}", "CACHE_TEST_DIR": dir}
 				}
 				tasks = append(tasks, task)
 			}
@@ -698,7 +801,7 @@ func TestRegression_IdentitySSHCacheRuntime(t *testing.T) {
 		if tag, ok := vars["cache_test_tag"].(string); ok && tag != "all" {
 			args = append(args, "--tags", tag)
 		}
-		return runGatewayTasks(t, dir, tasks, vars, nil, args...)
+		return runGatewayTasksWithFiles(t, dir, tasks, vars, nil, files, args...)
 	}
 	assertRun := func(result ag82Run, success bool, hosts ...string) {
 		t.Helper()
@@ -709,7 +812,7 @@ func TestRegression_IdentitySSHCacheRuntime(t *testing.T) {
 			for _, failure := range result.failures {
 				// Only the sudo refresh task's own ignored errors: the SSH key
 				// cache tasks record expected failures of their own retries.
-				if strings.HasPrefix(failure, "Refresh SSSD caches on enrolled FreeIPA clients:") {
+				if strings.HasPrefix(failure, sudoRefreshAttempt+":") {
 					t.Fatalf("succeeded but the sudo refresh recorded %v\n%s", failure, result.raw)
 				}
 			}

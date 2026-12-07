@@ -400,7 +400,23 @@ func runPreview(ctx context.Context, preview PreviewRunner, playbookPath, invent
 	// a real drift-injection test against alertmanager's own canonical
 	// apply playbook (2026-09-01) — see previewSkippedCount's own doc
 	// comment for the full story.
-	if skipped := previewSkippedCount(stdout); skipped > 0 {
+	skipped, err := previewSkippedCount(stdout)
+	if err != nil {
+		// The recap is masked (issue #455): neither "nothing was skipped" nor a skipped count can be
+		// read from it, so the preview is not trusted, and says why.
+		return ReapplyPreview{Supported: false, UnsupportedReason: "check-mode run: " + err.Error(), Ref: computeReapplyHash("masked-recap")}, nil
+	}
+	if skipped < 0 && !hasRecapLine(stdout) {
+		// A run that exited 0 and printed no recap has no skipped count to judge: "none found"
+		// would be read as "no task was skipped", and a check-mode run that skipped its config
+		// tasks would be trusted as a preview with no changes. ansible-playbook with the default
+		// callback always prints a recap; one without it (a masked banner is refused above) is not
+		// a preview that can be relied on.
+		return ReapplyPreview{Supported: false,
+			UnsupportedReason: "the check-mode run exited 0 but printed no PLAY RECAP, so how many tasks it skipped is not known and the preview cannot be trusted to reflect real changes",
+			Ref:               computeReapplyHash("no-recap:" + stdout)}, nil
+	}
+	if skipped > 0 {
 		return ReapplyPreview{Supported: false,
 			UnsupportedReason: fmt.Sprintf("%d task(s) were skipped during the check-mode run (commonly a `when: not ansible_check_mode` guard) — the preview cannot be trusted to reflect real changes", skipped),
 			Ref:               computeReapplyHash(fmt.Sprintf("skipped:%d:%s", skipped, stdout))}, nil

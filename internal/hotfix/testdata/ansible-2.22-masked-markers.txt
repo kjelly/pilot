@@ -1,0 +1,20 @@
+
+PLAY [all] *********************************************************************
+
+TASK [manager marker] **********************************************************
+ok: [h1] => {
+    "msg": "PILOT_HOTFIX_MANAGER host=mgr1 version=4.1$REDACTED$.$REDACTED$"
+}
+
+TASK [state marker] ************************************************************
+ok: [h1] => {
+    "msg": "PILOT_HOTFIX_STATE host=h1 installed=4.14.$REDACTED$ skewed=true residue=false registration=001:h1"
+}
+ok: [h$REDACTED$] => {
+    "msg": "PILOT_HOTFIX_STATE host=h$REDACTED$ installed=4.14.$REDACTED$ skewed=true residue=false registration=001:h$REDACTED$"
+}
+
+PLAY RECAP *********************************************************************
+h1                         : ok=$REDACTED$    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+h$REDACTED$                         : ok=1    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

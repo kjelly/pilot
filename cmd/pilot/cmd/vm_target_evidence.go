@@ -176,6 +176,12 @@ func (s *evidenceSession) stepStreams(name string, stdout, stderr io.Writer, fn 
 	var captureMu sync.Mutex
 	start := time.Now()
 	err := fn(evidenceCaptureWriter{&captureMu, &stdoutBuf, stdout}, evidenceCaptureWriter{&captureMu, &stderrBuf, stderr})
+	// A recap that ansible-core 2.22 masked is not a record of the run (issue #455): the step fails,
+	// naming why, rather than recording a table with renamed or missing hosts.
+	recap, recapFound, recapErr := evidence.ParseRecap(stdoutBuf.String())
+	if recapErr != nil && err == nil {
+		err = fmt.Errorf("%s: %w", name, recapErr)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Scan contiguous per-channel bytes: interleaving stderr must not split a
@@ -187,7 +193,7 @@ func (s *evidenceSession) stepStreams(name string, stdout, stderr io.Writer, fn 
 		st.Status = "fail"
 		st.Note = firstLine(err.Error())
 	}
-	if recap, ok := evidence.ParseRecap(stdoutBuf.String()); ok {
+	if recapFound && recapErr == nil {
 		st.Recap = recap
 	}
 	s.rec.Steps = append(s.rec.Steps, st)
@@ -369,9 +375,9 @@ func runRecordedIdempotencyStreams(sess *evidenceSession, out, errOut io.Writer,
 		if err := run(io.MultiWriter(w, &captured), ew); err != nil {
 			return fmt.Errorf("idempotency run failed: %w", err)
 		}
-		changed, ok := idempotencyChangedCount(captured.String())
-		if !ok {
-			return fmt.Errorf("idempotency check: no PLAY RECAP found in ansible output (unable to confirm changed=0)")
+		changed, err := idempotencyChangedCount(captured.String())
+		if err != nil {
+			return fmt.Errorf("idempotency check: %w", err)
 		}
 		if changed > 0 {
 			return fmt.Errorf("idempotency check failed: playbook reported %d changed task(s) on second run", changed)

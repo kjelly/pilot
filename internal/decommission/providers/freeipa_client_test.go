@@ -312,7 +312,7 @@ func TestFreeIPAProvider_DirectReferencesAbsent(t *testing.T) {
 			fqdn:          "gone-host.ipa.pilot.internal",
 			hostStdout:    hostShowNotFound,
 			hbacStdout:    ruleReferencesFixture(t, "hbac-none"),
-			sudoStdout:    inspectionFor(ruleReferencesFixture(t, "sudo-no-rules"), "pwr-host3.ipa.pilot.internal"),
+			sudoStdout:    mustInspectionFor(t, ruleReferencesFixture(t, "sudo-no-rules"), "pwr-host3.ipa.pilot.internal"),
 			wantHostgroup: "pass", wantNetgroup: "pass", wantHBAC: "pass", wantSudo: "pass",
 		},
 	}
@@ -607,17 +607,17 @@ func inspectFixture(t *testing.T, name string) string {
 // stand for the target.
 func TestInspectionFor_ReadsOnlyTheTargetsBlocks(t *testing.T) {
 	out := inspectFixture(t, "host-object-present-with-tombstone")
-	target := inspectionFor(out, "pwr-host3.ipa.pilot.internal")
+	target := mustInspectionFor(t, out, "pwr-host3.ipa.pilot.internal")
 	if !strings.Contains(target, "HTTP/pwr-host3.ipa.pilot.internal") || notFoundPattern.MatchString(target) {
 		t.Fatalf("target block wrong: %q", target)
 	}
 	if strings.Contains(target, "pwc-host2") || strings.Contains(target, "PLAY RECAP") {
 		t.Fatalf("target block reaches past its message: %q", target)
 	}
-	if tomb := inspectionFor(out, "PWC-HOST2.ipa.pilot.internal"); !notFoundPattern.MatchString(tomb) {
+	if tomb := mustInspectionFor(t, out, "PWC-HOST2.ipa.pilot.internal"); !notFoundPattern.MatchString(tomb) {
 		t.Fatalf("tombstone block wrong: %q", tomb)
 	}
-	if plain := inspectionFor(hostShowNotFound, "web1.ipa.pilot.internal"); plain != hostShowNotFound {
+	if plain := mustInspectionFor(t, hostShowNotFound, "web1.ipa.pilot.internal"); plain != hostShowNotFound {
 		t.Fatalf("text without markers changed: %q", plain)
 	}
 }
@@ -633,7 +633,7 @@ func TestFreeIPAProvider_TombstoneDoesNotHideTheTarget(t *testing.T) {
 			}
 			return &ansible.Result{Stdout: hostDNS}, nil
 		case "hbac_references", "sudo_references":
-			return &ansible.Result{Stdout: inspectionFor(ruleReferencesFixture(t, "sudo-no-rules"), "pwr-host3.ipa.pilot.internal")}, nil
+			return &ansible.Result{Stdout: mustInspectionFor(t, ruleReferencesFixture(t, "sudo-no-rules"), "pwr-host3.ipa.pilot.internal")}, nil
 		default:
 			if argsContain(args, "pilot_decommission_target_fqdn=pwr-host.") {
 				return &ansible.Result{Stdout: hostShowNotFound}, nil
@@ -685,4 +685,14 @@ func TestFreeIPAProvider_TombstoneDoesNotHideTheTarget(t *testing.T) {
 			t.Fatalf("host_dns = %q, want active_residue", got)
 		}
 	})
+}
+
+// mustInspectionFor is inspectionFor for an output these tests know is not masked.
+func mustInspectionFor(t *testing.T, stdout, fqdn string) string {
+	t.Helper()
+	text, err := inspectionFor(stdout, fqdn)
+	if err != nil {
+		t.Fatalf("inspectionFor(%q): %v", fqdn, err)
+	}
+	return text
 }

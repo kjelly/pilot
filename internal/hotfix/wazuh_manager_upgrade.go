@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // WazuhManagerUpgradePlaybook is the apply playbook the subcommand runs. It is the ordinary manager
@@ -119,12 +121,23 @@ type CentralOutcome struct {
 // task prints (versions only). The outcome is lowercase words and hyphens, the releases exact 4.14.x.
 var centralOutcomeMarker = regexp.MustCompile(`(?m)PILOT_WAZUH_CENTRAL outcome=([a-z][a-z-]*) source=(4\.14\.(?:0|[1-9][0-9]*)) target=(4\.14\.(?:0|[1-9][0-9]*))(?:["'\s]|$)`)
 
+// maskedOutputError is the refusal for something Ansible displayed that holds the placeholder: what it was, that its
+// versions and outcome are not the real ones, why, and what to do. Nothing of the text is echoed (a masked value is
+// partly real, and a version read out of it would be a guess).
+func maskedOutputError(what string) error {
+	return fmt.Errorf("%s含有 %s，其中的版本或結果不是真實的，不當作讀到的值（%s）；%s", what, ansible.MaskPlaceholder, ansible.MaskedDisplayCause, ansible.MaskedRemedy)
+}
+
 // ParseCentralOutcome reads the version-only marker out of a playbook run's output. It fails closed: no marker,
 // an outcome the coordinator does not define, or two different reports (a run that handled more than one host)
 // are errors, never a guess; a run that exited 0 without the marker did not run the version-only path.
 func ParseCentralOutcome(output string) (CentralOutcome, error) {
+	text := clean(output)
+	if markerLineMasked(text, "PILOT_WAZUH_CENTRAL", " source=", " target=") {
+		return CentralOutcome{}, maskedOutputError("PILOT_WAZUH_CENTRAL 的回報行（outcome、source、target）")
+	}
 	var found []CentralOutcome
-	for _, m := range centralOutcomeMarker.FindAllStringSubmatch(clean(output), -1) {
+	for _, m := range centralOutcomeMarker.FindAllStringSubmatch(text, -1) {
 		report := CentralOutcome{Outcome: m[1], Source: m[2], Target: m[3]}
 		switch report.Outcome {
 		case OutcomeUpgraded, OutcomeAlreadyTarget, OutcomePlannedUpgrade:
@@ -148,6 +161,9 @@ var managerReleasePattern = regexp.MustCompile(`^4\.14\.(0|[1-9][0-9]*)$`)
 // read-only observation of the manager's native release, and refuses anything that is not exactly one
 // stable 4.14.x release.
 func ParseManagerVersion(stdout string) (string, error) {
+	if ansible.Masked(stdout) {
+		return "", maskedOutputError("manager-version 的輸出")
+	}
 	var value struct {
 		Version string `json:"version"`
 		Error   string `json:"error"`

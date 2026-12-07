@@ -455,7 +455,7 @@ func TestRegression_IdentityObservationStructure(t *testing.T) {
 	}
 	body := fmt.Sprint(observe["vars"])
 	// Every register a task that is tagged otherwise, or conditional, sets.
-	for _, reg := range []string{"ipa_auth_cache_ack", "ipa_sudo_refresh_results", "ipa_auth_cache_settle", "ipa_auth_cache_prepare"} {
+	for _, reg := range []string{"ipa_auth_cache_ack", "ipa_sudo_refresh_plan", "ipa_auth_cache_settle", "ipa_auth_cache_prepare"} {
 		if !regexp.MustCompile(`\b` + reg + ` is defined`).MatchString(body) {
 			t.Errorf("the observation reads %s without checking that it is defined", reg)
 		}

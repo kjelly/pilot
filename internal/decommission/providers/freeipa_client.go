@@ -147,7 +147,10 @@ func (p *FreeIPAClientProvider) ID() string { return FreeIPAClientProviderID }
 
 // ---- Inspect ---------------------------------------------------------
 
-var enrolledMarkerPattern = regexp.MustCompile(`(?i)IPA_CLIENT_ENROLLED=true`)
+var (
+	enrolledMarkerPattern    = regexp.MustCompile(`(?i)IPA_CLIENT_ENROLLED=true`)
+	notEnrolledMarkerPattern = regexp.MustCompile(`(?i)IPA_CLIENT_ENROLLED=false`)
+)
 
 // Inspect reports whether the target host currently looks like an
 // enrolled FreeIPA client — best-effort, read-only (never mutates). It
@@ -185,6 +188,12 @@ func (p *FreeIPAClientProvider) Inspect(ctx context.Context, in InspectInput) (I
 		return Inspection{}, fmt.Errorf("freeipa-client inspect %s: ansible-playbook exited %d: %s", hostName, res.ExitCode, ansibleFailureDetail(res))
 	}
 	enrolled := enrolledMarkerPattern.MatchString(res.Stdout)
+	// Neither marker value in output that holds the placeholder is not "not enrolled": ansible-core
+	// 2.22 prints IPA_CLIENT_ENROLLED=<placeholder> when a vault value is "true" (or "false"), and
+	// reading that as converged completes the uninstall step without running it (issue #455).
+	if !enrolled && !notEnrolledMarkerPattern.MatchString(res.Stdout) && ansible.Masked(res.Stdout) {
+		return Inspection{}, maskedOutputError(fmt.Sprintf("freeipa-client inspect %s: IPA_CLIENT_ENROLLED=true or =false is not in the output", hostName))
+	}
 	detail := "FreeIPA client enrollment not detected (IPA_CLIENT_ENROLLED=false or marker absent)"
 	if enrolled {
 		detail = "FreeIPA client is currently enrolled (IPA_CLIENT_ENROLLED=true)"
@@ -454,7 +463,11 @@ func (e *freeipaIdentityConvergeStep) Inspect(ctx context.Context) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	if !notFoundPattern.MatchString(inspectionFor(res.Stdout, e.fqdn)) {
+	host, err := inspectionFor(res.Stdout, e.fqdn)
+	if err != nil {
+		return false, err
+	}
+	if !notFoundPattern.MatchString(host) {
 		return false, nil
 	}
 	return e.provider.retirementSettled(ctx, e.fqdn, e.alias)
@@ -557,7 +570,10 @@ func (p *FreeIPAClientProvider) Verify(ctx context.Context, in VerifyInput) ([]V
 	if err != nil {
 		return nil, fmt.Errorf("freeipa-client verify %s: host object query: %w", fqdn, err)
 	}
-	host := inspectionFor(hostRes.Stdout, fqdn)
+	host, err := inspectionFor(hostRes.Stdout, fqdn)
+	if err != nil {
+		return nil, fmt.Errorf("freeipa-client verify %s: host object query: %w", fqdn, err)
+	}
 	hostAbsent := notFoundPattern.MatchString(host)
 	out = append(out, Verification{
 		Provider: FreeIPAClientProviderID, Kind: "host_object", Identity: fqdn,
@@ -581,7 +597,11 @@ func (p *FreeIPAClientProvider) Verify(ctx context.Context, in VerifyInput) ([]V
 	if err != nil {
 		return nil, fmt.Errorf("freeipa-client verify %s: dns query: %w", fqdn, err)
 	}
-	dnsCheck, err := hostDNSVerification(fqdn, inspectionFor(dnsRes.Stdout, fqdn))
+	dnsText, err := inspectionFor(dnsRes.Stdout, fqdn)
+	if err != nil {
+		return nil, fmt.Errorf("freeipa-client verify %s: dns query: %w", fqdn, err)
+	}
+	dnsCheck, err := hostDNSVerification(fqdn, dnsText)
 	if err != nil {
 		return nil, fmt.Errorf("freeipa-client verify %s: dns query: %w", fqdn, err)
 	}
@@ -595,7 +615,11 @@ func (p *FreeIPAClientProvider) Verify(ctx context.Context, in VerifyInput) ([]V
 		if err != nil {
 			return nil, fmt.Errorf("freeipa-client verify %s: %s query: %w", fqdn, q.query, err)
 		}
-		found := rulesNamingHost(inspectionFor(res.Stdout, fqdn), fqdn)
+		ruleText, err := inspectionFor(res.Stdout, fqdn)
+		if err != nil {
+			return nil, fmt.Errorf("freeipa-client verify %s: %s query: %w", fqdn, q.query, err)
+		}
+		found := rulesNamingHost(ruleText, fqdn)
 		detail := fmt.Sprintf("%d direct rule reference(s) live", len(found))
 		if len(found) > 0 {
 			detail += ": " + strings.Join(found, ", ")
@@ -749,10 +773,13 @@ var hostInspectMarkerPattern = regexp.MustCompile(`HOST_INSPECT\[([^\]]*)\]: ?`)
 // #108). Each block ends at the end of its debug message (the first
 // unescaped double quote) or at the next marker. Text with no marker at all
 // is returned unchanged.
-func inspectionFor(stdout, fqdn string) string {
+func inspectionFor(stdout, fqdn string) (string, error) {
 	locs := hostInspectMarkerPattern.FindAllStringSubmatchIndex(stdout, -1)
 	if len(locs) == 0 {
-		return stdout
+		if ansible.Masked(stdout) {
+			return "", maskedOutputError("freeipa-client: no HOST_INSPECT marker for " + fqdn + " in the output")
+		}
+		return stdout, nil
 	}
 	var parts []string
 	for i, m := range locs {
@@ -769,7 +796,14 @@ func inspectionFor(stdout, fqdn string) string {
 		}
 		parts = append(parts, body)
 	}
-	return strings.Join(parts, "\n")
+	// No block for fqdn in output that holds the placeholder: the marker names the host, and a vault
+	// value that is a part of the host name prints it as h<placeholder>, so the block is there under
+	// a name that is not fqdn, and so is every name inside it (a rule's "Hosts:" list). Reading that
+	// as "nothing is left of this host" passes a Verify of residue that is still live (issue #455).
+	if len(parts) == 0 && ansible.Masked(stdout) {
+		return "", maskedOutputError("freeipa-client: no HOST_INSPECT block for " + fqdn + " in the output")
+	}
+	return strings.Join(parts, "\n"), nil
 }
 
 // unescapedQuote returns the index of the first double quote in s not
@@ -808,7 +842,10 @@ func (p *FreeIPAClientProvider) discoverUnknownServicePrincipals(ctx context.Con
 	if err != nil {
 		return nil, fqdn, false, false, err
 	}
-	host := inspectionFor(res.Stdout, fqdn)
+	host, err := inspectionFor(res.Stdout, fqdn)
+	if err != nil {
+		return nil, fqdn, false, false, err
+	}
 	nameFields := hostObjectNamePattern.FindAllStringSubmatch(host, -1)
 	if nativeHostNotFoundPattern.MatchString(host) && len(nameFields) == 0 {
 		return nil, fqdn, false, true, nil
@@ -898,7 +935,11 @@ func (p *FreeIPAClientProvider) gatewayScopePreflight(ctx context.Context, fqdn 
 	if err != nil {
 		return fmt.Errorf("gateway scope ownership preflight: %w", err)
 	}
-	if !strings.Contains(inspectionFor(res.Stdout, fqdn), "GATEWAY_SCOPE_READY=true") {
+	gateway, err := inspectionFor(res.Stdout, fqdn)
+	if err != nil {
+		return fmt.Errorf("gateway scope ownership preflight: %w", err)
+	}
+	if !strings.Contains(gateway, "GATEWAY_SCOPE_READY=true") {
 		return fmt.Errorf("gateway scope ownership preflight: missing affirmative target observation")
 	}
 	return nil
@@ -960,8 +1001,12 @@ func (p *FreeIPAClientProvider) queryWithAlias(ctx context.Context, kind, fqdn, 
 	// message must not turn missing evidence into zero references / no
 	// unknown services. Keep the permissive standalone parser out of this
 	// production boundary (issue #108).
+	target, err := inspectionFor(res.Stdout, fqdn)
+	if err != nil {
+		return nil, fmt.Errorf("freeipa-client %s query for %s: %w", kind, fqdn, err)
+	}
 	if !hostInspectMarkerPattern.MatchString(res.Stdout) ||
-		strings.TrimSpace(strings.ReplaceAll(inspectionFor(res.Stdout, fqdn), `\n`, "\n")) == "" {
+		strings.TrimSpace(strings.ReplaceAll(target, `\n`, "\n")) == "" {
 		return nil, fmt.Errorf("freeipa-client %s query for %s: missing or empty target HOST_INSPECT observation", kind, fqdn)
 	}
 	return res, nil

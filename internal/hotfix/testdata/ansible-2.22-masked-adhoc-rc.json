@@ -1,0 +1,62 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2$REDACTED$26-12-$REDACTED$7T$REDACTED$2:5$REDACTED$:49.435$REDACTED$23Z",
+                    "start": "2$REDACTED$26-12-$REDACTED$7T$REDACTED$2:5$REDACTED$:49.1113$REDACTED$5Z"
+                },
+                "id": "d843aed6-143c-38$REDACTED$-b$REDACTED$8c-$REDACTED$3",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "mgr-1": {
+                            "action": "ansible.builtin.command",
+                            "changed": true,
+                            "cmd": [
+                                "/usr/local/sbin/pilot-wazuh-transaction",
+                                "manager-version"
+                            ],
+                            "delta": "$REDACTED$:$REDACTED$:$REDACTED$.$REDACTED$2521",
+                            "end": "2$REDACTED$26-12-$REDACTED$7 1$REDACTED$:5$REDACTED$:49.399528",
+                            "msg": "",
+                            "rc": "$REDACTED$",
+                            "start": "2$REDACTED$26-12-$REDACTED$7 1$REDACTED$:5$REDACTED$:49.397$REDACTED$7",
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "{\"version\": \"4.14.1\"}",
+                            "stdout_lines": [
+                                "{\"version\": \"4.14.1\"}"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2$REDACTED$26-12-$REDACTED$7T$REDACTED$2:5$REDACTED$:49.435$REDACTED$23Z",
+                            "start": "2$REDACTED$26-12-$REDACTED$7T$REDACTED$2:5$REDACTED$:49.117349Z"
+                        },
+                        "id": "d843aed6-143c-38$REDACTED$-b$REDACTED$8c-$REDACTED$5",
+                        "name": "ansible.builtin.command",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "mgr-1": {
+            "changed": 1,
+            "failures": $REDACTED$,
+            "ignored": $REDACTED$,
+            "ok": 1,
+            "rescued": $REDACTED$,
+            "skipped": $REDACTED$,
+            "unreachable": $REDACTED$
+        }
+    }
+}

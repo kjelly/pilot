@@ -138,6 +138,14 @@ selector 與 `CI_SHARD_INDEX` 或報告目錄會拒絕。
 混用 run、漏測或重複分派都會阻擋 image/receipt。原有強制 Ansible/root 入口仍
 依各自契約驗證，合法的 opt-in skip 保留名稱與原因。
 
+每支持一個非預設的 ansible-core series（目前是 2.22，清單只在
+`internal/ansible.SupportedSeries`），CI 多一條同矩陣、同 `make test-race` 的 lane
+（`test-ansible-22`，artifact 前綴 `go-shard-ansible-22-<attempt>-<shard>`），並有自己的
+核對 job `go-test-results-ansible-22`；`image` 與 `ci-results` 都 needs 它們。該 lane 不重複
+`test` job 與 Ansible 版本無關的 vet、build、live-driver 步驟，權重只在 `test` 量測與強制。
+2.22 lane 讓讀 Ansible 輸出的程式碼在被遮蔽（`$REDACTED$`）的輸出下受測，「秘密不外洩」類
+測試以 2.19 lane 為權威（2.22 上 Ansible 自己遮蔽，這類測試可能空洞通過）。
+
 任何一個分片失敗（包括只是 runner 環境問題，例如安裝套件、網路或下載失敗），
 重跑要用 GitHub 的「Re-run all jobs」（CLI：`gh run rerun <run-id>`，**不要**加
 `--failed`），或推新 commit。只重跑失敗的 job、單一分片，或只重跑

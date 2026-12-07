@@ -135,6 +135,14 @@ func runGatewayAG82(t *testing.T, dir string, extra map[string]any, args ...stri
 // vars.
 func runGatewayTasks(t *testing.T, dir string, tasks []any, vars, extra map[string]any, args ...string) ag82Run {
 	t.Helper()
+	return runGatewayTasksWithFiles(t, dir, tasks, vars, extra, nil, args...)
+}
+
+// runGatewayTasksWithFiles is runGatewayTasks with files written next to the
+// playbook (path relative to it, e.g. tasks/x.yml), for tasks that include
+// another file the way the production playbooks do.
+func runGatewayTasksWithFiles(t *testing.T, dir string, tasks []any, vars, extra map[string]any, files map[string]string, args ...string) ag82Run {
+	t.Helper()
 	if _, err := exec.LookPath("ansible-playbook"); err != nil {
 		if os.Getenv("PILOT_REQUIRE_CONTAINER_TESTS") == "1" {
 			t.Fatalf("required ansible-playbook not installed: %v", err)
@@ -156,9 +164,19 @@ func runGatewayTasks(t *testing.T, dir string, tasks []any, vars, extra map[stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	pb := filepath.Join(t.TempDir(), "ag82.yml")
+	pbDir := t.TempDir()
+	pb := filepath.Join(pbDir, "ag82.yml")
 	if err := os.WriteFile(pb, body, 0o644); err != nil {
 		t.Fatal(err)
+	}
+	for name, content := range files {
+		path := filepath.Join(pbDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cmd := exec.Command("ansible-playbook", append([]string{"-i", "localhost,", pb}, args...)...)
 	cmd.Dir = dir
@@ -182,9 +200,9 @@ func runGatewayTasks(t *testing.T, dir string, tasks []any, vars, extra map[stri
 					Changed bool `json:"changed"`
 					Msg     any  `json:"msg"`
 					Results []struct {
-						Skipped bool `json:"skipped"`
-						Msg     any  `json:"msg"`
-						Item    any  `json:"item"`
+						callbackLoopItem
+						Msg  any `json:"msg"`
+						Item any `json:"item"`
 					} `json:"results"`
 				} `json:"hosts"`
 			} `json:"tasks"`
@@ -206,10 +224,10 @@ func runGatewayTasks(t *testing.T, dir string, tasks []any, vars, extra map[stri
 					res.messages = append(res.messages, task.Task.Name+": "+string(msg))
 				}
 				for _, r := range h.Results {
-					if item, ok := r.Item.(string); ok && !r.Skipped {
+					if item, ok := r.Item.(string); ok && !r.skipped() {
 						res.items[task.Task.Name] = append(res.items[task.Task.Name], item)
 					}
-					if !r.Skipped && r.Msg != nil {
+					if !r.skipped() && r.Msg != nil {
 						itemMsg, _ := json.Marshal(r.Msg)
 						res.messages = append(res.messages, task.Task.Name+": "+string(itemMsg))
 					}
