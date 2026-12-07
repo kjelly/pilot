@@ -1,0 +1,11 @@
+
+PLAY [Apply something] *********************************************************
+
+TASK [touch] *******************************************************************
+ok: [h2]
+changed: [h1]
+
+PLAY $REDACTED$ *********************************************************************
+h1                         : ok=1    changed=1    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+h2                         : ok=1    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

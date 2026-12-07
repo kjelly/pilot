@@ -1,0 +1,19 @@
+
+PLAY [Check controller recap] **************************************************
+
+TASK [render the config] *******************************************************
+ok: [h1] => {
+    "msg": "hello"
+}
+ok: [h2] => {
+    "msg": "hello"
+}
+
+TASK [restart the service] *****************************************************
+skipping: [h1]
+skipping: [h2]
+
+$REDACTED$ RECAP *********************************************************************
+h1                         : ok=1    changed=0    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0   
+h2                         : ok=1    changed=0    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0   
+

@@ -1,0 +1,12 @@
+
+PLAY [all] *********************************************************************
+
+TASK [render the config] *******************************************************
+skipping: [h1]
+
+TASK [restart the service] *****************************************************
+skipping: [h1]
+
+PLAY RECAP *********************************************************************
+h1                         : ok=0    changed=0    unreachable=0    failed=0    skipped=$REDACTED$    rescued=0    ignored=0   
+

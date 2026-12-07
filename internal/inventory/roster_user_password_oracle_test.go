@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/rosteroracletest"
 )
 
@@ -357,10 +358,14 @@ func (w oracleWorld) env(t *testing.T) []string {
 
 // goSide is what Go makes of the roster with the variables of the run: the listing the way
 // golangRunVars asks for it (the -e of the vault file and the playbook directory as the base
-// directory, from the working directory pilot happens to run in), then RosterUserPasswords.
+// directory, from the working directory pilot happens to run in), then RosterUserPasswords. The
+// listing is asked for as pilot asks for it, through ansible.InventoryArgs (--output): the terminal
+// listing of ansible-core 2.22 and later holds the placeholder in place of every vault-decrypted
+// value, and in a number's place it is not even JSON (issue #455); the document Ansible writes
+// itself is real, which is the one the Go engine reads.
 func (w oracleWorld) goSide(t *testing.T, vaultPath, roster string) map[string]RosterUserPassword {
 	t.Helper()
-	cmd := exec.Command("ansible-inventory", "-i", filepath.Join(w.ws, "inventory.yml"), "--list", "-e", "@"+vaultPath, "--playbook-dir", w.dir)
+	cmd := exec.Command("ansible-inventory", ansible.InventoryArgs("-i", filepath.Join(w.ws, "inventory.yml"), "--list", "-e", "@"+vaultPath, "--playbook-dir", w.dir)...)
 	cmd.Dir = w.cwd
 	cmd.Env = w.env(t)
 	var stdout, stderr strings.Builder

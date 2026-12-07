@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/evidence"
 )
 
@@ -299,6 +301,12 @@ func TestRecordedIdempotencySemanticsAndRollbackAttribution(t *testing.T) {
 		{"missing recap", "playbook returned rc=0\n", "no PLAY RECAP"},
 		{"empty recap", "PLAY RECAP ****************\n", "no PLAY RECAP"},
 		{"zero changes", strings.Replace(fakeApplyOutput, "changed=2", "changed=0", 1), ""},
+		// Issue #455: real ansible-core 2.22.1 recaps of a run that changed two tasks. The changed
+		// count of one host is the placeholder and the other host's line reads changed=0, so the
+		// lines that parse add up to 0: it must be an error naming the masking, not a pass.
+		{"masked changed count", realMaskedRecap(t, "a222-changed-masked.txt"), ansible.MaskPlaceholder},
+		{"masked host name", realMaskedRecap(t, "a222-host-masked.txt"), ansible.MaskPlaceholder},
+		{"masked ok and changed counts", realMaskedRecap(t, "a222-counts-masked.txt"), ansible.MaskPlaceholder},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := copyFixtureTree(t)
@@ -569,5 +577,49 @@ func TestEvidenceCapturesControllerDiagnosticsForRedaction(t *testing.T) {
 	}
 	if !found || strings.Contains(string(raw), "ControllerDiagnosticSentinel") {
 		t.Fatalf("controller diagnostic not captured/sanitized: %+v", rec.Redaction)
+	}
+}
+
+// realMaskedRecap reads a real ansible-core recap capture from internal/ansible/testdata/masked-recap.
+func realMaskedRecap(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "ansible", "testdata", "masked-recap", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// Issue #455: the evidence record's per-host recap table is read from the step's stdout. A recap
+// that ansible-core 2.22 masked (a host named h<placeholder>, a count that is the placeholder) is not
+// recorded as a table, and the step fails naming why; the same step with a real recap records it.
+func TestEvidenceStepRefusesAMaskedRecap(t *testing.T) {
+	// Read the captures before the test changes its working directory.
+	captures := map[string]string{
+		"a222-host-masked.txt": realMaskedRecap(t, "a222-host-masked.txt"),
+		"a219-unchanged.txt":   realMaskedRecap(t, "a219-unchanged.txt"),
+	}
+	root := copyFixtureTree(t)
+	t.Chdir(root)
+	withEvidenceFlags(t, filepath.Join(root, "docs/evidence/demo/masked-recap.md"))
+	sess, err := newEvidenceSession([]string{"playbooks/site.yml"}, nil, nil, vtTestEvidenceSteps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emit := func(name string) func(io.Writer) error {
+		return func(w io.Writer) error { _, e := io.WriteString(w, captures[name]); return e }
+	}
+	err = sess.step("L4 apply", io.Discard, emit("a222-host-masked.txt"))
+	if !errors.Is(err, ansible.ErrMaskedRecap) {
+		t.Fatalf("a masked recap was recorded without an error: %v", err)
+	}
+	if got := sess.rec.Steps[0]; got.Status != "fail" || got.Recap != nil || !strings.Contains(got.Note, ansible.MaskPlaceholder) {
+		t.Fatalf("the step of a masked recap = %+v, want a failed step with no recap table that says why", got)
+	}
+	if err := sess.step("L6 idempotency", io.Discard, emit("a219-unchanged.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if got := sess.rec.Steps[1]; got.Status != "pass" || len(got.Recap) != 2 {
+		t.Fatalf("the step of a real recap = %+v, want a passed step with the two hosts", got)
 	}
 }

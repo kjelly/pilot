@@ -200,9 +200,9 @@ func runGatewayTasksWithFiles(t *testing.T, dir string, tasks []any, vars, extra
 					Changed bool `json:"changed"`
 					Msg     any  `json:"msg"`
 					Results []struct {
-						Skipped bool `json:"skipped"`
-						Msg     any  `json:"msg"`
-						Item    any  `json:"item"`
+						callbackLoopItem
+						Msg  any `json:"msg"`
+						Item any `json:"item"`
 					} `json:"results"`
 				} `json:"hosts"`
 			} `json:"tasks"`
@@ -224,10 +224,10 @@ func runGatewayTasksWithFiles(t *testing.T, dir string, tasks []any, vars, extra
 					res.messages = append(res.messages, task.Task.Name+": "+string(msg))
 				}
 				for _, r := range h.Results {
-					if item, ok := r.Item.(string); ok && !r.Skipped {
+					if item, ok := r.Item.(string); ok && !r.skipped() {
 						res.items[task.Task.Name] = append(res.items[task.Task.Name], item)
 					}
-					if !r.Skipped && r.Msg != nil {
+					if !r.skipped() && r.Msg != nil {
 						itemMsg, _ := json.Marshal(r.Msg)
 						res.messages = append(res.messages, task.Task.Name+": "+string(itemMsg))
 					}
