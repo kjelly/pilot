@@ -114,7 +114,9 @@ marker 與計畫不同、計畫主機被判成相容、marker 缺 outcome，都�
 之間只剩幾秒（helper 重新偵測、解除 hold、刪 `client.keys`、卸載），這段沒有跨主機的鎖——`wazuh-transaction.py` 的 writer
 只管單一主機，沒有擋住 manager 在這幾秒內被升版（本變更刻意不修改它；manager 端的跨主機鎖是後續）。另外有一個已知的順序：
 manager 的取消登記發生在兩次重讀**之間**，所以若 manager 恰好在停 agent 與取消登記的這段時間被升版，第二次重讀會讓 `remove`
-被拒絕，但此時 agent 已被停止、已取消登記（套件仍在，主機仍是 skewed）；重跑同一個指令會重新 plan 並接續，行為與「中斷之後」相同。
+被拒絕，但此時 agent 已被停止、已取消登記（套件仍在）。重跑同一個指令會重新偵測：如果 manager 升版之後這台 agent 已經相容
+（例如 manager 從 4.14.1 升到 4.14.11），重跑只會回報沒有事情要做，**不會接續**，這台 agent 維持停止且已取消登記，要執行
+`pilot deploy` 重新納管；如果它仍然比 manager 新，重跑會重新 plan 並接續，行為與「中斷之後」相同。
 本節描述的是程式與 playbook 的行為與本機測試涵蓋的範圍；對 vm-target 的實跑只以 evidence 連結（第 0 節）所列的紀錄為準，
 這裡不重述結果。
 
