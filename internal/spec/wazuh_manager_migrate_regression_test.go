@@ -198,6 +198,12 @@ func TestWazuhManagerMigrateConstantsAgree(t *testing.T) {
 			t.Errorf("a spec row reads marker key %q that the helper never writes", m[1])
 		}
 	}
+	// The native version is read with the coordinator's own pattern (the coordinator refuses that read while a
+	// writer is active, and this run holds the writer until the end).
+	const versionPattern = `^WAZUH_VERSION="v?(4\.14\.[0-9]+)"$`
+	if !strings.Contains(tx, "r'"+versionPattern+"'") || !strings.Contains(helper, "r'"+versionPattern+"'") {
+		t.Error("the native version pattern differs between the coordinator's manager-version and the helper's target-version")
+	}
 	// The SIEM alias carried to the target is the alias the apply playbook pins.
 	if !strings.Contains(apply, "siem-log-server") || !strings.Contains(playbook, "siem-log-server") {
 		t.Error("the siem-log-server alias differs between the apply playbook and the migration")
@@ -268,7 +274,7 @@ func TestWazuhManagerMigrateStepOrder(t *testing.T) {
 	block := asTasks(migrateBlock(t)["block"])
 	got := migrateActions(t, block)
 	want := []string{"key-generate", "key-install", "send-probe", "pull-images", "stop-source", "source-facts", "backup",
-		"send", "stage-verify", "restore", "start-target", "observe-target", "write-result", "cleanup-staging", "finish-source"}
+		"send", "stage-verify", "restore", "start-target", "target-version", "observe-target", "write-result", "cleanup-staging", "finish-source", "clear-journal"}
 	// write-result runs once per host, so collapse repeats before comparing.
 	var collapsed []string
 	for _, a := range got {
@@ -279,9 +285,13 @@ func TestWazuhManagerMigrateStepOrder(t *testing.T) {
 	if !slices.Equal(collapsed, want) {
 		t.Fatalf("block order\n got %v\nwant %v", collapsed, want)
 	}
-	last := block[len(block)-1]
-	if last["name"] != "Record that the cutover happened" {
-		t.Errorf("the block must end by recording the cutover, ends with %q", last["name"])
+	// The cutover is recorded immediately after the source is retired, and only the cosmetic journal clearing
+	// (which cannot fail the run) may follow it: anything that could fail after the cutover would run the rescue
+	// for a migration that already happened.
+	if n := len(block); block[n-2]["name"] != "Record that the cutover happened" || block[n-1]["failed_when"] != false ||
+		!strings.Contains(taskText(t, block[n-1]), "clear-journal") {
+		t.Errorf("after finish-source the block may only record the cutover and clear the journal without failing; ends with %q, %q",
+			block[n-2]["name"], block[n-1]["name"])
 	}
 	// No action that starts a manager on the source exists outside the rescue, and nothing after finish-source
 	// but the cutover record can fail the run into a rescue that would think the source is still untouched.

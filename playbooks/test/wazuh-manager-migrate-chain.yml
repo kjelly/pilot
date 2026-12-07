@@ -1,0 +1,49 @@
+---
+# Integrated fresh topology test for `pilot hotfix wazuh-manager-migrate`: build the source stack and one agent
+# with pilot's own playbooks, seed data only a real move can carry, run the migration playbook, then prove the
+# seed arrived on the target.
+#
+# A migration is not repeatable by design (the source is retired and refuses another apply). The chain's
+# idempotency pass (L6) therefore runs the chain a second time against the migrated topology: every step that
+# would touch the retired source or re-pin the moved agent is skipped by `chain_migrated`, so that pass
+# asserts changed=0 for the part of the chain that can be rerun. The migration's own refusal to run twice is
+# covered by the spec's negative cases, not by this pass.
+#
+# Run with: -- -e stage=sandbox -e pilot_migrate_source=<A> -e pilot_migrate_target=<B>
+- name: Has this chain already migrated the source?
+  hosts: "{{ pilot_migrate_source }}"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Read the migrated-away marker
+      ansible.builtin.stat:
+        path: /var/backups/pilot/wazuh/migrated-away.json
+      register: chain_marker
+      check_mode: false
+    - name: Remember it
+      ansible.builtin.set_fact:
+        chain_migrated: "{{ chain_marker.stat.exists }}"
+
+- name: Install Docker on the source and the target
+  ansible.builtin.import_playbook: ../apply/docker-apply.yml
+  when: not (hostvars[pilot_migrate_source].chain_migrated | bool)
+
+- name: Deploy the Wazuh manager on the source
+  ansible.builtin.import_playbook: ../apply/wazuh-manager-apply.yml
+  when: not (hostvars[pilot_migrate_source].chain_migrated | bool)
+
+- name: Enroll the agent
+  ansible.builtin.import_playbook: ../apply/wazuh-fim-apply.yml
+  when: not (hostvars[pilot_migrate_source].chain_migrated | bool)
+
+- name: Seed data that only a real move can carry
+  ansible.builtin.import_playbook: fixtures/wazuh-manager-migrate-seed.yml
+  when: not (hostvars[pilot_migrate_source].chain_migrated | bool)
+
+- name: Migrate the manager from the source to the target
+  ansible.builtin.import_playbook: ../apply/wazuh-manager-migrate-hotfix.yml
+  when: not ansible_check_mode and not (hostvars[pilot_migrate_source].chain_migrated | bool)
+
+- name: Prove the seed arrived on the target and the source is down
+  ansible.builtin.import_playbook: fixtures/wazuh-manager-migrate-after.yml
+  when: not ansible_check_mode

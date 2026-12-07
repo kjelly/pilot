@@ -308,6 +308,20 @@ class Host:
                            'version': found.group(1).strip() if found else '(null)'})
         return agents
 
+    def native_version(self):
+        """The manager's native release, read the way the coordinator's `manager-version` reads it.
+
+        The coordinator refuses that read while any writer is active, and this run holds the writer claim on
+        the target until the very end, so the same one-line read is done here (the same pattern, locked equal
+        to the coordinator's by a regression test).
+        """
+        text = self.r.run(['docker', 'exec', CONTAINERS['manager'], '/var/ossec/bin/wazuh-control', 'info'],
+                          timeout=60).stdout
+        values = re.findall(r'^WAZUH_VERSION="v?(4\.14\.[0-9]+)"$', text, re.M)
+        if len(values) != 1:
+            raise Refused('unknown manager version')
+        return {'version': values[0]}
+
     def agent_rows(self):
         """The server row included: the same count `agent_control -l | grep -c '^   ID:'` gives the spec."""
         out = self.r.run(['docker', 'exec', CONTAINERS['manager'], '/var/ossec/bin/agent_control', '-l'],
@@ -549,7 +563,13 @@ class Host:
                 self.r.run(['docker', 'start', CONTAINERS[service]], timeout=300)
             if service == 'indexer':
                 self.wait_indexer()
-        self.journal(owner, 'source', 'resumed')
+        # The stack is back and nothing was retired: this run's cold backup is a derived copy and the journal says
+        # nothing that a rerun needs (a stale journal would make the next inspection refuse).
+        out = ROOT / (OUT_PREFIX + owner)
+        if out.is_dir() and not out.is_symlink():
+            shutil.rmtree(out)
+        if JOURNAL.exists() and self.read_journal().get('owner') == owner:
+            JOURNAL.unlink()
         return {'changed': True}
 
     def wait_indexer(self, seconds=600):
@@ -795,6 +815,7 @@ class Host:
             shutil.rmtree(COMPOSE_ROOT)
         if STAGING.exists():
             shutil.rmtree(STAGING)
+        JOURNAL.unlink()
         return {'changed': True}
 
     def cleanup_staging(self, owner):
@@ -808,6 +829,15 @@ class Host:
             return json.loads(JOURNAL.read_text())
         except (OSError, ValueError):
             return {}
+
+    def clear_journal(self, owner):
+        """Remove this run's own journal once the migration is over (a journal of another run is left alone)."""
+        self.check_owner(owner)
+        mark = self.read_journal()
+        if mark and mark.get('owner') == owner:
+            JOURNAL.unlink()
+            return {'changed': True}
+        return {'changed': False}
 
     def journal(self, owner, role, phase):
         self.check_owner(owner)
@@ -826,8 +856,8 @@ def main(argv):
     parser.add_argument('action', choices=[
         'inspect-source', 'inspect-target', 'key-generate', 'key-install', 'key-remove', 'pull-images',
         'stop-source', 'resume-source', 'backup', 'send', 'stage-verify', 'restore', 'start-target',
-        'observe-target', 'source-facts', 'write-result', 'finish-source', 'cleanup-target', 'cleanup-staging',
-        'journal'])
+        'observe-target', 'target-version', 'source-facts', 'write-result', 'finish-source', 'cleanup-target', 'cleanup-staging',
+        'clear-journal', 'journal'])
     parser.add_argument('--owner', default='')
     parser.add_argument('--dest', default='')
     parser.add_argument('--source-bytes', type=int, default=0)
@@ -887,6 +917,8 @@ def main(argv):
             result = host.start_target(args.owner, args.working_dir, [c for c in args.config_files.split(',') if c])
         elif action == 'observe-target':
             result = host.observe_target(args.wait_agents, [i for i in args.agent_ids.split(',') if i])
+        elif action == 'target-version':
+            result = host.native_version()
         elif action == 'source-facts':
             result = host.source_facts(args.etc_volume)
         elif action == 'write-result':
@@ -897,6 +929,8 @@ def main(argv):
             result = host.cleanup_target(args.owner)
         elif action == 'cleanup-staging':
             result = host.cleanup_staging(args.owner)
+        elif action == 'clear-journal':
+            result = host.clear_journal(args.owner)
         else:
             result = host.journal(args.owner, args.role, args.phase)
     except Refused as exc:

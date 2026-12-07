@@ -1,0 +1,67 @@
+# Test fixture for docs/verification/wazuh-manager-migrate-hotfix.md: after the migration, prove from the
+# outside what the spec rows cannot know about (the nonce the seed fixture put on the source):
+#   * the target's Indexer holds the probe document, with the same nonce
+#   * the target's manager has the probe file with the same content
+#   * the source runs none of the three containers
+# Read-only; skipped in check mode and when the migration did not run in this chain.
+---
+- name: The target holds what the seed put on the source
+  hosts: "{{ pilot_migrate_target }}"
+  become: true
+  gather_facts: false
+  vars:
+    migrate_seed_nonce: "pilot-migrate-{{ pilot_migrate_source }}-nonce"
+    migrate_certs: /usr/share/wazuh-indexer/config/certs
+  tasks:
+    - name: Read the probe document from the target's Indexer
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - single-node-wazuh.indexer-1
+          - curl
+          - -sk
+          - --cacert
+          - "{{ migrate_certs }}/root-ca.pem"
+          - --cert
+          - "{{ migrate_certs }}/admin.pem"
+          - --key
+          - "{{ migrate_certs }}/admin-key.pem"
+          - "https://wazuh.indexer:9200/wazuh-alerts-4.x-pilot-migrate/_doc/pilot-migrate-probe"
+      register: after_doc
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Read the probe file from the target's manager
+      ansible.builtin.command:
+        argv: [docker, exec, single-node-wazuh.manager-1, cat, /var/ossec/etc/pilot-migrate-probe.txt]
+      register: after_file
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: The nonce arrived in both places
+      ansible.builtin.assert:
+        that:
+          - (after_doc.stdout | from_json)._source.pilot_migrate_probe == migrate_seed_nonce
+          - after_file.stdout == migrate_seed_nonce
+        fail_msg: "the target does not hold the data the seed put on the source"
+      when: not ansible_check_mode
+
+- name: The source runs none of the three containers
+  hosts: "{{ pilot_migrate_source }}"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: List running Wazuh containers on the source
+      ansible.builtin.command:
+        argv: [docker, ps, --filter, name=single-node-wazuh, --format, "{{ '{{.Names}}' }}"]
+      register: after_running
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: None of them runs
+      ansible.builtin.assert:
+        that:
+          - after_running.stdout | trim == ''
+        fail_msg: "the source still runs {{ after_running.stdout }}"
+      when: not ansible_check_mode

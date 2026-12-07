@@ -487,6 +487,56 @@ class TargetCleanupControls(unittest.TestCase):
             self.assertIn(['docker', 'volume', 'rm', '-f', 'single-node_wazuh_etc'], runner.calls)
 
 
+class VersionAndRescueCleanupControls(unittest.TestCase):
+    def test_native_version_reads_exactly_one_release_and_refuses_anything_else(self):
+        def info(text):
+            return mig.Host(FakeRunner(lambda argv: Result(stdout=text)))
+        self.assertEqual(info('WAZUH_VERSION="v4.14.1"\nWAZUH_REVISION="1"\n').native_version(), {'version': '4.14.1'})
+        for bad in ('', 'WAZUH_VERSION="v5.0.0"\n', 'WAZUH_VERSION="v4.14.1"\nWAZUH_VERSION="v4.14.2"\n', ' WAZUH_VERSION="v4.14.1"\n'):
+            with self.subTest(bad), self.assertRaises(mig.Refused):
+                info(bad).native_version()
+
+    def test_a_resumed_source_keeps_no_trace_of_this_run_and_none_of_anothers_is_touched(self):
+        with Sandbox():
+            (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': OWNER, 'component': 'central', 'mode': 'apply'}))
+            mine, theirs = mig.ROOT / (mig.OUT_PREFIX + OWNER), mig.ROOT / (mig.OUT_PREFIX + OTHER)
+            for d in (mine, theirs):
+                d.mkdir()
+                (d / 'vol.tar').write_text('x')
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'stopped'}))
+            host = mig.Host(FakeRunner(inventory_script(running=(False, False, False))))
+            with unittest.mock.patch.object(mig.Host, 'wait_indexer', lambda self, seconds=0: None):
+                host.resume_source(OWNER)
+            self.assertFalse(mine.exists())
+            self.assertTrue(theirs.exists())
+            self.assertFalse(mig.JOURNAL.exists())
+            # another run's journal is not this run's to delete
+            mig.JOURNAL.write_text(json.dumps({'owner': OTHER, 'role': 'source', 'phase': 'stopped'}))
+            with unittest.mock.patch.object(mig.Host, 'wait_indexer', lambda self, seconds=0: None):
+                host.resume_source(OWNER)
+            self.assertTrue(mig.JOURNAL.exists())
+
+    def test_a_cleaned_target_has_no_journal_left_to_block_the_next_inspection(self):
+        with Sandbox():
+            (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': OWNER, 'component': 'central', 'mode': 'apply'}))
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'restoring'}))
+            mig.Host(FakeRunner(target_script())).cleanup_target(OWNER)
+            self.assertFalse(mig.JOURNAL.exists())
+
+
+class JournalClearControls(unittest.TestCase):
+    def test_only_this_runs_journal_is_cleared(self):
+        with Sandbox():
+            host = mig.Host(FakeRunner())
+            mig.JOURNAL.write_text(json.dumps({'owner': OTHER, 'role': 'target', 'phase': 'started'}))
+            self.assertEqual(host.clear_journal(OWNER), {'changed': False})
+            self.assertTrue(mig.JOURNAL.exists())
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'started'}))
+            self.assertEqual(host.clear_journal(OWNER), {'changed': True})
+            self.assertFalse(mig.JOURNAL.exists())
+            self.assertEqual(host.clear_journal(OWNER), {'changed': False})
+
+
 class RefusalTextControls(unittest.TestCase):
     def test_a_failed_tool_never_puts_its_output_into_the_refusal(self):
         secret = 'hunter2-should-never-appear'

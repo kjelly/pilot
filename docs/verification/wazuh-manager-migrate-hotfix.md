@@ -1,6 +1,6 @@
 # Verification Spec — wazuh-manager-migrate-hotfix（`pilot hotfix wazuh-manager-migrate`）
 
-> 版本：v0.1 草稿（尚未實跑；實跑日期、tested revision 與 verdict 只記在 evidence，操作流程與踩過的雷見 runbook，runbook 於實跑後才建立）
+> 版本：v0.2（matcher 已以 `pilot verify` 對真實 VM 逐列驗過 pass 與 trigger 兩種狀態；實跑日期、tested revision 與 verdict 只記在 evidence，操作流程與踩過的雷見 runbook）
 > 對齊規範：`docs/verification/wazuh-manager.md`（單節點 Docker 部署的驗收契約，C1、C2、C3、C12 是本 spec 的事後驗收子集）、
 > `docs/verification/wazuh-fim-agent-skew-hotfix.md`（hotfix 的流程、stage gate 與 fail-closed 寫法的範本）。
 > 維護者：sre
@@ -53,7 +53,7 @@
      ⑤ 以暫時金鑰從 A 傳到 B（金鑰只存在於本次 run：B 的 `authorized_keys` 條目帶 `restrict,from=<A 位址>` 與標記字串，A 的私鑰在 `always` 區段刪除）；B 上重算 sha256，不符就拒絕並走失敗處理；
      ⑥ 在 B 還原（volume 名稱、owner、權限、xattr 與 A 相同）、重建 compose project，啟動三個容器；
      ⑦ 驗證 B：三個容器 running、原生版本等於 V、`central-verify`（與 `wazuh-manager.md` C12 同一個檢查）、`client.keys` 的 sha256 與 A 相同、agent 登記數與 A 相同、indexer 的文件數不小於 ③ 記錄的數字、還原後的檔案清單與 A 的清單逐筆相同；
-     ⑧ 驗證全部通過之後才進入 Agent 切換：以新的 `wazuh_manager_host` 重跑 `wazuh-fim`（只對目前連到 A 的 agent）；等 agent 在 B 變成 Active；
+     ⑧ 驗證全部通過、A 收尾之後才進入 Agent 切換（Play C）：只對 `wazuh-fim` group 裡 `/etc/hosts` 的 manager 別名目前指向 A 位址的 agent，把別名改指 B 並重啟 `wazuh-agent`；等切換前在 A 上為 Active 的 agent 在 B 變成 Active；
      ⑨ 收尾：在 A 留下 `migrated-away.json`（記錄 B、時間與 V）、A 的容器維持停止，刪除 B 上的 staging 冷備份（A 上的保留）、移除兩邊的暫時金鑰、釋放兩台的 writer。
    - **失敗處理（不是 rollback 的承諾，是順序的承諾）**：⑥ 之前的任何失敗，A 的資料從未被修改：自動重新啟動 A 的三個容器並驗證回到停機前的狀態，B 上本次建立的東西全部清除。⑥ 開始之後、⑧ 之前失敗：同樣讓 A 回來，B 清除；此時 agent 尚未切換。⑧ 之後失敗：B 已是資料持有者且驗證通過，**不**自動把 A 啟動（會造成兩個 manager 同時持有同一份 `client.keys`），只回報哪些 agent 已切換、哪些還沒，並要求依 runbook 重跑 agent 切換。controller 被殺或逾時：writer marker 與暫時金鑰會留著，`inspect` 看到會拒絕，要依 runbook 手動收尾。
 5. **結果**：印 `A 已停止並保留資料／B 已驗證／N 個 agent 已切換／M 個未連線（切換前就不是 Active）`，並明確印出「請把 `wazuh-manager` group 從 A 換成 B」。結果取自套用當下重新讀到的 marker，不是偵測階段的快照；A、B 任何一個沒被回報完成就是失敗。
@@ -61,7 +61,7 @@
 ### Fail-closed 清單（全部在任何變更之前拒絕，並指名原因）
 
 - `wazuh-manager` group 不是恰好一台，或那一台不是 `--from`；`--to` 不存在、等於 `--from`、不在 `docker` group、或已在 `wazuh-manager` group；
-- A：原生版本讀不到或不是 `4.14.x`；有 writer 或未完成 journal；三個容器不齊；有主機 rsyslog reader；登記表有版本 `(null)` 的 agent（與升級 hotfix 相同的理由：#476 的缺列狀態，搬過去只是把問題搬過去）；
+- A：已有 `migrated-away.json`（已經搬走過）；原生版本讀不到或不是 `4.14.x`；有 writer 或未完成 journal；三個容器不齊；有主機 rsyslog reader；登記表有版本 `(null)` 的 agent（與升級 hotfix 相同的理由：#476 的缺列狀態，搬過去只是把問題搬過去）；
 - B：有任何 Wazuh 中央元件痕跡；OS family 或架構與 A 不同；取得的 image 身分與 A 不同；容量不足；
 - 兩台之一的環境 group 與 `--stage` 不一致，或缺少 staging／prod 確認、prod attestation；
 - A 無法 ssh 到 B（在變更前以不改任何東西的連線探測確認，探測用的也是暫時金鑰，同樣會被清除）。
@@ -83,7 +83,7 @@
 | 套用範圍 | A：三個容器的停止、`/var/backups/pilot/wazuh` 的暫存冷備份與 `migrated-away.json`；B：docker volume、`/opt/pilot/wazuh-docker`、compose project、`/var/backups/pilot/wazuh` 的 staging；agent：`wazuh-fim` 的 manager 位址別名 |
 | 風險等級 | High（服務中斷；兩台同時持有同一份 `client.keys` 的 split-brain 風險；9 GB 等級資料搬移） |
 
-> **驗收對象**：C1–C7、C12、C13 驗 **B**（`-l <B>`）；C8–C10 驗 **A**（`-l <A>`）；C11 兩台都要跑。
+> **驗收對象**：C1–C7、C12、C13 驗 **B**；C8–C10 驗 **A**；C11 兩台都要跑。`pilot verify` 對一個 group 一律跑全部 row，所以每一列自己讀結果 marker 的 `role`：不屬於這台主機的列回 0（不適用），沒有 marker 的主機（根本沒搬過）回 1，因此不論 `-l` 指向 A、B 或兩台，結果都不會因為「列放錯主機」而假失敗或假通過。
 > 事實來源是 AGENTS.md §0.1：A、B 的名稱來自你實際執行的 inventory，不是 spec 猜的；結果 marker 才是「這次實際搬了誰」的依據。
 
 ## 1.5 依賴變數契約
@@ -100,25 +100,25 @@
 
 ## 2. Checklist
 
-> 草稿聲明：以下 Command 的 matcher 語意**尚未**以 `pilot verify --probe` 對真實 verify pipeline 驗過（AGENTS.md §3.0 第 2 點），要在實跑階段逐列 probe 後才算定稿；寫法一律用「正邏輯 + `echo 0/1`」，缺工具時回 1。
+> matcher 已對真實 VM 上的 `pilot verify` 驗過：每一列都分別看過 pass 與會被故意製造的 FAIL 狀態（見 evidence 與 runbook §5）。寫法一律用「正邏輯 + `echo 0/1`」，缺工具時回 1；Command 裡不能有 `{{ }}`（Ansible ad-hoc 會把它當 Jinja 展開）。
 
 | ID  | Category | Check | Expected | Command |
 |-----|----------|-------|----------|---------|
-| C1 | container | B 上 `single-node-wazuh.manager-1`、`.indexer-1`、`.dashboard-1` 三個容器都是 running | 0 | sh -c 'n=0; for c in manager indexer dashboard; do test "$(docker inspect -f "{{.State.Running}}" single-node-wazuh.$c-1 2>/dev/null)" = true && n=$((n+1)); done; test "$n" = 3 && echo 0 || echo 1' |
-| C2 | version | B 的 manager 原生版本等於結果 marker 記錄的來源版本 V | 0 | sh -c 'test -x /usr/local/sbin/pilot-wazuh-transaction || { echo 1; exit 0; }; want=$(sed -n "s/.*\"version\": *\"\([^\"]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(/usr/local/sbin/pilot-wazuh-transaction manager-version 2>/dev/null); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
-| C3 | functional | `central-verify` 通過（與 `wazuh-manager.md` C12 同一個檢查：已註冊 agent 不高於 manager、沒有未完成交易、daemon 與 indexer API 健康） | 0 | sh -c 'test -x /usr/local/sbin/pilot-wazuh-transaction && /usr/local/sbin/pilot-wazuh-transaction central-verify >/dev/null 2>&1 && echo 0 || echo 1' |
-| C4 | integrity | B 的 `client.keys` sha256 等於 marker 記錄的 A 的值（agent 沿用原 enrollment 的前提） | 0 | sh -c 'want=$(sed -n "s/.*\"client_keys_sha256\": *\"\([0-9a-f]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker exec single-node-wazuh.manager-1 sha256sum /var/ossec/etc/client.keys 2>/dev/null | cut -d" " -f1); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
-| C5 | integrity | B 上 manager 的 agent 登記筆數等於 marker 記錄的 A 的筆數（`agent_control -l` 的實際輸出，不是 `client.keys` 行數） | 0 | sh -c 'want=$(sed -n "s/.*\"agent_count\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -l 2>/dev/null | grep -c "^   ID:"); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
-| C6 | integrity | B 的 indexer 的 `wazuh-alerts-*` 文件總數不小於 marker 記錄的 A 在停機時的數字（索引資料搬完整；只許更多不許更少，因為 B 啟動後可能已有新事件） | 0 | sh -c 'want=$(sed -n "s/.*\"alerts_docs\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker exec single-node-wazuh.indexer-1 curl -sk --cacert /usr/share/wazuh-indexer/config/certs/root-ca.pem --cert /usr/share/wazuh-indexer/config/certs/admin.pem --key /usr/share/wazuh-indexer/config/certs/admin-key.pem https://wazuh.indexer:9200/wazuh-alerts-*/_count 2>/dev/null | sed -n "s/.*\"count\": *\([0-9]*\).*/\1/p"); test -n "$want" && test -n "$got" && test "$got" -ge "$want" && echo 0 || echo 1' |
-| C7 | integrity | B 上還原後的檔案清單（path、size、mode、sha256）與 A 的冷備份清單逐筆相同，marker 記錄 `manifest_mismatches` 為 0 | 0 | sh -c 'n=$(sed -n "s/.*\"manifest_mismatches\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$n" = 0 && echo 0 || echo 1' |
-| C8 | source | A 上三個容器都**不是** running，且重啟政策都是 `no`（官方 compose 是 `restart: always`，不改的話 A 重開機或 docker 重啟就會把 manager 帶回來，與 B 同時持有同一份 `client.keys`） | 0 | sh -c 'command -v docker >/dev/null 2>&1 || { echo 1; exit 0; }; bad=0; for c in manager indexer dashboard; do r=$(docker inspect -f "{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}" single-node-wazuh.$c-1 2>/dev/null); test -z "$r" && continue; test "$r" = "false no" || bad=$((bad+1)); done; test "$bad" = 0 && echo 0 || echo 1' |
-| C9 | retention | A 上 persistent volume 全部仍在，數量等於 marker 記錄的搬移前數量（A 的資料保留作為回復點） | 0 | sh -c 'want=$(sed -n "s/.*\"volumes\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker volume ls -q --filter label=com.docker.compose.project=single-node | wc -l); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
-| C10 | guard | A 上 `migrated-away.json` 存在（`wazuh-manager-apply.yml` 以它拒絕重新套用，避免 split-brain；見「已確認的設計決定」#1） | 0 | sh -c 'test -s /var/backups/pilot/wazuh/migrated-away.json && echo 0 || echo 1' |
+| C1 | container | B 上 `single-node-wazuh.manager-1`、`.indexer-1`、`.dashboard-1` 三個容器都是 running | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; command -v docker >/dev/null 2>&1 || { echo 1; exit 0; }; n=0; for c in manager indexer dashboard; do test -n "$(docker ps -q --filter "name=^single-node-wazuh.$c-1$" --filter status=running 2>/dev/null)" && n=$((n+1)); done; test "$n" = 3 && echo 0 || echo 1' |
+| C2 | version | B 的 manager 原生版本等於結果 marker 記錄的來源版本 V | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; test -x /usr/local/sbin/pilot-wazuh-transaction || { echo 1; exit 0; }; want=$(sed -n "s/.*\"version\": *\"\([^\"]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(/usr/local/sbin/pilot-wazuh-transaction manager-version 2>/dev/null | sed -n "s/.*\"version\": *\"\([^\"]*\)\".*/\1/p"); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
+| C3 | functional | `central-verify` 通過（與 `wazuh-manager.md` C12 同一個檢查：已註冊 agent 不高於 manager、沒有未完成交易、daemon 與 indexer API 健康） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; test -x /usr/local/sbin/pilot-wazuh-transaction && /usr/local/sbin/pilot-wazuh-transaction central-verify >/dev/null 2>&1 && echo 0 || echo 1' |
+| C4 | integrity | B 的 `client.keys` sha256 等於 marker 記錄的 A 的值（agent 沿用原 enrollment 的前提） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; want=$(sed -n "s/.*\"client_keys_sha256\": *\"\([0-9a-f]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker exec single-node-wazuh.manager-1 sha256sum /var/ossec/etc/client.keys 2>/dev/null | cut -d" " -f1); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
+| C5 | integrity | B 上 manager 的 agent 登記筆數等於 marker 記錄的 A 的筆數（`agent_control -l` 的實際輸出，不是 `client.keys` 行數） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; want=$(sed -n "s/.*\"agent_count\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -l 2>/dev/null | grep -c "^   ID:"); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
+| C6 | integrity | B 的 indexer 的 `wazuh-alerts-*` 文件總數不小於 marker 記錄的 A 在停機時的數字（索引資料搬完整；只許更多不許更少，因為 B 啟動後可能已有新事件） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; want=$(sed -n "s/.*\"alerts_docs\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker exec single-node-wazuh.indexer-1 curl -sk --cacert /usr/share/wazuh-indexer/config/certs/root-ca.pem --cert /usr/share/wazuh-indexer/config/certs/admin.pem --key /usr/share/wazuh-indexer/config/certs/admin-key.pem https://wazuh.indexer:9200/wazuh-alerts-*/_count 2>/dev/null | sed -n "s/.*\"count\": *\([0-9]*\).*/\1/p"); test -n "$want" && test -n "$got" && test "$got" -ge "$want" && echo 0 || echo 1' |
+| C7 | integrity | B 上還原後的檔案清單（path、size、mode、sha256）與 A 的冷備份清單逐筆相同，marker 記錄 `manifest_mismatches` 為 0 | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; n=$(sed -n "s/.*\"manifest_mismatches\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$n" = 0 && echo 0 || echo 1' |
+| C8 | source | A 上三個容器都**不是** running，且重啟政策都是 `no`（官方 compose 是 `restart: always`，不改的話 A 重開機或 docker 重啟就會把 manager 帶回來，與 B 同時持有同一份 `client.keys`） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = target && { echo 0; exit 0; }; test "$r" = source || { echo 1; exit 0; }; command -v docker >/dev/null 2>&1 || { echo 1; exit 0; }; bad=0; for c in manager indexer dashboard; do name=single-node-wazuh.$c-1; docker inspect "$name" >/dev/null 2>&1 || continue; test -z "$(docker ps -q --filter "name=^$name$" --filter status=running 2>/dev/null)" || bad=$((bad+1)); docker inspect "$name" 2>/dev/null | grep -A1 "\"RestartPolicy\"" | grep -q "\"Name\": \"no\"" || bad=$((bad+1)); done; test "$bad" = 0 && echo 0 || echo 1' |
+| C9 | retention | A 上 persistent volume 全部仍在，數量等於 marker 記錄的搬移前數量（A 的資料保留作為回復點） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = target && { echo 0; exit 0; }; test "$r" = source || { echo 1; exit 0; }; want=$(sed -n "s/.*\"volumes\": *\([0-9]*\).*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); got=$(docker volume ls -q --filter label=com.docker.compose.project=single-node | wc -l); test -n "$want" && test "$want" = "$got" && echo 0 || echo 1' |
+| C10 | guard | A 上 `migrated-away.json` 存在（`wazuh-manager-apply.yml` 以它拒絕重新套用，避免 split-brain；見「已確認的設計決定」#1） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = target && { echo 0; exit 0; }; test "$r" = source || { echo 1; exit 0; }; test -s /var/backups/pilot/wazuh/migrated-away.json && echo 0 || echo 1' |
 | C11 | transaction | 兩台都：writer 已釋放（沒有 `writer-active.json`）、暫時傳輸金鑰已移除（`authorized_keys` 沒有標記字串 `pilot-wazuh-migrate`，也沒有殘留的私鑰檔） | 0 | sh -c 'test -e /var/backups/pilot/wazuh/writer-active.json && { echo 1; exit 0; }; grep -qs "pilot-wazuh-migrate" /root/.ssh/authorized_keys && { echo 1; exit 0; }; ls /var/backups/pilot/wazuh/migrate-key-* >/dev/null 2>&1 && echo 1 || echo 0' |
-| C12 | functional | B 上 agent 連線埠 1514／1515 與 API 55000 都在 listen；**沒有 `ss` 或 `ss` 失敗回 1** | 0 | sh -c 'command -v ss >/dev/null 2>&1 || { echo 1; exit 0; }; out=$(ss -ltn 2>/dev/null) || { echo 1; exit 0; }; for p in 1514 1515 55000; do printf "%s\n" "$out" | grep -q ":$p " || { echo 1; exit 0; }; done; echo 0' |
-| C13 | agents | 搬移前在 A 上為 Active 的 agent，在 B 上每一個都已回到 Active（最多等 120 秒；清單來自 marker 的 `active_agent_ids`，搬移前就不是 Active 的不列入） | 0 | sh -c 'ids=$(sed -n "s/.*\"active_agent_ids\": *\[\([^]]*\)\].*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null | tr -d "\" "  | tr "," " "); test -n "$ids" || { echo 1; exit 0; }; i=0; while test $i -lt 24; do bad=0; for id in $ids; do docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -i "$id" 2>/dev/null | grep -q "Status: Active" || bad=1; done; test "$bad" = 0 && { echo 0; exit 0; }; i=$((i+1)); sleep 5; done; echo 1' |
+| C12 | functional | B 上 agent 連線埠 1514／1515 與 API 55000 都在 listen；**沒有 `ss` 或 `ss` 失敗回 1** | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; command -v ss >/dev/null 2>&1 || { echo 1; exit 0; }; out=$(ss -ltn 2>/dev/null) || { echo 1; exit 0; }; for p in 1514 1515 55000; do printf "%s\n" "$out" | grep -q ":$p " || { echo 1; exit 0; }; done; echo 0' |
+| C13 | agents | 搬移前在 A 上為 Active 的 agent，在 B 上每一個都已回到 Active（最多等 120 秒；清單來自 marker 的 `active_agent_ids`，搬移前就不是 Active 的不列入） | 0 | sh -c 'r=$(sed -n "s/.*\"role\": *\"\([a-z]*\)\".*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null); test "$r" = source && { echo 0; exit 0; }; test "$r" = target || { echo 1; exit 0; }; ids=$(sed -n "s/.*\"active_agent_ids\": *\[\([^]]*\)\].*/\1/p" /var/backups/pilot/wazuh/migration-result.json 2>/dev/null | tr -d "\" "  | tr "," " "); test -n "$ids" || { echo 1; exit 0; }; i=0; while test $i -lt 24; do bad=0; for id in $ids; do docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -i "$id" 2>/dev/null | grep -q "Status: *Active" || bad=1; done; test "$bad" = 0 && { echo 0; exit 0; }; i=$((i+1)); sleep 5; done; echo 1' |
 
-> C1–C7、C12、C13 在 `-l <B>` 才有意義；C8–C10 在 `-l <A>`；C11 對兩台各跑一次。行為上刻意用「正邏輯 + `echo 0/1`」，避免反邏輯 grep 在 ansible ad-hoc 下被判為 FAILED（`docs/verification-spec-template.md` 陷阱 1）。
+> C1–C7、C12、C13 只對 B 有內容；C8–C10 只對 A；C11 對兩台各跑一次。對另一台主機這些列回 0 是「不適用」，不是「通過」：判斷依據是該主機自己 marker 的 `role`，沒有 marker 就回 1。行為上刻意用「正邏輯 + `echo 0/1`」，避免反邏輯 grep 在 ansible ad-hoc 下被判為 FAILED（`docs/verification-spec-template.md` 陷阱 1）。
 > C2、C4–C7、C9、C13 讀 `migration-result.json` 的「期望值」，是因為「A 當時有多少」只有搬移當下才能量到；但「B 現在有多少」每一列都是**現場重新讀**（容器、indexer API、`agent_control`），不是 helper 剛寫下的結果，避免 spec 與實作由同一個 agent 寫出相同盲點（AGENTS.md §0.2）。
 
 ## 3. 證據收集
@@ -136,10 +136,10 @@
   1. **資料保留**：搬移後 A 的 volume 內容與搬移前逐位元組相同（以搬移前的檔案清單比對）。
   2. **傳輸損毀**：在 B 收到的冷備份動一個位元組，整次在 ⑥ 之前失敗，A 自動回到停機前狀態、B 被清乾淨、agent 未切換。
   3. **B 不是全新**：B 先放一個 `single-node` volume，整次在 Play B 之前被拒絕，A **完全沒有**被停。
-  4. **image 身分不同**：讓 B 取得不同 digest 的 image，整次在 Play B 之前被拒絕。
+  4. **image 身分不同**：讓 B 取得不同 digest 的 image，整次在停止 A 之前被拒絕（image 身分在 Play B 的步驟 ② 以 B 實際 pull 後的 ID 比對，不是 Play A 的唯讀判定）：A 的三個容器全程未停，B 與兩邊的暫時金鑰、journal 都被清乾淨。
   5. **A 有 writer**：製造 `writer-active.json`，整次在 Play B 之前被拒絕。
   6. **⑧ 之後失敗不啟動 A**：Agent 切換中途失敗，A 仍是停止的，輸出列出已切換與未切換的 agent。
-  7. **冪等／重跑**：搬完之後再執行同一個指令，偵測到 A 已有 `migrated-away.json`，以明確訊息拒絕，不改動任何東西。
+  7. **重跑**：搬完之後再執行同一個指令，Play A 的 gate 看到 A 已有 `migrated-away.json`，以指名該檔案與下一步的訊息拒絕，不改動任何東西。
   8. **split-brain 防護**：搬完之後對 A 跑 `wazuh-manager-apply.yml`，被 `migrated-away.json` 擋下，三個容器維持停止。
 
 ## 5. 例外與已知偏差
@@ -167,3 +167,5 @@
 |------|----|--------------|
 | 2026-12-07 | — | 初版草稿：`pilot hotfix wazuh-manager-migrate` 的 acceptance contract（尚未實跑、matcher 尚未 probe） |
 | 2026-12-07 | — | 記錄使用者對四個待確認項的決定（split-brain gate、暫時金鑰、B 自行 pull、agent 只改別名）；checklist row 與 Expected 沒有變動 |
+| 2026-12-07 | — | 變數契約對齊 playbook（移除 `target_group`、`pilot_migrate_switch_agents`，新增 `pilot_migrate_confirmed_version`）；C6 改用 `/usr/share/wazuh-indexer/config/certs/` 與 `https://wazuh.indexer:9200`（對齊 `wazuh-manager.md` C13）；C8 同時要求重啟政策為 `no`；C1–C13 加上依 marker `role` 的適用判斷（不屬於這台的列回 0、沒有 marker 回 1），讓 `pilot verify` 對任何 group 都能一次跑完全部 row。Expected 仍然都是 0 |
+| 2026-12-07 | — | 實跑後修正四列 matcher（`pilot verify` 對真實 VM 的 probe 抓到）：C1／C8 不能含 `{{ }}`（Ansible ad-hoc 會當模板展開而失敗，改用 `docker ps --filter` 與 `docker inspect \| grep`）；C2 把 coordinator 的 `{"version": "x"}` 取出版本再比對（原本拿整段 JSON 與純版本字串比，永遠不相等）；C13 的 `Status:` 後面是多個空白。流程文字對齊實作：⑧ 是別名切換；image 身分在停止 A 之前的 Play B ② 比對；Play A 新增「來源已搬走過」的明確 gate。Expected 仍然都是 0 |

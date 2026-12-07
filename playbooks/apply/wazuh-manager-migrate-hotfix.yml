@@ -101,6 +101,26 @@
         fail_msg: "The target has neither a numeric IPv4 ansible_host nor a default IPv4 address."
       tags: [always]
 
+    - name: "Read the source's migrated-away marker (read-only)"
+      ansible.builtin.stat:
+        path: /var/backups/pilot/wazuh/migrated-away.json
+      register: migrate_away
+      check_mode: false
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Gate: the source was not already migrated away"
+      ansible.builtin.assert:
+        that:
+          - not migrate_away.stat.exists
+        fail_msg: >-
+          {{ pilot_migrate_source }} already has /var/backups/pilot/wazuh/migrated-away.json: its Wazuh manager was
+          migrated to another host and this host is stopped on purpose. There is nothing left to migrate from it.
+          If this host really is the manager again, remove that file by hand first
+          (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
     - name: "Observe the source manager's effective native Wazuh version (read-only)"
       ansible.builtin.script:
         cmd: files/wazuh-transaction.py manager-version
@@ -504,7 +524,7 @@
 
         - name: "Observe the target's native Wazuh version and require the source's version"
           ansible.builtin.script:
-            cmd: files/wazuh-transaction.py manager-version
+            cmd: files/wazuh-manager-migrate.py target-version
             executable: python3
           register: migrate_target_version
           when: inventory_hostname == pilot_migrate_target
@@ -521,7 +541,8 @@
 
         - name: "Verify the target stack with the coordinator (the same check as wazuh-manager.md C12)"
           ansible.builtin.command:
-            argv: [/usr/local/sbin/pilot-wazuh-transaction, central-verify]
+            # Under this run's own writer claim the coordinator only answers a reader that names that owner.
+            argv: [/usr/local/sbin/pilot-wazuh-transaction, central-verify, --owner, "{{ migrate_owner }}"]
           when: inventory_hostname == pilot_migrate_target
           changed_when: false
           tags: [C3]
@@ -590,6 +611,16 @@
             migrate_cutover_done: true
           when: inventory_hostname == pilot_migrate_source
           tags: [always]
+
+        # The journal only exists so a failed run knows what to undo; after the cutover nothing is undone.
+        # Cosmetic, so a failure here never turns a finished migration into a failed run.
+        - name: "Clear this run's journal on both hosts"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py clear-journal --owner {{ migrate_owner | quote }}
+            executable: python3
+          changed_when: false
+          failed_when: false
+          tags: [C11]
 
       rescue:
         # Before the cutover the source's data is untouched: bring it back and clean what this run created
