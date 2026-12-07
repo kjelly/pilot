@@ -6,7 +6,7 @@
 # Read-only; skipped in check mode and when the migration did not run in this chain.
 ---
 - name: The target holds what the seed put on the source
-  hosts: "{{ pilot_migrate_target }}"
+  hosts: "{{ pilot_migrate_target | default('!all') }}"
   become: true
   gather_facts: false
   vars:
@@ -48,7 +48,7 @@
       when: not ansible_check_mode
 
 - name: The source runs none of the three containers
-  hosts: "{{ pilot_migrate_source }}"
+  hosts: "{{ pilot_migrate_source | default('!all') }}"
   become: true
   gather_facts: false
   tasks:

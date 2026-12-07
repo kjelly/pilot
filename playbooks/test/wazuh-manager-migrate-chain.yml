@@ -11,7 +11,7 @@
 #
 # Run with: -- -e stage=sandbox -e pilot_migrate_source=<A> -e pilot_migrate_target=<B>
 - name: Has this chain already migrated the source?
-  hosts: "{{ pilot_migrate_source }}"
+  hosts: "{{ pilot_migrate_source | default('!all') }}"
   become: true
   gather_facts: false
   tasks:

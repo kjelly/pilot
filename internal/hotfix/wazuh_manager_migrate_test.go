@@ -2,10 +2,14 @@ package hotfix
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 const (
@@ -393,5 +397,172 @@ func TestMigrateParsersReadARealRun(t *testing.T) {
 	}
 	if _, ok := ParseRecapHost(string(data), "wmg-missing"); ok {
 		t.Error("a host that is not in the recap must not be found")
+	}
+}
+
+// Issue #455 for `pilot hotfix wazuh-manager-migrate`: the PILOT_MIGRATE_* markers and the PLAY RECAP are
+// DISPLAYED Ansible output, which ansible-core 2.22 masks. The ansible-2.22-*migrate* fixtures are ansible-core
+// 2.22.1 captures of a stand-in playbook whose marker tasks are copied from wazuh-manager-migrate-hotfix.yml, with
+// invented inputs and one invented vault value each (testdata/README.md says which, and that they are not VM
+// captures). The unmasked one has a vault value that overlaps nothing, so it is the passing control.
+
+// migrateMaskedMarkerFixtures: the vault value that produced each capture, and what it masked.
+var migrateMaskedMarkerFixtures = map[string]string{
+	// AGENT: only the agent marker's name, `PILOT_MIGRATE_<placeholder> host=...`. Before the check, this read as
+	// an observation (and a result) with no agent at all and no error.
+	"a masked agent marker name": "ansible-2.22-masked-migrate-agent.txt",
+	// AGENT again, from a run with nothing to switch (the agent is skipped, agents_switched=0): the result marker is
+	// whole and consistent with the zero agent lines the masked line leaves, so without the check this is a
+	// migration that "succeeded" on an observation of nobody.
+	"a masked agent marker, nothing to switch": "ansible-2.22-masked-migrate-agent-skipped.txt",
+	// PILOT and MIGRATE: the prefix and the middle word of every marker's name.
+	"a masked marker prefix": "ansible-2.22-masked-migrate-prefix.txt",
+	"a masked marker word":   "ansible-2.22-masked-migrate-name.txt",
+	// 1: the digits of the version and of every count.
+	"masked counts and versions": "ansible-2.22-masked-migrate-counts.txt",
+	// wmg: the host names in the markers.
+	"masked host names": "ansible-2.22-masked-migrate-hosts.txt",
+	// host: the field name host= of the source, the target and the agent.
+	"a masked field name": "ansible-2.22-masked-migrate-field.txt",
+}
+
+func requireMaskedRefusal(t *testing.T, name string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s: accepted", name)
+		return
+	}
+	if !strings.Contains(err.Error(), ansible.MaskPlaceholder) || !strings.Contains(err.Error(), ansible.MaskedRemedy) {
+		t.Errorf("%s: the refusal does not say the output is masked and what to do: %v", name, err)
+	}
+	for _, bad := range []string{"格式不完整", "沒有回報", "沒有結果回報", "4.14."} {
+		if strings.Contains(err.Error(), bad) {
+			t.Errorf("%s: the refusal reads as %q or echoes a partly real value: %v", name, bad, err)
+		}
+	}
+}
+
+func TestParseMigrateObservationRefusesAMaskedMarker(t *testing.T) {
+	unmasked := manifest(t, "ansible-2.22-migrate-markers-unmasked.txt")
+	obs, err := ParseMigrateObservation(unmasked)
+	if err != nil {
+		t.Fatalf("the unmasked 2.22 capture: %v", err)
+	}
+	if obs.Source.Host != "wmg-a" || obs.Target.Host != "wmg-b" || len(obs.Agents) != 1 || obs.Agents[0].Host != "wmg-agent" {
+		t.Fatalf("the unmasked 2.22 capture read as %+v", obs)
+	}
+	for name, fixture := range migrateMaskedMarkerFixtures {
+		text := manifest(t, fixture)
+		if !strings.Contains(text, ansible.MaskPlaceholder) {
+			t.Fatalf("%s: %s holds no placeholder", name, fixture)
+		}
+		got, err := ParseMigrateObservation(text)
+		if err != nil {
+			requireMaskedRefusal(t, name, err)
+			continue
+		}
+		t.Errorf("%s: ParseMigrateObservation accepted %+v", name, got)
+	}
+	// A masked recap with whole markers is not a masked marker: the lines the observation reads are whole.
+	recapOnly := strings.Replace(unmasked, "wmg-a    ", ansible.MaskPlaceholder+"-a", 1)
+	if recapOnly == unmasked {
+		t.Fatal("the recap line was not found in the capture")
+	}
+	if _, err := ParseMigrateObservation(recapOnly); err != nil {
+		t.Errorf("a placeholder in the recap only: %v", err)
+	}
+	// A placeholder in a line that is not a marker (a task name) does not refuse whole markers.
+	if _, err := ParseMigrateObservation("TASK [gather " + ansible.MaskPlaceholder + "] ***\n" + unmasked); err != nil {
+		t.Errorf("a placeholder in a task name: %v", err)
+	}
+	// A masked agent line alone, among whole source and target lines, is still refused by name (the defect that
+	// motivated the check: no agent line at all, no error).
+	agentOnly := debugLine(migSource) + debugLine(migTarget) + debugLine("PILOT_MIGRATE_"+ansible.MaskPlaceholder+" host=web1 outcome=switched")
+	_, err = ParseMigrateObservation(agentOnly)
+	requireMaskedRefusal(t, "an agent line alone", err)
+	// A masked marker word: the line is found by its own field names.
+	for _, line := range []string{
+		"PILOT_" + ansible.MaskPlaceholder + "_SOURCE host=it-core version=4.14.1 agents=12 active=11 bytes=9663676416 volumes=9 reader=false",
+		"PILOT_" + ansible.MaskPlaceholder + "_AGENT host=web1 outcome=switched",
+	} {
+		_, err = ParseMigrateObservation(debugLine(migSource) + debugLine(migTarget) + debugLine(line))
+		requireMaskedRefusal(t, line, err)
+	}
+}
+
+func TestParseMigrateResultRefusesAMaskedMarker(t *testing.T) {
+	unmasked := manifest(t, "ansible-2.22-migrate-markers-unmasked.txt")
+	result, agents, err := ParseMigrateResult(unmasked)
+	if err != nil {
+		t.Fatalf("the unmasked 2.22 capture: %v", err)
+	}
+	if err := JudgeMigrateResult(result, agents, "wmg-a", "wmg-b", "4.14.1"); err != nil {
+		t.Fatalf("the unmasked 2.22 capture must judge as a success: %v", err)
+	}
+	for name, fixture := range migrateMaskedMarkerFixtures {
+		got, _, err := ParseMigrateResult(manifest(t, fixture))
+		if err != nil {
+			requireMaskedRefusal(t, name, err)
+			continue
+		}
+		t.Errorf("%s: ParseMigrateResult accepted %+v", name, got)
+	}
+	// The result marker alone, masked in its name or in its counts, with whole agent lines.
+	for _, line := range []string{
+		"PILOT_" + ansible.MaskPlaceholder + "_RESULT outcome=migrated source=wmg-a target=wmg-b version=4.14.1 agents_switched=1 agents_pending=0",
+		"PILOT_MIGRATE_RESULT outcome=migrated source=wmg-a target=wmg-b version=4.14.1 agents_switched=" + ansible.MaskPlaceholder + " agents_pending=0",
+	} {
+		_, _, err := ParseMigrateResult(debugLine(line))
+		requireMaskedRefusal(t, line, err)
+	}
+	// A masked agent marker does not turn into zero agents with a result that says one was switched.
+	if _, agents, err := ParseMigrateResult(manifest(t, "ansible-2.22-masked-migrate-agent.txt")); err == nil {
+		t.Errorf("a masked agent marker read as %d agent(s) and no error", len(agents))
+	}
+}
+
+func TestCheckMigrateRecapRefusesAMaskedRecap(t *testing.T) {
+	recap := func(name string) string {
+		data, err := os.ReadFile(filepath.Join("..", "ansible", "testdata", "masked-recap", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	// Passing controls: nothing masked, both hosts in the recap (ansible-core 2.19 and 2.22 captures).
+	for _, c := range []struct{ name, out, source, target string }{
+		{"2.19 recap", recap("a219-changed.txt"), "h1", "h2"},
+		{"2.22 recap with nothing masked", manifest(t, "ansible-2.22-migrate-markers-unmasked.txt"), "wmg-a", "wmg-b"},
+		{"a real run of the playbook", manifest(t, "migrate-run-markers.txt"), "wmg-a", "wmg-b"},
+	} {
+		if err := CheckMigrateRecap(c.out, c.source, c.target); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	// Refusals: the banner, a host name, a count, each masked; two of them leave the host lines whole.
+	for _, c := range []struct{ name, out, source, target string }{
+		{"a masked banner (the host lines are whole)", recap("a222-banner-masked-changed.txt"), "h1", "h2"},
+		{"a masked host name", recap("a222-host-masked.txt"), "h1", "h2"},
+		{"a masked count", recap("a222-changed-masked.txt"), "h1", "h2"},
+		{"masked counts", recap("a222-counts-masked.txt"), "h1", "h2"},
+		{"a masked banner of a run of this playbook", manifest(t, "ansible-2.22-masked-recap-banner.txt"), "mgr-1", "mgr-2"},
+		{"masked host names of this playbook", manifest(t, "ansible-2.22-masked-migrate-hosts.txt"), "wmg-a", "wmg-b"},
+		{"masked counts of this playbook", manifest(t, "ansible-2.22-masked-migrate-counts.txt"), "wmg-a", "wmg-b"},
+	} {
+		err := CheckMigrateRecap(c.out, c.source, c.target)
+		if err == nil {
+			t.Errorf("%s: accepted", c.name)
+			continue
+		}
+		if !errors.Is(err, ansible.ErrMaskedRecap) {
+			t.Errorf("%s: the refusal is not ansible.ErrMaskedRecap: %v", c.name, err)
+		}
+		if strings.Contains(err.Error(), "沒有任何東西被處理") {
+			t.Errorf("%s: the refusal reads as \"the host was not processed\": %v", c.name, err)
+		}
+	}
+	// A host the recap holds only as a masked name is not found by ParseRecapHost either.
+	if _, ok := ParseRecapHost(recap("a222-host-masked.txt"), "h1"); ok {
+		t.Error("ParseRecapHost read a host out of a masked recap")
 	}
 }

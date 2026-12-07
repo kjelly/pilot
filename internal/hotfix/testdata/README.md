@@ -57,3 +57,11 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 | 檔案 | 來源 |
 |------|------|
 | `migrate-run-markers.txt` | **真實擷取**：`wazuh-manager-migrate-hotfix.yml` 在 vm-target 三台全新 VM（Ubuntu 24.04：來源 manager、目標 docker host、一個 agent）上成功套用的 `ansible-playbook` 輸出，節錄四個 `PILOT_MIGRATE_*` 的 debug 區塊與最後的 PLAY RECAP（2026-12-07；主機名稱是拋棄式 VM，沒有秘密或位址）。 |
+
+### ansible-core 2.22 的遮蔽輸出（`pilot hotfix wazuh-manager-migrate` 的 reader）
+
+| 檔案 | 來源 |
+|------|------|
+| `ansible-2.22-masked-migrate-*.txt`（`agent`、`prefix`、`name`、`counts`、`hosts`、`field`、`agent-skipped`） | **stand-in 擷取，不是 VM 擷取**：用 ansible-core 2.22.1 對一支 stand-in playbook 實際執行並節錄四個 `PILOT_MIGRATE_*` 的 `debug` 區塊與 PLAY RECAP；stand-in 逐字使用 production marker 的 `msg` 範本，輸入（主機名稱 `wmg-*`、版本、位元組數、agent 名稱）是編造的，每個檔案各用一個編造的 vault 值（`AGENT`、`PILOT`、`MIGRATE`、`1`、`wmg`、`host`）讓 2.22 把它出現的位置換成 `$REDACTED$`（marker 的 agent 名稱、前綴、名稱、數量、host、欄位名稱各一）。`-agent-skipped` 以 `migrate_agent_outcome=skipped migrate_switched=0` 產生：沒有遮蔽檢查時，舊的 parser 會把它讀成「沒有 agent 的成功搬移」。vault 密碼與加密檔不在 repo。 |
+| `ansible-2.22-migrate-markers-unmasked.txt` | 同一支 stand-in、同一個 2.22.1，vault 值是不與任何 marker 文字重疊的 `zzzq`：沒有任何東西被遮蔽，是「通過」的對照組。 |
+

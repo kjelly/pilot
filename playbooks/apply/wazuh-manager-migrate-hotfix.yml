@@ -16,7 +16,11 @@
 # version it showed; running this file directly skips all of that and is only for vm-target runs
 # and diagnostics. The stage gate (§4.3) is complete anyway.
 #
-# Three plays in one ansible-playbook run:
+# Four plays in one ansible-playbook run:
+#   Play 0  (localhost, controller only, read-only)  gate the two host inputs: pilot_migrate_source and
+#           pilot_migrate_target are defined, are single inventory host names (not a pattern and not a
+#           group), differ, and are in the inventory. It runs in every mode and is the reason the
+#           three `hosts:` lines below can carry a default (see "The host inputs" below).
 #   Play A  (source and target, read-only, any_errors_fatal)  observe both hosts, make EVERY refusal
 #           that does not need a change first: the inventory shape, platform, stage gates, the
 #           confirmed version. Anything that cannot be judged fails the whole run here.
@@ -30,15 +34,56 @@
 #
 # -e pilot_migrate_mode=observe runs only Play A's read-only observation (the plan `pilot hotfix`
 # prints before it asks for confirmation) and Play C's read-only report; it changes nothing, needs
-# no stage flags and evaluates none of the apply-mode gates.
+# no stage flags and evaluates none of the apply-mode gates (Play 0's input gate and Play A's shape
+# and platform gates are not apply-mode gates: they run in both modes).
+#
+# The host inputs. The plays' `hosts:` are built from pilot_migrate_source and pilot_migrate_target.
+# Without a default, `ansible-playbook --syntax-check` (make playbook-lint, which L1 of
+# `vm-target test` runs too) fails on every apply playbook that has no -e: "'pilot_migrate_source' is
+# undefined". The default is the pattern `!all`, which matches no host, so a run that lacks the
+# variables would match nothing in plays A, B and C; what stops it is Play 0, which fails the run
+# before any of them starts. Never replace the default with a host or a group name: it is the value
+# that must select nobody. A run that exits 0 with "skipping: no hosts matched" is exactly what
+# Play 0 exists to prevent (AGENTS.md 1.3 and 5.8).
+#
+# Play 0 has no stage gate (AGENTS.md 4.3): it runs on the controller, only asserts on its own
+# inputs and inventory, and changes nothing. It is listed in everyApplyPlayStageGateAllowlist
+# (internal/spec/tagged_run_gates_regression_test.go) with that reason.
 #
 # Stage gating (same convention as every apply playbook):
 #   sandbox  default; runs immediately
 #   staging  requires -e confirm_staging=true
 #   prod     requires -e confirm_prod=true AND staging_attested_within_hours<=168
 ---
+- name: Wazuh manager migration — gate the host inputs (controller only, read-only)
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: "Gate: pilot_migrate_source and pilot_migrate_target name two different inventory hosts"
+      ansible.builtin.assert:
+        that:
+          - pilot_migrate_source is defined
+          - pilot_migrate_target is defined
+          - (pilot_migrate_source | default('')) is string
+          - (pilot_migrate_target | default('')) is string
+          - (pilot_migrate_source | default('')) is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+          - (pilot_migrate_target | default('')) is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+          - (pilot_migrate_source | default('')) != (pilot_migrate_target | default(''))
+          - (pilot_migrate_source | default('')) in hostvars
+          - (pilot_migrate_target | default('')) in hostvars
+          - (pilot_migrate_source | default('')) not in groups
+          - (pilot_migrate_target | default('')) not in groups
+        fail_msg: >-
+          Pass -e pilot_migrate_source=<host> -e pilot_migrate_target=<host>: each one a single inventory host
+          name (letters, digits, '_', '.', '-'; no pattern, no comma, no group name), the two different, both in
+          the inventory. Got source={{ pilot_migrate_source | default('<undefined>') }},
+          target={{ pilot_migrate_target | default('<undefined>') }}. Nothing was run: the plays' hosts default to
+          a pattern that matches no host, so without this gate the run would end with "no hosts matched" and exit 0.
+      tags: [always]
+
 - name: Wazuh manager migration — observe both hosts and refuse before any change (read-only)
-  hosts: "{{ pilot_migrate_source }},{{ pilot_migrate_target }}"
+  hosts: "{{ pilot_migrate_source | default('!all') }},{{ pilot_migrate_target | default('!all') }}"
   become: true
   gather_facts: true
   any_errors_fatal: true
@@ -245,7 +290,7 @@
       tags: [always]
 
 - name: Wazuh manager migration — move the stack from the source to the target
-  hosts: "{{ pilot_migrate_source }},{{ pilot_migrate_target }}"
+  hosts: "{{ pilot_migrate_source | default('!all') }},{{ pilot_migrate_target | default('!all') }}"
   become: true
   gather_facts: false
   any_errors_fatal: true
@@ -698,7 +743,7 @@
           tags: [always, C11]
 
 - name: Wazuh manager migration — move the agents to the target, wait for them, report
-  hosts: "{{ pilot_migrate_source }},{{ pilot_migrate_target }},wazuh-fim"
+  hosts: "{{ pilot_migrate_source | default('!all') }},{{ pilot_migrate_target | default('!all') }},wazuh-fim"
   become: true
   gather_facts: true
   any_errors_fatal: false

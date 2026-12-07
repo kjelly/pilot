@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/hotfix"
 	"github.com/kjelly/pilot/internal/tools"
 )
@@ -838,5 +839,199 @@ func TestHotfixMigrateRunMetadataHoldsNamesNotValues(t *testing.T) {
 		if strings.Contains(v, "=") {
 			t.Errorf("pinned_vars entry %q carries a value", v)
 		}
+	}
+}
+
+// Issue #455 for `pilot hotfix wazuh-manager-migrate`: the PILOT_MIGRATE_* markers and the PLAY RECAP the command
+// reads are DISPLAYED Ansible output, which ansible-core 2.22 masks. The fixtures are the ansible-core 2.22.1
+// captures of internal/hotfix/testdata (a stand-in playbook with the real marker tasks; the README of that
+// directory says what is real and what is not). A masked reading is a refusal that says why, never an
+// observation, a result, a recap or "no agent", and a masked apply points to the runbook because it may have moved
+// the manager already.
+
+func migrateMaskedFixture(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "hotfix", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// migrateMarkersOf is what a capture printed before its recap, migrateRecapOf the recap (its banner line to the end).
+func migrateMarkersOf(text string) string {
+	if i := strings.Index(text, "\nPLAY RECAP"); i >= 0 {
+		return text[:i] + "\n"
+	}
+	return text
+}
+
+func migrateRecapOf(t *testing.T, text string) string {
+	t.Helper()
+	i := strings.Index(text, " RECAP ***")
+	if i < 0 {
+		t.Fatalf("no recap in the capture:\n%s", text)
+	}
+	return "\n" + text[strings.LastIndex(text[:i], "\n")+1:]
+}
+
+// The control: the same stand-in with nothing masked (wmg-a, wmg-b and one agent), run through the same command,
+// is read, applied and verified, so every refusal below is about the masking.
+func TestHotfixMigrateReadsAnUnmaskedAnsible222Run(t *testing.T) {
+	capture := migrateMaskedFixture(t, "ansible-2.22-migrate-markers-unmasked.txt")
+	h := newHotfixMigrateHarness(t, hotfixMigrateConfig{
+		groups:     map[string][]string{"wazuh-manager": {"wmg-a"}, "docker": {"wmg-a", "wmg-b"}, "wazuh-fim": {"wmg-agent"}},
+		observeOut: capture, applyOut: capture,
+	})
+	hotfixMigrateFromFlag, hotfixMigrateToFlag = "wmg-a", "wmg-b"
+	hotfixMigrateForceFlag = true
+	if out, err := h.run(); err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	if got := h.modes(); !equalStrings(got, []string{"observe", "apply"}) {
+		t.Fatalf("playbook runs = %q", got)
+	}
+}
+
+func hotfixMigrateMaskedRefusal(t *testing.T, name string, err error, out string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: a masked reading was accepted\n%s", name, out)
+	}
+	for _, want := range []string{ansible.MaskPlaceholder, "run where Ansible does not mask"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: the refusal does not say the output is masked and what to do (missing %q): %v", name, want, err)
+		}
+	}
+}
+
+func TestHotfixMigrateRefusesAMaskedObservation(t *testing.T) {
+	for name, fixture := range map[string]string{
+		"a masked agent marker name": "ansible-2.22-masked-migrate-agent.txt",
+		"a masked marker prefix":     "ansible-2.22-masked-migrate-prefix.txt",
+		"a masked marker word":       "ansible-2.22-masked-migrate-name.txt",
+		"masked counts and versions": "ansible-2.22-masked-migrate-counts.txt",
+		"masked host names":          "ansible-2.22-masked-migrate-hosts.txt",
+		"a masked field name":        "ansible-2.22-masked-migrate-field.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The markers of the capture and a whole recap of the two hosts the command asked about: the refusal
+			// is the marker's, not the recap's.
+			h := newHotfixMigrateHarness(t, hotfixMigrateConfig{observeOut: migrateMarkersOf(migrateMaskedFixture(t, fixture)) + migrateRecap(migrateTestFrom, migrateTestTo)})
+			hotfixMigrateForceFlag = true
+			out, err := h.run()
+			hotfixMigrateMaskedRefusal(t, name, err, out)
+			for _, want := range []string{"無法判讀偵測結果", "沒有變更任何東西"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: the refusal lacks %q: %v", name, want, err)
+				}
+			}
+			for _, bad := range []string{"格式不完整", "沒有回報來源主機", "4.14."} {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("%s: the refusal reads as %q or echoes a partly real value: %v", name, bad, err)
+				}
+			}
+			if got := h.modes(); !equalStrings(got, []string{"observe"}) {
+				t.Fatalf("%s: playbook runs = %q, a masked observation must never lead to an apply", name, got)
+			}
+			if run := onlyRun(t); run.outcome != "failed" || run.exit != 1 {
+				t.Errorf("%s: run = %+v, want a failed record", name, run)
+			}
+		})
+	}
+}
+
+// A masked recap is "cannot be read", never "the host was not processed" and never a pass, in the observation
+// (nothing was changed) and in the apply (the migration may have been done: the message sends the operator to the
+// runbook before anything is run again).
+func TestHotfixMigrateApplyRefusesAMaskedRecapAndPointsToTheRunbook(t *testing.T) {
+	agents := map[string]string{"agent-1": hotfix.MigrateAgentSwitched}
+	markers := migrateMarkersOf(migrateApplyOutput(hotfix.MigrateOutcomeMigrated, 1, 0, agents))
+	for name, fixture := range map[string]string{
+		// A vault value "PLAY" prints the banner as `<placeholder> RECAP`; "2" masks the counts of the manager's line;
+		// "mgr" masks the host name of its line (all three: the captures of the upgrade hotfix's tests); "wmg" and "1"
+		// do the same to the stand-in of this playbook.
+		"a masked banner":               "ansible-2.22-masked-recap-banner.txt",
+		"masked counts":                 "ansible-2.22-masked-recap-changed12.txt",
+		"a masked host name":            "ansible-2.22-masked-manager-host.txt",
+		"masked host names (wmg)":       "ansible-2.22-masked-migrate-hosts.txt",
+		"masked counts (this stand-in)": "ansible-2.22-masked-migrate-counts.txt",
+	} {
+		recap := migrateRecapOf(t, migrateMaskedFixture(t, fixture))
+		t.Run("apply/"+name, func(t *testing.T) {
+			h := newHotfixMigrateHarness(t, hotfixMigrateConfig{applyOut: markers + recap})
+			hotfixMigrateForceFlag = true
+			out, err := h.run()
+			hotfixMigrateMaskedRefusal(t, name, err, out)
+			if !errors.Is(err, ansible.ErrMaskedRecap) {
+				t.Errorf("the refusal does not wrap ansible.ErrMaskedRecap: %v", err)
+			}
+			for _, want := range []string{"套用的 ansible-playbook 結束碼是 0", "搬移可能已完成", "依 runbook 檢查 A 與 B 的狀態"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal lacks %q: %v", want, err)
+				}
+			}
+			if strings.Contains(err.Error(), "沒有任何東西被處理") {
+				t.Errorf("the refusal reads as \"the host was not processed\": %v", err)
+			}
+			if got := h.modes(); !equalStrings(got, []string{"observe", "apply"}) {
+				t.Fatalf("playbook runs = %q", got)
+			}
+			if len(h.verifyParams) != 0 {
+				t.Errorf("the acceptance ran after an apply whose recap could not be read")
+			}
+			if run := onlyRun(t); run.outcome != "failed" || run.exit != 1 {
+				t.Errorf("run = %+v, want a failed record", run)
+			}
+		})
+		t.Run("observe/"+name, func(t *testing.T) {
+			h := newHotfixMigrateHarness(t, hotfixMigrateConfig{observeOut: migrateMarkersOf(migrateObserveOutput("", "", "agent-1")) + recap})
+			hotfixMigrateForceFlag = true
+			out, err := h.run()
+			hotfixMigrateMaskedRefusal(t, name, err, out)
+			if !errors.Is(err, ansible.ErrMaskedRecap) || strings.Contains(err.Error(), "沒有任何東西被處理") {
+				t.Errorf("the observation's refusal is not ansible.ErrMaskedRecap: %v", err)
+			}
+			if strings.Contains(err.Error(), "搬移可能已完成") {
+				t.Errorf("an observation changed nothing, and must not say the migration may be done: %v", err)
+			}
+			if got := h.modes(); !equalStrings(got, []string{"observe"}) {
+				t.Fatalf("playbook runs = %q", got)
+			}
+		})
+	}
+}
+
+// The closing report and the agent lines of an apply are read the same way: a masked one is a refusal, and not the
+// agentless success the unmatched line used to read as. The first capture's agent was skipped (agents_switched=0), so
+// without the check the whole run judged as a completed migration.
+func TestHotfixMigrateApplyRefusesAMaskedResult(t *testing.T) {
+	for name, fixture := range map[string]string{
+		"a masked agent marker, nothing to switch": "ansible-2.22-masked-migrate-agent-skipped.txt",
+		"a masked agent marker":                    "ansible-2.22-masked-migrate-agent.txt",
+		"a masked marker prefix":                   "ansible-2.22-masked-migrate-prefix.txt",
+		"masked counts and versions":               "ansible-2.22-masked-migrate-counts.txt",
+		"a masked field name":                      "ansible-2.22-masked-migrate-field.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHotfixMigrateHarness(t, hotfixMigrateConfig{applyOut: migrateMarkersOf(migrateMaskedFixture(t, fixture)) + migrateRecap(migrateTestFrom, migrateTestTo)})
+			hotfixMigrateForceFlag = true
+			out, err := h.run()
+			hotfixMigrateMaskedRefusal(t, name, err, out)
+			if !strings.Contains(err.Error(), "依 runbook 檢查 A 與 B 的狀態") {
+				t.Errorf("the refusal does not send the operator to the runbook: %v", err)
+			}
+			for _, bad := range []string{"沒有結果回報", "agents_switched=", "4.14."} {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("the refusal reads as %q or echoes a partly real value: %v", bad, err)
+				}
+			}
+			if len(h.verifyParams) != 0 {
+				t.Errorf("the acceptance ran after an apply whose report was masked")
+			}
+			if run := onlyRun(t); run.outcome != "failed" || run.exit != 1 {
+				t.Errorf("run = %+v, want a failed record", run)
+			}
+		})
 	}
 }

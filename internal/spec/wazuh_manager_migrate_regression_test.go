@@ -219,16 +219,30 @@ type migratePlay struct {
 	Tasks          []map[string]any `yaml:"tasks"`
 }
 
-func migratePlays(t *testing.T) []migratePlay {
+// migrateInputGatePlayName is the controller-only play that gates the two host inputs. It is the first play of the
+// playbook, runs in every mode and is the only play without the stage gates (everyApplyPlayStageGateAllowlist).
+const migrateInputGatePlayName = "Wazuh manager migration — gate the host inputs (controller only, read-only)"
+
+// migrateAllPlays is every play of the playbook, in order: the input gate, observe, move, agents.
+func migrateAllPlays(t *testing.T) []migratePlay {
 	t.Helper()
 	var plays []migratePlay
 	if err := yaml.Unmarshal([]byte(readHotfixFile(t, migratePlaybookPath)), &plays); err != nil {
 		t.Fatal(err)
 	}
-	if len(plays) != 3 {
-		t.Fatalf("plays = %d, want observe, move, agents", len(plays))
+	if len(plays) != 4 {
+		t.Fatalf("plays = %d, want the input gate, observe, move, agents", len(plays))
+	}
+	if plays[0].Name != migrateInputGatePlayName {
+		t.Fatalf("the first play is %q, want the input gate %q: nothing may run before the host inputs are checked", plays[0].Name, migrateInputGatePlayName)
 	}
 	return plays
+}
+
+// migratePlays is the three plays that act on hosts, in order: observe, move, agents. Each carries the stage gates.
+func migratePlays(t *testing.T) []migratePlay {
+	t.Helper()
+	return migrateAllPlays(t)[1:]
 }
 
 var migrateAction = regexp.MustCompile(`wazuh-manager-migrate\.py ([a-z-]+)`)
@@ -488,3 +502,241 @@ func TestWazuhManagerApplyRefusesAMigratedAwayHost(t *testing.T) {
 		}
 	}
 }
+
+// ---- the host inputs of the playbook (make playbook-lint, and a run that lacks -e)
+
+// migrateRepoRoot is the repository root: the directory make playbook-lint runs ansible-playbook from.
+const migrateRepoRoot = "../.."
+
+// migratePlaybooksWithHostInputs are every playbook whose `hosts:` is built from pilot_migrate_source or
+// pilot_migrate_target. Each must pass --syntax-check with no -e at all: the migration playbook is an
+// ordinary playbooks/apply/*.yml for make playbook-lint, which is blocking, and the chain and the after-fixture
+// are what `vm-target topology test` runs (its L1 is the same syntax check).
+var migratePlaybooksWithHostInputs = []string{
+	migratePlaybookPath,
+	"../../playbooks/test/wazuh-manager-migrate-chain.yml",
+	"../../playbooks/test/fixtures/wazuh-manager-migrate-after.yml",
+}
+
+func migrateAnsiblePlaybook(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("ansible-playbook")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("ansible-playbook is required in CI: %v", err)
+		}
+		t.Skip("ansible-playbook is not installed")
+	}
+	return path
+}
+
+// migrateRunAnsible runs ansible-playbook from the repository root (so ansible.cfg applies, as in make) and
+// returns the combined output and the exit status (-1 when it did not run at all).
+func migrateRunAnsible(t *testing.T, args ...string) (string, int) {
+	t.Helper()
+	root, err := filepath.Abs(migrateRepoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Playbook arguments are relative to the test's package directory: make them absolute, then run from the root.
+	abs := make([]string, len(args))
+	for i, a := range args {
+		abs[i] = a
+		if strings.HasSuffix(a, ".yml") && strings.HasPrefix(a, "../") {
+			if p, perr := filepath.Abs(a); perr == nil && !strings.HasSuffix(a, "inventory.yml") {
+				abs[i] = p
+			}
+		}
+	}
+	cmd := exec.Command(migrateAnsiblePlaybook(t), abs...)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "ANSIBLE_NOCOLOR=1", "ANSIBLE_LOCAL_TEMP="+t.TempDir(), "ANSIBLE_HOST_KEY_CHECKING=False")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	if exit, ok := err.(*exec.ExitError); ok {
+		return string(out), exit.ExitCode()
+	}
+	t.Fatalf("ansible-playbook did not run: %v", err)
+	return "", -1
+}
+
+// `make playbook-lint` runs `ansible-playbook --syntax-check` over every playbooks/apply/*.yml with no -e, and
+// the playbooks' `hosts:` are templated from the two inputs. Without a default for them the check failed with
+// "'pilot_migrate_source' is undefined" (rc 4), which the hotfix's first runs worked around with --skip-lint.
+func TestWazuhManagerMigrateSyntaxChecksWithoutExtraVars(t *testing.T) {
+	migrateAnsiblePlaybook(t)
+	for _, playbook := range migratePlaybooksWithHostInputs {
+		out, rc := migrateRunAnsible(t, "--syntax-check", playbook)
+		if rc != 0 {
+			t.Errorf("ansible-playbook --syntax-check %s (no -e) = %d, want 0:\n%s", filepath.Base(playbook), rc, out)
+		}
+	}
+}
+
+// migrateInputInventory is a synthetic inventory shaped like the one the playbook's own gates ask for: one
+// wazuh-manager that is the source, a docker host as the target, one agent. Every host is local, and nothing
+// below runs a task on any of them.
+const migrateInputInventory = `all:
+  hosts:
+    localhost: {ansible_connection: local}
+    src-a: {ansible_connection: local}
+    tgt-b: {ansible_connection: local}
+    agent-c: {ansible_connection: local}
+  children:
+    wazuh-manager: {hosts: {src-a: {}}}
+    docker: {hosts: {src-a: {}, tgt-b: {}}}
+    wazuh-fim: {hosts: {agent-c: {}}}
+`
+
+func migrateWriteInventory(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "inventory.yml")
+	if err := os.WriteFile(path, []byte(migrateInputInventory), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// migrateListedHosts reads `ansible-playbook --list-hosts`: for each play, in order, the hosts it would run on.
+func migrateListedHosts(out string) [][]string {
+	var plays [][]string
+	inHosts := false
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "play #"):
+			plays = append(plays, nil)
+			inHosts = false
+		case strings.HasPrefix(trimmed, "hosts ("):
+			inHosts = true
+		case inHosts && trimmed != "" && len(plays) > 0:
+			plays[len(plays)-1] = append(plays[len(plays)-1], trimmed)
+		case trimmed == "":
+			inHosts = false
+		}
+	}
+	for _, hosts := range plays {
+		sort.Strings(hosts)
+	}
+	return plays
+}
+
+// The input gate, behaviour (section 5.12: a gate that was only ever seen to pass proves nothing). Every input the
+// plays' `hosts:` could not safely take is refused by the gate before the first host play starts, with the gate's
+// own message and ansible's failure status (2): not a syntax error (4), and above all not "no hosts matched" with
+// status 0, which is what the `!all` default would be without it. The same inputs that pass select exactly the
+// source and the target (and the agents in the last play).
+func TestWazuhManagerMigrateHostInputGate(t *testing.T) {
+	migrateAnsiblePlaybook(t)
+	inventory := migrateWriteInventory(t)
+	const gateTask = "Gate: pilot_migrate_source and pilot_migrate_target name two different inventory hosts"
+	const firstHostPlay = "PLAY [Wazuh manager migration — observe both hosts"
+	vars := func(source, target string) []string {
+		var args []string
+		if source != "" {
+			args = append(args, "-e", "pilot_migrate_source="+source)
+		}
+		if target != "" {
+			args = append(args, "-e", "pilot_migrate_target="+target)
+		}
+		return args
+	}
+	refused := map[string][]string{
+		"neither variable":                vars("", ""),
+		"only the source":                 vars("src-a", ""),
+		"only the target":                 vars("", "tgt-b"),
+		"all as the source":               vars("all", "tgt-b"),
+		"a group as the target":           vars("src-a", "docker"),
+		"the manager group as the source": vars("wazuh-manager", "tgt-b"),
+		"the same host twice":             vars("src-a", "src-a"),
+		"a host the inventory lacks":      vars("src-a", "elsewhere"),
+		"a pattern with a comma":          vars("src-a,tgt-b", "tgt-b"),
+		"a wildcard":                      vars("src-*", "tgt-b"),
+		"a negation":                      vars("src-a", "!tgt-b"),
+		"an empty source":                 {"-e", "pilot_migrate_source=", "-e", "pilot_migrate_target=tgt-b"},
+	}
+	for name, args := range refused {
+		out, rc := migrateRunAnsible(t, append([]string{"-i", inventory, migratePlaybookPath}, args...)...)
+		if rc != 2 {
+			t.Errorf("%s: ansible-playbook exited %d, want 2 (a failed gate; 0 would be \"no hosts matched\", 4 a syntax error):\n%s", name, rc, out)
+		}
+		if !strings.Contains(out, gateTask) || !strings.Contains(out, "Pass -e pilot_migrate_source=<host>") {
+			t.Errorf("%s: the refusal is not the input gate's:\n%s", name, out)
+		}
+		if strings.Contains(out, firstHostPlay) || strings.Contains(out, "skipping: no hosts matched") {
+			t.Errorf("%s: a host play started or matched nothing after the gate:\n%s", name, out)
+		}
+	}
+
+	// The same gate, accepting: with both inputs valid it passes (--limit localhost keeps every host play out of
+	// the run, so only the controller-only gate runs) and the plays select exactly the two hosts and the agents.
+	out, rc := migrateRunAnsible(t, append([]string{"-i", inventory, migratePlaybookPath, "--limit", "localhost"}, vars("src-a", "tgt-b")...)...)
+	if rc != 0 || !strings.Contains(out, gateTask) || !strings.Contains(out, "ok=1") || strings.Contains(out, "FAILED") {
+		t.Errorf("valid inputs: the gate must pass (rc %d):\n%s", rc, out)
+	}
+	out, rc = migrateRunAnsible(t, append([]string{"-i", inventory, migratePlaybookPath, "--list-hosts"}, vars("src-a", "tgt-b")...)...)
+	if rc != 0 {
+		t.Fatalf("--list-hosts with valid inputs = %d:\n%s", rc, out)
+	}
+	want := [][]string{{"localhost"}, {"src-a", "tgt-b"}, {"src-a", "tgt-b"}, {"agent-c", "src-a", "tgt-b"}}
+	got := migrateListedHosts(out)
+	if len(got) != len(want) {
+		t.Fatalf("plays listed = %v, want %v:\n%s", got, want, out)
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("play %d would run on %v, want %v", i+1, got[i], want[i])
+		}
+	}
+	// Without the inputs the host plays select nobody (the default is the pattern that matches no host), so nothing
+	// can be mutated by a run that gets past a lost gate: the three plays after the gate list no host.
+	out, rc = migrateRunAnsible(t, "-i", inventory, migratePlaybookPath, "--list-hosts")
+	if rc != 0 {
+		t.Fatalf("--list-hosts with no inputs = %d:\n%s", rc, out)
+	}
+	if got := migrateListedHosts(out); len(got) != 4 || len(got[1])+len(got[2])+len(got[3]) != 0 {
+		t.Errorf("without inputs the host plays would run on %v, want no host in the three plays after the gate", got)
+	}
+}
+
+// The gate is the first play, controller-only and read-only, and the only play without the stage gates; it has to
+// stay in everyApplyPlayStageGateAllowlist for the repo-wide lint, and nothing in it may mutate anything.
+func TestWazuhManagerMigrateInputGatePlayIsReadOnlyAndAllowlisted(t *testing.T) {
+	gate := migrateAllPlays(t)[0]
+	if gate.Hosts != "localhost" {
+		t.Errorf("the input gate runs on %q, want the controller only (localhost)", gate.Hosts)
+	}
+	raw := readHotfixFile(t, migratePlaybookPath)
+	if !strings.Contains(raw, "gather_facts: false\n  become: false\n  tasks:\n    - name: \"Gate: pilot_migrate_source") {
+		t.Error("the input gate must not gather facts or escalate")
+	}
+	if len(gate.PreTasks) != 0 || len(gate.Tasks) != 1 {
+		t.Fatalf("the input gate has %d pre_tasks and %d tasks, want exactly one assert", len(gate.PreTasks), len(gate.Tasks))
+	}
+	task := gate.Tasks[0]
+	if task["ansible.builtin.assert"] == nil || !slices.Contains(taskTags(task), "always") {
+		t.Errorf("the input gate's only task must be an assert tagged always: %v", task)
+	}
+	text := taskText(t, task)
+	for _, want := range []string{"is defined", "is string", "is match(", "in hostvars", "not in groups", "!="} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the input gate lost its check %q", want)
+		}
+	}
+	key := migratePlaybookPathRel + "|" + migrateInputGatePlayName
+	if _, ok := everyApplyPlayStageGateAllowlist[key]; !ok {
+		t.Errorf("the input gate play is not in everyApplyPlayStageGateAllowlist under %q", key)
+	}
+	for _, play := range migratePlays(t) {
+		if _, ok := everyApplyPlayStageGateAllowlist[migratePlaybookPathRel+"|"+play.Name]; ok {
+			t.Errorf("play %q acts on hosts and must carry the stage gates, not an allowlist entry", play.Name)
+		}
+		if !strings.Contains(play.Hosts, "default('!all')") {
+			t.Errorf("play %q hosts %q lacks the `!all` default that keeps --syntax-check working", play.Name, play.Hosts)
+		}
+	}
+}
+
+const migratePlaybookPathRel = "playbooks/apply/wazuh-manager-migrate-hotfix.yml"

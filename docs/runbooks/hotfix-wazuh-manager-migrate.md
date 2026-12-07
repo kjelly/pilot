@@ -133,6 +133,7 @@ L6 的語意：搬移本身不可重複（來源已退役，不會再被套用�
 5. **`vol-single-node_wazuh_queue` 就占了 7.4 GB。** 全新部署完的 stack 就是這個大小（`bytes=7371624448`），不是測試資料；容量規則（大小 × 1.2 + 1 GiB）與 3h 的預設逾時都以這個為基準。
 6. **冪等階段（L6）對一個不可重複的操作沒有意義，chain 要自己處理。** 第二輪 chain 會對已退役的 A 重跑 `wazuh-manager-apply.yml`，被 split-brain gate 擋下（這正是 gate 的設計）；`wazuh-fim-apply.yml` 會把已搬走的 agent
    別名改回 A。chain 在最前面讀 `migrated-away.json`，之後每個 `import_playbook` 以 `when:` 跳過，見 `playbooks/test/wazuh-manager-migrate-chain.yml`。
-7. **`topology test` 的語法檢查階段不會帶 `--` 之後的 `-e`**，而產品 playbook 的 `hosts:` 來自 `-e pilot_migrate_source/target`，所以 L1 因 `'pilot_migrate_source' is undefined` 失敗；
-   這個 chain 用 `--skip-lint`（`--check --diff` 的 L3 仍會跑，且因為 `import_playbook` 的 `when:` 在 check mode 跳過搬移本身，只檢查前置部分）。
+7. **`topology test` 的語法檢查階段（L1）不會帶 `--` 之後的 `-e`**，而產品 playbook 的 `hosts:` 來自 `-e pilot_migrate_source/target`。
+   `hosts:` 現在以 `default('!all')` 讀它們（不匹配任何主機的 pattern），所以 L1 與 `make playbook-lint` 的 `--syntax-check` 不帶 `-e` 也能通過，chain 不再需要 `--skip-lint`；
+   缺少或寫錯 `-e` 時，第一個 play（只在 controller 上、唯讀）的 assert 以結束碼 2 拒絕，不會變成 `skipping: no hosts matched` 加結束碼 0。
 8. **`import_playbook` 的 `when:` 會被複製到每個 task**，不是在 play 層級先評估；所以被跳過的 play 仍會 gather facts（唯讀），只是所有任務被跳過。

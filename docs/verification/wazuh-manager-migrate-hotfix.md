@@ -96,6 +96,8 @@
 | `pilot_migrate_confirmed_version` | 操作者在計畫畫面確認過的 A 的 manager 原生版本（`pilot hotfix` 單次以 `-e` 帶入、不持久化）；套用前 A 的實際版本與它不同就整次拒絕，避免確認之後 A 被改動（TOCTOU） | 套用時是 | 無 |
 | `stage`、`confirm_staging`、`confirm_prod`、`staging_attested_within_hours` | 同 §4.3 的 stage gate | 視 stage | `sandbox`／`false`／`false`／`168` |
 
+`pilot_migrate_source`／`pilot_migrate_target` 在 `hosts:` 以 `default('!all')` 讀取（讓不帶 `-e` 的 `--syntax-check` 通過），所以 playbook 的第一個 play 是只在 controller 上、唯讀的 gate：兩者都要給、各是單一 inventory host 名稱（不是 pattern 或 group）、互不相同，否則結束碼 2、沒有任何主機被動到。
+
 本 playbook **不**新增任何 inventory 輸入：A 與 B 之外的一切（版本、image 身分、volume 清單、位址）都從主機實際狀態讀取（§5.9），所以沒有 contract `groupVars`、也沒有 `group_vars/*.example.yml`。`wazuh_manager_host` 是 `wazuh-fim` 既有的輸入，由 hotfix 在 ⑧ 以 `-e` 單次帶入，不持久化。
 
 ## 2. Checklist
@@ -169,3 +171,4 @@
 | 2026-12-07 | — | 記錄使用者對四個待確認項的決定（split-brain gate、暫時金鑰、B 自行 pull、agent 只改別名）；checklist row 與 Expected 沒有變動 |
 | 2026-12-07 | — | 變數契約對齊 playbook（移除 `target_group`、`pilot_migrate_switch_agents`，新增 `pilot_migrate_confirmed_version`）；C6 改用 `/usr/share/wazuh-indexer/config/certs/` 與 `https://wazuh.indexer:9200`（對齊 `wazuh-manager.md` C13）；C8 同時要求重啟政策為 `no`；C1–C13 加上依 marker `role` 的適用判斷（不屬於這台的列回 0、沒有 marker 回 1），讓 `pilot verify` 對任何 group 都能一次跑完全部 row。Expected 仍然都是 0 |
 | 2026-12-07 | — | 實跑後修正四列 matcher（`pilot verify` 對真實 VM 的 probe 抓到）：C1／C8 不能含 `{{ }}`（Ansible ad-hoc 會當模板展開而失敗，改用 `docker ps --filter` 與 `docker inspect \| grep`）；C2 把 coordinator 的 `{"version": "x"}` 取出版本再比對（原本拿整段 JSON 與純版本字串比，永遠不相等）；C13 的 `Status:` 後面是多個空白。流程文字對齊實作：⑧ 是別名切換；image 身分在停止 A 之前的 Play B ② 比對；Play A 新增「來源已搬走過」的明確 gate。Expected 仍然都是 0 |
+| 2026-12-07 | — | playbook 結構對齊：新增第一個唯讀 controller-only 的 host 輸入 gate play，`hosts:` 改以 `default('!all')` 讀 `pilot_migrate_source/target`，不帶 `-e` 的語法檢查可通過；checklist row 與 Expected 沒有變動 |

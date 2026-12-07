@@ -216,8 +216,10 @@ func runHotfixWazuhManagerMigrate(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return endEarly(delivery.OutcomeFailed, err)
 	}
-	// The stage decision travels with the read-only observation too: the playbook's stage gates run in every
-	// mode, so a stage that does not match the hosts' environment group is refused here, before the plan is shown.
+	// The stage decision travels with the read-only observation too. The playbook's stage gates themselves run only
+	// in apply mode (each carries `when: pilot_migrate_mode == 'apply'`), so this observation does not refuse a stage
+	// that does not match the hosts' environment group; the apply run does, in its first play and before anything is
+	// changed, so nothing is ever migrated under a stage the inventory does not agree with.
 	stageVars := append([]string{"stage=" + decision.Stage}, decision.ConfirmVars...)
 	observeExtra = append(observeExtra, stageVars...)
 	res, err := hotfixMigrateRunPlaybook(ctx, runner, from, to, hotfixMigrateArgs(inv, observeExtra, vault), "偵測")
@@ -415,6 +417,11 @@ func hotfixMigrateRunPlaybook(ctx context.Context, runner *ansible.Runner, sourc
 		return res, hotfixMigrateFailure(res, phase)
 	}
 	if err := hotfix.CheckMigrateRecap(res.Stdout, source, target); err != nil {
+		if errors.Is(err, ansible.ErrMaskedRecap) && phase == "套用" {
+			// The exit status was 0, so the playbook ran to its end: the manager may be on the target already. A
+			// recap that cannot be read does not say it did not, and the operator must not run this again blind.
+			return res, fmt.Errorf("%s的 ansible-playbook 結束碼是 0，但 %w；搬移可能已完成，先依 runbook 檢查 A 與 B 的狀態，不要直接重跑", phase, err)
+		}
 		return res, fmt.Errorf("%s的 ansible-playbook 結束碼是 0，但 %w", phase, err)
 	}
 	return res, nil
@@ -456,26 +463,13 @@ func checkHotfixManagerMigrateInventory(snapshot deployInventorySnapshot, from, 
 	if managers[0] != from {
 		return fmt.Errorf("--from %s 不是 inventory wazuh-manager group 唯一的主機（那一台是 %s）", from, managers[0])
 	}
-	if !snapshotHasHost(snapshot, to) {
+	if !snapshot.namesHost(to) {
 		return fmt.Errorf("--to %s 不在 inventory 裡", to)
 	}
 	if !stringInList(snapshot.Groups["docker"], to) {
 		return fmt.Errorf("--to %s 不在 inventory 的 docker group：目標主機要先有 docker 與 compose（先用 pilot deploy 部署 docker 元件）", to)
 	}
 	return nil
-}
-
-// snapshotHasHost is whether host is in the inventory at all: a host with variables or a member of any group.
-func snapshotHasHost(snapshot deployInventorySnapshot, host string) bool {
-	if _, ok := snapshot.HostVars[host]; ok {
-		return true
-	}
-	for _, members := range snapshot.Groups {
-		if stringInList(members, host) {
-			return true
-		}
-	}
-	return false
 }
 
 // hotfixMigrateVerifyParams is what the acceptance of one host needs.

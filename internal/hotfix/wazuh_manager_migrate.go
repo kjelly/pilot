@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // WazuhManagerMigratePlaybook is the internal entry playbook `pilot hotfix wazuh-manager-migrate`
@@ -126,6 +128,35 @@ var (
 	migrateResultLine   = regexp.MustCompile(`PILOT_MIGRATE_RESULT\b`)
 )
 
+// migrateMarkerFields are, for each marker the playbook prints, the key= names of its value tokens that together
+// identify it (host= is on three of the four markers, so alone it identifies none; with outcome= it is the agent's).
+var migrateMarkerFields = [][]string{
+	{" version=", " bytes=", " volumes=", " reader="}, // PILOT_MIGRATE_SOURCE
+	{" fresh=", " free_bytes="},                       // PILOT_MIGRATE_TARGET
+	{" host=", " outcome="},                           // PILOT_MIGRATE_AGENT
+	{" agents_switched=", " agents_pending="},         // PILOT_MIGRATE_RESULT
+}
+
+// migrateMarkersMasked refuses a run whose PILOT_MIGRATE_* marker lines Ansible masked (issue #455). The markers
+// are printed by ansible.builtin.debug, which is DISPLAYED output: ansible-core 2.22 and later replace every
+// vault-decrypted value in it, in whole or in part. A host name, a version, a count or an outcome that holds the
+// placeholder is not the real one, and a vault value that is a part of a marker's name or of one of its field names
+// (AGENT, PILOT, MIGRATE, host) makes the line print as `PILOT_MIGRATE_<placeholder> host=...`, which the marker
+// patterns below do not match at all: an agent line read as "no agent" would be a migration that switched nobody
+// and still looked complete. The prefix is "_MIGRATE_", not "PILOT_MIGRATE_", so a masked "PILOT" is found as well;
+// a line whose "MIGRATE" is the masked part is found by its own field names. A refusal echoes nothing of the text
+// (a masked value is partly real). A placeholder in any other line (a task name, a recap) does not matter here.
+// Known limit: two vault values that mask the marker's name AND its field names in the same line escape this check
+// (ParseCentralOutcome, which reads a marker the same way, has the same one).
+func migrateMarkersMasked(text string) error {
+	for _, fields := range migrateMarkerFields {
+		if markerLineMasked(text, "_MIGRATE_", fields...) {
+			return maskedOutputError("PILOT_MIGRATE_* 的回報行（來源、目標、agent 與結果的 host、版本、數量與 outcome）")
+		}
+	}
+	return nil
+}
+
 // MigrateSource is what the read-only observation found on the host that runs the manager today.
 type MigrateSource struct {
 	Host    string
@@ -176,6 +207,10 @@ type MigrateResult struct {
 // nobody must not read as "all fine".
 func ParseMigrateObservation(stdout string) (MigrateObservation, error) {
 	text := clean(stdout)
+	// A masked marker is asked about before anything is counted or compared: it is not "malformed" and not "absent".
+	if err := migrateMarkersMasked(text); err != nil {
+		return MigrateObservation{}, err
+	}
 	var obs MigrateObservation
 	if len(migrateSourceLine.FindAllString(text, -1)) != len(migrateSourceMarker.FindAllString(text, -1)) {
 		return MigrateObservation{}, fmt.Errorf("PILOT_MIGRATE_SOURCE 行格式不完整（需要 host、version、agents、active、bytes、volumes、reader）")
@@ -236,6 +271,11 @@ func ParseMigrateObservation(stdout string) (MigrateObservation, error) {
 // parseMigrateAgents reads every agent marker, in the order first seen. The same host reported again with the
 // same outcome is one agent (several plays may print it); with a different outcome it is refused.
 func parseMigrateAgents(text string) ([]MigrateAgent, error) {
+	// A vault value "AGENT" prints the line as `PILOT_MIGRATE_<placeholder> host=...`: no agent line at all, which
+	// would read as an observation of nobody (zero agents, no error). It is refused here by name.
+	if err := migrateMarkersMasked(text); err != nil {
+		return nil, err
+	}
 	if len(migrateAgentLine.FindAllString(text, -1)) != len(migrateAgentMarker.FindAllString(text, -1)) {
 		return nil, fmt.Errorf("PILOT_MIGRATE_AGENT 行格式不完整（需要 host 與 outcome）")
 	}
@@ -264,6 +304,9 @@ func parseMigrateAgents(text string) ([]MigrateAgent, error) {
 // errors. A run that exited 0 without it did not reach the end of the playbook.
 func ParseMigrateResult(stdout string) (MigrateResult, []MigrateAgent, error) {
 	text := clean(stdout)
+	if err := migrateMarkersMasked(text); err != nil {
+		return MigrateResult{}, nil, err
+	}
 	if len(migrateResultLine.FindAllString(text, -1)) != len(migrateResultMarker.FindAllString(text, -1)) {
 		return MigrateResult{}, nil, fmt.Errorf("PILOT_MIGRATE_RESULT 行格式不完整（需要 outcome、source、target、version、agents_switched、agents_pending）")
 	}
@@ -301,9 +344,14 @@ type Recap struct {
 	OK, Changed, Unreachable, Failed int
 }
 
-// ParseRecapHost reads host's counts out of the LAST PLAY RECAP of a run, and whether the host was in it.
+// ParseRecapHost reads host's counts out of the LAST PLAY RECAP of a run, and whether the host was in it. A recap
+// Ansible masked (ansible.RecapMasked: a banner, a host name or a count that holds the placeholder) is not read: the
+// host is not found in it, and CheckMigrateRecap, the caller that decides, asks first and says why.
 func ParseRecapHost(output, host string) (Recap, bool) {
 	text := clean(output)
+	if ansible.RecapMasked(text) {
+		return Recap{}, false
+	}
 	idx := strings.LastIndex(text, "PLAY RECAP")
 	if idx < 0 {
 		return Recap{}, false
@@ -323,7 +371,13 @@ func ParseRecapHost(output, host string) (Recap, bool) {
 
 // CheckMigrateRecap requires BOTH hosts to be in the recap with no failure and no unreachable host: a playbook
 // that exited 0 without having processed the source or the target did not migrate anything (AGENTS.md §5.8).
+//
+// A recap that Ansible masked (issue #455) is neither a pass nor "the host was not processed": it is an error that
+// wraps ansible.ErrMaskedRecap (errors.Is), whatever the lines that happen to parse say.
 func CheckMigrateRecap(output, source, target string) error {
+	if _, _, err := ansible.LocateRecap(clean(output)); err != nil {
+		return fmt.Errorf("PLAY RECAP 被遮蔽，無法確認 %s 與 %s 被處理，不當作成功：%w", source, target, err)
+	}
 	for _, host := range []string{source, target} {
 		recap, ok := ParseRecapHost(output, host)
 		switch {
