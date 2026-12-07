@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,18 +30,23 @@ import (
 // Never run here: the hostname task, a real systemctl, the real /etc/hostname.
 // systemctl and stat are test doubles first on the PATH the play gives its tasks
 // (`environment:`), which is also the PATH the systemd module finds systemctl on.
-// The doubles follow what the real commands print, captured on 2026-11-19 on a
-// development host (Ubuntu 26.04, systemd 259) with TZ=UTC:
+// The doubles follow what the real commands print, captured on a development
+// host (Ubuntu 26.04, systemd 259; internal/spec/testdata/systemd-timestamp has
+// the same capture for three zones and every style):
 //
-//	systemctl show systemd-journald -p ActiveEnterTimestamp --value
-//	    Mon 2026-11-09 01:37:45 UTC
 //	systemctl is-active --quiet <stopped unit>   -> exit 3
 //	systemctl is-active --quiet <unknown unit>   -> exit 4
 //
-// A host whose timezone abbreviation GNU date cannot read (the same command
-// prints "... CST" under TZ=Asia/Taipei) is a different defect, filed as
-// kjelly/pilot#408; the environment here pins TZ=UTC and no case locks the
-// behaviour under CST.
+// and, for the start time, by the model of systemd the test runs under (see
+// systemd_timestamp_utc_behavior_test.go: tsShowStampShell is the shared fake):
+// 251 and later apply --timestamp (so do the 249.11 and 250.4 stable releases, captured on
+// Ubuntu 22.04; they still reject `unix`), 247, 248, 249.0-249.10 and 250.0-250.3 accept it and
+// ignore it (from the upstream source; not observed on a host), 239 rejects it.
+// The play runs in TZ=Asia/Taipei and the fake answers in the TZ it is run with, so
+// a probe that does not run systemctl under TZ=UTC is told "... CST", which uutils
+// date reads as US Central (kjelly/pilot#408). The date implementations and the start
+// times that cannot be read are TestRegression_SystemdStartTimeProbesReadUTCAndFailClosed's
+// matrix; this test is the restart behaviour for every systemd model.
 //
 // `make site-day2-roles-test` runs this with PILOT_REQUIRE_CONTAINER_TESTS=1 (the
 // target's -run regex is a prefix of this test's name; the last test below keeps
@@ -55,10 +61,10 @@ const (
 
 // replicaRsyslogFakeSystemctl answers like systemd for one unit, rsyslog, whose
 // state is in $F3_DIR/state (active, stopped = a known unit that is not running,
-// unknown = no such unit) and whose start time is in $F3_DIR/started. Every call
-// is appended to $F3_DIR/calls. A restart makes it active and stamps now.
-const replicaRsyslogFakeSystemctl = `#!/bin/sh
-d="$F3_DIR"
+// unknown = no such unit) and whose start time (Unix seconds) is in $F3_DIR/started.
+// Every call is appended to $F3_DIR/calls. A restart makes it active and stamps now.
+// The start time is printed by ts_show_stamp for the model in $TS_MODEL.
+const replicaRsyslogFakeSystemctl = "#!/bin/sh\n" + tsShowStampShell + `d="$F3_DIR"
 printf '%s\n' "$*" >> "$d/calls"
 state=$(cat "$d/state")
 case "$1" in
@@ -66,22 +72,24 @@ case "$1" in
     case "$state" in active) exit 0 ;; stopped) exit 3 ;; *) exit 4 ;; esac ;;
   show)
     case "$*" in
-      *ActiveEnterTimestamp*) cat "$d/started" ;;
+      *ActiveEnterTimestamp*) shift; TS_EPOCH=$(cat "$d/started"); TS_MICRO=000000; ts_show_stamp "$@" ;;
       *) printf 'Id=rsyslog.service\nLoadState=loaded\nActiveState=%s\nSubState=running\nUnitFileState=enabled\n' "$state" ;;
     esac ;;
   restart)
     echo active > "$d/state"
-    TZ=UTC date '+%a %Y-%m-%d %H:%M:%S UTC' > "$d/started" ;;
+    "$TS_REAL_DATE" +%s > "$d/started" ;;
   *) echo "unexpected systemctl call: $*" >&2; exit 9 ;;
 esac
 `
 
 // replicaRsyslogFakeStat answers the one stat call the probe makes,
 // `stat -c %Y /etc/hostname`, from a file in the test's temp directory (the
-// real stat, REAL_STAT, so the mtime is the real thing), and refuses every other
+// real stat, REAL_STAT, so the mtime is the real thing), fails like stat does for
+// a file it cannot read while $F3_DIR/stat-fails exists, and refuses every other
 // call.
 const replicaRsyslogFakeStat = `#!/bin/sh
 printf 'stat %s\n' "$*" >> "$F3_DIR/calls"
+if [ -e "$F3_DIR/stat-fails" ]; then echo "stat: cannot statx '/etc/hostname': Permission denied" >&2; exit 1; fi
 if [ "$1" = -c ] && [ "$2" = %Y ] && [ "$3" = /etc/hostname ]; then exec REAL_STAT -c %Y "$F3_DIR/hostname"; fi
 echo "unexpected stat call: $*" >&2
 exit 9
@@ -93,13 +101,26 @@ type replicaRsyslogHost struct {
 	dir           string
 	bin           string
 	hostnameMTime time.Time
+	// model is the systemd the fake systemctl follows, realDate the date(1) it formats with and mode
+	// a start time that cannot be read ("" = readable), as in the shared fake.
+	model    tsModel
+	realDate string
+	mode     string
 }
 
-// newReplicaRsyslogHost builds the doubles. unit is "active", "stopped" or
-// "unknown"; started says when an active rsyslog started relative to the
-// hostname change: "stale" (an hour before it) or "current" (an hour after).
-func newReplicaRsyslogHost(t *testing.T, unit, started string) *replicaRsyslogHost {
+// newReplicaRsyslogHost builds the doubles for one systemd model. unit is
+// "active", "stopped" or "unknown"; started says when an active rsyslog started
+// relative to the hostname change: "stale" (an hour before it) or "current" (an
+// hour after).
+func newReplicaRsyslogHost(t *testing.T, model tsModel, unit, started string) *replicaRsyslogHost {
 	t.Helper()
+	realDate, err := exec.LookPath("date")
+	if err != nil {
+		if os.Getenv("PILOT_REQUIRE_CONTAINER_TESTS") == "1" {
+			t.Fatalf("date not installed: %v (PILOT_REQUIRE_CONTAINER_TESTS=1)", err)
+		}
+		t.Skipf("date not installed: %v", err)
+	}
 	realStat, err := exec.LookPath("stat")
 	if err != nil {
 		if os.Getenv("PILOT_REQUIRE_CONTAINER_TESTS") == "1" {
@@ -107,7 +128,7 @@ func newReplicaRsyslogHost(t *testing.T, unit, started string) *replicaRsyslogHo
 		}
 		t.Skipf("stat not installed: %v", err)
 	}
-	h := &replicaRsyslogHost{dir: t.TempDir(), hostnameMTime: time.Now().Add(-3 * time.Hour).Truncate(time.Second)}
+	h := &replicaRsyslogHost{dir: t.TempDir(), hostnameMTime: time.Now().Add(-3 * time.Hour).Truncate(time.Second), model: model, realDate: realDate}
 	h.bin = filepath.Join(h.dir, "bin")
 	if err := os.Mkdir(h.bin, 0o755); err != nil {
 		t.Fatal(err)
@@ -133,7 +154,7 @@ func newReplicaRsyslogHost(t *testing.T, unit, started string) *replicaRsyslogHo
 	}
 	files := map[string]string{
 		"state":   unit + "\n",
-		"started": startedAt.UTC().Format("Mon 2006-01-02 15:04:05 UTC") + "\n",
+		"started": strconv.FormatInt(startedAt.Unix(), 10) + "\n",
 		"calls":   "",
 	}
 	for name, body := range files {
@@ -189,13 +210,23 @@ func (h *replicaRsyslogHost) readCalls(t *testing.T) []string {
 func (h *replicaRsyslogHost) run(t *testing.T, args ...string) replicaRsyslogRun {
 	t.Helper()
 	playbook := loadYAML(t, filepath.Join("..", "..", "playbooks", "apply", replicaRsyslogPlaybook))
+	mustZone(t, "Asia/Taipei")
+	fixtures, err := filepath.Abs(tsFixtureDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	play := []map[string]any{{
 		"name": "replica rsyslog", "hosts": "localhost", "gather_facts": false, "become": false,
 		"environment": map[string]any{
-			"PATH":   h.bin + string(os.PathListSeparator) + os.Getenv("PATH"),
-			"TZ":     "UTC",
-			"LC_ALL": "C",
-			"F3_DIR": h.dir,
+			"PATH": h.bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			// The host's zone: a probe that does not run systemctl under TZ=UTC is answered in it.
+			"TZ":           "Asia/Taipei",
+			"LC_ALL":       "C",
+			"F3_DIR":       h.dir,
+			"TS_MODEL":     h.model.model,
+			"TS_MODE":      h.mode,
+			"TS_FIXTURES":  fixtures,
+			"TS_REAL_DATE": h.realDate,
 		},
 		"tasks": []any{
 			findNamedTask(t, playbook, replicaRsyslogProbeTask),
@@ -313,45 +344,78 @@ func TestRegression_SiteDay2RolesReplicaRsyslogFollowsTheHostname(t *testing.T) 
 		}
 	}
 
-	t.Run("stale rsyslog is restarted once and the rerun changes nothing", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "active", "stale")
-		before := h.started(t)
-		check(t, h.run(t), want{probe: "stale", restarts: 1, changed: true})
-		if after := h.started(t); after == before {
-			t.Errorf("rsyslog start time is still %q after the restart", after)
-		}
-		// The restarted rsyslog is newer than /etc/hostname: effective state, so
-		// the second run does not restart it again.
-		check(t, h.run(t), want{probe: "current", restarts: 0})
-	})
-	t.Run("rsyslog started after the hostname change is left alone", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "active", "current")
-		check(t, h.run(t), want{probe: "current"})
-	})
-	t.Run("a stopped rsyslog is not started or restarted", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "stopped", "stale")
-		check(t, h.run(t), want{probe: "not-running"})
-	})
-	t.Run("a host without rsyslog is not touched", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "unknown", "stale")
-		check(t, h.run(t), want{probe: "not-running"})
-	})
-	t.Run("--check with a stale rsyslog still runs the probe and reports the restart without doing it", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "active", "stale")
-		before := h.started(t)
-		check(t, h.run(t, "--check"), want{probe: "stale", restarts: 0, changed: true})
-		if after := h.started(t); after != before {
-			t.Errorf("--check changed rsyslog's start time from %q to %q", before, after)
-		}
-	})
-	t.Run("--check with a current rsyslog reports no change", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "active", "current")
-		check(t, h.run(t, "--check"), want{probe: "current"})
-	})
-	t.Run("--tags R1 with a stale rsyslog restarts it", func(t *testing.T) {
-		h := newReplicaRsyslogHost(t, "active", "stale")
-		check(t, h.run(t, "--tags", "R1"), want{probe: "stale", restarts: 1, changed: true})
-	})
+	for _, model := range tsModels {
+		t.Run(model.name, func(t *testing.T) {
+			t.Run("stale rsyslog is restarted once and the rerun changes nothing", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "active", "stale")
+				before := h.started(t)
+				check(t, h.run(t), want{probe: "stale", restarts: 1, changed: true})
+				if after := h.started(t); after == before {
+					t.Errorf("rsyslog start time is still %q after the restart", after)
+				}
+				// The restarted rsyslog is newer than /etc/hostname: effective state, so
+				// the second run does not restart it again.
+				check(t, h.run(t), want{probe: "current", restarts: 0})
+			})
+			t.Run("rsyslog started after the hostname change is left alone", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "active", "current")
+				check(t, h.run(t), want{probe: "current"})
+			})
+			t.Run("a stopped rsyslog is not started or restarted", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "stopped", "stale")
+				check(t, h.run(t), want{probe: "not-running"})
+			})
+			t.Run("a host without rsyslog is not touched", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "unknown", "stale")
+				check(t, h.run(t), want{probe: "not-running"})
+			})
+			t.Run("--check with a stale rsyslog still runs the probe and reports the restart without doing it", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "active", "stale")
+				before := h.started(t)
+				check(t, h.run(t, "--check"), want{probe: "stale", restarts: 0, changed: true})
+				if after := h.started(t); after != before {
+					t.Errorf("--check changed rsyslog's start time from %q to %q", before, after)
+				}
+			})
+			t.Run("--check with a current rsyslog reports no change", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "active", "current")
+				check(t, h.run(t, "--check"), want{probe: "current"})
+			})
+			t.Run("--tags R1 with a stale rsyslog restarts it", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "active", "stale")
+				check(t, h.run(t, "--tags", "R1"), want{probe: "stale", restarts: 1, changed: true})
+			})
+			// A start time that cannot be read is stale, not current (kjelly/pilot#408). The hostname
+			// file is older than today's midnight, which is what `date -d ""` is, and older than every
+			// reading of a foreign "... CST", so a probe that read those as a start time says "current".
+			for _, mode := range []string{"never", "na", "fail", "foreign", "garbage"} {
+				t.Run("a start time that cannot be read ("+mode+") is stale and rsyslog is restarted", func(t *testing.T) {
+					h := newReplicaRsyslogHost(t, model, "active", "current")
+					h.mode = mode
+					h.setHostnameMTime(t, tsUnreadableFile())
+					check(t, h.run(t), want{probe: "stale", restarts: 1, changed: true})
+				})
+			}
+			// stat failing used to leave `renamed` empty: `[ "$started" -lt "" ]` is an error, which is
+			// false, so the probe said "current" for a hostname file it could not read.
+			t.Run("a /etc/hostname whose mtime cannot be read is stale and rsyslog is restarted", func(t *testing.T) {
+				h := newReplicaRsyslogHost(t, model, "active", "current")
+				if err := os.WriteFile(filepath.Join(h.dir, "stat-fails"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				check(t, h.run(t), want{probe: "stale", restarts: 1, changed: true})
+			})
+		})
+	}
+}
+
+// setHostnameMTime sets the mtime of the fake /etc/hostname.
+func (h *replicaRsyslogHost) setHostnameMTime(t *testing.T, mtime time.Time) {
+	t.Helper()
+	h.hostnameMTime = mtime
+	if err := os.Chtimes(filepath.Join(h.dir, "hostname"), mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The test above only runs under `make site-day2-roles-test` if that target's

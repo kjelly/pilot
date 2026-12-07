@@ -220,11 +220,26 @@
   changed_when: false
   when: siem_forwarding_enabled | bool or wazuh_forward_had_config | default(false)
 
+# TZ=UTC makes every systemd version print `... UTC`. The default text ends in the local
+# zone's abbreviation, which uutils date reads as US Central (CST in Asia/Taipei is 14 h
+# off), and an empty answer would be read as midnight today. The probe does not depend on
+# `--timestamp`: upstream `systemctl show` applied it only from systemd 251 (a59e5c625d); the
+# v249 and v250 stable branches backported it in 249.11 and 250.4, so Ubuntu 22.04's 249.11
+# honours it (captured on a VM). 247, 248, 249.0-249.10 and 250.0-250.3 accept the option and
+# ignore it (from the upstream source; not observed on a host), and 239 rejects it. `unix`
+# exists only from 251. `--timestamp=us` is tried first for the microseconds and the call is
+# repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
+# only err towards restarting, never away from it).
+# A start time that does not end in UTC, or cannot be read at all, is `pending`, so the
+# reader is restarted below (kjelly/pilot#408).
 - name: "Wazuh: detect pending reader/TLS/config reload"
   ansible.builtin.shell:
     executable: /bin/sh
     cmd: |
-      started=$(date -d "$(systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog)" +%s.%N) || { echo pending; exit 0; }
+      v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
+        v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
+      case "$v" in *' UTC') started=$(date -d "$v" +%s.%N) || started= ;; *) started= ;; esac
+      [ -n "$started" ] || { echo pending; exit 0; }
       find /etc/rsyslog.d/pilot-wazuh /etc/rsyslog.d/pilot-relp-wazuh-sender /etc/rsyslog.d/31-pilot-wazuh.conf /etc/rsyslog.d/09-pilot-omrelp.conf -type f -printf '%T@\n' 2>/dev/null | awk -v s="$started" '$1 > s {p=1} END {if(p) print "pending"}'
   register: wazuh_reload_pending
   changed_when: false
