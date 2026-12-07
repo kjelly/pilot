@@ -220,8 +220,9 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
     （journal 的 `reader.external_invocations` 記下前後的 pid／啟動時間／invocation id），還原舊 stack，交易以
     `central upgrade failed; previous images, data and availability recovered` 結束，journal 清掉。recovery 不停止也不啟動 reader，
     queue 與 cursor 不動。新 invocation 若不是同一個 executable／policy（例如重啟之間套件更新了），改以
-    `recovery reader differs from the admitted native policy` 或 `adopted reader differs from admitted executable/privileges/MAC` 拒絕，journal 保留；**這幾種拒絕發生在還原舊 stack 之前，
-    central stack 此時仍是停止的**（不是已回到升級前的狀態），處置見 4.5。
+    `recovery reader differs from the admitted native policy` 或 `adopted reader differs from admitted executable/privileges/MAC`，或 `reader invocation changed during re-admission` 拒絕，journal 保留；**這幾種拒絕發生在還原舊 stack 之前**
+    （recovery 還沒有執行 compose up），central stack 維持拒絕當下的狀態：producer 已停止的階段是停止的，更早的階段可能仍在運行或只停了一部分。
+    先不要假設已回到升級前的狀態，處置見 4.5。
   - **reader 沒有在運作**（inactive、failed，或 30 秒後仍在啟動／停止中）：recovery **不**替它啟動，也不採用任何東西；它先還原舊 stack
     與 producer，再以 `reader stopped outside the transaction before any reader effect; producers restored, start the reader and rerun recovery`
     拒絕，journal 與 writer 保留。自動的失敗路徑（升級指令本身）只會顯示外層的
@@ -359,9 +360,9 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
 | `reader prestart differs from authenticated Ubuntu member` | prestart 成員的屬主或權限不是套件預設 | 重裝該套件 |
 | `reader invocation changed outside a recorded exposure` | 交易在 admission 之後、第一次暫停 reader 之前，rsyslog 被交易之外重啟（新的 invocation）。前進的路徑拒絕並取消交易，不放寬 | 見 4.3「交易進行中不要重啟或停止 rsyslog」；reader 在運作時 recovery 會採用新的 invocation，不需要手動處理 |
 | `reader stopped outside the transaction before any reader effect; producers restored, start the reader and rerun recovery` | 取消一個尚未對 reader 做任何事的交易時，`rsyslog.service` 或 `syslog.socket` 不是 active（被人停止、crash，或 30 秒後仍在轉換）。recovery 已還原舊 stack 與 producer，**沒有**替 reader 啟動，journal 與 writer 保留。自動路徑只顯示外層的 `central upgrade failed AND recovery failed; persistent journal retained` | 啟動 rsyslog 並確認兩個 unit 都是 active，再以同一個 owner 明示 recovery 重跑（見 4.3）；不要手動改 journal |
-| `recovery reader differs from the admitted native policy` | 重啟後的 reader 的 static native policy 與 admission 記錄的不同（unit 屬性、unit／drop-in 檔案、prestart 成員或 boot 任一項改變）；取消不採用它。舊 stack **尚未還原，仍是停止的**，journal 與 writer 保留 | 把 unit policy 改回 admission 當時的樣子（或確認變更是預期的，之後重新開始交易），重啟 rsyslog，再以同一個 owner 明示 recovery 重跑（recovery 成功時才會還原 stack） |
-| `adopted reader differs from admitted executable/privileges/MAC` | 重啟後的 reader 的 executable、argv、executable hash、uid／gid、AppArmor profile 或 boot 與 admission 記錄的不同；取消不採用它。舊 stack **尚未還原，仍是停止的**，journal 與 writer 保留。常見原因：rsyslog 套件在交易期間被更新（重啟之後跑的是新的執行檔，hash 不同），或 unit 被改成另一個帳號、argv 或 AppArmor profile，或主機重開機（boot 不同） | 先確認這個變更是不是預期的（`dpkg -l rsyslog`、`systemctl cat rsyslog.service`、`aa-status`）。不是預期的：讓 reader 回到 admission 當時的執行檔與身分，重啟 rsyslog，以同一個 owner 明示 recovery 重跑（見 4.3）。是套件更新而無法回到原版本：沒有可靠的續行路徑，見 4.3「交易進行中」的說明（kjelly/pilot#493 追蹤）；保留 journal 與 `/var/backups/pilot/wazuh` 的備份，不要手動改 journal，回報後人工處理 |
-| `reader invocation changed during re-admission` | recovery 讀到 reader 的 invocation 之後、重新 admission 之前，rsyslog 又被重啟了一次；沒有採用任何東西，舊 stack **尚未還原，仍是停止的**，journal 與 writer 保留 | 等 rsyslog 穩定後以同一個 owner 明示 recovery 重跑 |
+| `recovery reader differs from the admitted native policy` | 重啟後的 reader 的 static native policy 與 admission 記錄的不同（unit 屬性、unit／drop-in 檔案、prestart 成員或 boot 任一項改變）；取消不採用它。舊 stack **尚未還原**（recovery 還沒有執行 compose up，stack 維持拒絕當下的狀態，可能是停止、部分停止或仍在運行），journal 與 writer 保留 | 把 unit policy 改回 admission 當時的樣子（或確認變更是預期的，之後重新開始交易），重啟 rsyslog，再以同一個 owner 明示 recovery 重跑（recovery 成功時才會還原 stack） |
+| `adopted reader differs from admitted executable/privileges/MAC` | 重啟後的 reader 的 executable、argv、executable hash、uid／gid、AppArmor profile 或 boot 與 admission 記錄的不同；取消不採用它。舊 stack **尚未還原**（recovery 還沒有執行 compose up，stack 維持拒絕當下的狀態，可能是停止、部分停止或仍在運行），journal 與 writer 保留。常見原因：rsyslog 套件在交易期間被更新（重啟之後跑的是新的執行檔，hash 不同），或 unit 被改成另一個帳號、argv 或 AppArmor profile，或主機重開機（boot 不同） | 先確認這個變更是不是預期的（`dpkg -l rsyslog`、`systemctl cat rsyslog.service`、`aa-status`）。不是預期的：讓 reader 回到 admission 當時的執行檔與身分，重啟 rsyslog，以同一個 owner 明示 recovery 重跑（見 4.3）。是套件更新而無法回到原版本：沒有可靠的續行路徑，見 4.3「交易進行中」的說明（kjelly/pilot#493 追蹤）；保留 journal 與 `/var/backups/pilot/wazuh` 的備份，不要手動改 journal，回報後人工處理 |
+| `reader invocation changed during re-admission` | recovery 讀到 reader 的 invocation 之後、重新 admission 之前，rsyslog 又被重啟了一次；沒有採用任何東西，舊 stack **尚未還原**（recovery 還沒有執行 compose up，stack 維持拒絕當下的狀態，可能是停止、部分停止或仍在運行），journal 與 writer 保留 | 等 rsyslog 穩定後以同一個 owner 明示 recovery 重跑 |
 
 ## 5. Indexer JVM heap（Issue #505）
 
