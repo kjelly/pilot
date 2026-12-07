@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -177,6 +178,74 @@ func TestRegression_LogServerNetworkCheckHelper(t *testing.T) {
 		c.expect(0, "", "check", "udp")
 	})
 
+	// C15/C16 also hold when a protocol is not configured: rsyslogd must not
+	// still hold a socket of this receiver for it (a disabled UDP that kept
+	// listening, a disabled receiver that kept its TCP socket).
+	t.Run("a protocol that is no longer configured has no socket left", func(t *testing.T) {
+		c := newNetCheck(t)
+		// Applied with both transports, then UDP is switched off.
+		c.write(c.conf, both)
+		c.setSockets(ownBoth, ownUDP)
+		c.expect(0, "changed", "record")
+		c.write(c.conf, tcpOnly)
+		// The record still lists the UDP socket and rsyslogd still holds it.
+		c.expect(0, "", "check", "tcp")
+		c.expect(1, "", "check", "udp")
+		// The apply restarted rsyslog and recorded the new state: the socket is gone.
+		c.setSockets(ownBoth, "")
+		c.expect(0, "changed", "record")
+		c.expect(0, "", "check", "udp")
+		c.expect(0, "", "check", "tcp")
+		// Something brings the socket back at the managed address: the record
+		// no longer lists it, the bind address it keeps still tells whose it is.
+		c.setSockets(ownBoth, ownUDP)
+		c.expect(1, "", "check", "udp")
+		c.expect(0, "", "check", "tcp")
+		// Not this receiver's: another program, another address, a wildcard.
+		for name, line := range map[string]string{
+			"another program on the managed address": udpLine("10.9.0.5:5515", "docker-proxy"),
+			"rsyslogd on another address":            udpLine("192.0.2.9:5000", "rsyslogd"),
+			"rsyslogd on a wildcard":                 udpLine("0.0.0.0:5515", "rsyslogd"),
+		} {
+			c.setSockets(ownBoth, line)
+			if code, out, errText := c.run("check", "udp"); code != 0 || out != "" {
+				t.Errorf("%s: exit %d stdout %q stderr %q, want exit 0", name, code, out, errText)
+			}
+		}
+
+		// Disabled: the drop-in goes away and so does the record's list, the
+		// record keeps the address the receiver was bound to.
+		if err := os.Remove(c.conf); err != nil {
+			t.Fatal(err)
+		}
+		c.setSockets("", "")
+		c.expect(0, "changed", "record")
+		raw, err := os.ReadFile(c.state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"bind": "10.9.0.5"`) || !strings.Contains(string(raw), `"sockets": []`) {
+			t.Errorf("a disabled receiver's record must keep its bind address and list no socket:\n%s", raw)
+		}
+		c.expect(0, "", "check", "tcp")
+		c.expect(0, "", "check", "udp")
+		c.setSockets(ownBoth, "")
+		c.expect(1, "", "check", "tcp")
+		c.expect(0, "", "check", "udp")
+		// The SIEM receiver's own wildcard socket is not the external receiver's.
+		c.setSockets(tcpLine("0.0.0.0:514", "rsyslogd")+tcpLine("[::]:514", "rsyslogd"), "")
+		c.expect(0, "", "check", "tcp")
+		c.setSockets("", udpLine("10.9.0.5:5515", "rsyslogd"))
+		c.expect(1, "", "check", "udp")
+	})
+
+	t.Run("a host that never had the receiver has no address to look at", func(t *testing.T) {
+		c := newNetCheck(t)
+		c.setSockets(tcpLine("10.9.0.5:5514", "rsyslogd"), udpLine("10.9.0.5:5515", "rsyslogd"))
+		c.expect(0, "", "check", "tcp")
+		c.expect(0, "", "check", "udp")
+	})
+
 	t.Run("rulesets", func(t *testing.T) {
 		c := newNetCheck(t)
 		c.write(c.conf, both)
@@ -190,6 +259,15 @@ func TestRegression_LogServerNetworkCheckHelper(t *testing.T) {
 			"an input uses the SIEM ruleset":                strings.Replace(both, `port="5514" ruleset="networkReceiver"`, `port="5514" ruleset="siemReceiver"`, 1),
 			"the ruleset does not start with the allowlist": strings.Replace(both, `if ($fromhost-ip != "10.9.0.20" and $fromhost-ip != "10.9.0.21") then {`, `if ($fromhost-ip == "10.9.0.99") then {`, 1),
 			"imudp is not loaded":                           strings.Replace(both, `module(load="imudp")`, "", 1),
+			// A drop that does not stop lets a sender that is not allowed reach the action.
+			"the drop does not stop": regexp.MustCompile(`then \{\s*stop\s*\}`).ReplaceAllString(both,
+				"then {\n        set $!dropped = \"1\"\n    }"),
+			"the drop does something besides stopping": regexp.MustCompile(`then \{\s*stop\s*\}`).ReplaceAllString(both,
+				"then {\n        set $!dropped = \"1\"\n        stop\n    }"),
+			"the allowlist is joined with or":        strings.Replace(both, `"10.9.0.20" and $fromhost-ip`, `"10.9.0.20" or $fromhost-ip`, 1),
+			"the allowlist is not an exact match":    strings.Replace(both, `$fromhost-ip != "10.9.0.21"`, `$fromhost-ip startswith "10.9.0"`, 1),
+			"a statement follows the allowlist drop": strings.Replace(both, "    action(type=\"omfile\"", "    set $!seen = \"1\"\n    action(type=\"omfile\"", 1),
+			"the ruleset has no final stop":          both[:strings.LastIndex(both, "    stop\n}")] + "}\n" + both[strings.LastIndex(both, "}\n")+2:],
 		}
 		for name, text := range bad {
 			if text == both {

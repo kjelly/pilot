@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -25,14 +26,55 @@ func netGateBase(state string) map[string]any {
 		"siem_receiver_relp_enabled":          false,
 		"siem_receiver_tcp_port":              "514",
 		"siem_network_state_file":             state,
+		"siem_network_conf":                   "/etc/rsyslog.d/20-pilot-network-receiver.conf",
 		"ansible_os_family":                   "Debian",
+	}
+}
+
+// fakeSSDir writes an `ss` that lists tcp for -Hlntp and udp for -Hlnup, in
+// ss's own format, and returns the directory to put first on PATH.
+func fakeSSDir(t *testing.T, tcp, udp string) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$1\" in\n-Hlntp) cat \"" + filepath.Join(dir, "tcp") + "\" ;;\n-Hlnup) cat \"" +
+		filepath.Join(dir, "udp") + "\" ;;\n*) exit 2 ;;\nesac\n"
+	for name, content := range map[string]string{"ss": script, "tcp": tcp, "udp": udp} {
+		mode := os.FileMode(0o644)
+		if name == "ss" {
+			mode = 0o755
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// writeNetworkState writes an applied-state record that lists sockets, as
+// `pilot-log-server-network-check record` would.
+func writeNetworkState(t *testing.T, path string, sockets ...map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"digest": "x", "sockets": sockets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
 // runNetworkGates runs the pre-task gates of the external receiver (the
 // tasks of tasks/log-server-network-inputs.yml) through Ansible and returns
-// the facts they set, or the failing task and its message.
+// the facts they set, or the failing task and its message. The host's real
+// `ss` answers the port gate.
 func runNetworkGates(t *testing.T, vars map[string]any) (map[string]any, string) {
+	return runNetworkGatesWithSS(t, vars, "")
+}
+
+// runNetworkGatesWithSS is runNetworkGates with the `ss` of ssDir (see
+// fakeSSDir) first on PATH, so that the port gate sees listeners the test
+// chooses, including ones held by a program called rsyslogd.
+func runNetworkGatesWithSS(t *testing.T, vars map[string]any, ssDir string) (map[string]any, string) {
 	t.Helper()
 	raw, err := os.ReadFile("../../playbooks/apply/tasks/log-server-network-inputs.yml")
 	if err != nil {
@@ -52,7 +94,17 @@ func runNetworkGates(t *testing.T, vars map[string]any) (map[string]any, string)
 	tasks = append(tasks, showTask([]string{
 		"siem_network_on", "siem_network_tcp_on", "siem_network_udp_on", "siem_network_tcp_port_n",
 		"siem_network_udp_port_n", "siem_network_bind", "siem_network_senders", "siem_network_recorded_sockets"}))
-	return tryInventoryPlay(t, "log-server", vars, tasks, nil)
+	play := map[string]any{
+		"name": "gates", "hosts": "log-server", "gather_facts": false, "become": false,
+		"vars": vars, "tasks": tasks,
+	}
+	if ssDir != "" {
+		play["environment"] = map[string]any{"PATH": ssDir + ":" + os.Getenv("PATH")}
+	}
+	inv := map[string]any{"all": map[string]any{"children": map[string]any{
+		"log-server": map[string]any{"hosts": map[string]any{"localhost": localHostVars()}},
+	}}}
+	return tryInventoryPlaysIn(t, inv, nil, []map[string]any{play})
 }
 
 // TestRegression_LogServerNetworkGates runs the gates of the external
@@ -180,6 +232,104 @@ func TestRegression_LogServerNetworkGates(t *testing.T) {
 			t.Errorf("a free port was refused: %s", failed)
 		}
 	})
+}
+
+// TestRegression_LogServerNetworkPortGate drives the port gate of the
+// external receiver ("Gate: the external syslog ports are free") with a fake
+// `ss`, for both transports. A socket on the receiver's port that is not
+// this receiver's own is refused; so is one that rsyslogd holds at exactly the
+// bind address when the applied-state record has no entry for it (that is
+// what stops a hand-written rsyslog input being silently adopted, and a rerun
+// after an apply killed before it recorded); rsyslogd's own recorded socket
+// passes, so an idempotent rerun works. Each refusal must say what is true.
+func TestRegression_LogServerNetworkPortGate(t *testing.T) {
+	requireSiemReceiverTools(t)
+	const bind = "10.9.0.5"
+	rec := func(proto string) map[string]any {
+		return map[string]any{"proto": proto, "address": bind, "port": 5514}
+	}
+	const (
+		foreignMsg    = "A socket this role did not create"
+		unrecordedMsg = "applied-state record"
+	)
+	cases := []struct {
+		name       string
+		tcp, udp   string
+		udpOn      bool
+		recorded   []map[string]any // nil = no record file
+		wantFail   bool
+		wantMsg    []string
+		wantNotMsg []string
+	}{
+		{name: "nothing listens, tcp only", udpOn: false},
+		{name: "nothing listens, tcp and udp", udpOn: true},
+		{name: "udp port held by another program on a wildcard", udp: udpLine("0.0.0.0:5514", "dnsmasq"), udpOn: true,
+			wantFail: true, wantMsg: []string{foreignMsg}, wantNotMsg: []string{unrecordedMsg}},
+		{name: "udp port held by another program on a star wildcard", udp: udpLine("*:5514", "dnsmasq"), udpOn: true,
+			wantFail: true, wantMsg: []string{foreignMsg}, wantNotMsg: []string{unrecordedMsg}},
+		{name: "udp port held by another program on the bind address", udp: udpLine(bind+":5514", "chronyd"), udpOn: true,
+			wantFail: true, wantMsg: []string{foreignMsg}, wantNotMsg: []string{unrecordedMsg}},
+		{name: "udp port held, udp not wanted", udp: udpLine("0.0.0.0:5514", "dnsmasq"), udpOn: false},
+		{name: "another udp port is busy", udp: udpLine(bind+":5999", "dnsmasq"), udpOn: true},
+		{name: "the same udp port on another address", udp: udpLine("192.0.2.9:5514", "dnsmasq"), udpOn: true},
+		{name: "tcp port held by another program", tcp: tcpLine("0.0.0.0:5514", "docker-proxy"), udpOn: false,
+			wantFail: true, wantMsg: []string{foreignMsg}, wantNotMsg: []string{unrecordedMsg}},
+		{name: "rsyslogd's own wildcard input on the port is not the receiver's", tcp: tcpLine("0.0.0.0:5514", "rsyslogd"), udpOn: false,
+			recorded: []map[string]any{rec("tcp")},
+			wantFail: true, wantMsg: []string{foreignMsg}, wantNotMsg: []string{unrecordedMsg}},
+		{name: "rerun: rsyslogd holds the recorded tcp socket", tcp: tcpLine(bind+":5514", "rsyslogd"), udpOn: false,
+			recorded: []map[string]any{rec("tcp")}},
+		{name: "rerun: rsyslogd holds the recorded tcp and udp sockets", tcp: tcpLine(bind+":5514", "rsyslogd"),
+			udp: udpLine(bind+":5514", "rsyslogd"), udpOn: true, recorded: []map[string]any{rec("tcp"), rec("udp")}},
+		{name: "rsyslogd holds the tcp socket but the record is missing", tcp: tcpLine(bind+":5514", "rsyslogd"), udpOn: false,
+			wantFail: true, wantMsg: []string{unrecordedMsg, "interrupted", "20-pilot-network-receiver.conf", "remove"},
+			wantNotMsg: []string{"Pick another port", foreignMsg}},
+		{name: "rsyslogd holds the tcp socket but the record lists another port", tcp: tcpLine(bind+":5514", "rsyslogd"), udpOn: false,
+			recorded:   []map[string]any{{"proto": "tcp", "address": bind, "port": 5516}},
+			wantFail:   true,
+			wantMsg:    []string{unrecordedMsg, "interrupted"},
+			wantNotMsg: []string{"Pick another port", foreignMsg}},
+		{name: "rsyslogd holds the udp socket but only tcp is recorded", tcp: tcpLine(bind+":5514", "rsyslogd"),
+			udp: udpLine(bind+":5514", "rsyslogd"), udpOn: true, recorded: []map[string]any{rec("tcp")},
+			wantFail: true, wantMsg: []string{unrecordedMsg, "interrupted"}, wantNotMsg: []string{"Pick another port", foreignMsg}},
+		{name: "rsyslogd holds the udp socket, the record is empty", udp: udpLine(bind+":5514", "rsyslogd"), udpOn: true,
+			recorded: []map[string]any{},
+			wantFail: true, wantMsg: []string{unrecordedMsg, "interrupted"}, wantNotMsg: []string{"Pick another port", foreignMsg}},
+		{name: "another program on tcp and an unrecorded udp socket: both are said", tcp: tcpLine("0.0.0.0:5514", "docker-proxy"),
+			udp: udpLine(bind+":5514", "rsyslogd"), udpOn: true,
+			wantFail: true, wantMsg: []string{foreignMsg, unrecordedMsg, "interrupted"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			state := filepath.Join(t.TempDir(), "network-syslog-state.json")
+			if tc.recorded != nil {
+				writeNetworkState(t, state, tc.recorded...)
+			}
+			vars := netGateBase(state)
+			vars["siem_network_syslog_udp_enabled"] = tc.udpOn
+			_, failed := runNetworkGatesWithSS(t, vars, fakeSSDir(t, tc.tcp, tc.udp))
+			if !tc.wantFail {
+				if failed != "" {
+					t.Fatalf("the port gate refused a setting it must accept: %s", failed)
+				}
+				return
+			}
+			if !strings.HasPrefix(failed, "Gate: the external syslog ports are free") {
+				t.Fatalf("stopped at %q, want a refusal of the port gate", failed)
+			}
+			for _, want := range tc.wantMsg {
+				if !strings.Contains(failed, want) {
+					t.Errorf("the message does not say %q:\n%s", want, failed)
+				}
+			}
+			for _, not := range tc.wantNotMsg {
+				if strings.Contains(failed, not) {
+					t.Errorf("the message says %q, which is not what happened:\n%s", not, failed)
+				}
+			}
+		})
+	}
 }
 
 // TestRegression_LogServerNetworkPortsStayOutOfTheGlobalFirewall: the

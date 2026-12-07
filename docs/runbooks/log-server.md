@@ -127,6 +127,19 @@ block/rescue 還原本輪前的 drop-in、logrotate、TLS profile 與材料；
   與目前的 drop-in 是否一致，不看 systemd 時間戳；失敗時回復設定檔並重啟，沒有改到的主機不動。
   停用或換埠後，上次記錄的 socket 必須已消失才算成功。
 - 輪替：`net-*/network.log` 與其他落地檔同一份 `siem-incoming` 政策，輪替身分相同。
+- 被中斷的 apply 之後 rerun 被拒絕：訊息是 `rsyslogd already holds the socket … but the applied-state record … has no entry for it`。
+  常見原因是上一次 apply 在 rsyslog 重啟之後、寫入紀錄之前被中斷（或有人手寫了同位址同埠的 rsyslog input）；
+  這時 pilot 無法證明那個 socket 是自己的，所以寧可拒絕也不接管。復原：在這台主機上先
+  `rm /etc/rsyslog.d/20-pilot-network-receiver.conf`（或 `systemctl stop rsyslog`），讓 rsyslogd 放掉該 socket
+  （`ss -Hlntp`／`ss -Hlnup` 確認 `<綁定位址>:<port>` 已沒有 rsyslogd），再重新 apply；
+  apply 會重新渲染 drop-in、重啟、驗證 socket 並寫入紀錄。`/var/lib/pilot/log-server/network-syslog-state.json`
+  不要手改。socket 若是別的程式持有（訊息是 `A socket this role did not create already listens …`），改埠或位址，pilot 不會停掉它。
+- 已知限制（不在這個版本處理）：`networkReceiver` ruleset 與 SIEM 接收端共用 rsyslog 的主佇列，
+  allowlist 之外的來源在被丟棄之前仍會消耗接收與佇列資源，來源位址可偽造（UDP、明文 TCP）時更是如此；
+  大量未授權流量可能擠壓同一台主機的正常 SIEM 接收。擋住它是網路邊界（交換器 ACL、站台防火牆）的責任，
+  這個接收器不提供限速或獨立佇列。
+- Loki：`log-shipping` 的 Promtail 以路徑 `siem_log_root/<目錄>/<檔>.log` 取 `host` label，所以這些檔案在 Loki 的
+  label 會是 `host=net-<來源 IP>`（不是設備名稱，也不是 `pilot_host`；detection-engine 不讀這些日誌，見設計 spec §3）。
 - 不在這個版本：EL9（SELinux 埠標籤與 `fromhost-ip` 行為另案）、RELP 與外部設備並存、
   設備端的 TLS、依設備分流到不同 ruleset。
 

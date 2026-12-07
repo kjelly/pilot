@@ -24,7 +24,12 @@ Modes (the first argument):
                             its content changed
   check state|tcp|udp|rulesets
                             spec rows C14-C17: exit 0 when they hold. A reason
-                            goes to stderr, never to stdout.
+                            goes to stderr, never to stdout. `check tcp|udp`
+                            also fails when rsyslogd still holds a socket of
+                            that protocol this receiver no longer configures:
+                            one the record lists, or any one on an address the
+                            receiver has bound (the record keeps that address
+                            as `bind` even while the receiver is disabled).
 """
 import hashlib
 import json
@@ -153,7 +158,11 @@ def mode_verify():
 
 
 def mode_record():
-    state = {'digest': digest(), 'sockets': wanted_sockets()}
+    sockets = wanted_sockets()
+    # The address the receiver last bound, kept while it is disabled so that a
+    # socket left behind at it can still be told from someone else's.
+    bind = sockets[0]['address'] if sockets else (recorded() or {}).get('bind', '')
+    state = {'bind': bind, 'digest': digest(), 'sockets': sockets}
     text = json.dumps(state, indent=2, sort_keys=True) + '\n'
     if STATE_FILE.is_file() and STATE_FILE.read_text() == text:
         return
@@ -182,14 +191,41 @@ def check_state():
         fail('the ' + RULESET + ' ruleset is configured outside the managed drop-in: ' + ', '.join(stale))
 
 
+def stale_sockets(proto, wanted):
+    """Sockets of proto that rsyslogd holds for this receiver although the
+    drop-in no longer asks for them.
+
+    Two sources: a socket the applied-state record lists (it was applied once,
+    it is not wanted now), and, when no socket of this protocol is wanted at
+    all, any socket of the protocol that rsyslogd holds on an address the
+    receiver has bound (the wanted sockets', the record's and its `bind`).
+    Another service's socket, or rsyslogd's own on another address (the SIEM
+    receiver listens on a wildcard), is not this receiver's.
+    """
+    state = recorded() or {}
+    stale = [s for s in state.get('sockets', [])
+             if s['proto'] == proto and s not in wanted and listening(s)]
+    if not wanted:
+        addresses = {s['address'] for s in wanted_sockets()}
+        addresses |= {s['address'] for s in state.get('sockets', [])}
+        addresses.add(state.get('bind', ''))
+        addresses.discard('')
+        for address, port, mine in listeners(proto):
+            socket = {'proto': proto, 'address': address, 'port': port}
+            if mine and address in addresses and socket not in stale:
+                stale.append(socket)
+    return stale
+
+
 def check_proto(proto):
     wanted = [s for s in wanted_sockets() if s['proto'] == proto]
-    if not wanted:
-        # Nothing is asked for: the managed file must not hold a socket of this protocol.
-        return
     for socket in wanted:
         if not held_by_rsyslogd(socket):
             fail('rsyslogd does not hold %(proto)s %(address)s:%(port)d' % socket)
+    stale = stale_sockets(proto, wanted)
+    if stale:
+        fail('rsyslogd still holds the ' + proto + ' socket ' + ', '.join(
+            '%(address)s:%(port)d' % s for s in stale) + ' that the network receiver no longer configures')
 
 
 def check_rulesets():
@@ -216,10 +252,19 @@ def check_rulesets():
         fail('the ' + RULESET + ' ruleset may only write files, found: ' + ','.join(actions))
     if re.search(r'\b(call|call_indexed|include)\b', body.group(1)):
         fail('the ' + RULESET + ' ruleset must not call another ruleset')
-    # The allowlist comparison comes first: a stop before the single action.
+    # The allowlist comparison comes first, it drops everything else with a
+    # stop and nothing but a stop, and only the one omfile action follows it,
+    # also ending in a stop: a drop that falls through would let a sender
+    # that is not allowed reach the action.
     first = body.group(1).lstrip()
     if not first.startswith('if ($fromhost-ip != '):
         fail('the ' + RULESET + ' ruleset must start by dropping senders that are not allowed')
+    allow = re.match(r'if \(\$fromhost-ip != "[0-9.]+"(?: and \$fromhost-ip != "[0-9.]+")*\) then \{\s*stop\s*\}',
+                     first)
+    if allow is None:
+        fail('the ' + RULESET + ' ruleset must drop senders that are not allowed with a stop and nothing else')
+    if re.fullmatch(r'\s*action\([^)]*\)\s*stop\s*', first[allow.end():]) is None:
+        fail('the ' + RULESET + ' ruleset must be the allowlist drop, one omfile action and a final stop')
     if any(item.get('type') == 'imudp' for item in inputs(NETWORK_CONF)) and 'module(load="imudp")' not in text:
         fail('the network receiver has a UDP input but does not load imudp')
 

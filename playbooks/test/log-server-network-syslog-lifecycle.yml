@@ -49,8 +49,14 @@
         cmd: |
           set -eu
           ss -Hlntp | grep -E '[:.]5516 ' | grep -q '"rsyslogd"'
-          ! ss -Hlntp | grep -qE '{{ chain_address | regex_escape }}:5514 '
-          ! ss -Hlnup | grep -qE '[:.]5514 .*"rsyslogd"'
+          # A negated pipeline never stops a set -e script, so a socket that
+          # must be gone is tested with an explicit if.
+          if ss -Hlntp | grep -qE '{{ chain_address | regex_escape }}:5514 '; then
+            echo "the old tcp socket {{ chain_address }}:5514 is still held" >&2; exit 1
+          fi
+          if ss -Hlnup | grep -qE '[:.]5514 .*"rsyslogd"'; then
+            echo "the udp socket on 5514 is still held by rsyslogd" >&2; exit 1
+          fi
           /usr/local/libexec/pilot-log-server-network-check check state
           /usr/local/libexec/pilot-log-server-network-check check rulesets
       changed_when: false
@@ -76,8 +82,12 @@
         executable: /bin/bash
         cmd: |
           set -eu
-          ! ss -Hlntp | grep -qE '[:.](5514|5516) .*"rsyslogd"'
-          ! ss -Hlnup | grep -qE '[:.]5514 .*"rsyslogd"'
+          if ss -Hlntp | grep -qE '[:.](5514|5516) .*"rsyslogd"'; then
+            echo "rsyslogd still holds a tcp socket of the disabled receiver" >&2; exit 1
+          fi
+          if ss -Hlnup | grep -qE '[:.]5514 .*"rsyslogd"'; then
+            echo "rsyslogd still holds the udp socket of the disabled receiver" >&2; exit 1
+          fi
           test ! -e /etc/rsyslog.d/20-pilot-network-receiver.conf
           grep -q '"sockets": \[\]' /var/lib/pilot/log-server/network-syslog-state.json
           /usr/local/libexec/pilot-log-server-network-check check state

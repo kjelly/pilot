@@ -207,12 +207,27 @@
       - "tcp_own | length == 0 or {'proto': 'tcp', 'address': siem_network_bind, 'port': siem_network_tcp_port_n} in siem_network_recorded_sockets"
       - "udp_own | length == 0 or {'proto': 'udp', 'address': siem_network_bind, 'port': siem_network_udp_port_n} in siem_network_recorded_sockets"
     fail_msg: >-
+      {{ (foreign_msg ~ ' ') if (foreign | length > 0) else '' }}{{ unrecorded_msg if (unrecorded | length > 0) else '' }}
+  vars:
+    # Two different refusals, so each says what is true. A socket that is not
+    # rsyslogd's at the bind address is somebody else's. rsyslogd at exactly
+    # the bind address without a record is this receiver's own socket from an
+    # apply that was killed after the restart and before the record: the
+    # state is not provable, so the rerun is refused rather than guessed.
+    foreign: "{{ (tcp_overlap + udp_overlap) | difference(tcp_own + udp_own) }}"
+    unrecorded: "{{ (tcp_own if not tcp_recorded else []) + (udp_own if not udp_recorded else []) }}"
+    foreign_msg: >-
       A socket this role did not create already listens where the external syslog receiver must bind
       ({{ siem_network_bind }}, tcp {{ siem_network_tcp_port_n }}, udp {{ siem_network_udp_port_n }}):
-      {{ (tcp_overlap + udp_overlap) | difference(tcp_own + udp_own) + (tcp_own if tcp_own | length > 0 and
-      not tcp_recorded else []) + (udp_own if udp_own | length > 0 and not udp_recorded else []) }}.
-      Pick another port or address; the role does not stop or take over another service.
-  vars:
+      {{ foreign }}. Pick another port or address; the role does not stop or take over another service.
+    unrecorded_msg: >-
+      rsyslogd already holds the socket the external syslog receiver must bind
+      ({{ siem_network_bind }}, tcp {{ siem_network_tcp_port_n }}, udp {{ siem_network_udp_port_n }}):
+      {{ unrecorded }}, but the applied-state record {{ siem_network_state_file }} has no entry for it.
+      The previous apply was probably interrupted after it restarted rsyslog and before it wrote the
+      record, or the input was written by hand; the rerun is refused rather than guessing. To recover,
+      remove {{ siem_network_conf }} (or stop rsyslog) so that rsyslogd releases the socket, then apply
+      again (docs/runbooks/log-server.md section 5.5).
     address_pattern: "(\\*|0\\.0\\.0\\.0|\\[::\\]|{{ siem_network_bind | regex_escape }})"
     tcp_overlap: >-
       {{ (siem_network_ss_tcp.stdout_lines | default([]))

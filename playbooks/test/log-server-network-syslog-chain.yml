@@ -110,7 +110,10 @@
             echo "a message of a sender outside the allowlist landed" >&2
             exit 1
           fi
-          ! ls -d {{ chain_root | quote }}/net-{{ hostvars[groups['log-server'][0]].chain_address }} 2>/dev/null
+          if ls -d {{ chain_root | quote }}/net-{{ hostvars[groups['log-server'][0]].chain_address }} >/dev/null 2>&1; then
+            echo "a directory for the log server's own address was created" >&2
+            exit 1
+          fi
       changed_when: false
       when: not ansible_check_mode
 
