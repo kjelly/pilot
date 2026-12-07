@@ -20,7 +20,7 @@
 | 對齊 | 用到的 vault／外部 state：無（只需要 `-e stage=sandbox`） |
 
 正式實跑（candidate 綁定的 `vm-target topology test`，結果見上面連結的 evidence）：L1 syntax、L3 `--check --diff`、snapshot、L4 套用、
-L5 驗收（skewed 兩台與 manager 各一份，全部 PASS）、L6 冪等 `changed=0`。鏈外另跑的 arm：
+L5 驗收（skewed 兩台與 manager 各一份，全部 PASS）、L6 冪等 `changed=0`。鏈外另跑的 arm（下面四條是對 [pr-331.md](../evidence/wazuh-fim-agent-skew-hotfix/pr-331.md) 的 candidate `2db490d3` 跑的，早於 #522 對 Play B 與 helper 的修改，**沒有**對 #522 的 candidate 重跑；#522 的 candidate 另有它自己的競態 arm，見 [LATEST.md](../evidence/wazuh-fim-agent-skew-hotfix/LATEST.md) 指向的紀錄）：
 
 - `--preview-only`：只印計畫，什麼都沒變。
 - 某台有進行中的 Wazuh writer：在偵測階段整次拒絕、結束碼 1，其他主機與 manager 登記完全沒動。
@@ -54,7 +54,7 @@ playbook 本身是內部入口，不給 operator 直接跑；直接用 `ansible-
 也沒有計畫與確認提示，這時以 playbook 自己的偵測當確認。
 
 **`-e` 的順序**：`pilot hotfix wazuh-agent-skew` 仍會載入你的 vars 檔（`-e @file`，`--force` 自動採用 `.vault/main.yaml`），
-但 pilot 自己的值（stage 與確認旗標、確認過的主機清單與計畫，以及唯讀預覽才帶的偵測模式）放在它**之後**；Ansible 以最後一個 `-e`
+但 pilot 自己的值（stage 與確認旗標、確認過的主機清單與計畫，以及只有偵測那一次（確認之前，含 `--preview-only`）才帶的偵測模式）放在它**之後**；Ansible 以最後一個 `-e`
 為準，所以 vars 檔不能把 stage 改成別的、把確認旗標設成 true，或替換你確認過的計畫（target 實跑：vars 檔設了 `stage: staging`、
 `confirm_prod: true` 與假的確認計畫，pilot 的值勝出）。這是 issue #494 的 agent-skew 這一半；
 `pilot deploy` 的 `-e` 順序沒有改（vars 檔仍在最後，另案處理）。
@@ -137,7 +137,7 @@ manager 的取消登記發生在兩次重讀**之間**，所以若 manager 恰�
   Wazuh 的 run 還在進行（沒有 `ansible`／`wazuh-agent-hotfix.py`／`wazuh-transaction.py` 程序，也沒有別的 session 在
   操作），再讀 marker（`component` 應為 `agent`、`mode` 為 `apply`，`owner` 是 32 位十六進位），確定是這次 hotfix 留下的才手動
   移除它；`agent-active.json`／`central-active.json` 是未完成的 transaction journal，不是 hotfix 的東西，要走既有的
-  recovery，不要刪。**這段手動復原在 target 上實跑過（purge 期間 `SIGKILL` controller：下一次 run 指名拒絕、依上面的檢查移除 marker、重跑完成，見 evidence），也有本機單元／整合測試涵蓋（marker 被拒絕、`always` 區段釋放）。**
+  recovery，不要刪。**這段手動復原在 target 上實跑過（purge 期間 `SIGKILL` controller：下一次 run 指名拒絕、依上面的檢查移除 marker、重跑完成，見 [pr-331.md](../evidence/wazuh-fim-agent-skew-hotfix/pr-331.md)，candidate `2db490d3`，早於 #522，沒有對 #522 的 candidate 重跑），也有本機單元／整合測試涵蓋（marker 被拒絕、`always` 區段釋放）。**
 - **卸載本身被殺掉**：dpkg／rpm 可能留下半移除的套件狀態，`inspect` 會以 `unknown agent package state` 按名拒絕；
   要先用該平台的套件管理員把 `wazuh-agent` 收尾成「已安裝」或「已移除」其中一個明確的狀態，再重跑。這一段同樣沒有在
   target 上實跑，所以這裡不列指令。
@@ -146,7 +146,7 @@ manager 的取消登記發生在兩次重讀**之間**，所以若 manager 恰�
 
 - 只支援單一 `wazuh-manager` 主機。
 - 不支援 `--actions`／`--presentation`／`--trace-out`（它們綁在 edit scenario schema 的 `deploy`／`reconcile` action 上）。
-- 互動的確認提示（預設 No）：「拒絕就什麼都不做」由單元測試以預設值驅動器涵蓋，也在真實終端機（PTY）實跑過：預設 No 不動任何主機、答 Yes 才移除；`--stage staging` 在 manager 也屬 staging 的 inventory 實跑過，prod 的核准路徑沒有實機驗證（見 evidence）。
+- 互動的確認提示（預設 No）：「拒絕就什麼都不做」由單元測試以預設值驅動器涵蓋，也在真實終端機（PTY）實跑過（#522 的 candidate 也驅動過預設 No 與答 Yes）：預設 No 不動任何主機、答 Yes 才移除；`--stage staging` 在 manager 也屬 staging 的 inventory 實跑過（[pr-331.md](../evidence/wazuh-fim-agent-skew-hotfix/pr-331.md)，早於 #522，沒有重跑），prod 的核准路徑沒有實機驗證。
 - 只處理 `wazuh-fim` group 的主機；agent 被安裝在 group 之外的主機不在偵測範圍。
 
 ## 3. 為什麼 spec 有 8 個 row、為什麼 C6 長那樣
