@@ -1,0 +1,138 @@
+# Runbook — `pilot hotfix wazuh-manager-migrate`：把 Wazuh manager 從 A 主機搬到 B 主機
+
+## 0. 一句話目標
+
+把單節點 Docker 的 Wazuh（manager、indexer、dashboard 三個容器與它們全部的 persistent volume）從主機 A 搬到主機 B。服務會中斷，
+但 A 在停機那一刻持有的資料在 B 上逐位元組等價，A 上的原始資料全程不被修改、搬完後保留。agent 沿用原本的 `client.keys`，不重新註冊。
+驗收契約：[wazuh-manager-migrate-hotfix.md](../verification/wazuh-manager-migrate-hotfix.md)。
+
+## 0.5 目前有效的事實快照
+
+| 項目 | 內容 |
+|------|------|
+| 目標環境 | `pilot vm-target topology`，[wazuh-manager-migrate-topology.yaml](../topologies/wazuh-manager-migrate-topology.yaml)：來源 manager（Ubuntu 24.04，9216 MiB）、目標 docker 主機（Ubuntu 24.04，9216 MiB）、一個 `wazuh-fim` agent |
+| inventory 當下 host 集合 | `wazuh-manager` group 必須**恰好一台**且就是 `--from`；`--to` 必須在 `docker` group、不在 `wazuh-manager` group。以 `ansible-inventory -i <inventory> --graph` 讀到的事實為準，指令不猜哪一台是哪一台 |
+| vault／外部 state | 沒有秘密：暫時的 ssh 金鑰在本次 run 內才產生、結束就刪除，不進任何檔案或紀錄 |
+| 對齊決定（spec §2.1 的 A 或 B） | A：使用 spec 提到的 group 都存在的拓樸，不改 spec |
+| 驗收證據 | 目前有效的 candidate、tested tree、各步驟與驗收結果、各失敗路徑與未涵蓋範圍，以 [docs/evidence/wazuh-manager-migrate-hotfix/LATEST.md](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準（本頁 §6 是摘要） |
+
+## 1. 指令
+
+```bash
+pilot hotfix wazuh-manager-migrate --from <A 的 inventory 名稱> --to <B 的 inventory 名稱>
+```
+
+旗標與 `pilot deploy` 相同語意：`--dir`、`-i/--inventory`、`--timeout`、`--stage`、`--staging-attested-within-hours`、`--force`、`--preview-only`。
+`--from`、`--to` 必填。**沒有 `--limit`**：來源與目標由 `--from`／`--to` 指定。`--timeout` 預設 3h（每次 ansible 呼叫各自獨立計時），這是上限不是預期時間：
+冷備份、傳輸與還原隨資料量成長；實測一個剛部署完的 stack 就有約 7.4 GB（`wazuh_queue` volume），正式環境更大。逾時會殺掉 ansible-playbook 並留下
+writer marker 與暫時金鑰（見 §5.3），所以預設寧可寬鬆。
+
+流程：唯讀偵測 → 印計畫（含「停機期間 agent 的事件不在保證內」） → 確認（預設 No） → 套用 → 驗收 C1–C13（缺列、skip、not_applicable 都不算通過）。
+
+## 2. 它做什麼（套用的順序就是保證）
+
+1. **Play A（A 與 B，唯讀，`any_errors_fatal`）**：在任何變更之前做完所有拒絕：來源沒有搬走過、inventory 形狀、平台、版本、三個容器、writer、主機 rsyslog reader、
+   B 全新且有空間且連接埠空閒、stage／confirm、環境 group cross-check、prod attestation、確認過的版本。任何一台失敗，整次在 Play B 之前結束。
+2. **Play B（順序即保證）**：
+   ① 兩台各取得 host-wide Wazuh writer；② A 產生本次 run 才存在的 ed25519 金鑰，B 的 `authorized_keys` 加一行
+   `restrict,from="<A 位址>",command="tar -xpf - -C <staging> --no-same-owner"`，並用「空封存」探測 A 連得到 B（B 的 host key 由 controller 讀出來釘進 A 的暫時
+   known_hosts，沒有 first-use trust）；③ B 先 pull 三個 image 並要求 image ID 與 A 相同（A 還在跑，沒有停機）；
+   ④ **依序**停 A 的 manager、dashboard，等 indexer 的 `wazuh-alerts-*` 文件數穩定，記錄文件數與 agent 清單，再停 indexer；
+   ⑤ 在 A 做冷備份：每個 volume 與 `/opt/pilot/wazuh-docker` 一個 tar（`--acls --xattrs --numeric-owner --sparse`）加一份逐檔清單（型態、大小、mode、uid、gid、sha256）；
+   ⑥ 傳到 B，B 驗證每個檔案的 sha256；⑦ B 還原並逐檔與 A 的清單比對（不符一筆就失敗），啟動三個容器；
+   ⑧ B 驗證：原生版本等於 A 的、`central-verify`、`client.keys` sha256、agent 登記數、文件數不小於停機時的數字；
+   ⑨ **切換點**：A 的三個容器改成 `restart=no`，寫下 `migrated-away.json`；在這之後任何失敗都**不會**再啟動 A。
+3. **Play C（agent）**：對 `wazuh-fim` group 中 `/etc/hosts` 的 `wazuh-manager` 別名指向 A 位址的 agent，把別名改指 B 並重啟 `wazuh-agent`；等切換前在 A 上為
+   Active 的 agent 在 B 變成 Active。別名改不動、重啟失敗或連不上的 agent，整次 run 會失敗（即使它自己讀了新的 `/etc/hosts` 重新連上 B）。
+
+失敗處理是**順序的承諾，不是 rollback**：切換點之前失敗，rescue 會重新啟動 A（原本的 restart policy 沒被動過）、清掉 B 上這次建立的東西、刪掉 A 上這次的冷備份與
+journal；切換點之後失敗，A 維持停止，B 是資料持有者，輸出指名哪些 agent 沒切換。
+
+## 3. 前置條件與拒絕
+
+全部在停機之前拒絕並指名原因：
+
+- `wazuh-manager` group 不是恰好一台、或那一台不是 `--from`；`--to` 不在 `docker` group、已在 `wazuh-manager` group、或與 `--from` 相同；
+- A 已有 `migrated-away.json`（已經搬走過）；原生版本讀不到或不是 `4.14.x`；有 writer 或未完成 journal；三個容器不齊；有主機 rsyslog reader（v1 不支援）；
+  登記表有版本 `(null)` 的 agent；
+- B 有任何 Wazuh 中央元件的痕跡（容器、volume、`/opt/pilot/wazuh-docker`、journal、staging）；OS family 或架構與 A 不同；容量不足（大小 × 1.2 + 1 GiB）；
+  連接埠 1514、1515、55000 已被占用；B 的 sshd 不允許 root 以金鑰登入；
+- stage 與環境 group 不一致、缺 staging／prod 確認或 attestation。
+
+**image 身分是在 Play B 的步驟 ③ 比對 B 實際 pull 後的 ID**，不是 Play A 的唯讀判定；不同時整次在停止 A 之前結束，A 沒有被停過。
+
+## 4. 搬完之後（操作者要做的）
+
+1. **把 inventory 的 `wazuh-manager` group 從 A 換成 B。** 指令不修改 inventory。換之前**不要**對 A 跑 `pilot deploy`：`wazuh-manager-apply.yml` 看到 A 上的
+   `migrated-away.json` 會直接拒絕（split-brain gate），訊息指向這一節。若 A 真的又要當 manager，手動刪掉那個檔案。
+2. 不在 `wazuh-fim` group 的消費者（直連 A 位址的 dashboard 書籤、外部整合、log forwarder）不會被這個指令改動，要自行檢查。
+3. A 的資料與冷備份（`/var/backups/pilot/wazuh/migrate-out-*`）保留作為回復點；確認 B 穩定後再自行清除。
+4. 驗收看外部行為：`pilot verify docs/verification/wazuh-manager-migrate-hotfix.md -l <B>` 與 `-l <A>`（每一列依自己主機 marker 的 `role` 判斷是否適用，見 spec §2）。
+
+## 5. 被中斷或失敗時
+
+### 5.1 切換點之前失敗（Play A 拒絕、或 Play B 前段失敗）
+
+A 的資料從未被修改。rescue 會重新啟動 A、清除 B。實測的失敗案例（每一個都在真實 VM 上製造出來並讀回狀態，見 evidence）：
+
+| 製造的狀態 | 結果 |
+|------|------|
+| B 已有 `single-node` 的 volume | Play A 拒絕：`the target already has Wazuh central volumes`；A 的 3 個容器沒被動 |
+| A 有 writer marker | Play A 拒絕：`active Wazuh writer prevents a stable external read`；`Stop the source stack` 任務從沒執行 |
+| B 取得的 image ID 與 A 不同（在 B 的 PATH 前面放一個改寫 `docker image inspect` 的 wrapper） | 步驟 ③ 拒絕：`the image the target obtains is not the image the source runs`；A 沒被停，B、金鑰、journal 都清乾淨 |
+| 傳輸中改一個位元組（A 的 PATH 前面放一個翻轉第 100,000,000 個 byte 的 `ssh` wrapper） | `a staged file does not match its checksum (vol-single-node_wazuh_queue.tar)`；rescue 重啟 A、清 B，A 上沒有留下冷備份與 journal，沒有殘留金鑰 |
+
+### 5.2 切換點之後失敗（agent 切換）
+
+A 維持停止、B 是資料持有者。實測（修正前）：把 agent 的 `wazuh-agent` unit 設為 masked，alias 已改但重啟失敗，agent 自己重連到 B，run 仍回報成功（見 §7 第 4 點）；修正後 run 會以結束碼 2 失敗並指名該 agent、A 不被啟動，這個行為由 regression test 鎖住，沒有在 VM 上重跑。
+修好那台 agent 後，因為 inventory 之後會指向 B，用一般的 `pilot deploy`（`wazuh-fim`）就會把別名收斂到 B。
+
+### 5.3 controller 被殺或逾時
+
+ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上的暫時金鑰（`authorized_keys` 裡含 `pilot-wazuh-migrate` 的那一行與 `/var/backups/pilot/wazuh/migrate-key-*`）與 journal
+（`migration-active.json`）會留著，之後的偵測會拒絕。回復步驟（在 A 與 B 上以 root）：
+
+1. 先確認 A 的狀態：`docker ps` 看三個容器。若 `migrated-away.json` 存在，切換點已過，**不要**啟動 A；否則 A 的資料沒被改過，可以 `docker start` 回來（依 indexer → manager → dashboard 的順序）。
+2. 刪掉含 `pilot-wazuh-migrate` 的 `authorized_keys` 行與 `migrate-key-*` 檔案；對 B 的半成品（切換點之前）移除 `single-node_*` volume、`/opt/pilot/wazuh-docker`、`migrate-staging`。
+3. 釋放 writer：用 `migration-active.json` 或 `writer-active.json` 裡的 `owner` 執行 `pilot-wazuh-transaction writer-release --owner <owner>`，再刪掉 `migration-active.json`。
+
+這一段沒有在 target 上實跑（沒有殺 controller 的實測），所以只列步驟，不宣稱已驗證。
+
+## 6. 驗收結果
+
+實跑的結果、candidate 與逐步數字以 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準；這裡是摘要：
+
+| 項目 | 結果 |
+|------|------|
+| 全新三台 VM 的 `topology test --ephemeral`（L1 跳過、L3 `--check --diff`、L4 套用、L5 驗收、L6） | 見 evidence |
+| C1–C13 | 對 A 與 B 各 13/0/0；每一列另外各製造過一次會讓它失敗的狀態，確認會 FAIL（見 §7 第 1 點） |
+| 資料保留：B 端逐檔比對（`manifest_mismatches`）與 seed 探測文件／探測檔的 nonce | 通過；搬完後重新比對 A 的各棵樹**尚未實測**（見 evidence 的未涵蓋） |
+| 搬完後對 A 跑 `wazuh-manager-apply.yml`（plain） | 被 `migrated-away.json` 擋下，三個容器維持停止；`--check`／`--tags` 只有 regression test |
+| 搬完後再跑一次同一個指令 | VM 上實測的是加 gate 之前的行為（結束碼 2、無變更、訊息是 coordinator 的 `committed manager version rc=1`）；Play A 現在的 gate 訊息只由 regression test 驗證 |
+| agent 切換失敗（unit masked） | 修正前：agent 自己重連時 run 回報成功（真實缺陷）；修正後的失敗行為由 regression test 鎖住，未在 VM 上重跑 |
+
+L6 的語意：搬移本身不可重複（來源已退役，不會再被套用），所以 `topology test` 的冪等階段重跑的是 chain 的**可重跑部分**：chain 在第二輪看到 `migrated-away.json` 就
+跳過會碰到已退役來源或已搬走 agent 的步驟，只斷言 `changed=0`。「搬移不能做兩次」的保證由 §5.1 與上表的重跑案例負責，不由 L6。
+
+## 7. 踩過的雷
+
+每一條都是實跑才現形，而且當時所有單元測試都綠燈。
+
+1. **spec 的 matcher 一開始四列是錯的，只有逐列 probe 才抓得到。** `pilot verify` 對真實 VM 跑 C1–C13 的第一次結果是 B 9/4、A 11/2：
+   - C1、C8 的 `docker inspect -f "{{.State.Running}}"`：Ansible ad-hoc 會把指令字串當 Jinja 展開，`{{.` 直接是模板語法錯誤（`module_error`，rc=-1），**不是** matcher 不符。改用 `docker ps --filter` 與 `docker inspect | grep`；Command 裡不能有 `{{ }}`。
+   - C2 拿 coordinator 的 `{"version": "4.14.1"}` 整段 JSON 與純版本字串比，永遠不等；要先取出 `version` 欄位。
+   - C13 的 `grep -q "Status: Active"`：真實 `agent_control -i` 輸出是 `Status:     Active`（多個空白），永遠比對不到，agent 明明 Active 也失敗。
+   修正後每一列都另外各製造一次 FAIL 狀態（改 marker 的值、停容器、塞一行殘留金鑰、`docker update --restart=always`、移走 `migrated-away.json`、對從沒搬過的主機跑）確認它真的會失敗。
+2. **coordinator 在 writer 啟用時拒絕所有外部讀取，包括本次 run 自己持有 writer 時。** 步驟 ⑧ 用 `manager-version` 讀 B 的原生版本得到
+   `active Wazuh writer prevents a stable external read`。`central-verify` 要帶 `--owner <本次的 owner>`；`manager-version` 沒有 owner 參數，所以 helper 自己以相同的樣式
+   （`^WAZUH_VERSION="v?(4\.14\.[0-9]+)"$`）讀，並由 regression test 鎖成與 coordinator 相同。
+3. **失敗後 rescue 把服務救回來了，卻留下 7 GB 的冷備份與 journal。** 第一次真實失敗後 A 的三個容器都回來、B 也乾淨，但兩台各有一個 `migration-active.json`，A 還有一個
+   `migrate-out-<owner>`（7.0 GB）；下一次偵測會因為殘留 journal 拒絕。`resume-source` 現在刪掉本次的冷備份與 journal、`cleanup-target` 刪掉 B 的 journal，成功的 run 在切換點之後清掉兩邊的 journal。
+4. **能自己重連的 agent 會把「別名沒改成」藏起來。** 把 agent 的 unit masked 後，alias 已改但重啟失敗，agent 自己讀了新的 `/etc/hosts` 重新連到 B，所以「切換前 Active 的 agent 在 B 沒有 Active」的檢查通過，
+   run 以結束碼 0 結束，結果卻是 `agents_switched=0`。最後的 gate 現在也對「別名沒改成或連不上」的 agent 失敗。
+5. **`vol-single-node_wazuh_queue` 就占了 7.4 GB。** 全新部署完的 stack 就是這個大小（`bytes=7371624448`），不是測試資料；容量規則（大小 × 1.2 + 1 GiB）與 3h 的預設逾時都以這個為基準。
+6. **冪等階段（L6）對一個不可重複的操作沒有意義，chain 要自己處理。** 第二輪 chain 會對已退役的 A 重跑 `wazuh-manager-apply.yml`，被 split-brain gate 擋下（這正是 gate 的設計）；`wazuh-fim-apply.yml` 會把已搬走的 agent
+   別名改回 A。chain 在最前面讀 `migrated-away.json`，之後每個 `import_playbook` 以 `when:` 跳過，見 `playbooks/test/wazuh-manager-migrate-chain.yml`。
+7. **`topology test` 的語法檢查階段不會帶 `--` 之後的 `-e`**，而產品 playbook 的 `hosts:` 來自 `-e pilot_migrate_source/target`，所以 L1 因 `'pilot_migrate_source' is undefined` 失敗；
+   這個 chain 用 `--skip-lint`（`--check --diff` 的 L3 仍會跑，且因為 `import_playbook` 的 `when:` 在 check mode 跳過搬移本身，只檢查前置部分）。
+8. **`import_playbook` 的 `when:` 會被複製到每個 task**，不是在 play 層級先評估；所以被跳過的 play 仍會 gather facts（唯讀），只是所有任務被跳過。
