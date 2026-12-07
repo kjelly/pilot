@@ -84,7 +84,7 @@ A 的資料從未被修改。rescue 會重新啟動 A、清除 B。實測的失�
 
 ### 5.2 切換點之後失敗（agent 切換）
 
-A 維持停止、B 是資料持有者。實測（修正前）：把 agent 的 `wazuh-agent` unit 設為 masked，alias 已改但重啟失敗，agent 自己重連到 B，run 仍回報成功（見 §7 第 4 點）；修正後 run 會以結束碼 2 失敗並指名該 agent、A 不被啟動，這個行為由 regression test 鎖住，沒有在 VM 上重跑。
+A 維持停止、B 是資料持有者。實測：把 agent 的 `wazuh-agent` unit 設為 masked，alias 已改但重啟失敗：run 結束碼 2，訊息 `The data is on wmg-b and wmg-a stays stopped.  The manager alias of wmg-agent could not be moved to wmg-b`，A 的容器沒有被啟動。這個案例修正前會讓 run 回報成功（agent 自己重連到 B，見 §7 第 4 點），修正後的行為已在全新 VM 上驗證。
 修好那台 agent 後，因為 inventory 之後會指向 B，用一般的 `pilot deploy`（`wazuh-fim`）就會把別名收斂到 B。
 
 ### 5.3 controller 被殺或逾時
@@ -106,10 +106,10 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 |------|------|
 | 全新三台 VM 的 `topology test --ephemeral`（L1 跳過、L3 `--check --diff`、L4 套用、L5 驗收、L6） | 見 evidence |
 | C1–C13 | 對 A 與 B 各 13/0/0；每一列另外各製造過一次會讓它失敗的狀態，確認會 FAIL（見 §7 第 1 點） |
-| 資料保留：B 端逐檔比對（`manifest_mismatches`）與 seed 探測文件／探測檔的 nonce | 通過；搬完後重新比對 A 的各棵樹**尚未實測**（見 evidence 的未涵蓋） |
-| 搬完後對 A 跑 `wazuh-manager-apply.yml`（plain） | 被 `migrated-away.json` 擋下，三個容器維持停止；`--check`／`--tags` 只有 regression test |
-| 搬完後再跑一次同一個指令 | VM 上實測的是加 gate 之前的行為（結束碼 2、無變更、訊息是 coordinator 的 `committed manager version rc=1`）；Play A 現在的 gate 訊息只由 regression test 驗證 |
-| agent 切換失敗（unit masked） | 修正前：agent 自己重連時 run 回報成功（真實缺陷）；修正後的失敗行為由 regression test 鎖住，未在 VM 上重跑 |
+| 資料保留：B 端逐檔比對（`manifest_mismatches`）與 seed 探測文件／探測檔的 nonce；搬完後在 A 上重新比對 15 棵樹與冷備份清單 | 通過；A 的 1750 個檔案 0 個不同，三個容器停止、restart policy `no` |
+| 搬完後對 A 跑 `wazuh-manager-apply.yml`（plain、`--check`、`--tags C3`） | 三種都被 `migrated-away.json` 擋下（結束碼 2、changed=0），容器維持停止 |
+| 搬完後再跑一次同一個指令 | Play A 的 gate 拒絕並指名 `migrated-away.json` 與下一步（結束碼 2、兩台 changed=0），沒有任何變更 |
+| agent 切換失敗（unit masked） | 修正前：agent 自己重連時 run 回報成功（真實缺陷）；修正後在 VM 上實測：run 以結束碼 2 失敗並指名該 agent，A 維持停止 |
 
 L6 的語意：搬移本身不可重複（來源已退役，不會再被套用），所以 `topology test` 的冪等階段重跑的是 chain 的**可重跑部分**：chain 在第二輪看到 `migrated-away.json` 就
 跳過會碰到已退役來源或已搬走 agent 的步驟，只斷言 `changed=0`。「搬移不能做兩次」的保證由 §5.1 與上表的重跑案例負責，不由 L6。
