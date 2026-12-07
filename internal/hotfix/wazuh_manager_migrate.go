@@ -1,0 +1,463 @@
+package hotfix
+
+// The deterministic parts of `pilot hotfix wazuh-manager-migrate` (spec
+// docs/verification/wazuh-manager-migrate-hotfix.md): the fixed Ansible input,
+// what the playbook's marker lines say, what the plan refuses, and whether a
+// finished run really did what it was asked to. Nothing here runs a process or
+// asks a question.
+//
+// Which host holds what, whether the target is fresh, whether the source has a
+// host rsyslog reader and which release the manager runs are all observed by the
+// playbook (playbooks/apply/wazuh-manager-migrate-hotfix.yml and its helper); this
+// package only reads those verdicts from the marker lines and never re-derives them.
+
+import (
+	"fmt"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// WazuhManagerMigratePlaybook is the internal entry playbook `pilot hotfix wazuh-manager-migrate`
+// runs (AGENTS.md §4.0: no contract, no catalog entry, not in site.yml). Its hosts come from
+// pilot_migrate_source and pilot_migrate_target, so the command never passes --limit to it.
+const WazuhManagerMigratePlaybook = "playbooks/apply/wazuh-manager-migrate-hotfix.yml"
+
+// WazuhManagerMigrateSpec is the verification spec the hotfix runs after the migration.
+const WazuhManagerMigrateSpec = "docs/verification/wazuh-manager-migrate-hotfix.md"
+
+// MigrateTargetRows are the spec rows that must PASS on the target (B): the three containers, the release,
+// the central verification, the integrity of the data, the writer and key cleanup, the agent ports and the
+// agents' return to Active.
+func MigrateTargetRows() []string {
+	return []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C11", "C12", "C13"}
+}
+
+// MigrateSourceRows are the spec rows that must PASS on the source (A): stopped, data retained, the
+// split-brain guard in place and the writer and key cleanup.
+func MigrateSourceRows() []string { return []string{"C8", "C9", "C10", "C11"} }
+
+// Extra-var names the command passes. They are the playbook's own variables.
+const (
+	// MigrateSourceVar and MigrateTargetVar name the two inventory hosts (-e only).
+	MigrateSourceVar = "pilot_migrate_source"
+	MigrateTargetVar = "pilot_migrate_target"
+	// MigrateModeVar is observe (read-only detection, the plan) or apply.
+	MigrateModeVar = "pilot_migrate_mode"
+	// MigrateConfirmedVersionVar is the manager release the plan showed and the operator confirmed; the
+	// playbook compares it with what it observes again before it changes anything.
+	MigrateConfirmedVersionVar = "pilot_migrate_confirmed_version"
+)
+
+// Modes of the playbook.
+const (
+	MigrateModeObserve = "observe"
+	MigrateModeApply   = "apply"
+)
+
+// Values of the playbook's outcome markers.
+const (
+	// MigrateOutcomeMigrated: the manager now runs on the target and the source is stopped with its data kept.
+	MigrateOutcomeMigrated = "migrated"
+	// MigrateOutcomeWouldMigrate: a read-only run judged that the migration would proceed.
+	MigrateOutcomeWouldMigrate = "would-migrate"
+
+	// MigrateAgentSwitched: the agent now points at the target. Skipped: it was left alone (it was not
+	// connected before the migration). Failed: the switch failed. WouldSwitch: what a read-only run reports.
+	MigrateAgentSwitched    = "switched"
+	MigrateAgentSkipped     = "skipped"
+	MigrateAgentFailed      = "failed"
+	MigrateAgentWouldSwitch = "would-switch"
+)
+
+// hostNamePattern is what an inventory host name must look like for the command to put it in a -e value:
+// no Ansible pattern characters (commas, colons, wildcards, negation) and no whitespace.
+var hostNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// ValidateMigrateHost refuses a host name that could not safely name exactly one inventory host.
+func ValidateMigrateHost(name string) error {
+	if !hostNamePattern.MatchString(name) {
+		return fmt.Errorf("主機名稱 %q 不是單一的 inventory 主機名稱（只接受英數字、底線、點與連字號，且不能以符號開頭）", name)
+	}
+	return nil
+}
+
+// MigrateExtraVars is the whole fixed Ansible input of one run, as `-e key=value` values (without the stage
+// decision, which the caller appends). Observe takes no version; apply requires the confirmed one, which must
+// be a stable 4.14.x release. An input the command would not pass is an error, so no caller can build one.
+func MigrateExtraVars(source, target, mode, version string) ([]string, error) {
+	if err := ValidateMigrateHost(source); err != nil {
+		return nil, err
+	}
+	if err := ValidateMigrateHost(target); err != nil {
+		return nil, err
+	}
+	if source == target {
+		return nil, fmt.Errorf("--from 與 --to 不能是同一台主機（%s）", source)
+	}
+	out := []string{MigrateSourceVar + "=" + source, MigrateTargetVar + "=" + target}
+	switch mode {
+	case MigrateModeObserve:
+		if version != "" {
+			return nil, fmt.Errorf("唯讀偵測不帶版本確認")
+		}
+		return append(out, MigrateModeVar+"="+MigrateModeObserve), nil
+	case MigrateModeApply:
+		if !managerReleasePattern.MatchString(version) {
+			return nil, fmt.Errorf("套用必須帶偵測到並確認過的 manager 版本（4.14.x），收到 %q", version)
+		}
+		return append(out, MigrateModeVar+"="+MigrateModeApply, MigrateConfirmedVersionVar+"="+version), nil
+	}
+	return nil, fmt.Errorf("未知的 mode %q", mode)
+}
+
+// Marker lines. The playbook prints them with ansible.builtin.debug, so each sits inside a JSON string: the
+// value tokens never contain a quote, and the class stops at one. The *Line patterns find a marker of a kind
+// whether or not it is well formed, so one that lacks a field is refused by name instead of read as "absent".
+var (
+	migrateSourceMarker = regexp.MustCompile(`PILOT_MIGRATE_SOURCE host=([^\s"]+) version=([^\s"]+) agents=([0-9]+) active=([0-9]+) bytes=([0-9]+) volumes=([0-9]+) reader=(true|false)(?:["\s]|$)`)
+	migrateSourceLine   = regexp.MustCompile(`PILOT_MIGRATE_SOURCE\b`)
+	migrateTargetMarker = regexp.MustCompile(`PILOT_MIGRATE_TARGET host=([^\s"]+) fresh=(true|false) free_bytes=([0-9]+)(?:["\s]|$)`)
+	migrateTargetLine   = regexp.MustCompile(`PILOT_MIGRATE_TARGET\b`)
+	migrateAgentMarker  = regexp.MustCompile(`PILOT_MIGRATE_AGENT host=([^\s"]+) outcome=([a-z][a-z-]*)(?:["\s]|$)`)
+	migrateAgentLine    = regexp.MustCompile(`PILOT_MIGRATE_AGENT\b`)
+	migrateResultMarker = regexp.MustCompile(`PILOT_MIGRATE_RESULT outcome=([a-z][a-z-]*) source=([^\s"]+) target=([^\s"]+) version=([^\s"]+) agents_switched=([0-9]+) agents_pending=([0-9]+)(?:["\s]|$)`)
+	migrateResultLine   = regexp.MustCompile(`PILOT_MIGRATE_RESULT\b`)
+)
+
+// MigrateSource is what the read-only observation found on the host that runs the manager today.
+type MigrateSource struct {
+	Host    string
+	Version string
+	// Agents is the number of registered agents, Active how many of them were Active when observed.
+	Agents, Active int
+	// Bytes is the size of the data that would move.
+	Bytes   int64
+	Volumes int
+	// Reader is true when the host has a host rsyslog reader; v1 refuses to move such a manager.
+	Reader bool
+}
+
+// MigrateTarget is what the read-only observation found on the host that would receive the manager.
+type MigrateTarget struct {
+	Host string
+	// Fresh is true when the host holds no trace of a Wazuh central stack.
+	Fresh     bool
+	FreeBytes int64
+}
+
+// MigrateAgent is what the playbook reports for one wazuh-fim host's switch to the new manager.
+type MigrateAgent struct {
+	Host    string
+	Outcome string
+}
+
+// MigrateObservation is the whole read-only observation: both hosts and every agent host it judged.
+type MigrateObservation struct {
+	Source MigrateSource
+	Target MigrateTarget
+	Agents []MigrateAgent
+}
+
+// MigrateResult is the playbook's closing report of an apply (or of a read-only run).
+type MigrateResult struct {
+	Outcome string
+	Source  string
+	Target  string
+	Version string
+	// AgentsSwitched and AgentsPending count the agents that now point at the target and the ones that do not.
+	AgentsSwitched, AgentsPending int
+}
+
+// ParseMigrateObservation reads the marker lines of a playbook run. It refuses anything ambiguous: a missing or
+// malformed source or target line, two different reports of either, a version that is not one stable 4.14.x
+// release, an agent reported twice with different answers or with an undefined outcome. A run that observed
+// nobody must not read as "all fine".
+func ParseMigrateObservation(stdout string) (MigrateObservation, error) {
+	text := clean(stdout)
+	var obs MigrateObservation
+	if len(migrateSourceLine.FindAllString(text, -1)) != len(migrateSourceMarker.FindAllString(text, -1)) {
+		return MigrateObservation{}, fmt.Errorf("PILOT_MIGRATE_SOURCE 行格式不完整（需要 host、version、agents、active、bytes、volumes、reader）")
+	}
+	var sources []MigrateSource
+	for _, m := range migrateSourceMarker.FindAllStringSubmatch(text, -1) {
+		if !managerReleasePattern.MatchString(m[2]) {
+			return MigrateObservation{}, fmt.Errorf("來源 %s 回報的版本 %q 不是 4.14.x 的正式版本", m[1], m[2])
+		}
+		bytes, err := strconv.ParseInt(m[5], 10, 64)
+		if err != nil {
+			return MigrateObservation{}, fmt.Errorf("來源的資料量 %q 不是整數", m[5])
+		}
+		agents, _ := strconv.Atoi(m[3])
+		active, _ := strconv.Atoi(m[4])
+		volumes, _ := strconv.Atoi(m[6])
+		sources = append(sources, MigrateSource{Host: m[1], Version: m[2], Agents: agents, Active: active, Bytes: bytes, Volumes: volumes, Reader: m[7] == "true"})
+	}
+	if len(sources) == 0 {
+		return MigrateObservation{}, fmt.Errorf("playbook 沒有回報來源主機的狀態（沒有 PILOT_MIGRATE_SOURCE 行）")
+	}
+	for _, s := range sources[1:] {
+		if s != sources[0] {
+			return MigrateObservation{}, fmt.Errorf("playbook 回報了兩份不同的來源狀態（%+v 與 %+v），無法判定", sources[0], s)
+		}
+	}
+	obs.Source = sources[0]
+
+	if len(migrateTargetLine.FindAllString(text, -1)) != len(migrateTargetMarker.FindAllString(text, -1)) {
+		return MigrateObservation{}, fmt.Errorf("PILOT_MIGRATE_TARGET 行格式不完整（需要 host、fresh、free_bytes）")
+	}
+	var targets []MigrateTarget
+	for _, m := range migrateTargetMarker.FindAllStringSubmatch(text, -1) {
+		free, err := strconv.ParseInt(m[3], 10, 64)
+		if err != nil {
+			return MigrateObservation{}, fmt.Errorf("目標的可用空間 %q 不是整數", m[3])
+		}
+		targets = append(targets, MigrateTarget{Host: m[1], Fresh: m[2] == "true", FreeBytes: free})
+	}
+	if len(targets) == 0 {
+		return MigrateObservation{}, fmt.Errorf("playbook 沒有回報目標主機的狀態（沒有 PILOT_MIGRATE_TARGET 行）")
+	}
+	for _, t := range targets[1:] {
+		if t != targets[0] {
+			return MigrateObservation{}, fmt.Errorf("playbook 回報了兩份不同的目標狀態（%+v 與 %+v），無法判定", targets[0], t)
+		}
+	}
+	obs.Target = targets[0]
+
+	agents, err := parseMigrateAgents(text)
+	if err != nil {
+		return MigrateObservation{}, err
+	}
+	obs.Agents = agents
+	return obs, nil
+}
+
+// parseMigrateAgents reads every agent marker, in the order first seen. The same host reported again with the
+// same outcome is one agent (several plays may print it); with a different outcome it is refused.
+func parseMigrateAgents(text string) ([]MigrateAgent, error) {
+	if len(migrateAgentLine.FindAllString(text, -1)) != len(migrateAgentMarker.FindAllString(text, -1)) {
+		return nil, fmt.Errorf("PILOT_MIGRATE_AGENT 行格式不完整（需要 host 與 outcome）")
+	}
+	seen := map[string]string{}
+	var out []MigrateAgent
+	for _, m := range migrateAgentMarker.FindAllStringSubmatch(text, -1) {
+		switch m[2] {
+		case MigrateAgentSwitched, MigrateAgentSkipped, MigrateAgentFailed, MigrateAgentWouldSwitch:
+		default:
+			return nil, fmt.Errorf("agent %s 的 outcome %q 不是 playbook 定義的值", m[1], m[2])
+		}
+		if prior, ok := seen[m[1]]; ok {
+			if prior != m[2] {
+				return nil, fmt.Errorf("agent %s 被回報了兩個不同的結果（%s 與 %s），無法判定", m[1], prior, m[2])
+			}
+			continue
+		}
+		seen[m[1]] = m[2]
+		out = append(out, MigrateAgent{Host: m[1], Outcome: m[2]})
+	}
+	return out, nil
+}
+
+// ParseMigrateResult reads the closing report of a run. Exactly one report is accepted (identical repeats are
+// the same report); none, a malformed one, an outcome the playbook does not define or two different reports are
+// errors. A run that exited 0 without it did not reach the end of the playbook.
+func ParseMigrateResult(stdout string) (MigrateResult, []MigrateAgent, error) {
+	text := clean(stdout)
+	if len(migrateResultLine.FindAllString(text, -1)) != len(migrateResultMarker.FindAllString(text, -1)) {
+		return MigrateResult{}, nil, fmt.Errorf("PILOT_MIGRATE_RESULT 行格式不完整（需要 outcome、source、target、version、agents_switched、agents_pending）")
+	}
+	var results []MigrateResult
+	for _, m := range migrateResultMarker.FindAllStringSubmatch(text, -1) {
+		switch m[1] {
+		case MigrateOutcomeMigrated, MigrateOutcomeWouldMigrate:
+		default:
+			return MigrateResult{}, nil, fmt.Errorf("playbook 回報了未定義的 outcome %q", m[1])
+		}
+		if !managerReleasePattern.MatchString(m[4]) {
+			return MigrateResult{}, nil, fmt.Errorf("playbook 回報的版本 %q 不是 4.14.x 的正式版本", m[4])
+		}
+		switched, _ := strconv.Atoi(m[5])
+		pending, _ := strconv.Atoi(m[6])
+		results = append(results, MigrateResult{Outcome: m[1], Source: m[2], Target: m[3], Version: m[4], AgentsSwitched: switched, AgentsPending: pending})
+	}
+	if len(results) == 0 {
+		return MigrateResult{}, nil, fmt.Errorf("playbook 的輸出沒有結果回報（PILOT_MIGRATE_RESULT）：沒有走到 playbook 的最後，不當作成功")
+	}
+	for _, r := range results[1:] {
+		if r != results[0] {
+			return MigrateResult{}, nil, fmt.Errorf("playbook 輸出了兩份不同的結果回報（%+v 與 %+v），無法判定", results[0], r)
+		}
+	}
+	agents, err := parseMigrateAgents(text)
+	if err != nil {
+		return MigrateResult{}, nil, err
+	}
+	return results[0], agents, nil
+}
+
+// Recap is one host's line of ansible-playbook's PLAY RECAP.
+type Recap struct {
+	OK, Changed, Unreachable, Failed int
+}
+
+// ParseRecapHost reads host's counts out of the LAST PLAY RECAP of a run, and whether the host was in it.
+func ParseRecapHost(output, host string) (Recap, bool) {
+	text := clean(output)
+	idx := strings.LastIndex(text, "PLAY RECAP")
+	if idx < 0 {
+		return Recap{}, false
+	}
+	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(host) + `\s*:\s+ok=(\d+)\s+changed=(\d+)\s+unreachable=(\d+)\s+failed=(\d+)`)
+	m := re.FindStringSubmatch(text[idx:])
+	if m == nil {
+		return Recap{}, false
+	}
+	var r Recap
+	r.OK, _ = strconv.Atoi(m[1])
+	r.Changed, _ = strconv.Atoi(m[2])
+	r.Unreachable, _ = strconv.Atoi(m[3])
+	r.Failed, _ = strconv.Atoi(m[4])
+	return r, true
+}
+
+// CheckMigrateRecap requires BOTH hosts to be in the recap with no failure and no unreachable host: a playbook
+// that exited 0 without having processed the source or the target did not migrate anything (AGENTS.md §5.8).
+func CheckMigrateRecap(output, source, target string) error {
+	for _, host := range []string{source, target} {
+		recap, ok := ParseRecapHost(output, host)
+		switch {
+		case !ok:
+			return fmt.Errorf("PLAY RECAP 沒有主機 %s：沒有任何東西被處理到它，不當作成功", host)
+		case recap.Failed != 0 || recap.Unreachable != 0:
+			return fmt.Errorf("PLAY RECAP 的主機 %s 回報 failed=%d unreachable=%d，不當作成功", host, recap.Failed, recap.Unreachable)
+		}
+	}
+	return nil
+}
+
+// ValidateFor refuses an observation that is not about the two hosts the command asked about. The playbook picks
+// its hosts from the same two names, so a mismatch means the report is not for this run.
+func (o MigrateObservation) ValidateFor(source, target string) error {
+	if o.Source.Host != source {
+		return fmt.Errorf("playbook 回報的來源主機是 %s，不是 --from %s", o.Source.Host, source)
+	}
+	if o.Target.Host != target {
+		return fmt.Errorf("playbook 回報的目標主機是 %s，不是 --to %s", o.Target.Host, target)
+	}
+	return nil
+}
+
+// MigratePlan is the decision for one observation: the command either goes on to ask for confirmation or refuses
+// with every reason it found. It only classifies; the playbook still decides, on the hosts, under the writer
+// claim, whether each step is permitted.
+type MigratePlan struct {
+	Observation MigrateObservation
+	Reasons     []string
+}
+
+// PlanManagerMigrate decides what to do about an observation.
+func PlanManagerMigrate(obs MigrateObservation) MigratePlan {
+	plan := MigratePlan{Observation: obs}
+	if obs.Source.Reader {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("來源 %s 已有主機 rsyslog reader：reader 的 offset 與 queue 狀態不在 volume 內，搬移會重送或漏送告警，v1 一律拒絕", obs.Source.Host))
+	}
+	if !obs.Target.Fresh {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("目標 %s 不是全新的：它已有 Wazuh 中央元件的痕跡（容器、volume、/opt/pilot/wazuh-docker 或 writer marker），搬移不會覆寫它", obs.Target.Host))
+	}
+	return plan
+}
+
+// Refused is whether the command must stop before asking anything.
+func (p MigratePlan) Refused() bool { return len(p.Reasons) > 0 }
+
+// HumanBytes renders a byte count for the plan (binary units, one decimal place).
+func HumanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	value, exp := float64(n), 0
+	for value >= unit && exp < 4 {
+		value /= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", value, "KMGT"[exp-1])
+}
+
+// RenderPlan prints what the command found and what it is about to do. The warnings the spec requires are
+// always there: the services that stop, what the data guarantee does not cover, and that the operator must
+// change the inventory afterwards.
+func (p MigratePlan) RenderPlan(w io.Writer) {
+	s, t := p.Observation.Source, p.Observation.Target
+	fmt.Fprintf(w, "來源 A：%s　Wazuh 版本 %s　已註冊 agent %d（其中 Active %d）　資料 %s（%d 個 volume）\n", s.Host, s.Version, s.Agents, s.Active, HumanBytes(s.Bytes), s.Volumes)
+	fmt.Fprintf(w, "目標 B：%s　可用空間 %s　全新：%s\n", t.Host, HumanBytes(t.FreeBytes), yesNo(t.Fresh))
+	if len(p.Observation.Agents) > 0 {
+		fmt.Fprintf(w, "會被切換到 B 的 wazuh-fim 主機：%s\n", agentHosts(p.Observation.Agents))
+	}
+	if p.Refused() {
+		fmt.Fprintln(w)
+		for _, reason := range p.Reasons {
+			fmt.Fprintf(w, "❌ 拒絕：%s。沒有變更任何東西。\n", reason)
+		}
+		return
+	}
+	fmt.Fprintf(w, "\n將把 manager %s 從 %s 搬到 %s（冷備份串流）：\n", s.Version, s.Host, t.Host)
+	fmt.Fprintf(w, "  • 停止 %s 上的 manager、dashboard、indexer 三個服務：中央停止接收與查詢事件，直到切換完成\n", s.Host)
+	fmt.Fprintln(w, "  • 在 A 冷備份全部 persistent volume 與 /opt/pilot/wazuh-docker，以本次 run 才存在的暫時金鑰傳到 B，B 驗證 sha256 後還原並啟動")
+	fmt.Fprintln(w, "  • B 的資料驗證通過（版本、client.keys、agent 登記數、索引文件數、檔案清單）之後才把 wazuh-fim agent 切換到 B")
+	fmt.Fprintf(w, "  • %s 上的資料全程不被修改，搬完後容器維持停止、資料保留作為回復點\n", s.Host)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "⚠️  資料保證的範圍：A 在停機那一刻已經持有的資料會在 B 上逐位元組等價。停機期間 agent 仍在送出的事件不在保證內：")
+	fmt.Fprintln(w, "    agent 端有自己的送出緩衝，緩衝滿了之後的事件會被 agent 丟掉，hotfix 無法讓它們進入 manager。")
+	fmt.Fprintf(w, "⚠️  搬完後請把 inventory 的 wazuh-manager group 從 %s 換成 %s；沒換之前不要對 %s 跑 pilot deploy（會在 A 重新啟動 manager，兩個 manager 同時持有同一份 client.keys）。\n", s.Host, t.Host, s.Host)
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "是"
+	}
+	return "否"
+}
+
+func agentHosts(agents []MigrateAgent) string {
+	names := make([]string, 0, len(agents))
+	for _, a := range agents {
+		names = append(names, a.Host)
+	}
+	return strings.Join(names, "、")
+}
+
+// JudgeMigrateResult decides whether an apply's closing report is the migration the operator confirmed. The
+// report must be `migrated`, for exactly the two hosts and the release that were confirmed, with every agent
+// switched or deliberately left alone: a failed agent, an agent still pending, or counts that disagree with the
+// agent lines are not a success. A failure after the target was verified never means the source is started again.
+func JudgeMigrateResult(result MigrateResult, agents []MigrateAgent, source, target, version string) error {
+	if result.Outcome != MigrateOutcomeMigrated {
+		return fmt.Errorf("套用回報 outcome=%s（必須是 %s），不當作成功", result.Outcome, MigrateOutcomeMigrated)
+	}
+	if result.Source != source || result.Target != target || result.Version != version {
+		return fmt.Errorf("套用回報 %s → %s（%s），與確認的 %s → %s（%s）不符，不當作成功", result.Source, result.Target, result.Version, source, target, version)
+	}
+	switched, failed := 0, []string{}
+	for _, a := range agents {
+		switch a.Outcome {
+		case MigrateAgentSwitched:
+			switched++
+		case MigrateAgentFailed:
+			failed = append(failed, a.Host)
+		case MigrateAgentWouldSwitch:
+			return fmt.Errorf("套用回報 agent %s 是 %s（那是唯讀執行才會有的結果），不當作成功", a.Host, a.Outcome)
+		}
+	}
+	if switched != result.AgentsSwitched {
+		return fmt.Errorf("套用回報 agents_switched=%d，但 agent 行只有 %d 台 switched，無法判定，不當作成功", result.AgentsSwitched, switched)
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("agent 切換失敗：%s；B 已持有資料且驗證通過，A 不會自動啟動（會造成兩個 manager 同時持有同一份 client.keys），請依 runbook 重跑 agent 切換", strings.Join(failed, "、"))
+	}
+	if result.AgentsPending != 0 {
+		return fmt.Errorf("仍有 %d 個 agent 尚未切換到 %s；B 已持有資料，A 不會自動啟動，請依 runbook 重跑 agent 切換", result.AgentsPending, target)
+	}
+	return nil
+}
