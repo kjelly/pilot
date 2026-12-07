@@ -2,11 +2,13 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/vmtarget"
 )
 
@@ -254,26 +256,66 @@ func TestIdempotencyChangedCount(t *testing.T) {
 		"b                          : ok=1    changed=3    unreachable=0    failed=0\n"
 
 	cases := []struct {
-		name   string
-		out    string
-		wantN  int
-		wantOK bool
+		name    string
+		out     string
+		wantN   int
+		wantErr error
 	}{
-		{"clean single host", recapClean, 0, true},
-		{"changed single host", recapChanged, 2, true},
-		{"summed across hosts", recapTwoHosts, 4, true},
+		{"clean single host", recapClean, 0, nil},
+		{"changed single host", recapChanged, 2, nil},
+		{"summed across hosts", recapTwoHosts, 4, nil},
 		{
 			"debug line before recap is ignored",
 			"TASK [debug] ok: msg 'changed=9 things happened'\n" + recapClean,
-			0, true,
+			0, nil,
 		},
-		{"no recap at all", "TASK failed with changed=1 in the text\nfatal: unreachable", 0, false},
+		{"no recap at all", "TASK failed with changed=1 in the text\nfatal: unreachable", 0, errNoPlayRecap},
+		{"a recap header and no host line", "PLAY RECAP *********\n", 0, errNoPlayRecap},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotN, gotOK := idempotencyChangedCount(tc.out)
-			if gotN != tc.wantN || gotOK != tc.wantOK {
-				t.Fatalf("idempotencyChangedCount() = (%d,%v), want (%d,%v)", gotN, gotOK, tc.wantN, tc.wantOK)
+			gotN, gotErr := idempotencyChangedCount(tc.out)
+			if gotN != tc.wantN || !errors.Is(gotErr, tc.wantErr) || (tc.wantErr == nil && gotErr != nil) {
+				t.Fatalf("idempotencyChangedCount() = (%d,%v), want (%d,%v)", gotN, gotErr, tc.wantN, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Issue #455: the recaps below are real ansible-core captures of one playbook (host h1 changes
+// two tasks, host h2 none; a vault value of one digit). 2.19 prints the real counts. 2.22 masks the
+// vault value wherever it appears, so a host name or a count that holds it is the placeholder: the
+// line of h1 (changed=<placeholder>) does not match the host-line pattern and the line of the
+// other host reads changed=0, so a reader that adds up the lines it can parse reports "no change"
+// for a run that changed two tasks. The count is an error whenever the recap holds the placeholder.
+func TestIdempotencyChangedCountRefusesAMaskedRecap(t *testing.T) {
+	fixture := func(name string) string {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "ansible", "testdata", "masked-recap", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	t.Run("the real 2.19 recaps are counted", func(t *testing.T) {
+		if n, err := idempotencyChangedCount(fixture("a219-changed.txt")); err != nil || n != 2 {
+			t.Fatalf("a219-changed: (%d,%v), want (2,nil)", n, err)
+		}
+		if n, err := idempotencyChangedCount(fixture("a219-unchanged.txt")); err != nil || n != 0 {
+			t.Fatalf("a219-unchanged: (%d,%v), want (0,nil)", n, err)
+		}
+		// 2.22 masks only what the vault holds: a recap without it is a clean one.
+		if n, err := idempotencyChangedCount(fixture("a222-unchanged.txt")); err != nil || n != 0 {
+			t.Fatalf("a222-unchanged: (%d,%v), want (0,nil)", n, err)
+		}
+	})
+	for _, name := range []string{"a222-changed-masked.txt", "a222-host-masked.txt", "a222-counts-masked.txt"} {
+		t.Run(name, func(t *testing.T) {
+			n, err := idempotencyChangedCount(fixture(name))
+			if !errors.Is(err, ansible.ErrMaskedRecap) {
+				t.Fatalf("idempotencyChangedCount = (%d,%v), want ansible.ErrMaskedRecap: a masked recap must not give a count", n, err)
+			}
+			if n != 0 {
+				t.Fatalf("a refused recap returned the count %d", n)
 			}
 		})
 	}

@@ -20,3 +20,34 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 
 `ansible-debug-markers.txt`、`ansible-failed-typed-refusal.txt` 是那個 hotfix 的真實擷取，見它的測試與
 `docs/verification/wazuh-fim-agent-skew-hotfix.md`。
+
+## ansible-core 2.22 的遮蔽輸出（issue #455，`pilot hotfix wazuh-manager-upgrade` 與其測試）
+
+`ansible-2.22-*` 的下列檔案是**真實的 ansible-core 2.22.1 輸出**（2026-12-07，本機 `ansible` / `ansible-playbook`，inventory 是
+`mgr-1 ansible_connection=local`，`--vault-password-file` 加一個只含一個**自創**值的 vault vars 檔；vault 密碼與值只存在於暫存目錄，
+不進 repo）。被測物是 Ansible 的顯示輸出，所以這裡的 coordinator 是 stand-in（一支印出 `{"version": "4.14.1"}` 或 typed 拒絕 JSON 的
+腳本，路徑已改寫成 `/usr/local/sbin/pilot-wazuh-transaction`；不是 VM 上真實 manager 的擷取），playbook 的 marker task 是
+`wazuh-manager-apply.yml` 的 "Disclose the version-only outcome for the hotfix" 逐字複製、輸入是 coordinator 結果的 stand-in
+（與上面 `ansible-version-only-outcome-*.txt` 同樣的做法）。vault 值決定被遮蔽的是什麼：
+
+| 檔案 | vault 值 | 被遮蔽的內容 |
+|------|----------|--------------|
+| `ansible-2.22-masked-adhoc-version.json` | `4` | 回報的版本（`<遮蔽>.1<遮蔽>.1`，仍是合法 JSON）與時間戳 |
+| `ansible-2.22-masked-adhoc-rc.json` | `0` | `rc`、stats 的計數（未加引號的遮蔽，JSON 不合法） |
+| `ansible-2.22-masked-adhoc-key-stdout.json` | `stdout` | 結果的欄位名稱 `stdout`／`stdout_lines`（欄位不見了） |
+| `ansible-2.22-masked-adhoc-key-failed.json` | `failed` | 失敗結果的欄位名稱 `failed` |
+| `ansible-2.22-masked-adhoc-host.json` | `mgr` | 結果的主機 key（`<遮蔽>-1`） |
+| `ansible-2.22-masked-adhoc-refusal-text.json` | `central` | 失敗指令的 typed 拒絕文字 |
+| `ansible-2.22-masked-outcome-target.txt` | `11` | marker 的 `target=4.14.<遮蔽>` |
+| `ansible-2.22-masked-outcome-outcome.txt` | `upgraded` | marker 的 `outcome=<遮蔽>` |
+| `ansible-2.22-masked-manager-host.txt` | `mgr` | PLAY RECAP 與 task 行的主機名稱（marker 行完整） |
+| `ansible-2.22-masked-recap-banner.txt` | `PLAY` | PLAY RECAP 的標題本身（`<遮蔽> RECAP`） |
+| `ansible-2.22-masked-recap-changed12.txt` | `2` | 12 個 changed task 的 recap：`ok=1<遮蔽> changed=1<遮蔽>` |
+| `ansible-2.22-masked-recap-changed0.txt` | `0` | `changed=0` 變成 `changed=<遮蔽>`（連同後面各欄） |
+| `ansible-2.22-adhoc-manager-version-unmasked.json`、`ansible-2.22-adhoc-typed-refusal-unmasked.json`、`ansible-2.22-hotfix-outcome-unmasked.txt`、`ansible-2.22-hotfix-recap-changed12-unmasked.txt` | 無 | 同一個 stand-in 在沒有 vault 值時的輸出，是測試的通過對照組 |
+
+`ansible-2.22-masked-markers.txt`、`ansible-2.22-masked-results.txt` 是 `pilot hotfix wazuh-agent-skew` 的 2.22 擷取。
+
+唯一**不是**擷取的是 `TestParseCentralOutcomeRefusesAMaskedMarker` 的 "a masked marker name" 案例：對真實的
+`ansible-2.22-hotfix-outcome-unmasked.txt` 套用 2.22 的替換方式（vault 值 `PILOT` 的每個出現處換成遮蔽字串，即子字串替換）
+在測試執行時組出來，因為 marker 的名稱本身被遮蔽時 playbook 的輸出就是那個形狀；它是推導，不是擷取。

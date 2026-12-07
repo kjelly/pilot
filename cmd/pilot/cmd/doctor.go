@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/vmtarget"
 )
 
@@ -38,7 +39,11 @@ func runDoctor(cmd *cobra.Command, args []string) {
 			if idx := strings.Index(verStr, "\n"); idx != -1 {
 				verStr = verStr[:idx]
 			}
-			fmt.Printf("\033[32mOK\033[0m (%s)\n", verStr)
+			if note := ansibleSeriesNote(verStr); note != "" {
+				fmt.Printf("\033[33mWARNING\033[0m (%s)\n    -> %s\n", verStr, note)
+			} else {
+				fmt.Printf("\033[32mOK\033[0m (%s)\n", verStr)
+			}
 		} else {
 			fmt.Printf("\033[32mOK\033[0m (path: %s, but version check failed: %v)\n", ansiblePath, err)
 		}
@@ -129,4 +134,18 @@ func runDoctor(cmd *cobra.Command, args []string) {
 	} else {
 		fmt.Println("\033[31m❌ Some checks failed. Please resolve the issues highlighted above.\033[0m")
 	}
+}
+
+// ansibleSeriesNote returns the warning `pilot doctor` prints for the ansible-core on PATH, or
+// "" when its series is one pilot supports (ansible.SupportedSeries) or the version line does not
+// carry a series. ansible-core 2.22 and later mask every vault value in what Ansible displays
+// (kjelly/pilot#455); pilot's readers of that output are tested only on the supported series.
+func ansibleSeriesNote(versionLine string) string {
+	series, ok := ansible.SeriesOfVersionLine(versionLine)
+	if !ok || ansible.SeriesSupported(series) {
+		return ""
+	}
+	return fmt.Sprintf("ansible-core %s is not a series pilot is tested on (supported: %s): the delivery image ships %s; "+
+		"a newer series may print a placeholder in place of vault values in what it displays, which pilot refuses where it reads that output",
+		series, strings.Join(ansible.SupportedSeries, ", "), ansible.DefaultSeries)
 }

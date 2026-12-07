@@ -262,6 +262,125 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json
 
+  # The Go test matrix again on the second supported ansible-core series (2.22,
+  # kjelly/pilot#455; internal/ansible.SupportedSeries lists the series, and
+  # cmd/pilot/cmd/ansible_core_pin_consistency_test.go requires one such lane per
+  # non-default series). 2.22 prints a placeholder for every vault-decrypted value in
+  # what Ansible displays, so the code that reads Ansible's output has to refuse it
+  # (AGENTS.md section 4.5, item 20): this lane is where a reader that does not shows up,
+  # on the same shards and with the same race detector as `test`. It differs from `test`
+  # only in the series it installs, the Python that Ansible release needs and the
+  # artifact name (go-shard-ansible-22-<attempt>-<shard>, which the weights refresh and
+  # the rerun diagnosis of `test` ignore as noise). The vet, build, live-driver and
+  # callback steps of `test` do not depend on the Ansible series and are not repeated.
+  test-ansible-22:
+    name: Go test, ansible-core 2.22 (${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.changes.outputs.go_test_max_parallel) }}
+      matrix: ${{ fromJSON(needs.changes.outputs.go_test_matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Python (the 2.22 controller needs 3.12 or newer)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # The collections and their path are job `test`'s (and the image's): the series
+      # is the only difference, and the pin guard checks that both are what they say.
+      - name: Install Ansible toolchain and PyYAML (second supported series)
+        run: |
+          python3 -m pip install "ansible-core==2.22.*" pyyaml
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
+          ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
+
+      # Job `test`'s assertion with this lane's series: every tool the Go tests start is
+      # on 2.22, and the JSON stdout callback loads under an isolated ANSIBLE_HOME.
+      - name: Assert the pinned Ansible toolchain
+        run: |
+          for tool in ansible ansible-config ansible-galaxy ansible-inventory ansible-playbook ansible-vault; do
+            path=$(command -v "$tool") || { echo "::error::$tool is not on PATH"; exit 1; }
+            version=$("$tool" --version | sed -n 1p); echo "$path: $version"
+            case "$version" in *"[core 2.22."*) ;; *) echo "::error::$path reports \"$version\", not the pinned 2.22 series"; exit 1;; esac
+          done
+          ANSIBLE_HOME="$(mktemp -d)" ANSIBLE_LOAD_CALLBACK_PLUGINS=1 ANSIBLE_STDOUT_CALLBACK=ansible.posix.json ansible localhost -c local -m ping >/dev/null
+
+      - name: Install restic (real-restic behavior tests, kjelly/pilot#473)
+        run: command -v restic || (sudo apt-get update && sudo apt-get install -y --no-install-recommends restic)
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Select Go packages
+        env:
+          PILOT_TEST_SHARD: ${{ matrix.group }}
+        run: |
+          packages=$(bash scripts/ci-go-test-packages.sh "$PILOT_TEST_SHARD")
+          echo "GO_TEST_PACKAGES=$(printf '%s\n' "$packages" | paste -sd ' ' -)" >> "$GITHUB_ENV"
+
+      - name: go test
+        # The flags, including go test's -timeout, live in the Makefile (see job `test`).
+        env:
+          PILOT_TEST_SHARD: ${{ matrix.group }}
+          CI_SHARD_INDEX: ${{ matrix.index }}
+          GO_TEST_JSON: '1'
+          GO_TEST_REPORT_DIR: .verification/go-shard-ansible-22-${{ matrix.shard }}
+        run: make test-race
+
+      - name: Upload Go shard evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-shard-ansible-22-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: .verification/go-shard-ansible-22-${{ matrix.shard }}/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  # Job `go-test-results` for the 2.22 lane: the same exact check (one attempt, the whole
+  # matrix, this attempt's prefix) on the lane's own artifacts. It has no stale-weights
+  # step: the weights are measured on, and enforced for, `test`. Like `go-test-results`,
+  # it is satisfied only by a run in which every shard of this attempt ran, so after a
+  # failure re-run all jobs, not only the failed ones.
+  go-test-results-ansible-22:
+    name: Verify Go shard execution (ansible-core 2.22)
+    needs: [changes, test-ansible-22]
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: go-shard-ansible-22-${{ github.run_attempt }}-*
+          path: .verification/go-shards-ansible-22
+      - name: Verify actual Go execution (ansible-core 2.22)
+        run: python3 scripts/ci-go-test-shards.py verify-run .verification/go-shards-ansible-22 --artifact-prefix "go-shard-ansible-22-${GITHUB_RUN_ATTEMPT}-" --output .verification/go-shards-ansible-22-summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-shards-summary-ansible-22-${{ github.run_attempt }}
+          path: .verification/go-shards-ansible-22-summary.json
+          if-no-files-found: error
+          retention-days: 7
+
   playbook-lint:
     # L1 syntax (blocking) + duplicate-key check + L2 ansible-lint (advisory)
     # over every playbook — mirrors `make playbook-lint`, which local dev only
@@ -499,7 +618,7 @@ jobs:
     #   pull_request, or a fork -> build only, nothing is pushed
     # :latest is moved only by the promote job below.
     name: pilot-cli image
-    needs: [changes, test, go-test-results, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]
+    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]
     if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
     runs-on: ubuntu-latest
     # A cold-cache build took 3 min on 2026-10-27.
@@ -599,7 +718,7 @@ jobs:
   ci-results:
     name: CI required checks
     if: always()
-    needs: [changes, test, go-test-results, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills, image, ci-receipt]
+    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills, image, ci-receipt]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

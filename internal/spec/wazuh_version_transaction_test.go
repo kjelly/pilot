@@ -8,24 +8,31 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"go.yaml.in/yaml/v3"
 )
 
 // The Python harnesses below drive the real coordinator, helpers and playbook
-// tasks. They need a modern interpreter, PyYAML and ansible-core 2.19 (the
-// repo's pinned controller, AGENTS 4.5). A missing prerequisite is a hard
-// failure with the fix spelled out: a skipped or silently passing harness would
-// leave the controls unrun, and "No module named 'yaml'" halfway through a
-// shard is a confusing way to learn that.
-const (
-	wazuhHarnessMinPythonMinor = 11 // unittest.TestCase.enterContext (3.11); CI's setup-python is pinned to 3.11
-	wazuhHarnessAnsibleCore    = "2.19"
-)
+// tasks. They need a modern interpreter, PyYAML and a supported ansible-core
+// series (internal/ansible.SupportedSeries: the default 2.19 the repo pins, AGENTS
+// 4.5, and 2.22, which the second CI lane runs the whole Go matrix on, issue #455).
+// A missing prerequisite is a hard failure with the fix spelled out: a skipped or
+// silently passing harness would leave the controls unrun, and "No module named
+// 'yaml'" halfway through a shard is a confusing way to learn that. The series is
+// not a harness constant of its own: a second copy of the supported list is the
+// drift the multi-series guard (cmd/pilot/cmd/ansible_core_pin_consistency_test.go)
+// exists to prevent, and a harness that refused a supported series would keep that
+// series' lane red for a reason that has nothing to do with Ansible.
+const wazuhHarnessMinPythonMinor = 11 // unittest.TestCase.enterContext (3.11); CI's setup-python is pinned to 3.11
+
+// wazuhHarnessInstallHint is the pip line that provisions the default series.
+var wazuhHarnessInstallHint = "python3 -m pip install 'ansible-core==" + ansible.DefaultSeries + ".*'"
 
 // wazuhHarnessProbe is the exact interpreter check; it prints one JSON object.
 const wazuhHarnessProbe = `import json, sys
@@ -82,19 +89,29 @@ func probeWazuhHarnessTools(env []string) (wazuhHarnessTools, error) {
 	}
 	out, err = run("ansible-playbook", "--version")
 	if err != nil {
-		return tools, fmt.Errorf("ansible-playbook is required by the real-Ansible Wazuh harnesses: %v: %s; install it with `python3 -m pip install 'ansible-core==%s.*'`", err, out, wazuhHarnessAnsibleCore)
+		return tools, fmt.Errorf("ansible-playbook is required by the real-Ansible Wazuh harnesses: %v: %s; install it with `%s`", err, out, wazuhHarnessInstallHint)
 	}
 	match := regexp.MustCompile(`core (\d+\.\d+\.\d+)`).FindStringSubmatch(out)
-	if match == nil || !strings.HasPrefix(match[1], wazuhHarnessAnsibleCore+".") {
+	series, seriesFound := ansible.SeriesOfVersionLine(out)
+	if match == nil || !seriesFound || !ansible.SeriesSupported(series) {
 		found := "no ansible-core version"
 		if match != nil {
 			found = "ansible-core " + match[1]
 		}
-		return tools, fmt.Errorf("%s found; the Wazuh harnesses are written against ansible-core %s.x: install `python3 -m pip install 'ansible-core==%s.*'`",
-			found, wazuhHarnessAnsibleCore, wazuhHarnessAnsibleCore)
+		return tools, fmt.Errorf("%s found; the Wazuh harnesses are qualified on ansible-core %s (internal/ansible.SupportedSeries): install `%s`",
+			found, wazuhHarnessSupportedSeriesText(), wazuhHarnessInstallHint)
 	}
 	tools.AnsibleCore = match[1]
 	return tools, nil
+}
+
+// wazuhHarnessSupportedSeriesText lists the supported series as "2.19.x and 2.22.x".
+func wazuhHarnessSupportedSeriesText() string {
+	parts := make([]string, len(ansible.SupportedSeries))
+	for i, series := range ansible.SupportedSeries {
+		parts[i] = series + ".x"
+	}
+	return strings.Join(parts, " and ")
 }
 
 // lookPathIn finds name in the PATH carried by env (the last PATH entry wins,
@@ -414,7 +431,18 @@ exec ` + realPython + ` "$@"`, "PyYAML is not installed"},
 		{"python too old", "python3", `case "$1" in -c) echo '{"python":[3,10],"yaml":"6.0"}'; exit 0;; esac
 exec ` + realPython + ` "$@"`, "need Python 3.11 or newer"},
 		{"no ansible-playbook", "ansible-playbook", `echo "ansible-playbook: command broken" >&2; exit 127`, "ansible-playbook is required"},
-		{"wrong ansible-core", "ansible-playbook", `echo "ansible-playbook [core 2.17.4]"`, "ansible-core"},
+		{"no version in the output", "ansible-playbook", `echo "ansible-playbook: not a version line"`, "no ansible-core version found"},
+	}
+	// The series before, between and after the supported ones are refused: a supported series is
+	// a decision recorded in internal/ansible.SupportedSeries, not "the newer, the better". The
+	// candidates that become supported later drop out of the refusals (and are in the controls
+	// below), so adding a series does not mean editing this table.
+	for _, version := range []string{"2.17.4", "2.20.1", "2.21.6", "2.23.0"} {
+		if series, _ := ansible.SeriesOfVersionLine("[core " + version + "]"); ansible.SeriesSupported(series) {
+			continue
+		}
+		cases = append(cases, struct{ name, shimName, body, want string }{"ansible-core " + version, "ansible-playbook",
+			`echo "ansible-playbook [core ` + version + `]"`, "ansible-core " + version + " found"})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -425,7 +453,28 @@ exec ` + realPython + ` "$@"`, "need Python 3.11 or newer"},
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %q does not name the fix (%q)", err, tc.want)
 			}
+			if tc.shimName == "ansible-playbook" && strings.Contains(tc.body, "[core") {
+				// A refused series says which ones are supported, and how to install the default.
+				for _, want := range []string{wazuhHarnessSupportedSeriesText(), wazuhHarnessInstallHint} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not say %q", err, want)
+					}
+				}
+			}
 		})
+	}
+	// Controls: every supported series passes the probe (a shimmed ansible-playbook of each, so
+	// the series that is not installed here is checked too), so the refusals above are about the
+	// series and not about the shim.
+	for _, series := range ansible.SupportedSeries {
+		version := series + ".3"
+		tools, err := probeWazuhHarnessTools(shim(t, "ansible-playbook", `echo "ansible-playbook [core `+version+`]"`))
+		if err != nil {
+			t.Fatalf("supported ansible-core %s was refused: %v", version, err)
+		}
+		if tools.AnsibleCore != version {
+			t.Fatalf("the probe read ansible-core %q for the shim of %s", tools.AnsibleCore, version)
+		}
 	}
 	// Control: the real environment passes, so the shims above are what failed.
 	if ansibleErr != nil {
@@ -510,10 +559,11 @@ func TestWazuhPreviewHarnessNeedsASystemPython(t *testing.T) {
 	}
 }
 
-// checkWazuhHarnessCI reports whether the Go test job provisions what the
+// checkWazuhHarnessCI reports whether every Go shard job provisions what the
 // Wazuh harnesses need before it runs them: a Python at least as new as the
-// harness minimum, then PyYAML and the pinned ansible-core, in a step that
-// covers the spec shard and comes before `make test-race`.
+// harness minimum, then PyYAML and a supported ansible-core (internal/ansible.
+// SupportedSeries), in a step that covers the spec shard and comes before
+// `make test-race`; and whether each supported series is installed by some job.
 
 func checkWazuhHarnessCI(ciYAML string) error {
 	var wf struct {
@@ -530,35 +580,62 @@ func checkWazuhHarnessCI(ciYAML string) error {
 	if err := yaml.Unmarshal([]byte(ciYAML), &wf); err != nil {
 		return fmt.Errorf("parse CI workflow: %w", err)
 	}
-	job, ok := wf.Jobs["test"]
-	if !ok {
-		return fmt.Errorf("CI has no `test` job")
-	}
-	testStep, pythonOK, installed := -1, false, false
-	for i, step := range job.Steps {
-		if strings.Contains(step.Run, "make test-race") {
-			testStep = i
-			break
-		}
-		if strings.HasPrefix(step.Uses, "actions/setup-python@") {
-			version := fmt.Sprint(step.With["python-version"])
-			major, minor, found := strings.Cut(version, ".")
-			minorNumber, err := strconv.Atoi(strings.SplitN(minor, ".", 2)[0])
-			pythonOK = found && major == "3" && err == nil && minorNumber >= wazuhHarnessMinPythonMinor
-		}
-		coversSpec := step.If == "" || strings.Contains(step.If, "'spec'")
-		if coversSpec && strings.Contains(step.Run, "pip install") && strings.Contains(strings.ToLower(step.Run), "pyyaml") &&
-			strings.Contains(step.Run, `"ansible-core==`+wazuhHarnessAnsibleCore+`.*"`) {
-			installed = true
+	// Every job that runs the Go shards (`make test-race`) runs the Wazuh harnesses in its spec
+	// shard, so every one of them provisions what they need, and together they cover every
+	// supported ansible-core series: the default job and the lane of each other series.
+	names := make([]string, 0, len(wf.Jobs))
+	for name, job := range wf.Jobs {
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, "make test-race") {
+				names = append(names, name)
+				break
+			}
 		}
 	}
-	switch {
-	case testStep < 0:
-		return fmt.Errorf("the `test` job has no `make test-race` step")
-	case !pythonOK:
-		return fmt.Errorf("the `test` job must set up Python 3.%d or newer before running the Wazuh harnesses", wazuhHarnessMinPythonMinor)
-	case !installed:
-		return fmt.Errorf("the `test` job must install PyYAML and ansible-core==%s.* for the spec shard before `make test-race`", wazuhHarnessAnsibleCore)
+	sort.Strings(names)
+	if len(names) == 0 {
+		return fmt.Errorf("CI has no job with a `make test-race` step")
+	}
+	covered := map[string]string{} // supported series -> the job that installs it
+	for _, name := range names {
+		testStep, pythonOK := -1, false
+		var installed []string
+		for i, step := range wf.Jobs[name].Steps {
+			if strings.Contains(step.Run, "make test-race") {
+				testStep = i
+				break
+			}
+			if strings.HasPrefix(step.Uses, "actions/setup-python@") {
+				version := fmt.Sprint(step.With["python-version"])
+				major, minor, found := strings.Cut(version, ".")
+				minorNumber, err := strconv.Atoi(strings.SplitN(minor, ".", 2)[0])
+				pythonOK = found && major == "3" && err == nil && minorNumber >= wazuhHarnessMinPythonMinor
+			}
+			coversSpec := step.If == "" || strings.Contains(step.If, "'spec'")
+			if coversSpec && strings.Contains(step.Run, "pip install") && strings.Contains(strings.ToLower(step.Run), "pyyaml") {
+				for _, series := range ansible.SupportedSeries {
+					if strings.Contains(step.Run, `"ansible-core==`+series+`.*"`) {
+						installed = append(installed, series)
+					}
+				}
+			}
+		}
+		switch {
+		case testStep < 0:
+			return fmt.Errorf("the `%s` job has no `make test-race` step", name)
+		case !pythonOK:
+			return fmt.Errorf("the `%s` job must set up Python 3.%d or newer before running the Wazuh harnesses", name, wazuhHarnessMinPythonMinor)
+		case len(installed) == 0:
+			return fmt.Errorf("the `%s` job must install PyYAML and ansible-core==<%s>.* for the spec shard before `make test-race`", name, strings.Join(ansible.SupportedSeries, "|"))
+		}
+		for _, series := range installed {
+			covered[series] = name
+		}
+	}
+	for _, series := range ansible.SupportedSeries {
+		if _, ok := covered[series]; !ok {
+			return fmt.Errorf("no job that runs `make test-race` installs PyYAML and ansible-core==%s.* for the spec shard: ansible-core %s is supported (internal/ansible.SupportedSeries), so its Wazuh harnesses have to run on it in CI", series, series)
+		}
 	}
 	return nil
 }
@@ -572,22 +649,36 @@ func TestCIProvisionsWazuhHarnessPrerequisites(t *testing.T) {
 		t.Fatal(err)
 	}
 	const python = "      - uses: actions/setup-python@v5\n        with: {python-version: '3.11'}\n"
-	const install = "      - name: deps\n        if: matrix.group == 'spec'\n        run: python3 -m pip install \"ansible-core==2.19.*\" pyyaml\n"
+	const install = "      - name: deps\n        if: matrix.group == 'spec'\n        run: python3 -m pip install \"ansible-core==SERIES.*\" pyyaml\n"
 	const test = "      - run: make test-race\n"
-	workflow := func(steps string) string { return "jobs:\n  test:\n    steps:\n" + steps }
+	// job renders one job of the workflow: the default series' `test`, or the lane of another.
+	job := func(name, series, steps string) string {
+		return "  " + name + ":\n    steps:\n" + strings.ReplaceAll(steps, "SERIES", series)
+	}
+	lane := job("test-ansible-22", "2.22", python+install+test)
+	workflow := func(steps string) string { return "jobs:\n" + job("test", "2.19", steps) + lane }
 	for _, tc := range []struct {
-		name, steps, want string
+		name, workflow, want string
 	}{
-		{"complete", python + install + test, ""},
-		{"no PyYAML", python + strings.Replace(install, " pyyaml", "", 1) + test, "PyYAML"},
-		{"unpinned core", python + strings.Replace(install, `"ansible-core==2.19.*"`, "ansible-core", 1) + test, "ansible-core"},
-		{"installed after the tests", python + test + install, "before `make test-race`"},
-		{"only the cmd shard", python + strings.Replace(install, "'spec'", "'cmd'", 1) + test, "spec shard"},
-		{"python too old", strings.Replace(python, "3.11", "3.10", 1) + install + test, "Python 3.11"},
-		{"no python step", install + test, "Python 3.11"},
+		{"complete", workflow(python + install + test), ""},
+		{"no PyYAML", workflow(python + strings.Replace(install, " pyyaml", "", 1) + test), "PyYAML"},
+		{"unpinned core", workflow(python + strings.Replace(install, `"ansible-core==SERIES.*"`, "ansible-core", 1) + test), "ansible-core"},
+		{"installed after the tests", workflow(python + test + install), "before `make test-race`"},
+		{"only the cmd shard", workflow(python + strings.Replace(install, "'spec'", "'cmd'", 1) + test), "spec shard"},
+		{"python too old", workflow(strings.Replace(python, "3.11", "3.10", 1) + install + test), "Python 3.11"},
+		{"no python step", workflow(install + test), "Python 3.11"},
+		// The lane of the other supported series is held to the same rules.
+		{"the lane has no PyYAML", "jobs:\n" + job("test", "2.19", python+install+test) + job("test-ansible-22", "2.22", python+strings.Replace(install, " pyyaml", "", 1)+test), "PyYAML"},
+		{"the lane installs the series after the tests", "jobs:\n" + job("test", "2.19", python+install+test) + job("test-ansible-22", "2.22", python+test+install), "before `make test-race`"},
+		{"the lane runs only the cmd shard", "jobs:\n" + job("test", "2.19", python+install+test) + job("test-ansible-22", "2.22", python+strings.Replace(install, "'spec'", "'cmd'", 1)+test), "spec shard"},
+		// A supported series that no job installs has no Wazuh harness run on it.
+		{"no job for the second series", "jobs:\n" + job("test", "2.19", python+install+test), "ansible-core==2.22.*"},
+		{"the lane installs the first series again", "jobs:\n" + job("test", "2.19", python+install+test) + job("test-ansible-22", "2.19", python+install+test), "ansible-core==2.22.*"},
+		// A series that is not supported does not count as an install for the job that pins it.
+		{"the lane pins a series that is not supported", "jobs:\n" + job("test", "2.19", python+install+test) + job("test-ansible-22", "2.21", python+install+test), "the `test-ansible-22` job must install PyYAML and ansible-core==<2.19|2.22>.*"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkWazuhHarnessCI(workflow(tc.steps))
+			err := checkWazuhHarnessCI(tc.workflow)
 			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("error = %v, want containing %q", err, tc.want)
 			}

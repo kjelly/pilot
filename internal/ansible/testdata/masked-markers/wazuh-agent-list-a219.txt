@@ -1,0 +1,11 @@
+
+PLAY [List agents] *************************************************************
+
+TASK [agent list] **************************************************************
+ok: [h1] => {
+    "msg": "AGENT_LIST[node1.example.test]:    ID: 000, Name: wazuh-manager, IP: 127.0.0.1\n   ID: 001, Name: node1.example.test, IP: any\n"
+}
+
+PLAY RECAP *********************************************************************
+h1                         : ok=1    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

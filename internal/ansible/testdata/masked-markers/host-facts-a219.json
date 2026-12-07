@@ -1,0 +1,76 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T15:32:05.852570Z",
+                    "start": "2026-12-04T15:32:05.510624Z"
+                },
+                "id": "00000000-0000-2b20-7033-000000000003",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "_ansible_no_log": false,
+                            "action": "shell",
+                            "changed": true,
+                            "cmd": ". /etc/os-release 2>/dev/null; printf '%s;%s;%s;%s;%s\\n' \"$ID\" \"$VERSION_ID\" \"$(nproc 2>/dev/null)\" \"$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')\" \"$(df -BG --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9')\"",
+                            "delta": "0:00:00.016477",
+                            "end": "2026-12-04 23:32:05.822626",
+                            "invocation": {
+                                "module_args": {
+                                    "_raw_params": ". /etc/os-release 2>/dev/null; printf '%s;%s;%s;%s;%s\\n' \"$ID\" \"$VERSION_ID\" \"$(nproc 2>/dev/null)\" \"$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')\" \"$(df -BG --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9')\"",
+                                    "_uses_shell": true,
+                                    "argv": null,
+                                    "chdir": null,
+                                    "cmd": null,
+                                    "creates": null,
+                                    "executable": null,
+                                    "expand_argument_vars": true,
+                                    "removes": null,
+                                    "stdin": null,
+                                    "stdin_add_newline": true,
+                                    "strip_empty_ends": true
+                                }
+                            },
+                            "msg": "",
+                            "rc": 0,
+                            "start": "2026-12-04 23:32:05.806149",
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "ubuntu;26.04;12;62722;229",
+                            "stdout_lines": [
+                                "ubuntu;26.04;12;62722;229"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T15:32:05.852570Z",
+                            "start": "2026-12-04T15:32:05.516884Z"
+                        },
+                        "id": "00000000-0000-2b20-7033-000000000005",
+                        "name": "shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

@@ -1,0 +1,78 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T23:23:23.527585Z",
+                    "start": "2026-12-04T23:23:23.198081Z"
+                },
+                "id": "00000000-0000-f73f-e41f-000000000004",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "_ansible_no_log": false,
+                            "action": "shell",
+                            "changed": true,
+                            "cmd": "echo ERR >&2; echo ok",
+                            "delta": "0:00:00.003118",
+                            "end": "2026-12-05 07:23:23.487556",
+                            "invocation": {
+                                "module_args": {
+                                    "_raw_params": "echo ERR >&2; echo ok",
+                                    "_uses_shell": true,
+                                    "argv": null,
+                                    "chdir": null,
+                                    "cmd": null,
+                                    "creates": null,
+                                    "executable": null,
+                                    "expand_argument_vars": true,
+                                    "removes": null,
+                                    "stdin": null,
+                                    "stdin_add_newline": true,
+                                    "strip_empty_ends": true
+                                }
+                            },
+                            "msg": "",
+                            "rc": 0,
+                            "start": "2026-12-05 07:23:23.484438",
+                            "stderr": "ERR",
+                            "stderr_lines": [
+                                "ERR"
+                            ],
+                            "stdout": "ok",
+                            "stdout_lines": [
+                                "ok"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T23:23:23.527585Z",
+                            "start": "2026-12-04T23:23:23.203403Z"
+                        },
+                        "id": "00000000-0000-f73f-e41f-000000000006",
+                        "name": "shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

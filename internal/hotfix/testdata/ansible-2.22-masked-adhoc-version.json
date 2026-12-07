@@ -1,0 +1,62 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-07T02:50:$REDACTED$8.6$REDACTED$9659Z",
+                    "start": "2026-12-07T02:50:$REDACTED$8.311293Z"
+                },
+                "id": "d8$REDACTED$3aed6-1$REDACTED$3c-1b1c-cccb-000000000003",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "mgr-1": {
+                            "action": "ansible.builtin.command",
+                            "changed": true,
+                            "cmd": [
+                                "/usr/local/sbin/pilot-wazuh-transaction",
+                                "manager-version"
+                            ],
+                            "delta": "0:00:00.002377",
+                            "end": "2026-12-07 10:50:$REDACTED$8.591187",
+                            "msg": "",
+                            "rc": 0,
+                            "start": "2026-12-07 10:50:$REDACTED$8.588810",
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "{\"version\": \"$REDACTED$.1$REDACTED$.1\"}",
+                            "stdout_lines": [
+                                "{\"version\": \"$REDACTED$.1$REDACTED$.1\"}"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-07T02:50:$REDACTED$8.6$REDACTED$9659Z",
+                            "start": "2026-12-07T02:50:$REDACTED$8.317317Z"
+                        },
+                        "id": "d8$REDACTED$3aed6-1$REDACTED$3c-1b1c-cccb-000000000005",
+                        "name": "ansible.builtin.command",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "mgr-1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

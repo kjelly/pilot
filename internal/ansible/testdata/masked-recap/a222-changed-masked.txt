@@ -1,0 +1,19 @@
+
+PLAY [all] *********************************************************************
+
+TASK [change one] **************************************************************
+changed: [h1]
+ok: [h$REDACTED$]
+
+TASK [change two] **************************************************************
+ok: [h$REDACTED$]
+changed: [h1]
+
+TASK [no change] ***************************************************************
+ok: [h$REDACTED$]
+ok: [h1]
+
+PLAY RECAP *********************************************************************
+h1                         : ok=3    changed=$REDACTED$    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+h$REDACTED$                         : ok=3    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

@@ -1,0 +1,17 @@
+
+PLAY [mgr-1] *******************************************************************
+
+TASK [stand in for the central call] *******************************************
+ok: [mgr-1]
+
+TASK [stand in for the central call result] ************************************
+ok: [mgr-1]
+
+TASK [Disclose the version-only outcome for the hotfix] ************************
+ok: [mgr-1] => {
+    "msg": "PILOT_WAZUH_CENTRAL outcome=upgraded source=4.14.1 target=4.14.11"
+}
+
+PLAY RECAP *********************************************************************
+mgr-1                      : ok=3    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    $REDACTED$   
+
