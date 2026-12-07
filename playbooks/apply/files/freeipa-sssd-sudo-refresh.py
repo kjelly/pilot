@@ -23,15 +23,29 @@ helper reads `systemctl is-active sssd`, starts it when it is down, and says
 which in the error. A read that fails after the restart is retried until the
 deadline and the last error is reported. Every failure exits 1.
 
+A restart killed by this helper's own timeout is not a restart that did not
+happen: `systemctl restart` only waits for its job, and killing the client leaves
+the job running, so the new instance (and its start-up refresh) may well come up
+after the helper has gone. The helper cannot tell, so it reports the moment it
+issued the restart (`issued`, microseconds on CLOCK_MONOTONIC, the clock systemd
+timestamps in) and the next round confirms instead of restarting again: it asks
+systemd whether a new SSSD instance became active after that moment
+(ActiveEnterTimestampMonotonic later than `issued`) and only then reads the
+marker, with the second that instance became active as the floor. A restart that
+never took effect shows no new instance, so it is triggered again.
+
 Three modes (stdin key "mode"), one file so that the reasons a helper reports
 and the planner that reads them cannot drift apart:
 
   refresh (default)  expire, restart, wait. Used for the first attempt on a
                      client and when an earlier attempt left no evidence.
   confirm            read only: has the refresh of an earlier attempt (its
-                     marker before the restart and the second it finished) been
-                     recorded since? Touches nothing, so a refresh that landed
-                     after the earlier attempt gave up costs no second restart.
+                     marker before the restart and either the second the restart
+                     finished or, when the restart was killed by the timeout, the
+                     moment it was issued) been recorded since? Touches nothing
+                     (it only reads `systemctl show` and the marker), so a refresh
+                     that landed after the earlier attempt gave up costs no second
+                     restart.
                      Because it touches nothing, a confirmation that could not
                      run (the client was unreachable, the task timed out) is
                      confirmed again with the same evidence instead of being
@@ -42,10 +56,10 @@ and the planner that reads them cannot drift apart:
 
 A failed refresh/confirm prints one JSON object on stdout in addition to the
 message on stderr: {"ok": false, "reason": <REASONS key>, "retry": ...,
-"message": ..., "before": ..., "restarted": ...}. Ansible does not retry an
-unreachable result and a refused privilege escalation has no return code, so
-`until`/`retries` cannot do this; the playbook runs rounds and asks `plan`
-what the next round does.
+"message": ..., "before": ..., "restarted": ... or "issued": ...}. Ansible does
+not retry an unreachable result and a refused privilege escalation has no return
+code, so `until`/`retries` cannot do this; the playbook runs rounds and asks
+`plan` what the next round does.
 """
 
 import json
@@ -61,8 +75,9 @@ MARKER = re.compile(r"^sudoLastFullRefreshTime: (\d+)$", re.MULTILINE)
 #              tool, a failing restart): keep the original diagnostics, no retry.
 #   retrigger  nothing was left half done (or the state is unknown): run the
 #              whole refresh again.
-#   confirm    the restart happened and the refresh did not show in time: read
-#              the marker again first, restart again only without evidence.
+#   confirm    the restart happened (or may have: it was issued and then killed by
+#              the timeout) and the refresh did not show in time: read the marker
+#              again first, restart again only without evidence.
 # The first group is reported by this helper, the second is decided by `plan`
 # from the shape of the Ansible result (unreachable, no return code, ...).
 REASONS = {
@@ -73,7 +88,7 @@ REASONS = {
     "expire-failed": "none",
     "expire-timeout": "retrigger",
     "restart-failed": "none",
-    "restart-timeout": "retrigger",
+    "restart-timeout": "confirm",
     "refresh-timeout": "confirm",
     "refresh-not-confirmed": "retrigger",
     "unreachable": "retrigger",
@@ -83,6 +98,15 @@ REASONS = {
     "skipped": "none",
     "no-result": "none",
 }
+# The evidence a failed attempt hands to the confirmation that follows it, in one
+# place: what classify copies from the helper's JSON, what a confirmation that
+# could not run keeps, and what the planner puts in the next round's entry.
+#   before     the marker before the restart (None: no refresh had ever completed)
+#   restarted  the realtime second the restart returned
+#   issued     the CLOCK_MONOTONIC microsecond the restart was issued, for a
+#              restart killed by the timeout (no `restarted`: it did not return)
+# A confirm decision needs `restarted` or `issued`; without one it is a retrigger.
+EVIDENCE_KEYS = ("before", "restarted", "issued")
 # A confirmation only reads, so when it could not run at all the attempt it
 # confirms is exactly as it was: confirm again, with the same evidence, and keep
 # a restart for when a confirmation that did run found no evidence. Both are still
@@ -90,6 +114,25 @@ REASONS = {
 # table's decision above.)
 CONFIRM_AGAIN = ("unreachable", "task-timeout")
 MESSAGE_LIMIT = 600
+
+
+def is_epoch(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def next_retry(reason, evidence, confirming=False):
+    """What the next round does for a failed attempt: none, retrigger or confirm.
+
+    The one place the table is read (the helper's own report and the planner both
+    ask it). A confirmation that could not run (CONFIRM_AGAIN) is confirmed again.
+    A confirm needs evidence of the attempt it confirms (`restarted` or `issued`);
+    a decision to confirm without any cannot be carried out and is a retrigger,
+    never treated as done.
+    """
+    retry = "confirm" if confirming and reason in CONFIRM_AGAIN else REASONS[reason]
+    if retry == "confirm" and not (is_epoch(evidence.get("restarted")) or is_epoch(evidence.get("issued"))):
+        return "retrigger"
+    return retry
 
 
 class Failure(Exception):
@@ -171,32 +214,78 @@ def settings(data):
     return domain, timeout, interval, start, start + timeout
 
 
-def is_epoch(value):
-    return isinstance(value, int) and not isinstance(value, bool)
+# The properties restart_bound reads, each requested with its own -p and parsed by
+# key: with several properties `--value` prints bare values in an order that is
+# systemd's, not the command line's.
+UNIT_PROPERTIES = ("ActiveState", "ActiveEnterTimestampMonotonic")
 
 
-def await_refresh(domain, before, restarted, interval, deadline):
-    """Poll until the start-up refresh is recorded; return (done, seen, error).
+def restart_bound(issued, deadline):
+    """Prove a new SSSD instance became active after the restart was issued.
+
+    Returns the realtime second that instance became active (the floor a refresh
+    marker must exceed, as `restarted` is for a restart that returned), or None
+    while no instance has: the old one is still the active one, or the new one is
+    still activating. A marker is not evidence of a restart until then.
+
+    systemd records when a unit last entered "active" on CLOCK_MONOTONIC, in
+    microseconds, the clock `issued` was read from. An instance that entered
+    active after the restart was issued is a new one; the old instance's last
+    writes precede its stop, which precedes that. The realtime second is derived
+    from the age of that timestamp on this host and is fixed by the caller once
+    found. Reads only (`systemctl show`), never start/restart/is-active.
+    """
+    argv = ["systemctl", "show"]
+    for name in UNIT_PROPERTIES:
+        argv += ["-p", name]
+    out = run(argv + ["sssd"], deadline)
+    if out.returncode != 0:
+        raise Failure("refresh-not-confirmed",
+                      "cannot read the SSSD unit state (systemctl show rc=%d)" % out.returncode)
+    props = {}
+    for line in out.stdout.splitlines():
+        key, equals, value = line.partition("=")
+        if equals:
+            props[key] = value
+    state, entered = props.get("ActiveState"), props.get("ActiveEnterTimestampMonotonic")
+    if state is None or entered is None or not entered.isdigit():
+        raise Failure("refresh-not-confirmed",
+                      "cannot read the SSSD unit state (systemctl show printed no usable %s)"
+                      % " and ".join(UNIT_PROPERTIES))
+    if state != "active" or int(entered) <= issued:
+        return None
+    mono_us, now = time.monotonic_ns() // 1000, time.time()
+    return int(now - (mono_us - int(entered)) / 1e6)
+
+
+def await_refresh(domain, before, restarted, interval, deadline, issued=None):
+    """Poll until the start-up refresh is recorded; return (done, seen, floor, error).
 
     A refresh counts only when the marker is a value that was not there before
-    the restart and is later than the second the restart finished. Only the read
-    before the restart fails fast. SSSD is restarting now: a read can fail while
-    it comes up, so keep polling to the deadline and report the last error if the
-    refresh never shows.
+    the restart and is later than the floor: the second the restart finished
+    (`restarted`) or, when the restart was killed by the timeout and only `issued`
+    is known, the second the new instance became active (restart_bound; until one
+    is proven no marker counts, since nothing says the restart took effect). The
+    floor is fixed once known. Only the read before the restart fails fast. SSSD
+    is restarting now: a read can fail while it comes up, so keep polling to the
+    deadline and report the last error if the refresh never shows.
     """
-    seen, error = None, None
+    seen, error, floor = None, None, restarted
     while True:
         try:
-            seen = marker(domain, deadline)
+            if floor is None:
+                floor = restart_bound(issued, deadline)
+            if floor is not None:
+                seen = marker(domain, deadline)
         except Failure as exc:
             error = str(exc)
         except subprocess.TimeoutExpired as exc:
             error = "%s timed out" % exc.cmd[0]
         else:
-            if seen is not None and seen != before and seen > restarted:
-                return True, seen, None
+            if floor is not None and seen is not None and seen != before and seen > floor:
+                return True, seen, floor, None
         if time.monotonic() + interval >= deadline:
-            return False, seen, error
+            return False, seen, floor, error
         time.sleep(interval)
 
 
@@ -209,8 +298,13 @@ def converge(data):
         before = marker(domain, deadline)
     except subprocess.TimeoutExpired as exc:
         raise Failure("marker-read-timeout", "timed out running %s" % exc.cmd[0])
+    issued = None
     for argv, step in ((["sss_cache", "-E"], "expire"), (["systemctl", "restart", "sssd"], "restart")):
         name = " ".join(argv)
+        if step == "restart":
+            # Read just before the command, on the clock systemd timestamps in: an
+            # instance that became active after this is the restart's.
+            issued = time.monotonic_ns() // 1000
         try:
             done = run(argv, deadline)
             problem = "%s failed (rc=%d)" % (name, done.returncode) if done.returncode != 0 else None
@@ -221,11 +315,15 @@ def converge(data):
             # The command is missing: SSSD was not touched by it.
             problem, reason = str(exc), "tool-missing"
         if problem:
-            raise Failure(reason, "%s; %s" % (problem, sssd_state(deadline)))
+            # A restart killed by the timeout may still take effect (its job goes on
+            # without systemctl): hand over when it was issued so that the next round
+            # can confirm it. It did not return, so there is no `restarted`.
+            evidence = {"before": before, "issued": issued} if reason == "restart-timeout" else {}
+            raise Failure(reason, "%s; %s" % (problem, sssd_state(deadline)), **evidence)
     # After both returned: the old instance has stopped, so its last write is
     # at or before this second.
     restarted = int(time.time())
-    done, seen, error = await_refresh(domain, before, restarted, interval, deadline)
+    done, seen, _, error = await_refresh(domain, before, restarted, interval, deadline)
     if done:
         return {"converged": True, "waited": round(time.monotonic() - start, 1)}
     raise Failure(
@@ -241,20 +339,29 @@ def converge(data):
 def confirm(data):
     """Has the refresh of an earlier attempt been recorded since? Touches nothing."""
     domain, timeout, interval, start, deadline = settings(data)
-    before, restarted = data.get("before"), data.get("restarted")
-    if not is_epoch(restarted) or not (before is None or is_epoch(before)):
-        raise Failure("invalid-input", "confirm needs the restart time and the marker "
-                      "before the restart of the attempt it confirms")
-    done, seen, error = await_refresh(domain, before, restarted, interval, deadline)
+    before, restarted, issued = data.get("before"), data.get("restarted"), data.get("issued")
+    if not (is_epoch(restarted) or is_epoch(issued)) or not (before is None or is_epoch(before)):
+        raise Failure("invalid-input", "confirm needs the restart time (or the moment the restart "
+                      "was issued) and the marker before the restart of the attempt it confirms")
+    if not is_epoch(restarted):
+        restarted = None
+    done, seen, floor, error = await_refresh(domain, before, restarted, interval, deadline, issued)
     if done:
         return {"converged": True, "confirmed": True, "waited": round(time.monotonic() - start, 1)}
+    if restarted is not None:
+        evidence = {"before": before, "restarted": restarted}
+        detail = "restarted at %d" % restarted
+    else:
+        evidence = {"before": before, "issued": issued}
+        detail = ("no SSSD instance became active after the restart was issued" if floor is None
+                  else "an instance became active at %d" % floor)
     raise Failure(
         "refresh-not-confirmed",
         "SSSD sudo full refresh was not confirmed within %ds "
-        "(sudoLastFullRefreshTime before=%s, restarted at %d, now=%s%s)"
-        % (timeout, before, restarted, seen,
+        "(sudoLastFullRefreshTime before=%s, %s, now=%s%s)"
+        % (timeout, before, detail, seen,
            "; last read error: " + error if error else ""),
-        before=before, restarted=restarted)
+        **evidence)
 
 
 def parse_object(text):
@@ -323,7 +430,7 @@ def classify(row):
         reason = out.get("reason")
         if out.get("ok") is False and reason in REASONS:
             evidence = {"message": clip(out.get("message") or row.get("stderr") or "")}
-            for key in ("before", "restarted"):
+            for key in EVIDENCE_KEYS:
                 if key in out:
                     evidence[key] = out[key]
             return reason, evidence
@@ -365,20 +472,19 @@ def plan(data):
                 done.append(host)
                 last.pop(host, None)
                 continue
-            retry = REASONS[reason]
-            if given.get("mode") == "confirm" and reason in CONFIRM_AGAIN:
+            confirming = given.get("mode") == "confirm"
+            if confirming and reason in CONFIRM_AGAIN:
                 # The confirmation did not run: what it was to confirm is unchanged.
-                retry = "confirm"
-                evidence = dict(evidence, before=given.get("before"), restarted=given.get("restarted"))
-            if retry == "confirm" and not is_epoch(evidence.get("restarted")):
-                retry = "retrigger"
+                evidence = dict(evidence, **{key: given[key] for key in EVIDENCE_KEYS if key in given})
+            retry = next_retry(reason, evidence, confirming)
             last[host] = {"reason": reason, "retry": retry, "attempts": attempts[host],
                           "message": evidence["message"]}
             if retry == "none" or attempts[host] >= max_rounds:
                 continue
             if retry == "confirm":
-                todo.append({"host": host, "mode": "confirm", "before": evidence.get("before"),
-                             "restarted": evidence["restarted"]})
+                entry = {"host": host, "mode": "confirm", "before": evidence.get("before")}
+                entry.update({key: evidence[key] for key in EVIDENCE_KEYS[1:] if is_epoch(evidence.get(key))})
+                todo.append(entry)
             else:
                 todo.append({"host": host, "mode": "refresh"})
     done = [c for c in clients if c in done]
@@ -407,7 +513,7 @@ def main():
         return 0
     print(str(failure), file=sys.stderr)
     print(json.dumps(dict(failure.evidence, ok=False, reason=failure.reason,
-                          retry=REASONS[failure.reason], message=str(failure))))
+                          retry=next_retry(failure.reason, failure.evidence), message=str(failure))))
     return 1
 
 

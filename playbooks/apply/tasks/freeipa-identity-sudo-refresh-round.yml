@@ -14,9 +14,10 @@
 # cannot drift apart) classifies each result from the structure of Ansible's
 # result and decides, per client: finished, another attempt of the same kind
 # ("refresh": expire, restart, wait), a confirmation ("confirm": the restart
-# happened and the refresh did not show in time, so read the marker again and
-# restart again only without evidence), or stop with the original diagnostics
-# (a refused sudo, a missing tool, a failing restart).
+# happened, or was issued and then killed by the helper's timeout, and the
+# refresh did not show in time, so read the marker again and restart again only
+# without evidence), or stop with the original diagnostics (a refused sudo, a
+# missing tool, a failing restart).
 #
 # Every task here is guarded by the same fact, ipa_sudo_refresh_plan.todo, which
 # only the last task changes. A looped include evaluates its own `when` for all
@@ -51,14 +52,19 @@
       {{ {'mode': item.mode, 'domain': ipa_domain,
           'timeout': ipa_identity_sudo_refresh_timeout | default(60) | int,
           'before': item.before | default(none),
-          'restarted': item.restarted | default(none)} | to_json }}
+          'restarted': item.restarted | default(none),
+          'issued': item.issued | default(none)} | to_json }}
   delegate_to: "{{ item.host }}"
   become: true
   become_method: ansible.builtin.sudo
   vars:
     ansible_connect_timeout: 5
     ansible_ssh_timeout: 5
-  timeout: "{{ (ipa_identity_sudo_refresh_timeout | default(60) | int) + 30 }}"
+  # The helper's own worst case is the timeout plus 20 s (a restart killed by it,
+  # then the state check and a start of up to 10 s each), and a connection takes
+  # up to 5 s and the privilege escalation 7 s before it: 45 s leave the helper's
+  # JSON (the evidence the next round confirms with) a margin over 32.
+  timeout: "{{ (ipa_identity_sudo_refresh_timeout | default(60) | int) + 45 }}"
   # `--limit` does not constrain delegated connections. pilot passes
   # pilot_deferred_hosts after availability resolution, and the resolving task
   # leaves those clients out of the list, so intentionally offline optional

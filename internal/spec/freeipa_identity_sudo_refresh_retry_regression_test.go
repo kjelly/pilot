@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Issue #470: the sudo full refresh made one attempt per client, so a client
@@ -326,7 +328,7 @@ func TestRegression_IdentitySudoRefreshHelperReasonsAreReadByThePlanner(t *testi
 		{"expire-failed", "none", input, map[string]string{"fail-global-h": ""}},
 		{"expire-timeout", "retrigger", input, map[string]string{"hang-global-h": ""}},
 		{"restart-failed", "none", input, map[string]string{"fail-restart-h": ""}},
-		{"restart-timeout", "retrigger", input, map[string]string{"hang-restart-h": ""}},
+		{"restart-timeout", "confirm", input, map[string]string{"hang-restart-h": ""}},
 		{"refresh-timeout", "confirm", input, map[string]string{"no-refresh-h": ""}},
 		{"refresh-not-confirmed", "retrigger", `{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2, "before": 1, "restarted": ` + future + `}`, nil},
 	}
@@ -369,9 +371,21 @@ func TestRegression_IdentitySudoRefreshHelperReasonsAreReadByThePlanner(t *testi
 					t.Fatalf("retrigger must plan a full attempt, got %v", todo)
 				}
 			case "confirm":
+				// The evidence the helper reported is what the next round confirms with:
+				// the second the restart returned or, for a restart killed by the
+				// timeout, the moment it was issued; exactly the keys it reported.
 				entry, _ := todo[0].(map[string]any)
-				if len(todo) != 1 || entry["mode"] != "confirm" || entry["before"] != reported["before"] || entry["restarted"] != reported["restarted"] || reported["restarted"] == nil {
-					t.Fatalf("confirm must plan a read of the same attempt's marker (before %v, restarted %v), got %v", reported["before"], reported["restarted"], todo)
+				carried := 0
+				for _, key := range []string{"restarted", "issued"} {
+					if reported[key] != nil {
+						carried++
+					}
+					if entry[key] != reported[key] {
+						t.Fatalf("confirm entry %s = %v; the helper reported %v (entry %v)", key, entry[key], reported[key], entry)
+					}
+				}
+				if len(todo) != 1 || entry["mode"] != "confirm" || entry["before"] != reported["before"] || carried != 1 {
+					t.Fatalf("confirm must plan a read of the same attempt's marker (before %v, evidence reported: %d), got %v", reported["before"], carried, todo)
 				}
 			}
 			covered[tc.reason] = true
@@ -1026,6 +1040,485 @@ walk(json.loads(sys.stdin.read()))`)
 			last, _ := out["last"].(map[string]any)["c1"].(map[string]any)
 			if last["reason"] != tc.reason || last["message"] != tc.want {
 				t.Fatalf("last = %v; want reason %q and message %q", last, tc.reason, tc.want)
+			}
+		})
+	}
+}
+
+// A restart killed by the helper's own timeout is not a restart that did not
+// happen. `systemctl restart` only waits for its job: when the client kills it,
+// the job goes on, and the new SSSD instance (with its start-up refresh) can come
+// up after the helper has gone. Repeating the whole refresh then restarts SSSD a
+// second time instead of confirming the first (issue #470, expected behaviour 2).
+// So the helper reports when it issued the restart, and the next round confirms:
+// it must first see that a new instance became active after that moment, and
+// only then does a refresh marker count (merge review P2 of PR #527).
+
+// sudoRefreshEval runs the production helper's own definitions and returns
+// json.dumps(<expr>), so a table the planner and the helper share is read from
+// the file and not copied into a test.
+func sudoRefreshEval(t *testing.T, expr string) any {
+	t.Helper()
+	script := `import json, sys
+ns = {"__name__": "production"}
+exec(compile(open(sys.argv[1]).read(), sys.argv[1], "exec"), ns)
+print(json.dumps(eval(sys.argv[2], ns)))`
+	out, err := exec.Command("python3", "-B", "-c", script, sudoRefreshProgram, expr).Output()
+	if err != nil {
+		t.Fatalf("evaluating %s in the helper: %v", expr, err)
+	}
+	var value any
+	if err := json.Unmarshal(out, &value); err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+// monotonicMicros reads CLOCK_MONOTONIC in microseconds, the clock systemd stamps
+// its units with and the helper's `issued` is read from (python's time.monotonic_ns
+// is that clock on Linux, so the helper and this test agree).
+func monotonicMicros(t *testing.T) int64 {
+	t.Helper()
+	out, err := exec.Command("python3", "-c", "import time; print(time.monotonic_ns() // 1000)").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+	}
+	t.Fatalf("%s never appeared", path)
+}
+
+// The helper reports what the next round needs: the marker before the restart and
+// the moment the restart was issued, and no `restarted` (it never returned). Only
+// the restart's timeout carries it; the other failures hand over nothing.
+func TestRegression_IdentitySudoRefreshRestartTimeoutReportsWhenItWasIssued(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	program := readSudoRefreshProgram(t)
+	const input = `{"domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2}`
+	run := func(t *testing.T, setup map[string]string) (map[string]any, int64, int64) {
+		t.Helper()
+		dir := t.TempDir()
+		write := installSSHCacheFakes(t, dir)
+		write("calls", "")
+		for name, value := range setup {
+			write(name, value)
+		}
+		low := monotonicMicros(t)
+		stdout, stderr, rc := runSudoRefreshHelper(t, program, "h", input)
+		high := monotonicMicros(t)
+		var reported map[string]any
+		if err := json.Unmarshal([]byte(stdout), &reported); err != nil || rc != 1 {
+			t.Fatalf("rc=%d stdout=%q stderr=%q: want exit 1 and one JSON object", rc, stdout, stderr)
+		}
+		return reported, low, high
+	}
+
+	t.Run("a restart killed by the timeout reports before and issued, not restarted", func(t *testing.T) {
+		reported, low, high := run(t, map[string]string{"hang-restart-h": "down"})
+		issued, isNumber := reported["issued"].(float64)
+		if reported["reason"] != "restart-timeout" || reported["retry"] != "confirm" || reported["before"] != float64(1) || !isNumber {
+			t.Fatalf("reported %v; want reason restart-timeout, retry confirm, before 1 and a numeric issued", reported)
+		}
+		if _, has := reported["restarted"]; has {
+			t.Fatalf("the restart never returned, so there is no restart time to report: %v", reported)
+		}
+		// The moment is the monotonic microsecond the restart was issued, so it lies
+		// between two reads of that clock around the helper's whole run.
+		if int64(issued) < low || int64(issued) > high || issued != float64(int64(issued)) {
+			t.Fatalf("issued = %v; want an integer microsecond between %d and %d", reported["issued"], low, high)
+		}
+		// Still recovered like before: SSSD was stopped by the killed restart.
+		if !strings.Contains(fmt.Sprint(reported["message"]), "systemctl restart sssd timed out; SSSD was inactive and was started") {
+			t.Fatalf("the recovery of SSSD must stay in the message: %v", reported["message"])
+		}
+	})
+	for name, setup := range map[string]map[string]string{
+		"a failing restart reports no evidence":                {"fail-restart-h": ""},
+		"an expiry that timed out reports none":                {"hang-global-h": ""},
+		"a refresh that did not show reports the restart time": {"no-refresh-h": ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reported, _, _ := run(t, setup)
+			_, hasIssued := reported["issued"]
+			_, hasRestarted := reported["restarted"]
+			if hasIssued || hasRestarted != (reported["reason"] == "refresh-timeout") {
+				t.Fatalf("reported %v: only the restart's timeout reports `issued`, and only a restart that returned reports `restarted`", reported)
+			}
+		})
+	}
+}
+
+// What the planner does with the evidence, one definition for every reader: the
+// keys a failed attempt can hand over (EVIDENCE_KEYS), the downgrade of a confirm
+// that has nothing to confirm with (next_retry), and a confirmation that could not
+// run keeping the same evidence.
+func TestRegression_IdentitySudoRefreshPlannerConfirmsWithIssued(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	if got := fmt.Sprint(sudoRefreshEval(t, "list(EVIDENCE_KEYS)")); got != "[before restarted issued]" {
+		t.Fatalf("EVIDENCE_KEYS = %s", got)
+	}
+	retry := func(reason string, evidence string, confirming bool) string {
+		return sudoRefreshEval(t, fmt.Sprintf("next_retry(%q, %s, %s)", reason, evidence, map[bool]string{true: "True", false: "False"}[confirming])).(string)
+	}
+	for _, tc := range []struct {
+		name       string
+		reason     string
+		evidence   string
+		confirming bool
+		want       string
+	}{
+		{"restart-timeout with issued confirms", "restart-timeout", `{"before": 5, "issued": 123}`, false, "confirm"},
+		{"restart-timeout without evidence is triggered again", "restart-timeout", `{}`, false, "retrigger"},
+		{"refresh-timeout with restarted confirms", "refresh-timeout", `{"restarted": 100}`, false, "confirm"},
+		{"refresh-timeout without evidence is triggered again", "refresh-timeout", `{"before": 5}`, false, "retrigger"},
+		{"a boolean is not a moment", "restart-timeout", `{"issued": True}`, false, "retrigger"},
+		{"a float is not a moment", "restart-timeout", `{"issued": 1.5}`, false, "retrigger"},
+		{"a string is not a moment", "restart-timeout", `{"issued": "123"}`, false, "retrigger"},
+		{"a refusal stays a refusal whatever it carries", "restart-failed", `{"issued": 123}`, false, "none"},
+		{"a confirmation that could not run is confirmed again", "unreachable", `{"issued": 123}`, true, "confirm"},
+		{"a first attempt that could not run is attempted again", "unreachable", `{"issued": 123}`, false, "retrigger"},
+		{"a confirmation that could not run, nothing to confirm with", "task-timeout", `{}`, true, "retrigger"},
+		{"a confirmation that ran and found nothing is triggered again", "refresh-not-confirmed", `{"issued": 123}`, true, "retrigger"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retry(tc.reason, tc.evidence, tc.confirming); got != tc.want {
+				t.Fatalf("next_retry(%s, %s, confirming=%v) = %s; want %s", tc.reason, tc.evidence, tc.confirming, got, tc.want)
+			}
+		})
+	}
+
+	restartTimeout := func(fields string) map[string]any {
+		return map[string]any{"failed": true, "msg": "non-zero return code", "rc": 1, "stderr": "restart timed out",
+			"stdout": `{` + fields + `"ok": false, "reason": "restart-timeout", "retry": "confirm", "message": "systemctl restart sssd timed out; SSSD is active"}`}
+	}
+	next := func(t *testing.T, given map[string]any, result map[string]any, round int) (map[string]any, map[string]any) {
+		t.Helper()
+		row := map[string]any{"item": given}
+		for k, v := range result {
+			row[k] = v
+		}
+		out, stderr, rc := planSudoRefresh(t, map[string]any{"mode": "plan", "round": round, "max_rounds": 3, "clients": []string{"c1"},
+			"state": map[string]any{"todo": []any{given}, "attempts": map[string]any{"c1": round - 1}}, "results": []any{row}})
+		if rc != 0 {
+			t.Fatalf("plan rc=%d stderr=%q", rc, stderr)
+		}
+		last, _ := out["last"].(map[string]any)["c1"].(map[string]any)
+		todo, _ := out["todo"].([]any)
+		var entry map[string]any
+		if len(todo) == 1 {
+			entry, _ = todo[0].(map[string]any)
+		} else if len(todo) != 0 {
+			t.Fatalf("one client, got %v", todo)
+		}
+		return last, entry
+	}
+	issuedEntry := map[string]any{"host": "c1", "mode": "confirm", "before": float64(5), "issued": float64(123456789012)}
+
+	t.Run("a restart killed by the timeout plans a confirmation with issued", func(t *testing.T) {
+		last, entry := next(t, refreshTodo("c1"), restartTimeout(`"before": 5, "issued": 123456789012, `), 1)
+		if last["reason"] != "restart-timeout" || last["retry"] != "confirm" || fmt.Sprint(entry) != fmt.Sprint(issuedEntry) {
+			t.Fatalf("last %v, next %v; want a confirm entry %v", last, entry, issuedEntry)
+		}
+		if _, has := entry["restarted"]; has {
+			t.Fatalf("the entry invents a restart time: %v", entry)
+		}
+	})
+	t.Run("without issued the same failure is a full attempt, never a confirmation of nothing", func(t *testing.T) {
+		last, entry := next(t, refreshTodo("c1"), restartTimeout(`"before": 5, `), 1)
+		if last["retry"] != "retrigger" || fmt.Sprint(entry) != fmt.Sprint(refreshTodo("c1")) {
+			t.Fatalf("last %v, next %v", last, entry)
+		}
+	})
+	t.Run("a confirmation that could not run keeps issued", func(t *testing.T) {
+		for name, result := range map[string]map[string]any{
+			"unreachable":  {"msg": "Task failed: Timed out waiting for become success.", "unreachable": true},
+			"task timeout": {"failed": true, "msg": "Task failed: Timed out after 1 second(s).", "timedout": map[string]any{"period": 1}},
+		} {
+			last, entry := next(t, issuedEntry, result, 2)
+			if last["retry"] != "confirm" || fmt.Sprint(entry) != fmt.Sprint(issuedEntry) {
+				t.Fatalf("%s: last %v, next %v; want the same confirmation again", name, last, entry)
+			}
+		}
+	})
+	t.Run("a confirmation that ran and found nothing triggers the refresh again", func(t *testing.T) {
+		notConfirmed := map[string]any{"failed": true, "rc": 1, "stderr": "not confirmed",
+			"stdout": `{"before": 5, "issued": 123456789012, "ok": false, "reason": "refresh-not-confirmed", "retry": "retrigger", "message": "not confirmed"}`}
+		last, entry := next(t, issuedEntry, notConfirmed, 2)
+		if last["retry"] != "retrigger" || fmt.Sprint(entry) != fmt.Sprint(refreshTodo("c1")) {
+			t.Fatalf("last %v, next %v", last, entry)
+		}
+	})
+	// Every key a failure can carry survives the classifier and the next entry.
+	t.Run("every evidence key survives to the next round", func(t *testing.T) {
+		both := restartTimeout(`"before": 5, "restarted": 100, "issued": 200, `)
+		_, entry := next(t, refreshTodo("c1"), both, 1)
+		if entry["before"] != float64(5) || entry["restarted"] != float64(100) || entry["issued"] != float64(200) {
+			t.Fatalf("entry %v lost a key of EVIDENCE_KEYS", entry)
+		}
+	})
+}
+
+// The confirmation with only `issued` reads, and the only thing it may run besides
+// ldbsearch is `systemctl show`. It accepts a refresh only when a new SSSD instance
+// became active after the restart was issued and the marker is a value that was
+// not there before and is later than the second that instance became active (the
+// same rule a restart that returned has, with that second as the floor).
+func TestRegression_IdentitySudoRefreshConfirmWithIssuedProvesANewInstance(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	program := readSudoRefreshProgram(t)
+	const showCall = "h show -p ActiveState -p ActiveEnterTimestampMonotonic sssd"
+	type setup struct {
+		issuedAgo int64 // microseconds before now the restart was issued
+		enterAgo  int64 // microseconds before now the new instance became active (0: not set, the boot-time default)
+		marker    int64 // seconds before now the marker was written (0: not written, stays 1)
+		due       int   // the start-up refresh becomes due this many seconds from now
+		files     map[string]string
+	}
+	const second = 1_000_000
+	cases := []struct {
+		name  string
+		setup setup
+		want  bool
+		msg   string // in the message of a refusal
+	}{
+		// (a) The restart took effect after the helper gave up and its refresh lands late.
+		{"a new instance became active and its refresh lands late", setup{issuedAgo: 5 * second, enterAgo: 4 * second, due: 1}, true, ""},
+		{"a new instance became active and its refresh is already recorded", setup{issuedAgo: 5 * second, enterAgo: 4 * second, marker: 1}, true, ""},
+		// (b) A marker the stopping instance wrote before it stopped is not the start-up refresh.
+		{"only the stopping instance's write: the marker is older than the new instance", setup{issuedAgo: 5 * second, enterAgo: 4 * second, marker: 5},
+			false, "an instance became active at"},
+		{"a new instance and no refresh at all", setup{issuedAgo: 5 * second, enterAgo: 4 * second}, false, "an instance became active at"},
+		// (c) No new instance: whatever the marker did, nothing says the restart took effect.
+		{"no new instance but the marker changed (the fail-open case)", setup{issuedAgo: 5 * second, marker: 1}, false,
+			"no SSSD instance became active after the restart was issued"},
+		{"the instance that is active entered before the restart was issued", setup{issuedAgo: 5 * second, enterAgo: 6 * second, marker: 1}, false,
+			"no SSSD instance became active after the restart was issued"},
+		{"the new instance is still activating", setup{issuedAgo: 5 * second, enterAgo: 4 * second, marker: 1,
+			files: map[string]string{"restart-pending-h": "activating"}}, false, "no SSSD instance became active after the restart was issued"},
+		{"SSSD is stopped", setup{issuedAgo: 5 * second, enterAgo: 4 * second, marker: 1, files: map[string]string{"sssd-down-h": ""}}, false,
+			"no SSSD instance became active after the restart was issued"},
+		// The state of the unit cannot be read: a poll error, like a marker that cannot be read.
+		{"systemctl show fails", setup{issuedAgo: 5 * second, enterAgo: 4 * second, marker: 1, files: map[string]string{"show-mode-h": "fail"}}, false,
+			"last read error: cannot read the SSSD unit state (systemctl show rc=1)"},
+		{"systemctl show prints no properties", setup{issuedAgo: 5 * second, enterAgo: 4 * second, marker: 1, files: map[string]string{"show-mode-h": "garbage"}}, false,
+			"last read error: cannot read the SSSD unit state (systemctl show printed no usable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := installSSHCacheFakes(t, dir)
+			write("calls", "")
+			now := monotonicMicros(t)
+			unix := time.Now().Unix()
+			if tc.setup.enterAgo != 0 {
+				write("active-enter-h", strconv.FormatInt(now-tc.setup.enterAgo, 10))
+			}
+			if tc.setup.marker != 0 {
+				write("marker-h", strconv.FormatInt(unix-tc.setup.marker, 10))
+			}
+			if tc.setup.due != 0 {
+				write("refresh-due-h", strconv.FormatFloat(float64(time.Now().UnixNano())/1e9+float64(tc.setup.due), 'f', 3, 64))
+			}
+			for name, value := range tc.setup.files {
+				write(name, value)
+			}
+			input := fmt.Sprintf(`{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 3, "interval": 0.2, "before": 1, "issued": %d}`, now-tc.setup.issuedAgo)
+			stdout, stderr, rc := runSudoRefreshHelper(t, program, "h", input)
+			accepted := rc == 0 && strings.Contains(stdout, `"confirmed": true`)
+			if accepted != tc.want {
+				t.Fatalf("rc=%d stdout=%q stderr=%q; want accepted=%v", rc, stdout, stderr, tc.want)
+			}
+			if !tc.want {
+				if !strings.Contains(stderr, "was not confirmed within 3s") || !strings.Contains(stderr, tc.msg) {
+					t.Fatalf("a refusal must say it was not confirmed and why (%q): %q", tc.msg, stderr)
+				}
+				var reported map[string]any
+				if err := json.Unmarshal([]byte(stdout), &reported); err != nil || reported["reason"] != "refresh-not-confirmed" || reported["retry"] != "retrigger" {
+					t.Fatalf("a confirmation that found nothing triggers the refresh again: %q (%v)", stdout, err)
+				}
+			}
+			// Read only: sss_cache and a restart are never run, and the only systemctl
+			// the confirmation runs is `show`.
+			if got := readSSHCacheCalls(t, dir); len(got) != 0 || len(restartsOf(t, dir)) != 0 {
+				t.Fatalf("confirm touched SSSD: sss_cache %v, restarts %v", got, restartsOf(t, dir))
+			}
+			calls := systemctlCallsOf(t, dir)
+			if len(calls) == 0 {
+				t.Fatal("a confirmation with only `issued` must ask systemd whether a new instance became active")
+			}
+			for _, call := range calls {
+				if call != showCall {
+					t.Fatalf("confirm ran %q; only %q is allowed (all calls %q)", call, showCall, calls)
+				}
+			}
+		})
+	}
+	t.Run("it needs either the restart time or the moment it was issued", func(t *testing.T) {
+		dir := t.TempDir()
+		installSSHCacheFakes(t, dir)
+		_, stderr, rc := runSudoRefreshHelper(t, program, "h", `{"mode": "confirm", "domain": "ipa.pilot.internal", "before": 1}`)
+		if rc != 1 || !strings.Contains(stderr, "restart time") {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr)
+		}
+		_, stderr, rc = runSudoRefreshHelper(t, program, "h", `{"mode": "confirm", "domain": "ipa.pilot.internal", "before": 1, "issued": "soon"}`)
+		if rc != 1 || !strings.Contains(stderr, "restart time") {
+			t.Fatalf("an issued that is not an integer must be refused: rc=%d stderr=%q", rc, stderr)
+		}
+	})
+}
+
+// The helper's own two steps against a restart job that outlives the helper: the
+// helper kills systemctl at its timeout and reports `issued`; the job completes
+// afterwards; the confirmation then proves the new instance and the refresh. A
+// restart that never took effect, or one whose only trace is the old instance's
+// own late write, is not confirmed.
+func TestRegression_IdentitySudoRefreshRestartKilledByTheTimeoutThenConfirmed(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed: %v", err)
+	}
+	program := readSudoRefreshProgram(t)
+	const attempt = `{"domain": "ipa.pilot.internal", "timeout": 2, "interval": 0.2}`
+	for _, tc := range []struct {
+		name  string
+		setup map[string]string
+		want  bool
+	}{
+		{"the job has started and completes after the helper gave up", map[string]string{"slow-restart-h": "3"}, true},
+		{"the job is still queued when the helper gives up", map[string]string{"queued-restart-h": "3"}, true},
+		{"the restart never takes effect", map[string]string{"hang-restart-h": ""}, false},
+		{"the job completes but SSSD never refreshes", map[string]string{"slow-restart-h": "3", "no-refresh-h": ""}, false},
+		{"the job completes, and only the stopping instance wrote a marker", map[string]string{"slow-restart-h": "3", "stale-refresh-h": "", "no-refresh-h": ""}, false},
+		{"the restart never takes effect and the old instance writes a marker late", map[string]string{"hang-restart-h": "", "late-stale-write-h": "0.5"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := installSSHCacheFakes(t, dir)
+			write("calls", "")
+			for name, value := range tc.setup {
+				write(name, value)
+			}
+			stdout, stderr, rc := runSudoRefreshHelper(t, program, "h", attempt)
+			var reported map[string]any
+			if err := json.Unmarshal([]byte(stdout), &reported); err != nil || rc != 1 || reported["reason"] != "restart-timeout" {
+				t.Fatalf("round 1: rc=%d stdout=%q stderr=%q; want a restart that timed out", rc, stdout, stderr)
+			}
+			if _, completes := tc.setup["hang-restart-h"]; !completes {
+				waitForFile(t, filepath.Join(dir, "restart-job-done-h"))
+			}
+			if _, late := tc.setup["late-stale-write-h"]; late {
+				time.Sleep(time.Second)
+			}
+			input, err := json.Marshal(map[string]any{"mode": "confirm", "domain": "ipa.pilot.internal", "timeout": 3, "interval": 0.2,
+				"before": reported["before"], "issued": reported["issued"]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr, rc = runSudoRefreshHelper(t, program, "h", string(input))
+			if accepted := rc == 0 && strings.Contains(stdout, `"confirmed": true`); accepted != tc.want {
+				t.Fatalf("round 2: rc=%d stdout=%q stderr=%q; want accepted=%v", rc, stdout, stderr, tc.want)
+			}
+			if got := restartsOf(t, dir); !slices.Equal(got, []string{"h"}) {
+				t.Fatalf("restarts = %v; the confirmation must not restart SSSD again", got)
+			}
+		})
+	}
+}
+
+// The same scenarios through the production tasks and real Ansible: the helper on
+// each client, the planner between the rounds, the gate, the journal.
+func TestRegression_IdentitySudoRefreshRestartTimeoutIsConfirmedNotRepeated(t *testing.T) {
+	gate := func(result ag82Run) string { return unfinishedClients(result.failures) }
+	counts := func(m map[string]int) string { return fmt.Sprint(m) }
+
+	// The reviewer's case: the restart job outlives the helper's timeout (3 s) and
+	// completes (4 s) before the next round. Round 2 must confirm it, not restart.
+	for name, setup := range map[string]map[string]string{
+		"slow: the job has started and completes after the timeout": {"slow-restart-client-b": "4"},
+		"queued: the job has not started when the helper gives up":  {"queued-restart-client-b": "4.5"},
+	} {
+		t.Run("AC2: "+name+": confirmed, one restart", func(t *testing.T) {
+			e := newSudoRefreshRetryEnv(t)
+			for file, value := range setup {
+				e.write(file, value)
+			}
+			// The pause before round 2 is longer than the job's remaining time and the
+			// 1.5 s the new instance takes to schedule its refresh: the job has completed
+			// before the confirmation starts.
+			result := e.run(map[string]any{"ipa_identity_sudo_refresh_retry_delay": 3})
+			become, restarts, expiries, writes := e.calls()
+			if result.rc != 0 || gate(result) != "" {
+				t.Fatalf("rc=%d failures=%v\n%s", result.rc, result.failures, result.raw)
+			}
+			if counts(restarts) != "map[client-a:1 client-b:1]" || counts(expiries) != "map[client-a:1 client-b:1]" || counts(become) != "map[client-a:1 client-b:2]" || writes != 1 {
+				t.Fatalf("restarts %v, expiries %v, sudo calls %v, writes %d: the second round must confirm the restart that was already issued, not restart SSSD again",
+					restarts, expiries, become, writes)
+			}
+			if e.pending() {
+				t.Fatal("confirmed: the obligation must be acknowledged")
+			}
+		})
+	}
+
+	// Controls. Each one is the same timeout with a different outcome behind it; the
+	// confirmation must refuse on the evidence, then the refresh is triggered again
+	// once, with the attempts bounded.
+	for _, tc := range []struct {
+		name     string
+		setup    map[string]string
+		inOutput string // the confirmation's reason, in a helper result of round 2
+	}{
+		{"the restart never takes effect: no new instance, so the refresh is triggered again",
+			map[string]string{"hang-restart-client-b": ""}, "before=1, no SSSD instance became active after the restart was issued"},
+		{"the job completes but SSSD never refreshes: a new instance without a refresh is not confirmed",
+			map[string]string{"slow-restart-client-b": "4", "no-refresh-client-b": ""}, "before=1, an instance became active at"},
+		// The old instance writes a marker after the restart was issued and no new
+		// instance ever comes up: a marker newer than the issue time is not evidence of
+		// a restart. A confirmation that took it for one marks the client done.
+		{"the restart never takes effect and the old instance writes a marker late: not a refresh",
+			map[string]string{"hang-restart-client-b": "", "late-stale-write-client-b": "0.5"}, "before=1, no SSSD instance became active after the restart was issued"},
+		{"a new instance whose only marker is the stopping instance's write",
+			map[string]string{"slow-restart-client-b": "4", "stale-refresh-client-b": "", "no-refresh-client-b": ""}, "before=1, an instance became active at"},
+	} {
+		t.Run("AC2: "+tc.name, func(t *testing.T) {
+			e := newSudoRefreshRetryEnv(t)
+			for file, value := range tc.setup {
+				e.write(file, value)
+			}
+			result := e.run(nil)
+			become, restarts, expiries, _ := e.calls()
+			message := gate(result)
+			// Round 1 restarts, round 2 only reads and finds no evidence, round 3 restarts again.
+			if result.rc == 0 || counts(restarts) != "map[client-a:1 client-b:2]" || counts(expiries) != "map[client-a:1 client-b:2]" || counts(become) != "map[client-a:1 client-b:3]" {
+				t.Fatalf("rc=%d restarts %v expiries %v sudo calls %v\n%s", result.rc, restarts, expiries, become, result.raw)
+			}
+			for _, want := range []string{`[\"client-b\"]`, "PARTIAL", `\"attempts\": 3`, `\"reason\": \"restart-timeout\"`} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("the gate message lacks %q: %s", want, message)
+				}
+			}
+			if !strings.Contains(result.raw, tc.inOutput) {
+				t.Fatalf("round 2's confirmation did not report %q:\n%s", tc.inOutput, result.raw)
+			}
+			if !e.pending() {
+				t.Fatal("no client finished a refresh: the obligation must stay owed")
 			}
 		})
 	}

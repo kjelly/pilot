@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -489,6 +490,35 @@ func TestRegression_IdentitySSHCacheSudoRefreshTaskShape(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(attempt["timeout"]), "ipa_identity_sudo_refresh_timeout | default(60)") {
 		t.Errorf("attempt task timeout must derive from the per-client bound, got %v", attempt["timeout"])
+	}
+	// The task's limit must outlast the helper's own worst case, or the helper's JSON
+	// (the evidence the next round confirms with) is replaced by a bare task timeout.
+	// A restart killed by the helper's timeout is followed by a state check and a
+	// start (RECOVERY_FLOOR each, past the deadline); the connection takes up to
+	// ansible_connect_timeout, and the become plugin waits ansible_ssh_timeout + 2 s
+	// for the privilege escalation. The runbook states the same margin in its
+	// worst-case formula (a pair that must change together, AGENTS.md 5.7).
+	marginMatch := regexp.MustCompile(`\+ (\d+) \}\}\s*$`).FindStringSubmatch(fmt.Sprint(attempt["timeout"]))
+	if marginMatch == nil {
+		t.Fatalf("attempt task timeout %v is not `<timeout> + <margin>`", attempt["timeout"])
+	}
+	margin, _ := strconv.Atoi(marginMatch[1])
+	recoveryFloor, _ := sudoRefreshEval(t, "RECOVERY_FLOOR").(float64)
+	connect, _ := strconv.Atoi(fmt.Sprint(taskVars["ansible_connect_timeout"]))
+	sshWait, _ := strconv.Atoi(fmt.Sprint(taskVars["ansible_ssh_timeout"]))
+	if worst := 2*int(recoveryFloor) + connect + sshWait + 2; margin < worst {
+		t.Errorf("attempt task timeout margin %d s is below the helper's worst case after its own timeout (%d s: 2 x %v recovery + %d connect + %d become)",
+			margin, worst, recoveryFloor, connect, sshWait+2)
+	}
+	runbook, err := os.ReadFile("../../docs/runbooks/freeipa-identity.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{"`ipa_identity_sudo_refresh_timeout \\+ (\\d+)`", "`attempts × \\(timeout \\+ (\\d+)\\)"} {
+		found := regexp.MustCompile(pattern).FindStringSubmatch(string(runbook))
+		if found == nil || found[1] != marginMatch[1] {
+			t.Errorf("the runbook's worst-case formula (%s) must use the task's margin %d: %v", pattern, margin, found)
+		}
 	}
 	if attempt["ignore_errors"] != true || attempt["ignore_unreachable"] != true {
 		t.Errorf("attempts must collect failures for the planner: ignore_errors=%v ignore_unreachable=%v", attempt["ignore_errors"], attempt["ignore_unreachable"])

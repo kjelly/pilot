@@ -4294,10 +4294,12 @@
         # reconcile above do not repeat. Each round contacts only the clients
         # that still owe a refresh, and a planner (the helper's `plan` mode)
         # decides per client from the structure of Ansible's result: finished;
-        # another full attempt (unreachable, task timeout, a restart or an
-        # expiry that timed out); a confirmation (the restart happened and the
-        # refresh did not show in time: read the marker again, restart again only
-        # without evidence); or stop with the original diagnostics (a refused
+        # another full attempt (unreachable, task timeout, an expiry that timed
+        # out); a confirmation (the restart happened, or was issued and killed by
+        # the helper's timeout, and the refresh did not show in time: read the
+        # marker again, restart again only without evidence; a killed restart
+        # also needs proof that a new SSSD instance became active after it was
+        # issued, since its systemd job may still complete); or stop with the original diagnostics (a refused
         # sudo, a missing tool, a failing restart: retrying cannot help).
         # ipa_identity_sudo_refresh_attempts (default 3, 1..10) is the number of
         # rounds and ipa_identity_sudo_refresh_retry_delay (default 5 s, 0..60)
