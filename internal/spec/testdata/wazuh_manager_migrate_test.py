@@ -347,13 +347,32 @@ def target_script(containers=False, volumes=False, listening=''):
     return script
 
 
+_REAL_STAT = os.stat
+
+
+def same_device_stat(path, *args, **kwargs):
+    """Report one device for the two roots the capacity check compares; everything else is the real stat.
+
+    Python 3.12's Path.exists() and mkdir() call os.stat themselves, so the replacement must keep the real
+    mode and existence of these paths and change only the device."""
+    if str(path) not in (str(mig.ROOT), '/var/lib/docker'):
+        return _REAL_STAT(path, *args, **kwargs)
+    try:
+        real = _REAL_STAT(path, *args, **kwargs)
+        fields = {name: getattr(real, name) for name in dir(real) if name.startswith('st_')}
+    except FileNotFoundError:
+        fields = {'st_mode': 0o040755}
+    fields['st_dev'] = 1
+    return type('S', (), fields)()
+
+
 class TargetInspectionControls(unittest.TestCase):
     def inspect(self, free=10 ** 12, **kwargs):
         host = mig.Host(FakeRunner(target_script(**kwargs)))
         with unittest.mock.patch.object(mig.shutil, 'which', lambda n: '/usr/bin/' + n), \
                 unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: free)), \
                 unittest.mock.patch.object(mig.Host, 'docker_root', lambda self: Path('/var/lib/docker')), \
-                unittest.mock.patch.object(mig.os, 'stat', lambda p: type('S', (), {'st_dev': 1})()):
+                unittest.mock.patch.object(mig.os, 'stat', same_device_stat):
             return host.inspect_target(1000)
 
     def test_a_fresh_host_with_room_is_accepted(self):
