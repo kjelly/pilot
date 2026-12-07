@@ -157,14 +157,18 @@ func runHotfixWazuhAgentSkew(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	fmt.Fprintln(out, "→ 套用（先重新偵測，再逐台處理）…")
-	apply, results, err := hotfixSkewApply(ctx, runner, out, inv, vault, decision, actionable)
+	fmt.Fprintln(out, "→ 套用（先重新偵測，再逐台處理；每台在動它之前，都會再比對一次它還是不是你確認過的狀態）…")
+	apply, results, err := hotfixSkewApply(ctx, runner, out, inv, vault, decision, plan)
 	if err != nil {
 		return err
 	}
 	summary := hotfix.Summarize(plan, apply, results)
 	fmt.Fprintln(out)
 	summary.Render(out)
+	// Success is only what the run reported AND only when it is the state the operator confirmed (issue #522).
+	if len(summary.Mismatched) > 0 {
+		return fmt.Errorf("hotfix 的結果與你確認過的計畫不符，不當作成功：%v；重新執行同一個指令，會重新偵測並請你確認新的計畫（每一步冪等，已處理完的主機不會再動）", summary.Mismatched)
+	}
 	if len(summary.Incomplete) > 0 {
 		return fmt.Errorf("hotfix 沒有完成：%v 沒有回報處理完成", summary.Incomplete)
 	}
@@ -197,12 +201,24 @@ func checkHotfixSkewInventory(snapshot deployInventorySnapshot) error {
 	return nil
 }
 
+// hotfixSkewArgs is the argv of one ansible-playbook run of the skew playbook.
+//
+// The operator's vars file (-e @file, the vault) is still loaded, but it comes FIRST: Ansible gives the last -e the
+// highest precedence, so pilot's own values, placed after it, win over anything the file sets: the stage and its
+// confirmations, the observation mode, and above all the confirmed plan the apply run is bound to (issue #522; the
+// same order as hotfixManagerUpgradeArgs). ansibleExtraVarArgs, which `pilot deploy` uses, puts the file last
+// because there the file may legitimately override a value; here a vars file that could replace the confirmed plan,
+// or set `stage: sandbox` for a host in `prod`, would defeat the confirmation. Refs #494 for the same defect in
+// pilot deploy, which this change does not touch.
 func hotfixSkewArgs(inv string, extra []string, vault vaultInput) []string {
 	args := []string{hotfix.WazuhSkewPlaybook, "-i", inv}
 	if limitFlag != "" {
 		args = append(args, "--limit", limitFlag)
 	}
-	args = append(args, ansibleExtraVarArgs(extra, vault)...)
+	args = append(args, vault.args()...)
+	for _, value := range extra {
+		args = append(args, "-e", value)
+	}
 	return append(args, vault.becomeArgs()...)
 }
 
@@ -232,16 +248,36 @@ func hotfixSkewObserve(ctx context.Context, runner *ansible.Runner, inv string, 
 	return obs, nil
 }
 
-// hotfixSkewApply runs the apply play. It hands the playbook the hosts the operator confirmed, so a host
-// that became actionable after the plan was shown refuses the run before anything is changed instead of
-// being changed without having been confirmed.
-func hotfixSkewApply(ctx context.Context, runner *ansible.Runner, out io.Writer, inv string, vault vaultInput, decision stageDecision, confirmed []string) (hotfix.Observation, []hotfix.Result, error) {
-	hostsVar, err := hotfix.ConfirmedHostsExtraVar(confirmed)
+// hotfixSkewApplyExtraVars is the extra vars of the apply run, in the order they are handed to ansible-playbook
+// after the operator's vars file: the stage and its confirmations, the hosts the operator confirmed, and the
+// confirmed plan. It is one function so the test that reads back what real Ansible resolves uses the production list.
+func hotfixSkewApplyExtraVars(decision stageDecision, plan hotfix.Observation) ([]string, error) {
+	hostsVar, err := hotfix.ConfirmedHostsExtraVar(plan.ActionableHosts())
+	if err != nil {
+		return nil, err
+	}
+	confirmed, err := plan.ConfirmedPlan()
+	if err != nil {
+		return nil, fmt.Errorf("無法把你確認過的計畫綁到套用上，整次拒絕、沒有變更任何東西：%w", err)
+	}
+	planVar, err := hotfix.ConfirmedPlanExtraVar(confirmed)
+	if err != nil {
+		return nil, err
+	}
+	extra := append([]string{"stage=" + decision.Stage}, decision.ConfirmVars...)
+	return append(extra, hostsVar, planVar), nil
+}
+
+// hotfixSkewApply runs the apply play. It binds the run to the plan the operator confirmed, twice over: the hosts
+// that may be changed (a host that became actionable after the plan was shown refuses the run before anything is
+// changed) and the STATE each was confirmed in (the manager's release, and per host its kind, installed version
+// and enrollment): the playbook hands that to the helper, which compares it with what it finds under the writer
+// claim before it stops, deregisters or removes anything (issue #522).
+func hotfixSkewApply(ctx context.Context, runner *ansible.Runner, out io.Writer, inv string, vault vaultInput, decision stageDecision, plan hotfix.Observation) (hotfix.Observation, []hotfix.Result, error) {
+	extra, err := hotfixSkewApplyExtraVars(decision, plan)
 	if err != nil {
 		return hotfix.Observation{}, nil, err
 	}
-	extra := append([]string{"stage=" + decision.Stage}, decision.ConfirmVars...)
-	extra = append(extra, hostsVar)
 	applyRunner := *runner
 	applyRunner.StdoutWriter = out
 	res, err := runHotfixSkewPlaybook(ctx, &applyRunner, hotfixSkewArgs(inv, extra, vault))
@@ -267,6 +303,9 @@ func hotfixSkewFailure(res *ansible.Result, err error) error {
 	reasons := ""
 	for _, reason := range hotfix.Refusals(output) {
 		reasons += "原因：" + reason + "\n"
+	}
+	if hotfix.ConfirmedStateChanged(output) {
+		reasons += "這是「確認計畫之後狀態改變了」的拒絕：已經處理完的主機維持完成，被拒絕的那台在比對不符之前沒有被動到（若是在 manager 登記表被改變、停掉 agent 之後才拒絕，只停了 agent，沒有取消登記也沒有卸載），後面的主機不會再處理。重新執行同一個指令，會重新偵測並請你確認新的計畫。\n"
 	}
 	return fmt.Errorf("%w\n%s%s", err, reasons, ansible.FailureSummary(output))
 }

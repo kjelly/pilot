@@ -47,6 +47,11 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 | `ansible-2.22-adhoc-manager-version-unmasked.json`、`ansible-2.22-adhoc-typed-refusal-unmasked.json`、`ansible-2.22-hotfix-outcome-unmasked.txt`、`ansible-2.22-hotfix-recap-changed12-unmasked.txt` | 無 | 同一個 stand-in 在沒有 vault 值時的輸出，是測試的通過對照組 |
 
 `ansible-2.22-masked-markers.txt`、`ansible-2.22-masked-results.txt` 是 `pilot hotfix wazuh-agent-skew` 的 2.22 擷取。
+`ansible-2.22-masked-results.txt` 的 result 行是 issue #522 之前的舊形狀（`residue=… registration=…`，沒有 `kind`／`source`／`manager`）：
+目前的套件索引取不到 ansible-core 2.22，這個檔案沒有重新擷取。它只證明「任何帶遮蔽字串的 `PILOT_HOTFIX_` 行都被拒絕」，
+這個拒絕與行的形狀無關，所以仍然成立；去掉遮蔽字串後的舊形狀文字會被當成缺欄位的 result 行拒絕
+（`TestParseResultsRefusesAMaskedRun`），可讀的對照組是 `ansible-debug-markers.txt`（`TestParseResults`）。要更新它需要在
+有 ansible-core 2.22 的環境重跑，不要手改。
 
 唯一**不是**擷取的是 `TestParseCentralOutcomeRefusesAMaskedMarker` 的 "a masked marker name" 案例：對真實的
 `ansible-2.22-hotfix-outcome-unmasked.txt` 套用 2.22 的替換方式（vault 值 `PILOT` 的每個出現處換成遮蔽字串，即子字串替換）
