@@ -113,12 +113,39 @@ func clean(s string) string { return ansiEscape.ReplaceAllString(s, "") }
 // that says why, never a host or a version. Nothing of the line is echoed (a masked value is
 // partly real). A placeholder in any other line (a task name, a timing line) does not matter.
 func maskedMarkerError(text string) error {
-	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "PILOT_HOTFIX_") && ansible.Masked(line) {
-			return fmt.Errorf("a PILOT_HOTFIX marker line holds %s, so a host name, a version or an outcome in it is not the real one: %s; this hotfix reads its plan and results from what ansible-playbook prints, so run it where Ansible does not mask that output (ansible-core 2.19, the pilot-cli image's pin) or keep vault values that can appear in a host name or a version (a short word or a number) out of the run's vault", ansible.MaskPlaceholder, ansible.MaskedDisplayCause)
-		}
+	if markerLineMasked(text, "PILOT_HOTFIX_") {
+		return fmt.Errorf("a PILOT_HOTFIX marker line holds %s, so a host name, a version or an outcome in it is not the real one: %s; this hotfix reads its plan and results from what ansible-playbook prints, so run it where Ansible does not mask that output (ansible-core 2.19, the pilot-cli image's pin) or keep vault values that can appear in a host name or a version (a short word or a number) out of the run's vault", ansible.MaskPlaceholder, ansible.MaskedDisplayCause)
 	}
 	return nil
+}
+
+// markerLineMasked reports whether a line of text that is a marker line holds the placeholder. A line is a marker
+// line when it holds prefix (a marker name, or the start of one) or, for a marker whose name itself can be what a
+// vault value masked (a value "PILOT" prints "PILOT_WAZUH_CENTRAL" as "<placeholder>_WAZUH_CENTRAL"), when it holds
+// every one of fields, the key= names of the marker's value tokens. A placeholder in any other line does not matter.
+func markerLineMasked(text, prefix string, fields ...string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if !ansible.Masked(line) {
+			continue
+		}
+		if strings.Contains(line, prefix) {
+			return true
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		all := true
+		for _, f := range fields {
+			if !strings.Contains(line, f) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return true
+		}
+	}
+	return false
 }
 
 func noneIsEmpty(s string) string {

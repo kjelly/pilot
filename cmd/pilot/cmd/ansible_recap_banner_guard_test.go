@@ -36,12 +36,13 @@ const recapBannerWords = "PLAY RECAP"
 // reason; an entry whose function is gone, no longer spells the banner or now calls the choke point
 // is reported, so the list cannot go stale.
 var recapBannerNotAReader = map[string]string{
-	"cmd/pilot/cmd/vm_target.go::vtTestCmd":                      "help text of `vm-target test`: it says that L6 checks changed=0; nothing is read",
-	"cmd/pilot/cmd/vm_target_topology.go::vtTopologyTestCmd":     "help text of `vm-target topology test`: it says that the evidence record holds every step's recap; nothing is read",
-	"cmd/pilot/cmd/vm_target.go::errNoPlayRecap":                 "the text of the error idempotencyChangedCount returns when there is no recap; the decision is made there, after LocateRecap",
-	"cmd/pilot/cmd/deploy_dependency_plan.go::checkAppliedHosts": "the text of its refusals; the recap is read by playRecapHosts, which asks ansible.RecapMasked before it answers \"no recap\" (TestCheckAppliedHostsRefusesAMaskedBanner)",
-	"internal/evidence/record.go::(*Record).Markdown":            "writes the column title of the evidence record's table from the counts ParseRecap already read (a masked recap never gets here)",
-	"internal/repair/reapply_plan.go::runPreview":                "the text of the unsupported-preview reason; the decision is made by previewSkippedCount and hasRecapLine, which ask the choke point",
+	"cmd/pilot/cmd/vm_target.go::vtTestCmd":                                       "help text of `vm-target test`: it says that L6 checks changed=0; nothing is read",
+	"cmd/pilot/cmd/vm_target_topology.go::vtTopologyTestCmd":                      "help text of `vm-target topology test`: it says that the evidence record holds every step's recap; nothing is read",
+	"cmd/pilot/cmd/vm_target.go::errNoPlayRecap":                                  "the text of the error idempotencyChangedCount returns when there is no recap; the decision is made there, after LocateRecap",
+	"cmd/pilot/cmd/deploy_dependency_plan.go::checkAppliedHosts":                  "the text of its refusals; the recap is read by playRecapHosts, which asks ansible.RecapMasked before it answers \"no recap\" (TestCheckAppliedHostsRefusesAMaskedBanner)",
+	"internal/evidence/record.go::(*Record).Markdown":                             "writes the column title of the evidence record's table from the counts ParseRecap already read (a masked recap never gets here)",
+	"cmd/pilot/cmd/hotfix_wazuh_manager_upgrade.go::runHotfixWazuhManagerUpgrade": "the text of the idempotency step's refusals; the recap is read by hotfixManagerRunPlaybook (playRecapHosts, RecapMasked) and hotfixManagerRecapChanged (LocateRecap), which ask the choke point (TestHotfixMgrUpRunPlaybookRefusesAMaskedRecap, TestHotfixManagerRecapChangedRefusesAMaskedRecap)",
+	"internal/repair/reapply_plan.go::runPreview":                                 "the text of the unsupported-preview reason; the decision is made by previewSkippedCount and hasRecapLine, which ask the choke point",
 }
 
 // recapChokePoint is every call that counts as asking whether the recap is masked.

@@ -1,0 +1,64 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-07T02:51:07.702209Z",
+                    "start": "2026-12-07T02:51:07.351799Z"
+                },
+                "id": "d843aed6-143c-e88b-8b01-000000000003",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "mgr-1": {
+                            "action": "ansible.builtin.command",
+                            "changed": true,
+                            "cmd": [
+                                "/usr/local/sbin/pilot-wazuh-transaction",
+                                "refuse"
+                            ],
+                            "delta": "0:00:00.002310",
+                            "end": "2026-12-07 10:51:07.664539",
+                            "exception": "(traceback unavailable)",
+                            "failed": true,
+                            "msg": "The command exited with a non-zero return code.",
+                            "rc": 2,
+                            "start": "2026-12-07 10:51:07.662229",
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "{\"error\": \"central refused: not now\", \"error_kind\": \"refused\"}",
+                            "stdout_lines": [
+                                "{\"error\": \"central refused: not now\", \"error_kind\": \"refused\"}"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-07T02:51:07.702209Z",
+                            "start": "2026-12-07T02:51:07.359593Z"
+                        },
+                        "id": "d843aed6-143c-e88b-8b01-000000000005",
+                        "name": "ansible.builtin.command",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "mgr-1": {
+            "changed": 0,
+            "failures": 1,
+            "ignored": 0,
+            "ok": 0,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}
