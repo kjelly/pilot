@@ -54,9 +54,14 @@ playbook 本身是內部入口，不給 operator 直接跑；直接用 `ansible-
 也沒有計畫與確認提示，這時以 playbook 自己的偵測當確認。
 
 **`-e` 的順序**：`pilot hotfix wazuh-agent-skew` 仍會載入你的 vars 檔（`-e @file`，`--force` 自動採用 `.vault/main.yaml`），
-但 pilot 自己的值（stage 與確認旗標、偵測模式、確認過的主機清單與計畫）放在它**之後**；Ansible 以最後一個 `-e` 為準，所以 vars 檔
-不能把 stage 改成別的、把確認旗標設成 true、切到只偵測的模式，或替換你確認過的計畫。這是 issue #494 的 agent-skew 這一半；
+但 pilot 自己的值（stage 與確認旗標、確認過的主機清單與計畫，以及唯讀預覽才帶的偵測模式）放在它**之後**；Ansible 以最後一個 `-e`
+為準，所以 vars 檔不能把 stage 改成別的、把確認旗標設成 true，或替換你確認過的計畫（target 實跑：vars 檔設了 `stage: staging`、
+`confirm_prod: true` 與假的確認計畫，pilot 的值勝出）。這是 issue #494 的 agent-skew 這一半；
 `pilot deploy` 的 `-e` 順序沒有改（vars 檔仍在最後，另案處理）。
+
+**已知限制（base 與本變更相同，target 實跑發現）**：套用那次執行不傳 `pilot_hotfix_mode`，所以 vars 檔若寫了
+`pilot_hotfix_mode: observe`，套用會變成唯讀觀察，pilot 回報這些主機沒有完成並以非 0 結束（fail closed，沒有任何變更）。
+vars 檔因此**可以**把一次套用變成唯讀，但不能反過來把唯讀預覽變成套用。這一點由 kjelly/pilot#540 追蹤。
 
 旗標與 `pilot deploy` 同語意：`--dir`、`-i/--inventory`、`--timeout`、`--limit`、`--stage`、
 `--staging-attested-within-hours`、`--force`、`--preview-only`。`--limit` 只限縮要偵測與處理的 agent 主機，
