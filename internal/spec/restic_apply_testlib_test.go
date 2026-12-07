@@ -615,28 +615,65 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 	return res
 }
 
-// resticCallbackItem is one result of a looped task in the JSON callback.
-type resticCallbackItem struct {
-	// Failed is a pointer because the key is not always there: ansible-core 2.19 prints
-	// "failed": true|false on every loop item; 2.22 does not export it to callbacks at all
-	// (ansible/_internal/_task.py: _failed is Destination.NOT_CALLBACK), so a reader that
-	// asks for item.failed sees false for an item that failed and drops its message.
-	Failed *bool `json:"failed"`
+// callbackLoopItem is the part of one result of a looped task in the JSON callback that says
+// how the item went: failed or skipped. It is the ONE place that reads those two states of a
+// loop item (results[]); a test that needs to know whether an item was skipped or failed asks
+// this type and never reads item.skipped or item.failed itself, because ansible-core 2.22 no
+// longer prints either key on a loop item (they are Destination.NOT_CALLBACK in
+// ansible/_internal/_task.py), which AGENTS.md section 4.5 point 22 describes.
+type callbackLoopItem struct {
+	// Failed and Skipped are pointers because the keys are not always there: ansible-core 2.19
+	// prints "failed": true|false on a loop item that ran and "skipped": true on one that was
+	// skipped; 2.22 prints neither, so a reader that asks for item.failed sees false for an item
+	// that failed and one that asks for item.skipped sees false for an item that was skipped.
+	Failed  *bool `json:"failed"`
+	Skipped *bool `json:"skipped"`
 	// Exception is what marks a failed item on every series: a failed item carries the key
 	// ("(traceback unavailable)" for an assert, a traceback for a module) and an item that
 	// did not fail does not (2.19.15, 2.22.0 and 2.22.1, the captures in
 	// testdata/ansible-loop-items).
-	Exception any         `json:"exception"`
-	Msg       callbackMsg `json:"msg"`
+	Exception any `json:"exception"`
+	// SkipReason and FalseCondition are what marks a skipped item on every series: an item a
+	// `when` turned away carries both ("Conditional result was False" and the expression) and an
+	// item that ran carries neither (2.19.2 and 2.22.1, debug-loop-skipped-* in the same
+	// testdata directory).
+	SkipReason     any `json:"skip_reason"`
+	FalseCondition any `json:"false_condition"`
 }
 
 // failed reports whether the loop item failed: its own failed key when the series prints
 // one, otherwise the exception it carries.
-func (i resticCallbackItem) failed() bool {
+func (i callbackLoopItem) failed() bool {
 	if i.Failed != nil {
 		return *i.Failed
 	}
 	return i.Exception != nil
+}
+
+// skipped reports whether the loop item was skipped: its own skipped key when it is true,
+// otherwise the skip reason or the false condition it carries.
+func (i callbackLoopItem) skipped() bool {
+	return (i.Skipped != nil && *i.Skipped) || i.SkipReason != nil || i.FalseCondition != nil
+}
+
+// callbackLoopItemOf reads one results[] entry that a test decoded as a generic map.
+func callbackLoopItemOf(t *testing.T, entry any) callbackLoopItem {
+	t.Helper()
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item callbackLoopItem
+	if err := json.Unmarshal(raw, &item); err != nil {
+		t.Fatalf("a loop item of the JSON callback is not an object: %v (%s)", err, raw)
+	}
+	return item
+}
+
+// resticCallbackItem is one result of a looped task in the JSON callback.
+type resticCallbackItem struct {
+	callbackLoopItem
+	Msg callbackMsg `json:"msg"`
 }
 
 // resticTasksFromCallback reads the tasks of one host out of the JSON callback document. A
