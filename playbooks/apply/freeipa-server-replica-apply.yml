@@ -672,11 +672,27 @@
     # the label freeipa-replica after it became ipa2). Judge by effective state, not by
     # whether the hostname task changed: a replica renamed by an earlier run is stale
     # too, and a restarted rsyslog is newer than /etc/hostname so a rerun changes nothing.
+    # TZ=UTC makes every systemd version print `... UTC`. The default text ends in the local
+    # zone's abbreviation, which uutils date reads as US Central (CST in Asia/Taipei is 14 h
+    # off), and an empty answer would be read as midnight today. The probe does not depend on
+    # `--timestamp`: upstream `systemctl show` applied it only from systemd 251 (a59e5c625d); the
+    # v249 and v250 stable branches backported it in 249.11 and 250.4, so Ubuntu 22.04's 249.11
+    # honours it (captured on a VM). 247, 248, 249.0-249.10 and 250.0-250.3 accept the option and
+    # ignore it (from the upstream source; not observed on a host), and 239 rejects it. `unix`
+    # exists only from 251. `--timestamp=us` is tried first for the microseconds and the call is
+    # repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
+    # only err towards restarting, never away from it).
+    # A start time that does not end in UTC, or cannot be read at all, counts as stale (rsyslog is
+    # restarted), and so does a /etc/hostname whose mtime cannot be read (kjelly/pilot#408).
     - name: "FreeIPA replica — is rsyslog older than the hostname it was started under?"
       ansible.builtin.shell: |
         if ! systemctl is-active --quiet rsyslog; then echo not-running; exit 0; fi
-        started=$(date -d "$(systemctl show rsyslog -p ActiveEnterTimestamp --value)" +%s)
-        renamed=$(stat -c %Y /etc/hostname)
+        v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
+          v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
+        case "$v" in *' UTC') started=$(date -d "$v" +%s) || started= ;; *) started= ;; esac
+        [ -n "$started" ] || { echo stale; exit 0; }
+        renamed=$(stat -c %Y /etc/hostname) || renamed=
+        [ -n "$renamed" ] || { echo stale; exit 0; }
         if [ "$started" -lt "$renamed" ]; then echo stale; else echo current; fi
       register: freeipa_replica_rsyslog_hostname_state
       changed_when: false
