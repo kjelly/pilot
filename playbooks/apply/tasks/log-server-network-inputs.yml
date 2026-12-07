@@ -226,8 +226,8 @@
       {{ unrecorded }}, but the applied-state record {{ siem_network_state_file }} has no entry for it.
       The previous apply was probably interrupted after it restarted rsyslog and before it wrote the
       record, or the input was written by hand; the rerun is refused rather than guessing. To recover,
-      remove {{ siem_network_conf }} (or stop rsyslog) so that rsyslogd releases the socket, then apply
-      again (docs/runbooks/log-server.md section 5.5).
+      remove {{ siem_network_conf }} and restart rsyslog (or stop it) so that rsyslogd releases the socket,
+      then apply again (docs/runbooks/log-server.md section 5.5).
     address_pattern: "(\\*|0\\.0\\.0\\.0|\\[::\\]|{{ siem_network_bind | regex_escape }})"
     tcp_overlap: >-
       {{ (siem_network_ss_tcp.stdout_lines | default([]))

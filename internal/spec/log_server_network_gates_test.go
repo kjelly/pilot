@@ -282,7 +282,7 @@ func TestRegression_LogServerNetworkPortGate(t *testing.T) {
 		{name: "rerun: rsyslogd holds the recorded tcp and udp sockets", tcp: tcpLine(bind+":5514", "rsyslogd"),
 			udp: udpLine(bind+":5514", "rsyslogd"), udpOn: true, recorded: []map[string]any{rec("tcp"), rec("udp")}},
 		{name: "rsyslogd holds the tcp socket but the record is missing", tcp: tcpLine(bind+":5514", "rsyslogd"), udpOn: false,
-			wantFail: true, wantMsg: []string{unrecordedMsg, "interrupted", "20-pilot-network-receiver.conf", "remove"},
+			wantFail: true, wantMsg: []string{unrecordedMsg, "interrupted", "20-pilot-network-receiver.conf", "remove", "restart rsyslog"},
 			wantNotMsg: []string{"Pick another port", foreignMsg}},
 		{name: "rsyslogd holds the tcp socket but the record lists another port", tcp: tcpLine(bind+":5514", "rsyslogd"), udpOn: false,
 			recorded:   []map[string]any{{"proto": "tcp", "address": bind, "port": 5516}},

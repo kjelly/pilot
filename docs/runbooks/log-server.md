@@ -130,7 +130,8 @@ block/rescue 還原本輪前的 drop-in、logrotate、TLS profile 與材料；
 - 被中斷的 apply 之後 rerun 被拒絕：訊息是 `rsyslogd already holds the socket … but the applied-state record … has no entry for it`。
   常見原因是上一次 apply 在 rsyslog 重啟之後、寫入紀錄之前被中斷（或有人手寫了同位址同埠的 rsyslog input）；
   這時 pilot 無法證明那個 socket 是自己的，所以寧可拒絕也不接管。復原：在這台主機上先
-  `rm /etc/rsyslog.d/20-pilot-network-receiver.conf`（或 `systemctl stop rsyslog`），讓 rsyslogd 放掉該 socket
+  `rm /etc/rsyslog.d/20-pilot-network-receiver.conf` 並 `systemctl restart rsyslog`（或 `systemctl stop rsyslog`；
+  只刪檔案不夠，rsyslogd 不會因檔案消失而放掉 socket），讓 rsyslogd 放掉該 socket
   （`ss -Hlntp`／`ss -Hlnup` 確認 `<綁定位址>:<port>` 已沒有 rsyslogd），再重新 apply；
   apply 會重新渲染 drop-in、重啟、驗證 socket 並寫入紀錄。`/var/lib/pilot/log-server/network-syslog-state.json`
   不要手改。socket 若是別的程式持有（訊息是 `A socket this role did not create already listens …`），改埠或位址，pilot 不會停掉它。
