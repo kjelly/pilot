@@ -166,10 +166,13 @@ all:
         # nfs-1:               # 啟用 NFS role 時也應備份 /srv/nfs + ACL manifest
 
     # -- 共用 restic repository 的集中保留與修剪(restic-maintenance-apply.yml)--
-    #    只需要一台,而且必須同時在上面的 restic-backup group(它沿用 restic-backup
-    #    寫下的 /etc/pilot/restic-env)。restic-backup 的 client 不再自己 forget/prune,
+    #    每個 repository 需要一台,而且必須同時在上面的 restic-backup group 並與要維護的
+    #    主機共用同一個 repository(它沿用 restic-backup 寫下的 /etc/pilot/restic-env)。
+    #    所有主機共用 bucket 根目錄的預設 repository 時,只需要一台;若主機用
+    #    restic_s3_prefix 各有自己的 repository,每個 repository 各挑一台。同一個
+    #    repository 有兩台以上會被 apply 擋下。restic-backup 的 client 不再自己 forget/prune,
     #    也預設不安裝備份 timer(要排程請設 restic_backup_timer_enabled: true);
-    #    沒有這一台,repository 不會被修剪。見 docs/verification/restic-maintenance.md。
+    #    某個 repository 沒有維護主機,它不會被修剪。見 docs/verification/restic-maintenance.md。
     restic-maintainer:
       hosts: {}                 # 例:挑一台 restic-backup member → hosts: { ipa-1: }
 

@@ -905,7 +905,7 @@ func promptSeaweedfsS3Config(out io.Writer, stage string) ([]string, error) {
 
 	idx, err := runSelectPrompt(promptS3AccessMode, "要不要啟用簽章模式 S3 存取？(sandbox 預設可以先跳過，用匿名存取)", []string{
 		"不要 — 先用匿名存取(僅適合 sandbox，不建議正式環境)",
-		"要 — 啟用簽章模式(identity 憑證沿用 restic_aws_access_key_id / restic_aws_secret_access_key，走 vault)",
+		"要 — 啟用簽章模式(預設單一 identity 憑證沿用 restic_aws_access_key_id / restic_aws_secret_access_key，走 vault；restic 設了 restic_s3_prefix 或多把 key 時改成每把 key 一個 identity，且這台 S3 不能同時給 Prometheus／Thanos 使用)",
 	})
 	if err != nil {
 		return nil, err
@@ -2265,6 +2265,7 @@ func executeRecordedDeploymentCore(ctx context.Context, runner *ansible.Runner, 
 		return fmt.Errorf("open deployment evidence store: %w", err)
 	}
 	metadata := deploymentMetadata(root, playbook, components, extraVars, vault, tags, execScope.Deferred)
+	addSiteRolesNotRunMetadata(ctx, playbook, metadata)
 	if mixed != nil {
 		mixed.addMetadata(metadata)
 	}
@@ -3657,8 +3658,9 @@ func runSiteDeploy(ctx context.Context, runner *ansible.Runner, out io.Writer, i
 	if _, err := webhookReadiness(filepath.Dir(inv)); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "全站部署會套用 inventory 裡每一個已經填了機器的角色 group；")
+	fmt.Fprintln(out, "全站部署會套用 inventory 裡每一個已經填了機器、而且 playbooks/site.yml 有匯入的角色 group；")
 	fmt.Fprintln(out, "沒填機器的角色會自動跳過，不需要為它們準備 group_vars/vault。")
+	fmt.Fprintln(out, "site.yml 沒有匯入的角色，填了機器也不會套用；有的話，會在套用前與結果後列出。")
 	fmt.Fprintln(out)
 
 	// Show the topology this run will apply before asking anything, so the
@@ -3728,12 +3730,22 @@ func runSiteDeploy(ctx context.Context, runner *ansible.Runner, out io.Writer, i
 	}
 	extraVars = append(extraVars, strings.Fields(extra)...)
 
+	// Issue #367: say which inventory-assigned roles site.yml will not run,
+	// once, from the operator's own --limit. It is advisory only: it never
+	// changes the selection below, and a failure to compute it is one warning
+	// line (siteRolesNotRunReport). The same list is printed again next to the
+	// result and recorded in the run's metadata (addSiteRolesNotRunMetadata).
+	notRun := computeSiteRolesNotRun(ctx, inv, limit)
+	printSiteRolesNotRun(out, notRun)
+	ctx = withSiteRolesNotRun(ctx, notRun)
+
 	workflowID := newWorkflowID()
 	startedAt := time.Now()
 	execResult, deployErr := executeRecordedDeploymentResult(ctx, runner, out, "playbooks/site.yml", inv, limit, tags, extraVars, vault, decision.Stage, nil)
 	if deployErr == nil {
 		persistAcceptedAutoHostVars(out, workspaceDir, acceptedAutoHostVars)
 	}
+	printSiteRolesNotRun(out, notRun)
 
 	// Site deploy's requested/executed component sets are exactly what
 	// the site.yml transaction itself resolved (design spec §28.2) —

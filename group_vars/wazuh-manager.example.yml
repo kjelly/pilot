@@ -43,10 +43,40 @@ siem_forward_host: ""
 #  audit-log-forwarding group 時,這個值也會用在它的 rsyslog TCP 轉送,而那
 #  個埠必須等於 log-server 的 siem_receiver_tcp_port。
 # wazuh_docker_version: "4.14.1"
-# Optional common release shared with agents; conflicts with an explicitly
-# different wazuh_docker_version are rejected. Existing installations require
-# one-time wazuh_upgrade=true to change release; only 4.14.1 -> 4.14.9 is supported.
-# wazuh_version: "4.14.9"
+#  The release of the central stack. Changing it on an existing installation is a
+#  controlled upgrade, and its single-use authorization must never be set here or
+#  in any inventory or vars file. The only supported transitions are:
+#    4.14.1 -> 4.14.9
+#    4.14.1 -> 4.14.11
+#  4.14.1 -> 4.14.11 is run by `pilot hotfix wazuh-manager-upgrade`, which supplies
+#  the target, the authorization and the release it observed (the coordinator re-checks
+#  that release under its lock) itself, as -e values; none of them is inventory input.
+#  After it finishes, set
+#  wazuh_docker_version here to "4.14.11"; until then a normal deployment is refused
+#  by the downgrade protection.
+# Optional common release shared with the wazuh-fim agents; conflicts with an
+# explicitly different wazuh_docker_version are rejected. Do not use it to move the
+# central stack: it would also ask co-located agents to move.
+# wazuh_version: "4.14.1"
+
+# Indexer JVM heap in MiB (Issue #505). Leave it unset (the default) to keep the
+# official bundle's 1g heap untouched: nothing is edited and nothing is recreated.
+# Setting it makes this role own the heap line in the active docker-compose.yml:
+# initial and maximum heap are rendered equal, and a change recreates only the
+# indexer container (the data volume is kept).
+#   - a plain decimal whole number from 1024 to 31744 (no 4g, 4096m, decimals or
+#     leading zeros); above 31744 the JVM loses compressed object pointers;
+#   - a multiple of 16: the JVM rounds its heap up to a multiple of its region size,
+#     so any other value runs with a different heap than the one rendered (5001
+#     ran as 5004 MiB) and the apply refuses it; use 4992 or 5008, not 5001;
+#   - at most 75% of the host's MemTotal, otherwise the apply is refused; more than
+#     50% is applied with a warning. The filesystem cache, the manager, the dashboard
+#     and the OS share the rest: see docs/runbooks/wazuh-manager.md section 5;
+#   - 1024 renders as the official text. To return to the default after setting a
+#     value, set 1024; removing the line leaves the last rendered value in place.
+# This must be a commented example only: an active value here makes every host in the
+# group a managed host.
+# wazuh_indexer_heap_mb: 4096
 # Controlled upgrade stops all three containers and retains a complete cold
 # backup under /var/backups/pilot/wazuh. Normal apply never cleans backups.
 

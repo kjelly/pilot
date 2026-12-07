@@ -9,14 +9,19 @@
 #
 #  對應 spec:docs/verification/restic-maintenance.md(起因:kjelly/pilot#473)
 #
-#  這個 group 只需要**一台**主機,而且那台主機必須**同時**屬於 restic-backup group
-#  (維護腳本沿用 restic-backup 寫下的 /etc/pilot/restic-env,不另外存任何 secret)。
-#  兩台以上會被 apply 擋下(FATAL(restic_multiple_maintainers)):兩個 pruner 會互搶
-#  repository 的獨占鎖。
+#  每個 repository 需要**一台**維護主機,而且那台主機必須**同時**屬於 restic-backup group
+#  並與要維護的主機共用同一個 repository(維護腳本沿用 restic-backup 寫下的
+#  /etc/pilot/restic-env,所以它只握有自己那個 repository 的 credential,不另外存任何 secret)。
+#  同一個 repository 有兩台以上會被 apply 擋下(FATAL(restic_multiple_maintainers)):兩個
+#  pruner 會互搶該 repository 的獨占鎖。不同 repository(restic_s3_prefix 或
+#  restic_repository 不同)各自一台,不衝突,所以這個 group 可以有多台。
+#  某個 repository 沒有維護主機時,restic-backup 的 apply 只輸出
+#  WARN(restic_no_maintainer),那個 repository 不會被修剪。
 #
-#  做什麼:每台 restic-backup member 的快照各用「該 member 自己的」restic_retention_*
-#  修剪(`restic forget --host <member> ...`),最後只跑一次 `restic prune`。restic-backup
-#  的 client 不再自己 forget/prune。沒有這一台,repository 不會被修剪、會持續成長。
+#  做什麼:與自己共用同一個 repository 的每台 restic-backup member,各用「該 member 自己的」
+#  restic_retention_* 修剪快照(`restic forget --host <member> ...`),最後只跑一次
+#  `restic prune`。restic-backup 的 client 不再自己 forget/prune。別的 repository 的 member
+#  不歸這台管(它們有自己的維護主機)。沒有維護主機,repository 不會被修剪、會持續成長。
 #
 #  apply 只安裝腳本與 timer,不會在套用當下執行維護。手動 dry run:
 #    RESTIC_MAINTENANCE_DRY_RUN=1 /usr/local/bin/pilot-restic-maintenance.sh

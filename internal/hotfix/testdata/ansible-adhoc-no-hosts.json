@@ -1,0 +1,18 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "start": "2026-12-02T01:35:30.778551Z"
+                },
+                "id": "d843aed6-143c-f3b1-7b7c-000000000003",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": []
+        }
+    ],
+    "stats": {}
+}

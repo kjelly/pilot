@@ -9,3 +9,7 @@ internal/ansible/testdata/masked-recap/** -whitespace
 internal/ansible/testdata/masked-markers/** -whitespace
 internal/hotfix/testdata/ansible-2.22-masked-*.txt -whitespace
 internal/tools/testdata/ansible-masked/** -whitespace
+
+# Real Ansible captures that internal/hotfix tests feed to the parsers. A PLAY RECAP line ends in padding
+# spaces and the captured output ends in a blank line; the captures keep those bytes.
+internal/hotfix/testdata/** -whitespace

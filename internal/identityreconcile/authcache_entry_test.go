@@ -448,10 +448,12 @@ func TestIdentityObservationReportsWhatTheRunDid(t *testing.T) {
 	}
 	skipped := map[string]any{"skipped": true, "changed": false, "skip_reason": "Conditional result was False"}
 	acked := map[string]any{
-		"ipa_auth_cache_prepare":   ran(0, `{"previous": true}`),
-		"ipa_auth_cache_settle":    ran(0, `{"dirty": true}`),
-		"ipa_auth_cache_ack":       ran(0, ""),
-		"ipa_sudo_refresh_results": map[string]any{"results": []any{map[string]any{"rc": 0, "item": "c1"}, map[string]any{"rc": 0, "item": "c2"}}},
+		"ipa_auth_cache_prepare": ran(0, `{"previous": true}`),
+		"ipa_auth_cache_settle":  ran(0, `{"dirty": true}`),
+		"ipa_auth_cache_ack":     ran(0, ""),
+		// The plan the refresh rounds leave (a set_fact, so it is simply undefined
+		// when the refresh did not run): which clients there were and which finished.
+		"ipa_sudo_refresh_plan": map[string]any{"clients": []any{"c1", "c2"}, "done": []any{"c1", "c2"}, "unfinished": []any{}},
 	}
 	with := func(base map[string]any, over map[string]any) map[string]any {
 		out := map[string]any{}
@@ -476,21 +478,27 @@ func TestIdentityObservationReportsWhatTheRunDid(t *testing.T) {
 		want  AuthCacheResult // Host and FQDN are filled in
 	}{
 		{name: "acknowledged", facts: acked, want: AuthCacheResult{Prepared: true, Dirty: dirty(true), Refreshed: true, Acked: true}},
-		{name: "the refresh option off: the ack was skipped", facts: with(acked, map[string]any{"ipa_auth_cache_ack": skipped, "ipa_sudo_refresh_results": skipped}),
+		{name: "the refresh option off: the ack was skipped", facts: with(acked, map[string]any{"ipa_auth_cache_ack": skipped, "ipa_sudo_refresh_plan": nil}),
 			want: AuthCacheResult{Prepared: true, Dirty: dirty(true)}},
 		{name: "a deferred client: the ack was skipped, the refresh ran for the others", facts: with(acked, map[string]any{"ipa_auth_cache_ack": skipped}),
 			want: AuthCacheResult{Prepared: true, Dirty: dirty(true), Refreshed: true}},
 		{name: "nothing was dirty: acknowledged without a refresh", facts: with(acked, map[string]any{
-			"ipa_auth_cache_settle": ran(0, `{"dirty": false}`), "ipa_sudo_refresh_results": skipped}),
+			"ipa_auth_cache_settle": ran(0, `{"dirty": false}`), "ipa_sudo_refresh_plan": nil}),
 			want: AuthCacheResult{Prepared: true, Dirty: dirty(false), Acked: true}},
 		{name: "a tag selection that skipped prepare, settle, the refresh and the ack", facts: with(acked, map[string]any{
-			"ipa_auth_cache_prepare": nil, "ipa_auth_cache_settle": nil, "ipa_auth_cache_ack": nil, "ipa_sudo_refresh_results": nil}),
+			"ipa_auth_cache_prepare": nil, "ipa_auth_cache_settle": nil, "ipa_auth_cache_ack": nil, "ipa_sudo_refresh_plan": nil}),
 			want: AuthCacheResult{}},
-		{name: "one client did not finish its refresh", facts: with(acked, map[string]any{"ipa_sudo_refresh_results": map[string]any{
-			"results": []any{map[string]any{"rc": 0, "item": "c1"}, map[string]any{"rc": 1, "item": "c2"}}}}),
+		{name: "one client did not finish its refresh", facts: with(acked, map[string]any{"ipa_sudo_refresh_plan": map[string]any{
+			"clients": []any{"c1", "c2"}, "done": []any{"c1"}, "unfinished": []any{"c2"}}}),
 			want: AuthCacheResult{Prepared: true, Dirty: dirty(true), Acked: true}},
-		{name: "one client was unreachable", facts: with(acked, map[string]any{"ipa_sudo_refresh_results": map[string]any{
-			"results": []any{map[string]any{"rc": 0, "item": "c1"}, map[string]any{"unreachable": true, "item": "c2"}}}}),
+		{name: "one client never got an attempt: the plan lists it, no round reported on it", facts: with(acked, map[string]any{"ipa_sudo_refresh_plan": map[string]any{
+			"clients": []any{"c1", "c2"}, "done": []any{"c1"}}}),
+			want: AuthCacheResult{Prepared: true, Dirty: dirty(true), Acked: true}},
+		{name: "a client finished on a later round: refreshed, whatever the earlier rounds saw", facts: with(acked, map[string]any{"ipa_sudo_refresh_plan": map[string]any{
+			"clients": []any{"c1", "c2"}, "done": []any{"c1", "c2"}, "attempts": map[string]any{"c1": 1, "c2": 2}, "last": map[string]any{}}}),
+			want: AuthCacheResult{Prepared: true, Dirty: dirty(true), Refreshed: true, Acked: true}},
+		{name: "the plan has no clients", facts: with(acked, map[string]any{"ipa_sudo_refresh_plan": map[string]any{
+			"clients": []any{}, "done": []any{}}}),
 			want: AuthCacheResult{Prepared: true, Dirty: dirty(true), Acked: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

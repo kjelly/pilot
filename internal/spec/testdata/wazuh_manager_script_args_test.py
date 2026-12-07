@@ -73,11 +73,20 @@ class ManagerScriptArgumentTests(unittest.TestCase):
     ('both',{'wazuh_version':'4.14.9','wazuh_docker_version':'4.14.9'},'4.14.9','4.14.9',False,False,False),
     ('empty-common',{'wazuh_version':'','wazuh_docker_version':'4.14.9'},'','4.14.9',False,False,False),
     ('upgrade',{'wazuh_upgrade':True,'wazuh_ack_rsyslog_downtime_and_replay':True,'wazuh_version':'4.14.9'},'4.14.9','4.14.9',True,False,False),
+    # Issue #488: the input `pilot hotfix wazuh-manager-upgrade` passes, spelled as `-e key=value` delivers it
+    # (strings, not booleans): the coordinator gets --upgrade, the acknowledgement and the target as --legacy only
+    # (never --version: wazuh_version would also ask the co-located agent to move).
+    ('hotfix-apply',{'wazuh_upgrade':'true','wazuh_ack_rsyslog_downtime_and_replay':'true','wazuh_docker_version':'4.14.11'},'','4.14.11',True,False,False),
+    # The same target without the single-use authorization carries no --upgrade, whatever else is set.
+    ('hotfix-target-without-authorization',{'wazuh_docker_version':'4.14.11','wazuh_ack_rsyslog_downtime_and_replay':'true'},'','4.14.11',False,False,False),
     ('recover',{'wazuh_recover':True,'wazuh_version':'4.14.9'},'4.14.9','4.14.9',False,False,True)]),
    ('check-full',('--check',),[
     ('normal',{'wazuh_version':'4.14.9'},'4.14.9','4.14.9',False,True,False),
     ('legacy',{'wazuh_docker_version':'4.14.9'},'','4.14.9',False,True,False),
     ('upgrade',{'wazuh_upgrade':True,'wazuh_version':'4.14.9'},'4.14.9','4.14.9',True,True,False),
+    # The preview run of the hotfix: same input under --check, so the coordinator is asked to plan (--preview).
+    ('hotfix-preview',{'wazuh_upgrade':'true','wazuh_ack_rsyslog_downtime_and_replay':'true','wazuh_docker_version':'4.14.11'},'','4.14.11',True,True,False),
+    ('hotfix-target-without-authorization',{'wazuh_docker_version':'4.14.11','wazuh_ack_rsyslog_downtime_and_replay':'true'},'','4.14.11',False,True,False),
     ('recover-refused',{'wazuh_recover':True,'wazuh_version':'4.14.9'},'4.14.9','4.14.9',False,True,True)])]
   for row in ('C1','C2','C3','C5','C10','C11','C12'):
    for check in (False,True):
@@ -139,7 +148,7 @@ class ManagerScriptArgumentTests(unittest.TestCase):
       else:self.assertIsNone(actual['guard'])
       cases_run+=1
     self.assertFalse(unexpected.exists(),'quoted argument executed as a shell command')
-   self.assertEqual(invocations,17);self.assertEqual(cases_run,40)
+   self.assertEqual(invocations,17);self.assertEqual(cases_run,44)
    print('REAL_SCRIPT_MATRIX invocations='+str(invocations)+' cases='+str(cases_run))
 
 

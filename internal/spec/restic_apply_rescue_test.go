@@ -380,7 +380,10 @@ func TestRegression_ResticNoMaintainerWarning(t *testing.T) {
 				hostVars["other-1"] = map[string]any{"restic_backup_timer_enabled": tc.otherTimer}
 			}
 			if tc.maintainer {
+				// A maintainer is a member of the repository it maintains: it must
+				// also be in restic-backup, on the same (default) repository.
 				groups["restic-maintainer"] = []string{"other-m"}
+				groups["restic-backup"] = append(groups["restic-backup"], "other-m")
 			}
 			if tc.legacy {
 				h.seedUnit(resticTimerUnit, "[Unit]\nDescription=legacy\n", true, true)

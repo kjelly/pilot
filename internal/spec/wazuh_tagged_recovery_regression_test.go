@@ -165,7 +165,12 @@ func TestRegression_WazuhTaggedRELPRecovery(t *testing.T) {
 			rescue = append(rescue, canaries...)
 			rescue = append(rescue, findNamedTask(t, main, "ROLLBACK — surface the original failure"))
 			pre := []any{
-				map[string]any{"tags": []any{"always"}, "no_log": true, "ansible.builtin.set_fact": map[string]any{"siem_tls_snapshot_role": "wazuh-sender", "siem_tls_snapshot": map[string]any{"results": []any{staleItem}}, "wazuh_acl_journal": map[string]any{"path": staleJournal}, "wazuh_apparmor_result": map[string]any{"changed": true}, "wazuh_reload_pending": map[string]any{}, "wazuh_live_config": map[string]any{}}},
+				map[string]any{"tags": []any{"always"}, "no_log": true, "ansible.builtin.set_fact": map[string]any{"siem_tls_snapshot_role": "wazuh-sender", "siem_tls_snapshot": map[string]any{"results": []any{staleItem}}, "wazuh_acl_journal": map[string]any{"path": staleJournal}, "wazuh_apparmor_result": map[string]any{"changed": true}, "wazuh_reload_pending": map[string]any{}, "wazuh_live_config": map[string]any{},
+					// Results an earlier play (or an earlier run with other tags) left behind: the rescue's manager
+					// and Indexer recreate conditions read them, so the production reset must overwrite every one.
+					"wazuh_legacy_forward_conf_result": map[string]any{"changed": true}, "wazuh_delivery_probe_conf_result": map[string]any{"changed": true},
+					"wazuh_manager_drift_recreate": map[string]any{"changed": true}, "wazuh_indexer_heap_rewrite": map[string]any{"changed": true},
+					"wazuh_compose_result": map[string]any{"changed": true}, "siem_forward_conf_result": map[string]any{"changed": true}}},
 				read("rsyslog-relp-inputs.yml")[0],
 				findNamedTask(t, main, "Reset per-run ACL journal completion state"),
 			}

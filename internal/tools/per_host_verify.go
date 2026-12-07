@@ -424,6 +424,7 @@ func (t *VerifySpecTool) execAnsibleJSON(ctx context.Context, args []string, tim
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "ansible", args...)
 	cmd.Env = append(os.Environ(), t.Env...)
+	cmd.Env = append(cmd.Env, t.ProbeEnv...)
 	cmd.Env = append(cmd.Env, "ANSIBLE_LOAD_CALLBACK_PLUGINS=1", "ANSIBLE_STDOUT_CALLBACK=ansible.posix.json")
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout

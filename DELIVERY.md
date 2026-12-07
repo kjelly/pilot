@@ -659,8 +659,8 @@ docker run --rm -it \
 | Wazuh 中央伺服器(FIM/who-data 告警引擎 + CVE 弱點掃描；Docker 部署，主機需先過 docker preflight) | `playbooks/apply/wazuh-manager-apply.yml` | `wazuh-manager`（需至少 4 vCPU/8GB RAM/50GB 磁碟，見 `docs/runbooks/wazuh-manager.md` §5） |
 | Wazuh agent(檔案完整性監控 FIM + auditd who-data) | `playbooks/apply/wazuh-fim-apply.yml` | `wazuh-fim` |
 | S3 相容物件儲存(SeaweedFS) | `playbooks/apply/seaweedfs-s3-apply.yml` | `seaweedfs-s3` |
-| 跨主機通用備份到 S3(restic) | `playbooks/apply/restic-backup-apply.yml` | `restic-backup`（需先有 S3 目的地，見 `docs/runbooks/restic-backup.md` §5 的 SeaweedFS 匿名模式/簽章相容性注意事項；備份 timer 預設不安裝，要排程請設 `restic_backup_timer_enabled: true`；client 不再執行 forget/prune） |
-| 共用 restic repository 的集中保留與修剪 | `playbooks/apply/restic-maintenance-apply.yml` | `restic-maintainer`（只需一台，且必須同時屬於 `restic-backup`；沒有這一台，repository 不會被修剪，見 `docs/verification/restic-maintenance.md`） |
+| 跨主機通用備份到 S3(restic) | `playbooks/apply/restic-backup-apply.yml` | `restic-backup`（需先有 S3 目的地，見 `docs/runbooks/restic-backup.md` §5 的 SeaweedFS 匿名模式/簽章相容性注意事項；備份 timer 預設不安裝，要排程請設 `restic_backup_timer_enabled: true`；client 不再執行 forget/prune；每台主機可用 `restic_s3_prefix` 有自己的 repository，預設仍共用，見 `docs/runbooks/restic-backup.md` §5.2） |
+| 共用 restic repository 的集中保留與修剪 | `playbooks/apply/restic-maintenance-apply.yml` | `restic-maintainer`（每個 repository 一台，且必須同時屬於 `restic-backup` 並與要維護的主機共用同一個 repository；某個 repository 沒有這一台，它不會被修剪，見 `docs/verification/restic-maintenance.md`） |
 | OS 補丁 SLA | `playbooks/apply/os-patch-sla-apply.yml` | 依 `-e patch_stage=` |
 
 > 每支 apply playbook 的檔頭註解都有完整的參數與範例（用 `docker run --rm pilot-cli:latest cat playbooks/apply/<role>-apply.yml | head -50` 看）；

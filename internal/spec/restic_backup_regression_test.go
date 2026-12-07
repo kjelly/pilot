@@ -15,7 +15,7 @@ func TestRegression_ResticBackupSpec(t *testing.T) {
 		t.Fatalf("parse %s: %v", specPath, err)
 	}
 
-	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12"}
+	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"}
 	if len(s.Rows) != len(wantIDs) {
 		t.Fatalf("rows=%d want=%d", len(s.Rows), len(wantIDs))
 	}
@@ -67,6 +67,13 @@ func TestRegression_ResticBackupSpec(t *testing.T) {
 	}
 	if !strings.Contains(cmd["C6"], "restic check") {
 		t.Errorf("C6 must run restic check, got %q", cmd["C6"])
+	}
+	// v1.7 (issue #473, PR 2): per-host repositories. C13 proves the credential is
+	// limited to its own prefix by probing a sibling path nobody owns.
+	if !strings.Contains(cmd["C13"], ". /etc/pilot/restic-env") ||
+		!strings.Contains(cmd["C13"], "-isolation-probe") ||
+		!strings.Contains(cmd["C13"], "Access Denied") {
+		t.Errorf("C13 must source the env file and expect Access Denied on the sibling probe path, got %q", cmd["C13"])
 	}
 	if !strings.Contains(cmd["C10"], "s3-backup-server") {
 		t.Errorf("C10 must reference the site-independent s3-backup-server alias, got %q", cmd["C10"])

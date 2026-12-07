@@ -42,6 +42,16 @@
 #   siem_forward_port      default: 514
 #   wazuh_docker_version   default: "4.14.1" (official wazuh-docker tag,
 #                           also pins the three official image tags)
+#   wazuh_indexer_heap_mb  optional — Indexer JVM heap in MiB (whole number
+#                           1024..31744 and a multiple of 16: the JVM rounds
+#                           its heap up to a region size, so any other value
+#                           runs with a different heap than the one rendered;
+#                           initial and maximum are rendered equal).
+#                           Unset/""/null: the official 1g compose line
+#                           is left alone (no edit, no recreate). Set: written
+#                           into the active compose file, only the indexer is
+#                           recreated, its data volume is kept (spec C13, §1.5;
+#                           docs/runbooks/wazuh-manager.md §5).
 #
 # Stage gating (same convention as freeipa-server-apply.yml):
 #   sandbox  default; runs immediately
@@ -87,6 +97,19 @@
           - wazuh_recover | default(false) | string | lower in ['true', 'false']
           - wazuh_ack_rsyslog_downtime_and_replay | default(false) | string | lower in ['true', 'false']
         fail_msg: "Wazuh version inputs conflict, or wazuh_upgrade is not a boolean"
+      tags: [always]
+
+    # wazuh_upgrade_only_from is the hotfix's (pilot hotfix wazuh-manager-upgrade) -e-only input: the release it
+    # observed and the operator confirmed. It makes this run a version-only operation: the coordinator re-checks
+    # the release under the host writer and the play ends for the host right after it, never reaching the
+    # ordinary tasks. It is never an inventory value (internal/spec TestRegression_WazuhUpgradeAuthorizationIsNeverPersisted).
+    - name: "Gate: a version-only source is an exact release and comes with the upgrade authorization and no recovery"
+      ansible.builtin.assert:
+        that:
+          - (wazuh_upgrade_only_from | default('') | string) is match('^(4[.]14[.](0|[1-9][0-9]*))?\Z')
+          - (wazuh_upgrade_only_from | default('') | string | length == 0) or (wazuh_upgrade | default(false) | bool)
+          - (wazuh_upgrade_only_from | default('') | string | length == 0) or not (wazuh_recover | default(false) | bool)
+        fail_msg: "wazuh_upgrade_only_from must be empty or one exact 4.14.x release, requires wazuh_upgrade=true and cannot be combined with wazuh_recover"
       tags: [always]
 
     - name: "Gate: staging or prod requires explicit confirm"
@@ -524,6 +547,7 @@
               --reader-checker-sha256 {{ wazuh_reader_checker_hash | quote }}
               {{ '--ack-rsyslog-downtime-and-replay' if (wazuh_ack_rsyslog_downtime_and_replay | default(false) | bool) else '' }}
               {{ '--upgrade' if ((wazuh_upgrade | default(false) | bool) and pilot_wazuh_manager_install_planned is defined and pilot_wazuh_manager_install_planned) else '' }}
+              {{ ('--upgrade-only-from ' ~ (wazuh_upgrade_only_from | string | quote)) if (wazuh_upgrade_only_from | default('') | string | length > 0) else '' }}
               {{ ('--preview --operation ' ~ (wazuh_reader_operation.stdout | quote) ~ ' --preview-tools-json ' ~ (wazuh_preview_assets | to_json | quote)) if ansible_check_mode else '' }}
               {{ '--recover' if (wazuh_recover | default(false) | bool) else '' }}
             executable: python3
@@ -562,19 +586,148 @@
             - (wazuh_central_transaction.stdout | from_json).directory is defined
           tags: [always]
 
+        # A version-only run (wazuh_upgrade_only_from) must be able to say what the coordinator did: a skipped or
+        # unparseable central call (no engine in a preview, an old coordinator that ignores the argument) never
+        # falls through to the ordinary tasks.
+        - name: "Gate: a version-only run needs a coordinator outcome it can name"
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_central_transaction is skipped)
+              - (wazuh_central_transaction.stdout | from_json).version_only | default(false) | bool
+              - (wazuh_central_transaction.stdout | from_json).outcome | default('') in (['planned-upgrade', 'already-target'] if ansible_check_mode else ['upgraded', 'already-target'])
+              - (wazuh_central_transaction.stdout | from_json).source | default('') | string is match('^4[.]14[.](0|[1-9][0-9]*)\Z')
+              - (wazuh_central_transaction.stdout | from_json).version | default('') | string is match('^4[.]14[.](0|[1-9][0-9]*)\Z')
+            quiet: true
+            fail_msg: "The coordinator did not report a version-only outcome; the run is refused instead of running the ordinary tasks"
+          when: wazuh_upgrade_only_from | default('') | string | length > 0
+          tags: [always]
+
+        # The one line pilot hotfix wazuh-manager-upgrade reads back (versions only, no secret).
+        - name: "Disclose the version-only outcome for the hotfix"
+          ansible.builtin.debug:
+            msg: "PILOT_WAZUH_CENTRAL outcome={{ pilot_wazuh_central_result.outcome }} source={{ pilot_wazuh_central_result.source }} target={{ pilot_wazuh_central_result.version }}"
+          vars:
+            pilot_wazuh_central_result: "{{ wazuh_central_transaction.stdout | from_json }}"
+          when: wazuh_upgrade_only_from | default('') | string | length > 0
+          tags: [always]
+
         - name: "Finish the version-only transaction after verified upgrade or recovery"
           ansible.builtin.set_fact:
             wazuh_finish_host: true
           when:
-            - not ansible_check_mode
+            # A version-only run (the hotfix) ends here in every case the coordinator named, in a preview too, so
+            # the preview never claims the ordinary tasks the real run will not execute.
             - >-
-              ((wazuh_central_transaction.stdout | from_json).changed | bool)
-              or (wazuh_recover | default(false) | bool)
+              ((wazuh_upgrade_only_from | default('') | string | length > 0)
+               and ((wazuh_central_transaction.stdout | from_json).version_only | default(false) | bool))
+              or (not ansible_check_mode
+                  and (((wazuh_central_transaction.stdout | from_json).changed | bool)
+                       or (wazuh_recover | default(false) | bool)))
           tags: [always]
 
         - name: "Apply the selected Wazuh tasks only after policy is recomputed under ownership"
           when: not wazuh_finish_host
           block:
+            # Indexer JVM heap (Issue #505, spec C13). Optional per-host input: unset, "" or null leaves the
+            # official compose file completely alone (no edit, no recreate). A set value is validated here,
+            # before the first task of this block that changes anything, and is rendered further down.
+            # `default(x, true)` is deliberately not used: it would turn 0 and false into "unset".
+            - name: "Resolve the optional Indexer heap setting (spec C13)"
+              ansible.builtin.set_fact:
+                wazuh_indexer_heap_requested: "{{ wazuh_indexer_heap_mb | default(none) }}"
+                wazuh_indexer_heap_managed: "{{ (wazuh_indexer_heap_mb | default(none)) is not none and ((wazuh_indexer_heap_mb | default(none)) | string | length) > 0 }}"
+                # A registered result outlives its task and play: start every run from "nothing rewritten".
+                wazuh_indexer_heap_rewrite: {changed: false, skipped: true}
+              tags: [always]
+
+            # A multiple of 16: the JVM (G1) rounds -Xms and -Xmx up to a multiple of its heap region size, which is
+            # at most 16 MiB in this range. A value that is not aligned would run with a larger heap than the one
+            # rendered (observed on wazuh-indexer 4.14.1: 5001 MiB runs as 5004 MiB), so Step 11d and spec C13, which
+            # require the JVM's heap to equal the rendered value byte for byte, would refuse it only after the
+            # indexer was already recreated. Refusing it here costs nothing.
+            # The suggestion in fail_msg is computed only for a plain in-range integer, so a non-numeric input still
+            # gets a message instead of an arithmetic error (fail_msg is only evaluated when the assertion fails).
+            - name: "Gate: wazuh_indexer_heap_mb is a whole number of MiB from 1024 to 31744 and a multiple of 16 (spec C13)"
+              ansible.builtin.assert:
+                that:
+                  - (wazuh_indexer_heap_requested | string) is match('^[1-9][0-9]{3,4}\Z')
+                  - (wazuh_indexer_heap_requested | string | int) >= 1024
+                  - (wazuh_indexer_heap_requested | string | int) <= 31744
+                  - (wazuh_indexer_heap_requested | string | int) % 16 == 0
+                quiet: true
+                fail_msg: >-
+                  wazuh_indexer_heap_mb must be a plain decimal whole number of MiB from 1024 to 31744 (31 GiB:
+                  above that the JVM stops using compressed object pointers) and a multiple of 16: the JVM rounds its
+                  heap up to a multiple of its region size (at most 16 MiB here), so any other value runs with a
+                  different heap than the one rendered and the apply cannot confirm it.
+                  {% if (wazuh_indexer_heap_requested | string) is match('^[1-9][0-9]{3,4}\Z')
+                        and 1024 <= (wazuh_indexer_heap_requested | string | int) <= 31744 -%}
+                  The nearest valid values to {{ wazuh_indexer_heap_requested | string | int }} are
+                  {{ (wazuh_indexer_heap_requested | string | int) - ((wazuh_indexer_heap_requested | string | int) % 16) }} and
+                  {{ (wazuh_indexer_heap_requested | string | int) - ((wazuh_indexer_heap_requested | string | int) % 16) + 16 }}.
+                  {% endif -%}
+                  Leave it unset to keep the official 1g default untouched. Got
+                  {{ wazuh_indexer_heap_requested | to_json | truncate(40, True) }}
+                  (not 4g, 4096m, a decimal, a leading zero, a negative number, 0 or a boolean).
+              when: wazuh_indexer_heap_managed | bool
+              tags: [always]
+
+            - name: "Derive the Indexer JVM options from the validated heap (spec C13)"
+              ansible.builtin.set_fact:
+                wazuh_indexer_heap_mib: "{{ (wazuh_indexer_heap_requested | string | int) if (wazuh_indexer_heap_managed | bool) else 0 }}"
+                # Whole GiB render as upstream does (1024 -> -Xms1g -Xmx1g); anything else renders in MiB.
+                wazuh_indexer_java_opts: >-
+                  {%- if wazuh_indexer_heap_managed | bool -%}
+                  {%- set n = wazuh_indexer_heap_requested | string | int -%}
+                  {%- if n % 1024 == 0 -%}-Xms{{ n // 1024 }}g -Xmx{{ n // 1024 }}g{%- else -%}-Xms{{ n }}m -Xmx{{ n }}m{%- endif -%}
+                  {%- endif -%}
+              tags: [always]
+
+            # The JVM heap is only part of what the host needs: the filesystem cache (Lucene reads through it),
+            # the manager, the dashboard and the OS all live in the same RAM. More than 75% of MemTotal is
+            # refused; more than 50% is allowed but reported. MemTotal is a little below the nominal size
+            # (kernel reservations, #257), which these ratios absorb. Without facts the check cannot be made,
+            # so it fails closed.
+            - name: "Gate: the Indexer heap leaves headroom for the OS, the other services and the file cache (spec C13)"
+              ansible.builtin.assert:
+                that:
+                  - ansible_memtotal_mb is defined
+                  - (ansible_memtotal_mb | int) > 0
+                  - (wazuh_indexer_heap_mib | int) * 4 <= (ansible_memtotal_mb | int) * 3
+                quiet: true
+                fail_msg: >-
+                  wazuh_indexer_heap_mb={{ wazuh_indexer_heap_mib }} leaves too little of the host's
+                  {{ ansible_memtotal_mb | default('unknown') }} MiB (MemTotal) for the filesystem cache, the manager,
+                  the dashboard and the OS: the heap may be at most 75% of MemTotal, and the host facts must be gathered.
+              when: wazuh_indexer_heap_managed | bool
+              tags: [always]
+
+            - name: "Warn: the Indexer heap is more than half of the memory (spec C13)"
+              ansible.builtin.debug:
+                msg: >-
+                  WARN(wazuh_indexer_heap_over_half): wazuh_indexer_heap_mb={{ wazuh_indexer_heap_mib }} is more than half of
+                  the host's {{ ansible_memtotal_mb }} MiB (MemTotal). It is allowed, but the filesystem cache and the other
+                  services get less than the heap does; see docs/runbooks/wazuh-manager.md section 5.
+              when:
+                - wazuh_indexer_heap_managed | bool
+                - (wazuh_indexer_heap_mib | int) * 2 > (ansible_memtotal_mb | int)
+              tags: [always]
+
+            # The directory a --check preview should read. A real run always reads wazuh_single_node_dir (the
+            # coordinator's directory has already replaced it above); a preview cannot update that fact, so a host
+            # that a controlled patch upgrade left in the previous release's directory would look empty.
+            - name: "Resolve the Compose directory the Indexer heap tasks read (spec C13)"
+              ansible.builtin.set_fact:
+                wazuh_indexer_heap_dir: >-
+                  {{ (wazuh_central_transaction.stdout | from_json).directory
+                     if (ansible_check_mode
+                         and wazuh_central_transaction is defined
+                         and not (wazuh_central_transaction is skipped)
+                         and ((wazuh_central_transaction.stdout | default('{}') | from_json).directory | default('') | string | length > 0))
+                     else wazuh_single_node_dir }}
+              when: wazuh_indexer_heap_managed | bool
+              tags: [always]
+
             - name: "Admit selected ordinary enable against any pending local replay receipt"
               ansible.builtin.command:
                 argv: >-
@@ -685,6 +838,10 @@
                 # An empty for-loop renders as None, not "", in ansible-core 2.19.
                 - (siem_forward_log_server | default('', true)) | length > 0
               tags: [always]
+            # The rescue reads the results below to decide what this run really touched. A register
+            # outlives its play and a --tags run never reaches the task that would overwrite it, so each is
+            # reset here to the value a skipped task registers: `is changed` and `is failed` are then false
+            # until the task of this run says otherwise.
             - name: "Reset per-run ACL journal completion state"
               ansible.builtin.set_fact:
                 wazuh_acl_journal_committed: false
@@ -693,6 +850,11 @@
                 wazuh_apparmor_result: {}
                 wazuh_reload_pending: {skipped: true}
                 wazuh_live_config: {skipped: true}
+                wazuh_legacy_forward_conf_result: {skipped: true}
+                wazuh_delivery_probe_conf_result: {skipped: true}
+                wazuh_manager_drift_recreate: {skipped: true}
+                wazuh_indexer_heap_rewrite: {skipped: true}
+                wazuh_compose_result: {skipped: true}
                 wazuh_forward_snapshot: {results: []}
                 wazuh_forward_snapshot_stat: {results: []}
                 wazuh_rescue_syntax: {skipped: true}
@@ -811,6 +973,120 @@
                 replace: '\g<1>{{ wazuh_dashboard_host_port }}:5601'
               when: not ansible_check_mode
 
+            # Steps 4c-4d: the Indexer JVM heap (Issue #505, spec C13), read side. Only for a host that sets
+            # wazuh_indexer_heap_mb. The compose file is the one thing this role edits for the heap, so before
+            # anything is written the file must be proven to have exactly one Indexer JVM options line in the
+            # one shape the rewrite (Step 7b) can replace without guessing: list syntax, a single -Xms/-Xmx pair,
+            # nothing else on the line, and that line is what `docker compose config` resolves for wazuh.indexer.
+            # Anything else (missing, duplicated, map syntax, extra JVM options, an interpolation, an env_file
+            # override) is refused here with the file untouched; ansible.builtin.replace alone would report
+            # "ok" on zero matches and leave the 1g default in place. Reads run in --check as well, so the
+            # preview can say what a real run will do. Both Compose outputs hold the stack's credentials: no_log.
+            - name: "Step 4c: Look for the active Compose file before reading the Indexer heap (spec C13)"
+              tags: [C1, C2, C3, C13]
+              ansible.builtin.stat:
+                path: "{{ wazuh_indexer_heap_dir }}/docker-compose.yml"
+                get_checksum: false
+              register: wazuh_indexer_heap_compose_stat
+              when: wazuh_indexer_heap_managed | bool
+
+            - name: "Step 4c: Read the active Compose file (spec C13)"
+              tags: [C1, C2, C3, C13]
+              no_log: true
+              diff: false
+              ansible.builtin.slurp:
+                src: "{{ wazuh_indexer_heap_dir }}/docker-compose.yml"
+              register: wazuh_indexer_heap_compose
+              when:
+                - wazuh_indexer_heap_managed | bool
+                - wazuh_indexer_heap_compose_stat.stat.exists
+
+            # Read-only and needs no daemon, so it also runs in --check. A failure is judged by the gate below,
+            # with a fixed message (the stderr of a broken compose file can quote its credentials).
+            - name: "Step 4c: Read the effective Compose configuration (spec C13)"
+              tags: [C1, C2, C3, C13]
+              no_log: true
+              diff: false
+              ansible.builtin.command:
+                argv:
+                  - docker
+                  - compose
+                  - --project-name
+                  - "{{ wazuh_compose_project }}"
+                  - --project-directory
+                  - "{{ wazuh_indexer_heap_dir }}"
+                  - -f
+                  - "{{ wazuh_indexer_heap_dir }}/docker-compose.yml"
+                  - config
+                  - --format
+                  - json
+              register: wazuh_indexer_heap_config
+              changed_when: false
+              failed_when: false
+              check_mode: false
+              when:
+                - wazuh_indexer_heap_managed | bool
+                - wazuh_indexer_heap_compose_stat.stat.exists
+
+            # Only counts, the one shaped line's value and the resolved value leave this task; none is a secret.
+            - name: "Step 4c: Analyse the Indexer JVM options line (spec C13)"
+              tags: [C1, C2, C3, C13]
+              no_log: true
+              diff: false
+              ansible.builtin.set_fact:
+                wazuh_indexer_heap_layout: >-
+                  {%- set text = wazuh_indexer_heap_compose.content | b64decode -%}
+                  {%- set shape = '^ *- +["\']?OPENSEARCH_JAVA_OPTS=-Xms[1-9][0-9]*[gm] -Xmx[1-9][0-9]*[gm]["\']? *$' -%}
+                  {%- set shaped = text | regex_findall(shape, multiline=True) -%}
+                  {%- set mentions = text | regex_findall('OPENSEARCH_JAVA_OPTS') | length -%}
+                  {%- set cfg = wazuh_indexer_heap_config.stdout | from_json -%}
+                  {%- set effective = (((cfg.get('services', {}).get('wazuh.indexer', {}) or {}).get('environment', {}) or {}).get('OPENSEARCH_JAVA_OPTS', '')) | string -%}
+                  {%- set value = (shaped | first | regex_replace('^[^=]*=', '') | regex_replace('["\' ]+$', '')) if shaped | length == 1 else '' -%}
+                  {{ {'mentions': mentions, 'shaped': shaped | length, 'value': value, 'effective': effective,
+                      'problem': ('heap_mentions' if mentions != 1 else ('heap_line_shape' if shaped | length != 1 else ('heap_not_indexer' if effective != value else ''))) } | to_json }}
+              when:
+                - wazuh_indexer_heap_managed | bool
+                - wazuh_indexer_heap_compose_stat.stat.exists
+                - wazuh_indexer_heap_config.rc | default(1) == 0
+
+            # In a real run a missing file is a failure too (--tags C13 on a host that was never installed); in a
+            # preview it only means the bundle is not unpacked yet, which Step 4d reports.
+            - name: "Gate: the Compose file has exactly one Indexer JVM options line this role can rewrite (spec C13)"
+              tags: [C1, C2, C3, C13]
+              ansible.builtin.assert:
+                that:
+                  - wazuh_indexer_heap_compose_stat.stat.exists
+                  - wazuh_indexer_heap_config.rc | default(1) == 0
+                  - (wazuh_indexer_heap_layout | from_json).problem == ''
+                quiet: true
+                fail_msg: >-
+                  The Indexer heap was not rendered and {{ wazuh_indexer_heap_dir }}/docker-compose.yml was left unchanged.
+                  {{ 'The Compose file does not exist (install the stack first).' if not wazuh_indexer_heap_compose_stat.stat.exists else
+                     ('docker compose config could not read the file.' if (wazuh_indexer_heap_config.rc | default(1)) != 0 else
+                      {'heap_mentions': 'OPENSEARCH_JAVA_OPTS appears ' ~ (wazuh_indexer_heap_layout | from_json).mentions ~ ' times (comments included); exactly one line is required.',
+                       'heap_line_shape': 'The OPENSEARCH_JAVA_OPTS line is not exactly a list item - "OPENSEARCH_JAVA_OPTS=-Xms<N>g|m -Xmx<N>g|m" with no other JVM option.',
+                       'heap_not_indexer': 'The only OPENSEARCH_JAVA_OPTS line is not what Compose resolves for the wazuh.indexer service.'}.get((wazuh_indexer_heap_layout | from_json).problem, 'The Compose file could not be analysed.')) }}
+                  Edit the file to the upstream form, or leave wazuh_indexer_heap_mb unset to manage the heap yourself.
+              when:
+                - wazuh_indexer_heap_managed | bool
+                - not ansible_check_mode or wazuh_indexer_heap_compose_stat.stat.exists
+
+            - name: "Step 4d: Preview the Indexer heap change (check mode only; spec C13)"
+              tags: [C1, C2, C3, C13]
+              diff: false
+              ansible.builtin.debug:
+                msg: >-
+                  {{ ('Indexer heap preview: ' ~ wazuh_indexer_heap_dir ~ '/docker-compose.yml does not exist yet, so a fresh install renders '
+                      ~ wazuh_indexer_java_opts ~ ' when the bundle is unpacked.')
+                     if not wazuh_indexer_heap_compose_stat.stat.exists else
+                     ('Indexer heap preview: the Compose file already renders ' ~ wazuh_indexer_java_opts ~ '; the indexer container is not recreated.'
+                      if (wazuh_indexer_heap_layout | from_json).value == wazuh_indexer_java_opts else
+                      'Indexer heap preview: ' ~ (wazuh_indexer_heap_layout | from_json).value ~ ' -> ' ~ wazuh_indexer_java_opts
+                      ~ '; the indexer container will be recreated by compose up (its data volume is kept).') }}
+              when:
+                - wazuh_indexer_heap_managed | bool
+                - ansible_check_mode
+
             # One-shot official cert generator (wazuh/wazuh-certs-generator) —
             # builds the full TLS chain into config/wazuh_indexer_ssl_certs/.
             # Idempotent via `creates` on the root CA it emits. Long-ish on first
@@ -834,12 +1110,14 @@
                   tags: [always]
                   ansible.builtin.stat:
                     path: "{{ item }}"
-                  loop:
-                    - /etc/hosts
-                    - "{{ wazuh_manager_conf }}"
-                    - /etc/rsyslog.d/31-pilot-wazuh.conf
-                    - /etc/rsyslog.d/pilot-wazuh/profile.json
-                    - /etc/apparmor.d/local/usr.sbin.rsyslogd
+                  # The active Compose file joins the list only when this run manages the Indexer heap, and always
+                  # at the END: wazuh_forward_had_config below reads results[2] by position, and a host that does
+                  # not set wazuh_indexer_heap_mb snapshots, and on failure restores, exactly the five files it did
+                  # before (spec C13).
+                  loop: >-
+                    {{ ['/etc/hosts', wazuh_manager_conf, '/etc/rsyslog.d/31-pilot-wazuh.conf',
+                        '/etc/rsyslog.d/pilot-wazuh/profile.json', '/etc/apparmor.d/local/usr.sbin.rsyslogd']
+                       + ([wazuh_single_node_dir ~ '/docker-compose.yml'] if (wazuh_indexer_heap_managed | bool) else []) }}
                   register: wazuh_forward_snapshot_stat
 
                 - name: "Snapshot: retain existing configuration content"
@@ -879,7 +1157,7 @@
                     path: "{{ wazuh_manager_conf }}"
                     marker: "<!-- {mark} ANSIBLE MANAGED BLOCK (wazuh-manager-apply.yml siem forward) -->"
                     state: absent
-                  register: siem_forward_conf_result
+                  register: wazuh_legacy_forward_conf_result
 
                 - name: "Step 7a: Retire the managed development-only delivery localfile"
                   tags: [C11]
@@ -889,13 +1167,80 @@
                     path: "{{ wazuh_manager_conf }}"
                     marker: "<!-- {mark} PILOT WAZUH DELIVERY PROBE -->"
                     state: absent
+                  register: wazuh_delivery_probe_conf_result
+
+                # Step 7b: the Indexer JVM heap, write side (Issue #505, spec C13). The tags are exactly Step 8's
+                # (plus C13), so every run that brings the stack up also renders the heap first; a run that
+                # rendered a new value without recreating the indexer would leave a compose file the coordinator's
+                # patch upgrade refuses ("rendered Compose control differs from the running container").
+                # Step 4c proved there is exactly one line this pattern can match, so the replace cannot silently
+                # match nothing; Step 7c reads the effective value back. The file is the active main compose file,
+                # not an override file (the coordinator reads only the main file). It holds the stack's
+                # credentials: no_log, no diff. Idempotent: a value that is already rendered changes nothing.
+                - name: "Step 7b: Render the Indexer JVM heap into the active Compose file (spec C13)"
+                  tags: [C1, C2, C3, C13]
+                  no_log: true
+                  diff: false
+                  ansible.builtin.replace:
+                    path: "{{ wazuh_single_node_dir }}/docker-compose.yml"
+                    regexp: '^( *- +["'']?)OPENSEARCH_JAVA_OPTS=-Xms[1-9][0-9]*[gm] -Xmx[1-9][0-9]*[gm](["'']? *)$'
+                    replace: '\g<1>OPENSEARCH_JAVA_OPTS={{ wazuh_indexer_java_opts }}\g<2>'
+                  register: wazuh_indexer_heap_rewrite
+                  when: wazuh_indexer_heap_managed | bool
+
+                - name: "Step 7c: Read back the effective Compose configuration (spec C13)"
+                  tags: [C1, C2, C3, C13]
+                  no_log: true
+                  diff: false
+                  ansible.builtin.command:
+                    argv:
+                      - docker
+                      - compose
+                      - --project-name
+                      - "{{ wazuh_compose_project }}"
+                      - --project-directory
+                      - "{{ wazuh_single_node_dir }}"
+                      - -f
+                      - "{{ wazuh_single_node_dir }}/docker-compose.yml"
+                      - config
+                      - --format
+                      - json
+                  register: wazuh_indexer_heap_readback
+                  changed_when: false
+                  failed_when: false
+                  when: wazuh_indexer_heap_managed | bool
+
+                # Only the heap field is kept; the rest of the configuration holds credentials.
+                - name: "Step 7c: Keep only the Indexer heap Compose resolves"
+                  tags: [C1, C2, C3, C13]
+                  no_log: true
+                  diff: false
+                  ansible.builtin.set_fact:
+                    wazuh_indexer_heap_effective: >-
+                      {{ ((((wazuh_indexer_heap_readback.stdout | from_json).get('services', {}).get('wazuh.indexer', {}) or {}).get('environment', {}) or {}).get('OPENSEARCH_JAVA_OPTS', '')) | string }}
+                  when:
+                    - wazuh_indexer_heap_managed | bool
+                    - wazuh_indexer_heap_readback.rc | default(1) == 0
+
+                - name: "Step 7c: Gate: Compose resolves the rendered Indexer heap (spec C13)"
+                  tags: [C1, C2, C3, C13]
+                  ansible.builtin.assert:
+                    that:
+                      - wazuh_indexer_heap_readback.rc | default(1) == 0
+                      - wazuh_indexer_heap_effective == wazuh_indexer_java_opts
+                    quiet: true
+                    fail_msg: >-
+                      docker compose resolves the Indexer JVM options as
+                      {{ (wazuh_indexer_heap_effective | default('unreadable')) | to_json }} but
+                      {{ wazuh_indexer_java_opts | to_json }} was rendered.
+                  when: wazuh_indexer_heap_managed | bool
 
                 # Spec: docs/verification/wazuh-manager.md C1, C2, C3
                 # First run pulls ~3-4GB of official images and boots the indexer
                 # for the first time (index bootstrap ~1 minute) — the waits below
                 # absorb that.
-                - name: "Step 8: Compose up the official single-node project (spec C1-C3)"
-                  tags: [C1, C2, C3]
+                - name: "Step 8: Compose up the official single-node project (spec C1-C3, C13)"
+                  tags: [C1, C2, C3, C13]
                   community.docker.docker_compose_v2:
                     project_src: "{{ wazuh_single_node_dir }}"
                     project_name: "{{ wazuh_compose_project }}"
@@ -923,6 +1268,7 @@
                     state: present
                     recreate: always
                     services: [wazuh.manager]
+                  register: wazuh_manager_drift_recreate
                   when: >-
                     'ANSIBLE MANAGED BLOCK (wazuh-manager-apply.yml siem forward)' in wazuh_live_config.stdout
                     or 'PILOT WAZUH DELIVERY PROBE' in wazuh_live_config.stdout
@@ -968,6 +1314,88 @@
                   until: wazuh_indexer_ready.status == 401
                   retries: 60
                   delay: 5
+
+                # Steps 11b-11d (Issue #505, spec C13). Step 11b waits only when this run's Step 8 changed something,
+                # which is the run that recreated the Indexer: a run whose compose up changed nothing is not waiting
+                # for shards to recover, and failing it on a cluster that stays red for another reason would send an
+                # otherwise healthy apply into the rescue. Steps 11c and 11d are the effective-state check of every
+                # run that manages the heap. A 401 only proves the HTTP layer is up. After a recreate the indexer
+                # recovers its shards, and a large data volume can take longer than
+                # C12's 20-second health call allows, so wait here with a bounded retry (60 x 10s) for at least yellow
+                # (a single node keeps its replica shards unassigned, so yellow is the normal healthy state). The
+                # admin client certificate authenticates the call exactly as the coordinator's own indexer probe does:
+                # no password is read or passed. Then read the JVM the indexer is really running and require
+                # initial == maximum == the rendered heap (the Compose file is not the oracle here).
+                - name: "Step 11b: Wait for the Indexer cluster to reach at least yellow (spec C13)"
+                  tags: [C1, C2, C3, C13]
+                  ansible.builtin.command:
+                    argv:
+                      - docker
+                      - exec
+                      - single-node-wazuh.indexer-1
+                      - curl
+                      - --silent
+                      - --max-time
+                      - "30"
+                      - --cacert
+                      - /usr/share/wazuh-indexer/config/certs/root-ca.pem
+                      - --cert
+                      - /usr/share/wazuh-indexer/config/certs/admin.pem
+                      - --key
+                      - /usr/share/wazuh-indexer/config/certs/admin-key.pem
+                      - https://wazuh.indexer:9200/_cluster/health
+                  register: wazuh_indexer_heap_health
+                  changed_when: false
+                  until: >-
+                    wazuh_indexer_heap_health.rc == 0
+                    and wazuh_indexer_heap_health.stdout is search('"status"\s*:\s*"(yellow|green)"')
+                  retries: 60
+                  delay: 10
+                  when:
+                    - wazuh_indexer_heap_managed | bool
+                    - (wazuh_compose_result | default({})) is changed
+
+                - name: "Step 11c: Read the JVM the Indexer is running (spec C13)"
+                  tags: [C1, C2, C3, C13]
+                  ansible.builtin.command:
+                    argv:
+                      - docker
+                      - exec
+                      - single-node-wazuh.indexer-1
+                      - curl
+                      - --fail
+                      - --silent
+                      - --show-error
+                      - --max-time
+                      - "30"
+                      - --cacert
+                      - /usr/share/wazuh-indexer/config/certs/root-ca.pem
+                      - --cert
+                      - /usr/share/wazuh-indexer/config/certs/admin.pem
+                      - --key
+                      - /usr/share/wazuh-indexer/config/certs/admin-key.pem
+                      - https://wazuh.indexer:9200/_nodes/_local/jvm
+                  register: wazuh_indexer_heap_jvm
+                  changed_when: false
+                  when: wazuh_indexer_heap_managed | bool
+
+                - name: "Step 11d: Gate: the Indexer JVM runs with the rendered heap, initial equal to maximum (spec C13)"
+                  tags: [C1, C2, C3, C13]
+                  ansible.builtin.assert:
+                    that:
+                      - (wazuh_indexer_heap_jvm.stdout | from_json).get('nodes', {}) | length == 1
+                      - (wazuh_indexer_jvm.get('mem', {}).get('heap_init_in_bytes', 0) | int) == (wazuh_indexer_heap_mib | int) * 1048576
+                      - (wazuh_indexer_jvm.get('mem', {}).get('heap_max_in_bytes', 0) | int) == (wazuh_indexer_heap_mib | int) * 1048576
+                      - wazuh_indexer_jvm.get('using_compressed_ordinary_object_pointers', '') | string | lower == 'true'
+                    quiet: true
+                    fail_msg: >-
+                      The Indexer JVM does not run with the rendered heap of {{ wazuh_indexer_heap_mib }} MiB:
+                      heap_init_in_bytes={{ wazuh_indexer_jvm.get('mem', {}).get('heap_init_in_bytes', '?') }},
+                      heap_max_in_bytes={{ wazuh_indexer_jvm.get('mem', {}).get('heap_max_in_bytes', '?') }},
+                      compressed oops={{ wazuh_indexer_jvm.get('using_compressed_ordinary_object_pointers', '?') }}.
+                  vars:
+                    wazuh_indexer_jvm: "{{ (((wazuh_indexer_heap_jvm.stdout | from_json).get('nodes', {}).values() | list | first | default({})).get('jvm', {})) }}"
+                  when: wazuh_indexer_heap_managed | bool
 
                 - name: "Verify selected local reader and replay before ordinary commit"
                   ansible.builtin.command:
@@ -1067,6 +1495,14 @@
                     - not (wazuh_rescue_syntax is skipped)
                     - wazuh_rescue_syntax.rc == 0
 
+                # The manager runs the ossec.conf injected when its container was created, and a bind mount's
+                # content is not part of Compose's config hash. Only a run that wrote that file (Step 7/7a
+                # changed) can leave the restored file different from what the running manager was created
+                # from, and only Step 9a recreates the manager itself (a process: changed or failed, AGENTS.md
+                # 4.5 point 19; a file: changed only). Nothing else in this block changes the manager's
+                # service definition, its mounts or its environment (Step 7b edits the indexer's line only).
+                # A run that touched none of them leaves a healthy manager alone: recreating it would stop
+                # remoted and analysisd for nothing. The wait below has exactly the same condition.
                 - name: "ROLLBACK — recreate manager with its restored source configuration"
                   tags: [always]
                   community.docker.docker_compose_v2:
@@ -1075,7 +1511,13 @@
                     state: present
                     recreate: always
                     services: [wazuh.manager]
-                  when: wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                  when:
+                    - wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                    - >-
+                      (wazuh_legacy_forward_conf_result is defined and wazuh_legacy_forward_conf_result is changed)
+                      or (wazuh_delivery_probe_conf_result is defined and wazuh_delivery_probe_conf_result is changed)
+                      or (wazuh_manager_drift_recreate is defined
+                          and (wazuh_manager_drift_recreate is changed or wazuh_manager_drift_recreate is failed))
 
                 - name: "ROLLBACK — verify the restored rsyslog service remains active"
                   tags: [always]
@@ -1089,7 +1531,52 @@
                     host: 127.0.0.1
                     port: 1514
                     timeout: 300
-                  when: wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                  when:
+                    - wazuh_live_config is defined and not (wazuh_live_config is skipped)
+                    - >-
+                      (wazuh_legacy_forward_conf_result is defined and wazuh_legacy_forward_conf_result is changed)
+                      or (wazuh_delivery_probe_conf_result is defined and wazuh_delivery_probe_conf_result is changed)
+                      or (wazuh_manager_drift_recreate is defined
+                          and (wazuh_manager_drift_recreate is changed or wazuh_manager_drift_recreate is failed))
+
+                # The restore loop above has put the Compose file back. The running indexer and the restored file
+                # disagree only when this run wrote a heap into the file (Step 7b, a file: `changed` only, a
+                # failed replace changed nothing) AND Step 8 then went on to recreate the indexer from it (Step 8
+                # is a process: `changed or failed`, AGENTS.md 4.5 point 19, a failed compose up may have stopped
+                # the old container already). A failure after the rewrite but before Step 8 leaves the running
+                # indexer on the old heap and the restored file says the same: recreating it would only restart
+                # a healthy Indexer. Recreate only the indexer, so the container runs what the file says again;
+                # the data volume is kept. The wait below has exactly the same condition.
+                # A host that does not manage the heap never reaches these two tasks.
+                - name: "ROLLBACK — recreate the indexer with its restored heap (spec C13)"
+                  tags: [always]
+                  community.docker.docker_compose_v2:
+                    project_src: "{{ wazuh_single_node_dir }}"
+                    project_name: "{{ wazuh_compose_project }}"
+                    state: present
+                    recreate: always
+                    services: [wazuh.indexer]
+                  when:
+                    - wazuh_indexer_heap_rewrite is defined
+                    - wazuh_indexer_heap_rewrite is changed
+                    - wazuh_compose_result is defined
+                    - wazuh_compose_result is changed or wazuh_compose_result is failed
+
+                - name: "ROLLBACK — wait for the restored indexer HTTPS API (spec C13)"
+                  tags: [always]
+                  ansible.builtin.uri:
+                    url: "https://127.0.0.1:9200"
+                    validate_certs: false
+                    status_code: 401
+                  register: wazuh_indexer_heap_restored
+                  until: wazuh_indexer_heap_restored.status == 401
+                  retries: 60
+                  delay: 5
+                  when:
+                    - wazuh_indexer_heap_rewrite is defined
+                    - wazuh_indexer_heap_rewrite is changed
+                    - wazuh_compose_result is defined
+                    - wazuh_compose_result is changed or wazuh_compose_result is failed
 
                 - name: "ROLLBACK — surface the original failure"
                   tags: [always]

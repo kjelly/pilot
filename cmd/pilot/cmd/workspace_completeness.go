@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -148,7 +149,7 @@ func checkInventoryYmlFresh(dir string, hf *inventory.HostsFile) completenessChe
 // ansible-playbook invocation still needs the explicit -e value for the
 // latter two roles.
 //
-// HostEquals selects which of the two "is this endpoint the alias?" tests the
+// HostEquals and URLHost select which "is this endpoint the alias?" test the
 // playbook behind the entry runs (they are not the same test, and the gap
 // shows on an endpoint such as thanos-s3-backend.example.net:443, which
 // contains the alias without being it):
@@ -157,11 +158,15 @@ func checkInventoryYmlFresh(dir string, hf *inventory.HostsFile) completenessChe
 //     when its host part (up to the first ":", lower-cased) equals the alias,
 //     the playbooks' own thanos_s3_alias_mode fact (kjelly/pilot#506, one
 //     definition in both playbooks).
-//   - HostEquals=false — restic-backup: the alias is a substring of
-//     restic_repository ("s3:https://s3-backup-server:8333/bucket" is a whole
-//     URL, so there is no host-only form to compare), the playbook's
-//     `restic_s3_alias in restic_repository`, which restic-backup-apply.yml
-//     still uses.
+//   - URLHost=true — restic-backup: restic_repository is a whole URL
+//     ("s3:https://s3-backup-server:8333/bucket"), and the repository is the
+//     self-hosted one when the URL's host part (a bracketed IPv6 literal
+//     included, lower-cased) equals the alias: the `selfhosted` field of
+//     tasks/restic-repositories.yml, the single parser that restic-backup,
+//     restic-maintenance and seaweedfs-s3 all read (kjelly/pilot#473 PR 2,
+//     merge-gate P2-D). It used to be the substring `alias in
+//     restic_repository`, which made `s3:https://s3-backup-server.corp.example/x`
+//     an alias repository and demanded a target host for it.
 //
 // TestGroupVarsEitherOrMirrorsThePlaybookGate runs every entry's table through
 // both this Go code and the real playbook text under Ansible.
@@ -172,24 +177,43 @@ type groupVarsEitherOrRequirement struct {
 	Alias          string
 	AutoDetectRole string
 	HostEquals     bool
+	URLHost        bool
 }
 
 var groupVarsEitherOrRequirements = []groupVarsEitherOrRequirement{
 	{Stem: "prometheus", TargetHostKey: "thanos_s3_target_host", EndpointKey: "thanos_s3_endpoint", Alias: "thanos-s3-backend", AutoDetectRole: "seaweedfs-s3", HostEquals: true},
 	{Stem: "thanos-query", TargetHostKey: "thanos_s3_target_host", EndpointKey: "thanos_s3_endpoint", Alias: "thanos-s3-backend", AutoDetectRole: "seaweedfs-s3", HostEquals: true},
-	{Stem: "restic-backup", TargetHostKey: "restic_s3_target_host", EndpointKey: "restic_repository", Alias: "s3-backup-server", AutoDetectRole: "seaweedfs-s3"},
+	{Stem: "restic-backup", TargetHostKey: "restic_s3_target_host", EndpointKey: "restic_repository", Alias: "s3-backup-server", AutoDetectRole: "seaweedfs-s3", URLHost: true},
 }
 
 // endpointIsAlias is the entry's "is this endpoint the shared alias?" test:
 // the playbooks' thanos_s3_alias_mode for HostEquals entries
 // (`(endpoint | string | split(':') | first | lower) == (alias | string |
-// lower)`), the substring test for the others (see HostEquals).
+// lower)`) for HostEquals entries, the URL host part for URLHost entries (see
+// the comment on HostEquals).
 func (r groupVarsEitherOrRequirement) endpointIsAlias(endpoint string) bool {
+	if r.URLHost {
+		return strings.EqualFold(resticURLHost(endpoint), r.Alias)
+	}
 	if r.HostEquals {
 		host, _, _ := strings.Cut(endpoint, ":")
 		return strings.EqualFold(host, r.Alias)
 	}
 	return strings.Contains(endpoint, r.Alias)
+}
+
+// resticURLHostRe is the URL host-part pattern of tasks/restic-repositories.yml
+// (`url_host`), written the same way; the mirror test runs both.
+var resticURLHostRe = regexp.MustCompile(`^s3:https?://(\[[^\]]+\]|[^/:]+)`)
+
+// resticURLHost returns the lower-cased host part of an s3 repository URL
+// without the brackets of an IPv6 literal, or "" when it is not an s3 URL.
+func resticURLHost(repository string) string {
+	m := resticURLHostRe.FindStringSubmatch(repository)
+	if m == nil {
+		return ""
+	}
+	return strings.ToLower(strings.Trim(m[1], "[]"))
 }
 
 // groupVarsEitherOrSatisfied mirrors the exact assert condition each of
@@ -212,7 +236,9 @@ func groupVarsEitherOrSatisfied(req groupVarsEitherOrRequirement, targetHost str
 // groupVarsAutoDetectApplies mirrors the extra guard restic-backup-apply.yml's
 // own "Auto-detect backup destination host from this inventory's seaweedfs-s3
 // group" task carries beyond "does a fallback role exist": `when: ... and
-// (restic_s3_alias in restic_repository) and ...`. An endpoint that isn't set
+// <this member's repository is the self-hosted one> and ...` (the resolver's
+// `selfhosted`, a URL host-part equality; it was the substring `restic_s3_alias in
+// restic_repository`). An endpoint that isn't set
 // anywhere still resolves to that playbook's own vars: default, which embeds
 // the alias itself (restic_repository: "s3:http://{{ restic_s3_alias }}:...")
 // — so "not set" counts the same as "still is the alias". But an endpoint

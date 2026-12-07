@@ -201,7 +201,7 @@ var deployCatalog = []deployPlaybook{
 		Key: "seaweedfs-s3", Label: "S3 相容物件儲存(SeaweedFS)",
 		Playbook: "playbooks/apply/seaweedfs-s3-apply.yml", DefaultGroup: "seaweedfs-s3", StageVar: "stage",
 		PromptS3Config: true,
-		VaultHint:      "簽章模式 S3 存取用的 identity(沿用 restic_aws_access_key_id / restic_aws_secret_access_key)",
+		VaultHint:      "簽章模式 S3 存取用的 identity(預設沿用 restic_aws_access_key_id / restic_aws_secret_access_key;per-repository 模式改由各 restic member 的 key 衍生,不能與 Prometheus／Thanos 共用這台 S3)",
 	},
 	{
 		Key: "restic-backup", Label: "跨主機通用備份到 S3(restic)",
