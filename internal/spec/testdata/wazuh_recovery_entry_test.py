@@ -5,6 +5,7 @@ models. No rollback, source, boundary, artifact, namespace or outcome guard is
 replaced. This does not certify a VM, image payload, systemd or delivery.
 """
 import copy
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 import yaml
@@ -23,6 +25,25 @@ w=existing.w
 
 class Interrupted(BaseException):
     pass
+
+
+class SimulatedTime:
+    """What the coordinator module sees as its `time`: a clock only the coordinator's own sleep advances.
+
+    Installed on the coordinator module alone (mock.patch.object(w, 'time', clock)), never on the shared time
+    module: subprocess, unittest and the fixture's real du/tar sleep through the real module, so they cannot move
+    this clock. Exact arithmetic (Fraction), so a wait of SETTLE_WAIT seconds measures exactly SETTLE_WAIT
+    whatever the clock read before. Everything but monotonic and sleep is the real time module's.
+    """
+    def __init__(self):
+        self.now,self.hooks,self.waiting=Fraction(0),[],None
+    def monotonic(self):
+        return self.now
+    def sleep(self,seconds):
+        self.now+=Fraction(seconds)
+        for hook in self.hooks:hook(self.now)
+    def __getattr__(self,name):
+        return getattr(time,name)
 
 
 def fixture(root, failure='partial', mode='disabled', retained=True, engine=None):
@@ -1093,18 +1114,12 @@ class RecoveryEntryTests(unittest.TestCase):
                 self.assertEqual(central.active()['reader']['phase'],phase)
 
     def test_recovery_waits_a_bounded_time_for_a_restart_in_flight_and_then_judges_the_settled_state(self):
-        class Clock:
-            def __init__(self):self.now,self.hooks,self.waiting=0.0,[],None
-            def monotonic(self):return self.now
-            def sleep(self,seconds):
-                self.now+=seconds
-                for hook in self.hooks:hook(self.now)
         for job in ('4711',''):
             for outcome in ('finishes','never-finishes'):
                 with self.subTest(job=job,outcome=outcome),tempfile.TemporaryDirectory() as temporary:
                     central,document,compose,spool=self.create(Path(temporary),None,'enabled')
                     before=self.snapshot(spool);admitted=dict(central.r.unit_process)
-                    clock=Clock()
+                    clock=SimulatedTime()
                     def restarting():
                         # systemctl restart rsyslog is in flight: the old invocation is gone, the new one not yet active.
                         central.r.external_stop()
@@ -1120,14 +1135,13 @@ class RecoveryEntryTests(unittest.TestCase):
                         started=clock.waiting=clock.now
                         try:return real(reader)
                         finally:waits.append(clock.now-started);clock.waiting=None
-                    with mock.patch.object(w.time,'sleep',clock.sleep),mock.patch.object(w.time,'monotonic',clock.monotonic),\
-                            mock.patch.object(w.Reader,'settled',settled):
+                    with mock.patch.object(w,'time',clock),mock.patch.object(w.Reader,'settled',settled):
                         with self.assertRaises(w.Refused) as caught:
                             central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
                     self.assertEqual(len(waits),1,'the recovery judged the units once, after waiting')
                     if outcome=='finishes':
                         self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
-                        self.assertTrue(1.9<waits[0]<w.Reader.SETTLE_WAIT,waits)
+                        self.assertTrue(2<=waits[0]<w.Reader.SETTLE_WAIT,waits)
                         self.assert_adopted(central,spool,before,admitted,'producers-stopped')
                     else:
                         self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
@@ -1175,12 +1189,8 @@ class RecoveryEntryTests(unittest.TestCase):
                 def socket_down():
                     central.r.external_restart();central.r.socket.update(ActiveState=state)
                 self.after(central,'compose-stop',socket_down)
-                class Clock:
-                    now=0.0
-                    def monotonic(self):return self.now
-                    def sleep(self,seconds):self.now+=seconds
-                clock=Clock()
-                with mock.patch.object(w.time,'sleep',clock.sleep),mock.patch.object(w.time,'monotonic',clock.monotonic):
+                clock=SimulatedTime()
+                with mock.patch.object(w,'time',clock):
                     with self.assertRaises(w.Refused) as caught:
                         central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
                 self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
@@ -1336,18 +1346,12 @@ class RecoveryEntryTests(unittest.TestCase):
     def test_a_queued_job_on_a_running_reader_unit_is_waited_for_not_judged_while_it_is_pending(self):
         # A restart queued behind another job leaves the unit 'active' (the new invocation already shows) with a
         # pending Job: not yet settled, so recovery waits for the job instead of treating the reader as stopped.
-        class Clock:
-            def __init__(self):self.now,self.hooks,self.waiting=0.0,[],None
-            def monotonic(self):return self.now
-            def sleep(self,seconds):
-                self.now+=seconds
-                for hook in self.hooks:hook(self.now)
         for unit in ('service','socket'):
             for outcome in ('finishes','never-finishes'):
                 with self.subTest(unit=unit,outcome=outcome),tempfile.TemporaryDirectory() as temporary:
                     central,document,compose,spool=self.create(Path(temporary),None,'enabled')
                     before=self.snapshot(spool);admitted=dict(central.r.unit_process)
-                    clock=Clock()
+                    clock=SimulatedTime()
                     def queued():
                         central.r.external_restart()
                         getattr(central.r,unit).update(Job='4711')
@@ -1360,13 +1364,12 @@ class RecoveryEntryTests(unittest.TestCase):
                         started=clock.waiting=clock.now
                         try:return real(reader)
                         finally:waits.append(clock.now-started);clock.waiting=None
-                    with mock.patch.object(w.time,'sleep',clock.sleep),mock.patch.object(w.time,'monotonic',clock.monotonic),\
-                            mock.patch.object(w.Reader,'settled',settled):
+                    with mock.patch.object(w,'time',clock),mock.patch.object(w.Reader,'settled',settled):
                         with self.assertRaises(w.Refused) as caught:
                             central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
                     if outcome=='finishes':
                         self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
-                        self.assertTrue(1.9<waits[0]<w.Reader.SETTLE_WAIT,waits)
+                        self.assertTrue(2<=waits[0]<w.Reader.SETTLE_WAIT,waits)
                         self.assert_adopted(central,spool,before,admitted,'producers-stopped')
                     else:
                         self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
