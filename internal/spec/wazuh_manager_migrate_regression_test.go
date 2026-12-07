@@ -406,7 +406,7 @@ func TestWazuhManagerMigrateRescueNeverRestartsASourceThatWasRetired(t *testing.
 		if strings.Contains(text, "migrated-away.json") {
 			stat = task
 		}
-		if !(strings.Contains(text, "stop-target") || strings.Contains(text, "resume-source") || strings.Contains(text, "cleanup-target")) {
+		if !strings.Contains(text, "stop-target") && !strings.Contains(text, "resume-source") && !strings.Contains(text, "cleanup-target") {
 			continue
 		}
 		if !strings.Contains(text, "migrate_rescue_cutover == 'no'") {
