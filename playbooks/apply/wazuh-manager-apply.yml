@@ -342,6 +342,9 @@
         - name: "Mark selected forwarding intent without granting container authority"
           ansible.builtin.set_fact:
             pilot_wazuh_reader_selected: true
+          # The validated hotfix input scopes this invocation to a version change.
+          # Inventory forwarding defaults must not select a profile migration with it.
+          when: wazuh_upgrade_only_from | default('') | string | length == 0
           tags: [C10, C11]
 
         # The reset above is the unselected baseline and the C10/C11 mark is the only
