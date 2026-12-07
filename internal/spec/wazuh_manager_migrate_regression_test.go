@@ -299,13 +299,74 @@ func TestWazuhManagerMigrateStepOrder(t *testing.T) {
 	if !slices.Equal(collapsed, want) {
 		t.Fatalf("block order\n got %v\nwant %v", collapsed, want)
 	}
-	// Retiring the source is the cutover, and only the cosmetic journal clearing (which can neither fail the run nor
-	// be unreachable) may follow it: anything that could fail after the cutover would run the rescue for a
-	// migration that already happened. No fact of this run records the cutover; the rescue reads the marker.
-	if n := len(block); !strings.Contains(taskText(t, block[n-2]), "finish-source") || !strings.Contains(taskText(t, block[n-1]), "clear-journal") ||
-		block[n-1]["failed_when"] != false || block[n-1]["ignore_unreachable"] != true {
-		t.Errorf("after finish-source the block may only clear the journal, without failing and unreachable-safe; ends with %q, %q",
-			block[n-2]["name"], block[n-1]["name"])
+	// Retiring the source is the cutover. After it the block may only record that the move finished (a fact only the
+	// agent play's gate reads) and clear the journal: anything that could fail after the cutover would run the rescue for a
+	// migration that already happened, and the journal clearing is bookkeeping, so a failure or an unreachable host there
+	// must change nothing. ignore_unreachable alone is not enough (in an any_errors_fatal play an unreachable host still
+	// ends the play and sends every host into the rescue; ansible-core 2.19.2, 2.20.1 and 2.22.1), so the task carries a
+	// literal ignore_errors: true as well (a templated value is read differently by 2.19 and 2.22) and registers its
+	// result for the always section's single judgement; failed_when: false would hide the return code that judgement reads.
+	n := len(block)
+	if n < 3 || !strings.Contains(taskText(t, block[n-3]), "finish-source") {
+		t.Fatalf("the block must end finish-source, the move-finished record, clear-journal; it ends with %q", block[n-3]["name"])
+	}
+	record, clear := block[n-2], block[n-1]
+	if _, ok := record["ansible.builtin.set_fact"]; !ok || !strings.Contains(taskText(t, record), "migrate_move_completed") || record["run_once"] != true {
+		t.Errorf("after finish-source the block must first record migrate_move_completed with a run_once set_fact; got %q", record["name"])
+	}
+	if !slices.Equal(taskTags(record), taskTags(block[n-3])) {
+		t.Errorf("the move-finished record is tagged %v, finish-source %v: a --tags run that does not retire the source must not record the move as finished", taskTags(record), taskTags(block[n-3]))
+	}
+	if !strings.Contains(taskText(t, clear), "clear-journal") || clear["ignore_errors"] != true || clear["ignore_unreachable"] != true ||
+		clear["failed_when"] != nil || clear["register"] != "migrate_journal_cleared" {
+		t.Errorf("clear-journal must carry the literal ignore_errors: true and ignore_unreachable: true, register migrate_journal_cleared and have no failed_when; got %v", clear)
+	}
+	journalRead := false
+	for _, task := range asTasks(migrateBlock(t)["always"]) {
+		journalRead = journalRead || strings.Contains(taskText(t, task), "migrate_journal_cleared")
+	}
+	if !journalRead {
+		t.Error("nothing in the always section reads migrate_journal_cleared: a journal left behind would be reported as cleared")
+	}
+	// migrate_move_completed is set in exactly one place, after finish-source, reset by play B's Reset, and read only by
+	// the agent play's gate: the rescue decides the cutover from the durable marker and never from this fact.
+	plays := migratePlays(t)
+	var setters, readers []string
+	for i, play := range plays {
+		for _, section := range [][]map[string]any{play.PreTasks, play.Tasks} {
+			for _, task := range section {
+				text := taskText(t, task)
+				if !strings.Contains(text, "migrate_move_completed") {
+					continue
+				}
+				if _, ok := task["block"]; ok {
+					// a block task is judged through its children below
+					text = ""
+				}
+				if text != "" {
+					if _, isFact := task["ansible.builtin.set_fact"]; isFact {
+						setters = append(setters, plays[i].Name+" / "+task["name"].(string))
+					} else {
+						readers = append(readers, plays[i].Name+" / "+task["name"].(string))
+					}
+				}
+			}
+		}
+	}
+	for _, task := range block {
+		if strings.Contains(taskText(t, task), "migrate_move_completed") {
+			setters = append(setters, "block / "+task["name"].(string))
+		}
+	}
+	if len(setters) != 2 || len(readers) != 1 || !strings.Contains(readers[0], "Gate: the stack move finished in this run") {
+		t.Errorf("migrate_move_completed: setters %v (want Play B's Reset and the record after finish-source), readers %v (want only the agent play's gate)", setters, readers)
+	}
+	for _, section := range []string{"rescue", "always"} {
+		for _, task := range asTasks(migrateBlock(t)[section]) {
+			if strings.Contains(taskText(t, task), "migrate_move_completed") {
+				t.Errorf("the %s task %q reads migrate_move_completed: the rescue must read the durable marker, never a fact", section, task["name"])
+			}
+		}
 	}
 	// No action that starts a manager on the source exists outside the rescue.
 	text := readHotfixFile(t, migratePlaybookPath)
@@ -384,8 +445,38 @@ func TestWazuhManagerMigrateRescueNeverRestartsASourceThatWasRetired(t *testing.
 		t.Fatal("the always section must release the writer")
 	}
 	text := taskText(t, release)
-	if !strings.Contains(text, "migrate_writer_claimed") || !strings.Contains(text, "migrate_release_ok") || !strings.Contains(text, "migrate_in_rescue") {
+	if !strings.Contains(text, "migrate_writer_claimed") || !strings.Contains(text, "migrate_release_decision") {
 		t.Error("the release must run on exactly the hosts that claimed it, and after a rescue only when the recovery was proven")
+	}
+	// The decision is made once, by the run_once executor from its own facts. Reading migrate_in_rescue or
+	// migrate_release_ok per host (hostvars[item]) lets a host dropped in the middle of the block keep the Reset
+	// value false and be released although the rescue kept the claims (N1).
+	if strings.Contains(text, "migrate_in_rescue") || strings.Contains(text, "migrate_release_ok") || strings.Contains(text, "hostvars[item].migrate_release") {
+		t.Error("the release reads the rescue's facts per host; it must read the single decision migrate_release_decision")
+	}
+	var decision map[string]any
+	for _, task := range always {
+		if strings.Contains(taskText(t, task), "migrate_release_decision:") {
+			decision = task
+		}
+	}
+	if decision == nil || decision["run_once"] != true || !strings.Contains(taskText(t, decision), "migrate_in_rescue") || !strings.Contains(taskText(t, decision), "migrate_release_ok") {
+		t.Fatalf("the always section must decide the release once, in a run_once set_fact that reads the rescue's facts: %v", decision)
+	}
+	for _, task := range always {
+		if task["name"] == decision["name"] {
+			break
+		}
+		if strings.Contains(taskText(t, task), "writer-release") || strings.Contains(taskText(t, task), "key-remove") {
+			t.Errorf("%q runs before the release decision is made", task["name"])
+		}
+	}
+	// Every bookkeeping task of the always section carries the literal ignore_errors: true next to ignore_unreachable.
+	for _, task := range always {
+		text := taskText(t, task)
+		if (strings.Contains(text, "key-remove") || strings.Contains(text, "writer-release")) && (task["ignore_errors"] != true || task["ignore_unreachable"] != true || task["failed_when"] != nil) {
+			t.Errorf("%q must carry the literal ignore_errors: true and ignore_unreachable: true and no failed_when", task["name"])
+		}
 	}
 	if release["ignore_errors"] != true || release["ignore_unreachable"] != true {
 		t.Error("a release that fails must not fail the play: after the cutover it is bookkeeping, and the last play reports it")

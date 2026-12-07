@@ -1007,6 +1007,90 @@ class JournalClearControls(unittest.TestCase):
             self.assertEqual(host.clear_journal(OWNER), {'changed': False})
 
 
+class JournalReadControls(unittest.TestCase):
+    """A journal that exists but cannot be read is a refusal, never 'no journal' (read as none, resume-source reported a
+    verified stack with its restart policies still lost, cleanup-target reported a cleanup that removed nothing, and a
+    later phase wrote a journal without the policies). A missing journal is the one legitimate {}."""
+
+    BAD = {
+        'truncated JSON': lambda path: path.write_text('{"owner": "' + OWNER + '", "role": "source", "policies": {"manager": "always"'),
+        'not JSON at all': lambda path: path.write_text('not json'),
+        'a JSON list': lambda path: path.write_text('[1, 2]\n'),
+        'a JSON string': lambda path: path.write_text('"text"\n'),
+        'a directory (EISDIR)': lambda path: path.mkdir(),
+    }
+
+    def setUp(self):
+        self.addCleanup(unittest.mock.patch.stopall)
+        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
+
+    def test_a_missing_journal_is_the_empty_journal_and_a_readable_one_is_returned(self):
+        with Sandbox():
+            host = mig.Host(FakeRunner())
+            self.assertEqual(host.read_journal(), {})
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target'}))
+            self.assertEqual(host.read_journal(), {'owner': OWNER, 'role': 'target'})
+
+    def test_an_unreadable_journal_is_refused_by_every_action_that_reads_it(self):
+        for label, damage in self.BAD.items():
+            with self.subTest(label), Sandbox():
+                claim()
+                damage(mig.JOURNAL)
+                for action in ('stop_target', 'cleanup_target', 'clear_journal', 'resume_source'):
+                    fake = StackFake(running=False, policies={s: 'no' for s in mig.SERVICES})
+                    host = fake.host()
+                    with self.assertRaises(mig.Refused, msg=action) as raised:
+                        getattr(host, action)(OWNER)
+                    self.assertIn('journal', str(raised.exception), action)
+                    # Nothing was started, removed or deleted on the way to the refusal.
+                    self.assertEqual(fake.calls('docker', 'start') + fake.calls('docker', 'update') + fake.calls('docker', 'rm'), [], action)
+                    self.assertTrue(mig.JOURNAL.exists() or mig.JOURNAL.is_symlink(), action)
+                host = StackFake(running=True).host()
+                with self.assertRaises(mig.Refused):
+                    host.journal(OWNER, 'source', 'stopped')
+
+    def test_a_refused_cleanup_removes_nothing_of_the_target(self):
+        with Sandbox():
+            claim()
+            mig.JOURNAL.write_text('not json')
+            mig.COMPOSE_ROOT.mkdir(parents=True)
+            (mig.COMPOSE_ROOT / 'docker-compose.yml').write_text('x')
+            fake = StackFake(running=True)
+            with self.assertRaises(mig.Refused):
+                fake.host().cleanup_target(OWNER)
+            self.assertTrue(mig.COMPOSE_ROOT.exists())
+            self.assertEqual(fake.calls('docker', 'rm') + fake.calls('docker', 'volume'), [])
+
+    def test_a_refused_later_phase_does_not_overwrite_the_journal_that_holds_the_policies(self):
+        with Sandbox():
+            claim()
+            mig.JOURNAL.write_text('{"owner": "' + OWNER + '", "role": "source", "policies": {"manager": "always"')
+            before = mig.JOURNAL.read_text()
+            with self.assertRaises(mig.Refused):
+                StackFake(running=True).host().journal(OWNER, 'source', 'stopped')
+            self.assertEqual(mig.JOURNAL.read_text(), before)
+
+    def test_the_cutover_survives_a_journal_that_cannot_be_updated_afterwards(self):
+        # finish-source already treats a journal failure after the marker as a note: the new refusal keeps that.
+        with Sandbox():
+            claim()
+            fake = StackFake(running=False, policies={s: 'no' for s in mig.SERVICES})
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'backed-up', 'policies': {}}))
+            host = fake.host()
+            real = host.read_journal
+            calls = {'n': 0}
+
+            def flaky():
+                calls['n'] += 1
+                if calls['n'] > 1:
+                    raise mig.Refused('the journal is not valid JSON')
+                return real()
+            host.read_journal = flaky
+            result = host.finish_source(OWNER, 'tgt-b', '4.14.1')
+            self.assertEqual(result['changed'], True)
+            self.assertTrue(mig.AWAY.exists())
+
+
 class RefusalTextControls(unittest.TestCase):
     def test_a_failed_tool_never_puts_its_output_into_the_refusal(self):
         secret = 'hunter2-should-never-appear'

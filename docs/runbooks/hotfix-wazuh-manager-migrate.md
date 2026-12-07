@@ -80,19 +80,27 @@ rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_
 
 ### 5.1 切換點之前失敗（Play A 拒絕、或 Play B 前段失敗）
 
-A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §5.4）。實測的失敗案例（每一個都在真實 VM 上製造出來並讀回狀態，見 evidence）：
+A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §2 與 §5.4）。下表是開發階段在拋棄式 VM 上製造過並讀回狀態的失敗案例，**是先前 candidate 的
+dev-level 觀察，不是目前 candidate 的驗收**：其中的 rescue 是舊順序（先重啟 A、再清 B）的實作，現行順序與逐步證明由 §2、§5.4 說明，並由本機的真實 `ansible-playbook` 測試鎖住；
+目前 candidate 在 VM 上實際涵蓋了哪些失敗路徑，只以 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準：
 
 | 製造的狀態 | 結果 |
 |------|------|
 | B 已有 `single-node` 的 volume | Play A 拒絕：`the target already has Wazuh central volumes`；A 的 3 個容器沒被動 |
 | A 有 writer marker | Play A 拒絕：`active Wazuh writer prevents a stable external read`；`Stop the source stack` 任務從沒執行 |
 | B 取得的 image ID 與 A 不同（在 B 的 PATH 前面放一個改寫 `docker image inspect` 的 wrapper） | 步驟 ③ 拒絕：`the image the target obtains is not the image the source runs`；A 沒被停，B、金鑰、journal 都清乾淨 |
-| 傳輸中改一個位元組（A 的 PATH 前面放一個翻轉第 100,000,000 個 byte 的 `ssh` wrapper） | `a staged file does not match its checksum (vol-single-node_wazuh_queue.tar)`；rescue 重啟 A、清 B，A 上沒有留下冷備份與 journal，沒有殘留金鑰 |
+| 傳輸中改一個位元組（A 的 PATH 前面放一個翻轉第 100,000,000 個 byte 的 `ssh` wrapper） | `a staged file does not match its checksum (vol-single-node_wazuh_queue.tar)`；（舊順序的 rescue）重啟 A、清 B，A 上沒有留下冷備份與 journal，沒有殘留金鑰 |
 
 ### 5.2 切換點之後失敗（agent 切換）
 
-A 維持停止、B 是資料持有者。實測：把 agent 的 `wazuh-agent` unit 設為 masked，alias 已改但重啟失敗：run 結束碼 2，訊息 `The data is on wmg-b and wmg-a stays stopped.  The manager alias of wmg-agent could not be moved to wmg-b`，A 的容器沒有被啟動。這個案例修正前會讓 run 回報成功（agent 自己重連到 B，見 §7 第 4 點），修正後的行為已在全新 VM 上驗證。
+A 維持停止、B 是資料持有者。開發階段在全新 VM 上觀察過（dev-level，先前的 candidate，不是目前 candidate 的驗收）：把 agent 的 `wazuh-agent` unit 設為 masked，alias 已改但重啟失敗：run 結束碼 2，
+訊息 `The data is on wmg-b and wmg-a stays stopped.  The manager alias of wmg-agent could not be moved to wmg-b`，A 的容器沒有被啟動。這個案例修正前會讓 run 回報成功（agent 自己重連到 B，見 §7 第 4 點）。
 修好那台 agent 後，因為 inventory 之後會指向 B，用一般的 `pilot deploy`（`wazuh-fim`）就會把別名收斂到 B。
+
+切換點之後的善後（清 journal、移除暫時金鑰、釋放 writer claim）是 bookkeeping，**不會改變一次已完成搬移的結果**：這三件事任何一件失敗或那台主機連不上，都不會讓 run 進入 rescue、
+也不會阻止 agent 切換；agent 的那一段（Play C）只在「Play B 證明搬移已完成（切換點之後）」時才會動 agent，Play B 提前結束或被截斷時它拒絕並指名原因（連不上的主機不會讓下一段在沒有搬移的情況下改 agent 的別名）。
+善後沒做完的項目由 `PILOT_MIGRATE_CLEANUP` 一行如實回報（見 §5.4），最後的失敗訊息指名那台主機與要手動做的事：那台主機的 claim 還在，會拒絕其他 Wazuh writer，直到釋放為止。
+**不要**因為這個失敗重跑整個指令：搬移已完成，重跑會被 Play A 拒絕（來源已有 `migrated-away.json`）。
 
 ### 5.3 controller 被殺或逾時
 
@@ -109,18 +117,24 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 
 失敗的 run 在 rescue 印一行 `PILOT_MIGRATE_RESCUE`，指令把它翻成一段話。欄位：`cutover`（`yes` 切換已發生、`no` 沒有、`unknown` 讀不到 A 的標記）、`target_stopped`
 （B 的容器已移除且證明沒有剩）、`source_resumed`（A 已啟動並證明回復）、`target_cleaned`（B 上這次建立的東西已清除），三個步驟欄位是 `yes`／`no`／`na`（不適用），
-`claims_kept` 是 `yes` 表示有一步沒被證明、兩台的 writer claim 與 journal 因此保留。
+`claims_kept` 是 `yes` 表示有一步沒被證明、兩台的 writer claim 與 journal 因此保留（這是 rescue 的**決定**，不是釋放的結果）。
+
+另一行 `PILOT_MIGRATE_CLEANUP` 是善後的**結果**（`always` 區段的最後一步，成功與失敗的 run 都會印）：`source_key`／`target_key`（暫時金鑰）、`source_claim`／`target_claim`（writer claim）、
+`source_journal`／`target_journal`（journal），值是 `removed`／`released`／`cleared`（只憑回傳碼 0 才算做完）、`kept`（claim 依 rescue 的決定保留）、`na`（不適用）或 `left`
+（失敗、連不上或沒有結果：還留在那台主機上，要手動處理）。指令只用這一行說 claim 有沒有釋放，不由 `claims_kept` 推論。
 
 | 指令的說法 | 意思與下一步 |
 |------|------|
-| 切換沒有發生，已回復 | A 回來了並已證明，B 清乾淨，claim 已釋放；可以重新偵測再跑一次 |
+| 切換沒有發生，已回復 | A 回來了並已證明，B 清乾淨，rescue 判定 claim 可以釋放；claim 是否真的釋放看 `PILOT_MIGRATE_CLEANUP`（有 `left` 就要先手動處理那台）；可以重新偵測再跑一次 |
 | 回復沒有全部證實 | 哪一步 `no` 就從那一步查起：B 的容器還在（`docker ps -a` 看 compose project `single-node`）時**不要**啟動 A；A 沒回來才去查 A；claim 與 journal 還在，確認兩台的狀態後依 §5.3 手動收尾 |
-| 切換已經發生 | 不要啟動 A；agent 切換依 §5.2 |
+| 切換已經發生 | 不要啟動 A；agent 切換依 §5.2；善後（金鑰、claim、journal）有 `left` 時依 §5.3 第 2、3 點只處理那一項，不要重跑 |
+| 搬移已完成，失敗的是搬移之後的步驟（沒有 rescue 回報，但有 `PILOT_MIGRATE_RESULT` 或 `PILOT_MIGRATE_CLEANUP`） | B 是資料持有者、A 維持停止，沒有自動回復；指令說明 agent 切換的結果與善後哪些項目還留著；不要重跑 |
 | 讀不到標記，不知道切換有沒有發生 | rescue 什麼都沒動：兩台各自檢查 A 的 `migrated-away.json`、兩邊的容器，A 與 B 不可同時執行 manager |
 | 沒有看到 rescue 的回報、或回報讀不到（含被 ansible-core 2.22 遮蔽） | 指令不知道狀態，等同「不知道」；不要重跑，依 §5.3 檢查 |
 
 這些行為（rescue 的順序、每一步的判斷、claim 的保留與釋放、切換之後釋放失敗的回報）由 `internal/spec/wazuh_manager_migrate_rescue_test.go` 以真實 `ansible-playbook`
-（兩台 local 主機、假的 helper 與 coordinator）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。**這些路徑尚未在 target 上實跑**
+（兩台 local 主機、假的 helper 與 coordinator）鎖住；切換點之後的善後與跨 play 的行為（連不上的主機、善後某一步失敗、搬移沒完成時不改 agent、釋放決定不讀沒被 rescue 到的主機、agent 主機連不上、
+容量 gate）由 `internal/spec/wazuh_manager_migrate_bookkeeping_test.go` 以同樣的方式（連不上的主機用 ssh 連到關閉的連接埠）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。**這些路徑尚未在 target 上實跑**
 （停不掉 B、回復途中 journal 或 policy 失敗等），evidence 沒有涵蓋它們。
 
 ## 6. 驗收結果

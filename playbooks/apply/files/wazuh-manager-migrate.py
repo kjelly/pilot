@@ -971,10 +971,23 @@ class Host:
         return {'changed': True}
 
     def read_journal(self):
+        """The journal as a dict; {} only when there is none. A journal that exists but cannot be read is a refusal:
+        read as 'no journal' it would let resume-source report a verified stack while the restart policies it
+        recorded stay lost, let cleanup-target report a cleanup that removed nothing, and let a later phase write a
+        journal without the policies."""
         try:
-            return json.loads(JOURNAL.read_text())
-        except (OSError, ValueError):
+            text = JOURNAL.read_text()
+        except FileNotFoundError:
             return {}
+        except OSError as error:
+            raise Refused('the journal cannot be read: ' + error.__class__.__name__)
+        try:
+            mark = json.loads(text)
+        except ValueError:
+            raise Refused('the journal is not valid JSON')
+        if not isinstance(mark, dict):
+            raise Refused('the journal is not a JSON object')
+        return mark
 
     def clear_journal(self, owner):
         """Remove this run's own journal once the migration is over (a journal of another run is left alone)."""

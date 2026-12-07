@@ -71,6 +71,9 @@ const (
 	MigrateAgentSkipped     = "skipped"
 	MigrateAgentFailed      = "failed"
 	MigrateAgentWouldSwitch = "would-switch"
+	// MigrateAgentUnknown: the playbook could not tell what became of the agent (it never proved a switch). It is
+	// never a success.
+	MigrateAgentUnknown = "unknown"
 )
 
 // hostNamePattern is what an inventory host name must look like for the command to put it in a -e value:
@@ -118,16 +121,18 @@ func MigrateExtraVars(source, target, mode, version string) ([]string, error) {
 // value tokens never contain a quote, and the class stops at one. The *Line patterns find a marker of a kind
 // whether or not it is well formed, so one that lacks a field is refused by name instead of read as "absent".
 var (
-	migrateSourceMarker = regexp.MustCompile(`PILOT_MIGRATE_SOURCE host=([^\s"]+) version=([^\s"]+) agents=([0-9]+) active=([0-9]+) bytes=([0-9]+) volumes=([0-9]+) reader=(true|false)(?:["\s]|$)`)
-	migrateSourceLine   = regexp.MustCompile(`PILOT_MIGRATE_SOURCE\b`)
-	migrateTargetMarker = regexp.MustCompile(`PILOT_MIGRATE_TARGET host=([^\s"]+) fresh=(true|false) free_bytes=([0-9]+)(?:["\s]|$)`)
-	migrateTargetLine   = regexp.MustCompile(`PILOT_MIGRATE_TARGET\b`)
-	migrateAgentMarker  = regexp.MustCompile(`PILOT_MIGRATE_AGENT host=([^\s"]+) outcome=([a-z][a-z-]*)(?:["\s]|$)`)
-	migrateAgentLine    = regexp.MustCompile(`PILOT_MIGRATE_AGENT\b`)
-	migrateResultMarker = regexp.MustCompile(`PILOT_MIGRATE_RESULT outcome=([a-z][a-z-]*) source=([^\s"]+) target=([^\s"]+) version=([^\s"]+) agents_switched=([0-9]+) agents_pending=([0-9]+)(?:["\s]|$)`)
-	migrateResultLine   = regexp.MustCompile(`PILOT_MIGRATE_RESULT\b`)
-	migrateRescueMarker = regexp.MustCompile(`PILOT_MIGRATE_RESCUE cutover=(yes|no|unknown) target_stopped=(yes|no|na) source_resumed=(yes|no|na) target_cleaned=(yes|no|na) claims_kept=(yes|no)(?:["\s]|$)`)
-	migrateRescueLine   = regexp.MustCompile(`PILOT_MIGRATE_RESCUE\b`)
+	migrateSourceMarker  = regexp.MustCompile(`PILOT_MIGRATE_SOURCE host=([^\s"]+) version=([^\s"]+) agents=([0-9]+) active=([0-9]+) bytes=([0-9]+) volumes=([0-9]+) reader=(true|false)(?:["\s]|$)`)
+	migrateSourceLine    = regexp.MustCompile(`PILOT_MIGRATE_SOURCE\b`)
+	migrateTargetMarker  = regexp.MustCompile(`PILOT_MIGRATE_TARGET host=([^\s"]+) fresh=(true|false) free_bytes=([0-9]+)(?:["\s]|$)`)
+	migrateTargetLine    = regexp.MustCompile(`PILOT_MIGRATE_TARGET\b`)
+	migrateAgentMarker   = regexp.MustCompile(`PILOT_MIGRATE_AGENT host=([^\s"]+) outcome=([a-z][a-z-]*)(?:["\s]|$)`)
+	migrateAgentLine     = regexp.MustCompile(`PILOT_MIGRATE_AGENT\b`)
+	migrateResultMarker  = regexp.MustCompile(`PILOT_MIGRATE_RESULT outcome=([a-z][a-z-]*) source=([^\s"]+) target=([^\s"]+) version=([^\s"]+) agents_switched=([0-9]+) agents_pending=([0-9]+)(?:["\s]|$)`)
+	migrateResultLine    = regexp.MustCompile(`PILOT_MIGRATE_RESULT\b`)
+	migrateRescueMarker  = regexp.MustCompile(`PILOT_MIGRATE_RESCUE cutover=(yes|no|unknown) target_stopped=(yes|no|na) source_resumed=(yes|no|na) target_cleaned=(yes|no|na) claims_kept=(yes|no)(?:["\s]|$)`)
+	migrateRescueLine    = regexp.MustCompile(`PILOT_MIGRATE_RESCUE\b`)
+	migrateCleanupMarker = regexp.MustCompile(`PILOT_MIGRATE_CLEANUP source_key=(removed|left|na) target_key=(removed|left|na) source_claim=(released|kept|left|na) target_claim=(released|kept|left|na) source_journal=(cleared|left|na) target_journal=(cleared|left|na)(?:["\s]|$)`)
+	migrateCleanupLine   = regexp.MustCompile(`PILOT_MIGRATE_CLEANUP\b`)
 )
 
 // migrateMarkerFields are, for each marker the playbook prints, the key= names of its value tokens that together
@@ -137,7 +142,8 @@ var migrateMarkerFields = [][]string{
 	{" fresh=", " free_bytes="},                       // PILOT_MIGRATE_TARGET
 	{" host=", " outcome="},                           // PILOT_MIGRATE_AGENT
 	{" agents_switched=", " agents_pending="},         // PILOT_MIGRATE_RESULT
-	{" cutover=", " target_stopped=", " source_resumed=", " target_cleaned=", " claims_kept="}, // PILOT_MIGRATE_RESCUE
+	{" cutover=", " target_stopped=", " source_resumed=", " target_cleaned=", " claims_kept="},                   // PILOT_MIGRATE_RESCUE
+	{" source_key=", " target_key=", " source_claim=", " target_claim=", " source_journal=", " target_journal="}, // PILOT_MIGRATE_CLEANUP
 }
 
 // migrateMarkersMasked refuses a run whose PILOT_MIGRATE_* marker lines Ansible masked (issue #455). The markers
@@ -286,7 +292,7 @@ func parseMigrateAgents(text string) ([]MigrateAgent, error) {
 	var out []MigrateAgent
 	for _, m := range migrateAgentMarker.FindAllStringSubmatch(text, -1) {
 		switch m[2] {
-		case MigrateAgentSwitched, MigrateAgentSkipped, MigrateAgentFailed, MigrateAgentWouldSwitch:
+		case MigrateAgentSwitched, MigrateAgentSkipped, MigrateAgentFailed, MigrateAgentWouldSwitch, MigrateAgentUnknown:
 		default:
 			return nil, fmt.Errorf("agent %s 的 outcome %q 不是 playbook 定義的值", m[1], m[2])
 		}
@@ -302,44 +308,65 @@ func parseMigrateAgents(text string) ([]MigrateAgent, error) {
 	return out, nil
 }
 
+// ParseMigrateAgents reads the agent lines of a run that may not have printed its closing report (a failed one):
+// the hosts the output shows and the outcome of each. A masked or conflicting line is an error, never "no agent".
+func ParseMigrateAgents(output string) ([]MigrateAgent, error) {
+	return parseMigrateAgents(clean(output))
+}
+
 // ParseMigrateResult reads the closing report of a run. Exactly one report is accepted (identical repeats are
 // the same report); none, a malformed one, an outcome the playbook does not define or two different reports are
 // errors. A run that exited 0 without it did not reach the end of the playbook.
 func ParseMigrateResult(stdout string) (MigrateResult, []MigrateAgent, error) {
-	text := clean(stdout)
-	if err := migrateMarkersMasked(text); err != nil {
+	result, agents, found, err := ReadMigrateResult(stdout)
+	if err != nil {
 		return MigrateResult{}, nil, err
 	}
+	if !found {
+		return MigrateResult{}, nil, fmt.Errorf("playbook 的輸出沒有結果回報（PILOT_MIGRATE_RESULT）：沒有走到 playbook 的最後，不當作成功")
+	}
+	return result, agents, nil
+}
+
+// ReadMigrateResult is ParseMigrateResult for a caller that must tell "the run printed no report" (found false, no
+// error) from a report it cannot read (an error): a failed run that reached the closing report moved the stack, and
+// the command says so; one that did not has said nothing. Masked, malformed and conflicting reports are errors,
+// never "absent".
+func ReadMigrateResult(stdout string) (result MigrateResult, agents []MigrateAgent, found bool, err error) {
+	text := clean(stdout)
+	if err := migrateMarkersMasked(text); err != nil {
+		return MigrateResult{}, nil, false, err
+	}
 	if len(migrateResultLine.FindAllString(text, -1)) != len(migrateResultMarker.FindAllString(text, -1)) {
-		return MigrateResult{}, nil, fmt.Errorf("PILOT_MIGRATE_RESULT 行格式不完整（需要 outcome、source、target、version、agents_switched、agents_pending）")
+		return MigrateResult{}, nil, false, fmt.Errorf("PILOT_MIGRATE_RESULT 行格式不完整（需要 outcome、source、target、version、agents_switched、agents_pending）")
 	}
 	var results []MigrateResult
 	for _, m := range migrateResultMarker.FindAllStringSubmatch(text, -1) {
 		switch m[1] {
 		case MigrateOutcomeMigrated, MigrateOutcomeWouldMigrate:
 		default:
-			return MigrateResult{}, nil, fmt.Errorf("playbook 回報了未定義的 outcome %q", m[1])
+			return MigrateResult{}, nil, false, fmt.Errorf("playbook 回報了未定義的 outcome %q", m[1])
 		}
 		if !managerReleasePattern.MatchString(m[4]) {
-			return MigrateResult{}, nil, fmt.Errorf("playbook 回報的版本 %q 不是 4.14.x 的正式版本", m[4])
+			return MigrateResult{}, nil, false, fmt.Errorf("playbook 回報的版本 %q 不是 4.14.x 的正式版本", m[4])
 		}
 		switched, _ := strconv.Atoi(m[5])
 		pending, _ := strconv.Atoi(m[6])
 		results = append(results, MigrateResult{Outcome: m[1], Source: m[2], Target: m[3], Version: m[4], AgentsSwitched: switched, AgentsPending: pending})
 	}
 	if len(results) == 0 {
-		return MigrateResult{}, nil, fmt.Errorf("playbook 的輸出沒有結果回報（PILOT_MIGRATE_RESULT）：沒有走到 playbook 的最後，不當作成功")
+		return MigrateResult{}, nil, false, nil
 	}
 	for _, r := range results[1:] {
 		if r != results[0] {
-			return MigrateResult{}, nil, fmt.Errorf("playbook 輸出了兩份不同的結果回報（%+v 與 %+v），無法判定", results[0], r)
+			return MigrateResult{}, nil, false, fmt.Errorf("playbook 輸出了兩份不同的結果回報（%+v 與 %+v），無法判定", results[0], r)
 		}
 	}
-	agents, err := parseMigrateAgents(text)
+	agents, err = parseMigrateAgents(text)
 	if err != nil {
-		return MigrateResult{}, nil, err
+		return MigrateResult{}, nil, false, err
 	}
-	return results[0], agents, nil
+	return results[0], agents, true, nil
 }
 
 // MigrateRescue is what the playbook's rescue reports it did after a failed move, one line, each field from a real
@@ -397,7 +424,7 @@ func (r MigrateRescue) Describe(source, target string) string {
 	case r.Cutover == "unknown":
 		return fmt.Sprintf("讀不到 %s 的 migrated-away 標記，不知道切換有沒有發生；rescue 沒有啟動或移除任何東西，writer claim 與 journal 保留。先依 runbook 檢查 %s 與 %s；%s 與 %s 不可同時執行 manager。", source, source, target, source, target)
 	case r.Recovered():
-		return fmt.Sprintf("切換沒有發生，已回復：%s 的容器已移除並證實不存在、%s 已重新啟動並證實可回應、%s 上本次建立的東西已清除，writer claim 已釋放。", target, source, target)
+		return fmt.Sprintf("切換沒有發生，已回復：%s 的容器已移除並證實不存在、%s 已重新啟動並證實可回應、%s 上本次建立的東西已清除。writer claim、暫時金鑰與 journal 有沒有收乾淨，只看 PILOT_MIGRATE_CLEANUP 的回報（claims_kept 只是 rescue 的決定，不是釋放的結果）。", target, source, target)
 	}
 	step := func(name, value string) string {
 		switch value {
@@ -413,6 +440,102 @@ func (r MigrateRescue) Describe(source, target string) string {
 		text += "沒有證實的步驟之後的動作都沒有做，writer claim 與 journal 保留；先依 runbook 檢查兩台主機，不要重跑。"
 	}
 	return text
+}
+
+// MigrateCleanup is what the playbook's closing bookkeeping reports: for each of the two hosts (by role, never by
+// name), whether the temporary transfer key was removed, the Wazuh writer claim released and this run's journal
+// cleared. Every field is a result judged from a return code, in one place in the playbook: "removed", "released"
+// and "cleared" only from rc 0; "kept" is a claim the recovery deliberately did not release; "na" is nothing to do;
+// "left" is anything else (an unreachable host, a failure, no result). It is the result; the rescue's claims_kept is
+// only a decision.
+type MigrateCleanup struct {
+	SourceKey, TargetKey         string
+	SourceClaim, TargetClaim     string
+	SourceJournal, TargetJournal string
+}
+
+// ParseMigrateCleanup reads the bookkeeping report out of an apply run. found is false when the run printed none:
+// the always section never ran or died before it reported; nothing is inferred from that and the caller says
+// "unknown". A masked line (ansible-core 2.22 and later), a value the playbook does not define and two different
+// reports are errors, never a state.
+func ParseMigrateCleanup(output string) (cleanup MigrateCleanup, found bool, err error) {
+	text := clean(output)
+	if err := migrateMarkersMasked(text); err != nil {
+		return MigrateCleanup{}, false, err
+	}
+	lines := migrateCleanupLine.FindAllString(text, -1)
+	matches := migrateCleanupMarker.FindAllStringSubmatch(text, -1)
+	if len(lines) != len(matches) {
+		return MigrateCleanup{}, false, fmt.Errorf("PILOT_MIGRATE_CLEANUP 行格式不完整（需要 source_key、target_key、source_claim、target_claim、source_journal、target_journal，且值只能是 playbook 定義的）")
+	}
+	var reports []MigrateCleanup
+	for _, m := range matches {
+		reports = append(reports, MigrateCleanup{SourceKey: m[1], TargetKey: m[2], SourceClaim: m[3], TargetClaim: m[4], SourceJournal: m[5], TargetJournal: m[6]})
+	}
+	if len(reports) == 0 {
+		return MigrateCleanup{}, false, nil
+	}
+	for _, r := range reports[1:] {
+		if r != reports[0] {
+			return MigrateCleanup{}, false, fmt.Errorf("playbook 輸出了兩份不同的 CLEANUP 回報，無法判定")
+		}
+	}
+	return reports[0], true, nil
+}
+
+// Left names, by host, what the bookkeeping left behind: the temporary key still authorized, the writer claim still
+// held, the journal still there. Empty when nothing was left.
+func (c MigrateCleanup) Left(source, target string) []string {
+	var out []string
+	add := func(host, what, value string) {
+		if value == "left" {
+			out = append(out, host+" 的 "+what)
+		}
+	}
+	add(source, "暫時金鑰沒有移除", c.SourceKey)
+	add(target, "暫時金鑰沒有移除", c.TargetKey)
+	add(source, "writer claim 沒有釋放", c.SourceClaim)
+	add(target, "writer claim 沒有釋放", c.TargetClaim)
+	add(source, "journal 沒有清除", c.SourceJournal)
+	add(target, "journal 沒有清除", c.TargetJournal)
+	return out
+}
+
+// Kept names the hosts whose writer claim the recovery deliberately kept.
+func (c MigrateCleanup) Kept(source, target string) []string {
+	var out []string
+	if c.SourceClaim == "kept" {
+		out = append(out, source)
+	}
+	if c.TargetClaim == "kept" {
+		out = append(out, target)
+	}
+	return out
+}
+
+// Describe says what the bookkeeping report proves and what it does not; it never says "released" for a claim the
+// report does not show released.
+func (c MigrateCleanup) Describe(source, target string) string {
+	if left := c.Left(source, target); len(left) > 0 {
+		return "收尾沒有做完：" + strings.Join(left, "、") + "；依 runbook §5.3 對應的步驟處理。"
+	}
+	if kept := c.Kept(source, target); len(kept) > 0 {
+		return "writer claim 依 rescue 的決定保留在 " + strings.Join(kept, "、") + "；暫時金鑰與 journal 沒有殘留（PILOT_MIGRATE_CLEANUP）。"
+	}
+	return "暫時金鑰、writer claim 與 journal 都已收乾淨（PILOT_MIGRATE_CLEANUP）。"
+}
+
+// DescribeMigrateCleanup is the operator's sentence about the bookkeeping for a run that failed: from the report
+// when there is one, and "unknown" (with what to check) when there is none or it cannot be read.
+func DescribeMigrateCleanup(output, source, target string) string {
+	cleanup, found, err := ParseMigrateCleanup(output)
+	switch {
+	case err != nil:
+		return "writer claim、暫時金鑰、journal 是否已清除：讀不到 PILOT_MIGRATE_CLEANUP 回報（" + err.Error() + "），不知道；依 runbook §5.3 檢查 " + source + " 與 " + target + "。"
+	case !found:
+		return "writer claim、暫時金鑰、journal 是否已清除：不知道（沒有 PILOT_MIGRATE_CLEANUP 回報）；依 runbook §5.3 檢查 " + source + " 與 " + target + "。"
+	}
+	return cleanup.Describe(source, target)
 }
 
 // Recap is one host's line of ansible-playbook's PLAY RECAP.
@@ -578,6 +701,8 @@ func JudgeMigrateResult(result MigrateResult, agents []MigrateAgent, source, tar
 			failed = append(failed, a.Host)
 		case MigrateAgentWouldSwitch:
 			return fmt.Errorf("套用回報 agent %s 是 %s（那是唯讀執行才會有的結果），不當作成功", a.Host, a.Outcome)
+		case MigrateAgentUnknown:
+			return fmt.Errorf("套用回報 agent %s 的結果是 %s（playbook 沒能證實它被切換），不當作成功", a.Host, a.Outcome)
 		}
 	}
 	if switched != result.AgentsSwitched {

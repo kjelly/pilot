@@ -279,8 +279,8 @@ func runHotfixWazuhManagerMigrate(cmd *cobra.Command, _ []string) error {
 			if err != nil {
 				if res != nil && res.ExitCode != 0 {
 					// What the rescue reported is evidence of the state both hosts were left in; keep it with the run.
-					_, rescue, found := hotfixMigrateRescueGuidance(res.Stdout+"\n"+res.Stderr, from, to)
-					if noteErr := note(ctx, "hotfix-apply-rescue", "apply-rescue", hotfixMigrateRescuePayload(rescue, found)); noteErr != nil {
+					guide := hotfixMigrateRescueGuidance(res.Stdout+"\n"+res.Stderr, from, to)
+					if noteErr := note(ctx, "hotfix-apply-rescue", "apply-rescue", hotfixMigrateRescuePayload(guide)); noteErr != nil {
 						return fmt.Errorf("%w；也寫不下 rescue 回報的執行紀錄：%v", err, noteErr)
 					}
 				}
@@ -396,16 +396,29 @@ func hotfixMigrateResultPayload(r hotfix.MigrateResult, agents []hotfix.MigrateA
 	}
 }
 
-// hotfixMigrateRescuePayload is the rescue's report as run evidence: states only, no host names or values. A run
-// whose rescue reported nothing readable is recorded as such (reported=false), never as a state.
-func hotfixMigrateRescuePayload(r hotfix.MigrateRescue, found bool) map[string]any {
-	if !found {
-		return map[string]any{"reported": false}
+// hotfixMigrateRescuePayload is the rescue's and the bookkeeping's reports as run evidence: states only, no host
+// names or values. A run whose rescue reported nothing readable is recorded as such (reported=false), never as a
+// state; the same for the bookkeeping report (cleanup_reported=false). claims_kept is the rescue's decision; the
+// cleanup_* states are the results.
+func hotfixMigrateRescuePayload(g hotfixMigrateGuide) map[string]any {
+	payload := map[string]any{"reported": false, "cleanup_reported": false}
+	if g.RescueFound {
+		r := g.Rescue
+		payload["reported"] = true
+		payload["cutover"], payload["target_stopped"], payload["source_resumed"] = r.Cutover, r.TargetStopped, r.SourceResumed
+		payload["target_cleaned"], payload["claims_kept"] = r.TargetCleaned, r.ClaimsKept
 	}
-	return map[string]any{
-		"reported": true, "cutover": r.Cutover, "target_stopped": r.TargetStopped, "source_resumed": r.SourceResumed,
-		"target_cleaned": r.TargetCleaned, "claims_kept": r.ClaimsKept,
+	if g.CleanupFound {
+		c := g.Cleanup
+		payload["cleanup_reported"] = true
+		payload["cleanup_source_key"], payload["cleanup_target_key"] = c.SourceKey, c.TargetKey
+		payload["cleanup_source_claim"], payload["cleanup_target_claim"] = c.SourceClaim, c.TargetClaim
+		payload["cleanup_source_journal"], payload["cleanup_target_journal"] = c.SourceJournal, c.TargetJournal
 	}
+	if g.MoveFinished {
+		payload["move_finished"] = true
+	}
+	return payload
 }
 
 // hotfixMigrateArgs is the argv of one ansible-playbook run of the migration playbook. It is never limited:
@@ -451,23 +464,96 @@ func hotfixMigrateRunPlaybook(ctx context.Context, runner *ansible.Runner, sourc
 // reached it failed in the input gate or the read-only observation, which change nothing.
 const hotfixMigrateMovePlay = "PLAY [Wazuh manager migration — move the stack from the source to the target]"
 
+// hotfixMigrateGuide is what a failed apply's output proves about the two hosts: the rescue's report, the closing
+// bookkeeping report, and whether the closing result report was printed (the stack move finished).
+type hotfixMigrateGuide struct {
+	Text         string
+	Rescue       hotfix.MigrateRescue
+	RescueFound  bool
+	Cleanup      hotfix.MigrateCleanup
+	CleanupFound bool
+	// MoveFinished is true when the run printed PILOT_MIGRATE_RESULT outcome=migrated: B holds the data and A stays
+	// stopped, whatever failed afterwards.
+	MoveFinished bool
+}
+
 // hotfixMigrateRescueGuidance is what a failed apply tells the operator, built only from what the run reported:
-// the rescue's own one-line report (return codes and the helpers' answers), or, when there is none, what the
-// output does and does not show. It never states a recovery the run did not prove, and says "unknown" when the
-// report is absent, masked or of a shape the playbook does not print.
-func hotfixMigrateRescueGuidance(output, source, target string) (text string, rescue hotfix.MigrateRescue, found bool) {
+// the rescue's own one-line report (return codes and the helpers' answers), the bookkeeping report, and the closing
+// result with the agent lines when the stack move finished and a later step failed. When there is none of them it
+// says what the output does and does not show. It never states a recovery the run did not prove, never says a claim
+// was released that the bookkeeping report does not show, and says "unknown" when a report is absent, masked or of a
+// shape the playbook does not print.
+func hotfixMigrateRescueGuidance(output, source, target string) hotfixMigrateGuide {
 	rescue, found, err := hotfix.ParseMigrateRescue(output)
-	switch {
-	case err != nil:
-		return "rescue 的回報讀不到（" + err.Error() + "），不知道 " + source + " 與 " + target + " 現在的狀態；不要重跑，先依 runbook 檢查兩台主機，兩者不可同時執行 manager。", hotfix.MigrateRescue{}, false
-	case found:
-		return rescue.Describe(source, target), rescue, true
-	case !ansible.Masked(output) && !strings.Contains(output, hotfixMigrateMovePlay):
-		return "失敗發生在第一個會變更主機的 play 之前（輸入檢查、偵測、前置 gate），沒有變更任何東西。", rescue, false
+	if err != nil {
+		return hotfixMigrateGuide{Text: "rescue 的回報讀不到（" + err.Error() + "），不知道 " + source + " 與 " + target + " 現在的狀態；不要重跑，先依 runbook 檢查兩台主機，兩者不可同時執行 manager。"}
 	}
-	return "沒有看到 rescue 的回報（rescue 沒有執行，或在回報之前就中斷），不知道 " + source + " 與 " + target + " 現在的狀態；" +
+	cleanup, cleanupFound, _ := hotfix.ParseMigrateCleanup(output)
+	guide := hotfixMigrateGuide{Rescue: rescue, RescueFound: found, Cleanup: cleanup, CleanupFound: cleanupFound}
+	bookkeeping := hotfix.DescribeMigrateCleanup(output, source, target)
+	switch {
+	case found:
+		guide.Text = rescue.Describe(source, target) + bookkeeping
+		return guide
+	case !ansible.Masked(output) && !strings.Contains(output, hotfixMigrateMovePlay):
+		guide.Text = "失敗發生在第一個會變更主機的 play 之前（輸入檢查、偵測、前置 gate），沒有變更任何東西。"
+		return guide
+	}
+	if result, agents, ok, resultErr := hotfix.ReadMigrateResult(output); resultErr == nil && ok && result.Outcome == hotfix.MigrateOutcomeMigrated {
+		// The closing report was printed: the stack move finished (it is printed only after the cutover) and what
+		// failed is a step after it. Nothing is rolled back and the source is never started again.
+		guide.MoveFinished = true
+		guide.Text = "搬移已完成（" + target + " 是資料持有者、" + source + " 維持停止，沒有自動回復），失敗的是搬移之後的步驟；不要重跑。" +
+			hotfixMigrateAgentSentence(result, agents) + bookkeeping
+		return guide
+	}
+	guide.Text = "沒有看到 rescue 的回報（rescue 沒有執行，或在回報之前就中斷），不知道 " + source + " 與 " + target + " 現在的狀態；" +
 		"不要重跑，先依 runbook 檢查兩台主機，兩者不可同時執行 manager。被殺掉的 run（process 被殺、runner 被取消、逾時）" +
-		"會留下 writer claim、journal 與暫時金鑰，也請依 runbook 手動收尾。", rescue, false
+		"會留下 writer claim、journal 與暫時金鑰，也請依 runbook 手動收尾。" + hotfixMigrateSwitchedAgents(output) + bookkeeping
+	return guide
+}
+
+// hotfixMigrateAgentSentence says, from the closing result's agent lines, which agents were switched and which were
+// not.
+func hotfixMigrateAgentSentence(result hotfix.MigrateResult, agents []hotfix.MigrateAgent) string {
+	var switched, notMoved []string
+	for _, a := range agents {
+		switch a.Outcome {
+		case hotfix.MigrateAgentSwitched:
+			switched = append(switched, a.Host)
+		case hotfix.MigrateAgentFailed, hotfix.MigrateAgentUnknown:
+			notMoved = append(notMoved, a.Host)
+		}
+	}
+	text := fmt.Sprintf("已切換到 B 的 agent：%d 台", len(switched))
+	if len(switched) > 0 {
+		text += "（" + strings.Join(switched, "、") + "）"
+	}
+	if len(notMoved) > 0 {
+		text += "；沒有切換成功：" + strings.Join(notMoved, "、")
+	}
+	if result.AgentsPending > 0 {
+		text += fmt.Sprintf("；還有 %d 個 agent 沒有在 B 上 Active", result.AgentsPending)
+	}
+	return text + "。"
+}
+
+// hotfixMigrateSwitchedAgents lists the agents the output shows switched, for a run whose other reports are absent.
+func hotfixMigrateSwitchedAgents(output string) string {
+	agents, err := hotfix.ParseMigrateAgents(output)
+	if err != nil {
+		return ""
+	}
+	var switched []string
+	for _, a := range agents {
+		if a.Outcome == hotfix.MigrateAgentSwitched {
+			switched = append(switched, a.Host)
+		}
+	}
+	if len(switched) == 0 {
+		return ""
+	}
+	return "輸出顯示這些 agent 已被切換到 B：" + strings.Join(switched, "、") + "。"
 }
 
 func hotfixMigrateFailure(res *ansible.Result, phase, source, target string) error {
@@ -484,8 +570,8 @@ func hotfixMigrateFailure(res *ansible.Result, phase, source, target string) err
 		b.WriteString("\n偵測失敗代表整次拒絕，沒有變更任何東西。")
 		return errors.New(b.String())
 	}
-	text, _, _ := hotfixMigrateRescueGuidance(output, source, target)
-	b.WriteString("\n套用失敗：" + text + "可用 --preview-only 重新偵測。")
+	guide := hotfixMigrateRescueGuidance(output, source, target)
+	b.WriteString("\n套用失敗：" + guide.Text + "可用 --preview-only 重新偵測。")
 	return errors.New(b.String())
 }
 

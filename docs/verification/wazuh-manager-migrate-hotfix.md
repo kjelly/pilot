@@ -55,7 +55,7 @@
      ⑦ 驗證 B：三個容器 running、原生版本等於 V、`central-verify`（與 `wazuh-manager.md` C12 同一個檢查）、`client.keys` 的 sha256 與 A 相同、agent 登記數與 A 相同、indexer 的文件數不小於 ③ 記錄的數字、還原後的檔案清單與 A 的清單逐筆相同；
      ⑧ 驗證全部通過、A 收尾之後才進入 Agent 切換（Play C）：只對 `wazuh-fim` group 裡 `/etc/hosts` 的 manager 別名目前指向 A 位址的 agent，把別名改指 B 並重啟 `wazuh-agent`；等切換前在 A 上為 Active 的 agent 在 B 變成 Active；
      ⑨ 收尾：在 A 留下 `migrated-away.json`（記錄 B、時間與 V）、A 的容器維持停止，刪除 B 上的 staging 冷備份（A 上的保留）、移除兩邊的暫時金鑰、釋放兩台的 writer。
-   - **失敗處理（不是 rollback 的承諾，是順序與證明的承諾）**：「切換有沒有發生」只由 A 上的 `migrated-away.json` 決定（rescue 執行當下重新讀這個檔案，不是 run 記住的旗標；讀不到就是「不知道」）。沒有這個檔案時：先移除 B 的容器並證明一個都不剩，才重新啟動 A 的三個容器；再證明 A 的三個容器都在 running、manager 與 indexer 都回應、重啟政策已依 journal 還原，才清除 B 上本次建立的東西並釋放 writer。任何一步沒有被證明（回傳碼加上 helper 自己的回答，不是「這個 task 跑過了」），後面的步驟都不做，兩台的 writer claim 與 journal 保留，只移除暫時金鑰。有這個檔案時（切換已發生）：**不**啟動 A（會造成兩個 manager 同時持有同一份 `client.keys`），也不再把任何 bookkeeping 失敗當成需要回復的失敗；agent 切換之後的失敗只回報哪些 agent 已切換、哪些還沒，並要求依 runbook 重跑 agent 切換。讀不到標記時：什麼都不啟動、不移除，claim 與 journal 保留。rescue 只印一行 `PILOT_MIGRATE_RESCUE`（cutover、target_stopped、source_resumed、target_cleaned、claims_kept），指令據此告訴操作者兩台主機的狀態，沒有這一行或讀不到就說「不知道」。切換之後釋放 writer 失敗不會讓搬移失敗，只在最後一個 play 回報並讓整次 run 失敗（搬移本身已完成）。controller 被殺或逾時：writer marker 與暫時金鑰會留著，`inspect` 看到會拒絕，要依 runbook 手動收尾。
+   - **失敗處理（不是 rollback 的承諾，是順序與證明的承諾）**：「切換有沒有發生」只由 A 上的 `migrated-away.json` 決定（rescue 執行當下重新讀這個檔案，不是 run 記住的旗標；讀不到就是「不知道」）。沒有這個檔案時：先移除 B 的容器並證明一個都不剩，才重新啟動 A 的三個容器；再證明 A 的三個容器都在 running、manager 與 indexer 都回應、重啟政策已依 journal 還原，才清除 B 上本次建立的東西並釋放 writer。任何一步沒有被證明（回傳碼加上 helper 自己的回答，不是「這個 task 跑過了」），後面的步驟都不做，兩台的 writer claim 與 journal 保留，只移除暫時金鑰。有這個檔案時（切換已發生）：**不**啟動 A（會造成兩個 manager 同時持有同一份 `client.keys`），也不再把任何 bookkeeping 失敗當成需要回復的失敗；agent 切換之後的失敗只回報哪些 agent 已切換、哪些還沒，並要求依 runbook 重跑 agent 切換。讀不到標記時：什麼都不啟動、不移除，claim 與 journal 保留。rescue 只印一行 `PILOT_MIGRATE_RESCUE`（cutover、target_stopped、source_resumed、target_cleaned、claims_kept），指令據此告訴操作者兩台主機的狀態，沒有這一行或讀不到就說「不知道」。切換之後的善後（清 journal、移除暫時金鑰、釋放 writer）是 bookkeeping：失敗或那台主機連不上都不會讓搬移進入 rescue、也不會跳過其他主機上的善後或 agent 切換；結果由 `always` 區段最後一行 `PILOT_MIGRATE_CLEANUP`（各項 `removed`／`released`／`cleared`／`kept`／`na`／`left`）如實回報，最後一個 play 指名還留著的主機並讓整次 run 失敗（搬移本身已完成）。claim 有沒有釋放只看這一行，不由 rescue 的 `claims_kept`（決定）推論；釋放的決定只由 rescue 的 run_once 執行者的事實做出，不讀可能在 rescue 之前就掉線的主機的事實。Play C（agent）只在 Play B 證明切換點已過（`migrated-away.json` 已寫成）時才動 agent，否則拒絕並指名原因。controller 被殺或逾時：writer marker 與暫時金鑰會留著，`inspect` 看到會拒絕，要依 runbook 手動收尾。
 5. **結果**：印 `A 已停止並保留資料／B 已驗證／N 個 agent 已切換／M 個未連線（切換前就不是 Active）`，並明確印出「請把 `wazuh-manager` group 從 A 換成 B」。結果取自套用當下重新讀到的 marker，不是偵測階段的快照；A、B 任何一個沒被回報完成就是失敗。
 
 ### Fail-closed 清單（全部在任何變更之前拒絕，並指名原因）
@@ -146,8 +146,11 @@
   9. **A 的容量不足**：讓 A 的 `/var/backups/pilot/wazuh` 所在檔案系統的剩餘空間小於冷備份需要的量，整次在 Play A 被拒絕（訊息 `insufficient backup capacity before downtime`），A 的三個容器全程未停、重啟政策未改；另在停機前一刻讓空間不夠（writer 之下的再判斷）同樣在任何變更之前拒絕，A 沒有 journal。
   10. **停機後、切換前失敗且 B 的容器停不掉**：A 維持停止，兩台的 writer claim 與 journal 保留，輸出為 `PILOT_MIGRATE_RESCUE … target_stopped=no source_resumed=no … claims_kept=yes`，指令說回復沒有全部證實、不要重跑。
   11. **回復過程中 journal 或重啟政策還原失敗**：A 沒有被證明回復，不清 B、不釋放 claim。
-  12. **切換之後的 bookkeeping 失敗**：`migrated-away.json` 寫成之後 journal 更新或 writer 釋放失敗，不啟動 A、不執行任何切換前的回復；釋放失敗在最後一個 play 回報。
+  12. **切換之後的 bookkeeping 失敗**：`migrated-away.json` 寫成之後 journal 清除、暫時金鑰移除或 writer 釋放失敗（回傳碼非 0，或那台主機連不上），不進 rescue、不啟動 A、不執行任何切換前的回復；其他主機上的善後與 agent 切換照常完成；`PILOT_MIGRATE_CLEANUP` 對沒做完的項目回報 `left`，最後一個 play 指名那台主機與項目並讓 run 失敗（不是綠燈）。
   13. **沒有 Active agent 的搬移**：搬移前 A 沒有任何 Active 的 agent，marker 的 `active_agent_ids` 是 `[]`，C13 回 0（沒有東西要等）；欄位不存在或含非數字的 id 時回 1。
+  14. **搬移沒有完成時不動 agent**：Play B 在切換點之前被截斷（例如來源主機連不上，any_errors_fatal 下連不上的主機不會讓後面的 play 停下），Play C 拒絕（`The stack move did not finish in this run`），沒有任何 agent 的別名被改、`wazuh-agent` 沒被重啟、沒有 claim 被釋放。
+  15. **釋放決定不讀沒被 rescue 到的主機**：rescue 前就掉線的主機保留 reset 時的事實；回復沒有被證明時（例如 B 連不上而移除不了 B 的容器）兩台的 claim 都保留（`PILOT_MIGRATE_CLEANUP … source_claim=kept target_claim=kept`），沒有任何 `writer-release`。
+  16. **連不上的 agent 主機被指名**：`wazuh-fim` 的 agent 主機在證明任何事之前掉線，結果是 `unknown` 而不是 `skipped`：最後的失敗訊息列出它；別名不指向 A 的 agent 是 `skipped` 且不被列出。
 
 ## 5. 例外與已知偏差
 
@@ -178,3 +181,4 @@
 | 2026-12-07 | — | 實跑後修正四列 matcher（`pilot verify` 對真實 VM 的 probe 抓到）：C1／C8 不能含 `{{ }}`（Ansible ad-hoc 會當模板展開而失敗，改用 `docker ps --filter` 與 `docker inspect \| grep`）；C2 把 coordinator 的 `{"version": "x"}` 取出版本再比對（原本拿整段 JSON 與純版本字串比，永遠不相等）；C13 的 `Status:` 後面是多個空白。流程文字對齊實作：⑧ 是別名切換；image 身分在停止 A 之前的 Play B ② 比對；Play A 新增「來源已搬走過」的明確 gate。Expected 仍然都是 0 |
 | 2026-12-07 | — | playbook 結構對齊：新增第一個唯讀 controller-only 的 host 輸入 gate play，`hosts:` 改以 `default('!all')` 讀 `pilot_migrate_source/target`，不帶 `-e` 的語法檢查可通過；checklist row 與 Expected 沒有變動 |
 | 2026-12-07 | — | 修正 C13 的 matcher（Expected 仍是 0）：`active_agent_ids` 合法地為空（搬移前沒有 Active 的 agent）時原本因 `test -n "$ids"` 回 1，與「清單來自搬移前 Active 的 agent」的驗收語意不符；現在先以欄位存在與格式判斷（缺欄位、格式不對、非數字 id 回 1），空清單回 0。同步流程文字：③ 加入停機前的容量再判斷與重啟政策改 `no`、失敗處理改成「以 `migrated-away.json` 決定切換、先證明 B 停止再啟動 A、證明 A 回復再清 B、未證明就保留 claim 與 journal」，並新增 §4 負向案例 9–13。其餘 row 與 Expected 沒有變動 |
+| 2026-12-08 | #532 | 收緊（不放寬）：切換點之後的善後失敗或主機連不上不得改變已完成搬移的結果（§4 案例 12 加上連不上的主機與善後結果的回報）；Play C 只在 Play B 證明切換點已過時才動 agent（新增案例 14）；釋放決定只由 rescue 的 run_once 執行者做出（案例 15）；連不上的 agent 主機被指名（案例 16）。checklist row 與 Expected 沒有變動 |

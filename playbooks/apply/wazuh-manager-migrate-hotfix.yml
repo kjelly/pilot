@@ -368,7 +368,12 @@
         migrate_writer_claimed: false
         migrate_in_rescue: false
         migrate_release_ok: false
+        migrate_release_decision: false
+        migrate_move_completed: false
         migrate_release_failed: []
+        migrate_key_left: []
+        migrate_journal_left: []
+        migrate_cleanup: {}
         migrate_key_made: false
         migrate_stop_state: {}
         migrate_restore: {}
@@ -671,15 +676,28 @@
           when: inventory_hostname == pilot_migrate_source
           tags: [C8, C9, C10]
 
+        # The move is finished here: the cutover marker exists and nothing is undone any more. The only fact of this
+        # run that says so is migrate_move_completed, and only the agent play's gate reads it; the rescue still
+        # reads the durable marker itself and never this fact.
+        - name: "Record that the stack move finished in this run (only the agent play's gate reads it)"
+          ansible.builtin.set_fact:
+            migrate_move_completed: true
+          run_once: true
+          tags: [C8, C9, C10]
+
         # The journal only exists so a failed run knows what to undo; after the cutover nothing is undone.
-        # Cosmetic, so a failure here never turns a finished migration into a failed run (and no fact of this run
-        # records the cutover: the rescue reads the migrated-away marker itself).
+        # Bookkeeping, so neither a failure nor an unreachable host here may change the outcome of a finished
+        # migration. ignore_unreachable alone is not enough: in an any_errors_fatal play an unreachable host still
+        # ends the play and sends every host into the rescue; the literal ignore_errors: true is what stops that
+        # (a templated value is read differently by ansible-core 2.19 and 2.22). What was left behind is judged
+        # from the registered result by the always section's single judgement and reported in PILOT_MIGRATE_CLEANUP.
         - name: "Clear this run's journal on both hosts"
           ansible.builtin.script:
             cmd: files/wazuh-manager-migrate.py clear-journal --owner {{ migrate_owner | quote }}
             executable: python3
+          register: migrate_journal_cleared
           changed_when: false
-          failed_when: false
+          ignore_errors: true
           ignore_unreachable: true
           tags: [C11]
 
@@ -838,6 +856,18 @@
           tags: [always]
 
       always:
+        # The one place that decides whether this run's claims may be released: the run_once executor reads its own
+        # facts (the rescue's run_once tasks set them for every host that was still reachable), never the
+        # hostvars of each host, which a host dropped in the middle of the block would keep at their Reset values.
+        - name: "Decide once whether the claims may be released (a success, or a recovery the rescue proved)"
+          ansible.builtin.set_fact:
+            migrate_release_decision: "{{ (not (migrate_in_rescue | default(false) | bool)) or (migrate_release_ok | default(false) | bool) }}"
+          run_once: true
+          when: migrate_owner is defined
+          tags: [always, C11]
+
+        # Bookkeeping, like the journal clearing: the literal ignore_errors: true keeps an unreachable host from
+        # ending the play and skipping the tasks below (see the journal task).
         - name: "Remove this run's temporary transfer key on both hosts"
           ansible.builtin.script:
             cmd: files/wazuh-manager-migrate.py key-remove --owner {{ migrate_owner | quote }}
@@ -845,16 +875,17 @@
           delegate_to: "{{ item }}"
           loop: ["{{ pilot_migrate_source }}", "{{ pilot_migrate_target }}"]
           run_once: true
+          register: migrate_key_removed
           when: migrate_owner is defined
           changed_when: false
-          failed_when: false
+          ignore_errors: true
           ignore_unreachable: true
           tags: [always, C11]
 
         # A claim is released on a success, or when the rescue proved the recovery complete. A run whose recovery is
         # not proven keeps its claims: another Wazuh writer must not touch a half-migrated pair. A release that fails
         # never fails the play (after the cutover that would be a bookkeeping failure on a finished migration);
-        # it is recorded and the last play reports it.
+        # it is judged below and the last play reports it.
         - name: "Release the Wazuh writer on every host that this play claimed it on"
           ansible.builtin.script:
             cmd: files/wazuh-transaction.py writer-release --owner {{ migrate_owner | quote }}
@@ -865,18 +896,63 @@
           register: migrate_released
           when:
             - hostvars[item].migrate_writer_claimed | default(false) | bool
-            - (not (hostvars[item].migrate_in_rescue | default(false) | bool)) or (hostvars[item].migrate_release_ok | default(false) | bool)
+            - migrate_release_decision | default(false) | bool
           changed_when: false
           ignore_errors: true
           ignore_unreachable: true
           tags: [always, C11]
 
-        - name: "Record the hosts whose writer claim could not be released"
+        # The single judgement of what the bookkeeping did: removed, released and cleared only from a return code of
+        # 0; skipped is kept (a claim the recovery did not release) or na (nothing to do); anything else, an
+        # unreachable host, a failure or no result at all, is left. The rescue's claims_kept is a decision; this is
+        # the result.
+        - name: "Judge what the key removal, the claim release and the journal clearing did"
           ansible.builtin.set_fact:
-            migrate_release_failed: >-
-              {% set bad = [] %}{% for r in migrate_released.results | default([]) %}{% if not (r.skipped | default(false)) and (r.rc | default(1)) != 0 %}{% set _ = bad.append(r.item) %}{% endif %}{% endfor %}{{ bad }}
+            migrate_cleanup: >-
+              {%- macro judge(r, done, skipped, missing) -%}
+              {%- if r is not mapping or r | length == 0 -%}{{ missing }}
+              {%- elif r.skipped | default(false) -%}{{ skipped }}
+              {%- elif not (r.unreachable | default(false)) and (r.rc | default(1)) == 0 -%}{{ done }}
+              {%- else -%}left{%- endif -%}
+              {%- endmacro -%}
+              {%- set out = {} -%}
+              {%- for role, host in [['source', pilot_migrate_source], ['target', pilot_migrate_target]] -%}
+              {%- set key = (migrate_key_removed.results | default([]) | selectattr('item', 'equalto', host) | list | first | default({})) -%}
+              {%- set rel = (migrate_released.results | default([]) | selectattr('item', 'equalto', host) | list | first | default({})) -%}
+              {%- set jrn = (hostvars[host].migrate_journal_cleared if hostvars[host].migrate_journal_cleared is defined else {}) -%}
+              {%- set claimed = hostvars[host].migrate_writer_claimed | default(false) | bool -%}
+              {%- set _ = out.update({role ~ '_key': judge(key, 'removed', 'na', 'left') | trim,
+                                      role ~ '_claim': judge(rel, 'released', ('kept' if claimed else 'na'), ('left' if claimed else 'na')) | trim,
+                                      role ~ '_journal': judge(jrn, 'cleared', 'na', 'na') | trim}) -%}
+              {%- endfor -%}
+              {{ out }}
           run_once: true
-          when: migrate_released is defined
+          when: migrate_owner is defined
+          tags: [always, C11]
+
+        - name: "Record the hosts that a key, a claim or a journal was left on"
+          ansible.builtin.set_fact:
+            migrate_key_left: >-
+              {% set bad = [] %}{% for role, host in [['source', pilot_migrate_source], ['target', pilot_migrate_target]] %}{% if migrate_cleanup[role ~ '_key'] == 'left' %}{% set _ = bad.append(host) %}{% endif %}{% endfor %}{{ bad }}
+            migrate_release_failed: >-
+              {% set bad = [] %}{% for role, host in [['source', pilot_migrate_source], ['target', pilot_migrate_target]] %}{% if migrate_cleanup[role ~ '_claim'] == 'left' %}{% set _ = bad.append(host) %}{% endif %}{% endfor %}{{ bad }}
+            migrate_journal_left: >-
+              {% set bad = [] %}{% for role, host in [['source', pilot_migrate_source], ['target', pilot_migrate_target]] %}{% if migrate_cleanup[role ~ '_journal'] == 'left' %}{% set _ = bad.append(host) %}{% endif %}{% endfor %}{{ bad }}
+          run_once: true
+          when: migrate_owner is defined
+          tags: [always, C11]
+
+        # Last task of the section, so nothing above can keep it from running. One line, roles not host names (a
+        # host name could be masked by ansible-core 2.22).
+        - name: "Report what the bookkeeping left behind, for external tooling (one line)"
+          ansible.builtin.debug:
+            msg: >-
+              PILOT_MIGRATE_CLEANUP
+              source_key={{ migrate_cleanup.source_key }} target_key={{ migrate_cleanup.target_key }}
+              source_claim={{ migrate_cleanup.source_claim }} target_claim={{ migrate_cleanup.target_claim }}
+              source_journal={{ migrate_cleanup.source_journal }} target_journal={{ migrate_cleanup.target_journal }}
+          run_once: true
+          when: migrate_owner is defined
           tags: [always, C11]
 
 - name: Wazuh manager migration — move the agents to the target, wait for them, report
@@ -924,10 +1000,28 @@
         - (pilot_migrate_mode | default('apply')) == 'apply'
       tags: [always]
 
+    # No agent is switched unless the stack move finished in THIS run: ansible-core lets the next play run after a
+    # failed any_errors_fatal play when a host was unreachable (it counts that host as failed and unreachable), and
+    # the agents are not hosts of the earlier plays, so nothing else stops them. The fact is set by play B only after
+    # finish-source (the cutover); a run that never got there, or never ran the block, leaves it false.
+    - name: "Gate: the stack move finished in this run, otherwise no agent is switched"
+      ansible.builtin.assert:
+        that:
+          - hostvars[pilot_migrate_source].migrate_move_completed is defined and (hostvars[pilot_migrate_source].migrate_move_completed | bool)
+        fail_msg: >-
+          The stack move did not finish in this run (Play A or Play B failed or was cut short), so no agent is
+          switched: an agent pinned to {{ pilot_migrate_target }} would find no manager there. Read the earlier
+          tasks and PILOT_MIGRATE_RESCUE; docs/runbooks/hotfix-wazuh-manager-migrate.md section 5.
+      when:
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - not ansible_check_mode
+      tags: [always]
+
   tasks:
+    # unknown until this host proves otherwise: a host that is lost after this point is listed, not skipped over.
     - name: "Reset this host's agent outcome"
       ansible.builtin.set_fact:
-        migrate_agent_outcome: skipped
+        migrate_agent_outcome: unknown
         migrate_agent_switch: false
       tags: [always]
 
@@ -947,6 +1041,14 @@
              | select('in', hostvars[pilot_migrate_source].ansible_all_ipv4_addresses | default([]))
              | list | length > 0 }}
       when: "'wazuh-fim' in group_names"
+      tags: [always]
+
+    - name: "Record that this agent does not point at the source (nothing to move)"
+      ansible.builtin.set_fact:
+        migrate_agent_outcome: skipped
+      when:
+        - "'wazuh-fim' in group_names"
+        - not (migrate_agent_switch | bool)
       tags: [always]
 
     - name: "Move this agent's manager alias to the target and restart the agent"
@@ -1027,7 +1129,7 @@
     - name: "List the agents whose manager alias could not be moved"
       ansible.builtin.set_fact:
         migrate_unmoved_hosts: >-
-          {% set bad = [] %}{% for h in ansible_play_hosts_all | intersect(groups.get('wazuh-fim', [])) %}{% if hostvars[h].migrate_agent_outcome | default('unreachable') in ['failed', 'unreachable'] %}{% set _ = bad.append(h) %}{% endif %}{% endfor %}{{ bad }}
+          {% set bad = [] %}{% for h in ansible_play_hosts_all | intersect(groups.get('wazuh-fim', [])) %}{% if hostvars[h].migrate_agent_outcome | default('unreachable') in ['failed', 'unreachable', 'unknown'] %}{% set _ = bad.append(h) %}{% endif %}{% endfor %}{{ bad }}
       when:
         - inventory_hostname == pilot_migrate_target
         - (pilot_migrate_mode | default('apply')) == 'apply'
@@ -1044,7 +1146,7 @@
       when: inventory_hostname == pilot_migrate_target
       tags: [always]
 
-    - name: "Fail the run when an agent could not be moved, is not Active on the target, or a writer claim was left behind"
+    - name: "Fail the run when an agent could not be moved, is not Active on the target, or bookkeeping was left behind"
       ansible.builtin.fail:
         msg: >-
           The data is on {{ pilot_migrate_target }} and {{ pilot_migrate_source }} stays stopped.
@@ -1058,6 +1160,14 @@
           itself is finished, but that host still holds its claim and refuses other Wazuh writers until it is released
           (docs/runbooks/hotfix-wazuh-manager-migrate.md).
           {% endif %}
+          {% if migrate_key_left | default([]) | length > 0 %}
+          The temporary transfer key could not be removed on {{ migrate_key_left | join(', ') }}: the migration itself
+          is finished, but that host still authorizes it (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+          {% endif %}
+          {% if migrate_journal_left | default([]) | length > 0 %}
+          This run's journal could not be cleared on {{ migrate_journal_left | join(', ') }}: the migration itself is
+          finished, but the journal is still there (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+          {% endif %}
           {% if migrate_pending_ids | default([]) | length > 0 %}
           Agents {{ migrate_pending_ids | join(', ') }} were Active on {{ pilot_migrate_source }} but are not Active on
           {{ pilot_migrate_target }}; point them at {{ pilot_migrate_target }} (agents outside the inventory's
@@ -1065,5 +1175,5 @@
           {% endif %}
       when:
         - inventory_hostname == pilot_migrate_target
-        - (migrate_pending_ids | default([]) | length > 0) or (migrate_unmoved_hosts | default([]) | length > 0) or (migrate_release_failed | default([]) | length > 0)
+        - (migrate_pending_ids | default([]) | length > 0) or (migrate_unmoved_hosts | default([]) | length > 0) or (migrate_release_failed | default([]) | length > 0) or (migrate_key_left | default([]) | length > 0) or (migrate_journal_left | default([]) | length > 0)
       tags: [always]
