@@ -20,3 +20,9 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 
 `ansible-debug-markers.txt`、`ansible-failed-typed-refusal.txt` 是那個 hotfix 的真實擷取，見它的測試與
 `docs/verification/wazuh-fim-agent-skew-hotfix.md`。
+
+## `pilot hotfix wazuh-manager-migrate`
+
+| 檔案 | 來源 |
+|------|------|
+| `migrate-run-markers.txt` | **真實擷取**：`wazuh-manager-migrate-hotfix.yml` 在 vm-target 三台全新 VM（Ubuntu 24.04：來源 manager、目標 docker host、一個 agent）上成功套用的 `ansible-playbook` 輸出，節錄四個 `PILOT_MIGRATE_*` 的 debug 區塊與最後的 PLAY RECAP（2026-12-07；主機名稱是拋棄式 VM，沒有秘密或位址）。 |

@@ -387,7 +387,18 @@ func TestWazuhManagerMigrateAgentPlayKeepsGoingAndReports(t *testing.T) {
 	if agents.AnyErrorsFatal {
 		t.Error("one unreachable agent must not stop the switch of the others")
 	}
-	for _, want := range []string{"wazuh-fim", "PILOT_MIGRATE_AGENT", "PILOT_MIGRATE_RESULT", "pending"} {
+	// An agent whose alias could not be moved fails the run even if it reconnects to the target by itself (a real
+	// run with the agent unit masked reported success: the agent had read the new /etc/hosts and reconnected).
+	var failTask map[string]any
+	for _, task := range agents.Tasks {
+		if task["ansible.builtin.fail"] != nil {
+			failTask = task
+		}
+	}
+	if failTask == nil || !strings.Contains(taskText(t, failTask), "migrate_unmoved_hosts") {
+		t.Error("the final fail task no longer fails on agents whose alias could not be moved")
+	}
+	for _, want := range []string{"migrate_unmoved_hosts", "'failed', 'unreachable'", "wazuh-fim", "PILOT_MIGRATE_AGENT", "PILOT_MIGRATE_RESULT", "pending"} {
 		if !strings.Contains(readHotfixFile(t, migratePlaybookPath), want) {
 			t.Errorf("the agent play lost %q", want)
 		}

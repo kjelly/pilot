@@ -839,6 +839,19 @@
         - migrate_agents_observed is defined
       tags: [always]
 
+    # An agent whose alias could not be moved (the pin or the restart failed) or that could not be reached at all
+    # is a failure even when it happens to reconnect to the target by itself: the operator must know the switch was
+    # not made, whatever the agent does next.
+    - name: "List the agents whose manager alias could not be moved"
+      ansible.builtin.set_fact:
+        migrate_unmoved_hosts: >-
+          {% set bad = [] %}{% for h in ansible_play_hosts_all | intersect(groups.get('wazuh-fim', [])) %}{% if hostvars[h].migrate_agent_outcome | default('unreachable') in ['failed', 'unreachable'] %}{% set _ = bad.append(h) %}{% endif %}{% endfor %}{{ bad }}
+      when:
+        - inventory_hostname == pilot_migrate_target
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - not ansible_check_mode
+      tags: [always]
+
     - name: "Report the outcome for external tooling"
       ansible.builtin.debug:
         msg: >-
@@ -849,13 +862,21 @@
       when: inventory_hostname == pilot_migrate_target
       tags: [always]
 
-    - name: "Fail the run when an agent that was Active on the source is not Active on the target"
+    - name: "Fail the run when an agent could not be moved or is not Active on the target"
       ansible.builtin.fail:
         msg: >-
+          The data is on {{ pilot_migrate_target }} and {{ pilot_migrate_source }} stays stopped.
+          {% if migrate_unmoved_hosts | default([]) | length > 0 %}
+          The manager alias of {{ migrate_unmoved_hosts | join(', ') }} could not be moved to {{ pilot_migrate_target }}
+          (see the tasks above); fix that host and move its alias by hand or with `pilot deploy` once the inventory
+          names {{ pilot_migrate_target }} as the manager.
+          {% endif %}
+          {% if migrate_pending_ids | default([]) | length > 0 %}
           Agents {{ migrate_pending_ids | join(', ') }} were Active on {{ pilot_migrate_source }} but are not Active on
-          {{ pilot_migrate_target }}. The data is on the target and the source stays stopped; point those agents at
-          {{ pilot_migrate_target }} (agents outside the inventory's wazuh-fim group are not moved by this run).
+          {{ pilot_migrate_target }}; point them at {{ pilot_migrate_target }} (agents outside the inventory's
+          wazuh-fim group are not moved by this run).
+          {% endif %}
       when:
         - inventory_hostname == pilot_migrate_target
-        - migrate_pending_ids | default([]) | length > 0
+        - (migrate_pending_ids | default([]) | length > 0) or (migrate_unmoved_hosts | default([]) | length > 0)
       tags: [always]

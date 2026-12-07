@@ -3,6 +3,7 @@ package hotfix
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -351,5 +352,46 @@ func TestMigrateRowSetsAreTheSpecsRows(t *testing.T) {
 		if _, ok := seen[id]; !ok {
 			t.Errorf("spec row %s is in neither the target nor the source set", id)
 		}
+	}
+}
+
+// The marker lines and the PLAY RECAP of a real successful run on three fresh VMs (testdata/README.md) read
+// the way the migration command needs: the observation, the result that judges as a success, and the recap
+// that has every host with failed=0. The hand-written lines in the other tests only prove the parser against
+// itself; this proves it against what the playbook really prints.
+func TestMigrateParsersReadARealRun(t *testing.T) {
+	data, err := os.ReadFile("testdata/migrate-run-markers.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := ParseMigrateObservation(string(data))
+	if err != nil {
+		t.Fatalf("observation: %v", err)
+	}
+	if obs.Source.Host != "wmg-a" || obs.Source.Version != "4.14.1" || obs.Source.Agents != 1 || obs.Source.Active != 1 ||
+		obs.Source.Volumes != 14 || obs.Source.Reader || obs.Source.Bytes != 7371624448 {
+		t.Errorf("source = %+v", obs.Source)
+	}
+	if obs.Target.Host != "wmg-b" || !obs.Target.Fresh {
+		t.Errorf("target = %+v", obs.Target)
+	}
+	result, agents, err := ParseMigrateResult(string(data))
+	if err != nil {
+		t.Fatalf("result: %v", err)
+	}
+	if err := JudgeMigrateResult(result, agents, "wmg-a", "wmg-b", "4.14.1"); err != nil {
+		t.Errorf("a real successful run must judge as success: %v", err)
+	}
+	if err := JudgeMigrateResult(result, agents, "wmg-a", "wmg-b", "4.14.9"); err == nil {
+		t.Error("the same run judged against another version must not read as success")
+	}
+	for _, host := range []string{"wmg-a", "wmg-b", "wmg-agent"} {
+		recap, ok := ParseRecapHost(string(data), host)
+		if !ok || recap.Failed != 0 || recap.Unreachable != 0 || recap.Changed == 0 {
+			t.Errorf("recap for %s = %+v ok=%v", host, recap, ok)
+		}
+	}
+	if _, ok := ParseRecapHost(string(data), "wmg-missing"); ok {
+		t.Error("a host that is not in the recap must not be found")
 	}
 }
