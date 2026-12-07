@@ -116,14 +116,19 @@ func probeHostFacts(ctx context.Context, inventory, host string, diskPaths []str
 type adHocCallbackDoc struct {
 	Plays []struct {
 		Tasks []struct {
-			Hosts map[string]struct {
-				Stdout      string `json:"stdout"`
-				RC          int    `json:"rc"`
-				Failed      bool   `json:"failed"`
-				Unreachable bool   `json:"unreachable"`
-			} `json:"hosts"`
+			// Each host's result is decoded by ansible.DecodeResult, which refuses a result whose
+			// field names Ansible masked (issue #455).
+			Hosts map[string]json.RawMessage `json:"hosts"`
 		} `json:"tasks"`
 	} `json:"plays"`
+}
+
+// adHocHostResult is the (partial) shape of one host's result in adHocCallbackDoc.
+type adHocHostResult struct {
+	Stdout      string `json:"stdout"`
+	RC          int    `json:"rc"`
+	Failed      bool   `json:"failed"`
+	Unreachable bool   `json:"unreachable"`
 }
 
 func extractAdHocStdout(rawJSON, host string) (string, error) {
@@ -133,9 +138,16 @@ func extractAdHocStdout(rawJSON, host string) (string, error) {
 	}
 	for _, play := range doc.Plays {
 		for _, task := range play.Tasks {
-			result, ok := task.Hosts[host]
+			raw, ok := task.Hosts[host]
 			if !ok {
 				continue
+			}
+			var result adHocHostResult
+			if err := ansible.DecodeResult(raw, &result); err != nil {
+				// A masked field name (a vault value "stdout", "rc", "failed") leaves the field out
+				// of the result: say so, instead of the "unexpected facts probe output" of an empty
+				// stdout or the "probe failed (rc=0)" of a failure whose rc is not there.
+				return "", fmt.Errorf("facts probe of %s: %w", host, err)
 			}
 			if result.Unreachable {
 				return "", fmt.Errorf("host %s unreachable", host)

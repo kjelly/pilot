@@ -20,7 +20,8 @@ reuse = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reuse)
 
 HEAVY_JOBS = {
-    "test", "go-test-results", "playbook-lint", "playbook-integration",
+    "test", "go-test-results", "test-ansible-22", "go-test-results-ansible-22",
+    "playbook-lint", "playbook-integration",
     "root-tests", "thanos-retention", "lint", "pilot-mcp-cross", "mcp-remote", "image",
 }
 RESULT_JOBS = HEAVY_JOBS | {"changes", "skills", "ci-receipt"}

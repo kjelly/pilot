@@ -354,7 +354,10 @@ func runHotfixWazuhManagerUpgrade(cmd *cobra.Command, _ []string) error {
 			if err := note(ctx, "hotfix-idempotency-outcome", "idempotency-outcome", centralOutcomePayload(reported)); err != nil {
 				return fmt.Errorf("寫不下冪等重跑結果的執行紀錄：%w", err)
 			}
-			changed, ok := hotfixManagerRecapChanged(res.Stdout, manager)
+			changed, ok, err := hotfixManagerRecapChanged(res.Stdout, manager)
+			if err != nil {
+				return hotfixManagerMaskedRecap("冪等重跑的 PLAY RECAP 被遮蔽，manager "+manager+" 的 changed 數不是真實的，無法判定，不當作成功", err)
+			}
 			if !ok {
 				return fmt.Errorf("冪等重跑的 PLAY RECAP 沒有 manager %s 的 changed 數，無法判定，不當作成功", manager)
 			}
@@ -624,20 +627,25 @@ func hotfixStatusListHas(list []string, want string) bool {
 }
 
 // hotfixManagerRecapChanged is the changed count of the manager's own line of the last PLAY RECAP, and whether
-// there was one.
-func hotfixManagerRecapChanged(output, manager string) (int, bool) {
+// there was one. A recap that holds the placeholder (ansible.LocateRecap) is an error and never a count: a vault value
+// of "2" prints changed=12 as changed=1<placeholder> (read as 1) and a vault value of "0" prints changed=0 as
+// changed=<placeholder>, which does not parse and would read as "no changed count" (issue #455).
+func hotfixManagerRecapChanged(output, manager string) (int, bool, error) {
+	if _, _, err := ansible.LocateRecap(output); err != nil {
+		return 0, false, err
+	}
 	output = ansiEscapeRe.ReplaceAllString(output, "")
 	idx := strings.LastIndex(output, "PLAY RECAP")
 	if idx < 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(manager) + `\s*:\s+ok=\d+\s+changed=(\d+)`)
 	m := re.FindStringSubmatch(output[idx:])
 	if m == nil {
-		return 0, false
+		return 0, false, nil
 	}
 	n, err := strconv.Atoi(m[1])
-	return n, err == nil
+	return n, err == nil, nil
 }
 
 // hotfixManagerUpgradeConfirmText is the question the operator answers (default No).
@@ -687,10 +695,34 @@ func hotfixManagerRunPlaybook(ctx context.Context, runner *ansible.Runner, manag
 	if res.ExitCode != 0 {
 		return res, hotfixManagerFailure(res, phase)
 	}
-	if hosts, _ := playRecapHosts(res.Stdout); !hosts[manager] {
+	// A masked recap is asked about before "the manager is not in it" is answered (issue #455): a banner a vault
+	// value masked ("PLAY") is not in the output to be found, and a manager name or count a vault value masked is
+	// not the manager's line. Both are "the recap cannot be read", never "no host was processed". A manager line
+	// that is whole in a recap is the manager's: the exit status above is the verdict, and a placeholder in a column
+	// this check does not read does not change that.
+	hosts, _, err := playRecapHosts(res.Stdout)
+	if err != nil {
+		return res, hotfixManagerMaskedRecap(phase+"的 ansible-playbook 結束碼是 0，但 PLAY RECAP 的標題被遮蔽，無法確認 manager "+manager+" 被處理，不當作成功", err)
+	}
+	if !hosts[manager] {
+		if ansible.RecapMasked(res.Stdout) {
+			return res, hotfixManagerMaskedRecap(phase+"的 ansible-playbook 結束碼是 0，但 PLAY RECAP 的內容被遮蔽，其中沒有 manager "+manager+" 的完整一行，無法確認它被處理，不當作成功", ansible.ErrMaskedRecap)
+		}
 		return res, fmt.Errorf("%s的 ansible-playbook 結束碼是 0，但 PLAY RECAP 沒有 manager %s：沒有任何主機被處理（--limit 或 target_group 沒有選到它），不當作成功", phase, manager)
 	}
 	return res, nil
+}
+
+// hotfixManagerMaskedRecap is the refusal for a PLAY RECAP that ansible-core 2.22 masked: what could not be done,
+// then why (cause is ansible.ErrMaskedRecap, which holds the cause and the remedy).
+func hotfixManagerMaskedRecap(what string, cause error) error {
+	return fmt.Errorf("%s：%w", what, cause)
+}
+
+// hotfixManagerMaskedObservation is the refusal for what the ad-hoc observation printed when it holds the
+// placeholder: the version, the host name or a field name of the result is not the real one.
+func hotfixManagerMaskedObservation(manager, what string) error {
+	return fmt.Errorf("讀不到 manager %s 的版本：%s；%s；%s；整次拒絕、沒有變更任何東西", manager, what, ansible.MaskedDisplayCause, ansible.MaskedRemedy)
 }
 
 func hotfixManagerFailure(res *ansible.Result, phase string) error {
@@ -760,21 +792,36 @@ func hotfixManagerObserveEnv(ctx context.Context, timeout time.Duration, inv, ma
 		return "", fmt.Errorf("讀取 manager %s 的版本失敗：%w", manager, err)
 	}
 	// A failed module still prints its document (exit 2), so the document decides, not the exit status.
+	// What Ansible displays is masked by ansible-core 2.22 (issue #455): a masked number (an rc equal to a vault
+	// value) makes the document invalid JSON, a masked host name or key is not the manager's, and a masked field
+	// name leaves the field out. Each is a refusal that says so, never "no result" and never a clean value.
 	var doc adHocCallbackDoc
 	text := stdout.String()
 	if start := strings.Index(text, "{"); start >= 0 {
-		_ = json.Unmarshal([]byte(text[start:]), &doc)
+		if err := json.Unmarshal([]byte(text[start:]), &doc); err != nil && ansible.Masked(text) {
+			return "", hotfixManagerMaskedObservation(manager, "ansible 印出的結果含有 "+ansible.MaskPlaceholder+"，不是合法的 JSON（被遮蔽的數字、例如結束碼，會讓文件失效）")
+		}
 	}
 	for _, play := range doc.Plays {
 		for _, task := range play.Tasks {
-			result, ok := task.Hosts[manager]
+			raw, ok := task.Hosts[manager]
 			if !ok {
 				continue
+			}
+			var result adHocHostResult
+			if err := ansible.DecodeResult(raw, &result); err != nil {
+				if errors.Is(err, ansible.ErrMaskedResultKey) {
+					return "", hotfixManagerMaskedObservation(manager, "它的結果有欄位名稱被遮蔽（stdout、rc、failed 或 unreachable 可能不在其中，空的輸出或沒有失敗不是主機的回報）")
+				}
+				return "", fmt.Errorf("讀不到 manager %s 的版本：無法解讀 ansible 的結果：%w；整次拒絕、沒有變更任何東西", manager, err)
 			}
 			switch {
 			case result.Unreachable:
 				return "", fmt.Errorf("連不上 manager %s，讀不到版本，整次拒絕、沒有變更任何東西", manager)
 			case result.Failed || result.RC != 0:
+				if ansible.Masked(result.Stdout) {
+					return "", hotfixManagerMaskedObservation(manager, fmt.Sprintf("指令失敗（結束碼 %d），但它的輸出含有 %s，不引用被遮蔽的 coordinator 訊息", result.RC, ansible.MaskPlaceholder))
+				}
 				if message, typed := hotfix.TypedError(result.Stdout); typed {
 					return "", fmt.Errorf("manager %s 的 coordinator 拒絕回報版本，整次拒絕、沒有變更任何東西：%s（有進行中的 Wazuh 交易時，依 runbook 的 break-glass 程序處理）", manager, message)
 				}
@@ -786,6 +833,11 @@ func hotfixManagerObserveEnv(ctx context.Context, timeout time.Duration, inv, ma
 			}
 			return version, nil
 		}
+	}
+	if ansible.Masked(text) {
+		// No result for the manager in a document that holds the placeholder: its host name, "hosts" or "tasks"
+		// may be what was masked, so the manager's result may be there under a name pilot cannot read.
+		return "", hotfixManagerMaskedObservation(manager, "ansible 的結果裡沒有 manager 的項目，而輸出含有 "+ansible.MaskPlaceholder+"（主機名稱或結果的欄位名稱可能被遮蔽），不能當作「沒有回報」")
 	}
 	return "", fmt.Errorf("讀不到 manager %s 的版本：ansible 沒有對它回報任何結果（--limit 沒有選到它，或主機不在 inventory）%s，整次拒絕、沒有變更任何東西", manager, hotfixManagerStderrHint(stderr.String()))
 }

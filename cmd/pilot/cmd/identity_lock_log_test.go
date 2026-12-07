@@ -14,7 +14,9 @@ import (
 // that whole listing to the controller log; the log's redaction masks the
 // variables that are named like a secret (password, token, ...) and nothing
 // else, so a value under any other name would stay in ansible.log in clear
-// text. The calls that carry the arguments therefore run without a log.
+// text. The calls that carry the arguments therefore run without a log, and
+// since issue #455 every listing is also written with --output rather than
+// displayed, which is what ansible-core 2.22's masking leaves alone.
 //
 // The values below are fake: the log is real, the tool is real
 // ansible-inventory, and the vars file stands in for `-e @.vault/main.yaml`.
@@ -44,17 +46,38 @@ func TestIdentityLockDerivationKeepsDecryptedValuesOutOfTheAnsibleLog(t *testing
 	vars := writeVarsFile(t, "ansible_host: 192.0.2.99\nbind_value: "+logSentinel+"\n")
 	args := []string{"-e", "@" + vars}
 
-	// What makes the rest show something: the same listing, run the way the
-	// deploy runner reads the inventory variables of an extra-vars file
-	// (resolveInventoryVariables), does put the value into the log.
-	t.Run("the premise: an ordinary listing with the arguments is logged in clear text", func(t *testing.T) {
+	// What makes the rest show something: a listing that is DISPLAYED (no --output, the way
+	// pilot started every ansible-inventory before issue #455) does put the value into the log.
+	t.Run("the premise: a displayed listing with the arguments is logged in clear text", func(t *testing.T) {
 		log := ansibleLogOf(t, func(ctx context.Context) {
-			if _, err := resolveInventoryVariables(ctx, inv, nil, vaultInput{ExtraVarsFile: vars}); err != nil {
-				t.Fatal(err)
+			command := deployAnsibleCommand(ctx, "ansible-inventory", "-i", inv, "--list", "-e", "@"+vars)
+			if out, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("%v\n%s", err, out)
 			}
 		})
 		if !strings.Contains(log, logSentinel) {
-			t.Fatalf("the plain listing did not log the value (log = %q): this test shows nothing", log)
+			t.Fatalf("the displayed listing did not log the value (log = %q): this test shows nothing", log)
+		}
+	})
+
+	// The listing the deploy runner reads the inventory variables from
+	// (resolveInventoryVariables) does not call keepValuesOutOfAnsibleLog, and it used to put the
+	// value into the log. It is written with --output now (ansible.InventoryArgs), which Ansible
+	// does not log either: the value comes back, and the log does not hold it.
+	t.Run("the deploy runner's listing is written, not displayed, so it is not logged", func(t *testing.T) {
+		var value any
+		log := ansibleLogOf(t, func(ctx context.Context) {
+			hostVars, err := resolveInventoryVariables(ctx, inv, nil, vaultInput{ExtraVarsFile: vars})
+			if err != nil {
+				t.Fatal(err)
+			}
+			value = hostVars["ipa-1"]["bind_value"]
+		})
+		if value != logSentinel {
+			t.Fatalf("the listing did not carry the value (%v)", value)
+		}
+		if strings.Contains(log, logSentinel) {
+			t.Fatalf("the controller log holds a decrypted value:\n%s", log)
 		}
 	})
 

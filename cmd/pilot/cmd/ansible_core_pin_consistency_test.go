@@ -17,6 +17,15 @@
 // first step that runs Go tests, that a step asserts what ended up on PATH
 // (and that the assertion, run against stand-in tools, rejects any other
 // series), and that CI installs collections into the path the image uses.
+//
+// pilot supports more than one series (internal/ansible.SupportedSeries, the
+// single source; kjelly/pilot#455: 2.22 masks every vault value in what Ansible
+// displays). The delivery image and every CI job but one pin
+// ansible.DefaultSeries; each other supported series has a lane, a CI job that
+// runs the whole Go test matrix on it (ansibleSeriesLaneJobs), and the lane's
+// own evidence checks are in ansible_series_lanes_test.go. A job's pin and
+// its assertion step are held to the series the job is for: the image's for a
+// job that is not a lane, the lane's for a lane.
 package cmd
 
 import (
@@ -36,6 +45,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // ansibleCoreRequirementRE matches an ansible-core requirement token in a
@@ -185,7 +196,82 @@ func ciAnsibleToolchains(ciYAML string) (map[string]ciAnsibleToolchain, error) {
 	return jobs, nil
 }
 
+// ansibleSeriesPolicy is what the pin checks hold ci.yml and the image to: the series pilot
+// supports (internal/ansible is the single source), the default series the image ships, and the
+// CI job that is the lane of each other series. A test builds a policy of its own to show a
+// check fires; the real one is realAnsibleSeriesPolicy.
+type ansibleSeriesPolicy struct {
+	Default   string
+	Supported []string
+	Lanes     map[string]string // CI job -> the series it is the lane of
+}
+
+// ansibleSeriesLaneJobs names the CI job that runs the Go test matrix on each supported series
+// other than the default. It is the one place those jobs are named; the lane checks
+// (ansible_series_lanes_test.go) require one entry for every such series, and
+// checkAnsibleCorePins lets only these jobs pin another series than the image's.
+var ansibleSeriesLaneJobs = map[string]string{"test-ansible-22": "2.22"}
+
+func realAnsibleSeriesPolicy() ansibleSeriesPolicy {
+	return ansibleSeriesPolicy{Default: ansible.DefaultSeries, Supported: ansible.SupportedSeries, Lanes: ansibleSeriesLaneJobs}
+}
+
+// problem reports why the policy cannot be held to ci.yml: the default series is a supported one,
+// every declared lane is for a supported series other than the default, and every such series
+// has exactly one lane.
+func (p ansibleSeriesPolicy) problem() error {
+	if !slices.Contains(p.Supported, p.Default) {
+		return fmt.Errorf("the default series %s is not in the supported series %v (internal/ansible)", p.Default, p.Supported)
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.Lanes)) {
+		series := p.Lanes[name]
+		if series == p.Default || !slices.Contains(p.Supported, series) {
+			return fmt.Errorf("ansibleSeriesLaneJobs declares %s the lane of series %s, which is not a supported series other than the default %s (internal/ansible.SupportedSeries)", name, series, p.Default)
+		}
+	}
+	for _, series := range p.Supported {
+		if series == p.Default {
+			continue
+		}
+		var lanes []string
+		for name, laneSeries := range p.Lanes {
+			if laneSeries == series {
+				lanes = append(lanes, name)
+			}
+		}
+		slices.Sort(lanes)
+		switch len(lanes) {
+		case 0:
+			return fmt.Errorf("ansible-core series %s is supported (internal/ansible.SupportedSeries) but no CI job is its lane (ansibleSeriesLaneJobs): add a job that runs the Go test matrix on it, or take the series out of SupportedSeries", series)
+		case 1:
+		default:
+			return fmt.Errorf("ansible-core series %s has %d lanes %v, want exactly 1", series, len(lanes), lanes)
+		}
+	}
+	return nil
+}
+
+// ansibleSeriesOfPin returns the series of an ==X.Y.* pin ("2.19" for "==2.19.*").
+func ansibleSeriesOfPin(pin string) (string, error) {
+	m := ansibleSeriesPinRE.FindStringSubmatch(pin)
+	if m == nil {
+		return "", fmt.Errorf("the pin %q is not an ==X.Y.* series pin", pin)
+	}
+	return m[1], nil
+}
+
 func checkAnsibleCorePins(image, ciYAML string) error {
+	return checkAnsibleCorePinsFor(image, ciYAML, realAnsibleSeriesPolicy())
+}
+
+// checkAnsibleCorePinsFor: the image pins exactly one ansible-core, an ==X.Y.* series pin on the
+// policy's default series; every CI job that installs ansible-core installs exactly one, equal
+// to the image's pin, except a declared lane, which installs its own series' pin. A job that
+// pins another supported series without being its lane is rejected: only a lane may run on it.
+func checkAnsibleCorePinsFor(image, ciYAML string, policy ansibleSeriesPolicy) error {
+	if err := policy.problem(); err != nil {
+		return err
+	}
 	pins := ansibleCoreRequirements(image)
 	if len(pins) != 1 {
 		return fmt.Errorf("images/Dockerfile.pilot-cli: found %d ansible-core install requirements %q, want exactly 1", len(pins), pins)
@@ -193,18 +279,33 @@ func checkAnsibleCorePins(image, ciYAML string) error {
 	if !strings.HasPrefix(pins[0], "==") || len(pins[0]) == 2 {
 		return fmt.Errorf("images/Dockerfile.pilot-cli installs ansible-core without an == pin (%q)", pins[0])
 	}
+	if imageSeries, err := ansibleSeriesOfPin(pins[0]); err == nil && imageSeries != policy.Default {
+		return fmt.Errorf("images/Dockerfile.pilot-cli pins ansible-core series %s, but internal/ansible.DefaultSeries is %s: the default series is named in both and they change together", imageSeries, policy.Default)
+	}
 	jobs, err := ciAnsibleToolchains(ciYAML)
 	if err != nil {
 		return err
 	}
 	for _, name := range sortedCIAnsibleJobs(jobs) {
 		got := jobs[name].core
+		want := pins[0]
+		laneSeries, isLane := policy.Lanes[name]
+		if isLane {
+			want = "==" + laneSeries + ".*"
+		}
 		if len(got) != 1 {
-			return fmt.Errorf("CI job %s: found %d ansible-core install requirements %q, want exactly 1 matching image pin %q", name, len(got), got, pins[0])
+			return fmt.Errorf("CI job %s: found %d ansible-core install requirements %q, want exactly 1 matching %s pin %q", name, len(got), got, map[bool]string{false: "image", true: "lane"}[isLane], want)
 		}
-		if got[0] != pins[0] {
-			return fmt.Errorf("CI job %s: ansible-core pin %q differs from image pin %q", name, got[0], pins[0])
+		if got[0] == want {
+			continue
 		}
+		if series, err := ansibleSeriesOfPin(got[0]); err == nil && !isLane && slices.Contains(policy.Supported, series) && series != policy.Default {
+			return fmt.Errorf("CI job %s: ansible-core pin %q is the supported series %s, but %s is not its lane (ansibleSeriesLaneJobs): only the lane of a series runs on it, every other job pins the image's %q", name, got[0], series, name, pins[0])
+		}
+		if isLane {
+			return fmt.Errorf("CI job %s: ansible-core pin %q differs from %q, the pin of the series it is the lane of (ansibleSeriesLaneJobs)", name, got[0], want)
+		}
+		return fmt.Errorf("CI job %s: ansible-core pin %q differs from image pin %q", name, got[0], pins[0])
 	}
 	return nil
 }
@@ -1093,20 +1194,28 @@ func runAnsibleAssertion(t *testing.T, script string, standIns ansibleStandIns) 
 
 var ansibleSeriesPinRE = regexp.MustCompile(`^==(\d+\.\d+)\.\*$`)
 
-// ansibleSeriesOfImagePin returns the series of the image's pin with a
-// trailing dot ("2.19." for ==2.19.*): the value the assertion step has to
-// accept and nothing else.
-func ansibleSeriesOfImagePin(image string) (string, error) {
-	pins := ansibleCoreRequirements(image)
-	if len(pins) != 1 {
-		return "", fmt.Errorf("images/Dockerfile.pilot-cli: found %d ansible-core install requirements, want exactly 1", len(pins))
+// ansibleSeries returns the series of the pin a job installs, with a trailing dot: the
+// value the job's assertion step has to accept and nothing else.
+func (j ansibleToolchainJob) ansibleSeries() (string, error) {
+	installs := j.installSteps()
+	if len(installs) != 1 {
+		return "", fmt.Errorf("the job has %d steps that install ansible-core, want exactly 1", len(installs))
 	}
-	m := ansibleSeriesPinRE.FindStringSubmatch(pins[0])
-	if m == nil {
-		return "", fmt.Errorf("images/Dockerfile.pilot-cli pins ansible-core as %q; the assertion step needs an ==X.Y.* series pin to derive the series it asserts", pins[0])
+	reqs := ansibleCoreRequirements(j.Steps[installs[0]].Run)
+	if len(reqs) != 1 {
+		return "", fmt.Errorf("the install step names ansible-core %d times, want exactly 1", len(reqs))
 	}
-	return m[1] + ".", nil
+	series, err := ansibleSeriesOfPin(reqs[0])
+	if err != nil {
+		return "", fmt.Errorf("the install step pins ansible-core as %q; the assertion step needs an ==X.Y.* series pin to derive the series it asserts", reqs[0])
+	}
+	return series + ".", nil
 }
+
+// ansibleStandInSeriesVersions are versions of other series a stand-in tool can print: the series
+// of the 2026-11 runner image (2.22.0), the one the evidence controller image pins (2.21), 2.20,
+// and the default (2.19). The ones outside a job's own series are what its assertion must reject.
+var ansibleStandInSeriesVersions = []string{"2.22.0", "2.21.6", "2.20.1", "2.19.15"}
 
 // ansibleAssertionTail is the last lines of the assertion step's output, on one line.
 func ansibleAssertionTail(s string) string {
@@ -1120,33 +1229,35 @@ func ansibleAssertionTail(s string) string {
 
 // checkAnsibleToolchainAssertionRejectsOtherSeries runs the assertion step of
 // every job that installs the pin and runs Go tests, as written in ci.yml,
-// against stand-in tools: the pinned series passes; any one tool on another
-// series (2.22.0, the 2026-11 runner image; 2.21.6; 2.20.1) or missing fails
+// against stand-in tools: the job's own series passes; any one tool on another
+// series (2.22.0, the 2026-11 runner image; 2.21.6; 2.20.1; 2.19.15) or missing fails
 // and the output names the tool; a failing `ansible ... -m ping` under an
 // isolated ANSIBLE_HOME fails the step; and the ping is made the way pilot
-// makes it. The series is the image's pin, so changing the pin without the
-// step (or the step without the pin) fails here.
-func checkAnsibleToolchainAssertionRejectsOtherSeries(t *testing.T, ciYAML, image, makefile string) error {
+// makes it. The series is the one the job's own install pins (the image's for
+// a job that is not a lane, its series' for a lane: checkAnsibleCorePinsFor holds
+// the pin to that), so changing the pin without the step (or the step without
+// the pin) fails here.
+func checkAnsibleToolchainAssertionRejectsOtherSeries(t *testing.T, ciYAML, makefile string) error {
 	t.Helper()
-	series, err := ansibleSeriesOfImagePin(image)
-	if err != nil {
-		return err
-	}
 	jobs, err := parseAnsibleToolchainJobs(ciYAML)
 	if err != nil {
 		return err
-	}
-	goodVersions := []string{series + "15", series + "2"}
-	var badVersions []string
-	for _, v := range []string{"2.22.0", "2.21.6", "2.20.1"} {
-		if !strings.HasPrefix(v, series) {
-			badVersions = append(badVersions, v)
-		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(jobs)) {
 		job := jobs[name]
 		if len(job.installSteps()) == 0 || job.firstGoTestStep(t, makefile) < 0 {
 			continue
+		}
+		series, err := job.ansibleSeries()
+		if err != nil {
+			return fmt.Errorf("CI job %s: %w", name, err)
+		}
+		goodVersions := []string{series + "15", series + "2"}
+		var badVersions []string
+		for _, v := range ansibleStandInSeriesVersions {
+			if !strings.HasPrefix(v, series) {
+				badVersions = append(badVersions, v)
+			}
 		}
 		asserts := job.assertSteps()
 		if len(asserts) != 1 {
@@ -1156,7 +1267,7 @@ func checkAnsibleToolchainAssertionRejectsOtherSeries(t *testing.T, ciYAML, imag
 		for i, good := range goodVersions {
 			run := runAnsibleAssertion(t, script, ansibleStandInsAt(good))
 			if run.exit != 0 {
-				return fmt.Errorf("CI job %s: the assertion step rejected a toolchain whose tools are all at %s, which is on the image's pinned series %s*: exit %d: %s", name, good, series, run.exit, ansibleAssertionTail(run.output))
+				return fmt.Errorf("CI job %s: the assertion step rejected a toolchain whose tools are all at %s, which is on the job's pinned series %s*: exit %d: %s", name, good, series, run.exit, ansibleAssertionTail(run.output))
 			}
 			if i > 0 {
 				continue
@@ -1179,7 +1290,7 @@ func checkAnsibleToolchainAssertionRejectsOtherSeries(t *testing.T, ciYAML, imag
 			for _, bad := range badVersions {
 				run := runAnsibleAssertion(t, script, good.with(tool, bad))
 				if run.exit == 0 {
-					return fmt.Errorf("CI job %s: the assertion step accepted a toolchain whose %s is %s, outside the image's pinned series %s*", name, tool, bad, series)
+					return fmt.Errorf("CI job %s: the assertion step accepted a toolchain whose %s is %s, outside the job's pinned series %s*", name, tool, bad, series)
 				}
 				if !strings.Contains(run.output, tool) {
 					return fmt.Errorf("CI job %s: the assertion step failed on %s at %s without naming the tool: %s", name, tool, bad, ansibleAssertionTail(run.output))
@@ -1253,7 +1364,7 @@ func ansibleToolchainChecks(in ansibleToolchainInputs, notNeeded map[string]stri
 			return checkAnsibleCollectionsPathMatchesImage(t, in.image, in.ci, in.makefile)
 		}},
 		{name: "assertion rejects other series", runsAssertionScript: true, run: func(t *testing.T) error {
-			return checkAnsibleToolchainAssertionRejectsOtherSeries(t, in.ci, in.image, in.makefile)
+			return checkAnsibleToolchainAssertionRejectsOtherSeries(t, in.ci, in.makefile)
 		}},
 	}
 }
@@ -1283,7 +1394,7 @@ func TestAnsibleToolchainIsPinnedForEveryGoTestGroup(t *testing.T) {
 // checkAnsibleToolchainAssertionRejectsOtherSeries).
 func TestAnsibleToolchainAssertionRejectsOtherSeries(t *testing.T) {
 	in := readAnsibleToolchainInputs(t)
-	if err := checkAnsibleToolchainAssertionRejectsOtherSeries(t, in.ci, in.image, in.makefile); err != nil {
+	if err := checkAnsibleToolchainAssertionRejectsOtherSeries(t, in.ci, in.makefile); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1479,6 +1590,7 @@ func TestAnsibleToolchainGuardCatchesDrift(t *testing.T) {
 	const specCmdRest = "matrix.group == 'spec' || matrix.group == 'cmd' || matrix.group == 'rest'"
 	const installP = "-p /usr/share/ansible/collections"
 	const installName = "Install Ansible toolchain and PyYAML (pinned like the delivery image)"
+	const laneInstallName = "Install Ansible toolchain and PyYAML (second supported series)"
 	// inRealJob mutates one job of the real ci.yml.
 	inRealJob := func(job string, mutate func(region string) string) string {
 		return mutateRealJob(t, in.ci, job, mutate)
@@ -1556,6 +1668,18 @@ func TestAnsibleToolchainGuardCatchesDrift(t *testing.T) {
 			want: "CI job mcp-remote: step"},
 		{name: "mcp-remote is listed as not needing it again", ci: in.ci, notNeeded: map[string]string{"mcp-remote": "x", "root-tests": "x", "skills": "x"},
 			want: "lists mcp-remote, but the job installs the pinned Ansible now"},
+
+		// The lane of the second supported series (test-ansible-22) is held to the same rules as job `test`.
+		{name: "the lane loses its assertion step", ci: inRealJob("test-ansible-22", func(r string) string { return withoutStep(t, r, ansibleToolchainAssertStepName) }), notNeeded: ansibleToolchainNotNeededByGoJobs,
+			want: "CI job test-ansible-22 installs the pinned Ansible and runs Go tests, so it needs exactly one step named"},
+		{name: "the lane loses its install step", ci: inRealJob("test-ansible-22", func(r string) string { return withoutStep(t, r, laneInstallName) }), notNeeded: ansibleToolchainNotNeededByGoJobs,
+			want: "CI job test-ansible-22 runs Go tests without installing the pinned Ansible"},
+		{name: "the lane's install has a group if", ci: realStepLines("test-ansible-22", laneInstallName, "        if: matrix.group == 'spec'\n"), notNeeded: ansibleToolchainNotNeededByGoJobs,
+			want: "CI job test-ansible-22: step"},
+		{name: "the lane's collections go to the default home", ci: inRealJob("test-ansible-22", func(r string) string { return mustReplaceOnce(t, r, installP, "-p ~/.ansible/collections") }), notNeeded: ansibleToolchainNotNeededByGoJobs,
+			want: "CI job test-ansible-22 installs collections into"},
+		{name: "continue-on-error on the lane's assertion step", ci: realStepLines("test-ansible-22", ansibleToolchainAssertStepName, "        continue-on-error: true\n"), notNeeded: ansibleToolchainNotNeededByGoJobs,
+			want: "CI job test-ansible-22: step"},
 
 		// A failure of the install or the assertion has to fail the job, and PATH has to stay what the install made it.
 		{name: "continue-on-error on the assertion step", ci: realStepLines("test", ansibleToolchainAssertStepName, "        continue-on-error: true\n"), notNeeded: ansibleToolchainNotNeededByGoJobs,

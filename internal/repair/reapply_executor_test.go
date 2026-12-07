@@ -7,21 +7,21 @@ import (
 
 func TestParseRecapChanged(t *testing.T) {
 	stdout := "TASK [x] ****\nok: [web-1]\n\nPLAY RECAP *********************************************************************\nweb-1                      : ok=5    changed=1    unreachable=0    failed=0\n"
-	if got := parseRecapChanged(stdout, "web-1"); got != 1 {
-		t.Errorf("got %d, want 1", got)
+	if got, err := parseRecapChanged(stdout, "web-1"); err != nil || got != 1 {
+		t.Errorf("got (%d, %v), want (1, nil)", got, err)
 	}
 }
 
 func TestParseRecapChanged_NoRecapReturnsNegativeOne(t *testing.T) {
-	if got := parseRecapChanged("no recap here", "web-1"); got != -1 {
-		t.Errorf("got %d, want -1 (ambiguous, no PLAY RECAP)", got)
+	if got, err := parseRecapChanged("no recap here", "web-1"); err != nil || got != -1 {
+		t.Errorf("got (%d, %v), want (-1, nil) (ambiguous, no PLAY RECAP)", got, err)
 	}
 }
 
 func TestParseRecapChanged_WrongHostNotMatched(t *testing.T) {
 	stdout := "PLAY RECAP ***\nother-host : ok=5 changed=2\n"
-	if got := parseRecapChanged(stdout, "web-1"); got != -1 {
-		t.Errorf("got %d, want -1 (web-1 not in this recap)", got)
+	if got, err := parseRecapChanged(stdout, "web-1"); err != nil || got != -1 {
+		t.Errorf("got (%d, %v), want (-1, nil) (web-1 not in this recap)", got, err)
 	}
 }
 

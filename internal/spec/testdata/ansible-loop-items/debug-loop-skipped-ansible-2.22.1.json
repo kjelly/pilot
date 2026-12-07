@@ -1,0 +1,66 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-07T00:00:01.000000Z",
+                    "start": "2026-12-07T00:00:00.000000Z"
+                },
+                "id": "00000000-0000-0000-0000-000000000001",
+                "name": "localhost",
+                "path": "/work/loopskip.yml:1"
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "localhost": {
+                            "action": "ansible.builtin.debug",
+                            "changed": false,
+                            "msg": "All items completed",
+                            "results": [
+                                {
+                                    "_ansible_item_label": "keep",
+                                    "_ansible_verbose_always": true,
+                                    "ansible_loop_var": "item",
+                                    "changed": false,
+                                    "item": "keep",
+                                    "msg": "hit keep"
+                                },
+                                {
+                                    "_ansible_item_label": "drop",
+                                    "ansible_loop_var": "item",
+                                    "changed": false,
+                                    "false_condition": "item == 'keep'",
+                                    "item": "drop",
+                                    "skip_reason": "Conditional result was False"
+                                }
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-07T00:00:01.000000Z",
+                            "start": "2026-12-07T00:00:00.000000Z"
+                        },
+                        "id": "00000000-0000-0000-0000-000000000002",
+                        "name": "probe loop",
+                        "path": "/work/loopskip.yml:4"
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "localhost": {
+            "changed": 0,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

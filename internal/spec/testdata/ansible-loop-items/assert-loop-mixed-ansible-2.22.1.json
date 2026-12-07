@@ -1,0 +1,76 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T18:33:15.259025Z",
+                    "start": "2026-12-04T18:33:15.211589Z"
+                },
+                "id": "00000000-0000-f6b8-d2dd-000000000002",
+                "name": "localhost",
+                "path": "/work/loopassert.yml:1"
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "localhost": {
+                            "action": "ansible.builtin.assert",
+                            "changed": false,
+                            "failed": true,
+                            "msg": "One or more items failed",
+                            "results": [
+                                {
+                                    "_ansible_item_label": "ok",
+                                    "_ansible_verbose_always": true,
+                                    "ansible_loop_var": "item",
+                                    "changed": false,
+                                    "item": {
+                                        "name": "ok",
+                                        "v": 1
+                                    },
+                                    "msg": "All assertions passed"
+                                },
+                                {
+                                    "_ansible_item_label": "bad",
+                                    "_ansible_verbose_always": true,
+                                    "ansible_loop_var": "item",
+                                    "assertion": "item.v >= 0",
+                                    "changed": false,
+                                    "evaluated_to": false,
+                                    "exception": "(traceback unavailable)",
+                                    "item": {
+                                        "name": "bad",
+                                        "v": -1
+                                    },
+                                    "msg": "bad: value must be non-negative"
+                                }
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T18:33:15.259025Z",
+                            "start": "2026-12-04T18:33:15.226159Z"
+                        },
+                        "id": "00000000-0000-f6b8-d2dd-000000000004",
+                        "name": "gate loop",
+                        "path": "/work/loopassert.yml:8"
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "localhost": {
+            "changed": 0,
+            "failures": 1,
+            "ignored": 0,
+            "ok": 0,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}
