@@ -87,7 +87,10 @@ func (p *WazuhAgentProvider) ID() string { return WazuhAgentProviderID }
 
 // ---- Inspect ---------------------------------------------------------
 
-var wazuhAgentEnrolledPattern = regexp.MustCompile(`(?i)WAZUH_AGENT_ENROLLED=true`)
+var (
+	wazuhAgentEnrolledPattern    = regexp.MustCompile(`(?i)WAZUH_AGENT_ENROLLED=true`)
+	wazuhAgentNotEnrolledPattern = regexp.MustCompile(`(?i)WAZUH_AGENT_ENROLLED=false`)
+)
 
 // Inspect reports whether the target host currently looks like an
 // enrolled Wazuh agent — best-effort, read-only. Runs
@@ -117,6 +120,12 @@ func (p *WazuhAgentProvider) Inspect(ctx context.Context, in InspectInput) (Insp
 		return Inspection{}, fmt.Errorf("wazuh-fim inspect %s: ansible-playbook exited %d: %s", hostName, res.ExitCode, ansibleFailureDetail(res))
 	}
 	enrolled := wazuhAgentEnrolledPattern.MatchString(res.Stdout)
+	// Neither marker value in output that holds the placeholder is not "not enrolled": ansible-core
+	// 2.22 prints WAZUH_AGENT_ENROLLED=<placeholder> when a vault value is "true" (or "false"), and
+	// reading that as converged completes the stop/key-removal step without running it (issue #455).
+	if !enrolled && !wazuhAgentNotEnrolledPattern.MatchString(res.Stdout) && ansible.Masked(res.Stdout) {
+		return Inspection{}, maskedOutputError(fmt.Sprintf("wazuh-fim inspect %s: WAZUH_AGENT_ENROLLED=true or =false is not in the output", hostName))
+	}
 	detail := "Wazuh agent enrollment not detected (WAZUH_AGENT_ENROLLED=false or marker absent)"
 	if enrolled {
 		detail = "Wazuh agent is currently enrolled (WAZUH_AGENT_ENROLLED=true)"
@@ -300,6 +309,13 @@ func (p *WazuhAgentProvider) findAgentID(ctx context.Context, hostName string) (
 		if strings.TrimSpace(m[2]) == hostName {
 			return strings.TrimSpace(m[1]), true, nil
 		}
+	}
+	// Not in the list, in output that holds the placeholder: a vault value that is a part of the
+	// host's name (or of "ID", "Name") prints that entry as one that is not hostName, so "not
+	// registered" would stand for an agent that is still registered, and Verify would pass it
+	// (issue #455). Output that holds no placeholder keeps its meaning.
+	if ansible.Masked(res.Stdout) {
+		return "", false, maskedOutputError(fmt.Sprintf("wazuh-fim agent_list query for %s: no agent named so is in the output", hostName))
 	}
 	return "", false, nil
 }

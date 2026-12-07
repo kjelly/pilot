@@ -1,0 +1,11 @@
+
+PLAY [all] *********************************************************************
+
+TASK [result marker] ***********************************************************
+ok: [h1] => {
+    "msg": "PILOT_HOTFIX_RESULT host=h1 outcome=removed residue=false registration=001:h1"
+}
+ok: [h$REDACTED$] => {
+    "msg": "PILOT_HOTFIX_RESULT host=h$REDACTED$ outcome=removed residue=false registration=001:h$REDACTED$"
+}
+

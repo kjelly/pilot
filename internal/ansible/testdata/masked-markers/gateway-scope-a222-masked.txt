@@ -1,0 +1,11 @@
+
+PLAY [Inspect the host] ********************************************************
+
+TASK [gateway scope] ***********************************************************
+ok: [h1] => {
+    "msg": "HOST_INSPECT[client1.example.test]: GATEWAY_SCOPE_READY=$REDACTED$\n"
+}
+
+PLAY RECAP *********************************************************************
+h1                         : ok=1    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

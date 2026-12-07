@@ -660,8 +660,8 @@ func runEngineTasks(t *testing.T, playbook string, extraVars map[string]any, arg
 					Skipped bool `json:"skipped"`
 					Msg     any  `json:"msg"`
 					Results []struct {
-						Skipped bool `json:"skipped"`
-						Msg     any  `json:"msg"`
+						callbackLoopItem
+						Msg any `json:"msg"`
 					} `json:"results"`
 				} `json:"hosts"`
 			} `json:"tasks"`
@@ -689,7 +689,7 @@ func runEngineTasks(t *testing.T, playbook string, extraVars map[string]any, arg
 					}
 				}
 				for _, r := range h.Results {
-					if m, ok := r.Msg.(string); ok && !r.Skipped {
+					if m, ok := r.Msg.(string); ok && !r.skipped() {
 						if user, found := strings.CutPrefix(m, "PASSWD "); found {
 							res.passwd = append(res.passwd, user)
 						}

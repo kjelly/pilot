@@ -2,9 +2,12 @@ package tools
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 type callbackProbeStatus string
@@ -32,7 +35,7 @@ type callbackProbeResult struct {
 type callbackDocument struct {
 	Plays []struct {
 		Tasks []struct {
-			Hosts map[string]callbackHostPayload `json:"hosts"`
+			Hosts map[string]json.RawMessage `json:"hosts"`
 		} `json:"tasks"`
 	} `json:"plays"`
 }
@@ -56,15 +59,30 @@ type callbackHostPayload struct {
 func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackProbeResult, error) {
 	var doc callbackDocument
 	if err := json.Unmarshal(raw, &doc); err != nil {
+		if ansible.Masked(string(raw)) {
+			// A masked number is printed unquoted, which is not JSON (issue #455).
+			return nil, fmt.Errorf("decode ansible callback JSON: %w: %s", err, maskedProbeCause)
+		}
 		return nil, fmt.Errorf("decode ansible callback JSON: %w", err)
 	}
 
 	observed := make(map[string]callbackHostPayload)
+	// maskedKey holds the hosts whose result has a field NAME that Ansible masked (issue #455): the
+	// field is missing from the document, so a payload decoded from it reads "" and false for what
+	// is not there. Such a host is a runner_error below, whatever the fields that did decode say.
+	maskedKey := make(map[string]bool)
 	for _, play := range doc.Plays {
 		for _, task := range play.Tasks {
-			for host, payload := range task.Hosts {
+			for host, raw := range task.Hosts {
 				if _, duplicate := observed[host]; duplicate {
 					return nil, fmt.Errorf("ansible callback contains duplicate host result %q", host)
+				}
+				var payload callbackHostPayload
+				if err := ansible.DecodeResult(raw, &payload); err != nil {
+					if !errors.Is(err, ansible.ErrMaskedResultKey) {
+						return nil, fmt.Errorf("decode ansible callback JSON: %w", err)
+					}
+					maskedKey[host] = true
 				}
 				observed[host] = payload
 			}
@@ -93,6 +111,10 @@ func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackP
 	}
 	if len(unexpected) > 0 {
 		sort.Strings(unexpected)
+		if ansible.Masked(strings.Join(unexpected, ",")) {
+			// A host name that holds a vault value is masked in the document (issue #455).
+			return nil, fmt.Errorf("callback returned unexpected hosts: %s: %s", strings.Join(unexpected, ", "), maskedProbeCause)
+		}
 		return nil, fmt.Errorf("callback returned unexpected hosts: %s", strings.Join(unexpected, ", "))
 	}
 
@@ -106,6 +128,20 @@ func decodeAnsibleCallbackSpike(raw []byte, expectedHosts []string) ([]callbackP
 				Status:   callbackStatusMissing,
 				Message:  "host absent from complete callback document",
 			})
+			continue
+		}
+
+		// What a row is judged by is the host's stdout, stderr and message (issue #455): a
+		// placeholder in any of them is output that is not the host's, and nothing is read from it.
+		// A field name that is the placeholder is a field that is not there at all. The values of
+		// the document's own timestamps and ids are masked too when a vault value is a digit, and
+		// are not read, so they are not a refusal; a key that is masked always is (ansible.DecodeResult).
+		if maskedKey[host] {
+			results = append(results, callbackProbeResult{Host: host, ExitCode: -1, Status: callbackStatusRunnerError, Message: ansible.ErrMaskedResultKey.Error()})
+			continue
+		}
+		if ansible.Masked(payload.Stdout) || ansible.Masked(payload.Stderr) || ansible.Masked(payload.ModuleStderr) || ansible.Masked(payload.Message) {
+			results = append(results, callbackProbeResult{Host: host, ExitCode: -1, Status: callbackStatusRunnerError, Message: maskedProbeCause})
 			continue
 		}
 

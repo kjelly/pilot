@@ -196,7 +196,7 @@ const (
 )
 
 // keepValuesOutOfAnsibleLog makes the Ansible command write no controller log.
-// ansible-inventory --list with a vault or an `-e @file` prints the decrypted
+// ansible-inventory --list with a vault or an `-e @file` DISPLAYS the decrypted
 // value of every variable on every host, and with the runtime's ANSIBLE_LOG_PATH
 // the whole document lands in ansible.log in clear text: the log's redaction
 // masks only keys that are named like a secret (password, token, ...), so a
@@ -205,6 +205,13 @@ const (
 // ansible.cfg; an empty value would make Ansible warn that the path is a
 // directory (ansible-core 2.19.2). Call it before ansible.HoldCommandLog, which
 // reads the log path of the command's environment.
+//
+// The listing is no longer displayed: pilot starts ansible-inventory through
+// ansible.InventoryArgs, which has Ansible write the document itself (--output)
+// instead of printing it, and what is not printed is not logged either
+// (TestIdentityLockDerivationKeepsDecryptedValuesOutOfTheAnsibleLog shows both
+// halves). This stays as the second line: it is the only thing that keeps a listing
+// that is displayed, by a start that bypasses the helper, out of the log.
 func keepValuesOutOfAnsibleLog(command *exec.Cmd) {
 	if command.Env == nil {
 		command.Env = os.Environ()
@@ -237,7 +244,7 @@ func loadEffectiveTargetGroup(ctx context.Context, extraArgs []string) (string, 
 	if len(extraArgs) == 0 {
 		return identityDefaultTargetGroup, nil
 	}
-	args := append([]string{"-i", extraVarsInventory, "--list"}, extraArgs...)
+	args := ansible.InventoryArgs(append([]string{"-i", extraVarsInventory, "--list"}, extraArgs...)...)
 	command := deployAnsibleCommand(ctx, "ansible-inventory", args...)
 	if slices.Contains(extraArgs, "--ask-vault-pass") {
 		// The only prompt that can come from this command, as in

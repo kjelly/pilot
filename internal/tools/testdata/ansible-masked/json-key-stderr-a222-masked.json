@@ -1,0 +1,61 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T23:23:25.675954Z",
+                    "start": "2026-12-04T23:23:25.317983Z"
+                },
+                "id": "00000000-0000-d14e-f76b-000000000004",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "$REDACTED$": "ERR",
+                            "$REDACTED$_lines": [
+                                "ERR"
+                            ],
+                            "action": "shell",
+                            "changed": true,
+                            "cmd": "echo ERR >&2; echo ok",
+                            "delta": "0:00:00.002469",
+                            "end": "2026-12-05 07:23:25.650574",
+                            "msg": "",
+                            "rc": 0,
+                            "start": "2026-12-05 07:23:25.648105",
+                            "stdout": "ok",
+                            "stdout_lines": [
+                                "ok"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T23:23:25.675954Z",
+                            "start": "2026-12-04T23:23:25.323857Z"
+                        },
+                        "id": "00000000-0000-d14e-f76b-000000000006",
+                        "name": "shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}
