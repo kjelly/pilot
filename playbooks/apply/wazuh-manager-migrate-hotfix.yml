@@ -1,0 +1,830 @@
+# Wazuh manager migration hotfix — move the single-node Wazuh stack from host A to host B.
+#
+# Spec: docs/verification/wazuh-manager-migrate-hotfix.md
+# Entry: `pilot hotfix wazuh-manager-migrate` (cmd/pilot/cmd/hotfix_wazuh_manager_migrate.go).
+#
+# Cold copy. A's manager, dashboard and indexer stop (in that order, the indexer last, after its
+# document count settled), every persistent volume of the compose project `single-node` and the
+# compose root are archived with a file-level manifest, the archives travel from A to B over a
+# temporary ssh key (restrict, from=<A>, forced command = untar into B's staging directory), B
+# restores them, and what B holds is compared with the manifest taken from A's live files. A's
+# data is never modified; A only stops and keeps everything as the recovery point. The agents'
+# manager alias is moved to B last.
+#
+# Internal entry (AGENTS.md §4.0): no contract, no catalog entry, not in site.yml. Operators go
+# through `pilot hotfix`, which plans, asks for the stage and a confirmation and passes the
+# version it showed; running this file directly skips all of that and is only for vm-target runs
+# and diagnostics. The stage gate (§4.3) is complete anyway.
+#
+# Three plays in one ansible-playbook run:
+#   Play A  (source and target, read-only, any_errors_fatal)  observe both hosts, make EVERY refusal
+#           that does not need a change first: the inventory shape, platform, stage gates, the
+#           confirmed version. Anything that cannot be judged fails the whole run here.
+#   Play B  (source and target)  host preparation on B, writer claims, temporary key, image
+#           identity, stop A, backup, send, restore, start B, verify B, retire A. Resumable up to
+#           the cutover: a failure before A is retired restarts A and removes what the run created
+#           on B; a failure after it never restarts A (two managers would hold one client.keys).
+#   Play C  (source, target and every wazuh-fim host)  move the agents' manager alias to B, wait
+#           for the agents to be Active on B, report. Agents that were Active on A and are not
+#           Active on B afterwards are reported as pending and fail the run.
+#
+# -e pilot_migrate_mode=observe runs only Play A's read-only observation (the plan `pilot hotfix`
+# prints before it asks for confirmation) and Play C's read-only report; it changes nothing, needs
+# no stage flags and evaluates none of the apply-mode gates.
+#
+# Stage gating (same convention as every apply playbook):
+#   sandbox  default; runs immediately
+#   staging  requires -e confirm_staging=true
+#   prod     requires -e confirm_prod=true AND staging_attested_within_hours<=168
+---
+- name: Wazuh manager migration — observe both hosts and refuse before any change (read-only)
+  hosts: "{{ pilot_migrate_source }},{{ pilot_migrate_target }}"
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+  tasks:
+    - name: "Gate: pilot_migrate_mode is apply or observe"
+      ansible.builtin.assert:
+        that:
+          - (pilot_migrate_mode | default('apply')) in ['apply', 'observe']
+        fail_msg: >-
+          pilot_migrate_mode must be 'apply' or 'observe' (got {{ pilot_migrate_mode | default('apply') }});
+          any other value would run neither the gates nor the migration.
+      tags: [always]
+
+    - name: "Gate: the inventory shape — one wazuh-manager that is the source, a different docker host as the target"
+      ansible.builtin.assert:
+        that:
+          - pilot_migrate_source != pilot_migrate_target
+          - groups.get('wazuh-manager', []) | length == 1
+          - groups['wazuh-manager'][0] == pilot_migrate_source
+          - pilot_migrate_target in groups.get('docker', [])
+          - pilot_migrate_target not in groups.get('wazuh-manager', [])
+        fail_msg: >-
+          The migration needs exactly one inventory host in the wazuh-manager group and it must be
+          the source ({{ pilot_migrate_source }}; found {{ groups.get('wazuh-manager', []) }}); the target
+          ({{ pilot_migrate_target }}) must be a different host in the docker group and not in the
+          wazuh-manager group. It never guesses which host is which.
+      tags: [always]
+
+    - name: "Gate: both hosts run a supported platform and the same OS family"
+      ansible.builtin.assert:
+        that:
+          - ansible_architecture == 'x86_64'
+          - ansible_os_family in ['Debian', 'RedHat']
+          - hostvars[pilot_migrate_source].ansible_os_family == hostvars[pilot_migrate_target].ansible_os_family
+        fail_msg: >-
+          Both hosts must be x86_64 Debian or RedHat family hosts of the same family
+          (source {{ hostvars[pilot_migrate_source].ansible_os_family }},
+          target {{ hostvars[pilot_migrate_target].ansible_os_family }}).
+      tags: [always]
+
+    - name: "Resolve the numeric address the source uses to reach the target"
+      ansible.builtin.set_fact:
+        migrate_target_address: >-
+          {{ hostvars[pilot_migrate_target].ansible_host
+             if (hostvars[pilot_migrate_target].ansible_host | default('')) is match('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$')
+             else hostvars[pilot_migrate_target].ansible_default_ipv4.address | default('') }}
+        migrate_info: {}
+        migrate_target_info: {}
+      tags: [always]
+
+    - name: "Gate: the target has a numeric IPv4 address the source can use"
+      ansible.builtin.assert:
+        that:
+          - migrate_target_address is match('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: "The target has neither a numeric IPv4 ansible_host nor a default IPv4 address."
+      tags: [always]
+
+    - name: "Observe the source manager's effective native Wazuh version (read-only)"
+      ansible.builtin.script:
+        cmd: files/wazuh-transaction.py manager-version
+        executable: python3
+      register: migrate_manager_observed
+      changed_when: false
+      check_mode: false
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Gate: the source version is a known stable 4.14.x"
+      ansible.builtin.assert:
+        that:
+          - (migrate_manager_observed.stdout | from_json).version is match('^4[.]14[.](0|[1-9][0-9]*)$')
+        fail_msg: "Unknown effective Wazuh manager version on the source; the migration refuses to move it."
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Inspect the source stack (read-only; refuses a stack it cannot move without losing something)"
+      ansible.builtin.script:
+        cmd: files/wazuh-manager-migrate.py inspect-source --dest {{ migrate_target_address | quote }}
+        executable: python3
+      register: migrate_source_inspected
+      changed_when: false
+      check_mode: false
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Record the source facts"
+      ansible.builtin.set_fact:
+        migrate_info: "{{ migrate_source_inspected.stdout | from_json }}"
+        migrate_version: "{{ (migrate_manager_observed.stdout | from_json).version }}"
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Read the source's /etc/hosts for the SIEM alias pin it must carry to the target"
+      ansible.builtin.slurp:
+        src: /etc/hosts
+      register: migrate_source_hosts
+      check_mode: false
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Inspect the target (read-only; it must be fresh, have room and free ports)"
+      ansible.builtin.script:
+        cmd: files/wazuh-manager-migrate.py inspect-target --source-bytes {{ hostvars[pilot_migrate_source].migrate_info.bytes | int }}
+        executable: python3
+      register: migrate_target_inspected
+      changed_when: false
+      check_mode: false
+      when: inventory_hostname == pilot_migrate_target
+      tags: [always]
+
+    - name: "Record the target facts"
+      ansible.builtin.set_fact:
+        migrate_target_info: "{{ migrate_target_inspected.stdout | from_json }}"
+      when: inventory_hostname == pilot_migrate_target
+      tags: [always]
+
+    - name: "Report the source for external tooling"
+      ansible.builtin.debug:
+        msg: >-
+          PILOT_MIGRATE_SOURCE host={{ inventory_hostname }} version={{ migrate_version }}
+          agents={{ migrate_info.agents | length }} active={{ migrate_info.active }}
+          bytes={{ migrate_info.bytes }} volumes={{ migrate_info.volumes | length }} reader=false
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
+    - name: "Report the target for external tooling"
+      ansible.builtin.debug:
+        msg: >-
+          PILOT_MIGRATE_TARGET host={{ inventory_hostname }} fresh={{ migrate_target_info.fresh | lower }}
+          free_bytes={{ migrate_target_info.free_bytes }}
+      when: inventory_hostname == pilot_migrate_target
+      tags: [always]
+
+    # The apply-mode gates live here, before any change, for BOTH hosts (each host checks its own
+    # environment group). Play B repeats them as defence in depth.
+    - name: "Gate: staging or prod requires explicit confirm (before any change)"
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires confirm flag. Pass -e confirm_staging=true or confirm_prod=true."
+      when: (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: stage must match this host's inventory environment group (before any change)"
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。
+      when: (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: prod requires recent staging attestation (before any change)"
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: staging attestation missing or older than 168h."
+      when:
+        - stage == 'prod'
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: the plan the operator confirmed is still the state of the source (when pilot hotfix passed one)"
+      ansible.builtin.assert:
+        that:
+          - pilot_migrate_confirmed_version == hostvars[pilot_migrate_source].migrate_version
+        fail_msg: >-
+          The source is at {{ hostvars[pilot_migrate_source].migrate_version }} now, but the plan that was
+          confirmed showed {{ pilot_migrate_confirmed_version }}; its state changed after the plan was shown.
+          Nothing was changed. Rerun `pilot hotfix wazuh-manager-migrate` to plan and confirm again.
+      when:
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - pilot_migrate_confirmed_version is defined
+      tags: [always]
+
+- name: Wazuh manager migration — move the stack from the source to the target
+  hosts: "{{ pilot_migrate_source }},{{ pilot_migrate_target }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+  pre_tasks:
+    # Defence in depth: Play A already made each of these refusals before any change.
+    - name: "Gate: staging or prod requires explicit confirm"
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires confirm flag. Pass -e confirm_staging=true or confirm_prod=true."
+      when: (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: stage must match this host's inventory environment group"
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。
+      when: (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: prod requires recent staging attestation"
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: staging attestation missing or older than 168h."
+      when:
+        - stage == 'prod'
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Allocate one owner for this migration's writer claims, key and journals"
+      ansible.builtin.command:
+        argv: [python3, -c, "import uuid; print(uuid.uuid4().hex)"]
+      register: migrate_owner_uuid
+      changed_when: false
+      check_mode: false
+      run_once: true
+      delegate_to: localhost
+      become: false
+      tags: [always]
+
+    - name: "Reset this run's state"
+      ansible.builtin.set_fact:
+        migrate_owner: "{{ migrate_owner_uuid.stdout }}"
+        migrate_writer_claimed: false
+        migrate_cutover_done: false
+        migrate_key_made: false
+        migrate_stop_state: {}
+        migrate_restore: {}
+        migrate_source_facts: {}
+      tags: [always]
+
+  tasks:
+    - name: "Migrate the stack, step by step (apply mode only)"
+      when:
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - not ansible_check_mode
+      block:
+        # Tags: every step that guards a later mutation carries that mutation's tags too (AGENTS.md §4.4).
+        - name: "Prepare the target host: the root-owned Wazuh transaction coordinator"
+          ansible.builtin.copy:
+            src: files/wazuh-transaction.py
+            dest: /usr/local/sbin/pilot-wazuh-transaction
+            owner: root
+            group: root
+            mode: "0700"
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C2, C3]
+
+        - name: "Prepare the target host: vm.max_map_count=262144 (the indexer's hard requirement)"
+          ansible.posix.sysctl:
+            name: vm.max_map_count
+            value: "262144"
+            sysctl_set: true
+            state: present
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C1, C12]
+
+        - name: "Find the SIEM alias pin the source carries (if any)"
+          ansible.builtin.set_fact:
+            migrate_siem_pin: >-
+              {{ (hostvars[pilot_migrate_source].migrate_source_hosts.content | b64decode)
+                 | regex_findall('(?m)^([0-9a-fA-F:.]+)[ \t]+siem-log-server[ \t]*$') | first | default('') }}
+          tags: [C1, C12]
+
+        - name: "Prepare the target host: pin the SIEM alias to the same address as on the source"
+          ansible.builtin.lineinfile:
+            path: /etc/hosts
+            regexp: '\ssiem-log-server$'
+            line: "{{ migrate_siem_pin }}\tsiem-log-server"
+            state: present
+          when:
+            - inventory_hostname == pilot_migrate_target
+            - migrate_siem_pin | length > 0
+          tags: [C1, C12]
+
+        - name: "Claim the host-wide Wazuh writer on this host (refuses while another writer owns it)"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-transaction.py writer-claim --component central
+              --owner {{ migrate_owner | quote }} --mode apply
+            executable: python3
+          register: migrate_claim
+          changed_when: false
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+
+        # always, so the release in the always: section can read it under any --tags selection
+        - name: "Record this play's successful writer claim"
+          ansible.builtin.set_fact:
+            migrate_writer_claimed: true
+          when: migrate_claim is defined and migrate_claim is succeeded and migrate_claim is not skipped
+          tags: [always]
+
+        - name: "Generate the temporary transfer key on the source"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py key-generate --owner {{ migrate_owner | quote }}
+            executable: python3
+          register: migrate_key
+          when: inventory_hostname == pilot_migrate_source
+          tags: [C7, C11]
+
+        - name: "Record that the source holds this run's key"
+          ansible.builtin.set_fact:
+            migrate_key_made: true
+          when: migrate_key is defined and migrate_key is succeeded and migrate_key is not skipped
+          tags: [always]
+
+        - name: "Authorize that key on the target: restrict, from the source address, forced untar into staging"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py key-install --owner {{ migrate_owner | quote }}
+              --public-key {{ (hostvars[pilot_migrate_source].migrate_key.stdout | from_json).public_key | quote }}
+              --source-address {{ hostvars[pilot_migrate_source].migrate_info.route_src | quote }}
+            executable: python3
+          register: migrate_key_installed
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C7, C11]
+
+        - name: "Read the target's ssh host key (the source trusts exactly this key; no first-use trust)"
+          ansible.builtin.slurp:
+            src: /etc/ssh/ssh_host_ed25519_key.pub
+          register: migrate_target_hostkey
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C7]
+
+        - name: "Prove the source can reach the target with the temporary key (an empty archive; nothing is stopped yet)"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py send --owner {{ migrate_owner | quote }} --probe
+              --host {{ migrate_target_address | quote }}
+              --host-key {{ (hostvars[pilot_migrate_target].migrate_target_hostkey.content | b64decode).split()[0:2] | join(' ') | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_source
+          changed_when: false
+          tags: [C7]
+
+        - name: "Pull the three images on the target and require the identity the source runs"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py pull-images --images
+              {{ hostvars[pilot_migrate_source].migrate_info.containers.values()
+                 | map(attribute='ref') | zip(hostvars[pilot_migrate_source].migrate_info.containers.values()
+                 | map(attribute='image_id')) | map('join', '=') | join(',') | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C1, C2]
+
+        # From here the source is down. Everything before this line changed nothing on the source.
+        - name: "Stop the source stack: manager, dashboard, let the indexer settle, record the counts, stop the indexer"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py stop-source --owner {{ migrate_owner | quote }}
+            executable: python3
+          register: migrate_stopped
+          when: inventory_hostname == pilot_migrate_source
+          tags: [C5, C6, C8, C13]
+
+        - name: "Record the source's state at the moment it stopped"
+          ansible.builtin.set_fact:
+            migrate_stop_state: "{{ migrate_stopped.stdout | from_json }}"
+          when:
+            - inventory_hostname == pilot_migrate_source
+            - migrate_stopped is defined
+          tags: [always]
+
+        - name: "Read the facts of the stopped source that the result marker needs"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py source-facts --etc-volume {{ migrate_info.etc_volume | quote }}
+            executable: python3
+          register: migrate_facts_read
+          when: inventory_hostname == pilot_migrate_source
+          changed_when: false
+          tags: [C4, C5, C6]
+
+        - name: "Record those facts"
+          ansible.builtin.set_fact:
+            migrate_source_facts: "{{ migrate_facts_read.stdout | from_json }}"
+          when:
+            - inventory_hostname == pilot_migrate_source
+            - migrate_facts_read is defined
+          tags: [always]
+
+        - name: "Back the stopped source up: a file manifest of every tree, then a tar of it, checksummed"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py backup --owner {{ migrate_owner | quote }}
+              --facts {{ {'compose': migrate_info.compose} | to_json | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_source
+          tags: [C7]
+
+        - name: "Send the backup to the target over the temporary key"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py send --owner {{ migrate_owner | quote }}
+              --host {{ migrate_target_address | quote }}
+              --host-key {{ (hostvars[pilot_migrate_target].migrate_target_hostkey.content | b64decode).split()[0:2] | join(' ') | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_source
+          tags: [C7]
+
+        - name: "Verify the staged copy against its checksums"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py stage-verify --owner {{ migrate_owner | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_target
+          changed_when: false
+          tags: [C7]
+
+        - name: "Restore the volumes and the compose root on the target and compare them with the source's manifest"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py restore --owner {{ migrate_owner | quote }}
+            executable: python3
+          register: migrate_restored
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C7]
+
+        - name: "Record the restore result"
+          ansible.builtin.set_fact:
+            migrate_restore: "{{ migrate_restored.stdout | from_json }}"
+          when:
+            - inventory_hostname == pilot_migrate_target
+            - migrate_restored is defined
+          tags: [always]
+
+        - name: "Gate: not one restored file differs from the source's manifest"
+          ansible.builtin.assert:
+            that:
+              - migrate_restore.manifest_mismatches | int == 0
+            fail_msg: >-
+              {{ migrate_restore.manifest_mismatches }} restored paths differ from the source's manifest;
+              the target is not an equal copy and is not started.
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C7]
+
+        - name: "Start the restored stack on the target and wait until it answers"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py start-target --owner {{ migrate_owner | quote }}
+              --working-dir {{ migrate_restore.compose.working_dir | quote }}
+              --config-files {{ migrate_restore.compose.config_files | join(',') | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C1, C12]
+
+        - name: "Observe the target's native Wazuh version and require the source's version"
+          ansible.builtin.script:
+            cmd: files/wazuh-transaction.py manager-version
+            executable: python3
+          register: migrate_target_version
+          when: inventory_hostname == pilot_migrate_target
+          changed_when: false
+          tags: [C2]
+
+        - name: "Gate: the target runs the version the source ran"
+          ansible.builtin.assert:
+            that:
+              - (migrate_target_version.stdout | from_json).version == hostvars[pilot_migrate_source].migrate_version
+            fail_msg: "The target's manager version is not the source's {{ hostvars[pilot_migrate_source].migrate_version }}."
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C2]
+
+        - name: "Verify the target stack with the coordinator (the same check as wazuh-manager.md C12)"
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/pilot-wazuh-transaction, central-verify]
+          when: inventory_hostname == pilot_migrate_target
+          changed_when: false
+          tags: [C3]
+
+        - name: "Observe the target's live data (nothing taken from what the helper just wrote)"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py observe-target
+            executable: python3
+          register: migrate_target_observed
+          when: inventory_hostname == pilot_migrate_target
+          changed_when: false
+          tags: [C4, C5, C6]
+
+        - name: "Gate: the target holds the source's enrollment keys, agent registry and alert documents"
+          ansible.builtin.assert:
+            that:
+              - (migrate_target_observed.stdout | from_json).client_keys_sha256 == hostvars[pilot_migrate_source].migrate_source_facts.client_keys_sha256
+              - (migrate_target_observed.stdout | from_json).agent_count | int == hostvars[pilot_migrate_source].migrate_stop_state.agent_count | int
+              - (migrate_target_observed.stdout | from_json).alerts_docs | int >= hostvars[pilot_migrate_source].migrate_stop_state.alerts_docs | int
+            fail_msg: >-
+              The target does not hold what the source held when it stopped (client.keys checksum,
+              agent registry rows or alert documents); the source is restarted and the target is cleaned.
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C4, C5, C6]
+
+        - name: "Write the result marker both spec checks and the cutover read (one per host)"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py write-result --data {{ migrate_result_data | to_json | quote }}
+            executable: python3
+          vars:
+            migrate_result_data:
+              role: "{{ 'source' if inventory_hostname == pilot_migrate_source else 'target' }}"
+              peer: "{{ pilot_migrate_target if inventory_hostname == pilot_migrate_source else pilot_migrate_source }}"
+              version: "{{ hostvars[pilot_migrate_source].migrate_version }}"
+              client_keys_sha256: "{{ hostvars[pilot_migrate_source].migrate_source_facts.client_keys_sha256 }}"
+              agent_count: "{{ hostvars[pilot_migrate_source].migrate_stop_state.agent_count | int }}"
+              alerts_docs: "{{ hostvars[pilot_migrate_source].migrate_stop_state.alerts_docs | int }}"
+              manifest_mismatches: "{{ hostvars[pilot_migrate_target].migrate_restore.manifest_mismatches | int }}"
+              volumes: "{{ hostvars[pilot_migrate_source].migrate_info.volumes | length }}"
+              active_agent_ids: "{{ hostvars[pilot_migrate_source].migrate_stop_state.active_agent_ids }}"
+              migrated_at: "{{ ansible_date_time.iso8601 | default('') }}"
+            executable: python3
+          tags: [C2, C4, C5, C6, C7, C9, C13]
+
+        - name: "Remove the target's staging copy (the source keeps its backup)"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py cleanup-staging --owner {{ migrate_owner | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_target
+          tags: [C7, C11]
+
+        # The cutover. From here the target is the data owner and the source must never start again.
+        - name: "Retire the source: restart policy no, migrated-away marker (the stack stays stopped, its data stays)"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-manager-migrate.py finish-source --owner {{ migrate_owner | quote }}
+              --target {{ pilot_migrate_target | quote }}
+              --version {{ migrate_version | quote }}
+            executable: python3
+          when: inventory_hostname == pilot_migrate_source
+          tags: [C8, C9, C10]
+
+        - name: "Record that the cutover happened"
+          ansible.builtin.set_fact:
+            migrate_cutover_done: true
+          when: inventory_hostname == pilot_migrate_source
+          tags: [always]
+
+      rescue:
+        # Before the cutover the source's data is untouched: bring it back and clean what this run created
+        # on the target. After it, the target owns the data and nothing here starts the source. These tasks
+        # run once, delegated, so they happen whichever host the failure was on (any_errors_fatal may leave
+        # the other host without a rescue of its own).
+        - name: "Restart the source stack (its data was never modified; only before the cutover)"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py resume-source --owner {{ migrate_owner | quote }}
+            executable: python3
+          delegate_to: "{{ pilot_migrate_source }}"
+          run_once: true
+          register: migrate_resumed
+          when:
+            - hostvars[pilot_migrate_source].migrate_writer_claimed | default(false) | bool
+            - not (hostvars[pilot_migrate_source].migrate_cutover_done | default(false) | bool)
+          failed_when: false
+          tags: [always]
+
+        - name: "Remove what this run created on the target"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py cleanup-target --owner {{ migrate_owner | quote }}
+            executable: python3
+          delegate_to: "{{ pilot_migrate_target }}"
+          run_once: true
+          register: migrate_cleaned
+          when:
+            - hostvars[pilot_migrate_target].migrate_writer_claimed | default(false) | bool
+            - not (hostvars[pilot_migrate_source].migrate_cutover_done | default(false) | bool)
+          failed_when: false
+          tags: [always]
+
+        - name: "Say exactly which state the hosts were left in"
+          ansible.builtin.debug:
+            msg: >-
+              The migration stopped on {{ inventory_hostname }}.
+              {% if hostvars[pilot_migrate_source].migrate_cutover_done | default(false) | bool %}
+              The source was already retired: it stays stopped and the target owns the data. Do NOT start the
+              source; finish the agent switch by rerunning the alias change (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+              {% else %}
+              The source restart was {{ 'done' if (migrate_resumed is defined and migrate_resumed is succeeded and migrate_resumed is not skipped and not (migrate_resumed.failed | default(false))) else 'not done or failed (see above)' }}
+              and the target cleanup was {{ 'done' if (migrate_cleaned is defined and migrate_cleaned is succeeded and migrate_cleaned is not skipped and not (migrate_cleaned.failed | default(false))) else 'not done or failed (see above)' }}.
+              Verify the source with the checks in docs/runbooks/hotfix-wazuh-manager-migrate.md before rerunning.
+              {% endif %}
+          run_once: true
+          tags: [always]
+
+        - name: "Fail the run (the rescue never turns a failure into success)"
+          ansible.builtin.fail:
+            msg: "Wazuh manager migration failed on {{ inventory_hostname }}; see the task above."
+          tags: [always]
+
+      always:
+        - name: "Remove this run's temporary transfer key on both hosts"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py key-remove --owner {{ migrate_owner | quote }}
+            executable: python3
+          delegate_to: "{{ item }}"
+          loop: ["{{ pilot_migrate_source }}", "{{ pilot_migrate_target }}"]
+          run_once: true
+          when: migrate_owner is defined
+          changed_when: false
+          failed_when: false
+          tags: [always, C11]
+
+        - name: "Release the Wazuh writer on every host that this play claimed it on"
+          ansible.builtin.script:
+            cmd: files/wazuh-transaction.py writer-release --owner {{ migrate_owner | quote }}
+            executable: python3
+          delegate_to: "{{ item }}"
+          loop: ["{{ pilot_migrate_source }}", "{{ pilot_migrate_target }}"]
+          run_once: true
+          when: hostvars[item].migrate_writer_claimed | default(false) | bool
+          changed_when: false
+          tags: [always, C11]
+
+- name: Wazuh manager migration — move the agents to the target, wait for them, report
+  hosts: "{{ pilot_migrate_source }},{{ pilot_migrate_target }},wazuh-fim"
+  become: true
+  gather_facts: true
+  any_errors_fatal: false
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+    migrate_manager_alias: wazuh-manager
+    migrate_agent_wait_seconds: 180
+  pre_tasks:
+    - name: "Gate: staging or prod requires explicit confirm"
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires confirm flag. Pass -e confirm_staging=true or confirm_prod=true."
+      when: (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: stage must match this host's inventory environment group"
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。
+      when: (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+    - name: "Gate: prod requires recent staging attestation"
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: staging attestation missing or older than 168h."
+      when:
+        - stage == 'prod'
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+      tags: [always]
+
+  tasks:
+    - name: "Reset this host's agent outcome"
+      ansible.builtin.set_fact:
+        migrate_agent_outcome: skipped
+        migrate_agent_switch: false
+      tags: [always]
+
+    - name: "Read this agent's manager alias pin (read-only)"
+      ansible.builtin.slurp:
+        src: /etc/hosts
+      register: migrate_agent_hosts
+      check_mode: false
+      when: "'wazuh-fim' in group_names"
+      tags: [always]
+
+    - name: "Decide whether this agent points at the source (the alias is pinned to one of the source's addresses)"
+      ansible.builtin.set_fact:
+        migrate_agent_switch: >-
+          {{ (migrate_agent_hosts.content | b64decode)
+             | regex_findall('(?m)^([0-9a-fA-F:.]+)[ \t]+' ~ migrate_manager_alias ~ '[ \t]*$')
+             | select('in', hostvars[pilot_migrate_source].ansible_all_ipv4_addresses | default([]))
+             | list | length > 0 }}
+      when: "'wazuh-fim' in group_names"
+      tags: [always]
+
+    - name: "Move this agent's manager alias to the target and restart the agent"
+      when:
+        - "'wazuh-fim' in group_names"
+        - migrate_agent_switch | bool
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - not ansible_check_mode
+      block:
+        - name: "Pin the manager alias to the target's address"
+          ansible.builtin.lineinfile:
+            path: /etc/hosts
+            regexp: '\s{{ migrate_manager_alias }}$'
+            line: "{{ hostvars[pilot_migrate_source].migrate_target_address }}\t{{ migrate_manager_alias }}"
+            state: present
+          register: migrate_agent_pinned
+          tags: [C13]
+
+        - name: "Restart the agent so it reconnects to the target"
+          ansible.builtin.systemd:
+            name: wazuh-agent
+            state: restarted
+          register: migrate_agent_restarted
+          tags: [C13]
+
+        - name: "Record that this agent was moved"
+          ansible.builtin.set_fact:
+            migrate_agent_outcome: switched
+          tags: [always]
+      rescue:
+        - name: "Record that this agent could not be moved"
+          ansible.builtin.set_fact:
+            migrate_agent_outcome: failed
+          tags: [always]
+
+    - name: "Report this agent for external tooling"
+      ansible.builtin.debug:
+        msg: >-
+          PILOT_MIGRATE_AGENT host={{ inventory_hostname }}
+          outcome={{ migrate_agent_outcome if (pilot_migrate_mode | default('apply')) == 'apply'
+                     else ('would-switch' if migrate_agent_switch | bool else 'skipped') }}
+      when: "'wazuh-fim' in group_names"
+      tags: [always]
+
+    - name: "Wait for the agents that were Active on the source to be Active on the target"
+      ansible.builtin.script:
+        cmd: >-
+          files/wazuh-manager-migrate.py observe-target --wait-agents {{ migrate_agent_wait_seconds }}
+          --agent-ids {{ (hostvars[pilot_migrate_source].migrate_stop_state | default({})).active_agent_ids | default([]) | join(',') | quote }}
+        executable: python3
+      register: migrate_agents_observed
+      when:
+        - inventory_hostname == pilot_migrate_target
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
+      tags: [C13]
+
+    - name: "Count the agents moved and the agents still pending"
+      ansible.builtin.set_fact:
+        migrate_switched: >-
+          {{ ansible_play_hosts_all | map('extract', hostvars, 'migrate_agent_outcome')
+             | select('equalto', 'switched') | list | length }}
+        migrate_pending_ids: >-
+          {{ (hostvars[pilot_migrate_source].migrate_stop_state | default({})).active_agent_ids | default([])
+             | difference((migrate_agents_observed.stdout | default('{}') | from_json).active_agent_ids | default([])) }}
+      when:
+        - inventory_hostname == pilot_migrate_target
+        - (pilot_migrate_mode | default('apply')) == 'apply'
+        - not ansible_check_mode
+        - migrate_agents_observed is defined
+      tags: [always]
+
+    - name: "Report the outcome for external tooling"
+      ansible.builtin.debug:
+        msg: >-
+          PILOT_MIGRATE_RESULT outcome={{ 'migrated' if (pilot_migrate_mode | default('apply')) == 'apply' and not ansible_check_mode else 'would-migrate' }}
+          source={{ pilot_migrate_source }} target={{ pilot_migrate_target }}
+          version={{ hostvars[pilot_migrate_source].migrate_version }}
+          agents_switched={{ migrate_switched | default(0) }} agents_pending={{ migrate_pending_ids | default([]) | length }}
+      when: inventory_hostname == pilot_migrate_target
+      tags: [always]
+
+    - name: "Fail the run when an agent that was Active on the source is not Active on the target"
+      ansible.builtin.fail:
+        msg: >-
+          Agents {{ migrate_pending_ids | join(', ') }} were Active on {{ pilot_migrate_source }} but are not Active on
+          {{ pilot_migrate_target }}. The data is on the target and the source stays stopped; point those agents at
+          {{ pilot_migrate_target }} (agents outside the inventory's wazuh-fim group are not moved by this run).
+      when:
+        - inventory_hostname == pilot_migrate_target
+        - migrate_pending_ids | default([]) | length > 0
+      tags: [always]

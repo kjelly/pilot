@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+"""Wazuh manager migration helper (pilot hotfix wazuh-manager-migrate).
+
+Runs as root on the source (A) or the target (B) manager host through
+ansible.builtin.script, driven by playbooks/apply/wazuh-manager-migrate-hotfix.yml.
+Spec: docs/verification/wazuh-manager-migrate-hotfix.md.
+
+The single-node Wazuh stack (manager, indexer and dashboard containers of the
+compose project `single-node`) is moved by a COLD copy: the source containers are
+stopped, every persistent volume and the compose root are archived with a
+file-level manifest, the archives travel from A to B over a temporary ssh key whose
+only permission on B is "untar into the staging directory", B restores them and
+compares what it restored with the manifest taken from A's live files. A's data is
+never modified: it only stops, and keeps everything as the recovery point.
+
+Actions (A = source, B = target)
+  inspect-source   A  read-only: containers, volumes, compose root, agents, size, free space
+  inspect-target   B  read-only: B is fresh (no trace of a central stack), has room and free ports
+  key-generate     A  temporary ed25519 key pair for this run
+  key-install      B  authorize that key: restrict, from=<A>, forced command = untar into staging
+  key-remove       A,B remove this run's key (or every pilot-wazuh-migrate key with --all)
+  pull-images      B  pull the three images and require the identity A runs
+  stop-source      A  stop manager, dashboard, let the indexer settle, record counts, stop indexer
+  resume-source    A  undo stop-source (used while A's data is still the only copy)
+  backup           A  manifest every tree, tar it, checksum everything
+  send             A  stream the backup to B (--probe sends an empty archive)
+  stage-verify     B  checksum what arrived against the manifest
+  restore          B  create the volumes, extract, compare with the manifest
+  start-target     B  compose up, wait until the stack answers
+  observe-target   B  facts the result marker needs (read live, from the running stack)
+  write-result     A,B the result marker the spec rows compare against
+  finish-source    A  leave A stopped for good: restart policy no, migrated-away marker
+  cleanup-target   B  remove what this run created on B (failure before the cutover)
+  cleanup-staging  B  remove B's staging copy after a verified migration
+  journal          A,B record the phase this run reached
+
+Every action refuses on anything it does not recognise. Refusals are typed JSON
+({"error", "error_kind"}) with exit 1; tool stderr is never echoed (it may carry
+private values). The constants below are duplicated from wazuh-transaction.py and
+wazuh-manager-apply.yml on purpose (neither is touched);
+internal/spec/wazuh_manager_migrate_regression_test.go locks them equal.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path('/var/backups/pilot/wazuh')
+PROJECT = 'single-node'
+SERVICES = ('manager', 'indexer', 'dashboard')
+CONTAINERS = {name: 'single-node-wazuh.' + name + '-1' for name in SERVICES}
+STOP_ORDER = ('manager', 'dashboard', 'indexer')
+START_ORDER = ('indexer', 'manager', 'dashboard')
+COMPOSE_ROOT = Path('/opt/pilot/wazuh-docker')
+COORDINATOR = Path('/usr/local/sbin/pilot-wazuh-transaction')
+STAGING = ROOT / 'migrate-staging'
+OUT_PREFIX = 'migrate-out-'
+KEY_PREFIX = 'migrate-key-'
+JOURNAL = ROOT / 'migration-active.json'
+RESULT = ROOT / 'migration-result.json'
+AWAY = ROOT / 'migrated-away.json'
+KEY_MARK = 'pilot-wazuh-migrate'
+WRITER_MARKERS = ('writer-active.json', 'agent-active.json', 'central-active.json')
+SERVER_PORTS = (1514, 1515, 55000)
+AUTHORIZED_KEYS = Path('/root/.ssh/authorized_keys')
+READER_TAG = 'pilot-wazuh-alert:'
+RSYSLOG_DIR = Path('/etc/rsyslog.d')
+INDEXER_CERTS = '/usr/share/wazuh-indexer/config/certs/'
+INDEXER_URL = 'https://wazuh.indexer:9200'
+OWNER = re.compile(r'^[a-f0-9]{32}$')
+AGENT_LINE = re.compile(r'^\s*ID: ([0-9]{3,}), Name: ([^,]+), IP: ([^,]+), (\S+)\s*$', re.M)
+SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+SAFE_REF = re.compile(r'^[a-z0-9][a-z0-9._/-]{0,127}(:[A-Za-z0-9_.-]{1,64})?$')
+IMAGE_ID = re.compile(r'^sha256:[a-f0-9]{64}$')
+PERMIT_KEYS = ('yes', 'prohibit-password', 'without-password', 'forced-commands-only')
+# Cold archives are uncompressed: need size plus 20% and 1 GiB (the formula of wazuh-transaction.py capacity()).
+HEADROOM = 1.2
+FLOOR = 1024 ** 3
+TAR_ARGS = ['--acls', '--xattrs', '--xattrs-include=*', '--selinux', '--numeric-owner']
+RESULT_KEYS = {
+    'role': str, 'peer': str, 'version': str, 'client_keys_sha256': str, 'agent_count': int,
+    'alerts_docs': int, 'manifest_mismatches': int, 'volumes': int, 'active_agent_ids': list,
+    'migrated_at': str,
+}
+
+
+class Refused(RuntimeError):
+    """A typed, fixed-text refusal. Never built from tool output."""
+
+
+def typed_error(kind, text):
+    assert kind in ('refused', 'native')
+    return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:300], 'error_kind': kind}
+
+
+class Runner:
+    def run(self, argv, allowed=(0,), timeout=300, operation=None, input=None):
+        label = operation or str(argv[0])
+        try:
+            result = subprocess.run([str(a) for a in argv], text=True, capture_output=True, timeout=timeout,
+                                    input=input, env=dict(os.environ, LC_ALL='C'))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Refused('operation unavailable or timed out: ' + label) from exc
+        if result.returncode not in allowed:
+            raise Refused('operation failed: ' + label + ' rc=' + str(result.returncode))
+        return result
+
+    def json(self, argv, **kwargs):
+        try:
+            return json.loads(self.run(argv, **kwargs).stdout)
+        except (ValueError, TypeError) as exc:
+            raise Refused('invalid native JSON probe') from exc
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def atomic_write(path, text, mode=0o600):
+    path = Path(path)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(name, mode)
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+
+
+def private_dir(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if path.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+        raise Refused('a migration directory is not a root-owned directory')
+    os.chmod(path, 0o700)
+    return path
+
+
+def tree_manifest(root):
+    """(relative path -> type, size, mode, owner and sha256 or link target) for a tree.
+
+    Sockets are skipped (tar does not carry them either); everything else is recorded, so a restored
+    tree is compared with what the live source held, not with what tar happened to write.
+    """
+    root = Path(root)
+    entries = {}
+    for current, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            path = Path(current) / name
+            info = path.lstat()
+            rel = str(path.relative_to(root))
+            mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISSOCK(info.st_mode):
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                entries[rel] = {'t': 'l', 'm': mode, 'u': info.st_uid, 'g': info.st_gid, 'l': os.readlink(path)}
+            elif stat.S_ISDIR(info.st_mode):
+                entries[rel] = {'t': 'd', 'm': mode, 'u': info.st_uid, 'g': info.st_gid}
+            elif stat.S_ISREG(info.st_mode):
+                entries[rel] = {'t': 'f', 'm': mode, 'u': info.st_uid, 'g': info.st_gid,
+                                's': info.st_size, 'h': digest(path)}
+            else:
+                entries[rel] = {'t': 'o', 'm': mode, 'u': info.st_uid, 'g': info.st_gid}
+    return entries
+
+
+def compare_manifests(expected, observed):
+    """Every path whose record differs, is missing, or is extra; the top level directory itself is not listed."""
+    bad = [path for path in expected if expected[path] != observed.get(path)]
+    bad += [path for path in observed if path not in expected]
+    return sorted(set(bad))
+
+
+class Host:
+    def __init__(self, runner=None):
+        self.r = runner or Runner()
+
+    # -- observation (read-only) ---------------------------------------------------
+
+    def docker_root(self):
+        out = self.r.run(['docker', 'info', '--format', '{{.DockerRootDir}}'], timeout=60).stdout.strip()
+        if not out.startswith('/'):
+            raise Refused('docker root directory unknown')
+        return Path(os.path.realpath(out))
+
+    def writer_idle(self, owner=''):
+        """Refuse while any Wazuh writer or unfinished transaction owns the host.
+
+        A mutating action runs under the writer claim this hotfix took itself, so it names its owner and
+        exactly that one writer marker is accepted; a read-only inspection names none and accepts nothing.
+        Journals (agent-active.json, central-active.json) are never accepted: they mean an interrupted
+        transaction that needs its own recovery.
+        """
+        for name in WRITER_MARKERS:
+            path = ROOT / name
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if name == 'writer-active.json' and owner and self.owns_writer(path, owner):
+                continue
+            raise Refused('a Wazuh writer or unfinished transaction is active on this host (' + name
+                          + '); recover or finish it before the migration')
+        if owner and not (ROOT / 'writer-active.json').exists():
+            raise Refused('this migration does not hold the Wazuh writer claim it must run under')
+
+    @staticmethod
+    def owns_writer(path, owner):
+        if path.is_symlink() or not OWNER.fullmatch(owner):
+            return False
+        try:
+            item = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        return isinstance(item, dict) and item.get('owner') == owner and item.get('component') == 'central'
+
+    def containers(self):
+        """name -> inspect record for every one of the three containers that exists; refuses unknown extras."""
+        found = {}
+        for service, name in CONTAINERS.items():
+            result = self.r.run(['docker', 'inspect', name], allowed=(0, 1), timeout=60)
+            if result.returncode == 1:
+                continue
+            try:
+                found[service] = json.loads(result.stdout)[0]
+            except (ValueError, IndexError) as exc:
+                raise Refused('invalid native JSON probe') from exc
+        return found
+
+    def project_volumes(self):
+        """The persistent volumes of the compose project, each proven local, label-owned and under the docker root."""
+        root = self.docker_root()
+        names = self.r.run(['docker', 'volume', 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + PROJECT],
+                           timeout=60).stdout.split()
+        volumes = []
+        for name in sorted(names):
+            if not SAFE_NAME.fullmatch(name):
+                raise Refused('unsafe persistent volume name')
+            info = self.r.json(['docker', 'volume', 'inspect', name], timeout=60)[0]
+            labels = info.get('Labels') or {}
+            if (info.get('Driver') != 'local' or info.get('Options')
+                    or labels.get('com.docker.compose.project') != PROJECT
+                    or Path(info.get('Mountpoint', '')) != root / 'volumes' / name / '_data'):
+                raise Refused('unowned or non-local persistent volume')
+            volumes.append({'name': name, 'mountpoint': str(root / 'volumes' / name / '_data'), 'labels': labels})
+        return volumes
+
+    def tree_bytes(self, paths):
+        size = 0
+        for path in paths:
+            out = self.r.run(['du', '-sx', '--block-size=1', str(path)], timeout=600).stdout.split()
+            try:
+                size += int(out[0])
+            except (ValueError, IndexError) as exc:
+                raise Refused('invalid size probe') from exc
+        return size
+
+    @staticmethod
+    def free_bytes(path):
+        return shutil.disk_usage(path).free
+
+    def need(self, size):
+        return int(size * HEADROOM + FLOOR)
+
+    def reader_present(self):
+        """A host rsyslog reader of the Wazuh alerts (wazuh-alert-forward.yml tags every line it forwards)."""
+        if not RSYSLOG_DIR.is_dir():
+            return False
+        for path in sorted(RSYSLOG_DIR.iterdir()):
+            try:
+                if path.is_file() and READER_TAG in path.read_text(errors='replace'):
+                    return True
+            except OSError:
+                raise Refused('cannot read the rsyslog configuration to rule out a host reader')
+        return False
+
+    def agents(self):
+        """Registered agents as (id, name, ip, status, version) from the running manager (server row excluded)."""
+        out = self.r.run(['docker', 'exec', CONTAINERS['manager'], '/var/ossec/bin/agent_control', '-l'],
+                         timeout=120).stdout
+        agents = []
+        for ident, name, ip, status in AGENT_LINE.findall(out):
+            if ident == '000':
+                continue
+            info = self.r.run(['docker', 'exec', CONTAINERS['manager'], '/var/ossec/bin/agent_control', '-i', ident],
+                              timeout=120).stdout
+            found = re.search(r'Client version: (.*)', info)
+            agents.append({'id': ident, 'name': name, 'ip': ip, 'status': status,
+                           'version': found.group(1).strip() if found else '(null)'})
+        return agents
+
+    def agent_rows(self):
+        """The server row included: the same count `agent_control -l | grep -c '^   ID:'` gives the spec."""
+        out = self.r.run(['docker', 'exec', CONTAINERS['manager'], '/var/ossec/bin/agent_control', '-l'],
+                         timeout=120).stdout
+        return sum(1 for line in out.splitlines() if line.startswith('   ID:'))
+
+    def indexer_get(self, path):
+        """(HTTP status, body) of a GET to the indexer with the admin client certificate."""
+        argv = ['docker', 'exec', CONTAINERS['indexer'], 'curl', '-sk', '--max-time', '60', '-w', '\n%{http_code}',
+                '--cacert', INDEXER_CERTS + 'root-ca.pem', '--cert', INDEXER_CERTS + 'admin.pem',
+                '--key', INDEXER_CERTS + 'admin-key.pem', INDEXER_URL + path]
+        out = self.r.run(argv, timeout=120).stdout
+        body, _, code = out.rpartition('\n')
+        try:
+            return int(code), body
+        except ValueError as exc:
+            raise Refused('invalid indexer response') from exc
+
+    def indexer_post(self, path):
+        argv = ['docker', 'exec', CONTAINERS['indexer'], 'curl', '-sk', '--max-time', '120', '-X', 'POST',
+                '-o', '/dev/null', '-w', '%{http_code}', '--cacert', INDEXER_CERTS + 'root-ca.pem',
+                '--cert', INDEXER_CERTS + 'admin.pem', '--key', INDEXER_CERTS + 'admin-key.pem', INDEXER_URL + path]
+        return int(self.r.run(argv, timeout=180).stdout.strip() or 0)
+
+    def alerts_docs(self):
+        code, body = self.indexer_get('/wazuh-alerts-*/_count')
+        if code == 404:
+            return 0
+        if code != 200:
+            raise Refused('indexer document count unavailable')
+        try:
+            return int(json.loads(body)['count'])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Refused('invalid indexer count response') from exc
+
+    def indices(self):
+        code, body = self.indexer_get('/_cat/indices?format=json&h=index,health,docs.count')
+        if code != 200:
+            raise Refused('indexer index listing unavailable')
+        try:
+            rows = json.loads(body)
+            return {row['index']: {'health': row['health'], 'docs': int(row['docs.count'] or 0)} for row in rows}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Refused('invalid indexer index listing') from exc
+
+    def compose_location(self, containers):
+        labels = containers['manager']['Config']['Labels']
+        working = labels.get('com.docker.compose.project.working_dir', '')
+        configs = labels.get('com.docker.compose.project.config_files', '')
+        files = [item for item in configs.split(',') if item]
+        if (not working or not files or labels.get('com.docker.compose.project') != PROJECT
+                or not Path(working).is_absolute()):
+            raise Refused('the manager container has no usable compose project labels')
+        try:
+            Path(os.path.realpath(working)).relative_to(COMPOSE_ROOT)
+        except ValueError as exc:
+            raise Refused('the compose project is not under ' + str(COMPOSE_ROOT)) from exc
+        return {'working_dir': working, 'config_files': files}
+
+    @staticmethod
+    def route_source(dest):
+        """The address this host uses to reach dest (what B will see as the client address)."""
+        result = subprocess.run(['ip', '-4', 'route', 'get', dest], text=True, capture_output=True, timeout=30)
+        found = re.search(r'\bsrc ([0-9.]+)', result.stdout)
+        if result.returncode != 0 or not found:
+            raise Refused('no route from this host to the target address')
+        return found.group(1)
+
+    def listening(self, port):
+        out = self.r.run(['ss', '-ltn'], timeout=30).stdout
+        return any(re.search(r':' + str(port) + r'\s', line) for line in out.splitlines())
+
+    # -- actions ------------------------------------------------------------------
+
+    def inspect_source(self, dest=''):
+        if (AWAY.exists() or AWAY.is_symlink()):
+            raise Refused('this host already migrated its Wazuh manager away; see migrated-away.json')
+        self.writer_idle()
+        found = self.containers()
+        if sorted(found) != sorted(SERVICES):
+            raise Refused('the manager, indexer and dashboard containers are not all present')
+        for service, record in found.items():
+            if not record['State']['Running']:
+                raise Refused('the ' + service + ' container is not running')
+        if self.reader_present():
+            raise Refused('a host rsyslog reader of the Wazuh alerts is configured; the migration does not carry its state')
+        volumes = self.project_volumes()
+        if not volumes:
+            raise Refused('the stack has no persistent volumes to migrate')
+        compose = self.compose_location(found)
+        agents = self.agents()
+        null = [a['id'] for a in agents if a['version'] in ('(null)', '')]
+        if null:
+            raise Refused('unknown agent version in the manager registry (agent ID ' + null[0]
+                          + '); fix the registry before migrating')
+        mounts = {m['Destination']: m.get('Name', '') for m in found['manager']['Mounts'] if m['Type'] == 'volume'}
+        etc_volume = mounts.get('/var/ossec/etc', '')
+        if etc_volume not in [v['name'] for v in volumes]:
+            raise Refused('the manager etc volume is not one of the project volumes')
+        paths = [v['mountpoint'] for v in volumes] + [str(COMPOSE_ROOT)]
+        size = self.tree_bytes(paths)
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return {
+            'containers': {s: {'ref': r['Config']['Image'], 'image_id': r['Image']} for s, r in found.items()},
+            'volumes': [{'name': v['name'], 'labels': v['labels']} for v in volumes],
+            'compose': compose, 'etc_volume': etc_volume, 'bytes': size,
+            'root_free_bytes': self.free_bytes(ROOT), 'need_bytes': self.need(size),
+            'agents': agents, 'active': sum(1 for a in agents if a['status'].startswith('Active')),
+            'docker_root': str(self.docker_root()),
+            'route_src': self.route_source(dest) if dest else '',
+        }
+
+    def inspect_target(self, source_bytes):
+        self.writer_idle()
+        if not shutil.which('docker') or not shutil.which('ss'):
+            raise Refused('docker or ss is not available on the target')
+        self.r.run(['docker', 'compose', 'version'], timeout=60)
+        if self.containers():
+            raise Refused('the target already has a Wazuh central container')
+        if self.project_volumes():
+            raise Refused('the target already has Wazuh central volumes')
+        leftovers = self.r.run(['docker', 'ps', '-aq', '--filter', 'name=single-node-wazuh'], timeout=60).stdout.split()
+        if leftovers:
+            raise Refused('the target already has Wazuh central containers')
+        for path in (COMPOSE_ROOT, STAGING, JOURNAL, AWAY):
+            if path.exists() or path.is_symlink():
+                raise Refused('the target already has a trace of a Wazuh central stack (' + str(path) + ')')
+        for port in SERVER_PORTS:
+            if self.listening(port):
+                raise Refused('a port the Wazuh manager needs is already in use on the target (' + str(port) + ')')
+        root = self.docker_root()
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        need = self.need(source_bytes)
+        staging_free, docker_free = self.free_bytes(ROOT), self.free_bytes(root)
+        same = os.stat(ROOT).st_dev == os.stat(root).st_dev
+        if (same and staging_free < need * 2) or (not same and (staging_free < need or docker_free < need)):
+            raise Refused('insufficient capacity on the target for the staging copy and the restored data')
+        return {'fresh': True, 'docker_root': str(root), 'free_bytes': docker_free, 'need_bytes': need}
+
+    def key_generate(self, owner):
+        self.check_owner(owner)
+        private_dir(ROOT)
+        path = ROOT / (KEY_PREFIX + owner)
+        for name in (path, Path(str(path) + '.pub')):
+            if name.exists() or name.is_symlink():
+                raise Refused('a migration key already exists for this owner')
+        self.r.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', KEY_MARK + '-' + owner, '-f', str(path)],
+                   timeout=60)
+        os.chmod(path, 0o600)
+        return {'public_key': Path(str(path) + '.pub').read_text().strip()}
+
+    def key_install(self, owner, public_key, source_address):
+        self.check_owner(owner)
+        if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{20,} ' + KEY_MARK + '-' + owner, public_key):
+            raise Refused('the public key is not this migration key')
+        if not re.fullmatch(r'[0-9a-f:.]{3,45}', source_address):
+            raise Refused('the source address is not a numeric address')
+        mode = ''
+        for line in self.r.run(['sshd', '-T'], timeout=60).stdout.splitlines():
+            if line.startswith('permitrootlogin '):
+                mode = line.split()[1]
+        if mode not in PERMIT_KEYS:
+            raise Refused('the target sshd does not allow root login with a key; the migration needs it')
+        private_dir(STAGING)
+        ssh_dir = AUTHORIZED_KEYS.parent
+        ssh_dir.mkdir(mode=0o700, exist_ok=True)
+        line = ('restrict,from="' + source_address + '",command="tar -xpf - -C ' + str(STAGING)
+                + ' --no-same-owner" ' + public_key + '\n')
+        current = AUTHORIZED_KEYS.read_text() if AUTHORIZED_KEYS.exists() else ''
+        if KEY_MARK + '-' + owner in current:
+            raise Refused('a migration key for this owner is already authorized')
+        atomic_write(AUTHORIZED_KEYS, current + ('' if not current or current.endswith('\n') else '\n') + line)
+        return {'changed': True}
+
+    def key_remove(self, owner, everything=False):
+        removed = False
+        if AUTHORIZED_KEYS.exists():
+            text = AUTHORIZED_KEYS.read_text()
+            marker = KEY_MARK + '-' if everything else KEY_MARK + '-' + owner
+            kept = [line for line in text.splitlines(True) if marker not in line]
+            if len(kept) != len(text.splitlines(True)):
+                atomic_write(AUTHORIZED_KEYS, ''.join(kept))
+                removed = True
+        for path in sorted(ROOT.glob(KEY_PREFIX + ('*' if everything else owner + '*'))) if ROOT.is_dir() else []:
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+                removed = True
+        return {'changed': removed}
+
+    def pull_images(self, pairs):
+        for ref, want in pairs:
+            if not SAFE_REF.fullmatch(ref) or not IMAGE_ID.fullmatch(want):
+                raise Refused('unsafe image reference or identity')
+            self.r.run(['docker', 'pull', ref], timeout=3600)
+            got = self.r.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', ref], timeout=60).stdout.strip()
+            if got != want:
+                raise Refused('the image the target obtains is not the image the source runs (' + ref + ')')
+        return {'changed': True}
+
+    def stop_source(self, owner):
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        found = self.containers()
+        for service in SERVICES:
+            if service not in found or not found[service]['State']['Running']:
+                raise Refused('the stack is not running; refusing to start a migration')
+        self.journal(owner, 'source', 'stopping')
+        # The expectations C5 and C13 compare against can only be measured while the manager still answers.
+        agent_count = self.agent_rows()
+        active = [a['id'] for a in self.agents() if a['status'].startswith('Active')]
+        for service in ('manager', 'dashboard'):
+            self.r.run(['docker', 'stop', '-t', '120', CONTAINERS[service]], timeout=300)
+        self.indexer_post('/_refresh')
+        previous, counts = -1, -1
+        for _ in range(24):
+            counts = self.alerts_docs()
+            if counts == previous:
+                break
+            previous = counts
+            time.sleep(5)
+        else:
+            raise Refused('the indexer document count did not settle after the manager stopped')
+        state = {'alerts_docs': counts, 'indices': self.indices(), 'agent_count': agent_count,
+                 'active_agent_ids': active}
+        self.indexer_post('/_flush')
+        self.r.run(['docker', 'stop', '-t', '300', CONTAINERS['indexer']], timeout=600)
+        for service in SERVICES:
+            if self.containers()[service]['State']['Running']:
+                raise Refused('a container is still running after the stop')
+        self.journal(owner, 'source', 'stopped')
+        return state
+
+    def resume_source(self, owner):
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        found = self.containers()
+        for service in START_ORDER:
+            if service in found and not found[service]['State']['Running']:
+                self.r.run(['docker', 'start', CONTAINERS[service]], timeout=300)
+            if service == 'indexer':
+                self.wait_indexer()
+        self.journal(owner, 'source', 'resumed')
+        return {'changed': True}
+
+    def wait_indexer(self, seconds=600):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            try:
+                code, _ = self.indexer_get('/_cluster/health')
+                if code == 200:
+                    return
+            except Refused:
+                pass
+            time.sleep(5)
+        raise Refused('the indexer did not become ready')
+
+    def backup(self, owner, facts):
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        found = self.containers()
+        if any(r['State']['Running'] for r in found.values()):
+            raise Refused('the stack must be stopped before the cold backup')
+        volumes = self.project_volumes()
+        paths = [v['mountpoint'] for v in volumes] + [str(COMPOSE_ROOT)]
+        size = self.tree_bytes(paths)
+        if self.free_bytes(ROOT) < self.need(size):
+            raise Refused('insufficient backup capacity before downtime')
+        out = private_dir(ROOT / (OUT_PREFIX + owner))
+        if any(out.iterdir()):
+            raise Refused('the backup directory is not empty')
+        trees = []
+        for kind, name, source, labels in ([('volume', v['name'], Path(v['mountpoint']), v['labels']) for v in volumes]
+                                           + [('compose', 'compose', COMPOSE_ROOT, {})]):
+            files = tree_manifest(source)
+            files_name = 'files-' + name + '.json'
+            atomic_write(out / files_name, json.dumps(files, sort_keys=True))
+            tar_name = ('vol-' if kind == 'volume' else '') + name + '.tar'
+            self.r.run(['tar', *TAR_ARGS, '--sparse', '-cpf', str(out / tar_name), '-C', str(source), '.'], timeout=7200)
+            self.r.run(['tar', '-tf', str(out / tar_name)], timeout=1800)
+            trees.append({'kind': kind, 'name': name, 'tar': tar_name, 'tar_sha256': digest(out / tar_name),
+                          'files': files_name, 'files_sha256': digest(out / files_name),
+                          'file_count': len(files), 'labels': labels})
+        manifest = {'version': 1, 'owner': owner, 'docker_root_source': str(self.docker_root()),
+                    'compose_root': str(COMPOSE_ROOT), 'trees': trees, 'facts': facts}
+        atomic_write(out / 'manifest.json', json.dumps(manifest, sort_keys=True))
+        atomic_write(out / 'manifest.sha256', digest(out / 'manifest.json') + '\n')
+        self.journal(owner, 'source', 'backed-up')
+        return {'dir': str(out), 'bytes': size, 'trees': len(trees)}
+
+    def send(self, owner, host, host_key, probe):
+        self.check_owner(owner)
+        if not re.fullmatch(r'[0-9a-f:.]{3,45}', host):
+            raise Refused('the target address is not a numeric address')
+        if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{20,}', host_key):
+            raise Refused('the target host key is not an ed25519 public key')
+        key = ROOT / (KEY_PREFIX + owner)
+        if not key.is_file():
+            raise Refused('this migration has no key')
+        with tempfile.TemporaryDirectory(prefix='pilot-migrate-kh-', dir=str(ROOT)) as tmp:
+            known = Path(tmp) / 'known_hosts'
+            known.write_text(host + ' ' + host_key + '\n')
+            ssh = ['ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+                   '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(known),
+                   '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=30', 'root@' + host, 'true']
+            if probe:
+                tar = ['tar', '-cf', '-', '-T', '/dev/null']
+            else:
+                out = ROOT / (OUT_PREFIX + owner)
+                if not (out / 'manifest.json').is_file():
+                    raise Refused('there is no backup to send')
+                tar = ['tar', '-cf', '-', '-C', str(out), '.']
+            try:
+                producer = subprocess.Popen(tar, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                consumer = subprocess.run(ssh, stdin=producer.stdout, capture_output=True, timeout=14400)
+                producer.stdout.close()
+                produced = producer.wait(timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise Refused('the transfer to the target failed or timed out') from exc
+        if consumer.returncode != 0 or produced != 0:
+            raise Refused('the transfer to the target failed')
+        return {'changed': not probe}
+
+    def stage_verify(self, owner):
+        self.check_owner(owner)
+        manifest = self.load_manifest(owner)
+        expected = {'manifest.json', 'manifest.sha256'}
+        for tree in manifest['trees']:
+            expected |= {tree['tar'], tree['files']}
+            for field, name in (('tar_sha256', tree['tar']), ('files_sha256', tree['files'])):
+                if digest(STAGING / name) != tree[field]:
+                    raise Refused('a staged file does not match its checksum (' + name + ')')
+        present = {p.name for p in STAGING.iterdir()}
+        if present != expected:
+            raise Refused('the staging directory does not hold exactly the backup')
+        return {'ok': True, 'trees': len(manifest['trees'])}
+
+    def load_manifest(self, owner):
+        path = STAGING / 'manifest.json'
+        if not path.is_file() or (STAGING / 'manifest.sha256').read_text().strip() != digest(path):
+            raise Refused('the staged manifest is missing or does not match its checksum')
+        manifest = json.loads(path.read_text())
+        if manifest.get('version') != 1 or manifest.get('owner') != owner:
+            raise Refused('the staged backup does not belong to this migration')
+        for tree in manifest['trees']:
+            for field in ('tar', 'files'):
+                if not SAFE_NAME.fullmatch(tree[field]):
+                    raise Refused('unsafe name in the staged manifest')
+            if tree['kind'] == 'volume' and not SAFE_NAME.fullmatch(tree['name']):
+                raise Refused('unsafe volume name in the staged manifest')
+        return manifest
+
+    def restore(self, owner):
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        manifest = self.load_manifest(owner)
+        if self.containers() or self.project_volumes() or COMPOSE_ROOT.exists():
+            raise Refused('the target is no longer fresh')
+        self.journal(owner, 'target', 'restoring')
+        root = self.docker_root()
+        mismatches = 0
+        for tree in manifest['trees']:
+            tar = STAGING / tree['tar']
+            files = json.loads((STAGING / tree['files']).read_text())
+            if tree['kind'] == 'volume':
+                labels = [x for k, v in sorted(tree['labels'].items()) for x in ('--label', k + '=' + v)]
+                self.r.run(['docker', 'volume', 'create', *labels, tree['name']], timeout=120)
+                target = root / 'volumes' / tree['name'] / '_data'
+                if Path(self.r.json(['docker', 'volume', 'inspect', tree['name']], timeout=60)[0]['Mountpoint']) != target:
+                    raise Refused('the created volume is not where the docker root says')
+            else:
+                target = COMPOSE_ROOT
+                target.mkdir(mode=0o755, parents=True)
+            self.r.run(['tar', *TAR_ARGS, '--same-owner', '--same-permissions', '-xpf', str(tar), '-C', str(target)],
+                       timeout=7200)
+            bad = compare_manifests(files, tree_manifest(target))
+            # The root directory's own mode/owner is not part of the file manifest; the contents are.
+            mismatches += len(bad)
+        self.journal(owner, 'target', 'restored')
+        return {'manifest_mismatches': mismatches, 'trees': len(manifest['trees']),
+                'compose': self.manifest_compose(manifest)}
+
+    @staticmethod
+    def manifest_compose(manifest):
+        return manifest['facts'].get('compose', {})
+
+    def start_target(self, owner, working_dir, config_files):
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        for path in [working_dir] + config_files:
+            try:
+                Path(os.path.realpath(path)).relative_to(COMPOSE_ROOT)
+            except ValueError as exc:
+                raise Refused('a compose path is not under ' + str(COMPOSE_ROOT)) from exc
+        argv = ['docker', 'compose', '--project-name', PROJECT, '--project-directory', working_dir]
+        for path in config_files:
+            argv += ['-f', path]
+        self.r.run(argv + ['up', '-d', '--pull', 'never'], timeout=1800)
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            found = self.containers()
+            if sorted(found) == sorted(SERVICES) and all(r['State']['Running'] for r in found.values()):
+                try:
+                    code, _ = self.indexer_get('/_cluster/health')
+                    if code == 200 and self.agent_rows() >= 1:
+                        self.journal(owner, 'target', 'started')
+                        return {'changed': True}
+                except Refused:
+                    pass
+            time.sleep(10)
+        raise Refused('the restored stack did not start')
+
+    def observe_target(self, wait_agents, agent_ids):
+        keys = self.r.run(['docker', 'exec', CONTAINERS['manager'], 'sha256sum', '/var/ossec/etc/client.keys'],
+                          timeout=60).stdout.split()[0]
+        deadline = time.time() + wait_agents
+        active = []
+        while True:
+            active = [a['id'] for a in self.agents() if a['status'].startswith('Active')]
+            if all(i in active for i in agent_ids) or time.time() >= deadline:
+                break
+            time.sleep(5)
+        return {'client_keys_sha256': keys, 'agent_count': self.agent_rows(), 'alerts_docs': self.alerts_docs(),
+                'active_agent_ids': active}
+
+    def source_facts(self, etc_volume):
+        """What the result marker needs from A: client.keys of A's etc volume, read from the stopped volume."""
+        for volume in self.project_volumes():
+            if volume['name'] == etc_volume:
+                return {'client_keys_sha256': digest(Path(volume['mountpoint']) / 'client.keys')}
+        raise Refused('the manager etc volume is not one of the project volumes')
+
+    def write_result(self, data):
+        for key, kind in RESULT_KEYS.items():
+            if key not in data or not isinstance(data[key], kind):
+                raise Refused('the result marker is missing or mistyped: ' + key)
+        if set(data) != set(RESULT_KEYS):
+            raise Refused('the result marker has unknown keys')
+        ids = data['active_agent_ids']
+        if not all(isinstance(i, str) and re.fullmatch(r'[0-9]{3,}', i) for i in ids):
+            raise Refused('the active agent IDs are not agent IDs')
+        if not re.fullmatch(r'[0-9a-f]{64}', data['client_keys_sha256']):
+            raise Refused('the client.keys checksum is not a sha256')
+        # One key per line, every value on one line: the spec rows read them with sed.
+        lines = ['  ' + json.dumps(key) + ': ' + json.dumps(data[key]) for key in sorted(data)]
+        atomic_write(RESULT, '{\n' + ',\n'.join(lines) + '\n}\n', 0o644)
+        return {'changed': True}
+
+    def finish_source(self, owner, target, version):
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        found = self.containers()
+        if any(r['State']['Running'] for r in found.values()):
+            raise Refused('the source stack must be stopped before it is retired')
+        # restart: always (the official compose) would start the stopped stack again after a reboot or a docker restart,
+        # and two managers would then hold the same client.keys.
+        for name in CONTAINERS.values():
+            self.r.run(['docker', 'update', '--restart=no', name], timeout=60)
+        for service in SERVICES:
+            if self.containers()[service]['HostConfig']['RestartPolicy']['Name'] != 'no':
+                raise Refused('the restart policy of a retired container is not no')
+        atomic_write(AWAY, json.dumps({'target': target, 'version': version,
+                                       'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, sort_keys=True) + '\n', 0o644)
+        self.journal(owner, 'source', 'retired')
+        return {'changed': True}
+
+    def cleanup_target(self, owner):
+        """Remove what this run created on the target. Only after the journal says this run was restoring."""
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        mark = self.read_journal()
+        if not mark:
+            # The run failed before the restore began: the only thing it created here is the staging directory
+            # (inspect-target proved there was none before it).
+            if STAGING.exists():
+                shutil.rmtree(STAGING)
+            return {'changed': True}
+        if mark.get('owner') != owner or mark.get('role') != 'target':
+            raise Refused('the target journal does not belong to this migration')
+        found = self.containers()
+        for name in found.values():
+            self.r.run(['docker', 'rm', '-f', name['Name'].lstrip('/')], timeout=300)
+        for volume in self.project_volumes():
+            self.r.run(['docker', 'volume', 'rm', '-f', volume['name']], timeout=300)
+        if COMPOSE_ROOT.exists():
+            shutil.rmtree(COMPOSE_ROOT)
+        if STAGING.exists():
+            shutil.rmtree(STAGING)
+        return {'changed': True}
+
+    def cleanup_staging(self, owner):
+        self.check_owner(owner)
+        if STAGING.exists():
+            shutil.rmtree(STAGING)
+        return {'changed': True}
+
+    def read_journal(self):
+        try:
+            return json.loads(JOURNAL.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def journal(self, owner, role, phase):
+        self.check_owner(owner)
+        private_dir(ROOT)
+        atomic_write(JOURNAL, json.dumps({'owner': owner, 'role': role, 'phase': phase}, sort_keys=True) + '\n')
+        return {'phase': phase}
+
+    @staticmethod
+    def check_owner(owner):
+        if not OWNER.fullmatch(owner or ''):
+            raise Refused('invalid migration owner')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=[
+        'inspect-source', 'inspect-target', 'key-generate', 'key-install', 'key-remove', 'pull-images',
+        'stop-source', 'resume-source', 'backup', 'send', 'stage-verify', 'restore', 'start-target',
+        'observe-target', 'source-facts', 'write-result', 'finish-source', 'cleanup-target', 'cleanup-staging',
+        'journal'])
+    parser.add_argument('--owner', default='')
+    parser.add_argument('--dest', default='')
+    parser.add_argument('--source-bytes', type=int, default=0)
+    parser.add_argument('--public-key', default='')
+    parser.add_argument('--source-address', default='')
+    parser.add_argument('--all', action='store_true')
+    parser.add_argument('--images', default='')
+    parser.add_argument('--host', default='')
+    parser.add_argument('--host-key', default='')
+    parser.add_argument('--probe', action='store_true')
+    parser.add_argument('--facts', default='{}')
+    parser.add_argument('--working-dir', default='')
+    parser.add_argument('--config-files', default='')
+    parser.add_argument('--wait-agents', type=int, default=0)
+    parser.add_argument('--agent-ids', default='')
+    parser.add_argument('--etc-volume', default='')
+    parser.add_argument('--data', default='{}')
+    parser.add_argument('--target', default='')
+    parser.add_argument('--version', default='')
+    parser.add_argument('--role', default='')
+    parser.add_argument('--phase', default='')
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        print(json.dumps(typed_error('refused', 'must run as root')))
+        return 1
+    host = Host()
+    try:
+        action = args.action
+        if action == 'inspect-source':
+            result = host.inspect_source(args.dest)
+        elif action == 'inspect-target':
+            result = host.inspect_target(args.source_bytes)
+        elif action == 'key-generate':
+            result = host.key_generate(args.owner)
+        elif action == 'key-install':
+            result = host.key_install(args.owner, args.public_key, args.source_address)
+        elif action == 'key-remove':
+            result = host.key_remove(args.owner, args.all)
+        elif action == 'pull-images':
+            pairs = [tuple(item.split('=', 1)) for item in args.images.split(',') if item]
+            if not pairs or any(len(p) != 2 for p in pairs):
+                raise Refused('no image identities given')
+            result = host.pull_images(pairs)
+        elif action == 'stop-source':
+            result = host.stop_source(args.owner)
+        elif action == 'resume-source':
+            result = host.resume_source(args.owner)
+        elif action == 'backup':
+            result = host.backup(args.owner, json.loads(args.facts))
+        elif action == 'send':
+            result = host.send(args.owner, args.host, args.host_key, args.probe)
+        elif action == 'stage-verify':
+            result = host.stage_verify(args.owner)
+        elif action == 'restore':
+            result = host.restore(args.owner)
+        elif action == 'start-target':
+            result = host.start_target(args.owner, args.working_dir, [c for c in args.config_files.split(',') if c])
+        elif action == 'observe-target':
+            result = host.observe_target(args.wait_agents, [i for i in args.agent_ids.split(',') if i])
+        elif action == 'source-facts':
+            result = host.source_facts(args.etc_volume)
+        elif action == 'write-result':
+            result = host.write_result(json.loads(args.data))
+        elif action == 'finish-source':
+            result = host.finish_source(args.owner, args.target, args.version)
+        elif action == 'cleanup-target':
+            result = host.cleanup_target(args.owner)
+        elif action == 'cleanup-staging':
+            result = host.cleanup_staging(args.owner)
+        else:
+            result = host.journal(args.owner, args.role, args.phase)
+    except Refused as exc:
+        print(json.dumps(typed_error('refused', exc)))
+        return 1
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps(typed_error('native', type(exc).__name__)))
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
