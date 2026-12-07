@@ -160,7 +160,7 @@
     siem_network_tcp_port_n: "{{ (siem_network_syslog_tcp_port | string | int) if (siem_network_tcp_on | bool) else 0 }}"
     siem_network_udp_port_n: "{{ (siem_network_syslog_udp_port | string | int) if (siem_network_udp_on | bool) else 0 }}"
     siem_network_bind: "{{ siem_network_syslog_bind_address }}"
-    siem_network_senders: "{{ siem_network_syslog_allowed_senders | unique | sort }}"
+    siem_network_senders: "{{ siem_network_syslog_allowed_senders | unique(case_sensitive=true) | sort }}"
   when: siem_network_on | bool
   tags: [always]
 
