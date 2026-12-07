@@ -166,7 +166,7 @@ func TestRegression_LogServerNetworkGates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer ln.Close()
+		defer func() { _ = ln.Close() }()
 		busy := ln.Addr().(*net.TCPAddr).Port
 		vars := netGateBase(state)
 		vars["siem_network_syslog_tcp_port"] = busy

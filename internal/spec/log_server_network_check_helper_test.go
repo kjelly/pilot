@@ -15,7 +15,6 @@ type netCheck struct {
 	t                 *testing.T
 	dir, conf, legacy string
 	rsyslogDir, state string
-	ssTCP, ssUDP      string
 }
 
 func newNetCheck(t *testing.T) *netCheck {

@@ -96,12 +96,12 @@ func freePorts(t *testing.T) (int, int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	return ln.Addr().(*net.TCPAddr).Port, pc.LocalAddr().(*net.UDPAddr).Port
 }
 
@@ -112,7 +112,6 @@ type networkHarness struct {
 	base, root, conf string
 	tcpPort, udpPort int
 	bind             string
-	stderr           string
 }
 
 // startNetworkReceiver renders the drop-in with the given senders, lets
