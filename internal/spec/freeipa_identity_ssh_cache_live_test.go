@@ -133,7 +133,7 @@ func TestRegression_IdentitySSHCacheLiveSSH(t *testing.T) {
 			}
 			for _, play := range result.Plays {
 				for _, task := range play.Tasks {
-					if task.Task.Name != "Invalidate and verify the named user's SSSD SSH keys" && task.Task.Name != "Refresh SSSD caches on enrolled FreeIPA clients" {
+					if task.Task.Name != "Invalidate and verify the named user's SSSD SSH keys" && task.Task.Name != sudoRefreshInclude && task.Task.Name != sudoRefreshAttempt {
 						continue
 					}
 					for _, host := range task.Hosts {

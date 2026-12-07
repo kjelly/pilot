@@ -171,35 +171,61 @@ func TestRegression_FreeipaIdentityHBACReconciliationCanonicalizesMemberNames(t 
 
 // TestRegression_FreeipaIdentityRefreshesClientSSSDCache locks the post-
 // reconcile hand-off: FreeIPA authorization changes must not remain hidden
-// behind stale client-side SSSD caches.
+// behind stale client-side SSSD caches. Since issue #470 the per-client attempt
+// lives in tasks/freeipa-identity-sudo-refresh-round.yml (included once per
+// round by a looped include_tasks), so the connection and become settings are
+// read from that file and the resolving task, the include and the gate from the
+// playbook. The shape of both is locked in detail by
+// TestRegression_IdentitySudoRefreshTaskShape.
 func TestRegression_FreeipaIdentityRefreshesClientSSSDCache(t *testing.T) {
-	const playbookPath = "../../playbooks/apply/freeipa-identity-apply.yml"
-	raw, err := os.ReadFile(playbookPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", playbookPath, err)
+	const (
+		playbookPath = "../../playbooks/apply/freeipa-identity-apply.yml"
+		roundPath    = "../../playbooks/apply/tasks/freeipa-identity-sudo-refresh-round.yml"
+	)
+	read := func(path string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return string(raw)
 	}
-	playbook := string(raw)
-	for _, want := range []string{
-		"ipa_identity_refresh_sssd_cache: true",
-		`name: "Refresh SSSD caches on enrolled FreeIPA clients"`,
-		`- "{{ ipa_sudo_refresh_program }}"`,
-		`name: "Gate: every enrolled client finished a sudo full refresh"`,
-		"ignore_unreachable: true",
-		"ansible_connect_timeout: 5",
-		`delegate_to: "{{ item }}"`,
-		"pilot_deferred_hosts",
-		`name: "Resolve the enrolled clients for the sudo full refresh"`,
-		"reject('in', ipa_sudo_deferred_hosts)",
-		"from_json)",
-		`loop: "{{ ipa_sudo_refresh_clients | default([]) }}"`,
-		"become: true",
-		"become_method: ansible.builtin.sudo",
-		"- not ansible_check_mode",
-		"- ipa_identity_refresh_sssd_cache | bool",
-		"changed_when: false",
+	for _, site := range []struct {
+		name  string
+		file  string
+		wants []string
+	}{
+		{"identity playbook", read(playbookPath), []string{
+			"ipa_identity_refresh_sssd_cache: true",
+			`name: "Refresh SSSD caches on enrolled FreeIPA clients"`,
+			`- "{{ ipa_sudo_refresh_program }}"`,
+			`name: "Gate: every enrolled client finished a sudo full refresh"`,
+			"pilot_deferred_hosts",
+			`name: "Resolve the enrolled clients for the sudo full refresh"`,
+			"reject('in', ipa_sudo_deferred_hosts)",
+			"from_json)",
+			"file: tasks/freeipa-identity-sudo-refresh-round.yml",
+			"loop_var: ipa_sudo_refresh_round",
+			"- not ansible_check_mode",
+			"- ipa_identity_refresh_sssd_cache | bool",
+			"changed_when: false",
+		}},
+		{"sudo refresh round file", read(roundPath), []string{
+			`- "{{ ipa_sudo_refresh_program }}"`,
+			"ignore_unreachable: true",
+			"ansible_connect_timeout: 5",
+			`delegate_to: "{{ item.host }}"`,
+			`loop: "{{ ipa_sudo_refresh_plan.todo }}"`,
+			"become: true",
+			"become_method: ansible.builtin.sudo",
+			"- not ansible_check_mode",
+			"changed_when: false",
+		}},
 	} {
-		if !strings.Contains(playbook, want) {
-			t.Errorf("identity playbook must contain %q", want)
+		for _, want := range site.wants {
+			if !strings.Contains(site.file, want) {
+				t.Errorf("%s must contain %q", site.name, want)
+			}
 		}
 	}
 }
