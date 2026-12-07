@@ -346,7 +346,7 @@ func runHotfixWazuhManagerMigrate(cmd *cobra.Command, _ []string) error {
 	}
 
 	fmt.Fprintf(out, "\n✅ manager %s 已從 %s 搬到 %s（資料驗收通過、agent 已切換、%s 上的 C1–C7、C11–C13 與 %s 上的 C8–C11 都通過）。\n", version, from, to, to, from)
-	fmt.Fprintf(out, "%s 的容器已停止，資料與冷備份保留作為回復點；本指令沒有修改 inventory。\n", from)
+	fmt.Fprintf(out, "%s 的容器已停止、volume 仍在（C8、C9 已驗收），保留作為回復點；本指令沒有修改 inventory，也不會刪除 %s 上的冷備份（沒有驗收列檢查它）。\n", from, from)
 	fmt.Fprintf(out, "接著：\n  1. 請把 wazuh-manager group 從 %s 換成 %s（inventory 與 hosts.yml 都要改）；沒換之前不要對 %s 跑 pilot deploy。\n", from, to, from)
 	fmt.Fprintln(out, "  2. 檢查其他可能直連舊 manager 位址的消費者（手寫的 dashboard bookmark、外部 API client 等）：本指令只切換 wazuh-fim 的 manager 位址別名。")
 	return nil

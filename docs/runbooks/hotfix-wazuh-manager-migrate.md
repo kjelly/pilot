@@ -48,8 +48,10 @@ writer marker 與暫時金鑰（見 §5.3），所以預設寧可寬鬆。
 失敗處理是**順序與證明的承諾，不是 rollback**。停機當下 A 的三個容器的 restart policy 先記進 journal 再全部改成 `no`（官方 compose 是 `always`，不改的話冷備份期間
 docker 重啟會把停掉的 A 帶回來）。run 失敗時 rescue 在當下重新讀 A 上的 `migrated-away.json` 決定切換有沒有發生（讀不到就是「不知道」，什麼都不做）：
 
-- 沒有這個檔案：先移除 B 的容器並證明一個都不剩 → 再重新啟動 A 並證明三個容器都在 running、manager 與 indexer 都回應、restart policy 依 journal 還原 → 最後才清除 B 上這次
-  建立的東西與 A 上這次的冷備份與 journal，並釋放兩台的 writer。任何一步沒被證明（回傳碼加 helper 自己的回答），後面的步驟都不做，兩台的 writer claim 與 journal 保留；
+- 沒有這個檔案：先移除 B 的容器並證明一個都不剩 → 再重新啟動 A 並證明三個容器都在 running、manager 與 indexer 都回應、restart policy 依 journal 還原（`resume-source`，證明之後才刪
+  A 上這次的冷備份與 journal）→ 最後清除 B 上這次建立的東西（連同 B 的 journal，`cleanup-target`），並釋放兩台的 writer。任何一步沒被證明（回傳碼加 helper 自己的回答），後面的步驟都不做，
+  兩台的 writer claim 保留；journal 只在它對應的步驟被證明時才會被刪（A 的在 `resume-source`、B 的在 `cleanup-target`），所以沒被證明的步驟留下的 journal 還在，
+  而 A 的 journal 是三個容器**原本 restart policy 的唯一記錄**（`stop-source` 先把原值寫進去才改成 `no`）；
 - 有這個檔案：A 維持停止，B 是資料持有者，輸出指名哪些 agent 沒切換；不做任何切換前的回復。
 
 rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_resumed=… target_cleaned=… claims_kept=…`，指令據此說明兩台主機的狀態（見 §5.4）。
@@ -102,33 +104,61 @@ A 維持停止、B 是資料持有者。開發階段在全新 VM 上觀察過（
 善後沒做完的項目由 `PILOT_MIGRATE_CLEANUP` 一行如實回報（見 §5.4），最後的失敗訊息指名那台主機與要手動做的事：那台主機的 claim 還在，會拒絕其他 Wazuh writer，直到釋放為止。
 **不要**因為這個失敗重跑整個指令：搬移已完成，重跑會被 Play A 拒絕（來源已有 `migrated-away.json`）。
 
-### 5.3 controller 被殺或逾時
+### 5.3 手動收尾：controller 被殺或逾時，或回復沒有全部證實
 
 ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上的暫時金鑰（`authorized_keys` 裡含 `pilot-wazuh-migrate` 的那一行與 `/var/backups/pilot/wazuh/migrate-key-*`）與 journal
-（`migration-active.json`）會留著，之後的偵測會拒絕。回復步驟（在 A 與 B 上以 root）：
+（`migration-active.json`）會留著，之後的偵測會拒絕。rescue 沒有證實回復（§5.4）時也是同一份殘留：claim 保留，沒被證明的步驟對應的 journal 也還在。回復步驟（在 A 與 B 上以 root）：
 
-1. 先確認 A 的狀態：`docker ps` 看三個容器。若 `migrated-away.json` 存在，切換點已過，**不要**啟動 A；否則 A 的資料沒被改過，可以 `docker start` 回來（依 indexer → manager → dashboard 的順序）。
-2. 刪掉含 `pilot-wazuh-migrate` 的 `authorized_keys` 行與 `migrate-key-*` 檔案；對 B 的半成品（切換點之前）移除 `single-node_*` volume、`/opt/pilot/wazuh-docker`、`migrate-staging`。
-3. 釋放 writer：用 `migration-active.json` 或 `writer-active.json` 裡的 `owner` 執行 `pilot-wazuh-transaction writer-release --owner <owner>`，再刪掉 `migration-active.json`。
+1. **先確認 B 沒有在執行 manager**，再看 A：B 上 `docker ps -a` 看 compose project `single-node` 有沒有容器（有就**不要**啟動 A）；A 上 `docker ps -a` 看三個容器。
+   若 A 的 `migrated-away.json` 存在，切換點已過，**不要**啟動 A、A 維持 restart policy `no`（跳過步驟 2–4，只做步驟 5、6 處理 `left` 的項目）；否則 A 的資料沒被改過，可以回來。
+2. **啟動 A 之前先讀 A 的 journal，記下三個容器原本的 restart policy。** `stop-source` 把它們改成 `no`，原值只存在 A 的 `/var/backups/pilot/wazuh/migration-active.json` 的 `policies`：
+   ```bash
+   python3 -c 'import json; j = json.load(open("/var/backups/pilot/wazuh/migration-active.json")); print(j.get("role"), j.get("owner")); print(json.dumps(j.get("policies"), indent=1, sort_keys=True))'
+   ```
+   `role` 要是 `source`，`policies` 的值是 `docker update --restart=` 接受的字串（`always`、`unless-stopped`、`on-failure:3`……）。
+3. **啟動 A（依 indexer → manager → dashboard 的順序）並還原 restart policy，讀回確認：**
+   ```bash
+   docker start single-node-wazuh.indexer-1     # 等 indexer 回應後再啟動下一個
+   docker start single-node-wazuh.manager-1
+   docker start single-node-wazuh.dashboard-1
+   docker update --restart=<manager 的原值> single-node-wazuh.manager-1
+   docker update --restart=<indexer 的原值> single-node-wazuh.indexer-1
+   docker update --restart=<dashboard 的原值> single-node-wazuh.dashboard-1
+   docker inspect -f '{{.Name}} {{.HostConfig.RestartPolicy.Name}} {{.State.Running}}' single-node-wazuh.manager-1 single-node-wazuh.indexer-1 single-node-wazuh.dashboard-1
+   ```
+   讀回的 policy 要等於記下的原值（`on-failure:3` 讀回的名稱是 `on-failure`，次數在 `.HostConfig.RestartPolicy.MaximumRetryCount`）、三個都是 `true`。**policy 沒有還原並讀回確認之前不要刪 journal**：
+   容器被啟動但 policy 還是 `no` 時，A 在 docker 或主機重啟之後不會自己回來。
+4. **journal 損毀或讀不到**（步驟 2 的指令報錯、JSON 壞掉、不是物件、沒有 `policies`）：`resume-source`、`stop-target`、`clear-journal` 這時一律拒絕（寧可停著，也不在沒有原值時猜），所以只能手動：
+   先保留一份 `cp -p /var/backups/pilot/wazuh/migration-active.json /root/migration-active.json.bak`，原值改從 A 上沒被修改過的 compose 宣告取得（A 的 compose root 全程不被修改）：
+   ```bash
+   grep -n 'restart:' /opt/pilot/wazuh-docker/wazuh-docker-4.14.*/single-node/*.yml
+   ```
+   每個 service 宣告什麼就是什麼；沒有宣告 `restart:` 的 service，docker 的預設就是 `no`。這條指令的路徑形狀取自 helper 與 coordinator 的路徑常數，尚未在 target 上實跑；看不到宣告、
+   或對不上時，**不要猜**：把容器留在 `no`（A 重開機後要手動 `docker start`），記下這件事，之後再決定原值。
+5. 刪掉含 `pilot-wazuh-migrate` 的 `authorized_keys` 行與 `migrate-key-*` 檔案；對 B 的半成品（切換點之前）移除 `single-node_*` volume、`/opt/pilot/wazuh-docker`、`migrate-staging`。
+6. 釋放 writer：用 `migration-active.json` 或 `writer-active.json` 裡的 `owner` 執行 `pilot-wazuh-transaction writer-release --owner <owner>`（journal 損毀時 owner 取自 `writer-active.json`），
+   **最後**才刪掉 `migration-active.json`（步驟 3 讀回確認之後）；A 上這次的冷備份 `migrate-out-<owner>` 是 A 的回復點，確認 A 穩定後再自行處理。
 
-這一段沒有在 target 上實跑（沒有殺 controller 的實測），所以只列步驟，不宣稱已驗證。
+這一段（含步驟 2–4 的指令）沒有在 target 上實跑，所以只列步驟，不宣稱已驗證。
 
 ### 5.4 rescue 的回報與沒有被證明的回復
 
 失敗的 run 在 rescue 印一行 `PILOT_MIGRATE_RESCUE`，指令把它翻成一段話。欄位：`cutover`（`yes` 切換已發生、`no` 沒有、`unknown` 讀不到 A 的標記）、`target_stopped`
 （B 的容器已移除且證明沒有剩）、`source_resumed`（A 已啟動並證明回復）、`target_cleaned`（B 上這次建立的東西已清除），三個步驟欄位是 `yes`／`no`／`na`（不適用），
-`claims_kept` 是 `yes` 表示有一步沒被證明、兩台的 writer claim 與 journal 因此保留（這是 rescue 的**決定**，不是釋放的結果）。
+`claims_kept` 是 `yes` 表示有一步沒被證明、rescue 因此決定不釋放兩台的 writer claim（這是**決定**，不是釋放的結果；journal 有沒有留下看下面的 `PILOT_MIGRATE_CLEANUP`）。
 
 另一行 `PILOT_MIGRATE_CLEANUP` 是善後的**結果**（`always` 區段的最後一步，成功與失敗的 run 都會印）：`source_key`／`target_key`（暫時金鑰）、`source_claim`／`target_claim`（writer claim）、
-`source_journal`／`target_journal`（journal），值是 `removed`／`released`／`cleared`（只憑回傳碼 0 才算做完）、`kept`（claim 依 rescue 的決定保留）、`na`（不適用）或 `left`
-（失敗、連不上或沒有結果：還留在那台主機上，要手動處理）。指令只用這一行說 claim 有沒有釋放，不由 `claims_kept` 推論。
+`source_journal`／`target_journal`（journal），值是 `removed`／`released`／`cleared`（只憑回傳碼 0 才算做完；journal 也可以是一個被證明的 rescue 步驟刪掉的：A 的由 `resume-source`、B 的由
+`cleanup-target`）、`kept`（claim 或 journal 依 rescue 的決定保留，**還在**；A 的 journal 記著 restart policy 原值）、`na`（不適用：那台主機沒有這個項目要處理）或 `left`
+（失敗、連不上、沒有結果，或搬移已切換卻沒有任何步驟刪掉它：還留在那台主機上，要手動處理）。journal 的步驟沒有執行時，從不回報 `na`。指令只用這一行說 claim 與 journal 有沒有釋放，不由 `claims_kept` 推論。
 
 | 指令的說法 | 意思與下一步 |
 |------|------|
 | 切換沒有發生，已回復 | A 回來了並已證明，B 清乾淨，rescue 判定 claim 可以釋放；claim 是否真的釋放看 `PILOT_MIGRATE_CLEANUP`（有 `left` 就要先手動處理那台）；可以重新偵測再跑一次 |
-| 回復沒有全部證實 | 哪一步 `no` 就從那一步查起：B 的容器還在（`docker ps -a` 看 compose project `single-node`）時**不要**啟動 A；A 沒回來才去查 A；claim 與 journal 還在，確認兩台的狀態後依 §5.3 手動收尾 |
-| 切換已經發生 | 不要啟動 A；agent 切換依 §5.2；善後（金鑰、claim、journal）有 `left` 時依 §5.3 第 2、3 點只處理那一項，不要重跑 |
-| 搬移已完成，失敗的是搬移之後的步驟（沒有 rescue 回報，但有 `PILOT_MIGRATE_RESULT` 或 `PILOT_MIGRATE_CLEANUP`） | B 是資料持有者、A 維持停止，沒有自動回復；指令說明 agent 切換的結果與善後哪些項目還留著；不要重跑 |
+| 回復沒有全部證實 | 哪一步 `no` 就從那一步查起：B 的容器還在（`docker ps -a` 看 compose project `single-node`）時**不要**啟動 A；A 沒回來才去查 A；claim 保留，journal 看 `PILOT_MIGRATE_CLEANUP` 的 `source_journal`／`target_journal`（`kept` 就是還在，A 的那份記著 restart policy 原值），確認兩台的狀態後依 §5.3 手動收尾（含還原 restart policy） |
+| 切換已經發生 | 不要啟動 A；agent 切換依 §5.2；善後（金鑰、claim、journal）有 `left` 時依 §5.3 第 5、6 點只處理那一項（不要做步驟 2–4：A 維持停止），不要重跑 |
+| 搬移已完成，失敗的是搬移之後的步驟（沒有 rescue 回報，但有 `PILOT_MIGRATE_RESULT` 且 `outcome=migrated`） | B 是資料持有者、A 維持停止，沒有自動回復；指令說明 agent 切換的結果與善後哪些項目還留著；不要重跑。只有 `PILOT_MIGRATE_CLEANUP`、沒有 `outcome=migrated` 的 RESULT 時，指令不判定搬移已完成（下一列） |
+| B 在切換之後連不上（沒有 rescue 回報、沒有 RESULT） | 保守的結果：agent 照常切換，但 RESULT 與最後的失敗訊息不會印（結束碼 4），`PILOT_MIGRATE_CLEANUP` 對 B 回報 `target_*=left`；指令走「沒有看到 rescue 的回報，不知道」。這時搬移有沒有完成要看 A 的 `migrated-away.json` 與 B 的容器，不要重跑，B 回來後依 §5.3 只處理 `left` 的項目 |
 | 讀不到標記，不知道切換有沒有發生 | rescue 什麼都沒動：兩台各自檢查 A 的 `migrated-away.json`、兩邊的容器，A 與 B 不可同時執行 manager |
 | 沒有看到 rescue 的回報、或回報讀不到（含被 ansible-core 2.22 遮蔽） | 指令不知道狀態，等同「不知道」；不要重跑，依 §5.3 檢查 |
 

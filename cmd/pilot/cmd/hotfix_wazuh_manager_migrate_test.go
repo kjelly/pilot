@@ -533,14 +533,14 @@ func TestHotfixMigrateApplyFailureSaysOnlyWhatTheRescueReported(t *testing.T) {
 		forbid   []string
 		reported map[string]any
 	}{
-		{"recovery proven and everything released", rescue(recovered) + allClean, []string{"已回復", "都已收乾淨（PILOT_MIGRATE_CLEANUP）"}, []string{"不知道", "沒有變更任何東西", "沒有做完"},
+		{"recovery proven and everything released", rescue(recovered) + allClean, []string{"已回復", "都已收乾淨（PILOT_MIGRATE_CLEANUP"}, []string{"不知道", "沒有變更任何東西", "沒有做完"},
 			map[string]any{"reported": true, "cutover": "no", "claims_kept": false, "source_resumed": "yes", "cleanup_reported": true, "cleanup_source_claim": "released", "cleanup_target_claim": "released"}},
 		// The old text said "writer claim 已釋放" from claims_kept=no alone, which is a decision, not a result: with no
 		// bookkeeping report nothing says a claim was released.
 		{"recovery proven, no bookkeeping report", rescue(recovered), []string{"已回復", "不知道（沒有 PILOT_MIGRATE_CLEANUP 回報）", "§5.3"}, []string{"writer claim 已釋放", "已收乾淨", "沒有變更任何東西"},
 			map[string]any{"reported": true, "cutover": "no", "claims_kept": false, "cleanup_reported": false}},
 		{"recovery proven, then the release failed", rescue(recovered) + cleanup("removed", "removed", "left", "released", "na", "na"),
-			[]string{"已回復", "收尾沒有做完", migrateTestFrom + " 的 writer claim 沒有釋放"}, []string{"writer claim 已釋放", "已收乾淨"},
+			[]string{"已回復", "收尾沒有做完", migrateTestFrom + " 的 writer claim 沒有釋放"}, []string{migrateTestFrom + " 的 writer claim 已釋放", "已收乾淨"},
 			map[string]any{"reported": true, "claims_kept": false, "cleanup_reported": true, "cleanup_source_claim": "left", "cleanup_target_claim": "released"}},
 		{"recovery proven, then a key was left", rescue(recovered) + cleanup("removed", "left", "released", "released", "na", "na"),
 			[]string{"已回復", migrateTestTo + " 的 暫時金鑰沒有移除"}, []string{"已收乾淨"},
@@ -551,9 +551,20 @@ func TestHotfixMigrateApplyFailureSaysOnlyWhatTheRescueReported(t *testing.T) {
 		{"recovery proven, a bookkeeping value the playbook does not define", rescue(recovered) + cleanup("removed", "removed", "released", "gone", "na", "na"),
 			[]string{"已回復", "讀不到 PILOT_MIGRATE_CLEANUP 回報"}, []string{"已收乾淨"},
 			map[string]any{"cleanup_reported": false}},
-		{"recovery not proven keeps the claims on purpose", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=no source_resumed=no target_cleaned=no claims_kept=yes") + cleanup("removed", "removed", "kept", "kept", "na", "na"),
-			[]string{"回復沒有全部證實", "writer claim 依 rescue 的決定保留"}, []string{"已回復", "已收乾淨"},
+		// The reviewer's case: the rescue could not prove the recovery, so the block's clear-journal never ran and the
+		// playbook now reports the journals as kept. The sentence must say the journals are still there (A's journal is
+		// the only record of its original restart policies) and must not say anything is released, cleared or gone.
+		{"recovery not proven keeps the claims AND the journals", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=no source_resumed=no target_cleaned=no claims_kept=yes") + cleanup("removed", "removed", "kept", "kept", "kept", "kept"),
+			[]string{"回復沒有全部證實", "writer claim 依 rescue 的決定保留在 " + migrateTestFrom, "journal 依 rescue 的決定保留在 " + migrateTestFrom, "restart policy", "§5.3"},
+			[]string{"已回復", "已收乾淨", "沒有殘留", "已清除", "已釋放", "writer claim 與 journal 保留"},
+			map[string]any{"cleanup_reported": true, "cleanup_source_claim": "kept", "cleanup_source_journal": "kept", "cleanup_target_journal": "kept"}},
+		// A cleanup line of the old shape (journal na next to a kept claim) is still never worded as "nothing left".
+		{"kept claims with journal na never read as nothing left", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=no source_resumed=no target_cleaned=no claims_kept=yes") + cleanup("removed", "removed", "kept", "kept", "na", "na"),
+			[]string{"回復沒有全部證實", "writer claim 依 rescue 的決定保留"}, []string{"已回復", "已收乾淨", "沒有殘留", "已清除"},
 			map[string]any{"cleanup_reported": true, "cleanup_source_claim": "kept"}},
+		{"the source journal was removed by a proven resume, the target's is kept", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=no claims_kept=yes") + cleanup("removed", "removed", "kept", "kept", "cleared", "kept"),
+			[]string{"回復沒有全部證實", "journal 依 rescue 的決定保留在 " + migrateTestTo, migrateTestFrom + " 的 journal 已清除"}, []string{"已回復", "已收乾淨", "沒有殘留"},
+			map[string]any{"cleanup_reported": true, "cleanup_source_journal": "cleared", "cleanup_target_journal": "kept"}},
 		// Bookkeeping failed after a finished move: no rescue ran, the closing report was printed (the failure is the
 		// last play's) and no recovery is claimed.
 		{"the move finished and the bookkeeping left a journal", movePlay + migrateApplyOutput(hotfix.MigrateOutcomeMigrated, 1, 0, map[string]string{"agent-1": hotfix.MigrateAgentSwitched}) + cleanup("removed", "removed", "released", "released", "left", "cleared"),
@@ -565,7 +576,7 @@ func TestHotfixMigrateApplyFailureSaysOnlyWhatTheRescueReported(t *testing.T) {
 		{"the move did not finish but an agent line shows a switch", movePlay + migrateDebug("PILOT_MIGRATE_AGENT host=agent-1 outcome=switched"),
 			[]string{"沒有看到 rescue 的回報", "輸出顯示這些 agent 已被切換到 B：agent-1"}, []string{"搬移已完成", "已回復"}, map[string]any{"reported": false, "move_finished": nil}},
 		{"recovery not proven", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=no source_resumed=no target_cleaned=no claims_kept=yes"),
-			[]string{"回復沒有全部證實", "writer claim 與 journal 保留", "不要重跑"}, []string{"已回復", "沒有變更任何東西"},
+			[]string{"回復沒有全部證實", "rescue 決定不釋放 writer claim", "哪些 journal 還在看 PILOT_MIGRATE_CLEANUP", "不要重跑"}, []string{"已回復", "沒有變更任何東西"},
 			map[string]any{"reported": true, "cutover": "no", "claims_kept": true, "source_resumed": "no"}},
 		{"after the cutover", rescue("PILOT_MIGRATE_RESCUE cutover=yes target_stopped=na source_resumed=na target_cleaned=na claims_kept=no"),
 			[]string{"切換已經發生", "不要啟動 " + migrateTestFrom}, []string{"已回復"}, map[string]any{"reported": true, "cutover": "yes"}},

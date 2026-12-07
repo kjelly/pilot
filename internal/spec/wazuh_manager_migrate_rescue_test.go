@@ -164,7 +164,10 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 	if sc.BlockFails {
 		block = append(block, map[string]any{"name": "the injected failure", "ansible.builtin.fail": map[string]any{"msg": "injected"}, "tags": []string{"always"}})
 	} else {
-		block = append(block, map[string]any{"name": "the block succeeds", "ansible.builtin.debug": map[string]any{"msg": "block ok"}, "tags": []string{"always"}})
+		// A block that succeeds ends with the production journal clearing, exactly as the real block does: without it
+		// the always section would (rightly) report a journal that nothing cleared.
+		block = append(block, map[string]any{"name": "the block succeeds", "ansible.builtin.debug": map[string]any{"msg": "block ok"}, "tags": []string{"always"}},
+			bkTask(t, "Clear this run's journal on both hosts"))
 	}
 	moveTasks := []any{
 		map[string]any{"name": "the owner", "ansible.builtin.set_fact": map[string]any{"migrate_owner_uuid": map[string]any{"stdout": "0123456789abcdef0123456789abcdef"}}},

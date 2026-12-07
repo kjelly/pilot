@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -886,3 +887,46 @@ func TestWazuhManagerMigrateInputGatePlayIsReadOnlyAndAllowlisted(t *testing.T) 
 }
 
 const migratePlaybookPathRel = "playbooks/apply/wazuh-manager-migrate-hotfix.yml"
+
+// The operator's command reads the playbook's one-line reports (PILOT_MIGRATE_RESCUE, PILOT_MIGRATE_CLEANUP, ...) by
+// counting every occurrence of the marker name against the occurrences that have the full shape; any other occurrence
+// (a failure message that says "read PILOT_MIGRATE_RESCUE") makes the count differ, and the command then calls the
+// report unreadable and says "unknown" in exactly the run where the report matters. So a marker name appears in the
+// playbook's printed text only at the start of the marker's own line.
+func TestRegression_WazuhManagerMigrateMarkerNamesAppearOnlyInTheMarkerLines(t *testing.T) {
+	var raw any
+	if err := yaml.Unmarshal([]byte(readHotfixFile(t, migratePlaybookPath)), &raw); err != nil {
+		t.Fatal(err)
+	}
+	marker := regexp.MustCompile(`PILOT_MIGRATE_[A-Z]+`)
+	lineStart := regexp.MustCompile(`^\s*PILOT_MIGRATE_[A-Z]+( |$)`)
+	var markers, strays int
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch x := v.(type) {
+		case string:
+			found := marker.FindAllString(x, -1)
+			if len(found) == 0 {
+				return
+			}
+			if len(found) == 1 && lineStart.MatchString(x) {
+				markers++
+				return
+			}
+			strays++
+			t.Errorf("%s prints a marker name outside a marker line: %q", path, x)
+		case map[string]any:
+			for k, e := range x {
+				walk(e, path+"/"+k)
+			}
+		case []any:
+			for i, e := range x {
+				walk(e, fmt.Sprintf("%s[%d]", path, i))
+			}
+		}
+	}
+	walk(raw, "")
+	if markers < 6 || strays != 0 {
+		t.Errorf("found %d marker lines and %d stray mentions (want at least the six marker lines and no stray)", markers, strays)
+	}
+}

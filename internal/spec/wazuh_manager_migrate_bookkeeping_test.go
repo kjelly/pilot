@@ -41,6 +41,9 @@ type bkScenario struct {
 	Unreachable []string // hosts of the move play that are gone from the first connection on
 	Probe       bool     // the block starts with a command on every host
 	BlockFails  bool     // the block then fails on the source before the cutover
+	// FailAfterCutover makes the block fail right after the cutover marker and the "move finished" record, before the
+	// journal is cleared: the rescue then reads cutover=yes while no journal was cleared.
+	FailAfterCutover bool
 	// FinishOnSource makes the stand-in for finish-source run on the source itself (so a source that is gone cannot
 	// reach the cutover); otherwise the cutover is made without a connection and only the later steps meet the
 	// missing host.
@@ -183,11 +186,11 @@ func runBookkeeping(t *testing.T, sc bkScenario) bkRun {
 	if sc.FinishOnSource {
 		standIn = map[string]any{"name": "stand-in for finish-source", "ansible.builtin.shell": finish, "when": "inventory_hostname == pilot_migrate_source", "changed_when": false}
 	}
-	block = append(block,
-		standIn,
-		bkTask(t, "Record that the stack move finished"),
-		bkTask(t, "Clear this run's journal on both hosts"),
-	)
+	block = append(block, standIn, bkTask(t, "Record that the stack move finished"))
+	if sc.FailAfterCutover {
+		block = append(block, map[string]any{"name": "the injected failure after the cutover", "ansible.builtin.fail": map[string]any{"msg": "injected"}, "run_once": true})
+	}
+	block = append(block, bkTask(t, "Clear this run's journal on both hosts"))
 	moveTasks := []any{
 		map[string]any{"name": "the owner", "ansible.builtin.set_fact": map[string]any{"migrate_owner_uuid": map[string]any{"stdout": "0123456789abcdef0123456789abcdef"}}},
 		reset,
@@ -528,4 +531,87 @@ func TestRegression_WazuhManagerMigrateCapacityGateRefusesBeforeAnythingStops(t 
 	if out, rc := run(1_500_000_000, 1_500_000_001); rc == 0 || !strings.Contains(out, "1500000000 free bytes") || !strings.Contains(out, "needs 1500000001") || !strings.Contains(out, "Nothing was stopped") {
 		t.Errorf("one byte short must refuse and say why (rc %d):\n%s", rc, out)
 	}
+}
+
+// P2-1 (class report-states-more-than-the-marker-proves). When the rescue cannot prove the recovery it keeps the
+// writer claims, and the block's clear-journal never ran: both hosts' journals are still there, and the source's is
+// the only record of the restart policies stop-source changed. The always section used to judge a journal task that
+// never ran as "na" (nothing to do), so the report read as "no leftover". A journal no step proved gone is "kept"
+// when the recovery was not proven, "cleared" only for the journal a proven rescue step deletes, "left" when the
+// cutover had already happened and nothing deleted it, and "na" only where the host had no journal step at all.
+func TestRegression_WazuhManagerMigrateCleanupNeverReportsAnUnclearedJournalAsNothingToDo(t *testing.T) {
+	cases := []struct {
+		name   string
+		sc     bkScenario
+		marker map[string]string
+		want   map[string]string
+		events []string
+	}{
+		{"reviewer's case: nothing in the rescue is proven",
+			bkScenario{BlockFails: true, Helper: map[string]rescueAnswer{"stop-target": {RC: 1, Out: `{"error": "refused"}`}}},
+			map[string]string{"cutover": "no", "target_stopped": "no", "source_resumed": "no", "target_cleaned": "no", "claims_kept": "yes"},
+			map[string]string{"source_key": "removed", "target_key": "removed", "source_claim": "kept", "target_claim": "kept", "source_journal": "kept", "target_journal": "kept"},
+			nil},
+		{"the target is gone, the recovery cannot be proven",
+			bkScenario{Unreachable: []string{bkTarget}, Probe: true, BlockFails: true},
+			map[string]string{"cutover": "no", "claims_kept": "yes"},
+			map[string]string{"source_claim": "kept", "target_claim": "kept", "source_journal": "kept", "target_journal": "kept"},
+			nil},
+		{"the source resumed (its journal went with the proven resume), the target cleanup failed",
+			bkScenario{BlockFails: true, Helper: map[string]rescueAnswer{"cleanup-target": {RC: 1, Out: `{"error": "refused"}`}}},
+			map[string]string{"cutover": "no", "target_stopped": "yes", "source_resumed": "yes", "target_cleaned": "no", "claims_kept": "yes"},
+			map[string]string{"source_claim": "kept", "target_claim": "kept", "source_journal": "cleared", "target_journal": "kept"},
+			nil},
+		{"a proven recovery: both journals went with their proven steps",
+			bkScenario{BlockFails: true},
+			map[string]string{"cutover": "no", "target_stopped": "yes", "source_resumed": "yes", "target_cleaned": "yes", "claims_kept": "no"},
+			map[string]string{"source_claim": "released", "target_claim": "released", "source_journal": "cleared", "target_journal": "cleared"},
+			nil},
+		{"a proven recovery where the source never claimed: nothing to delete there",
+			bkScenario{BlockFails: true, Claimed: map[string]bool{bkSource: false}},
+			map[string]string{"cutover": "no", "source_resumed": "na", "target_cleaned": "yes", "claims_kept": "no"},
+			map[string]string{"source_claim": "na", "target_claim": "released", "source_journal": "na", "target_journal": "cleared"},
+			nil},
+		{"the cutover happened and the block failed before the journal was cleared: nothing deleted it",
+			bkScenario{FailAfterCutover: true},
+			map[string]string{"cutover": "yes", "claims_kept": "no"},
+			map[string]string{"source_claim": "released", "target_claim": "released", "source_journal": "left", "target_journal": "left"},
+			nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runBookkeeping(t, tc.sc)
+			if r.Marker == nil {
+				t.Fatalf("no PILOT_MIGRATE_RESCUE line:\n%s", r.Out)
+			}
+			for k, v := range tc.marker {
+				if r.Marker[k] != v {
+					t.Errorf("PILOT_MIGRATE_RESCUE %s=%q, want %q (all %v)", k, r.Marker[k], v, r.Marker)
+				}
+			}
+			r.wantCleanup(t, tc.want)
+			// The whole point: no journal is reported as "na" next to a claim the report shows as held or released.
+			for _, role := range []string{"source", "target"} {
+				if r.Cleanup[role+"_journal"] == "na" && r.Cleanup[role+"_claim"] != "na" {
+					t.Errorf("%s_journal=na next to %s_claim=%s: a journal nothing cleared is not nothing to do (%v)", role, role, r.Cleanup[role+"_claim"], r.Cleanup)
+				}
+			}
+		})
+	}
+}
+
+// The target lost after the cutover (runbook 5.4, "B 在切換之後連不上"): the finished move is not undone and the agent
+// is still switched, but nothing on the target can print the closing result or fail the run from there, so the run ends
+// with rc 4 (unreachable), no PILOT_MIGRATE_RESULT and the target's bookkeeping reported as left. The command reads that
+// as "no rescue report, unknown"; it never reads it as a finished migration.
+func TestRegression_WazuhManagerMigrateATargetLostAfterTheCutoverIsReportedAsLeftNotAsDone(t *testing.T) {
+	r := runBookkeeping(t, bkScenario{Unreachable: []string{bkTarget}})
+	if r.Marker != nil || r.count("resume-source") != 0 || r.agentLine(bkAgentC) != "switched" {
+		t.Fatalf("the finished move was touched or the agent not switched: marker %v events %v\n%s", r.Marker, r.Events, r.Out)
+	}
+	if r.RC != 4 || len(r.result()) != 0 {
+		t.Errorf("rc %d result %v, want rc 4 and no PILOT_MIGRATE_RESULT:\n%s", r.RC, r.result(), r.Out)
+	}
+	r.wantCleanup(t, map[string]string{"target_key": "left", "target_claim": "left", "target_journal": "left",
+		"source_key": "removed", "source_claim": "released", "source_journal": "cleared"})
 }

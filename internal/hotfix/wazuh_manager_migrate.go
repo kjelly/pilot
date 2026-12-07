@@ -131,7 +131,7 @@ var (
 	migrateResultLine    = regexp.MustCompile(`PILOT_MIGRATE_RESULT\b`)
 	migrateRescueMarker  = regexp.MustCompile(`PILOT_MIGRATE_RESCUE cutover=(yes|no|unknown) target_stopped=(yes|no|na) source_resumed=(yes|no|na) target_cleaned=(yes|no|na) claims_kept=(yes|no)(?:["\s]|$)`)
 	migrateRescueLine    = regexp.MustCompile(`PILOT_MIGRATE_RESCUE\b`)
-	migrateCleanupMarker = regexp.MustCompile(`PILOT_MIGRATE_CLEANUP source_key=(removed|left|na) target_key=(removed|left|na) source_claim=(released|kept|left|na) target_claim=(released|kept|left|na) source_journal=(cleared|left|na) target_journal=(cleared|left|na)(?:["\s]|$)`)
+	migrateCleanupMarker = regexp.MustCompile(`PILOT_MIGRATE_CLEANUP source_key=(removed|left|na) target_key=(removed|left|na) source_claim=(released|kept|left|na) target_claim=(released|kept|left|na) source_journal=(cleared|kept|left|na) target_journal=(cleared|kept|left|na)(?:["\s]|$)`)
 	migrateCleanupLine   = regexp.MustCompile(`PILOT_MIGRATE_CLEANUP\b`)
 )
 
@@ -415,6 +415,17 @@ func (r MigrateRescue) Recovered() bool {
 	return r.Cutover == "no" && ok(r.TargetStopped) && ok(r.SourceResumed) && ok(r.TargetCleaned) && !r.ClaimsKept
 }
 
+// migrateStep words one rescue step's result: only what the report proves, "not done or not proven" otherwise.
+func migrateStep(name, value string) string {
+	switch value {
+	case "yes":
+		return name + "：已證實"
+	case "na":
+		return name + "：不適用"
+	}
+	return name + "：沒有做完或沒有證實"
+}
+
 // Describe says, from the report alone, what state the two hosts were left in. It never claims a step the report
 // does not prove, and tells the operator what to check when one is not.
 func (r MigrateRescue) Describe(source, target string) string {
@@ -422,22 +433,18 @@ func (r MigrateRescue) Describe(source, target string) string {
 	case r.Cutover == "yes":
 		return fmt.Sprintf("切換已經發生（%s 的 migrated-away 標記存在）：%s 維持停止、%s 持有資料，不要啟動 %s；agent 的切換依 runbook 處理。", source, source, target, source)
 	case r.Cutover == "unknown":
-		return fmt.Sprintf("讀不到 %s 的 migrated-away 標記，不知道切換有沒有發生；rescue 沒有啟動或移除任何東西，writer claim 與 journal 保留。先依 runbook 檢查 %s 與 %s；%s 與 %s 不可同時執行 manager。", source, source, target, source, target)
-	case r.Recovered():
-		return fmt.Sprintf("切換沒有發生，已回復：%s 的容器已移除並證實不存在、%s 已重新啟動並證實可回應、%s 上本次建立的東西已清除。writer claim、暫時金鑰與 journal 有沒有收乾淨，只看 PILOT_MIGRATE_CLEANUP 的回報（claims_kept 只是 rescue 的決定，不是釋放的結果）。", target, source, target)
-	}
-	step := func(name, value string) string {
-		switch value {
-		case "yes":
-			return name + "：已證實"
-		case "na":
-			return name + "：不適用"
+		text := fmt.Sprintf("讀不到 %s 的 migrated-away 標記，不知道切換有沒有發生；rescue 沒有啟動或移除任何東西。先依 runbook 檢查 %s 與 %s；%s 與 %s 不可同時執行 manager。", source, source, target, source, target)
+		if r.ClaimsKept {
+			text += "rescue 決定不釋放 writer claim；journal 與 claim 的實況看 PILOT_MIGRATE_CLEANUP。"
 		}
-		return name + "：沒有做完或沒有證實"
+		return text
+	case r.Recovered():
+		return fmt.Sprintf("切換沒有發生，已回復（%s；%s；%s）。writer claim、暫時金鑰與 journal 有沒有收乾淨，只看 PILOT_MIGRATE_CLEANUP 的回報（claims_kept 只是 rescue 的決定，不是釋放的結果）。",
+			migrateStep("B 的容器移除", r.TargetStopped), migrateStep("A 重新啟動並回應", r.SourceResumed), migrateStep("B 上本次建立的東西的清理", r.TargetCleaned))
 	}
-	text := fmt.Sprintf("切換沒有發生，但回復沒有全部證實（%s；%s；%s）。", step("B 的容器已移除", r.TargetStopped), step("A 已重新啟動並可回應", r.SourceResumed), step("B 上本次建立的東西已清除", r.TargetCleaned))
+	text := fmt.Sprintf("切換沒有發生，但回復沒有全部證實（%s；%s；%s）。", migrateStep("B 的容器移除", r.TargetStopped), migrateStep("A 重新啟動並回應", r.SourceResumed), migrateStep("B 上本次建立的東西的清理", r.TargetCleaned))
 	if r.ClaimsKept {
-		text += "沒有證實的步驟之後的動作都沒有做，writer claim 與 journal 保留；先依 runbook 檢查兩台主機，不要重跑。"
+		text += "沒有證實的步驟之後的動作都沒有做，rescue 決定不釋放 writer claim；journal 只在對應的步驟被證實時才會被刪，哪些 journal 還在看 PILOT_MIGRATE_CLEANUP；先依 runbook 檢查兩台主機，不要重跑。"
 	}
 	return text
 }
@@ -445,9 +452,11 @@ func (r MigrateRescue) Describe(source, target string) string {
 // MigrateCleanup is what the playbook's closing bookkeeping reports: for each of the two hosts (by role, never by
 // name), whether the temporary transfer key was removed, the Wazuh writer claim released and this run's journal
 // cleared. Every field is a result judged from a return code, in one place in the playbook: "removed", "released"
-// and "cleared" only from rc 0; "kept" is a claim the recovery deliberately did not release; "na" is nothing to do;
-// "left" is anything else (an unreachable host, a failure, no result). It is the result; the rescue's claims_kept is
-// only a decision.
+// and "cleared" only from rc 0 (a journal also from a proven rescue step that deletes it); "kept" is a claim or a
+// journal the recovery deliberately did not release or delete (the source's journal holds the original restart
+// policies, so "kept" is never "nothing left"); "na" is nothing to do; "left" is anything else (an unreachable
+// host, a failure, no result, a journal that nothing deleted). It is the result; the rescue's claims_kept is only a
+// decision.
 type MigrateCleanup struct {
 	SourceKey, TargetKey         string
 	SourceClaim, TargetClaim     string
@@ -513,16 +522,83 @@ func (c MigrateCleanup) Kept(source, target string) []string {
 	return out
 }
 
-// Describe says what the bookkeeping report proves and what it does not; it never says "released" for a claim the
-// report does not show released.
+// JournalKept names the hosts whose journal the recovery deliberately did not delete.
+func (c MigrateCleanup) JournalKept(source, target string) []string {
+	var out []string
+	if c.SourceJournal == "kept" {
+		out = append(out, source)
+	}
+	if c.TargetJournal == "kept" {
+		out = append(out, target)
+	}
+	return out
+}
+
+// Describe says what the bookkeeping report proves and what it does not. Every clause comes from one field and one
+// value: "removed", "released" and "cleared" are said only for those values, "kept" is said as kept (the source's
+// journal is the only record of the original restart policies), "left" is said as not done, and "na" is never
+// worded as done. "Everything is clean" is said only when no field is kept or left; a "na" field had nothing to do.
 func (c MigrateCleanup) Describe(source, target string) string {
+	var parts []string
 	if left := c.Left(source, target); len(left) > 0 {
-		return "收尾沒有做完：" + strings.Join(left, "、") + "；依 runbook §5.3 對應的步驟處理。"
+		parts = append(parts, "收尾沒有做完："+strings.Join(left, "、")+"；依 runbook §5.3 對應的步驟處理。")
 	}
 	if kept := c.Kept(source, target); len(kept) > 0 {
-		return "writer claim 依 rescue 的決定保留在 " + strings.Join(kept, "、") + "；暫時金鑰與 journal 沒有殘留（PILOT_MIGRATE_CLEANUP）。"
+		parts = append(parts, "writer claim 依 rescue 的決定保留在 "+strings.Join(kept, "、")+"。")
 	}
-	return "暫時金鑰、writer claim 與 journal 都已收乾淨（PILOT_MIGRATE_CLEANUP）。"
+	if kept := c.JournalKept(source, target); len(kept) > 0 {
+		text := "journal 依 rescue 的決定保留在 " + strings.Join(kept, "、") + "，沒有刪除"
+		if c.SourceJournal == "kept" {
+			text += "（" + source + " 的 journal 記著三個容器原本的 restart policy，手動收尾要先讀它、還原後才可刪，見 runbook §5.3）"
+		}
+		parts = append(parts, text+"。")
+	}
+	hostsWith := func(sv, tv, want string) []string {
+		var hosts []string
+		if sv == want {
+			hosts = append(hosts, source)
+		}
+		if tv == want {
+			hosts = append(hosts, target)
+		}
+		return hosts
+	}
+	// Clean means no field is left or kept; a field that is "na" had nothing to remove for that host.
+	clean, notApplicable := len(parts) == 0, false
+	if clean {
+		for _, v := range []string{c.SourceKey, c.TargetKey, c.SourceClaim, c.TargetClaim, c.SourceJournal, c.TargetJournal} {
+			switch v {
+			case "removed", "released", "cleared":
+			case "na":
+				notApplicable = true
+			default:
+				clean = false
+			}
+		}
+	}
+	if clean && notApplicable {
+		return "暫時金鑰、writer claim 與 journal 都已收乾淨（PILOT_MIGRATE_CLEANUP；回報為 na 的項目沒有東西要處理）。"
+	}
+	if clean {
+		return "暫時金鑰、writer claim 與 journal 都已收乾淨（PILOT_MIGRATE_CLEANUP）。"
+	}
+	var done []string
+	for _, item := range []struct{ what, sv, tv, want string }{
+		{"暫時金鑰已移除", c.SourceKey, c.TargetKey, "removed"},
+		{"writer claim 已釋放", c.SourceClaim, c.TargetClaim, "released"},
+		{"journal 已清除", c.SourceJournal, c.TargetJournal, "cleared"},
+	} {
+		if hosts := hostsWith(item.sv, item.tv, item.want); len(hosts) > 0 {
+			done = append(done, strings.Join(hosts, "、")+" 的 "+item.what)
+		}
+	}
+	if len(done) > 0 {
+		parts = append(parts, "回報顯示已完成："+strings.Join(done, "；")+"（PILOT_MIGRATE_CLEANUP）。")
+	}
+	if len(parts) == 0 {
+		return "PILOT_MIGRATE_CLEANUP 沒有回報任何已完成或保留的項目（都是不適用）。"
+	}
+	return strings.Join(parts, "")
 }
 
 // DescribeMigrateCleanup is the operator's sentence about the bookkeeping for a run that failed: from the report

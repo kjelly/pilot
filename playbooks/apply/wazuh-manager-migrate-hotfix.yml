@@ -32,8 +32,12 @@
 #           none is left, then restarts A and proves it is running and answering, and only then
 #           cleans what the run created on B. With the marker it never starts A (two managers
 #           would hold one client.keys). If the marker cannot be read, or a recovery step cannot be
-#           proven, it does nothing more and keeps the writer claims and journals: no proof, no action.
-#           The rescue prints one PILOT_MIGRATE_RESCUE line with what each step really did.
+#           proven, it does nothing more and keeps the writer claims: no proof, no action. A host's
+#           journal goes only with a proven step (the source's with resume-source, which first puts
+#           the recorded restart policies back; the target's with cleanup-target), so an unproven
+#           recovery keeps the journal that holds A's original restart policies.
+#           The rescue prints one PILOT_MIGRATE_RESCUE line with what each step really did, and the
+#           always section one PILOT_MIGRATE_CLEANUP line with what is left.
 #   Play C  (source, target and every wazuh-fim host)  move the agents' manager alias to B, wait
 #           for the agents to be Active on B, report. Agents that were Active on A and are not
 #           Active on B afterwards are reported as pending and fail the run.
@@ -839,13 +843,15 @@
               source restarted and proven running and answering: {{ migrate_rescue_source_resumed }};
               target cleaned: {{ migrate_rescue_target_cleaned }} (yes, no, or na when it did not apply).
               {% if not (migrate_release_ok | bool) %}
-              A step is not proven, so nothing further was done and the writer claims and journals stay. Check both
-              hosts with docs/runbooks/hotfix-wazuh-manager-migrate.md before anything else.
+              A step is not proven, so nothing further was done and the writer claims are kept on purpose. A host's
+              journal was only deleted by a step that is proven above; the bookkeeping report at the end of the move
+              play says which journals are kept. Check both hosts with docs/runbooks/hotfix-wazuh-manager-migrate.md before anything else.
               {% endif %}
               {% else %}
               The source's migrated-away marker could not be read, so it is not known whether the cutover happened.
-              Nothing was started or removed and the writer claims and journals stay. Check both hosts with
-              docs/runbooks/hotfix-wazuh-manager-migrate.md; never start the source while the target runs.
+              Nothing was started or removed and the writer claims are kept on purpose (the bookkeeping report at the end of
+              the move play says what happened to the journals). Check both hosts with docs/runbooks/hotfix-wazuh-manager-migrate.md;
+              never start the source while the target runs.
               {% endif %}
           run_once: true
           tags: [always]
@@ -906,6 +912,13 @@
         # 0; skipped is kept (a claim the recovery did not release) or na (nothing to do); anything else, an
         # unreachable host, a failure or no result at all, is left. The rescue's claims_kept is a decision; this is
         # the result.
+        #
+        # The journal is judged from the clear-journal result when that task ran. When it never ran (the block failed
+        # before it) the journal is not "nothing to do": the host's journal is the only record of the restart policies
+        # the stop changed, and it is still there unless a rescue step that deletes it was proven (resume-source for the
+        # source, cleanup-target for the target: "cleared"). Otherwise it is kept (the recovery was not proven, so it was
+        # deliberately not touched), left (the move had already been cut over and nothing deleted it), or na only when
+        # a proven recovery had no journal step to do for that host.
         - name: "Judge what the key removal, the claim release and the journal clearing did"
           ansible.builtin.set_fact:
             migrate_cleanup: >-
@@ -915,6 +928,16 @@
               {%- elif not (r.unreachable | default(false)) and (r.rc | default(1)) == 0 -%}{{ done }}
               {%- else -%}left{%- endif -%}
               {%- endmacro -%}
+              {%- macro judge_journal(r, step, decision, in_rescue, cutover) -%}
+              {%- if r is mapping and r | length > 0 and not (r.skipped | default(false)) -%}{{ judge(r, 'cleared', 'na', 'na') }}
+              {%- elif step == 'yes' -%}cleared
+              {%- elif not decision -%}kept
+              {%- elif in_rescue and step == 'na' and cutover == 'no' -%}na
+              {%- else -%}left{%- endif -%}
+              {%- endmacro -%}
+              {%- set rescue_cutover = migrate_rescue_cutover | default('') -%}
+              {%- set decision = migrate_release_decision | default(false) | bool -%}
+              {%- set in_rescue = migrate_in_rescue | default(false) | bool -%}
               {%- set out = {} -%}
               {%- for role, host in [['source', pilot_migrate_source], ['target', pilot_migrate_target]] -%}
               {%- set key = (migrate_key_removed.results | default([]) | selectattr('item', 'equalto', host) | list | first | default({})) -%}
@@ -923,7 +946,7 @@
               {%- set claimed = hostvars[host].migrate_writer_claimed | default(false) | bool -%}
               {%- set _ = out.update({role ~ '_key': judge(key, 'removed', 'na', 'left') | trim,
                                       role ~ '_claim': judge(rel, 'released', ('kept' if claimed else 'na'), ('left' if claimed else 'na')) | trim,
-                                      role ~ '_journal': judge(jrn, 'cleared', 'na', 'na') | trim}) -%}
+                                      role ~ '_journal': judge_journal(jrn, (migrate_rescue_source_resumed | default('na') if role == 'source' else migrate_rescue_target_cleaned | default('na')), decision, in_rescue, rescue_cutover) | trim}) -%}
               {%- endfor -%}
               {{ out }}
           run_once: true
@@ -1011,7 +1034,7 @@
         fail_msg: >-
           The stack move did not finish in this run (Play A or Play B failed or was cut short), so no agent is
           switched: an agent pinned to {{ pilot_migrate_target }} would find no manager there. Read the earlier
-          tasks and PILOT_MIGRATE_RESCUE; docs/runbooks/hotfix-wazuh-manager-migrate.md section 5.
+          tasks and the rescue's one-line report; docs/runbooks/hotfix-wazuh-manager-migrate.md section 5.
       when:
         - (pilot_migrate_mode | default('apply')) == 'apply'
         - not ansible_check_mode

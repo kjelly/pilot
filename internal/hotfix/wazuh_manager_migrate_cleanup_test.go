@@ -25,6 +25,8 @@ func TestParseMigrateCleanup(t *testing.T) {
 			MigrateCleanup{"left", "left", "left", "left", "left", "left"}},
 		"claims kept by the rescue": {"PILOT_MIGRATE_CLEANUP source_key=removed target_key=na source_claim=kept target_claim=na source_journal=na target_journal=na",
 			MigrateCleanup{"removed", "na", "kept", "na", "na", "na"}},
+		"claims and journals kept by the rescue": {"PILOT_MIGRATE_CLEANUP source_key=removed target_key=removed source_claim=kept target_claim=kept source_journal=kept target_journal=kept",
+			MigrateCleanup{"removed", "removed", "kept", "kept", "kept", "kept"}},
 	} {
 		got, found, err := ParseMigrateCleanup(debugLine(c.line))
 		if err != nil || !found || got != c.want {
@@ -119,6 +121,35 @@ func TestMigrateCleanupDescribeNeverSaysReleasedWithoutTheReport(t *testing.T) {
 	if got := kept.Describe("a", "b"); !strings.Contains(got, "依 rescue 的決定保留在 a、b") || strings.Contains(got, "都已收乾淨") {
 		t.Errorf("a claim the rescue kept: %q", got)
 	}
+	// The rescue kept the claims AND the journals (the recovery was not proven): the report must say the journals are
+	// still there. "No leftover" would be false, and the source's journal is the only record of A's original restart
+	// policies. Nothing here may be worded as released, cleared or clean.
+	for name, c := range map[string]MigrateCleanup{
+		"both journals kept":       {"removed", "removed", "kept", "kept", "kept", "kept"},
+		"only the source kept":     {"removed", "removed", "kept", "kept", "kept", "na"},
+		"journals kept, claims na": {"removed", "removed", "na", "na", "kept", "kept"},
+	} {
+		got := c.Describe("a", "b")
+		for _, forbidden := range []string{"沒有殘留", "已清除", "已釋放", "收乾淨"} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("%s: %q says %q although a journal is kept", name, got, forbidden)
+			}
+		}
+		if !strings.Contains(got, "journal 依 rescue 的決定保留在 a") || !strings.Contains(got, "restart policy") {
+			t.Errorf("%s: %q does not say the source journal is kept and what it holds", name, got)
+		}
+	}
+	// A done value is worded as done, but only for the host that reported it; a mixed report says both.
+	mixed := MigrateCleanup{"removed", "left", "released", "kept", "cleared", "kept"}
+	got := mixed.Describe("a", "b")
+	for _, want := range []string{"b 的 暫時金鑰沒有移除", "writer claim 依 rescue 的決定保留在 b", "journal 依 rescue 的決定保留在 b", "a 的 暫時金鑰已移除", "a 的 writer claim 已釋放", "a 的 journal 已清除"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("mixed report: %q lacks %q", got, want)
+		}
+	}
+	if strings.Contains(got, "b 的 journal 已清除") || strings.Contains(got, "b 的 writer claim 已釋放") || strings.Contains(got, "收乾淨") {
+		t.Errorf("mixed report overclaims: %q", got)
+	}
 	// With no report, or an unreadable one, the sentence is "unknown" and never "released".
 	for name, output := range map[string]string{
 		"no report":          observationOutput(),
@@ -176,4 +207,32 @@ func TestMigrateAgentOutcomeUnknownIsNeverASuccess(t *testing.T) {
 	if _, err := ParseMigrateAgents(debugLine("PILOT_MIGRATE_AGENT host=w1 outcome=" + ansible.MaskPlaceholder)); err == nil {
 		t.Error("a masked agent line was read")
 	}
+}
+
+// The real captures of the report task with claims and journals the rescue kept (ansible-core 2.19.2 and 2.22.1), and
+// the masked shape 2.22.1 prints when a vault value is `kept` (placeholder and made-up values only). A kept journal is
+// read as kept, never as "na" or gone, and its sentence says the journal is still there.
+func TestParseMigrateCleanupReadsTheKeptCaptures(t *testing.T) {
+	want := MigrateCleanup{"removed", "removed", "kept", "kept", "kept", "kept"}
+	for _, name := range []string{"ansible-2.19-migrate-cleanup-kept-marker.txt", "ansible-2.22-migrate-cleanup-kept-marker.txt"} {
+		got, found, err := ParseMigrateCleanup(manifest(t, name))
+		if err != nil || !found || got != want {
+			t.Errorf("%s: got %+v found %v err %v, want %+v", name, got, found, err, want)
+			continue
+		}
+		text := got.Describe("a", "b")
+		for _, forbidden := range []string{"沒有殘留", "已清除", "已釋放", "收乾淨"} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("%s: %q says %q", name, text, forbidden)
+			}
+		}
+		if !strings.Contains(text, "journal 依 rescue 的決定保留在 a、b") {
+			t.Errorf("%s: %q does not say the journals are still there", name, text)
+		}
+	}
+	got, found, err := ParseMigrateCleanup(manifest(t, "ansible-2.22-masked-migrate-cleanup-kept-value.txt"))
+	if found {
+		t.Errorf("a masked kept report was read as %+v", got)
+	}
+	requireMaskedRefusal(t, "masked kept report", err)
 }

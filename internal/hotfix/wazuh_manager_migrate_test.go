@@ -658,8 +658,8 @@ func TestMigrateRescueDescribeNeverClaimsAnUnprovenRecovery(t *testing.T) {
 	}{
 		"cutover":     {MigrateRescue{Cutover: "yes", TargetStopped: "na", SourceResumed: "na", TargetCleaned: "na"}, "不要啟動 a"},
 		"unknown":     {MigrateRescue{Cutover: "unknown", TargetStopped: "na", SourceResumed: "na", TargetCleaned: "na", ClaimsKept: true}, "沒有啟動或移除任何東西"},
-		"unproven":    {MigrateRescue{Cutover: "no", TargetStopped: "no", SourceResumed: "no", TargetCleaned: "no", ClaimsKept: true}, "writer claim 與 journal 保留"},
-		"half proven": {MigrateRescue{Cutover: "no", TargetStopped: "yes", SourceResumed: "yes", TargetCleaned: "no", ClaimsKept: true}, "B 上本次建立的東西已清除：沒有做完或沒有證實"},
+		"unproven":    {MigrateRescue{Cutover: "no", TargetStopped: "no", SourceResumed: "no", TargetCleaned: "no", ClaimsKept: true}, "rescue 決定不釋放 writer claim"},
+		"half proven": {MigrateRescue{Cutover: "no", TargetStopped: "yes", SourceResumed: "yes", TargetCleaned: "no", ClaimsKept: true}, "B 上本次建立的東西的清理：沒有做完或沒有證實"},
 	} {
 		if got := c.r.Describe("a", "b"); !strings.Contains(got, c.want) {
 			t.Errorf("%s: %q lacks %q", name, got, c.want)
