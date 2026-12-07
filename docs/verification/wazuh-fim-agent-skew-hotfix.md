@@ -64,14 +64,18 @@ schema 的 `deploy`／`reconcile` action 上，新增 `hotfix` action 需要另�
      Play B 開始前結束。這是「整次 fail closed」的實作點。套用模式下（`pilot_hotfix_mode` 不是 `observe`）、只對 actionable
      主機：staging／prod 確認、該主機的環境 group cross-check、manager 的環境 group cross-check（只要有 actionable 主機且會
      deregister）、prod attestation，以及（`pilot hotfix` 有帶時）確認過的主機清單（`pilot_hotfix_confirmed_hosts`：actionable
-     主機不在清單裡就拒絕，要求重新 plan）。**manager 登記表比對**（唯讀）對有 enrollment 的 actionable 主機在偵測與套用模式都做：
+     主機不在清單裡就拒絕，要求重新 plan）。`pilot hotfix` 另帶**確認過的計畫**（`pilot_hotfix_confirmed_plan`，見 §1.5：manager 的主機與
+     版本，以及每台計畫主機的 kind〔skewed／residue〕、已安裝版本與 enrollment 的 ID 與 name），Play A 把偵測到的狀態與它**逐項比對**
+     （manager 主機與版本、每台 actionable 主機的 kind、已安裝版本、enrollment；計畫沒列的 actionable 主機、計畫列了但現在已相容的主機都算不符），
+     任何不符都在任何變更之前以 typed 文字拒絕並要求重新 plan（見 Fail-closed 清單）；沒有計畫的 run（vm-target 直接跑）以 Play A 自己的偵測當確認。**manager 登記表比對**（唯讀）對有 enrollment 的 actionable 主機在偵測與套用模式都做：
      記錄的 ID 下若有登記，name 必須與 `client.keys` 一致（不分大小寫）；記錄的 name 若以**另一個 ID** 登記也拒絕（不猜）；ID 已不在
      manager 上視為已完成。Play B 的 `pre_tasks` 重複同樣的 stage gate 當作縱深防禦，**不可能是第一個失敗的**
      （Play B 是 `serial: 1`，`pre_tasks` 每台各跑一次，放在那裡的 gate 對第二台會在第一台已被變更之後才執行）。
    - Play B（只有 Play A 判定 actionable 的主機，`serial: 1`，每台依序，每步冪等）：
-     ① 取得 host-wide Wazuh writer（`writer-claim`；之後的每個變更動作都以 `--owner` 驗證 writer marker 恰好屬於這次 run，別人的 marker、journal 或沒有 marker 一律拒絕）；② 停止並 disable `wazuh-agent`；
-     ③ 在 manager 上依**已記錄的 ID 與 name 交叉比對**deregister（Play A 的登記表比對在這裡**再做一次**，因為兩者之間登記表可能變；ID 與 name 不吻合就拒絕，不猜）；
-     ④ 一個 helper 動作 `remove`，**依序**：解除 pilot 自己的 hold／versionlock／apt preference（只動 pilot 擁有、內容完全符合的；外來內容在
+     ① 取得 host-wide Wazuh writer（`writer-claim`；之後的每個變更動作都以 `--owner` 驗證 writer marker 恰好屬於這次 run，別人的 marker、journal 或沒有 marker 一律拒絕），並在**第一個變更之前**唯讀地重讀 manager 的原生版本、重做 manager 登記表比對；
+     ② 停止並 disable `wazuh-agent`：helper 的 `quiesce` 收到**確認過的狀態**（`--confirmed-manager`、`--confirmed-kind`、`--confirmed-installed`、`--confirmed-registration`），在 writer 之內**重新偵測**這台主機並與之逐項比對，不符就在停任何東西之前以 typed 文字拒絕（Play B 不讀 Play A 的偵測快照，只讀這份確認過的狀態與 helper 自己的回報）；
+     ③ 在 manager 上依**已確認的 ID 與 name**（不是現在讀到的）deregister（Play A 的登記表比對在這裡**再做一次**，因為兩者之間登記表可能變；ID 與 name 不吻合就拒絕，不猜）；
+     ④ 一個 helper 動作 `remove`，在它之前**再唯讀地重讀一次 manager 的原生版本**，`remove` 同樣收到確認過的狀態並重新偵測、比對、不符就在放 hold、刪 `client.keys`、卸載任何東西之前拒絕（`client.keys` 刪除前也比對內容）；通過後**依序**：解除 pilot 自己的 hold／versionlock／apt preference（只動 pilot 擁有、內容完全符合的；外來內容在
      Play A 就已拒絕）→ 移除 `client.keys` → **卸載 `wazuh-agent` 套件**（Debian 用 `purge`）→ 讓 auditd 放掉套件移除後被遺留的 audit plugin（只在偵測到遺留 listener 時重啟 auditd：EL 用 auditd 套件自己的 legacy restart〔`systemctl restart` 被 RefuseManualStop 擋〕，Debian 用 `systemctl restart auditd`；等 who-data endpoint 的 listener 消失。auditd 約停一秒，期間 kernel audit 事件排隊）。
      較輕的做法都試過、都不行：對 auditd 送 `SIGHUP` 會讓 dispatcher 退出，之後 pilot 自己的那一次 `SIGHUP` 只印出 `initialized with 1 active plugins` 卻不啟動 plugin；殺掉 plugin 行程則會被 auditd 重生到 `exceeded max_restarts`；
      ⑤ 事後 assert 並在 `always` 區段釋放 writer（只要這個 play 取得過）。
@@ -80,7 +84,8 @@ schema 的 `deploy`／`reconcile` action 上，新增 `hotfix` action 需要另�
      兩個**不在保證內**的情況：(a) 卸載動作本身被殺掉，dpkg／rpm 可能留下半移除的套件狀態，`inspect` 以「unknown agent package state」按名拒絕，要手動修復後重跑；
      (b) controller 被殺或逾時時 `always` 區段不會執行，writer marker 會留著（`inspect` 看到會拒絕），要依 runbook 確認沒有 run 在進行後手動移除。
 5. **結果**：逐台印 `已移除 / 已清除遺留的 audit plugin（residue）/ 略過（版本相容）/ 略過（未安裝）`，再提示「之後用 `pilot deploy` 重新安裝」。
-   結果取自**套用當下**重新偵測的 marker，不是偵測階段的快照（偵測與套用之間狀態可能變）；計畫裡的 actionable 主機沒有被回報完成就是失敗。
+   結果取自**套用當下**由 helper 回報的 marker（`PILOT_HOTFIX_RESULT host=… outcome=… kind=… source=… manager=… registration=…`：變更當下的 kind、已安裝版本來源、manager 版本與 enrollment），不是偵測階段的快照（偵測與套用之間狀態可能變）；
+   Go 把 marker 與確認過的計畫逐項比對：計畫裡的 actionable 主機沒有被回報完成、marker 的 kind／manager 版本／enrollment 與計畫不同、計畫主機被 apply 判成相容、marker 缺 outcome，都是失敗（結束碼非 0），不會被當成成功。
 
 ### Fail-closed 清單（全部在任何變更之前拒絕，並指名原因）
 
@@ -92,6 +97,7 @@ schema 的 `deploy`／`reconcile` action 上，新增 `hotfix` action 需要另�
 - stage 與目標主機（含被 deregister 的那台 manager）的環境 group 不一致，或缺少 staging／prod 確認；
 - manager 登記表與主機的 `client.keys` 矛盾（記錄的 ID 下是另一個 name，或記錄的 name 以另一個 ID 登記）；
 - 計畫確認之後才變成 actionable 的主機（不在確認清單裡）；
+- **計畫確認之後狀態改變**（kjelly/pilot#522，與 #488 同一類：確認過的狀態沒有在 writer 之內重新比對）：主機變成相容、kind 改變（skewed 變 residue 或相反）、已安裝版本改變、enrollment 的 ID 或 name 改變／出現／消失，以 typed 文字 `agent state changed since it was confirmed` 拒絕；manager 的版本或主機改變（即使對這台 agent 的判定不變），以 `manager release changed since it was confirmed` 拒絕。Play A 的比對在任何變更之前；Play B 在 writer 之內於停服務之前、移除之前各比對一次，不符時 `changed=0` 且該主機什麼都沒動（deregister 之後才發現 manager 版本變了的情況見 runbook「剩餘時間窗」）；
 - skewed 的 EL 主機沒有 auditd 的 legacy restart action，或任何 skewed 主機的 `ss -xl` 不能用（`ss` 與 EL 的 legacy restart action 是新增的硬性依賴）。
 
 ### 與既有元件的邊界
@@ -132,6 +138,7 @@ schema 的 `deploy`／`reconcile` action 上，新增 `hotfix` action 需要另�
 | `confirm_staging`、`confirm_prod`、`staging_attested_within_hours` | 同 §4.3 的 stage gate | 視 stage | `false`／`false`／`168` |
 | `pilot_hotfix_deregister` | 是否在 manager 端 deregister（`pilot hotfix` 不帶它，用 playbook 預設 `true`；`false` 只供診斷，會留下 manager 上的登記） | 否 | `true` |
 | `pilot_hotfix_mode` | `apply`（預設）或 `observe`（只跑 Play A 的唯讀偵測，不評估 apply 的 gate；`pilot hotfix` 用它產生計畫）；其他值被拒絕 | 否 | `apply` |
+| `pilot_hotfix_confirmed_plan` | `pilot hotfix` 帶的**確認過的計畫**，JSON object 值（`-e '{"pilot_hotfix_confirmed_plan": {"manager": {"host": "...", "version": "..."}, "hosts": {"<小寫主機名>": {"kind": "skewed\|residue", "installed": "...", "registration": {"id": "...", "name": "..."}\|null}}}}'`）；只在 apply 模式有效。定義時，Play A 與 Play B 都與它比對（見流程），不符即 typed 拒絕；未定義（vm-target 直接跑）以 Play A 自己的偵測當確認。與 stage／confirm 變數一樣，`pilot hotfix` 把它放在操作者 vars 檔的 `-e @file` **之後**，vars 檔不能替換它；它不是 inventory 輸入，不得出現在 contract `groupVars` 或任何 `group_vars` 範例 | 否 | 未定義 |
 | `pilot_hotfix_confirmed_hosts` | 操作者確認過的主機清單，以 JSON object 值傳入（`-e '{"pilot_hotfix_confirmed_hosts": [...]}'`，不是 `key=[...]`）；有定義時，actionable 主機不在清單裡就在任何變更之前拒絕；未定義（vm-target 直接跑）不限制 | 否 | 未定義 |
 
 本 playbook **不**新增任何 inventory 輸入變數：版本、manager 位址、registration 都從目標主機與 manager 的實際
@@ -189,3 +196,4 @@ schema 的 `deploy`／`reconcile` action 上，新增 `hotfix` action 需要另�
 | 2026-11-13 | — | 初版草稿：`pilot hotfix wazuh-agent-skew` 的 acceptance contract（尚未實跑） |
 | 2026-11-13 | — | 新增 C8（audit plugin 遺留 listener）。起因：第一次實跑 hotfix 之後用真正的 `pilot deploy` 重裝，EL 主機在 who-data 步驟以 `external audit endpoint did not appear after reloading the audit daemon` 失敗；Debian 上 verify 抓到同樣的遺留 listener。hotfix 補上清理，重跑後 deploy 才成功 |
 | 2026-11-13 | #331 | **C8 的 Command 改了（驗收方法變更）**：原命令在 `ss` 不存在時 `ss -xl 2>/dev/null` 失敗、`grep -c` 對空輸入印 0，於是缺 `ss` 的主機**誤判 PASS**；現在沒有 `ss` 或 `ss -xl` 失敗都印 1（FAIL），仍是單獨一個整數，Expected 不變。新增的 Go test 以 PATH 沒有 `ss`、`ss` 失敗、`ss` 沒有 listener、`ss` 列出 listener 四種真實形狀各鎖一次。同次 review 修正的其他語意（不改 row）：移除順序改為「解除 policy → 移除 `client.keys` → 卸載 → 清 audit plugin」，卸載最後；新增 `residue` 狀態（沒有套件且 audit plugin 孤立）讓卸載之後才失敗的主機重跑會被選到；所有拒絕（stage／環境 group／確認清單／manager 登記比對）移到 Play A、在任何變更之前；偵測就拒絕做不完的 skewed 主機（EL 沒有 legacy restart action、`ss` 不能用）；更正 §「與既有元件的邊界」對 `writer-inspect` 的描述（helper 自己讀 marker 檔） |
+| 2026-12-08 | #522 | **確認過的狀態在 writer 之內重新比對（沒有放寬任何 C1–C8 的 Expected，沒有新增 row）**：偵測與確認之後、移除之前，agent 或 manager 的狀態可能改變，原本 Play B 只信 Play A 的快照（`hotfix_state`／`hotfix_residue`），所以對「後來變成相容」「kind 變了」「重新 enroll」「manager 升版」的主機照樣移除。現在 `pilot hotfix` 帶 `pilot_hotfix_confirmed_plan`，Play A 與 Play B 的 helper 動作（`inspect`／`quiesce`／`remove`）都收 `--confirmed-*` 並在 writer 之內重新偵測、比對，不符以 `agent state changed since it was confirmed`／`manager release changed since it was confirmed` 在任何變更之前拒絕；Play B 在停服務前與移除前各重讀一次 manager 版本；結果 marker 多 `kind`／`source`／`manager` 並取自 helper 變更當下的回報，Go 與計畫比對。同一次修正把 `pilot hotfix wazuh-agent-skew` 自己的 `-e` 順序改成 vars 檔在前、pilot 的值在後（agent-skew 半邊的 #494；`pilot deploy` 與 `ansibleExtraVarArgs` 不動）。|

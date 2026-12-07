@@ -47,9 +47,16 @@ pilot hotfix wazuh-agent-skew --dir <workspace> -i inventory.yml
 pilot hotfix wazuh-agent-skew --dir <workspace> -i inventory.yml --force [--stage staging|prod ...]
 ```
 
-`pilot hotfix` 會把確認過的主機清單交給套用的 `ansible-playbook`（`-e '{"pilot_hotfix_confirmed_hosts": [...]}'`），
+`pilot hotfix` 會把你確認過的**計畫**交給套用的 `ansible-playbook`：確認過的主機清單（`-e '{"pilot_hotfix_confirmed_hosts": [...]}'`）
+與確認過的狀態（`-e '{"pilot_hotfix_confirmed_plan": {...}}'`：manager 的主機與版本，以及每台計畫主機的 kind、已安裝版本、
+enrollment 的 ID 與 name；主機名稱一律小寫）。套用時 playbook 以它為準，狀態與它不同就拒絕（見下面「確認之後狀態改變」）。
 playbook 本身是內部入口，不給 operator 直接跑；直接用 `ansible-playbook` 只在 vm-target 驗收或診斷時，沒有確認清單、
-也沒有計畫與確認提示。
+也沒有計畫與確認提示，這時以 playbook 自己的偵測當確認。
+
+**`-e` 的順序**：`pilot hotfix wazuh-agent-skew` 仍會載入你的 vars 檔（`-e @file`，`--force` 自動採用 `.vault/main.yaml`），
+但 pilot 自己的值（stage 與確認旗標、偵測模式、確認過的主機清單與計畫）放在它**之後**；Ansible 以最後一個 `-e` 為準，所以 vars 檔
+不能把 stage 改成別的、把確認旗標設成 true、切到只偵測的模式，或替換你確認過的計畫。這是 issue #494 的 agent-skew 這一半；
+`pilot deploy` 的 `-e` 順序沒有改（vars 檔仍在最後，另案處理）。
 
 旗標與 `pilot deploy` 同語意：`--dir`、`-i/--inventory`、`--timeout`、`--limit`、`--stage`、
 `--staging-attested-within-hours`、`--force`、`--preview-only`。`--limit` 只限縮要偵測與處理的 agent 主機，
@@ -71,19 +78,45 @@ pilot deploy --dir <workspace> -i inventory.yml --component wazuh-fim --limit <�
    journal、pilot 的 hold 檔內容不是 pilot 自己寫的格式……任何一台無法判定，整次在變更任何主機之前拒絕並指名原因。
    同一個階段（Play A，唯讀）還做完所有「不需要先變更才能判斷」的拒絕，因為逐台變更的 play 是 `serial: 1`，放在那裡的檢查對
    第二台會在第一台已被卸載之後才執行：stage／confirm、主機與 manager 的環境 group、prod attestation、你確認過的主機清單
-   （計畫確認之後才變成 actionable 的主機會被拒絕，重新 plan 即可）、manager 登記表與主機 `client.keys` 的比對
+   （計畫確認之後才變成 actionable 的主機會被拒絕，重新 plan 即可）、**偵測到的狀態與你確認過的計畫逐項比對**
+   （manager 主機與版本、每台主機的 kind、已安裝版本、enrollment；任何不同都拒絕，見「確認之後狀態改變」）、manager 登記表與主機 `client.keys` 的比對
    （記錄的 ID 下是別的 name，或記錄的 name 以另一個 ID 登記，都拒絕，不猜；登記表比對也在偵測階段做，所以
    `--preview-only` 看得到）。逐台變更的 play 在取消登記之前再比對一次，因為兩者之間登記表可能變。
    **硬性依賴**：每台 skewed 主機要有 `ss`（判斷 audit plugin 有沒有孤立），EL 還要有 auditd 套件的 legacy restart
    action（`/usr/libexec/initscripts/legacy-actions/auditd/restart`）；沒有就在套件還裝著時拒絕，不會等卸載之後才發現。
-3. **逐台變更**（`serial: 1`，第一個失敗就停）：取得 Wazuh writer → 停 agent → 在 manager 依**記錄的 ID 與名稱**
-   取消登記（名稱對不上就拒絕，不猜）→ 解除 pilot 的 hold／versionlock → 移除 `client.keys` → **卸載套件（最後一個
-   會讓主機看起來沒事的步驟）** → 讓 auditd 放掉遺留的 audit plugin → 事後驗證 → 釋放 writer。
+3. **逐台變更**（`serial: 1`，第一個失敗就停）：取得 Wazuh writer → **重讀 manager 版本、再比對 manager 登記表**（第一個變更之前）→
+   停 agent（helper 在 writer 之內重新偵測這台主機，與你確認過的狀態不同就在停任何東西之前拒絕）→ 在 manager 依**你確認過的
+   ID 與名稱**取消登記（名稱對不上就拒絕，不猜）→ **再重讀一次 manager 版本** → 解除 pilot 的 hold／versionlock → 移除
+   `client.keys`（刪除前再比對內容）→ **卸載套件（最後一個會讓主機看起來沒事的步驟）** → 讓 auditd 放掉遺留的 audit plugin →
+   事後驗證 → 釋放 writer。逐台變更的 play 不讀偵測階段的快照，只讀你確認過的狀態與 helper 自己的回報。
 4. **沒有 rollback**（套件卸載無法放回原位），但每一步冪等，順序讓卸載之前與之後的失敗都留在重跑接得上的狀態：
    卸載是唯一讓「agent 比 manager 新」不再成立的步驟，所以卸載之前的每一步（停服務、取消登記、解除 hold、移除
    `client.keys`）被中斷後，套件仍在、主機仍會被選到；卸載之後唯一可能殘留的是 audit plugin，也就是上面的 residue 主機，
    重跑同樣會選到。**重跑同一個指令即可接續。** 不在這個保證內的兩件事見下一節。
 5. 在 manager 上刪除登記、卸載套件**不可復原**；確認提示明說這點。
+
+### 確認之後狀態改變
+
+偵測、確認與真正移除之間有時間差：agent 可能被降級或升級、重新 enroll，manager 可能被升版或改了登記。套用時每一處比對不符，
+都以固定的 typed 文字在**變更該主機的任何東西之前**拒絕，該主機 `changed=0`，結束碼非 0（唯一的例外是下面「剩餘時間窗」的最後一段）；處理方式都是**重新跑
+`pilot hotfix wazuh-agent-skew`**（重新偵測、重新 plan、重新確認）。
+
+| 訊息（固定文字） | 意思 |
+|---|---|
+| `agent state changed since it was confirmed`（後面可能接 `: …` 或 `(kind)` 等） | 這台主機現在的狀態與你確認的不同：變成相容（不再比 manager 新）、kind 改變（skewed 與 residue 互換）、已安裝版本改變、enrollment 的 ID 或 name 改變／出現／消失，或計畫沒有列出這台但它現在需要處理。helper 的拒絕在括號裡指名是哪一項（`(kind)`、`(installed version)`、`(enrollment)`），不印值 |
+| `manager release changed since it was confirmed`（後面可能接 `: …` 或 `(release)`） | manager 的原生版本或解析到的 manager 主機與計畫不同。**即使這個變動對這台 agent 的判定沒有影響（例如 4.14.1 變 4.14.2）也拒絕**：確認的是一個具體的版本，不是「大概相容」 |
+
+結束時 `pilot hotfix` 的輸出會多一段「這是「確認計畫之後狀態改變了」的拒絕」，說明已處理完的主機維持完成、被拒絕的那台的狀態，並提示重新執行同一個指令。結果 marker
+（`PILOT_HOTFIX_RESULT … kind= source= manager= registration=`）由 helper 在變更當下回報，Go 與你確認過的計畫逐項比對；
+marker 與計畫不同、計畫主機被判成相容、marker 缺 outcome，都以非 0 結束，不會當成成功。
+
+**剩餘時間窗（縮小，不是消除）**：逐台變更的 play 在**停 agent 之前**與**移除之前**各重讀一次 manager 的版本；最後一次重讀到真正卸載
+之間只剩幾秒（helper 重新偵測、解除 hold、刪 `client.keys`、卸載），這段沒有跨主機的鎖——`wazuh-transaction.py` 的 writer
+只管單一主機，沒有擋住 manager 在這幾秒內被升版（本變更刻意不修改它；manager 端的跨主機鎖是後續）。另外有一個已知的順序：
+manager 的取消登記發生在兩次重讀**之間**，所以若 manager 恰好在停 agent 與取消登記的這段時間被升版，第二次重讀會讓 `remove`
+被拒絕，但此時 agent 已被停止、已取消登記（套件仍在，主機仍是 skewed）；重跑同一個指令會重新 plan 並接續，行為與「中斷之後」相同。
+本節描述的是程式與 playbook 的行為與本機測試涵蓋的範圍；對 vm-target 的實跑只以 evidence 連結（第 0 節）所列的紀錄為準，
+這裡不重述結果。
 
 ### 中斷之後
 
