@@ -1,0 +1,105 @@
+---
+# Test fixture for docs/verification/log-shipping.md (not a deployable role,
+# disposable targets only; used by playbooks/test/container-host-alias-chain.yml,
+# kjelly/pilot#506): give Promtail one file to tail.
+#
+# Why: log-shipping-apply.yml waits for Promtail's /ready to answer 200. While
+# nothing under siem_log_root matches the scrape glob
+# (<siem_log_root>/**/*.log), Promtail answers 500 "Unable to find any logs to
+# tail" and the apply fails at "Wait for Promtail to become ready". A freshly
+# applied log-server has no such file: its rsyslog receiver only writes what a
+# client sends it, and nothing sends anything yet. This play writes one
+# one-line log file where log-shipping's own relabel expression expects a log:
+#   <siem_log_root>/<source host>/<name>.log
+#
+# It runs AFTER log-server-apply.yml and BEFORE log-shipping-apply.yml.
+#
+# What it touches, and why that does not fight log-server:
+#   - It never touches siem_log_root itself. log-server's gate ("siem_log_root
+#     resolves to a new directory or one this role created") accepts an existing
+#     root only if it is owned by siem_log_owner, mode 0755, with no entry that is
+#     not a directory; so the seed is a file inside a per-source directory, which
+#     is exactly the shape rsyslog's dynaFile creates, and the root keeps its
+#     owner and mode (creating a child changes neither).
+#   - The directory and the file belong to the same user and group as the
+#     directories rsyslog creates (log-server's siem_log_owner: syslog on the
+#     Debian family, root elsewhere), and the logrotate policy log-server renders
+#     (`su <owner> <owner>`, <root>/*/*.log) rotates files of that identity.
+#   - Modes 0755 / 0644: Promtail's image runs as root and mounts the tree
+#     read-only, and a host operator can read the seed.
+#
+# Idempotent: the directory is only ensured, and the file is written only when
+# it does not exist (`force: false`), so a second run is changed=0 and anything
+# a later run or rsyslog put in the file is not overwritten. It needs no secret.
+#
+# It fails (in a real run) when siem_log_root does not exist yet: that means the
+# play is ahead of log-server, and creating the root here would leave one that
+# log-server's gate refuses (wrong owner). Under --check, where log-server has
+# not created the root on a fresh host, it says so and does nothing.
+#
+# The inputs are variables so the fixture can be exercised against scratch paths
+# without touching the machine it runs on (the owner and group only matter when
+# the user that runs it does not own the scratch tree):
+#   log_shipping_seed_root    default: siem_log_root, else /var/log/siem
+#                             (log-shipping's siem_log_root_effective)
+#   log_shipping_seed_host    default: pilot-seed-source
+#   log_shipping_seed_owner   default: syslog (Debian family), root otherwise
+#   log_shipping_seed_group   default: the owner
+- name: "Fixture: a seed log file under siem_log_root so Promtail has something to tail"
+  hosts: "{{ target_group | default('log-server') }}"
+  become: true
+  gather_facts: true
+  vars:
+    log_shipping_seed_root: "{{ siem_log_root | default('', true) or '/var/log/siem' }}"
+    log_shipping_seed_host: pilot-seed-source
+    log_shipping_seed_owner: "{{ 'syslog' if ansible_os_family == 'Debian' else 'root' }}"
+    log_shipping_seed_group: "{{ log_shipping_seed_owner }}"
+  tasks:
+    - name: Read the state of siem_log_root
+      ansible.builtin.stat:
+        path: "{{ log_shipping_seed_root }}"
+        follow: false
+        get_checksum: false
+      register: log_shipping_seed_root_stat
+
+    - name: Gate on the log root that log-server creates
+      ansible.builtin.assert:
+        that:
+          - log_shipping_seed_root_stat.stat.isdir | default(false)
+        fail_msg: >-
+          {{ log_shipping_seed_root }} is not a directory yet. This fixture runs after
+          log-server-apply.yml, which creates it owned by the rsyslog user; creating it
+          here would leave a root that log-server's gate refuses.
+      when: not ansible_check_mode or (log_shipping_seed_root_stat.stat.exists | default(false))
+
+    - name: Say that the preview has nothing to compare against
+      ansible.builtin.debug:
+        msg: >-
+          {{ log_shipping_seed_root }} does not exist yet (log-server has not been applied
+          on this host in this preview); the seed log is not previewed.
+      when:
+        - ansible_check_mode
+        - not (log_shipping_seed_root_stat.stat.exists | default(false))
+
+    - name: Ensure the per-source directory exists, owned as rsyslog would create it
+      ansible.builtin.file:
+        path: "{{ log_shipping_seed_root }}/{{ log_shipping_seed_host }}"
+        state: directory
+        owner: "{{ log_shipping_seed_owner }}"
+        group: "{{ log_shipping_seed_group }}"
+        mode: "0755"
+      when: log_shipping_seed_root_stat.stat.exists | default(false)
+
+    # force: false writes the file only when it is missing, so the content is
+    # never rewritten (and a run after rsyslog or logrotate touched the file is
+    # changed=0). The line is one full line, terminated by a newline, as Promtail
+    # tails whole lines.
+    - name: Write one line of seed log where Promtail's glob and relabel expect a log
+      ansible.builtin.copy:
+        dest: "{{ log_shipping_seed_root }}/{{ log_shipping_seed_host }}/seed.log"
+        content: "pilot seed line: this file exists so that Promtail has a log to tail\n"
+        owner: "{{ log_shipping_seed_owner }}"
+        group: "{{ log_shipping_seed_group }}"
+        mode: "0644"
+        force: false
+      when: log_shipping_seed_root_stat.stat.exists | default(false)

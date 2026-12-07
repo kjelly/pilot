@@ -1,0 +1,4 @@
+Stat(<config/>) failed: Stat: Access Denied.
+Fatal: unable to open config file: Stat: Access Denied.
+Is there a repository at the following location?
+s3:http://127.0.0.1:18333/bkt/host-b

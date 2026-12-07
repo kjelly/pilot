@@ -19,6 +19,13 @@ func TestRegression_WazuhCredentialBearingTasksSuppressOutputAndDiff(t *testing.
 			"Step 7a: Retire the managed development-only delivery localfile",
 			"Step 9: Read the live manager configuration",
 			"Step 9b: Verify legacy UDP forwarding is absent in the live configuration",
+			// Indexer heap (spec C13): the compose file and its resolved configuration hold the stack's credentials.
+			"Step 4c: Read the active Compose file (spec C13)",
+			"Step 4c: Read the effective Compose configuration (spec C13)",
+			"Step 4c: Analyse the Indexer JVM options line (spec C13)",
+			"Step 7b: Render the Indexer JVM heap into the active Compose file (spec C13)",
+			"Step 7c: Read back the effective Compose configuration (spec C13)",
+			"Step 7c: Keep only the Indexer heap Compose resolves",
 			"ROLLBACK — restore the previous files with their original metadata",
 			"ROLLBACK — validate the restored rsyslog configuration",
 		},

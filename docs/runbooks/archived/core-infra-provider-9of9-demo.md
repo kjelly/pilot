@@ -182,6 +182,8 @@ KEYCLOAK_ISSUER='http://127.0.0.1:8080/realms/master' \
 
 詳見 commit `19c4ac2`：`fix(verify): stage /etc/pilot-verify.env ...`。
 
+> 2026-12-05 註記：這個機制已經移除（`stageVerifyEnv` 不存在了）。它在 Host／Limit／LocalOnly 生效之前，對 inventory 的每一台主機寫入檔案，違反驗收唯讀的原則；而且沒有任何 spec row 讀過 `/etc/pilot-verify.env`，上面這一段從來沒有描述過會影響 verdict 的行為。
+
 ---
 
 ## 6. 真實 9/9 報告

@@ -1,0 +1,12 @@
+[WARNING]: Invalid characters were found in group names but not replaced, use -vvvv to see details
+
+PLAY [wazuh-manager] ***********************************************************
+
+TASK [a task] ******************************************************************
+ok: [mgr-1] => {
+    "msg": "hello"
+}
+
+PLAY RECAP *********************************************************************
+mgr-1                      : ok=1    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0   
+

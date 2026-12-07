@@ -8,7 +8,11 @@ path. The invariant for every agent with an observed manager M: installed agent 
 and after apply. A fresh install is exactly the requested release, or M; a compatible
 installed agent is kept as-is. A release change of an agent or of an existing central stack
 is a typed refusal before the first mutation unless the operator authorized a controlled
-upgrade (wazuh_upgrade, 4.14.1 -> 4.14.9 only), which runs as a durable transaction below.
+upgrade (wazuh_upgrade). A central stack may only move along CENTRAL_TRANSITIONS; an agent upgrade
+is only ever to 4.14.9. An authorized upgrade runs as a durable transaction below. A caller that confirmed
+a specific source release with its operator (the hotfix) passes it as upgrade_only_from and the coordinator
+re-checks it under the writer lock: the release found there decides between "upgrade", "already at the
+target, change nothing" and a typed refusal, so a release that moved in between is never acted on.
 
 Central transactions hold flock for their complete lifetime. Agent transactions
 span Ansible package tasks: a durable owner/phase journal reserves the resource,
@@ -63,6 +67,12 @@ AGENT_RECOVERY = {
     'restored': 'verify-old', 'committed': 'verify-target', 'recovered': 'verify-old',
     'recovered-before-install': 'resume-old',
 }
+# The only central release changes an explicit upgrade (wazuh_upgrade) may perform, as (source, target).
+# It is the single source: the transition rule, the Compose directory an upgraded stack may keep and the image
+# selectors that are rewritten are all derived from it. The hotfix's target constant, the typed refusal text
+# in Central.execute and the spec/runbook/example tables are kept equal to it by tests (Issue #488). Agents
+# are a separate rule (agent_plan) and are not listed here.
+CENTRAL_TRANSITIONS = (('4.14.1', '4.14.9'), ('4.14.1', '4.14.11'))
 
 
 class Refused(RuntimeError):
@@ -96,6 +106,11 @@ def desired(common='', legacy=''):
     result = common or legacy or '4.14.1'
     version(result)
     return result
+
+
+def central_sources(target):
+    """Every release from which an explicit central upgrade to target is listed."""
+    return tuple(source for source, destination in CENTRAL_TRANSITIONS if destination == target)
 
 
 def agent_plan(installed, manager, requested='', upgrade=False):
@@ -5748,17 +5763,37 @@ class Central(Transaction):
         return {}
 
     def expect_directory(self, state, target):
-        """The active Compose project must be the requested release's own directory. A controlled
-        4.14.1 -> 4.14.9 upgrade retains the original directory, so that one is also accepted for 4.14.9."""
-        allowed = {canonical(self.managed_root / ('wazuh-docker-' + target) / 'single-node')}
-        if target == '4.14.9':
-            allowed.add(canonical(self.managed_root / 'wazuh-docker-4.14.1' / 'single-node'))
+        """The active Compose project must be the requested release's own directory. A controlled upgrade
+        retains the SOURCE release's directory, so the directory of every release the transition table lists as
+        a source of this target is accepted too (an upgraded 4.14.11 stack may still live in wazuh-docker-4.14.1);
+        any other directory is refused."""
+        allowed = {canonical(self.managed_root / ('wazuh-docker-' + release) / 'single-node')
+                   for release in (target, *central_sources(target))}
         if Path(state['directory']) not in allowed:
             raise Refused('active Compose directory does not match the requested release')
 
     def execute(self, target, upgrade=False, preview=False, recover=False, owner='',
-                reader_request=None, reader_checker='', reader_ack=False, preview_assets=None):
+                reader_request=None, reader_checker='', reader_ack=False, preview_assets=None,
+                upgrade_only_from=''):
+        """Run (or preview) the central version operation under the host writer.
+
+        upgrade_only_from is the release a caller (pilot hotfix wazuh-manager-upgrade) observed BEFORE it took
+        the writer and confirmed with the operator. It turns the call into a version-only operation whose
+        decision is made here, under the lock, against the release actually found: found == upgrade_only_from
+        runs the listed upgrade, found == target changes nothing and reports `version_only`, anything else
+        (a stack that is absent, a third release, a recovery) is refused before any change and before the
+        reader admission. The result then names the `outcome` and the `source` release so the caller can tell
+        an upgrade it performed from one somebody else already performed. Without it nothing here differs.
+        """
         version(target)
+        if upgrade_only_from:
+            version(upgrade_only_from)
+            if not upgrade:
+                raise Refused('upgrade-only requires the explicit upgrade authorization')
+            if recover:
+                raise Refused('upgrade-only cannot be combined with recovery')
+            if (upgrade_only_from, target) not in CENTRAL_TRANSITIONS:
+                raise Refused('upgrade-only source is not a listed central transition source of the target')
         if preview_assets and (not preview or recover):
             raise Refused('transient assets cannot authorize apply or recovery')
         if preview and recover:
@@ -5786,14 +5821,21 @@ class Central(Transaction):
             self.idle()
             state = self.discover()
             if not state:
+                if upgrade_only_from:
+                    raise Refused('upgrade-only found no central stack; a fresh install is not a version-only operation')
                 return {'changed': False, 'fresh': True, 'version': target}
+            if upgrade_only_from and state['version'] not in (upgrade_only_from, target):
+                raise Refused('manager release changed since it was confirmed')
             state['registry'] = self.check_agents(target)
             if state['version'] == target:
                 self.expect_directory(state, target)
+                if upgrade_only_from:
+                    return {'changed': False, 'fresh': False, 'version': target, 'directory': state['directory'],
+                            'version_only': True, 'outcome': 'already-target', 'source': target}
                 return {'changed': False, 'fresh': False, 'version': target,
                         'directory': state['directory']}
-            if not upgrade or (state['version'], target) != ('4.14.1', '4.14.9'):
-                raise Refused('only explicit central 4.14.1 -> 4.14.9 upgrade is supported')
+            if not upgrade or (state['version'], target) not in CENTRAL_TRANSITIONS:
+                raise Refused('only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported')
             state['reader'] = self.reader.admit(state, preview)
             state['previous_reader_receipt'] = ReplayReceipt(self).inspect()
             state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root)
@@ -5806,13 +5848,16 @@ class Central(Transaction):
             text = old_text
             for service in SERVICES:
                 repo = 'wazuh/' + service.replace('.', '-')
-                text, count = re.subn(re.escape(repo) + r':4\.14\.1(?=[\s\"\']|$)', repo + ':' + target, text)
+                text, count = re.subn(re.escape(repo) + ':' + re.escape(state['version']) + r'(?=[\s\"\']|$)', repo + ':' + target, text)
                 if count != 1:
                     raise Refused('expected exactly one pinned image selector per central component')
             state['target_compose_sha256'] = hashlib.sha256(text.encode('utf-8')).hexdigest()
             self.validate_compose_transition(state, old_text, text, target)
             if preview:
-                return {'changed': False, 'planned_upgrade': True, 'directory': state['directory'], 'version': target}
+                result = {'changed': False, 'planned_upgrade': True, 'directory': state['directory'], 'version': target}
+                if upgrade_only_from:
+                    result.update(version_only=True, outcome='planned-upgrade', source=state['version'])
+                return result
             # Prove the old pipeline works before accepting downtime. A failed
             # preflight never grants restore or stop authority.
             self.canary()
@@ -5874,7 +5919,10 @@ class Central(Transaction):
                 ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
                 self.final_reader(item)
                 self.finish(item, 'committed')
-                return {'changed': True, 'version': target, 'directory': item['directory'], 'backup': item['backup']}
+                result = {'changed': True, 'version': target, 'directory': item['directory'], 'backup': item['backup']}
+                if upgrade_only_from:
+                    result.update(version_only=True, outcome='upgraded', source=state['version'])
+                return result
             except Exception as failure:
                 try:
                     if item['phase'] in ('backed-up', 'switching', 'validating', 'recovering'):
@@ -6950,6 +6998,7 @@ def main():
     parser.add_argument('--agent-id', default='')
     parser.add_argument('--agent-name', default='')
     parser.add_argument('--upgrade', action='store_true')
+    parser.add_argument('--upgrade-only-from', default='')
     parser.add_argument('--preview', action='store_true')
     parser.add_argument('--recover', action='store_true')
     parser.add_argument('--canary', action='store_true')
@@ -6968,6 +7017,8 @@ def main():
         parser.error('Wazuh transactions require root')
     try:
         assets=None
+        if args.upgrade_only_from and args.action != 'central':
+            raise Refused('--upgrade-only-from is only valid for the central action')
         if args.preview_tools_json:
             if not args.preview or args.recover or args.action not in ('central','reader-enable-admit'):
                 raise Refused('preview tool context is forbidden for this operation')
@@ -6999,7 +7050,7 @@ def main():
         elif args.action == 'central':
             value = Central().execute(desired(args.version, args.legacy), args.upgrade, args.preview, args.recover, args.owner,
                                       json.loads(args.reader_desired_json), args.reader_checker_sha256,
-                                      args.ack_rsyslog_downtime_and_replay,assets)
+                                      args.ack_rsyslog_downtime_and_replay,assets,upgrade_only_from=args.upgrade_only_from)
         elif args.action == 'reader-tools-check':
             with HostWriter().guard(args.owner, 'central'):
                 value = Reader.check_tool_destinations()
