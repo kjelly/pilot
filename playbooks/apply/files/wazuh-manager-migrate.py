@@ -20,8 +20,12 @@ Actions (A = source, B = target)
   key-install      B  authorize that key: restrict, from=<A>, forced command = untar into staging
   key-remove       A,B remove this run's key (or every pilot-wazuh-migrate key with --all)
   pull-images      B  pull the three images and require the identity A runs
-  stop-source      A  stop manager, dashboard, let the indexer settle, record counts, stop indexer
-  resume-source    A  undo stop-source (used while A's data is still the only copy)
+  stop-source      A  re-check capacity, record then set restart policy no, stop manager, dashboard, let the
+                      indexer settle, record counts, stop indexer
+  resume-source    A  undo stop-source before the cutover: refuses once migrated-away.json exists; starts the
+                      stack, restores the recorded restart policies, and deletes the journal and the cold backup
+                      only after the running stack was verified
+  stop-target      B  remove the containers this run created on B and prove none is left
   backup           A  manifest every tree, tar it, checksum everything
   send             A  stream the backup to B (--probe sends an empty archive)
   stage-verify     B  checksum what arrived against the manifest
@@ -29,7 +33,7 @@ Actions (A = source, B = target)
   start-target     B  compose up, wait until the stack answers
   observe-target   B  facts the result marker needs (read live, from the running stack)
   write-result     A,B the result marker the spec rows compare against
-  finish-source    A  leave A stopped for good: restart policy no, migrated-away marker
+  finish-source    A  leave A stopped for good: verify stopped and policy no, then the migrated-away marker
   cleanup-target   B  remove what this run created on B (failure before the cutover)
   cleanup-staging  B  remove B's staging copy after a verified migration
   journal          A,B record the phase this run reached
@@ -67,6 +71,7 @@ KEY_PREFIX = 'migrate-key-'
 JOURNAL = ROOT / 'migration-active.json'
 RESULT = ROOT / 'migration-result.json'
 AWAY = ROOT / 'migrated-away.json'
+INSUFFICIENT_BACKUP_ROOM = 'insufficient backup capacity before downtime'
 KEY_MARK = 'pilot-wazuh-migrate'
 WRITER_MARKERS = ('writer-active.json', 'agent-active.json', 'central-active.json')
 SERVER_PORTS = (1514, 1515, 55000)
@@ -80,6 +85,7 @@ AGENT_LINE = re.compile(r'^\s*ID: ([0-9]{3,}), Name: ([^,]+), IP: ([^,]+), (\S+)
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 SAFE_REF = re.compile(r'^[a-z0-9][a-z0-9._/-]{0,127}(:[A-Za-z0-9_.-]{1,64})?$')
 IMAGE_ID = re.compile(r'^sha256:[a-f0-9]{64}$')
+POLICY_ARG = re.compile(r'^(no|always|unless-stopped|on-failure(:[0-9]{1,6})?)$')
 PERMIT_KEYS = ('yes', 'prohibit-password', 'without-password', 'forced-commands-only')
 # Cold archives are uncompressed: need size plus 20% and 1 GiB (the formula of wazuh-transaction.py capacity()).
 HEADROOM = 1.2
@@ -424,11 +430,16 @@ class Host:
         paths = [v['mountpoint'] for v in volumes] + [str(COMPOSE_ROOT)]
         size = self.tree_bytes(paths)
         ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        free = self.free_bytes(ROOT)
+        # The cold backup is written on this host AFTER the stack stopped: a shortage found there is found when the
+        # source is already down. Every refusal that can be predicted is made here, before any change (spec step 4).
+        if free < self.need(size):
+            raise Refused(INSUFFICIENT_BACKUP_ROOM)
         return {
             'containers': {s: {'ref': r['Config']['Image'], 'image_id': r['Image']} for s, r in found.items()},
             'volumes': [{'name': v['name'], 'labels': v['labels']} for v in volumes],
             'compose': compose, 'etc_volume': etc_volume, 'bytes': size,
-            'root_free_bytes': self.free_bytes(ROOT), 'need_bytes': self.need(size),
+            'root_free_bytes': free, 'need_bytes': self.need(size),
             'agents': agents, 'active': sum(1 for a in agents if a['status'].startswith('Active')),
             'docker_root': str(self.docker_root()),
             'route_src': self.route_source(dest) if dest else '',
@@ -521,6 +532,27 @@ class Host:
                 raise Refused('the image the target obtains is not the image the source runs (' + ref + ')')
         return {'changed': True}
 
+    def source_capacity(self):
+        """(bytes to back up, bytes needed, bytes free) for the cold backup, measured now."""
+        paths = [v['mountpoint'] for v in self.project_volumes()] + [str(COMPOSE_ROOT)]
+        size = self.tree_bytes(paths)
+        return size, self.need(size), self.free_bytes(ROOT)
+
+    @staticmethod
+    def policy_arg(record):
+        """The `docker update --restart=` argument that puts a container's recorded restart policy back."""
+        policy = (record.get('HostConfig', {}).get('RestartPolicy') or {})
+        name = policy.get('Name') or 'no'
+        if name == 'on-failure' and policy.get('MaximumRetryCount'):
+            name += ':' + str(int(policy['MaximumRetryCount']))
+        if not POLICY_ARG.fullmatch(name):
+            raise Refused('a source container has a restart policy this migration cannot record')
+        return name
+
+    @staticmethod
+    def policy_name(record):
+        return (record.get('HostConfig', {}).get('RestartPolicy') or {}).get('Name') or 'no'
+
     def stop_source(self, owner):
         self.check_owner(owner)
         self.writer_idle(owner)
@@ -528,7 +560,23 @@ class Host:
         for service in SERVICES:
             if service not in found or not found[service]['State']['Running']:
                 raise Refused('the stack is not running; refusing to start a migration')
-        self.journal(owner, 'source', 'stopping')
+        # The capacity Play A judged was measured before the writer claim: judge it again under the claim, before
+        # anything is changed, so a refusal here leaves the source exactly as it was (no journal, no policy, no stop).
+        size, need, free = self.source_capacity()
+        if free < need:
+            raise Refused(INSUFFICIENT_BACKUP_ROOM)
+        policies = {service: self.policy_arg(found[service]) for service in SERVICES}
+        # The journal records the restart policies BEFORE they are changed: a run that dies at any later point can
+        # put them back (resume-source), and the journal is the only place they are kept.
+        self.journal(owner, 'source', 'stopping', policies=policies)
+        # With restart: always (the official compose) a docker daemon restart during the cold backup would start the
+        # stopped stack again, and two managers would hold one client.keys: from here the stack can only be started
+        # by this migration.
+        for service in SERVICES:
+            self.r.run(['docker', 'update', '--restart=no', CONTAINERS[service]], timeout=60)
+        for service, record in self.containers().items():
+            if self.policy_name(record) != 'no':
+                raise Refused('the restart policy of the ' + service + ' container is not no')
         # The expectations C5 and C13 compare against can only be measured while the manager still answers.
         agent_count = self.agent_rows()
         active = [a['id'] for a in self.agents() if a['status'].startswith('Active')]
@@ -554,35 +602,81 @@ class Host:
         self.journal(owner, 'source', 'stopped')
         return state
 
+    # How long a restarted source may take to answer (seconds); tests set it to 0.
+    RESUME_WAIT = 600
+
     def resume_source(self, owner):
+        """Undo stop-source while this host's data is still the only copy, and prove the stack is back.
+
+        The cutover is decided by one durable fact, migrated-away.json on this host: once it exists the target owns
+        the data and this action refuses, whatever the caller believes (two managers must never hold one client.keys).
+        Before it, the stack is started, the restart policies stop-source recorded are put back, and only a stack
+        that is verified running and answering lets the journal and this run's cold backup go.
+        """
+        if AWAY.exists() or AWAY.is_symlink():
+            raise Refused('this host already migrated its Wazuh manager away; refusing to start it')
         self.check_owner(owner)
         self.writer_idle(owner)
+        mark = self.read_journal()
+        mine = mark if mark.get('owner') == owner and mark.get('role') == 'source' else {}
+        policies = mine.get('policies') or {}
+        if not isinstance(policies, dict) or set(policies) - set(SERVICES) or not all(
+                isinstance(v, str) and POLICY_ARG.fullmatch(v) for v in policies.values()):
+            raise Refused('the journal records a restart policy this action cannot restore')
         found = self.containers()
+        missing = [s for s in SERVICES if s not in found]
+        if missing:
+            raise Refused('a source container is missing (' + ', '.join(missing) + '); the stack cannot be restored')
         for service in START_ORDER:
-            if service in found and not found[service]['State']['Running']:
+            if not found[service]['State']['Running']:
                 self.r.run(['docker', 'start', CONTAINERS[service]], timeout=300)
             if service == 'indexer':
-                self.wait_indexer()
-        # The stack is back and nothing was retired: this run's cold backup is a derived copy and the journal says
-        # nothing that a rerun needs (a stale journal would make the next inspection refuse).
+                self.wait_indexer(self.RESUME_WAIT)
+        for service, wanted in sorted(policies.items()):
+            self.r.run(['docker', 'update', '--restart=' + wanted, CONTAINERS[service]], timeout=60)
+        self.wait_manager(self.RESUME_WAIT)
+        restored = self.containers()
+        for service in SERVICES:
+            if service not in restored or not restored[service]['State']['Running']:
+                raise Refused('the ' + service + ' container is not running after the restart')
+            if service in policies and self.policy_arg(restored[service]) != policies[service]:
+                raise Refused('the restart policy of the ' + service + ' container was not restored')
+        code, _ = self.indexer_get('/_cluster/health')
+        if code != 200:
+            raise Refused('the indexer is not healthy after the restart')
+        # Verified: the cold backup is a derived copy and the journal says nothing that a rerun needs (a stale
+        # journal would make the next inspection refuse).
         out = ROOT / (OUT_PREFIX + owner)
         if out.is_dir() and not out.is_symlink():
             shutil.rmtree(out)
-        if JOURNAL.exists() and self.read_journal().get('owner') == owner:
+        if mine:
             JOURNAL.unlink()
-        return {'changed': True}
+        return {'verified': True, 'policies': {s: self.policy_name(restored[s]) for s in SERVICES}}
 
     def wait_indexer(self, seconds=600):
         deadline = time.time() + seconds
-        while time.time() < deadline:
+        while True:
             try:
                 code, _ = self.indexer_get('/_cluster/health')
                 if code == 200:
                     return
             except Refused:
                 pass
+            if time.time() >= deadline:
+                raise Refused('the indexer did not become ready')
             time.sleep(5)
-        raise Refused('the indexer did not become ready')
+
+    def wait_manager(self, seconds=300):
+        deadline = time.time() + seconds
+        while True:
+            try:
+                self.agent_rows()
+                return
+            except Refused:
+                pass
+            if time.time() >= deadline:
+                raise Refused('the manager did not answer after the restart')
+            time.sleep(5)
 
     def backup(self, owner, facts):
         self.check_owner(owner)
@@ -594,7 +688,7 @@ class Host:
         paths = [v['mountpoint'] for v in volumes] + [str(COMPOSE_ROOT)]
         size = self.tree_bytes(paths)
         if self.free_bytes(ROOT) < self.need(size):
-            raise Refused('insufficient backup capacity before downtime')
+            raise Refused(INSUFFICIENT_BACKUP_ROOM)
         out = private_dir(ROOT / (OUT_PREFIX + owner))
         if any(out.iterdir()):
             raise Refused('the backup directory is not empty')
@@ -776,22 +870,74 @@ class Host:
         return {'changed': True}
 
     def finish_source(self, owner, target, version):
+        """Leave the source stopped for good. The commit point is the migrated-away marker, one atomic write.
+
+        Everything before it can still be undone (resume-source), so every check and the 'retiring' journal come
+        first and any failure of them is a failure BEFORE the cutover. Nothing after the marker may fail the action:
+        the cutover has happened, and a bookkeeping failure must not make a caller undo it.
+        """
         self.check_owner(owner)
         self.writer_idle(owner)
         found = self.containers()
+        for service in SERVICES:
+            if service not in found:
+                raise Refused('a source container is missing; the stack cannot be retired')
         if any(r['State']['Running'] for r in found.values()):
             raise Refused('the source stack must be stopped before it is retired')
-        # restart: always (the official compose) would start the stopped stack again after a reboot or a docker restart,
-        # and two managers would then hold the same client.keys.
-        for name in CONTAINERS.values():
-            self.r.run(['docker', 'update', '--restart=no', name], timeout=60)
+        # stop-source already set restart: no on all three (so a docker restart could never start the stack during
+        # the backup); retiring only verifies it. restart: always would start the stack again after a reboot, and two
+        # managers would then hold the same client.keys.
         for service in SERVICES:
-            if self.containers()[service]['HostConfig']['RestartPolicy']['Name'] != 'no':
+            if self.policy_name(found[service]) != 'no':
                 raise Refused('the restart policy of a retired container is not no')
-        atomic_write(AWAY, json.dumps({'target': target, 'version': version,
-                                       'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, sort_keys=True) + '\n', 0o644)
-        self.journal(owner, 'source', 'retired')
-        return {'changed': True}
+        self.journal(owner, 'source', 'retiring')
+        record = json.dumps({'target': target, 'version': version,
+                             'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, sort_keys=True) + '\n'
+        try:
+            atomic_write(AWAY, record, 0o644)
+        except OSError:
+            # The write is one rename: either the marker exists whole (the cutover happened, and the failure was
+            # after the rename) or it does not exist at all (nothing happened). Only the file says which.
+            if not (AWAY.is_file() and not AWAY.is_symlink()):
+                raise
+        result = {'changed': True}
+        try:
+            self.journal(owner, 'source', 'retired')
+        except (OSError, Refused) as exc:
+            result['journal_note'] = 'the journal was not updated after the cutover (' + type(exc).__name__ + ')'
+        return result
+
+    def project_containers(self):
+        """Names of every container of the compose project, running or not."""
+        out = self.r.run(['docker', 'ps', '-a', '--filter', 'label=com.docker.compose.project=' + PROJECT,
+                          '--format', '{{.Names}}'], timeout=60).stdout.split()
+        for name in out:
+            if not SAFE_NAME.fullmatch(name):
+                raise Refused('unsafe container name')
+        return sorted(out)
+
+    def stop_target(self, owner):
+        """Remove the containers this run created on the target and prove that none is left.
+
+        This is the step that has to be proven before the source may be started again: the source and the target
+        must never both run a manager. Volumes, the compose root and staging are cleanup-target's.
+        """
+        self.check_owner(owner)
+        self.writer_idle(owner)
+        mark = self.read_journal()
+        if mark and (mark.get('owner') != owner or mark.get('role') != 'target'):
+            raise Refused('the target journal does not belong to this migration')
+        names = self.project_containers()
+        if not mark:
+            if names:
+                raise Refused('the target has containers of the compose project but no journal of this migration; refusing to remove them')
+            return {'stopped': True, 'noop': True, 'remaining': []}
+        for name in names:
+            self.r.run(['docker', 'rm', '-f', name], timeout=300)
+        left = self.project_containers()
+        if left:
+            raise Refused('containers of the compose project remain on the target: ' + ', '.join(left))
+        return {'stopped': True, 'remaining': []}
 
     def cleanup_target(self, owner):
         """Remove what this run created on the target. Only after the journal says this run was restoring."""
@@ -839,10 +985,20 @@ class Host:
             return {'changed': True}
         return {'changed': False}
 
-    def journal(self, owner, role, phase):
+    def journal(self, owner, role, phase, policies=None):
+        """Record the phase this run reached. A source journal carries the restart policies stop-source recorded
+        through every later phase: they must still be there when a late failure asks resume-source to put them back."""
         self.check_owner(owner)
         private_dir(ROOT)
-        atomic_write(JOURNAL, json.dumps({'owner': owner, 'role': role, 'phase': phase}, sort_keys=True) + '\n')
+        item = {'owner': owner, 'role': role, 'phase': phase}
+        if role == 'source':
+            if policies is None:
+                prior = self.read_journal()
+                if prior.get('owner') == owner and prior.get('role') == 'source':
+                    policies = prior.get('policies')
+            if policies:
+                item['policies'] = policies
+        atomic_write(JOURNAL, json.dumps(item, sort_keys=True) + '\n')
         return {'phase': phase}
 
     @staticmethod
@@ -855,7 +1011,7 @@ def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=[
         'inspect-source', 'inspect-target', 'key-generate', 'key-install', 'key-remove', 'pull-images',
-        'stop-source', 'resume-source', 'backup', 'send', 'stage-verify', 'restore', 'start-target',
+        'stop-source', 'resume-source', 'stop-target', 'backup', 'send', 'stage-verify', 'restore', 'start-target',
         'observe-target', 'target-version', 'source-facts', 'write-result', 'finish-source', 'cleanup-target', 'cleanup-staging',
         'clear-journal', 'journal'])
     parser.add_argument('--owner', default='')
@@ -905,6 +1061,8 @@ def main(argv):
             result = host.stop_source(args.owner)
         elif action == 'resume-source':
             result = host.resume_source(args.owner)
+        elif action == 'stop-target':
+            result = host.stop_target(args.owner)
         elif action == 'backup':
             result = host.backup(args.owner, json.loads(args.facts))
         elif action == 'send':

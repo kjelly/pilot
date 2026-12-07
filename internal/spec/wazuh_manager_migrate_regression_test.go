@@ -299,22 +299,28 @@ func TestWazuhManagerMigrateStepOrder(t *testing.T) {
 	if !slices.Equal(collapsed, want) {
 		t.Fatalf("block order\n got %v\nwant %v", collapsed, want)
 	}
-	// The cutover is recorded immediately after the source is retired, and only the cosmetic journal clearing
-	// (which cannot fail the run) may follow it: anything that could fail after the cutover would run the rescue
-	// for a migration that already happened.
-	if n := len(block); block[n-2]["name"] != "Record that the cutover happened" || block[n-1]["failed_when"] != false ||
-		!strings.Contains(taskText(t, block[n-1]), "clear-journal") {
-		t.Errorf("after finish-source the block may only record the cutover and clear the journal without failing; ends with %q, %q",
+	// Retiring the source is the cutover, and only the cosmetic journal clearing (which can neither fail the run nor
+	// be unreachable) may follow it: anything that could fail after the cutover would run the rescue for a
+	// migration that already happened. No fact of this run records the cutover; the rescue reads the marker.
+	if n := len(block); !strings.Contains(taskText(t, block[n-2]), "finish-source") || !strings.Contains(taskText(t, block[n-1]), "clear-journal") ||
+		block[n-1]["failed_when"] != false || block[n-1]["ignore_unreachable"] != true {
+		t.Errorf("after finish-source the block may only clear the journal, without failing and unreachable-safe; ends with %q, %q",
 			block[n-2]["name"], block[n-1]["name"])
 	}
-	// No action that starts a manager on the source exists outside the rescue, and nothing after finish-source
-	// but the cutover record can fail the run into a rescue that would think the source is still untouched.
+	// No action that starts a manager on the source exists outside the rescue.
 	text := readHotfixFile(t, migratePlaybookPath)
 	if n := strings.Count(withoutYAMLComments(text), "resume-source"); n != 1 {
 		t.Errorf("resume-source appears %d times; it may exist exactly once, in the rescue", n)
 	}
+	if strings.Contains(withoutYAMLComments(text), "migrate_cutover_done") {
+		t.Error("the playbook still keeps the cutover in a fact of this run; the rescue must read the migrated-away marker itself")
+	}
 }
 
+// The rescue's structure (its behaviour is run for real in wazuh_manager_migrate_rescue_test.go): the target's
+// containers are removed and proven gone before the source may start, the source is proven back before the
+// target's data goes, the cutover is decided from the durable marker, and nothing can be undone by a rescue that
+// failed to read it.
 func TestWazuhManagerMigrateRescueNeverRestartsASourceThatWasRetired(t *testing.T) {
 	block := migrateBlock(t)
 	rescue, always := asTasks(block["rescue"]), asTasks(block["always"])
@@ -329,21 +335,29 @@ func TestWazuhManagerMigrateRescueNeverRestartsASourceThatWasRetired(t *testing.
 		}
 	}
 	got := migrateActions(t, rescue)
-	if !slices.Equal(got, []string{"resume-source", "cleanup-target"}) {
-		t.Errorf("rescue actions = %v, want resume-source then cleanup-target", got)
+	if !slices.Equal(got, []string{"stop-target", "resume-source", "cleanup-target"}) {
+		t.Errorf("rescue actions = %v, want stop-target, resume-source, cleanup-target (the source may only start after the target is proven down, and the target is only cleaned after the source is proven back)", got)
 	}
+	var stat map[string]any
 	for _, task := range rescue {
 		text := taskText(t, task)
-		if strings.Contains(text, "resume-source") || strings.Contains(text, "cleanup-target") {
-			if !strings.Contains(text, "migrate_cutover_done") {
-				t.Errorf("%q does not check the cutover: it could undo a finished migration", task["name"])
-			}
-			if task["run_once"] != true || task["delegate_to"] == nil {
-				t.Errorf("%q must be run_once and delegated so any_errors_fatal cannot leave it without a rescue", task["name"])
-			}
-			if task["failed_when"] != false {
-				t.Errorf("%q must not fail the rescue itself: the final fail task reports the original failure", task["name"])
-			}
+		if strings.Contains(text, "migrated-away.json") {
+			stat = task
+		}
+		if !(strings.Contains(text, "stop-target") || strings.Contains(text, "resume-source") || strings.Contains(text, "cleanup-target")) {
+			continue
+		}
+		if !strings.Contains(text, "migrate_rescue_cutover == 'no'") {
+			t.Errorf("%q does not require the durable cutover read to say no: it could undo a finished migration", task["name"])
+		}
+		if task["run_once"] != true || task["delegate_to"] == nil {
+			t.Errorf("%q must be run_once and delegated so any_errors_fatal cannot leave it without a rescue", task["name"])
+		}
+		if task["ignore_errors"] != true || task["ignore_unreachable"] != true {
+			t.Errorf("%q must neither fail nor abort the rescue (ignore_errors and ignore_unreachable): the judgement task reads its result", task["name"])
+		}
+		if task["failed_when"] != nil {
+			t.Errorf("%q hides its return code with failed_when; the judgement reads rc", task["name"])
 		}
 		for _, forbidden := range []string{"start-target", "finish-source", "restore ", "stop-source"} {
 			if strings.Contains(text, forbidden) {
@@ -351,18 +365,59 @@ func TestWazuhManagerMigrateRescueNeverRestartsASourceThatWasRetired(t *testing.
 			}
 		}
 	}
+	if stat == nil || stat["ansible.builtin.stat"] == nil {
+		t.Error("the rescue must read the migrated-away marker with a stat on the source")
+	}
 	if rescue[len(rescue)-1]["ansible.builtin.fail"] == nil {
 		t.Error("the rescue must end in fail so it can never turn a failed migration into a success")
 	}
 	if a := migrateActions(t, always); !slices.Equal(a, []string{"key-remove"}) {
 		t.Errorf("always runs migration actions %v, want exactly key-remove", a)
 	}
-	var alwaysText string
+	var release map[string]any
 	for _, task := range always {
-		alwaysText += taskText(t, task)
+		if strings.Contains(taskText(t, task), "writer-release") {
+			release = task
+		}
 	}
-	if !strings.Contains(alwaysText, "writer-release") || !strings.Contains(alwaysText, "migrate_writer_claimed") {
-		t.Error("the always section must release the writer on exactly the hosts that claimed it")
+	if release == nil {
+		t.Fatal("the always section must release the writer")
+	}
+	text := taskText(t, release)
+	if !strings.Contains(text, "migrate_writer_claimed") || !strings.Contains(text, "migrate_release_ok") || !strings.Contains(text, "migrate_in_rescue") {
+		t.Error("the release must run on exactly the hosts that claimed it, and after a rescue only when the recovery was proven")
+	}
+	if release["ignore_errors"] != true || release["ignore_unreachable"] != true {
+		t.Error("a release that fails must not fail the play: after the cutover it is bookkeeping, and the last play reports it")
+	}
+}
+
+// The cold backup's room is judged in the read-only observe play, where nothing has been stopped yet: a refusal after
+// the source stack is down (where backup() used to be the first to notice) is downtime for nothing. The helper
+// refuses an inspection without room too, so this gate is the visible second judgement; it must stay an always-tagged
+// assert on the source that compares the free bytes the inspection reported with the bytes the backup needs.
+func TestWazuhManagerMigrateObservePlayGatesTheBackupRoomBeforeAnyChange(t *testing.T) {
+	observe := migratePlays(t)[0]
+	var gate map[string]any
+	for _, task := range append(append([]map[string]any{}, observe.PreTasks...), observe.Tasks...) {
+		if text := taskText(t, task); strings.Contains(text, "root_free_bytes") && strings.Contains(text, "need_bytes") {
+			if gate != nil {
+				t.Fatalf("two tasks compare the free bytes with the bytes needed: %q and %q", gate["name"], task["name"])
+			}
+			gate = task
+		}
+	}
+	if gate == nil {
+		t.Fatal("the observe play has no gate comparing root_free_bytes with need_bytes; the room would first be judged after the source stopped")
+	}
+	if _, ok := gate["ansible.builtin.assert"]; !ok {
+		t.Errorf("%q must be an assert (a fail-closed gate), not another module", gate["name"])
+	}
+	if !strings.Contains(taskText(t, gate), "root_free_bytes | int >= migrate_info.need_bytes | int") {
+		t.Errorf("%q must require the free bytes to cover the bytes needed, as integers", gate["name"])
+	}
+	if !slices.Contains(taskTags(gate), "always") {
+		t.Errorf("%q must be tagged always: --tags would otherwise skip the gate and the move would run", gate["name"])
 	}
 }
 

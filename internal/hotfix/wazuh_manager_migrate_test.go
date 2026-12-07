@@ -566,3 +566,103 @@ func TestCheckMigrateRecapRefusesAMaskedRecap(t *testing.T) {
 		t.Error("ParseRecapHost read a host out of a masked recap")
 	}
 }
+
+const migRescueOK = "PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no"
+
+func TestParseMigrateRescue(t *testing.T) {
+	// The real 2.19.2 capture of the unproven-recovery report.
+	got, found, err := ParseMigrateRescue(manifest(t, "ansible-2.19-migrate-rescue-marker.txt"))
+	if err != nil || !found {
+		t.Fatalf("the capture: found %v, err %v", found, err)
+	}
+	want := MigrateRescue{Cutover: "no", TargetStopped: "no", SourceResumed: "no", TargetCleaned: "no", ClaimsKept: true}
+	if got != want {
+		t.Fatalf("capture read as %+v, want %+v", got, want)
+	}
+	for name, c := range map[string]struct {
+		line string
+		want MigrateRescue
+	}{
+		"fully recovered":      {migRescueOK, MigrateRescue{"no", "yes", "yes", "yes", false}},
+		"after the cutover":    {"PILOT_MIGRATE_RESCUE cutover=yes target_stopped=na source_resumed=na target_cleaned=na claims_kept=no", MigrateRescue{"yes", "na", "na", "na", false}},
+		"cutover unknown":      {"PILOT_MIGRATE_RESCUE cutover=unknown target_stopped=na source_resumed=na target_cleaned=na claims_kept=yes", MigrateRescue{"unknown", "na", "na", "na", true}},
+		"the source never ran": {"PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=na target_cleaned=yes claims_kept=no", MigrateRescue{"no", "yes", "na", "yes", false}},
+	} {
+		got, found, err := ParseMigrateRescue(debugLine(c.line))
+		if err != nil || !found || got != c.want {
+			t.Errorf("%s: got %+v found %v err %v, want %+v", name, got, found, err, c.want)
+		}
+	}
+	// Identical repeats are one report.
+	if _, found, err := ParseMigrateRescue(debugLine(migRescueOK) + debugLine(migRescueOK)); err != nil || !found {
+		t.Errorf("an identical repeat: found %v err %v", found, err)
+	}
+}
+
+// The three things that must read as "unknown", never as a state: no report, a masked report, a report of a shape
+// the playbook does not print. Each has a passing twin above.
+func TestParseMigrateRescueUnknownIsNeverAState(t *testing.T) {
+	if _, found, err := ParseMigrateRescue(observationOutput()); found || err != nil {
+		t.Errorf("no report: found %v err %v, want not found and no error (the caller says unknown)", found, err)
+	}
+	for _, line := range []string{
+		"PILOT_" + ansible.MaskPlaceholder + "_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no",
+		"PILOT_MIGRATE_RESCUE cutover=" + ansible.MaskPlaceholder + " target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no",
+		"PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=" + ansible.MaskPlaceholder,
+		"PILOT_MIGRATE_RESCUE cutover=no target_" + ansible.MaskPlaceholder + "=yes source_resumed=yes target_cleaned=yes claims_kept=no",
+	} {
+		got, found, err := ParseMigrateRescue(debugLine(line))
+		if found {
+			t.Errorf("%s: read as %+v", line, got)
+			continue
+		}
+		requireMaskedRefusal(t, line, err)
+	}
+	for name, line := range map[string]string{
+		"an unknown cutover value": "PILOT_MIGRATE_RESCUE cutover=maybe target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no",
+		"a missing field":          "PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes claims_kept=no",
+		"a renamed field":          "PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept_now=no",
+		"an unknown step value":    "PILOT_MIGRATE_RESCUE cutover=no target_stopped=done source_resumed=yes target_cleaned=yes claims_kept=no",
+	} {
+		if got, found, err := ParseMigrateRescue(debugLine(line)); found || err == nil {
+			t.Errorf("%s: read as %+v (found %v, err %v)", name, got, found, err)
+		}
+	}
+	if _, found, err := ParseMigrateRescue(debugLine(migRescueOK) + debugLine(strings.Replace(migRescueOK, "source_resumed=yes", "source_resumed=no", 1))); found || err == nil {
+		t.Error("two different reports must not read as one")
+	}
+}
+
+func TestMigrateRescueDescribeNeverClaimsAnUnprovenRecovery(t *testing.T) {
+	recovered, _, _ := ParseMigrateRescue(debugLine(migRescueOK))
+	if !recovered.Recovered() || !strings.Contains(recovered.Describe("a", "b"), "已回復") {
+		t.Errorf("the fully proven report must read as recovered: %q", recovered.Describe("a", "b"))
+	}
+	for name, mutate := range map[string]func(*MigrateRescue){
+		"B not stopped":   func(r *MigrateRescue) { r.TargetStopped = "no" },
+		"A not resumed":   func(r *MigrateRescue) { r.SourceResumed = "no" },
+		"B not cleaned":   func(r *MigrateRescue) { r.TargetCleaned = "no" },
+		"claims kept":     func(r *MigrateRescue) { r.ClaimsKept = true },
+		"cutover":         func(r *MigrateRescue) { r.Cutover = "yes" },
+		"cutover unknown": func(r *MigrateRescue) { r.Cutover = "unknown" },
+	} {
+		r := recovered
+		mutate(&r)
+		if r.Recovered() || strings.Contains(r.Describe("a", "b"), "已回復") {
+			t.Errorf("%s: described as recovered: %q", name, r.Describe("a", "b"))
+		}
+	}
+	for name, c := range map[string]struct {
+		r    MigrateRescue
+		want string
+	}{
+		"cutover":     {MigrateRescue{Cutover: "yes", TargetStopped: "na", SourceResumed: "na", TargetCleaned: "na"}, "不要啟動 a"},
+		"unknown":     {MigrateRescue{Cutover: "unknown", TargetStopped: "na", SourceResumed: "na", TargetCleaned: "na", ClaimsKept: true}, "沒有啟動或移除任何東西"},
+		"unproven":    {MigrateRescue{Cutover: "no", TargetStopped: "no", SourceResumed: "no", TargetCleaned: "no", ClaimsKept: true}, "writer claim 與 journal 保留"},
+		"half proven": {MigrateRescue{Cutover: "no", TargetStopped: "yes", SourceResumed: "yes", TargetCleaned: "no", ClaimsKept: true}, "B 上本次建立的東西已清除：沒有做完或沒有證實"},
+	} {
+		if got := c.r.Describe("a", "b"); !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q lacks %q", name, got, c.want)
+		}
+	}
+}

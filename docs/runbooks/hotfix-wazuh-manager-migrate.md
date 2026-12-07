@@ -41,12 +41,18 @@ writer marker 與暫時金鑰（見 §5.3），所以預設寧可寬鬆。
    ⑤ 在 A 做冷備份：每個 volume 與 `/opt/pilot/wazuh-docker` 一個 tar（`--acls --xattrs --numeric-owner --sparse`）加一份逐檔清單（型態、大小、mode、uid、gid、sha256）；
    ⑥ 傳到 B，B 驗證每個檔案的 sha256；⑦ B 還原並逐檔與 A 的清單比對（不符一筆就失敗），啟動三個容器；
    ⑧ B 驗證：原生版本等於 A 的、`central-verify`、`client.keys` sha256、agent 登記數、文件數不小於停機時的數字；
-   ⑨ **切換點**：A 的三個容器改成 `restart=no`，寫下 `migrated-away.json`；在這之後任何失敗都**不會**再啟動 A。
+   ⑨ **切換點**：寫下 `migrated-away.json`（A 的三個容器的 `restart=no` 在停機當下 ④ 就已經設好並讀回確認，這裡只驗證它）；這個檔案是「切換發生了」唯一的事實，在它之後任何失敗都**不會**再啟動 A。
 3. **Play C（agent）**：對 `wazuh-fim` group 中 `/etc/hosts` 的 `wazuh-manager` 別名指向 A 位址的 agent，把別名改指 B 並重啟 `wazuh-agent`；等切換前在 A 上為
    Active 的 agent 在 B 變成 Active。別名改不動、重啟失敗或連不上的 agent，整次 run 會失敗（即使它自己讀了新的 `/etc/hosts` 重新連上 B）。
 
-失敗處理是**順序的承諾，不是 rollback**：切換點之前失敗，rescue 會重新啟動 A（原本的 restart policy 沒被動過）、清掉 B 上這次建立的東西、刪掉 A 上這次的冷備份與
-journal；切換點之後失敗，A 維持停止，B 是資料持有者，輸出指名哪些 agent 沒切換。
+失敗處理是**順序與證明的承諾，不是 rollback**。停機當下 A 的三個容器的 restart policy 先記進 journal 再全部改成 `no`（官方 compose 是 `always`，不改的話冷備份期間
+docker 重啟會把停掉的 A 帶回來）。run 失敗時 rescue 在當下重新讀 A 上的 `migrated-away.json` 決定切換有沒有發生（讀不到就是「不知道」，什麼都不做）：
+
+- 沒有這個檔案：先移除 B 的容器並證明一個都不剩 → 再重新啟動 A 並證明三個容器都在 running、manager 與 indexer 都回應、restart policy 依 journal 還原 → 最後才清除 B 上這次
+  建立的東西與 A 上這次的冷備份與 journal，並釋放兩台的 writer。任何一步沒被證明（回傳碼加 helper 自己的回答），後面的步驟都不做，兩台的 writer claim 與 journal 保留；
+- 有這個檔案：A 維持停止，B 是資料持有者，輸出指名哪些 agent 沒切換；不做任何切換前的回復。
+
+rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_resumed=… target_cleaned=… claims_kept=…`，指令據此說明兩台主機的狀態（見 §5.4）。
 
 ## 3. 前置條件與拒絕
 
@@ -54,6 +60,7 @@ journal；切換點之後失敗，A 維持停止，B 是資料持有者，輸出
 
 - `wazuh-manager` group 不是恰好一台、或那一台不是 `--from`；`--to` 不在 `docker` group、已在 `wazuh-manager` group、或與 `--from` 相同；
 - A 已有 `migrated-away.json`（已經搬走過）；原生版本讀不到或不是 `4.14.x`；有 writer 或未完成 journal；三個容器不齊；有主機 rsyslog reader（v1 不支援）；
+  A 沒有足夠的空間放冷備份（大小 × 1.2 + 1 GiB，在 Play A 判斷，停機前在 writer 之下再判斷一次，不夠就在任何變更之前拒絕）；
   登記表有版本 `(null)` 的 agent；
 - B 有任何 Wazuh 中央元件的痕跡（容器、volume、`/opt/pilot/wazuh-docker`、journal、staging）；OS family 或架構與 A 不同；容量不足（大小 × 1.2 + 1 GiB）；
   連接埠 1514、1515、55000 已被占用；B 的 sshd 不允許 root 以金鑰登入；
@@ -73,7 +80,7 @@ journal；切換點之後失敗，A 維持停止，B 是資料持有者，輸出
 
 ### 5.1 切換點之前失敗（Play A 拒絕、或 Play B 前段失敗）
 
-A 的資料從未被修改。rescue 會重新啟動 A、清除 B。實測的失敗案例（每一個都在真實 VM 上製造出來並讀回狀態，見 evidence）：
+A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §5.4）。實測的失敗案例（每一個都在真實 VM 上製造出來並讀回狀態，見 evidence）：
 
 | 製造的狀態 | 結果 |
 |------|------|
@@ -97,6 +104,24 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 3. 釋放 writer：用 `migration-active.json` 或 `writer-active.json` 裡的 `owner` 執行 `pilot-wazuh-transaction writer-release --owner <owner>`，再刪掉 `migration-active.json`。
 
 這一段沒有在 target 上實跑（沒有殺 controller 的實測），所以只列步驟，不宣稱已驗證。
+
+### 5.4 rescue 的回報與沒有被證明的回復
+
+失敗的 run 在 rescue 印一行 `PILOT_MIGRATE_RESCUE`，指令把它翻成一段話。欄位：`cutover`（`yes` 切換已發生、`no` 沒有、`unknown` 讀不到 A 的標記）、`target_stopped`
+（B 的容器已移除且證明沒有剩）、`source_resumed`（A 已啟動並證明回復）、`target_cleaned`（B 上這次建立的東西已清除），三個步驟欄位是 `yes`／`no`／`na`（不適用），
+`claims_kept` 是 `yes` 表示有一步沒被證明、兩台的 writer claim 與 journal 因此保留。
+
+| 指令的說法 | 意思與下一步 |
+|------|------|
+| 切換沒有發生，已回復 | A 回來了並已證明，B 清乾淨，claim 已釋放；可以重新偵測再跑一次 |
+| 回復沒有全部證實 | 哪一步 `no` 就從那一步查起：B 的容器還在（`docker ps -a` 看 compose project `single-node`）時**不要**啟動 A；A 沒回來才去查 A；claim 與 journal 還在，確認兩台的狀態後依 §5.3 手動收尾 |
+| 切換已經發生 | 不要啟動 A；agent 切換依 §5.2 |
+| 讀不到標記，不知道切換有沒有發生 | rescue 什麼都沒動：兩台各自檢查 A 的 `migrated-away.json`、兩邊的容器，A 與 B 不可同時執行 manager |
+| 沒有看到 rescue 的回報、或回報讀不到（含被 ansible-core 2.22 遮蔽） | 指令不知道狀態，等同「不知道」；不要重跑，依 §5.3 檢查 |
+
+這些行為（rescue 的順序、每一步的判斷、claim 的保留與釋放、切換之後釋放失敗的回報）由 `internal/spec/wazuh_manager_migrate_rescue_test.go` 以真實 `ansible-playbook`
+（兩台 local 主機、假的 helper 與 coordinator）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。**這些路徑尚未在 target 上實跑**
+（停不掉 B、回復途中 journal 或 policy 失敗等），evidence 沒有涵蓋它們。
 
 ## 6. 驗收結果
 

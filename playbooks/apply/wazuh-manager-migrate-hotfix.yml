@@ -26,8 +26,14 @@
 #           confirmed version. Anything that cannot be judged fails the whole run here.
 #   Play B  (source and target)  host preparation on B, writer claims, temporary key, image
 #           identity, stop A, backup, send, restore, start B, verify B, retire A. Resumable up to
-#           the cutover: a failure before A is retired restarts A and removes what the run created
-#           on B; a failure after it never restarts A (two managers would hold one client.keys).
+#           the cutover. The cutover is one durable fact: the migrated-away marker on A
+#           (/var/backups/pilot/wazuh/migrated-away.json). The rescue reads that file, not a fact
+#           this run remembers. Without the marker the rescue removes B's containers and proves
+#           none is left, then restarts A and proves it is running and answering, and only then
+#           cleans what the run created on B. With the marker it never starts A (two managers
+#           would hold one client.keys). If the marker cannot be read, or a recovery step cannot be
+#           proven, it does nothing more and keeps the writer claims and journals: no proof, no action.
+#           The rescue prints one PILOT_MIGRATE_RESCUE line with what each step really did.
 #   Play C  (source, target and every wazuh-fim host)  move the agents' manager alias to B, wait
 #           for the agents to be Active on B, report. Agents that were Active on A and are not
 #           Active on B afterwards are reported as pending and fail the run.
@@ -201,6 +207,18 @@
       when: inventory_hostname == pilot_migrate_source
       tags: [always]
 
+    # The helper refuses a source without room for the cold backup (the same rule backup() applies after the stack is
+    # down); this repeats the judgement as a visible gate so it is made in the read-only play, before any change.
+    - name: "Gate: the source has room for the cold backup before anything stops"
+      ansible.builtin.assert:
+        that:
+          - migrate_info.root_free_bytes | int >= migrate_info.need_bytes | int
+        fail_msg: >-
+          The source has {{ migrate_info.root_free_bytes }} free bytes under /var/backups/pilot/wazuh but the cold
+          backup needs {{ migrate_info.need_bytes }}. Nothing was stopped.
+      when: inventory_hostname == pilot_migrate_source
+      tags: [always]
+
     - name: "Read the source's /etc/hosts for the SIEM alias pin it must carry to the target"
       ansible.builtin.slurp:
         src: /etc/hosts
@@ -348,7 +366,9 @@
       ansible.builtin.set_fact:
         migrate_owner: "{{ migrate_owner_uuid.stdout }}"
         migrate_writer_claimed: false
-        migrate_cutover_done: false
+        migrate_in_rescue: false
+        migrate_release_ok: false
+        migrate_release_failed: []
         migrate_key_made: false
         migrate_stop_state: {}
         migrate_restore: {}
@@ -651,64 +671,163 @@
           when: inventory_hostname == pilot_migrate_source
           tags: [C8, C9, C10]
 
-        - name: "Record that the cutover happened"
-          ansible.builtin.set_fact:
-            migrate_cutover_done: true
-          when: inventory_hostname == pilot_migrate_source
-          tags: [always]
-
         # The journal only exists so a failed run knows what to undo; after the cutover nothing is undone.
-        # Cosmetic, so a failure here never turns a finished migration into a failed run.
+        # Cosmetic, so a failure here never turns a finished migration into a failed run (and no fact of this run
+        # records the cutover: the rescue reads the migrated-away marker itself).
         - name: "Clear this run's journal on both hosts"
           ansible.builtin.script:
             cmd: files/wazuh-manager-migrate.py clear-journal --owner {{ migrate_owner | quote }}
             executable: python3
           changed_when: false
           failed_when: false
+          ignore_unreachable: true
           tags: [C11]
 
       rescue:
-        # Before the cutover the source's data is untouched: bring it back and clean what this run created
-        # on the target. After it, the target owns the data and nothing here starts the source. These tasks
-        # run once, delegated, so they happen whichever host the failure was on (any_errors_fatal may leave
-        # the other host without a rescue of its own).
-        - name: "Restart the source stack (its data was never modified; only before the cutover)"
+        # The order is the point. The source and the target must never both run a manager, so before the source is
+        # started again the target's containers are removed AND proven gone; the target's data is only cleaned after
+        # the source is proven running and answering (it may be the only good copy until then). The cutover is read
+        # from the durable marker on the source, never from a fact this run remembers; if it cannot be read, or a
+        # step cannot be proven, nothing further is done and the claims and journals stay (no proof, no action).
+        # These tasks run once, delegated, so they happen whichever host the failure was on. Every judgement is made
+        # from a return code and the helper's own answer, never from "the task ran".
+        - name: "Rescue: note that recovery started; nothing is released until it is proven"
+          ansible.builtin.set_fact:
+            migrate_in_rescue: true
+            migrate_release_ok: false
+          run_once: true
+          tags: [always]
+
+        - name: "Rescue: read whether the source's migrated-away marker exists (the durable cutover fact)"
+          ansible.builtin.stat:
+            path: /var/backups/pilot/wazuh/migrated-away.json
+          register: migrate_away_probe
+          delegate_to: "{{ pilot_migrate_source }}"
+          run_once: true
+          check_mode: false
+          ignore_errors: true
+          ignore_unreachable: true
+          tags: [always]
+
+        - name: "Rescue: decide the cutover from that marker alone (yes, no, or unknown when it cannot be read)"
+          ansible.builtin.set_fact:
+            migrate_rescue_cutover: >-
+              {{ 'unknown' if ((migrate_away_probe.unreachable | default(false))
+                               or (migrate_away_probe.failed | default(false))
+                               or (migrate_away_probe.stat is not defined))
+                 else ('yes' if migrate_away_probe.stat.exists else 'no') }}
+          run_once: true
+          tags: [always]
+
+        - name: "Rescue: remove the target's containers and prove none is left (before the source may start)"
+          ansible.builtin.script:
+            cmd: files/wazuh-manager-migrate.py stop-target --owner {{ migrate_owner | quote }}
+            executable: python3
+          delegate_to: "{{ pilot_migrate_target }}"
+          run_once: true
+          register: migrate_target_stopped
+          ignore_errors: true
+          ignore_unreachable: true
+          when:
+            - migrate_rescue_cutover == 'no'
+            - hostvars[pilot_migrate_target].migrate_writer_claimed | default(false) | bool
+          tags: [always]
+
+        - name: "Rescue: restart the source stack and prove it is running and answering (no marker, target proven down)"
           ansible.builtin.script:
             cmd: files/wazuh-manager-migrate.py resume-source --owner {{ migrate_owner | quote }}
             executable: python3
           delegate_to: "{{ pilot_migrate_source }}"
           run_once: true
           register: migrate_resumed
+          ignore_errors: true
+          ignore_unreachable: true
           when:
+            - migrate_rescue_cutover == 'no'
             - hostvars[pilot_migrate_source].migrate_writer_claimed | default(false) | bool
-            - not (hostvars[pilot_migrate_source].migrate_cutover_done | default(false) | bool)
-          failed_when: false
+            - >-
+              (not (hostvars[pilot_migrate_target].migrate_writer_claimed | default(false) | bool))
+              or (((migrate_target_stopped.rc | default(1)) == 0)
+                  and ((migrate_target_stopped.stdout | default('')) is search('"stopped": true')))
           tags: [always]
 
-        - name: "Remove what this run created on the target"
+        - name: "Rescue: remove what this run created on the target (only after the source is proven back)"
           ansible.builtin.script:
             cmd: files/wazuh-manager-migrate.py cleanup-target --owner {{ migrate_owner | quote }}
             executable: python3
           delegate_to: "{{ pilot_migrate_target }}"
           run_once: true
           register: migrate_cleaned
+          ignore_errors: true
+          ignore_unreachable: true
           when:
+            - migrate_rescue_cutover == 'no'
             - hostvars[pilot_migrate_target].migrate_writer_claimed | default(false) | bool
-            - not (hostvars[pilot_migrate_source].migrate_cutover_done | default(false) | bool)
-          failed_when: false
+            - >-
+              ((migrate_target_stopped.rc | default(1)) == 0)
+              and ((migrate_target_stopped.stdout | default('')) is search('"stopped": true'))
+            - >-
+              (not (hostvars[pilot_migrate_source].migrate_writer_claimed | default(false) | bool))
+              or (((migrate_resumed.rc | default(1)) == 0)
+                  and ((migrate_resumed.stdout | default('')) is search('"verified": true')))
           tags: [always]
 
-        - name: "Say exactly which state the hosts were left in"
+        - name: "Rescue: judge what each step really did (a return code and the helper's own answer)"
+          ansible.builtin.set_fact:
+            migrate_rescue_target_stopped: "{{ _target_stopped }}"
+            migrate_rescue_source_resumed: "{{ _source_resumed }}"
+            migrate_rescue_target_cleaned: "{{ _target_cleaned }}"
+            migrate_release_ok: "{{ migrate_rescue_cutover == 'yes' or (migrate_rescue_cutover == 'no' and 'no' not in [_target_stopped, _source_resumed, _target_cleaned]) }}"
+          vars:
+            _target_claimed: "{{ hostvars[pilot_migrate_target].migrate_writer_claimed | default(false) | bool }}"
+            _source_claimed: "{{ hostvars[pilot_migrate_source].migrate_writer_claimed | default(false) | bool }}"
+            _target_stopped: >-
+              {{ 'na' if (migrate_rescue_cutover != 'no' or not _target_claimed)
+                 else ('yes' if (((migrate_target_stopped.rc | default(1)) == 0)
+                                 and ((migrate_target_stopped.stdout | default('')) is search('"stopped": true')))
+                       else 'no') }}
+            _source_resumed: >-
+              {{ 'na' if (migrate_rescue_cutover != 'no' or not _source_claimed)
+                 else ('yes' if (((migrate_resumed.rc | default(1)) == 0)
+                                 and ((migrate_resumed.stdout | default('')) is search('"verified": true')))
+                       else 'no') }}
+            _target_cleaned: >-
+              {{ 'na' if (migrate_rescue_cutover != 'no' or not _target_claimed)
+                 else ('yes' if (((migrate_cleaned.rc | default(1)) == 0)
+                                 and ((migrate_cleaned.stdout | default('')) is search('"changed": true')))
+                       else 'no') }}
+          run_once: true
+          tags: [always]
+
+        - name: "Rescue: report what was done, for external tooling (one line)"
+          ansible.builtin.debug:
+            msg: >-
+              PILOT_MIGRATE_RESCUE cutover={{ migrate_rescue_cutover }}
+              target_stopped={{ migrate_rescue_target_stopped }} source_resumed={{ migrate_rescue_source_resumed }}
+              target_cleaned={{ migrate_rescue_target_cleaned }} claims_kept={{ 'no' if migrate_release_ok | bool else 'yes' }}
+          run_once: true
+          tags: [always]
+
+        - name: "Rescue: say exactly which state the hosts were left in"
           ansible.builtin.debug:
             msg: >-
               The migration stopped on {{ inventory_hostname }}.
-              {% if hostvars[pilot_migrate_source].migrate_cutover_done | default(false) | bool %}
-              The source was already retired: it stays stopped and the target owns the data. Do NOT start the
-              source; finish the agent switch by rerunning the alias change (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+              {% if migrate_rescue_cutover == 'yes' %}
+              The source was already retired (its migrated-away marker exists): it stays stopped and the target owns
+              the data. Do NOT start the source; finish the agent switch by rerunning the alias change
+              (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+              {% elif migrate_rescue_cutover == 'no' %}
+              The cutover did not happen. Target containers removed and proven gone: {{ migrate_rescue_target_stopped }};
+              source restarted and proven running and answering: {{ migrate_rescue_source_resumed }};
+              target cleaned: {{ migrate_rescue_target_cleaned }} (yes, no, or na when it did not apply).
+              {% if not (migrate_release_ok | bool) %}
+              A step is not proven, so nothing further was done and the writer claims and journals stay. Check both
+              hosts with docs/runbooks/hotfix-wazuh-manager-migrate.md before anything else.
+              {% endif %}
               {% else %}
-              The source restart was {{ 'done' if (migrate_resumed is defined and migrate_resumed is succeeded and migrate_resumed is not skipped and not (migrate_resumed.failed | default(false))) else 'not done or failed (see above)' }}
-              and the target cleanup was {{ 'done' if (migrate_cleaned is defined and migrate_cleaned is succeeded and migrate_cleaned is not skipped and not (migrate_cleaned.failed | default(false))) else 'not done or failed (see above)' }}.
-              Verify the source with the checks in docs/runbooks/hotfix-wazuh-manager-migrate.md before rerunning.
+              The source's migrated-away marker could not be read, so it is not known whether the cutover happened.
+              Nothing was started or removed and the writer claims and journals stay. Check both hosts with
+              docs/runbooks/hotfix-wazuh-manager-migrate.md; never start the source while the target runs.
               {% endif %}
           run_once: true
           tags: [always]
@@ -729,8 +848,13 @@
           when: migrate_owner is defined
           changed_when: false
           failed_when: false
+          ignore_unreachable: true
           tags: [always, C11]
 
+        # A claim is released on a success, or when the rescue proved the recovery complete. A run whose recovery is
+        # not proven keeps its claims: another Wazuh writer must not touch a half-migrated pair. A release that fails
+        # never fails the play (after the cutover that would be a bookkeeping failure on a finished migration);
+        # it is recorded and the last play reports it.
         - name: "Release the Wazuh writer on every host that this play claimed it on"
           ansible.builtin.script:
             cmd: files/wazuh-transaction.py writer-release --owner {{ migrate_owner | quote }}
@@ -738,8 +862,21 @@
           delegate_to: "{{ item }}"
           loop: ["{{ pilot_migrate_source }}", "{{ pilot_migrate_target }}"]
           run_once: true
-          when: hostvars[item].migrate_writer_claimed | default(false) | bool
+          register: migrate_released
+          when:
+            - hostvars[item].migrate_writer_claimed | default(false) | bool
+            - (not (hostvars[item].migrate_in_rescue | default(false) | bool)) or (hostvars[item].migrate_release_ok | default(false) | bool)
           changed_when: false
+          ignore_errors: true
+          ignore_unreachable: true
+          tags: [always, C11]
+
+        - name: "Record the hosts whose writer claim could not be released"
+          ansible.builtin.set_fact:
+            migrate_release_failed: >-
+              {% set bad = [] %}{% for r in migrate_released.results | default([]) %}{% if not (r.skipped | default(false)) and (r.rc | default(1)) != 0 %}{% set _ = bad.append(r.item) %}{% endif %}{% endfor %}{{ bad }}
+          run_once: true
+          when: migrate_released is defined
           tags: [always, C11]
 
 - name: Wazuh manager migration — move the agents to the target, wait for them, report
@@ -907,7 +1044,7 @@
       when: inventory_hostname == pilot_migrate_target
       tags: [always]
 
-    - name: "Fail the run when an agent could not be moved or is not Active on the target"
+    - name: "Fail the run when an agent could not be moved, is not Active on the target, or a writer claim was left behind"
       ansible.builtin.fail:
         msg: >-
           The data is on {{ pilot_migrate_target }} and {{ pilot_migrate_source }} stays stopped.
@@ -916,6 +1053,11 @@
           (see the tasks above); fix that host and move its alias by hand or with `pilot deploy` once the inventory
           names {{ pilot_migrate_target }} as the manager.
           {% endif %}
+          {% if migrate_release_failed | default([]) | length > 0 %}
+          The Wazuh writer claim could not be released on {{ migrate_release_failed | join(', ') }}: the migration
+          itself is finished, but that host still holds its claim and refuses other Wazuh writers until it is released
+          (docs/runbooks/hotfix-wazuh-manager-migrate.md).
+          {% endif %}
           {% if migrate_pending_ids | default([]) | length > 0 %}
           Agents {{ migrate_pending_ids | join(', ') }} were Active on {{ pilot_migrate_source }} but are not Active on
           {{ pilot_migrate_target }}; point them at {{ pilot_migrate_target }} (agents outside the inventory's
@@ -923,5 +1065,5 @@
           {% endif %}
       when:
         - inventory_hostname == pilot_migrate_target
-        - (migrate_pending_ids | default([]) | length > 0) or (migrate_unmoved_hosts | default([]) | length > 0)
+        - (migrate_pending_ids | default([]) | length > 0) or (migrate_unmoved_hosts | default([]) | length > 0) or (migrate_release_failed | default([]) | length > 0)
       tags: [always]

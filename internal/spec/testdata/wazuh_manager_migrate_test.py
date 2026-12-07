@@ -176,6 +176,17 @@ class ResultMarkerControls(unittest.TestCase):
             self.assertEqual(seen['client_keys_sha256'], SHA)
             self.assertEqual(seen['active_agent_ids'], '"001", "002"')
 
+    def test_an_empty_active_agent_list_is_written_as_an_empty_list_not_left_out(self):
+        # F3: no agent was Active when the source stopped. The marker must still carry the field (C13 tells "none to
+        # wait for" from "the field is missing" by its presence), and the list is empty, not a missing key.
+        with Sandbox():
+            data = dict(self.DATA, active_agent_ids=[])
+            self.host().write_result(data)
+            text = mig.RESULT.read_text()
+            self.assertIn('  "active_agent_ids": []', text)
+            self.assertEqual(json.loads(text)['active_agent_ids'], [])
+            self.assertTrue(any(line.strip().startswith('"active_agent_ids": []') for line in text.splitlines()))
+
     def test_missing_unknown_mistyped_and_malformed_values_are_refused(self):
         with Sandbox():
             host = self.host()
@@ -284,11 +295,24 @@ AGENTS = '   ID: 001, Name: web1, IP: any, Active\n   ID: 002, Name: web2, IP: a
 
 
 class SourceInspectionControls(unittest.TestCase):
-    def inspect(self, **kwargs):
+    def inspect(self, free=10 ** 12, **kwargs):
         host = mig.Host(FakeRunner(inventory_script(**kwargs)))
-        with unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: 10 ** 12)), \
+        with unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: free)), \
                 unittest.mock.patch.object(mig.Host, 'route_source', staticmethod(lambda d: '10.0.0.5')):
             return host.inspect_source('10.0.0.9')
+
+    def test_the_source_must_have_room_for_the_cold_backup_before_anything_stops(self):
+        # F1: the capacity of A is judged in the read-only play, not after the stack is down. The fake `du` reports
+        # 1000 bytes for each of the two trees, so the size is 2000 and the rule is 2000 x 1.2 + 1 GiB.
+        need = mig.Host(FakeRunner()).need(2000)
+        with Sandbox():
+            with self.assertRaises(mig.Refused) as raised:
+                self.inspect(free=need - 1)
+            self.assertEqual(str(raised.exception), mig.INSUFFICIENT_BACKUP_ROOM)
+        with Sandbox():
+            info = self.inspect(free=need)  # the passing twin: exactly enough is enough
+            self.assertEqual(info['need_bytes'], need)
+            self.assertEqual(info['root_free_bytes'], need)
 
     def test_a_healthy_stack_is_described_with_its_agents_images_and_size(self):
         with Sandbox():
@@ -396,88 +420,517 @@ class TargetInspectionControls(unittest.TestCase):
                     self.inspect()
 
 
-class StopAndRetireControls(unittest.TestCase):
-    def source(self, counts, running=True, restart='always'):
-        seq = iter(counts)
-        last = {'v': counts[-1]}
+class StackFake:
+    """A stateful docker boundary for the source stack: containers run, stop and start, and a container's restart
+    policy is state that `docker update` really changes and `docker inspect` reads back. Knobs inject the faults."""
 
-        def extra(argv):
-            if argv[:2] == ['docker', 'exec'] and 'curl' in argv:
-                url = argv[-1]
-                if url.endswith('/wazuh-alerts-*/_count'):
-                    try:
-                        last['v'] = next(seq)
-                    except StopIteration:
-                        pass
-                    return Result(stdout='{"count": ' + str(last['v']) + '}\n200')
-                if '_cat/indices' in url:
-                    return Result(stdout='[{"index":"wazuh-alerts-4.x-2026.12.07","health":"green","docs.count":"7"}]\n200')
-                return Result(stdout='200')
+    def __init__(self, running=True, policies=None, agents=AGENTS, counts=(7,), fail_update=(), fail_stop=(),
+                 start_effect=True, health=200, manager_answers=True, missing=()):
+        self.state = {s: {'running': running, 'policy': (policies or {}).get(s, 'always')} for s in mig.SERVICES}
+        self.agents, self.counts = agents, list(counts)
+        self.fail_update, self.fail_stop, self.start_effect = set(fail_update), set(fail_stop), start_effect
+        self.health, self.manager_answers, self.missing = health, manager_answers, set(missing)
+        self.base = inventory_script(agents=agents)
+        self.runner = FakeRunner(self.script)
+
+    def service(self, name):
+        for service, container_name in mig.CONTAINERS.items():
+            if container_name == name:
+                return service
+        raise AssertionError('unknown container ' + name)
+
+    def script(self, argv):
+        if argv[:2] == ['docker', 'inspect']:
+            service = self.service(argv[2])
+            if service in self.missing:
+                return Result(returncode=1)
+            policy = self.state[service]['policy']
+            name, _, retries = policy.partition(':')
+            labels = {'com.docker.compose.project': mig.PROJECT,
+                      'com.docker.compose.project.working_dir': str(mig.COMPOSE_ROOT / 'wazuh-docker-4.14.1' / 'single-node'),
+                      'com.docker.compose.project.config_files': str(mig.COMPOSE_ROOT / 'wazuh-docker-4.14.1' / 'single-node' / 'docker-compose.yml')}
+            mounts = [{'Type': 'volume', 'Name': 'single-node_wazuh_etc', 'Destination': '/var/ossec/etc'}]
+            return Result(stdout=json.dumps([{'Name': '/' + argv[2], 'State': {'Running': self.state[service]['running']},
+                                              'Image': 'sha256:' + SHA, 'Config': {'Image': 'wazuh/x:4.14.1', 'Labels': labels},
+                                              'Mounts': mounts,
+                                              'HostConfig': {'RestartPolicy': {'Name': name, 'MaximumRetryCount': int(retries or 0)}}}]))
+        if argv[:2] == ['docker', 'update']:
+            service = self.service(argv[-1])
+            if service in self.fail_update:
+                return Result(returncode=1)
+            self.state[service]['policy'] = argv[2].split('=', 1)[1]
             return None
-        runner = FakeRunner(inventory_script(running=(running,) * 3, restart=restart, agents=AGENTS, extra=extra))
-        return mig.Host(runner), runner
+        if argv[:2] == ['docker', 'stop']:
+            service = self.service(argv[-1])
+            if service in self.fail_stop:
+                return Result(returncode=1)
+            self.state[service]['running'] = False
+            return None
+        if argv[:2] == ['docker', 'start']:
+            if self.start_effect:
+                self.state[self.service(argv[-1])]['running'] = True
+            return None
+        if argv[:2] == ['docker', 'exec'] and argv[2] == mig.CONTAINERS['manager']:
+            if not self.state['manager']['running'] or not self.manager_answers:
+                return Result(returncode=1)
+        if argv[:2] == ['docker', 'exec'] and 'curl' in argv:
+            url = argv[-1]
+            if url.endswith('/wazuh-alerts-*/_count'):
+                value = self.counts.pop(0) if len(self.counts) > 1 else self.counts[0]
+                return Result(stdout='{"count": ' + str(value) + '}\n200')
+            if '_cat/indices' in url:
+                return Result(stdout='[{"index":"wazuh-alerts-4.x-2026.12.07","health":"green","docs.count":"7"}]\n200')
+            if url.endswith('/_cluster/health'):
+                return Result(stdout='{}\n' + str(self.health))
+            return Result(stdout='200')
+        return self.base(argv)
 
-    def claim(self):
-        (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': OWNER, 'component': 'central', 'mode': 'apply'}))
+    def host(self):
+        return mig.Host(self.runner)
+
+    def calls(self, *prefix):
+        return [c for c in self.runner.calls if c[:len(prefix)] == list(prefix)]
+
+    def policies(self):
+        return {s: self.state[s]['policy'] for s in mig.SERVICES}
+
+    def running(self):
+        return {s: self.state[s]['running'] for s in mig.SERVICES}
+
+
+def claim(owner=OWNER):
+    (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': owner, 'component': 'central', 'mode': 'apply'}))
+
+
+def source_host_room():
+    """The capacity answers of a host with plenty of room, as one patch context."""
+    return unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: 10 ** 12))
+
+
+class StopSourceControls(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(unittest.mock.patch.stopall)
+        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
 
     def test_the_manager_and_dashboard_stop_before_the_indexer_and_the_count_is_taken_between(self):
-        with Sandbox():
-            self.claim()
-            host, runner = self.source([5, 7, 7, 7])
-            with unittest.mock.patch.object(mig.Host, 'containers', side_effect=self.containers_after_stop(runner)):
-                state = host.stop_source(OWNER)
-            stops = [c[-1] for c in runner.calls if c[:2] == ['docker', 'stop']]
+        with Sandbox(), source_host_room():
+            claim()
+            fake = StackFake(counts=[5, 7, 7, 7])
+            state = fake.host().stop_source(OWNER)
+            stops = [c[-1] for c in fake.calls('docker', 'stop')]
             self.assertEqual(stops, [mig.CONTAINERS['manager'], mig.CONTAINERS['dashboard'], mig.CONTAINERS['indexer']])
             self.assertEqual(state['alerts_docs'], 7)
             self.assertEqual(state['agent_count'], 3)
             self.assertEqual(state['active_agent_ids'], ['001'])
 
-    @staticmethod
-    def containers_after_stop(runner):
-        def containers(self_or_none=None):
-            stopped = {c[-1] for c in runner.calls if c[:2] == ['docker', 'stop']}
-            return {s: {'State': {'Running': mig.CONTAINERS[s] not in stopped}} for s in mig.SERVICES}
-        return lambda *a, **k: containers()
+    def test_a_source_with_no_active_agent_records_an_empty_list(self):
+        with Sandbox(), source_host_room():
+            claim()
+            fake = StackFake(agents='', counts=[7])
+            state = fake.host().stop_source(OWNER)
+            self.assertEqual(state['active_agent_ids'], [])
+            self.assertEqual(state['agent_count'], 1, 'only the manager itself (ID 000) is registered')
 
     def test_a_count_that_never_settles_refuses_before_the_indexer_is_stopped(self):
-        with Sandbox():
-            self.claim()
-            host, runner = self.source(list(range(1, 100)))
-            with unittest.mock.patch.object(mig.Host, 'containers', side_effect=self.containers_after_stop(runner)):
-                with self.assertRaises(mig.Refused):
-                    host.stop_source(OWNER)
-            self.assertNotIn(mig.CONTAINERS['indexer'], [c[-1] for c in runner.calls if c[:2] == ['docker', 'stop']])
+        with Sandbox(), source_host_room():
+            claim()
+            fake = StackFake(counts=list(range(1, 100)))
+            with self.assertRaises(mig.Refused):
+                fake.host().stop_source(OWNER)
+            self.assertNotIn(mig.CONTAINERS['indexer'], [c[-1] for c in fake.calls('docker', 'stop')])
 
     def test_stopping_needs_the_writer_this_run_holds(self):
-        with Sandbox():
-            host, runner = self.source([1])
+        with Sandbox(), source_host_room():
+            fake = StackFake()
             with self.assertRaises(mig.Refused):
-                host.stop_source(OWNER)
-            (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': OTHER, 'component': 'central', 'mode': 'apply'}))
+                fake.host().stop_source(OWNER)
+            claim(OTHER)
             with self.assertRaises(mig.Refused):
-                host.stop_source(OWNER)
-            self.assertEqual([c for c in runner.calls if c[:2] == ['docker', 'stop']], [])
+                fake.host().stop_source(OWNER)
+            self.assertEqual(fake.calls('docker', 'stop'), [])
+            self.assertEqual(fake.calls('docker', 'update'), [])
 
-    def test_retiring_sets_restart_no_on_all_three_and_writes_the_marker_only_when_they_are_stopped(self):
-        with Sandbox():
-            self.claim()
-            host, runner = self.source([1], running=True)
+    def test_every_restart_policy_is_recorded_then_set_to_no_before_the_first_container_stops(self):
+        # M1: restart: always would let a docker daemon restart during the cold backup start the stopped stack by
+        # itself. The recorded policies are what resume-source puts back.
+        with Sandbox(), source_host_room():
+            claim()
+            fake = StackFake(policies={'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'on-failure:3'})
+            fake.host().stop_source(OWNER)
+            self.assertEqual(fake.policies(), {s: 'no' for s in mig.SERVICES})
+            self.assertEqual(sorted(c[-1] for c in fake.calls('docker', 'update')), sorted(mig.CONTAINERS.values()))
+            first_stop = fake.runner.calls.index(fake.calls('docker', 'stop')[0])
+            self.assertTrue(all(fake.runner.calls.index(c) < first_stop for c in fake.calls('docker', 'update')))
+            journal = json.loads(mig.JOURNAL.read_text())
+            self.assertEqual(journal['phase'], 'stopped')
+            self.assertEqual(journal['policies'], {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'on-failure:3'})
+
+    def test_the_capacity_is_judged_again_under_the_claim_before_anything_changes(self):
+        # F1 (TOCTOU): the data grew between Play A's judgement and the stop. Nothing may have changed when it refuses.
+        for what, size in (('the data grew past the free space', 10 ** 12), ('the passing twin', 1000)):
+            with self.subTest(what), Sandbox():
+                claim()
+                fake = StackFake()
+                with unittest.mock.patch.object(mig.Host, 'tree_bytes', lambda self, paths: size), \
+                        unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: 5 * 10 ** 9)):
+                    if size == 1000:
+                        fake.host().stop_source(OWNER)
+                        continue
+                    with self.assertRaises(mig.Refused) as raised:
+                        fake.host().stop_source(OWNER)
+                self.assertEqual(str(raised.exception), mig.INSUFFICIENT_BACKUP_ROOM)
+                self.assertEqual(fake.calls('docker', 'update'), [])
+                self.assertEqual(fake.calls('docker', 'stop'), [])
+                self.assertFalse(mig.JOURNAL.exists(), 'a refusal under the claim must leave no journal')
+                self.assertEqual(fake.running(), {s: True for s in mig.SERVICES})
+                self.assertEqual(fake.policies(), {s: 'always' for s in mig.SERVICES})
+
+    def test_a_policy_change_that_fails_stops_nothing_and_resume_puts_every_policy_back(self):
+        # T3: each of the three updates failing in turn. The stack is never stopped, and the recorded policies bring
+        # back whatever was already changed.
+        for failing in mig.SERVICES:
+            with self.subTest(failing), Sandbox(), source_host_room():
+                claim()
+                original = {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'always'}
+                fake = StackFake(policies=original, fail_update={failing})
+                with self.assertRaises(mig.Refused):
+                    fake.host().stop_source(OWNER)
+                self.assertEqual(fake.calls('docker', 'stop'), [], 'a stack whose policy could not be changed must not be stopped')
+                fake.fail_update = set()
+                result = fake.host().resume_source(OWNER)
+                self.assertTrue(result['verified'])
+                self.assertEqual(fake.policies(), original)
+                self.assertEqual(fake.running(), {s: True for s in mig.SERVICES})
+                self.assertFalse(mig.JOURNAL.exists())
+
+    def test_an_update_that_exits_zero_without_changing_the_policy_is_refused(self):
+        with Sandbox(), source_host_room():
+            claim()
+            fake = StackFake()
+            real = fake.script
+
+            def lying(argv):
+                if argv[:2] == ['docker', 'update']:
+                    return None  # rc 0, nothing changed
+                return real(argv)
+            fake.runner.script = lying
             with self.assertRaises(mig.Refused):
-                host.finish_source(OWNER, 'b', '4.14.1')
+                fake.host().stop_source(OWNER)
+            self.assertEqual(fake.calls('docker', 'stop'), [])
+
+
+class ResumeSourceControls(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(unittest.mock.patch.stopall)
+        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
+
+    def stopped(self, **kwargs):
+        """A stack that stop-source took down: a journal with the recorded policies, a cold backup directory."""
+        claim()
+        fake = StackFake(running=False, policies={s: 'no' for s in mig.SERVICES}, **kwargs)
+        mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'backed-up',
+                                           'policies': {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'always'}}))
+        out = mig.ROOT / (mig.OUT_PREFIX + OWNER)
+        out.mkdir()
+        (out / 'vol.tar').write_text('x')
+        return fake, out
+
+    def test_a_verified_resume_starts_the_stack_restores_the_policies_and_only_then_deletes_the_journal(self):
+        with Sandbox():
+            fake, out = self.stopped()
+            result = fake.host().resume_source(OWNER)
+            self.assertEqual(result['verified'], True)
+            self.assertEqual(fake.running(), {s: True for s in mig.SERVICES})
+            self.assertEqual(fake.policies(), {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'always'})
+            self.assertEqual(result['policies'], fake.policies())
+            starts = [c[-1] for c in fake.calls('docker', 'start')]
+            self.assertEqual(starts, [mig.CONTAINERS[s] for s in mig.START_ORDER])
+            self.assertFalse(out.exists())
+            self.assertFalse(mig.JOURNAL.exists())
+
+    def test_the_cutover_marker_stops_it_before_any_docker_call_and_its_twin_without_the_marker_passes(self):
+        # I2: the guard is in the helper, so no caller (and no playbook condition) has to be right for the stack to stay down.
+        # T4: the marker can be written whole or not at all; a failure around the rename leaves one of the two.
+        with Sandbox():
+            fake, out = self.stopped()
+            mig.AWAY.write_text('{}')
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertIn('already migrated', str(raised.exception))
+            self.assertEqual(fake.runner.calls, [], 'the guard must come before every docker call')
+            self.assertTrue(mig.JOURNAL.exists())
+            self.assertTrue(out.exists())
+        with Sandbox():
+            fake, _ = self.stopped()
+            self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+        with Sandbox():  # a marker that is a dangling symlink is still a marker
+            fake, _ = self.stopped()
+            os.symlink('/nonexistent/x', mig.AWAY)
+            with self.assertRaises(mig.Refused):
+                fake.host().resume_source(OWNER)
+            self.assertEqual(fake.calls('docker', 'start'), [])
+
+    def test_a_start_that_exits_zero_but_leaves_a_container_down_is_not_a_resume(self):
+        with Sandbox():
+            fake, out = self.stopped(start_effect=False)
+            with self.assertRaises(mig.Refused):
+                fake.host().resume_source(OWNER)
+            self.assertTrue(mig.JOURNAL.exists(), 'an unverified resume must keep the journal')
+            self.assertTrue(out.exists(), 'an unverified resume must keep the cold backup')
+
+    def test_a_manager_that_does_not_answer_is_not_a_resume(self):
+        with Sandbox():
+            fake, out = self.stopped(manager_answers=False)
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertIn('did not answer', str(raised.exception))
+            self.assertTrue(mig.JOURNAL.exists() and out.exists())
+
+    def test_an_indexer_that_is_not_healthy_is_not_a_resume(self):
+        with Sandbox():
+            fake, out = self.stopped(health=503)
+            with self.assertRaises(mig.Refused):
+                fake.host().resume_source(OWNER)
+            self.assertTrue(mig.JOURNAL.exists() and out.exists())
+
+    def test_a_missing_container_refuses_before_starting_anything(self):
+        # M6: a service that is not there used to be skipped silently, and the journal and the backup were deleted.
+        with Sandbox():
+            fake, out = self.stopped(missing={'dashboard'})
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertIn('dashboard', str(raised.exception))
+            self.assertEqual(fake.calls('docker', 'start'), [])
+            self.assertTrue(mig.JOURNAL.exists() and out.exists())
+
+    def test_a_policy_that_was_not_restored_is_not_a_resume(self):
+        with Sandbox():
+            fake, out = self.stopped()
+            real = fake.script
+
+            def stuck(argv):
+                if argv[:2] == ['docker', 'update']:
+                    return None  # rc 0, nothing changed
+                return real(argv)
+            fake.runner.script = stuck
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertIn('restart policy', str(raised.exception))
+            self.assertTrue(mig.JOURNAL.exists() and out.exists())
+
+    def test_a_journal_that_is_another_runs_is_neither_restored_from_nor_deleted(self):
+        with Sandbox():
+            claim()
+            fake = StackFake(running=False, policies={s: 'no' for s in mig.SERVICES})
+            mig.JOURNAL.write_text(json.dumps({'owner': OTHER, 'role': 'source', 'phase': 'stopped', 'policies': {'manager': 'always'}}))
+            fake.host().resume_source(OWNER)
+            self.assertTrue(mig.JOURNAL.exists())
+            self.assertEqual(fake.policies(), {s: 'no' for s in mig.SERVICES}, 'another run\'s policies are not this run\'s to restore')
+
+    def test_a_journal_with_an_unusable_policy_is_refused_before_anything_starts(self):
+        for bad in ({'manager': 'bogus'}, {'manager': 'always; rm'}, {'nginx': 'always'}):
+            with self.subTest(bad), Sandbox():
+                fake, _ = self.stopped()
+                mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'stopped', 'policies': bad}))
+                with self.assertRaises(mig.Refused):
+                    fake.host().resume_source(OWNER)
+                self.assertEqual(fake.runner.calls, [])
+
+    def test_a_resume_of_a_stack_that_was_never_stopped_is_a_verified_noop(self):
+        # stop-source refused before it changed anything (capacity, the claim): there is no journal, and the stack runs.
+        with Sandbox():
+            claim()
+            fake = StackFake(policies={'manager': 'always', 'indexer': 'always', 'dashboard': 'always'})
+            result = fake.host().resume_source(OWNER)
+            self.assertTrue(result['verified'])
+            self.assertEqual(fake.calls('docker', 'start'), [])
+            self.assertEqual(fake.calls('docker', 'update'), [])
+
+
+class RetireSourceControls(unittest.TestCase):
+    def stopped(self, policies='no'):
+        claim()
+        fake = StackFake(running=False, policies={s: policies for s in mig.SERVICES})
+        mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'backed-up',
+                                           'policies': {s: 'always' for s in mig.SERVICES}}))
+        return fake
+
+    def test_retiring_only_verifies_a_stopped_stack_with_policy_no_and_then_writes_the_marker(self):
+        with Sandbox():
+            claim()
+            fake = StackFake(running=True)
+            with self.assertRaises(mig.Refused):
+                fake.host().finish_source(OWNER, 'b', '4.14.1')
             self.assertFalse(mig.AWAY.exists())
-            host, runner = self.source([1], running=False, restart='no')
-            host.finish_source(OWNER, 'b', '4.14.1')
-            updates = [c[-1] for c in runner.calls if c[:3] == ['docker', 'update', '--restart=no']]
-            self.assertEqual(sorted(updates), sorted(mig.CONTAINERS.values()))
+        with Sandbox():
+            fake = self.stopped()
+            result = fake.host().finish_source(OWNER, 'b', '4.14.1')
+            self.assertEqual(result, {'changed': True})
+            self.assertEqual(fake.calls('docker', 'update'), [], 'stop-source already set the policies; retiring changes nothing')
             self.assertEqual(json.loads(mig.AWAY.read_text())['target'], 'b')
+            self.assertEqual(json.loads(mig.JOURNAL.read_text())['phase'], 'retired')
 
-    def test_retiring_refuses_when_a_restart_policy_did_not_change(self):
+    def test_retiring_refuses_before_the_marker_when_a_restart_policy_is_not_no(self):
         with Sandbox():
-            self.claim()
-            host, _ = self.source([1], running=False, restart='always')
+            fake = self.stopped(policies='always')
             with self.assertRaises(mig.Refused):
-                host.finish_source(OWNER, 'b', '4.14.1')
+                fake.host().finish_source(OWNER, 'b', '4.14.1')
             self.assertFalse(mig.AWAY.exists())
+
+    def test_a_journal_that_cannot_be_written_before_the_marker_is_a_failure_before_the_cutover(self):
+        # T4 for the journal: the 'retiring' write is the last thing that can fail before the commit point.
+        with Sandbox():
+            fake = self.stopped()
+            with unittest.mock.patch.object(mig.Host, 'journal', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    fake.host().finish_source(OWNER, 'b', '4.14.1')
+            self.assertFalse(mig.AWAY.exists(), 'no journal, no marker: nothing may be committed without the journal')
+
+    def test_a_marker_write_that_fails_before_the_rename_leaves_no_marker_and_the_resume_goes_ahead(self):
+        with Sandbox():
+            fake = self.stopped()
+            real = os.replace
+
+            def fail_before(src, dst):
+                if Path(dst) == mig.AWAY:
+                    raise OSError('injected: before the rename')
+                return real(src, dst)
+            with unittest.mock.patch.object(mig.os, 'replace', fail_before):
+                with self.assertRaises(OSError):
+                    fake.host().finish_source(OWNER, 'b', '4.14.1')
+            self.assertFalse(mig.AWAY.exists())
+            self.assertEqual([p.name for p in mig.ROOT.iterdir() if p.name.startswith('.migrated-away')], [], 'the temp file is removed')
+            with unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0):
+                self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+            self.assertEqual(fake.policies(), {s: 'always' for s in mig.SERVICES})
+
+    def test_a_marker_write_that_fails_after_the_rename_is_the_cutover_and_the_resume_refuses(self):
+        with Sandbox():
+            fake = self.stopped()
+            real = os.replace
+
+            def fail_after(src, dst):
+                real(src, dst)
+                if Path(dst) == mig.AWAY:
+                    raise OSError('injected: after the rename')
+            with unittest.mock.patch.object(mig.os, 'replace', fail_after):
+                result = fake.host().finish_source(OWNER, 'b', '4.14.1')
+            self.assertTrue(mig.AWAY.is_file())
+            self.assertEqual(result['changed'], True)
+            with self.assertRaises(mig.Refused):
+                fake.host().resume_source(OWNER)
+            self.assertEqual(fake.calls('docker', 'start'), [])
+
+    def test_a_journal_that_fails_after_the_marker_is_a_note_not_a_failure(self):
+        # I7, T5: the cutover happened; bookkeeping after it must not make the caller undo it.
+        with Sandbox():
+            fake = self.stopped()
+            real = mig.Host.journal
+            calls = []
+
+            def journal(self_, owner, role, phase, policies=None):
+                calls.append(phase)
+                if phase == 'retired':
+                    raise OSError('injected: journal after the cutover')
+                return real(self_, owner, role, phase, policies)
+            with unittest.mock.patch.object(mig.Host, 'journal', journal):
+                result = fake.host().finish_source(OWNER, 'b', '4.14.1')
+            self.assertEqual(calls, ['retiring', 'retired'])
+            self.assertTrue(mig.AWAY.is_file())
+            self.assertEqual(result['changed'], True)
+            self.assertIn('journal', result['journal_note'])
+            with self.assertRaises(mig.Refused):
+                fake.host().resume_source(OWNER)
+            self.assertEqual(fake.calls('docker', 'start'), [])
+
+    def test_the_journal_keeps_the_recorded_policies_through_every_phase(self):
+        with Sandbox():
+            claim()
+            host = mig.Host(FakeRunner())
+            host.journal(OWNER, 'source', 'stopping', policies={'manager': 'always'})
+            for phase in ('stopped', 'backed-up', 'retiring', 'retired'):
+                host.journal(OWNER, 'source', phase)
+                self.assertEqual(json.loads(mig.JOURNAL.read_text())['policies'], {'manager': 'always'}, phase)
+            host.journal(OTHER, 'source', 'stopping')  # another run starts clean
+            self.assertNotIn('policies', json.loads(mig.JOURNAL.read_text()))
+
+
+class StopTargetControls(unittest.TestCase):
+    """B's containers: removed, and proven gone, before the source may start (the two must never both run)."""
+
+    def target(self, containers=('single-node-wazuh.manager-1', 'single-node-wazuh.indexer-1'), stuck=()):
+        state = {'names': list(containers)}
+        calls = []
+
+        def script(argv):
+            calls.append(argv)
+            if argv[:2] == ['docker', 'ps']:
+                assert 'label=com.docker.compose.project=' + mig.PROJECT in argv, 'the listing must be scoped to the compose project'
+                return Result(stdout='\n'.join(state['names']) + ('\n' if state['names'] else ''))
+            if argv[:3] == ['docker', 'rm', '-f']:
+                if argv[3] not in stuck:
+                    state['names'].remove(argv[3])
+                return None
+            return None
+        return mig.Host(FakeRunner(script)), state, calls
+
+    def test_the_containers_of_this_run_are_removed_and_none_is_left(self):
+        with Sandbox():
+            claim()
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'started'}))
+            host, state, calls = self.target()
+            self.assertEqual(host.stop_target(OWNER), {'stopped': True, 'remaining': []})
+            self.assertEqual(state['names'], [])
+            self.assertEqual([c[3] for c in calls if c[:3] == ['docker', 'rm', '-f']],
+                             ['single-node-wazuh.indexer-1', 'single-node-wazuh.manager-1'])
+
+    def test_a_container_that_will_not_go_is_refused_and_named(self):
+        with Sandbox():
+            claim()
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'started'}))
+            host, state, _ = self.target(stuck=('single-node-wazuh.manager-1',))
+            with self.assertRaises(mig.Refused) as raised:
+                host.stop_target(OWNER)
+            self.assertIn('single-node-wazuh.manager-1', str(raised.exception))
+            self.assertNotIn('indexer', str(raised.exception))
+
+    def test_without_a_journal_nothing_was_started_and_a_container_there_is_not_this_runs_to_remove(self):
+        with Sandbox():
+            claim()
+            host, _, calls = self.target(containers=())
+            self.assertEqual(host.stop_target(OWNER), {'stopped': True, 'noop': True, 'remaining': []})
+            self.assertEqual([c for c in calls if c[:2] == ['docker', 'rm']], [])
+        with Sandbox():
+            claim()
+            host, state, calls = self.target()
+            with self.assertRaises(mig.Refused):
+                host.stop_target(OWNER)
+            self.assertEqual([c for c in calls if c[:2] == ['docker', 'rm']], [])
+            self.assertEqual(len(state['names']), 2)
+
+    def test_another_runs_or_another_roles_journal_is_refused(self):
+        for item in ({'owner': OTHER, 'role': 'target', 'phase': 'started'}, {'owner': OWNER, 'role': 'source', 'phase': 'stopped'}):
+            with self.subTest(item), Sandbox():
+                claim()
+                mig.JOURNAL.write_text(json.dumps(item))
+                host, state, calls = self.target()
+                with self.assertRaises(mig.Refused):
+                    host.stop_target(OWNER)
+                self.assertEqual([c for c in calls if c[:2] == ['docker', 'rm']], [])
+
+    def test_it_needs_the_writer_this_run_holds_and_an_unsafe_name_is_refused(self):
+        with Sandbox():
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'started'}))
+            host, _, _ = self.target()
+            with self.assertRaises(mig.Refused):
+                host.stop_target(OWNER)  # no claim
+        with Sandbox():
+            claim()
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'started'}))
+            host, _, calls = self.target(containers=('x; rm -rf /',))
+            with self.assertRaises(mig.Refused):
+                host.stop_target(OWNER)
+            self.assertEqual([c for c in calls if c[:2] == ['docker', 'rm']], [])
 
 
 class TargetCleanupControls(unittest.TestCase):
@@ -516,23 +969,21 @@ class VersionAndRescueCleanupControls(unittest.TestCase):
                 info(bad).native_version()
 
     def test_a_resumed_source_keeps_no_trace_of_this_run_and_none_of_anothers_is_touched(self):
-        with Sandbox():
-            (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': OWNER, 'component': 'central', 'mode': 'apply'}))
+        with Sandbox(), unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0):
+            claim()
             mine, theirs = mig.ROOT / (mig.OUT_PREFIX + OWNER), mig.ROOT / (mig.OUT_PREFIX + OTHER)
             for d in (mine, theirs):
                 d.mkdir()
                 (d / 'vol.tar').write_text('x')
             mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'stopped'}))
-            host = mig.Host(FakeRunner(inventory_script(running=(False, False, False))))
-            with unittest.mock.patch.object(mig.Host, 'wait_indexer', lambda self, seconds=0: None):
-                host.resume_source(OWNER)
+            fake = StackFake(running=False)
+            fake.host().resume_source(OWNER)
             self.assertFalse(mine.exists())
             self.assertTrue(theirs.exists())
             self.assertFalse(mig.JOURNAL.exists())
             # another run's journal is not this run's to delete
             mig.JOURNAL.write_text(json.dumps({'owner': OTHER, 'role': 'source', 'phase': 'stopped'}))
-            with unittest.mock.patch.object(mig.Host, 'wait_indexer', lambda self, seconds=0: None):
-                host.resume_source(OWNER)
+            fake.host().resume_source(OWNER)
             self.assertTrue(mig.JOURNAL.exists())
 
     def test_a_cleaned_target_has_no_journal_left_to_block_the_next_inspection(self):

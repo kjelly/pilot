@@ -126,6 +126,8 @@ var (
 	migrateAgentLine    = regexp.MustCompile(`PILOT_MIGRATE_AGENT\b`)
 	migrateResultMarker = regexp.MustCompile(`PILOT_MIGRATE_RESULT outcome=([a-z][a-z-]*) source=([^\s"]+) target=([^\s"]+) version=([^\s"]+) agents_switched=([0-9]+) agents_pending=([0-9]+)(?:["\s]|$)`)
 	migrateResultLine   = regexp.MustCompile(`PILOT_MIGRATE_RESULT\b`)
+	migrateRescueMarker = regexp.MustCompile(`PILOT_MIGRATE_RESCUE cutover=(yes|no|unknown) target_stopped=(yes|no|na) source_resumed=(yes|no|na) target_cleaned=(yes|no|na) claims_kept=(yes|no)(?:["\s]|$)`)
+	migrateRescueLine   = regexp.MustCompile(`PILOT_MIGRATE_RESCUE\b`)
 )
 
 // migrateMarkerFields are, for each marker the playbook prints, the key= names of its value tokens that together
@@ -135,6 +137,7 @@ var migrateMarkerFields = [][]string{
 	{" fresh=", " free_bytes="},                       // PILOT_MIGRATE_TARGET
 	{" host=", " outcome="},                           // PILOT_MIGRATE_AGENT
 	{" agents_switched=", " agents_pending="},         // PILOT_MIGRATE_RESULT
+	{" cutover=", " target_stopped=", " source_resumed=", " target_cleaned=", " claims_kept="}, // PILOT_MIGRATE_RESCUE
 }
 
 // migrateMarkersMasked refuses a run whose PILOT_MIGRATE_* marker lines Ansible masked (issue #455). The markers
@@ -337,6 +340,79 @@ func ParseMigrateResult(stdout string) (MigrateResult, []MigrateAgent, error) {
 		return MigrateResult{}, nil, err
 	}
 	return results[0], agents, nil
+}
+
+// MigrateRescue is what the playbook's rescue reports it did after a failed move, one line, each field from a real
+// return code and the helper's own answer. Cutover is "yes" (the source's migrated-away marker exists: the target
+// owns the data), "no" (it does not) or "unknown" (it could not be read). The three step fields are "yes" (proven),
+// "no" (not done or not proven) or "na" (did not apply). ClaimsKept says the writer claims and journals were left
+// on purpose because a step was not proven.
+type MigrateRescue struct {
+	Cutover, TargetStopped, SourceResumed, TargetCleaned string
+	ClaimsKept                                           bool
+}
+
+// ParseMigrateRescue reads the rescue's report out of a failed apply run. found is false when the run printed none:
+// the rescue never ran, or died before it reported. Nothing is inferred from that; the caller must say "unknown".
+// A masked line (ansible-core 2.22 and later), a line of a shape the playbook does not print and two different
+// reports are errors, never a state: the caller treats them as unknown too, and says why.
+func ParseMigrateRescue(output string) (rescue MigrateRescue, found bool, err error) {
+	text := clean(output)
+	if err := migrateMarkersMasked(text); err != nil {
+		return MigrateRescue{}, false, err
+	}
+	lines := migrateRescueLine.FindAllString(text, -1)
+	matches := migrateRescueMarker.FindAllStringSubmatch(text, -1)
+	if len(lines) != len(matches) {
+		return MigrateRescue{}, false, fmt.Errorf("PILOT_MIGRATE_RESCUE 行格式不完整（需要 cutover、target_stopped、source_resumed、target_cleaned、claims_kept）")
+	}
+	var reports []MigrateRescue
+	for _, m := range matches {
+		reports = append(reports, MigrateRescue{Cutover: m[1], TargetStopped: m[2], SourceResumed: m[3], TargetCleaned: m[4], ClaimsKept: m[5] == "yes"})
+	}
+	if len(reports) == 0 {
+		return MigrateRescue{}, false, nil
+	}
+	for _, r := range reports[1:] {
+		if r != reports[0] {
+			return MigrateRescue{}, false, fmt.Errorf("playbook 輸出了兩份不同的 rescue 回報，無法判定")
+		}
+	}
+	return reports[0], true, nil
+}
+
+// Recovered is true only when the rescue proved the whole pre-cutover recovery: the cutover did not happen, B's
+// containers are gone (or never existed), A is back and answering, and B's leftovers are removed.
+func (r MigrateRescue) Recovered() bool {
+	ok := func(v string) bool { return v == "yes" || v == "na" }
+	return r.Cutover == "no" && ok(r.TargetStopped) && ok(r.SourceResumed) && ok(r.TargetCleaned) && !r.ClaimsKept
+}
+
+// Describe says, from the report alone, what state the two hosts were left in. It never claims a step the report
+// does not prove, and tells the operator what to check when one is not.
+func (r MigrateRescue) Describe(source, target string) string {
+	switch {
+	case r.Cutover == "yes":
+		return fmt.Sprintf("切換已經發生（%s 的 migrated-away 標記存在）：%s 維持停止、%s 持有資料，不要啟動 %s；agent 的切換依 runbook 處理。", source, source, target, source)
+	case r.Cutover == "unknown":
+		return fmt.Sprintf("讀不到 %s 的 migrated-away 標記，不知道切換有沒有發生；rescue 沒有啟動或移除任何東西，writer claim 與 journal 保留。先依 runbook 檢查 %s 與 %s；%s 與 %s 不可同時執行 manager。", source, source, target, source, target)
+	case r.Recovered():
+		return fmt.Sprintf("切換沒有發生，已回復：%s 的容器已移除並證實不存在、%s 已重新啟動並證實可回應、%s 上本次建立的東西已清除，writer claim 已釋放。", target, source, target)
+	}
+	step := func(name, value string) string {
+		switch value {
+		case "yes":
+			return name + "：已證實"
+		case "na":
+			return name + "：不適用"
+		}
+		return name + "：沒有做完或沒有證實"
+	}
+	text := fmt.Sprintf("切換沒有發生，但回復沒有全部證實（%s；%s；%s）。", step("B 的容器已移除", r.TargetStopped), step("A 已重新啟動並可回應", r.SourceResumed), step("B 上本次建立的東西已清除", r.TargetCleaned))
+	if r.ClaimsKept {
+		text += "沒有證實的步驟之後的動作都沒有做，writer claim 與 journal 保留；先依 runbook 檢查兩台主機，不要重跑。"
+	}
+	return text
 }
 
 // Recap is one host's line of ansible-playbook's PLAY RECAP.

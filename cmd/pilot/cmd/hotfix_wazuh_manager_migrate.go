@@ -46,9 +46,10 @@ var hotfixWazuhManagerMigrateCmd = &cobra.Command{
      B 驗證 sha256 後還原並啟動；B 驗證通過之後才把 wazuh-fim agent 切換到 B（沿用原本的
      client.keys，不重新註冊）。
   3. 驗收：docs/verification/wazuh-manager-migrate-hotfix.md 的 B 上 C1–C7、C11–C13，A 上 C8–C11，
-     全部通過才算完成；缺列、skip、not_applicable 都不算通過。任何一項沒過都不會自動回復。
+     全部通過才算完成；缺列、skip、not_applicable 都不算通過。驗收沒過不會自動回復（搬移本身已完成）。
 
-資料保證：A 在停機那一刻已經持有的資料會在 B 上逐位元組等價，A 上的原始資料全程不被修改、搬完後保留。
+資料保證：A 在停機那一刻已經持有的資料會在 B 上逐位元組等價，A 上的原始資料（volume 與 compose root）全程不被修改、搬完後保留。
+（A 的容器設定會被改：停機期間 restart policy 設為 no，切換後維持 no；切換前失敗時由 rescue 還原並證實後才算回復。）
 停機期間 agent 仍在送出的事件不在保證內（agent 緩衝滿了之後的事件由 agent 丟棄）。
 
 A 已有主機 rsyslog reader 的 manager、B 不是全新的主機、版本讀不到等任何無法確定的情況，整次在停機之前
@@ -276,6 +277,13 @@ func runHotfixWazuhManagerMigrate(cmd *cobra.Command, _ []string) error {
 			applyRunner.StdoutWriter = out
 			res, err := hotfixMigrateRunPlaybook(ctx, &applyRunner, from, to, applyArgs, "套用")
 			if err != nil {
+				if res != nil && res.ExitCode != 0 {
+					// What the rescue reported is evidence of the state both hosts were left in; keep it with the run.
+					_, rescue, found := hotfixMigrateRescueGuidance(res.Stdout+"\n"+res.Stderr, from, to)
+					if noteErr := note(ctx, "hotfix-apply-rescue", "apply-rescue", hotfixMigrateRescuePayload(rescue, found)); noteErr != nil {
+						return fmt.Errorf("%w；也寫不下 rescue 回報的執行紀錄：%v", err, noteErr)
+					}
+				}
 				return err
 			}
 			result, agents, err := hotfix.ParseMigrateResult(res.Stdout)
@@ -388,6 +396,18 @@ func hotfixMigrateResultPayload(r hotfix.MigrateResult, agents []hotfix.MigrateA
 	}
 }
 
+// hotfixMigrateRescuePayload is the rescue's report as run evidence: states only, no host names or values. A run
+// whose rescue reported nothing readable is recorded as such (reported=false), never as a state.
+func hotfixMigrateRescuePayload(r hotfix.MigrateRescue, found bool) map[string]any {
+	if !found {
+		return map[string]any{"reported": false}
+	}
+	return map[string]any{
+		"reported": true, "cutover": r.Cutover, "target_stopped": r.TargetStopped, "source_resumed": r.SourceResumed,
+		"target_cleaned": r.TargetCleaned, "claims_kept": r.ClaimsKept,
+	}
+}
+
 // hotfixMigrateArgs is the argv of one ansible-playbook run of the migration playbook. It is never limited:
 // the playbook picks its two hosts from pilot_migrate_source and pilot_migrate_target.
 //
@@ -414,7 +434,7 @@ func hotfixMigrateRunPlaybook(ctx context.Context, runner *ansible.Runner, sourc
 		return res, err
 	}
 	if res.ExitCode != 0 {
-		return res, hotfixMigrateFailure(res, phase)
+		return res, hotfixMigrateFailure(res, phase, source, target)
 	}
 	if err := hotfix.CheckMigrateRecap(res.Stdout, source, target); err != nil {
 		if errors.Is(err, ansible.ErrMaskedRecap) && phase == "套用" {
@@ -427,7 +447,30 @@ func hotfixMigrateRunPlaybook(ctx context.Context, runner *ansible.Runner, sourc
 	return res, nil
 }
 
-func hotfixMigrateFailure(res *ansible.Result, phase string) error {
+// hotfixMigrateMovePlay is the banner of the first play that changes a host. A failed run whose output never
+// reached it failed in the input gate or the read-only observation, which change nothing.
+const hotfixMigrateMovePlay = "PLAY [Wazuh manager migration — move the stack from the source to the target]"
+
+// hotfixMigrateRescueGuidance is what a failed apply tells the operator, built only from what the run reported:
+// the rescue's own one-line report (return codes and the helpers' answers), or, when there is none, what the
+// output does and does not show. It never states a recovery the run did not prove, and says "unknown" when the
+// report is absent, masked or of a shape the playbook does not print.
+func hotfixMigrateRescueGuidance(output, source, target string) (text string, rescue hotfix.MigrateRescue, found bool) {
+	rescue, found, err := hotfix.ParseMigrateRescue(output)
+	switch {
+	case err != nil:
+		return "rescue 的回報讀不到（" + err.Error() + "），不知道 " + source + " 與 " + target + " 現在的狀態；不要重跑，先依 runbook 檢查兩台主機，兩者不可同時執行 manager。", hotfix.MigrateRescue{}, false
+	case found:
+		return rescue.Describe(source, target), rescue, true
+	case !ansible.Masked(output) && !strings.Contains(output, hotfixMigrateMovePlay):
+		return "失敗發生在第一個會變更主機的 play 之前（輸入檢查、偵測、前置 gate），沒有變更任何東西。", rescue, false
+	}
+	return "沒有看到 rescue 的回報（rescue 沒有執行，或在回報之前就中斷），不知道 " + source + " 與 " + target + " 現在的狀態；" +
+		"不要重跑，先依 runbook 檢查兩台主機，兩者不可同時執行 manager。被殺掉的 run（process 被殺、runner 被取消、逾時）" +
+		"會留下 writer claim、journal 與暫時金鑰，也請依 runbook 手動收尾。", rescue, false
+}
+
+func hotfixMigrateFailure(res *ansible.Result, phase, source, target string) error {
 	var b strings.Builder
 	output := res.Stdout + "\n" + res.Stderr
 	fmt.Fprintf(&b, "%s的 ansible-playbook 結束碼 %d", phase, res.ExitCode)
@@ -441,10 +484,8 @@ func hotfixMigrateFailure(res *ansible.Result, phase string) error {
 		b.WriteString("\n偵測失敗代表整次拒絕，沒有變更任何東西。")
 		return errors.New(b.String())
 	}
-	b.WriteString("\n套用失敗：A 上的原始資料全程不會被修改。依 spec，B 驗證通過之前失敗時 playbook 會讓 A 回到停機前的狀態並清除 B 上本次建立的東西；" +
-		"B 驗證通過、agent 切換開始之後失敗時 A 維持停止（避免兩個 manager 同時持有同一份 client.keys），上方輸出會列出已切換與未切換的 agent。" +
-		"被殺掉的 run（process 被殺、runner 被取消、逾時）會留下 writer marker 與暫時金鑰，請依 runbook 手動收尾，不要直接重跑；" +
-		"可用 --preview-only 重新偵測。")
+	text, _, _ := hotfixMigrateRescueGuidance(output, source, target)
+	b.WriteString("\n套用失敗：" + text + "可用 --preview-only 重新偵測。")
 	return errors.New(b.String())
 }
 

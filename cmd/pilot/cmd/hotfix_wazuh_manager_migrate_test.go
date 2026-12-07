@@ -494,7 +494,8 @@ func TestHotfixMigrateApplyFailureIsAnErrorWithTheRecoveryGuidanceAndNoAcceptanc
 	if err == nil {
 		t.Fatalf("a failed apply must be an error\n%s", out)
 	}
-	for _, want := range []string{"套用的 ansible-playbook 結束碼 2", "原始資料全程不會被修改", "writer marker", "暫時金鑰", "--preview-only"} {
+	// This output never reached the play that changes hosts, so the failure happened before any change.
+	for _, want := range []string{"套用的 ansible-playbook 結束碼 2", "第一個會變更主機的 play 之前", "沒有變更任何東西", "--preview-only"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}
@@ -508,6 +509,72 @@ func TestHotfixMigrateApplyFailureIsAnErrorWithTheRecoveryGuidanceAndNoAcceptanc
 	}
 	if steps := hotfixMgrUpSteps(hotfixMgrUpEvents(t, run.id)); steps["apply"] != "failed" || steps["verify"] != "" {
 		t.Errorf("steps = %v, want apply failed and no verify", steps)
+	}
+}
+
+// A failed apply says what the rescue reported, from its one line, and only that. Every case has a failed run
+// that reached the play that changes hosts; the ones where the report is absent, masked or unreadable are
+// "unknown", and none of them may promise a recovery or "nothing changed".
+func TestHotfixMigrateApplyFailureSaysOnlyWhatTheRescueReported(t *testing.T) {
+	movePlay := "PLAY [Wazuh manager migration — move the stack from the source to the target] ***\n"
+	rescue := func(line string) string { return movePlay + migrateDebug(line) }
+	const recovered = "PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no"
+	cases := []struct {
+		name     string
+		out      string
+		want     []string
+		forbid   []string
+		reported map[string]any
+	}{
+		{"recovery proven", rescue(recovered), []string{"已回復", "writer claim 已釋放"}, []string{"不知道", "沒有變更任何東西"},
+			map[string]any{"reported": true, "cutover": "no", "claims_kept": false, "source_resumed": "yes"}},
+		{"recovery not proven", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=no source_resumed=no target_cleaned=no claims_kept=yes"),
+			[]string{"回復沒有全部證實", "writer claim 與 journal 保留", "不要重跑"}, []string{"已回復", "沒有變更任何東西"},
+			map[string]any{"reported": true, "cutover": "no", "claims_kept": true, "source_resumed": "no"}},
+		{"after the cutover", rescue("PILOT_MIGRATE_RESCUE cutover=yes target_stopped=na source_resumed=na target_cleaned=na claims_kept=no"),
+			[]string{"切換已經發生", "不要啟動 " + migrateTestFrom}, []string{"已回復"}, map[string]any{"reported": true, "cutover": "yes"}},
+		{"cutover unknown", rescue("PILOT_MIGRATE_RESCUE cutover=unknown target_stopped=na source_resumed=na target_cleaned=na claims_kept=yes"),
+			[]string{"不知道切換有沒有發生", "沒有啟動或移除任何東西"}, []string{"已回復"}, map[string]any{"reported": true, "cutover": "unknown"}},
+		{"no report at all", movePlay + "fatal: [it-core]: FAILED! => {\"msg\": \"boom\"}\n",
+			[]string{"沒有看到 rescue 的回報", "不知道 " + migrateTestFrom, "不要重跑", "writer claim"}, []string{"已回復", "沒有變更任何東西"}, map[string]any{"reported": false}},
+		{"a masked report", rescue("PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=$REDACTED$"),
+			[]string{"rescue 的回報讀不到", "$REDACTED$", "不知道 " + migrateTestFrom}, []string{"已回復", "沒有變更任何東西"}, map[string]any{"reported": false}},
+		{"a report of another shape", rescue("PILOT_MIGRATE_RESCUE cutover=maybe target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no"),
+			[]string{"rescue 的回報讀不到", "不知道 " + migrateTestFrom}, []string{"已回復", "沒有變更任何東西"}, map[string]any{"reported": false}},
+		{"a masked play banner", "PLAY [Wazuh manager migration — move the $REDACTED$ from the source to the target] ***\nfatal: boom\n",
+			[]string{"沒有看到 rescue 的回報", "不知道 " + migrateTestFrom}, []string{"沒有變更任何東西"}, map[string]any{"reported": false}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHotfixMigrateHarness(t, hotfixMigrateConfig{applyOut: tc.out, applyExit: 2})
+			hotfixMigrateForceFlag = true
+			out, err := h.run()
+			if err == nil {
+				t.Fatalf("a failed apply must be an error\n%s", out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error lacks %q: %v", want, err)
+				}
+			}
+			for _, forbid := range tc.forbid {
+				if strings.Contains(err.Error(), forbid) {
+					t.Errorf("error says %q although the run did not show it: %v", forbid, err)
+				}
+			}
+			if len(h.verifyParams) != 0 {
+				t.Error("the acceptance ran after a failed apply")
+			}
+			payload := hotfixMgrUpObservation(hotfixMgrUpEvents(t, onlyRun(t).id), "apply-rescue")
+			if payload == nil {
+				t.Fatal("the rescue's report was not kept with the run")
+			}
+			for k, v := range tc.reported {
+				if payload[k] != v {
+					t.Errorf("recorded %s = %v, want %v (payload %v)", k, payload[k], v, payload)
+				}
+			}
+		})
 	}
 }
 
