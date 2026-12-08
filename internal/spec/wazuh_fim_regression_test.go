@@ -50,7 +50,7 @@ func TestRegression_WazuhFimC1InstalledSelectionStates(t *testing.T) {
 }
 
 // TestRegression_WazuhFimSpec locks the structure of
-// docs/verification/wazuh-fim.md (v1.7 — Wazuh agent FIM/syscheck with
+// docs/verification/wazuh-fim.md (v1.8 — Wazuh agent FIM/syscheck with
 // whodata on a per-host-overridable directory list, auditd-backed who-data
 // attribution, optional enrollment against
 // docs/verification/wazuh-manager.md):
@@ -67,6 +67,8 @@ func TestRegression_WazuhFimC1InstalledSelectionStates(t *testing.T) {
 //	C10     native/package version equality, exact pin, service and stable journal
 //	C11     EL who-data endpoint is a listening socket with a connected wazuh-syscheckd
 //	        (a configured-but-never-started EL passed C1-C10; Issue #323)
+//	C12     the effective systemd start budget of wazuh-agent.service is pilot's 5 minutes (Issue #475;
+//	        see wazuh_fim_c12_test.go and wazuh_agent_start_budget_regression_test.go)
 //
 // Cross-row invariants locked below:
 //
@@ -97,7 +99,7 @@ func TestRegression_WazuhFimSpec(t *testing.T) {
 		t.Fatalf("parse %s: %v", specPath, err)
 	}
 
-	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11"}
+	wantIDs := []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12"}
 	if len(s.Rows) != len(wantIDs) {
 		t.Fatalf("rows=%d want=%d", len(s.Rows), len(wantIDs))
 	}

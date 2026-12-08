@@ -1,0 +1,22 @@
+# AlmaLinux 9 disposable vm-target VM, systemd 252 (252-67.el9_8.4.alma.1), wazuh-agent 4.14.1, read-only, 2026-12-08
+# (Issue #475). `systemctl cat wazuh-agent`, verbatim: the upstream unit, with no drop-in. `TimeoutSec=45` sets both the
+# start and the stop budget, which is why a start that takes longer than 45 s ends with `Result=timeout`; the unit is
+# `Type=forking` and `KillMode=process`. The return code was not recorded. Nothing was mutated. No secrets.
+# /usr/lib/systemd/system/wazuh-agent.service
+[Unit]
+Description=Wazuh agent
+Wants=network-online.target
+After=network.target network-online.target
+
+[Service]
+Type=forking
+TimeoutSec=45
+
+ExecStart=/usr/bin/env /var/ossec/bin/wazuh-control start
+ExecStop=/usr/bin/env /var/ossec/bin/wazuh-control stop
+ExecReload=/usr/bin/env /var/ossec/bin/wazuh-control reload
+
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
