@@ -1,0 +1,73 @@
+# Test-only (Issue #475): make wazuh-agent.service slow to START, the way a host with a huge process table or a saturated
+# CPU is in the field, without touching the agent, its configuration or its package. It adds one systemd drop-in whose
+# only content is `ExecStartPre=/bin/sleep <slow_start_seconds>`; systemd counts that sleep against the unit's start
+# budget (TimeoutStartSec covers ExecStartPre= and the start itself), so:
+#   - with upstream's `TimeoutSec=45` and the default 150 s the start ends with `Result=timeout` (the failure of the
+#     issue), and
+#   - with the pilot drop-in `10-pilot-start-timeout.conf` (TimeoutStartSec=300) the same start succeeds after ~150 s.
+# The drop-in is named `zz-pilot-test-slow-start.conf`, which sorts AFTER pilot's own `10-pilot-start-timeout.conf` and
+# after `override.conf`: it only adds a delay and never decides the timeout.
+#
+# Modes (`-e slow_start_mode=present|absent`, default present):
+#   present   write the drop-in (`-e slow_start_seconds=<1..3600>`, default 150) and `daemon-reload`.
+#   absent    remove it and `daemon-reload`.
+# Idempotent: a second run of either mode is `changed=0`. The hosts are a variable (`-e target_group=<group or host>`,
+# default `wazuh-fim`). Nothing secret is read or written, there is no stage gate (a test fixture in
+# playbooks/test/fixtures, AGENTS.md section 4.0/4.1), and the apply playbook never reads or writes this file: a test
+# arm removes it itself when it is done (`-e slow_start_mode=absent`).
+---
+- name: Make wazuh-agent.service slow to start (test fixture)
+  hosts: "{{ target_group | default('wazuh-fim') }}"
+  become: true
+  gather_facts: false
+  vars:
+    slow_start_mode: present
+    slow_start_seconds: 150
+    slow_start_dropin_dir: /etc/systemd/system/wazuh-agent.service.d
+    slow_start_dropin: /etc/systemd/system/wazuh-agent.service.d/zz-pilot-test-slow-start.conf
+  tasks:
+    - name: "Validate the fixture inputs"
+      ansible.builtin.assert:
+        that:
+          - slow_start_mode in ['present', 'absent']
+          - (slow_start_seconds | string) is match('^[0-9]+$')
+          - (slow_start_seconds | int) >= 1
+          - (slow_start_seconds | int) <= 3600
+        fail_msg: >-
+          slow_start_mode must be present or absent and slow_start_seconds a whole number of seconds from 1 to 3600
+          (got mode={{ slow_start_mode }}, seconds={{ slow_start_seconds }}).
+
+    - name: "Present: the drop-in directory"
+      ansible.builtin.file:
+        path: "{{ slow_start_dropin_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: slow_start_mode == 'present'
+
+    - name: "Present: a start that takes {{ slow_start_seconds }} s (ExecStartPre sleep)"
+      ansible.builtin.copy:
+        dest: "{{ slow_start_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Service]
+          ExecStartPre=/bin/sleep {{ slow_start_seconds | int }}
+      register: slow_start_written
+      when: slow_start_mode == 'present'
+
+    - name: "Absent: remove the slow-start drop-in"
+      ansible.builtin.file:
+        path: "{{ slow_start_dropin }}"
+        state: absent
+      register: slow_start_removed
+      when: slow_start_mode == 'absent'
+
+    - name: "Have systemd read the change"
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when:
+        - not ansible_check_mode
+        - (slow_start_written | default({})) is changed or (slow_start_removed | default({})) is changed
