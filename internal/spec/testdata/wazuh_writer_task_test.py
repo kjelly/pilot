@@ -60,6 +60,8 @@ try:
   with host.reader('central' if a.action=='central-verify' else 'agent',a.owner or None): result={'pass':True}
  elif a.action in ('agent-config-save','agent-config-restore','agent-policy-check'):
   with host.guard(a.owner,'agent'): result={'saved':a.resource}
+ elif a.action=='agent-start-budget-ensure':
+  with host.guard(a.owner,'agent'): result={'changed':False,'budget':w.AGENT_START_BUDGET}
  elif a.action=='native-mutation':
   marker=host.inspect()['writer']
   with host.guard(marker['owner'],settings['component']): result={'native_action_substituted':True}

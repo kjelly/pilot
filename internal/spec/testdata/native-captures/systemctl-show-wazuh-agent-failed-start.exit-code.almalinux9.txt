@@ -1,0 +1,15 @@
+# AlmaLinux 9, systemd 252, disposable vm-target i475 VM, 2026-12-08 (Issue #475). wazuh-agent with pilot's drop-in
+# 10-pilot-start-timeout.conf (`[Service]` `TimeoutStartSec=300`); the start was made to fail by a test drop-in,
+# ExecStartPre=/bin/false: the journal recorded the pre-start command exiting with status 1/FAILURE about 1 s after the start
+# began, not after 300 s. Read-only. Transcribed from the target-arm report of Root's run (the raw run log is not committed).
+# Nothing secret.
+# `systemctl show wazuh-agent -p Result -p TimeoutStartUSec -p ActiveState -p UnitFileState`
+# Provenance per line: Result, ActiveState and UnitFileState are the values that read printed. TimeoutStartUSec=5min is the value
+# the rescue of wazuh-fim-apply.yml printed in its failure message ("TimeoutStartUSec=5min, Result=exit-code"); that rescue reads
+# `systemctl show wazuh-agent -p Result -p TimeoutStartUSec` before it rolls back. The value of TimeoutStartUSec in the
+# four-property read was not recorded, and neither was when that read was made relative to the rescue's rollback. The return code
+# was not recorded; the lines are listed in the order of the report.
+TimeoutStartUSec=5min
+Result=exit-code
+ActiveState=failed
+UnitFileState=disabled
