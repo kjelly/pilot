@@ -111,6 +111,8 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 
 1. **先確認 B 沒有在執行 manager**，再看 A：B 上 `docker ps -a` 看 compose project `single-node` 有沒有容器（有就**不要**啟動 A）；A 上 `docker ps -a` 看三個容器。
    若 A 的 `migrated-away.json` 存在，切換點已過，**不要**啟動 A、A 維持 restart policy `no`（跳過步驟 2–4，只做步驟 5、6 處理 `left` 的項目）；否則 A 的資料沒被改過，可以回來。
+   切換點之前（A 沒有 `migrated-away.json`）而 B 上還有 `single-node` 的容器（rescue 沒能移除它們）：B 是沒有完成的半成品，A 的資料才是權威，先在 B 上 `docker rm -f single-node-wazuh.manager-1 single-node-wazuh.indexer-1 single-node-wazuh.dashboard-1`，
+   再用 `docker ps -aq | wc -l` 證明 B 上一個容器都不剩（0），之後才往下做；容器還在時既不能啟動 A，步驟 5 也移除不了 B 的 volume。
 2. **啟動 A 之前先讀 A 的 journal，記下三個容器原本的 restart policy。** `stop-source` 把它們改成 `no`，原值只存在 A 的 `/var/backups/pilot/wazuh/migration-active.json` 的 `policies`：
    ```bash
    python3 -c 'import json; j = json.load(open("/var/backups/pilot/wazuh/migration-active.json")); print(j.get("role"), j.get("owner")); print(json.dumps(j.get("policies"), indent=1, sort_keys=True))'
@@ -133,13 +135,13 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
    ```bash
    grep -n 'restart:' /opt/pilot/wazuh-docker/wazuh-docker-4.14.*/single-node/*.yml
    ```
-   每個 service 宣告什麼就是什麼；沒有宣告 `restart:` 的 service，docker 的預設就是 `no`。這條指令的路徑形狀取自 helper 與 coordinator 的路徑常數，尚未在 target 上實跑；看不到宣告、
+   每個 service 宣告什麼就是什麼；沒有宣告 `restart:` 的 service，docker 的預設就是 `no`。這條指令已在 vm-target 上對 A 的 compose 實跑（三個 service 都宣告 `restart: always`）；看不到宣告、
    或對不上時，**不要猜**：把容器留在 `no`（A 重開機後要手動 `docker start`），記下這件事，之後再決定原值。
 5. 刪掉含 `pilot-wazuh-migrate` 的 `authorized_keys` 行與 `migrate-key-*` 檔案；對 B 的半成品（切換點之前）移除 `single-node_*` volume、`/opt/pilot/wazuh-docker`、`migrate-staging`。
 6. 釋放 writer：用 `migration-active.json` 或 `writer-active.json` 裡的 `owner` 執行 `pilot-wazuh-transaction writer-release --owner <owner>`（journal 損毀時 owner 取自 `writer-active.json`），
    **最後**才刪掉 `migration-active.json`（步驟 3 讀回確認之後）；A 上這次的冷備份 `migrate-out-<owner>` 是 A 的回復點，確認 A 穩定後再自行處理。
 
-這一段（含步驟 2–4 的指令）沒有在 target 上實跑，所以只列步驟，不宣稱已驗證。
+這一段已在 vm-target 上對目前 candidate 實跑兩次（B 的 `docker rm` 被拒、A 的 `docker update --restart=<原值>` 被拒各一次；其中一次另把 journal 弄壞再走步驟 4），結果見 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)；沒有實跑的是 controller 被殺（`always` 區段不執行）後的殘留。
 
 ### 5.4 rescue 的回報與沒有被證明的回復
 
@@ -164,8 +166,9 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 
 這些行為（rescue 的順序、每一步的判斷、claim 的保留與釋放、切換之後釋放失敗的回報）由 `internal/spec/wazuh_manager_migrate_rescue_test.go` 以真實 `ansible-playbook`
 （兩台 local 主機、假的 helper 與 coordinator）鎖住；切換點之後的善後與跨 play 的行為（連不上的主機、善後某一步失敗、搬移沒完成時不改 agent、釋放決定不讀沒被 rescue 到的主機、agent 主機連不上、
-容量 gate）由 `internal/spec/wazuh_manager_migrate_bookkeeping_test.go` 以同樣的方式（連不上的主機用 ssh 連到關閉的連接埠）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。**這些路徑尚未在 target 上實跑**
-（停不掉 B、回復途中 journal 或 policy 失敗等），evidence 沒有涵蓋它們。
+容量 gate）由 `internal/spec/wazuh_manager_migrate_bookkeeping_test.go` 以同樣的方式（連不上的主機用 ssh 連到關閉的連接埠）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。這些路徑中，下列已在 vm-target 對目前 candidate 實跑並記在 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)：A 容量不足（Play A 與停機當下各一次）、B 啟動後失敗的 rescue 順序與 A 的 restart policy 讀回、
+B 停不下來、journal 損毀、policy 還原失敗、回復已證實但釋放 claim 失敗、切換之後來源或目標連不上、空的 `active_agent_ids`、冷備份期間重啟 docker daemon。
+**尚未實跑**：controller 被殺或逾時（`always` 區段不執行）後的殘留、`rescue` 在連不上的主機上的行為、EL 目標。
 
 ## 6. 驗收結果
 
