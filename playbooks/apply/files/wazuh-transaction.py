@@ -4015,6 +4015,12 @@ READER_TRANSITIONS = {
     'active': {'drained', 'reader-stopped', 'queue-sealed', 'producers-start-intent', 'final'},
     'final': {'drained', 'reader-stopped', 'queue-sealed', 'producers-start-intent', 'final'},
 }
+# The reader phases a transaction can still be in while it has done nothing to the reader: no stop was requested
+# and no queue, cursor or handoff custody exists. They are exactly the phases READER_TRANSITIONS enters only from
+# other such phases (a test derives that set from the graph and compares it with this one): 'drained' is not one,
+# it is entered again from the phases after a stop, and the preliminary proof is written before it. Single
+# definition, read by Reader.untouched; recovery may adopt a reader invocation that changed only in these phases.
+NO_EFFECT_PHASES = frozenset({'admitted', 'producer-stop-intent', 'producers-stopped'})
 
 
 
@@ -4088,6 +4094,19 @@ class Reader:
     CONFIG = Path('/etc/rsyslog.d/31-pilot-wazuh.conf')
     CHECKER = Path('/usr/local/libexec/pilot-wazuh-heartbeat')
     RSYSLOG = Path('/etc/rsyslog.conf')
+    # Fields of a reader process this transaction relies on being the admitted executable, account and MAC
+    # context: a reader the transaction started (start_reader) and one it adopts (adopt_external_invocation).
+    IDENTITY_FIELDS = ('exe', 'argv', 'executable_sha256', 'uid', 'gid', 'mac', 'boot')
+    # Journal records only an effect on the reader writes. While none exists and the phase is in NO_EFFECT_PHASES
+    # the transaction never touched the reader, so a changed invocation is somebody else's act, not an effect.
+    EFFECT_RECORDS = ('exit', 'handoff', 'preliminary', 'resumed_process', 'resume_custody', 'restore_intent',
+                      'restore_plan', 'generation', 'generations', 'checkpoints', 'checkpoint_intents')
+    # Bound, in seconds, of the wait for an in-flight start, stop or restart of the reader units (a queued job or
+    # a transitional state) to finish before recovery judges them. Longer than that is judged as not running.
+    SETTLE_WAIT = 30
+    # resume_unmodified result: the reader was found stopped before any effect; the stack may be restored but the
+    # transaction cannot be completed until the operator starts the reader again.
+    STOPPED_OUTSIDE = 'reader-stopped-outside-the-transaction'
     def __init__(self, central, checker_hash='', request=None, ack=False, preview=None):
         self.preview_tools=preview
         self.t, self.r = central, central.r
@@ -4703,6 +4722,17 @@ class Reader:
         value['data_epoch'] = value['restore_plan']['epoch']
         self.t.write(item, item['phase'])
 
+    def readmit_units(self, item, value):
+        """Fresh native proof of the running reader, bound to the static policy admitted for this transaction.
+
+        The one place that re-admits a running reader: the first reader boundary (pause) and recovery that adopts
+        an invocation which changed before any reader effect (adopt_external_invocation) both read it.
+        """
+        proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)], qualify=False)
+        if ReaderUnits.static(proof) != ReaderUnits.static(value['units']):
+            raise Refused('recovery reader differs from the admitted native policy')
+        return proof
+
     def pause(self, item, restoring=False):
         value = self.use(item)
         if value['mode'] == 'never':
@@ -4719,9 +4749,7 @@ class Reader:
                 expected = value.get('resumed_process', value['units']['process'])
                 if process != expected and value['phase'] != 'exposure-intent':
                     raise Refused('reader invocation changed outside a recorded exposure')
-                proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)], qualify=False)
-                if ReaderUnits.static(proof) != ReaderUnits.static(value['units']):
-                    raise Refused('recovery reader differs from the admitted native policy')
+                proof = self.readmit_units(item, value)
                 value['units'] = proof
                 self.context(item)
                 first = self.cursor(item, pid=process['pid'], retry=True)
@@ -4823,12 +4851,68 @@ class Reader:
             else:
                 self.resume(item)
             return
+        if self.untouched(value):
+            # Nothing was ever done to the reader, so the stop/handoff proofs below cannot exist and are not
+            # the question: the reader is either running a new invocation (adopt it) or not running (see below).
+            return self.adopt_external_invocation(item)
         try:
             self.cold_ready(item)
         except Refused:
             self.resume_same_epoch(item)
         else:
             self.resume(item)
+
+    def untouched(self, value):
+        """Whether this transaction has not acted on the reader (phase and records, see NO_EFFECT_PHASES)."""
+        return (value['mode'] == 'enabled' and value['phase'] in NO_EFFECT_PHASES and not value.get('cycle')
+                and not any(value.get(key) for key in self.EFFECT_RECORDS))
+
+    def settled(self):
+        """Both reader units once no start, stop or restart is in flight (bounded by SETTLE_WAIT)."""
+        deadline = time.monotonic() + self.SETTLE_WAIT
+        while True:
+            units = self.units.show(ReaderUnits.SERVICE), self.units.show(ReaderUnits.SOCKET)
+            if all(unit['Job'] in ('', '0') and unit['ActiveState'] not in AuditRuntime.TRANSITIONAL_STATES
+                   for unit in units) or time.monotonic() >= deadline:
+                return units
+            time.sleep(0.25)
+
+    @staticmethod
+    def invocation(proof):
+        return {'pid': proof['process']['pid'], 'start': proof['process']['start'],
+                'invocation': proof['invocation'], 'start_monotonic': proof['start_monotonic']}
+
+    def adopt_external_invocation(self, item):
+        """Cancel a transaction that never touched the reader, whatever happened to the reader meanwhile.
+
+        Unlike every later phase this needs no stop proof, handoff certificate or frozen source: there is no
+        stop to prove and the reader's queue and cursor were never sealed or moved. A reader that somebody
+        restarted keeps reading the same source from its own state, so the new invocation is adopted once it is
+        again the admitted native policy (same static units, executable and MAC) and the engine boundary holds;
+        it is never stopped or started here. A reader that is not running is not adopted and not started by
+        this transaction (it did not stop it, nobody authorized it to start it): the caller restores the
+        producers and then refuses, and the operator starts the reader and recovers again.
+        """
+        value = self.use(item)
+        self.context(item)
+        service, socket = self.settled()
+        if (service['ActiveState'] != 'active' or socket['ActiveState'] != 'active'
+                or service['Job'] not in ('', '0') or socket['Job'] not in ('', '0')):
+            return self.STOPPED_OUTSIDE
+        recorded = value['units']
+        process = self.units.process(int(service['MainPID']))
+        if process != recorded['process']:
+            proof = self.readmit_units(item, value)
+            if proof['process'] != process:
+                raise Refused('reader invocation changed during re-admission')
+            for field in self.IDENTITY_FIELDS:
+                if process.get(field) != recorded['process'].get(field):
+                    raise Refused('adopted reader differs from admitted executable/privileges/MAC')
+            value['units'] = proof
+            value.setdefault('external_invocations', []).append(
+                {'phase': value['phase'], 'previous': self.invocation(recorded), 'current': self.invocation(proof)})
+            self.t.write(item, item['phase'])
+        self.boundary(item, running=True)
 
     def unchanged_queue(self, item):
         value = self.use(item)
@@ -4974,7 +5058,7 @@ class Reader:
         value = self.use(item)
         value['resumed_process'] = self.units.start(value['units'])
         expected, current = value['units']['process'], value['resumed_process']
-        for field in ('exe', 'argv', 'executable_sha256', 'uid', 'gid', 'mac', 'boot'):
+        for field in self.IDENTITY_FIELDS:
             if current.get(field) != expected.get(field):
                 raise Refused('resumed reader differs from admitted executable/privileges/MAC')
         self.write(item, 'reader-active')
@@ -5648,14 +5732,19 @@ class Central(Transaction):
         for service, image in item['images'].items():
             self.r.run(['docker', 'image', 'tag', image['id'],
                         'wazuh/' + service.replace('.', '-') + ':' + item['version']], timeout=30)
+        left_stopped = False
         if 'reader' in item:
             value = self.reader.use(item)
-            self.reader.resume_unmodified(item)
+            left_stopped = self.reader.resume_unmodified(item) == Reader.STOPPED_OUTSIDE
         self.compose_run(item, 'up', '-d', '--pull', 'never')
         self.wait(item['version'], item['images'])
         self.check_data(item['data'])
         self.canary()
         ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+        if left_stopped:
+            # The stack is back, so producers are available again; the journal and writer stay until the reader
+            # runs and a rerun of recovery adopts it (the reader proofs below need a running reader).
+            raise Refused('reader stopped outside the transaction before any reader effect; producers restored, start the reader and rerun recovery')
         self.final_reader(item, restored=True)
         self.finish(item, 'recovered-before-switch')
 

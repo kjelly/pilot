@@ -5,6 +5,7 @@ models. No rollback, source, boundary, artifact, namespace or outcome guard is
 replaced. This does not certify a VM, image payload, systemd or delivery.
 """
 import copy
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 import yaml
@@ -23,6 +25,25 @@ w=existing.w
 
 class Interrupted(BaseException):
     pass
+
+
+class SimulatedTime:
+    """What the coordinator module sees as its `time`: a clock only the coordinator's own sleep advances.
+
+    Installed on the coordinator module alone (mock.patch.object(w, 'time', clock)), never on the shared time
+    module: subprocess, unittest and the fixture's real du/tar sleep through the real module, so they cannot move
+    this clock. Exact arithmetic (Fraction), so a wait of SETTLE_WAIT seconds measures exactly SETTLE_WAIT
+    whatever the clock read before. Everything but monotonic and sleep is the real time module's.
+    """
+    def __init__(self):
+        self.now,self.hooks,self.waiting=Fraction(0),[],None
+    def monotonic(self):
+        return self.now
+    def sleep(self,seconds):
+        self.now+=Fraction(seconds)
+        for hook in self.hooks:hook(self.now)
+    def __getattr__(self,name):
+        return getattr(time,name)
 
 
 def fixture(root, failure='partial', mode='disabled', retained=True, engine=None):
@@ -57,6 +78,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             self.running=set(library.SERVICES);self.failure=failure
             self.events=[];self.canary=None;self.foreign_volume=False
             self.foreign_consumer=False;self.cached_old=True;self.boundary_fail=False
+            self.unit_starts=[];self.policy='unchanged'  # starts the transaction asked for; the static native policy
             self.unit_calls=[];self.unit_process={'pid':1073741824,'start':'123','boot':'modeled-boot',
                 'exe':'/usr/sbin/rsyslogd','argv':['/usr/sbin/rsyslogd','-n','-iNONE'],
                 'executable_sha256':'a'*64,'uid':[102]*4,'gid':[104]*4,'mac':'rsyslogd(enforce)'}
@@ -70,6 +92,31 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
         def phase(self):
             item=central.active()
             return item['phase'] if item else 'idle'
+        def proc_model(self):
+            import shutil
+            for entry in proc.iterdir():
+                if entry.name.isdecimal():shutil.rmtree(entry)
+            if self.service['ActiveState']=='active':
+                native_model.process(proc,volume,int(self.service['MainPID']),opened=mode=='enabled',maps=maps(mode=='enabled'))
+        def external_restart(self,**changes):
+            """Somebody else (an operator, a package maintainer script, a watchdog) restarts rsyslog: a new invocation
+            that the transaction did not start. Never through units.start, so unit_starts/unit_calls do not see it."""
+            self.unit_process['pid']+=7
+            stamp=str(int(self.unit_process['start'])+50)
+            self.unit_process.update(start=stamp,**changes)
+            self.service.update(ActiveState='active',MainPID=str(self.unit_process['pid']),
+                InvocationID='invocation-external-'+stamp,Result='success',ExecMainStartTimestampMonotonic=stamp,
+                ExecMainExitTimestampMonotonic='0',ExecMainCode='0',ExecMainStatus='0',ControlPID='0',Job='')
+            self.socket.update(ActiveState='active',Job='',Result='success')
+            self.proc_model()
+        def external_stop(self,crash=False):
+            """Somebody else stops rsyslog (or it dies): the units are down, no process, nothing the transaction did."""
+            state='failed' if crash else 'inactive'
+            self.service.update(ActiveState=state,MainPID='0',Job='',Result='signal' if crash else 'success',
+                ExecMainCode='2' if crash else '1',ExecMainStatus='11' if crash else '0',
+                ExecMainExitTimestampMonotonic=str(int(self.unit_process['start'])+1))
+            self.socket.update(ActiveState=state,Job='')
+            self.proc_model()
         def event(self,kind,name):
             self.events.append((kind,name,self.phase()))
         def image(self,service,release):
@@ -99,6 +146,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             if argv[:2]==['/usr/local/libexec/pilot-wazuh-delivery','local']:
                 if self.running!=set(library.SERVICES) or self.service['ActiveState']!='active':
                     raise library.Refused('modeled native local C11 unavailable')
+                self.event('native-proof','local-c11-'+self.service['MainPID'])
                 return subprocess.CompletedProcess(argv,0,'native local C11 leaf','')
             if argv[0]!='docker':
                 if argv[0] not in ('du','tar'):
@@ -212,7 +260,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
         def proof(**kwargs):
             return {'schema':2,'boot':'native-boot-leaf','prestart':None,'process':dict(native.unit_process),'invocation':native.service['InvocationID'],
                 'start_monotonic':native.service['ExecMainStartTimestampMonotonic'],
-                'cgroup':'/fixture','units':{'native-policy':'unchanged'},'fragments':{}}
+                'cgroup':'/fixture','units':{'native-policy':native.policy},'fragments':{}}
         units.admit=proof
         actual_stop=units.stop
         def stop(value,requested=False):
@@ -233,6 +281,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             return result
         units.stop=stop
         def start(value):
+            native.unit_starts.append(value['process']['pid'])
             native.unit_process['pid']+=1
             stamp=str(int(native.unit_process['start'])+2);native.unit_process['start']=stamp
             native.service.update(ActiveState='active',MainPID=str(native.unit_process['pid']),
@@ -251,7 +300,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
     class Central(library.Central):
         def __init__(self):
             super().__init__(root=root/'private',managed_root=managed,runner=Native())
-            self.interrupt=None;self.stopping_count=0
+            self.interrupt=None;self.stopping_count=0;self.stop_at=None
         def make_reader(self,checker_hash='',request=None,ack=False):
             reader=library.Reader(self,checker_hash,request,ack)
             reader.PROFILE=profile;reader.SPOOL=spool;reader.CONFIG=root/'owned-config';reader.PROC=proc
@@ -296,6 +345,9 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                     'exposure-intent' if self.interrupt=='exposure' else 'reader-stop-intent'):
                 self.interrupt=None;raise Interrupted('after durable reader effect intent')
 
+            if self.stop_at and item.get('reader',{}).get('phase')==self.stop_at:
+                # Stop right after the journal durably holds this reader phase (a controller lost at that point).
+                self.stop_at=None;raise Interrupted('after the durable reader phase')
             if self.interrupt=='producers-stopped' and item.get('reader',{}).get('phase')=='producers-stopped':
                 # The journal native run 19cfe69b stranded (R2c): producers stopped, first reader boundary not run.
                 self.interrupt=None;raise Interrupted('after producers stopped, before the first reader boundary')
@@ -852,6 +904,506 @@ class RecoveryEntryTests(unittest.TestCase):
                 self.assertTrue(central.execute('4.14.9',recover=True,owner=self.OWNER)['recovered'])
                 self.assertEqual(self.committed(central)['phase'],'recovered-before-switch')
                 w.HostWriter(central.root).release(self.OWNER)
+
+
+    # --- kjelly/pilot#503: a reader invocation that changes before the transaction has done anything to the
+    # reader. The forward gate (Reader.pause) refuses it, which is right: the upgrade must not continue past an
+    # unknown invocation. Recovery then has nothing to prove (no stop, no handoff, no frozen source exist yet
+    # and cannot ever be produced for an invocation that was not stopped), so it must cancel, not strand.
+    def snapshot(self,spool):
+        """Every byte of the reader's queue and cursor."""
+        return {str(path.relative_to(spool)):path.read_bytes() for path in sorted(spool.rglob('*')) if path.is_file()}
+
+    def after(self,central,step,action):
+        """Run action once, right after the named step of the forward upgrade (still inside the window between the
+        reader's admission and its first boundary)."""
+        done=[]
+        def once():
+            if not done:done.append(1);action()
+        if step=='pull':
+            real=central.r.run
+            def run(argv,**kwargs):
+                result=real(argv,**kwargs)
+                if [str(value) for value in argv][:2]==['docker','pull']:once()
+                return result
+            central.r.run=run
+        elif step=='retain-images':
+            real=central.retain_images
+            def retain(item):
+                real(item);once()
+            central.retain_images=retain
+        elif step=='compose-stop':
+            real=central.compose_run
+            def compose_run(item,*args,**kwargs):
+                result=real(item,*args,**kwargs)
+                if args[:1]==('stop',):once()
+                return result
+            central.compose_run=compose_run
+        else:
+            raise AssertionError(step)
+
+    def pause_refusals(self):
+        """What the forward gate said every time it refused (the gate itself is never relaxed)."""
+        seen=[];real=w.Reader.pause
+        def pause(reader,item,restoring=False):
+            try:return real(reader,item,restoring)
+            except w.Refused as exc:
+                seen.append(str(exc));raise
+        self.enterContext(mock.patch.object(w.Reader,'pause',pause))
+        return seen
+
+    RECOVERED='central upgrade failed; previous images, data and availability recovered'
+    STILL_STOPPED=('reader stopped outside the transaction before any reader effect; producers restored, '
+                   'start the reader and rerun recovery')
+
+    def effects(self,central):
+        return [event[1] for event in central.r.events if event[0]=='effect']
+
+    def assert_adopted(self,central,spool,before,admitted,phase,count=1):
+        """The upgrade was cancelled with the old stack restored and the reader left exactly as the outside actor
+        made it: running its new invocation, which the transaction neither stopped nor started."""
+        manifest=self.committed(central)
+        self.assertIsNone(central.active())
+        self.assertEqual(manifest['phase'],'recovered-before-switch')
+        self.assertEqual(central.r.running,set(w.SERVICES))
+        self.assertEqual(central.r.release,'4.14.1')
+        effects=self.effects(central)
+        self.assertIn('compose-up-4.14.1',effects);self.assertNotIn('compose-up-4.14.9',effects)
+        self.assertEqual(central.r.unit_calls,[],'the transaction never requested a reader stop')
+        self.assertEqual(central.r.unit_starts,[],'the transaction never started the reader')
+        self.assertEqual(self.snapshot(spool),before,'the reader queue and cursor are untouched')
+        reader=manifest['reader']
+        self.assertEqual(reader['phase'],'final')
+        self.assertNotEqual(admitted,central.r.unit_process)
+        self.assertEqual(reader['units']['process'],central.r.unit_process,'the adopted invocation is the recorded one')
+        self.assertEqual(len(reader['external_invocations']),count)
+        record=reader['external_invocations'][0]
+        self.assertEqual(record['phase'],phase)
+        self.assertEqual(record['previous']['pid'],admitted['pid'])
+        self.assertEqual(record['previous']['start'],admitted['start'])
+        # The final reader proof ran against the adopted invocation, after the stack was back.
+        proofs=[index for index,event in enumerate(central.r.events) if event[:2]==('native-proof','local-c11-'+central.r.service['MainPID'])]
+        self.assertTrue(proofs and proofs[-1]>max(index for index,event in enumerate(central.r.events) if event[1]=='compose-up-4.14.1'),central.r.events)
+        w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_reader_restarted_before_any_reader_effect_is_adopted_and_the_transaction_recovers(self):
+        for step in ('pull','retain-images','compose-stop'):
+            with self.subTest(step=step),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                refusals=self.pause_refusals()
+                before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                self.after(central,step,central.r.external_restart)
+                with self.assertRaises(w.Refused) as caught:
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                message=str(caught.exception)
+                self.assertTrue(message.startswith(self.RECOVERED),message)
+                self.assertNotIn('AND recovery failed',message)
+                self.assertEqual(refusals,['reader invocation changed outside a recorded exposure'],
+                                 'the forward gate refuses the unknown invocation exactly as before')
+                self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+
+    def test_a_restart_during_a_failing_early_step_does_not_strand_the_journal_in_reserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+            refusals=self.pause_refusals()
+            before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+            real=central.retain_images
+            def retain(item):
+                real(item);central.r.external_restart()
+                raise w.Refused('injected retain failure')
+            central.retain_images=retain
+            with self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+            self.assertEqual(str(caught.exception.__cause__),'injected retain failure')
+            self.assertEqual(refusals,[],'the forward gate was never reached')
+            self.assert_adopted(central,spool,before,admitted,'admitted')
+
+    def test_a_journal_stranded_by_the_old_coordinator_recovers_from_every_phase_before_the_first_effect(self):
+        # kjelly/pilot#503 left these journals behind: the reader restarted, the first boundary refused, recovery
+        # refused too. The recovery entry (not only the automatic path) must now complete them.
+        for phase,journal in (('admitted','reserved'),('producer-stop-intent','stopping'),('producers-stopped','stopping')):
+            with self.subTest(reader_phase=phase),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                central.stop_at=phase
+                with self.assertRaises(Interrupted):
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                item=central.active()
+                self.assertEqual((item['phase'],item['reader']['phase']),(journal,phase))
+                before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                central.r.external_restart()
+                result=self.recover(central)
+                self.assertTrue(result['recovered'])
+                self.assert_adopted(central,spool,before,admitted,phase)
+
+    def test_adopting_a_restart_is_idempotent_and_recorded_before_the_running_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+            before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+            central.stop_at='producers-stopped'
+            with self.assertRaises(Interrupted):
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            central.r.external_restart()
+            # The first running boundary after the adoption fails: the adoption is already durable.
+            real,failures=w.Reader.boundary,[]
+            def boundary(reader,item,running=False):
+                if running and not failures:
+                    failures.append(1);raise w.Refused('injected running boundary failure')
+                return real(reader,item,running)
+            with mock.patch.object(w.Reader,'boundary',boundary):
+                with self.assertRaisesRegex(w.Refused,'injected running boundary failure'):
+                    self.recover(central)
+            durable=central.active()['reader']
+            self.assertEqual(durable['units']['process'],central.r.unit_process)
+            self.assertEqual(len(durable['external_invocations']),1)
+            self.assertEqual(central.r.unit_calls,[]);self.assertEqual(central.r.unit_starts,[])
+            self.assertFalse(any(effect=='compose-up-4.14.1' for effect in self.effects(central)))
+            # A rerun finds the recorded invocation current: it completes without recording it a second time.
+            self.assertTrue(self.recover(central)['recovered'])
+            self.assert_adopted(central,spool,before,admitted,'producers-stopped',count=1)
+
+    def test_a_reader_stopped_before_any_reader_effect_is_not_adopted_nor_started_and_recovery_is_resumable(self):
+        for crash in (False,True):
+            for step in ('retain-images','compose-stop'):
+                with self.subTest(crash=crash,step=step),tempfile.TemporaryDirectory() as temporary:
+                    central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                    refusals=self.pause_refusals()
+                    before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                    self.after(central,step,lambda:central.r.external_stop(crash))
+                    with self.assertRaises(w.Refused) as caught:
+                        central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                    self.assertEqual(refusals,['reader stop has unknown or unfinished native state'])
+                    self.assertTrue(str(caught.exception).startswith('central upgrade failed AND recovery failed; persistent journal retained'))
+                    self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
+                    # Producers are back; the reader is not touched; the journal and the writer stay.
+                    effects=self.effects(central)
+                    self.assertIn('compose-up-4.14.1',effects);self.assertNotIn('compose-up-4.14.9',effects)
+                    self.assertEqual(central.r.running,set(w.SERVICES))
+                    self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                    self.assertEqual(central.r.service['ActiveState'],'failed' if crash else 'inactive')
+                    item=central.active()
+                    self.assertEqual((item['phase'],item['reader']['phase']),('stopping','producers-stopped'))
+                    self.assertNotIn('external_invocations',item['reader'])
+                    self.assertEqual(item['reader']['units']['process'],admitted)
+                    self.assertEqual(self.snapshot(spool),before)
+                    with self.assertRaises(w.Refused):
+                        w.HostWriter(central.root).release(self.OWNER)
+                    # Rerunning recovery before the reader is started repeats the same refusal and keeps everything.
+                    with self.assertRaises(w.Refused) as again:
+                        self.recover(central)
+                    self.assertEqual(str(again.exception),self.STILL_STOPPED)
+                    self.assertIsNotNone(central.active())
+                    # The operator starts the reader; the very same journal then completes.
+                    central.r.external_restart()
+                    self.assertTrue(self.recover(central)['recovered'])
+                    self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+
+    def test_every_phase_before_the_first_effect_leaves_a_stopped_reader_stopped(self):
+        for phase in sorted(w.NO_EFFECT_PHASES):
+            with self.subTest(reader_phase=phase),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                central.stop_at=phase
+                with self.assertRaises(Interrupted):
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                central.r.external_stop()
+                with self.assertRaises(w.Refused) as caught:
+                    self.recover(central)
+                self.assertEqual(str(caught.exception),self.STILL_STOPPED)
+                self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                self.assertIsNotNone(central.active())
+                self.assertEqual(central.active()['reader']['phase'],phase)
+
+    def test_recovery_waits_a_bounded_time_for_a_restart_in_flight_and_then_judges_the_settled_state(self):
+        for job in ('4711',''):
+            for outcome in ('finishes','never-finishes'):
+                with self.subTest(job=job,outcome=outcome),tempfile.TemporaryDirectory() as temporary:
+                    central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                    before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                    clock=SimulatedTime()
+                    def restarting():
+                        # systemctl restart rsyslog is in flight: the old invocation is gone, the new one not yet active.
+                        central.r.external_stop()
+                        central.r.service.update(ActiveState='activating',Job=job);central.r.socket.update(Job=job)
+                        if outcome=='finishes':
+                            # The restart finishes two seconds into the recovery's wait.
+                            clock.hooks.append(lambda now:central.r.external_restart()
+                                               if clock.waiting is not None and now>=clock.waiting+2
+                                               and central.r.service['ActiveState']=='activating' else None)
+                    self.after(central,'compose-stop',restarting)
+                    waits,real=[],w.Reader.settled
+                    def settled(reader):
+                        started=clock.waiting=clock.now
+                        try:return real(reader)
+                        finally:waits.append(clock.now-started);clock.waiting=None
+                    with mock.patch.object(w,'time',clock),mock.patch.object(w.Reader,'settled',settled):
+                        with self.assertRaises(w.Refused) as caught:
+                            central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                    self.assertEqual(len(waits),1,'the recovery judged the units once, after waiting')
+                    if outcome=='finishes':
+                        self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+                        self.assertTrue(2<=waits[0]<w.Reader.SETTLE_WAIT,waits)
+                        self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+                    else:
+                        self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
+                        self.assertTrue(w.Reader.SETTLE_WAIT<=waits[0]<w.Reader.SETTLE_WAIT+1,waits)
+                        self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                        self.assertIsNotNone(central.active())
+                        self.assertNotIn('external_invocations',central.active()['reader'])
+
+    def test_a_restarted_reader_under_another_static_policy_or_identity_is_refused_and_recoverable_once_fixed(self):
+        faults=[('policy',None,'recovery reader differs from the admitted native policy')]
+        faults+=[(field,value,'adopted reader differs from admitted executable/privileges/MAC') for field,value in (
+            ('exe','/usr/sbin/another'),('argv',['/usr/sbin/rsyslogd','-n']),('executable_sha256','b'*64),
+            ('uid',[0]*4),('gid',[0]*4),('mac','unconfined'),('boot','another-boot'))]
+        self.assertEqual({field for field,_,_ in faults[1:]},set(w.Reader.IDENTITY_FIELDS),'every identity field is judged')
+        for field,value,reason in faults:
+            with self.subTest(field=field),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                central.stop_at='producers-stopped'
+                with self.assertRaises(Interrupted):
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                if field=='policy':
+                    central.r.external_restart();central.r.policy='changed'
+                else:
+                    central.r.external_restart(**{field:value})
+                with self.assertRaisesRegex(w.Refused,reason):
+                    self.recover(central)
+                item=central.active()
+                self.assertIsNotNone(item,'the journal is retained')
+                self.assertNotIn('external_invocations',item['reader'])
+                self.assertEqual(item['reader']['units']['process'],admitted,'nothing was adopted')
+                self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                self.assertFalse(any(effect.startswith('compose-up') for effect in self.effects(central)))
+                # Put the reader back the way it was admitted (another restart, same executable and policy).
+                central.r.policy='unchanged'
+                central.r.external_restart(**{key:admitted[key] for key in w.Reader.IDENTITY_FIELDS})
+                self.assertTrue(self.recover(central)['recovered'])
+                self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+
+    def test_a_running_reader_service_without_its_active_socket_is_not_adopted(self):
+        for state in ('inactive','failed','activating'):
+            with self.subTest(socket=state),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                def socket_down():
+                    central.r.external_restart();central.r.socket.update(ActiveState=state)
+                self.after(central,'compose-stop',socket_down)
+                clock=SimulatedTime()
+                with mock.patch.object(w,'time',clock):
+                    with self.assertRaises(w.Refused) as caught:
+                        central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
+                self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                item=central.active()
+                self.assertNotIn('external_invocations',item['reader'])
+                self.assertEqual(item['reader']['units']['process'],admitted)
+                self.assertEqual(self.snapshot(spool),before)
+
+    def test_a_second_restart_between_reading_the_process_and_re_admitting_it_is_not_adopted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.strand(Path(temporary),'enabled')
+            before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+            central.r.external_restart()
+            real=w.Reader.readmit_units
+            def again(reader,item,value):
+                central.r.external_restart()  # restarted once more after the invocation was read, before it is re-admitted
+                return real(reader,item,value)
+            with mock.patch.object(w.Reader,'readmit_units',again):
+                with self.assertRaisesRegex(w.Refused,'reader invocation changed during re-admission'):
+                    self.recover(central)
+            item=central.active()
+            self.assertIsNotNone(item,'the journal is retained')
+            self.assertNotIn('external_invocations',item['reader'])
+            self.assertEqual(item['reader']['units']['process'],admitted,'nothing was adopted')
+            self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+            # The reader has settled on its latest invocation: the same journal now recovers.
+            self.assertTrue(self.recover(central)['recovered'])
+            self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+
+    def test_the_forward_pause_still_binds_the_running_reader_to_the_admitted_static_policy(self):
+        # Reader.pause and the recovery adoption re-admit the reader through one helper; the forward gate's own
+        # refusal of a changed static policy (same invocation, changed native policy) is not relaxed by it.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+            refusals=self.pause_refusals()
+            self.after(central,'compose-stop',lambda:setattr(central.r,'policy','changed'))
+            with self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertEqual(refusals,['recovery reader differs from the admitted native policy'])
+            self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+            self.assertNotIn('external_invocations',self.committed(central)['reader'])
+            w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_restart_together_with_a_software_update_is_still_refused_at_the_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.strand(Path(temporary),'enabled')
+            before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+            admitted_build=(self.engine.engine.read_bytes(),self.engine.module.read_bytes(),self.engine.version)
+            self.security_update();central.r.external_restart()
+            with self.assertRaisesRegex(w.Refused,'native reader software/engine changed before an effect'):
+                self.recover(central)
+            item=central.active()
+            self.assertNotIn('external_invocations',item['reader'])
+            self.assertFalse(any(effect.startswith('compose-up') for effect in self.effects(central)))
+            self.engine.engine.write_bytes(admitted_build[0]);self.engine.module.write_bytes(admitted_build[1])
+            self.engine.version=admitted_build[2];self.engine.write_checksums()
+            self.assertTrue(self.recover(central)['recovered'])
+            self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+
+    def test_an_unchanged_reader_is_not_adopted_and_an_early_failure_recovers_as_before(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+            admitted=dict(central.r.unit_process);before=self.snapshot(spool)
+            real=central.retain_images
+            def retain(item):
+                real(item);raise w.Refused('injected retain failure')
+            central.retain_images=retain
+            with self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+            manifest=self.committed(central)
+            self.assertEqual(manifest['phase'],'recovered-before-switch')
+            self.assertNotIn('external_invocations',manifest['reader'])
+            self.assertEqual(manifest['reader']['units']['process'],admitted)
+            self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+            self.assertEqual(self.snapshot(spool),before)
+            w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_restart_outside_the_enabled_reader_mode_recovers_exactly_as_before(self):
+        # disabled/never: the forward gate refuses the unknown rsyslogd and recovery never touched reader proofs.
+        for mode,retained in (('disabled',True),('disabled',False),('never',False)):
+            with self.subTest(mode=mode,retained=retained),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None,mode,retained)
+                refusals=self.pause_refusals()
+                self.after(central,'compose-stop',central.r.external_restart)
+                with self.assertRaises(w.Refused) as caught:
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+                self.assertEqual(len(refusals),1,refusals)
+                manifest=self.committed(central)
+                self.assertEqual(manifest['phase'],'recovered-before-switch')
+                self.assertNotIn('external_invocations',manifest['reader'])
+                self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_reader_invocation_changed_after_the_first_effect_is_never_adopted(self):
+        # Every reader phase that is not provably free of effects: whatever the journal says happened, an
+        # invocation that changed after the transaction started acting on the reader is not adopted.
+        for phase in sorted(w.READER_PHASES-w.NO_EFFECT_PHASES):
+            with self.subTest(reader_phase=phase),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.strand(Path(temporary),'enabled')
+                admitted=dict(central.r.unit_process)
+                item=central.active();item['reader']['phase']=phase;central.write(item,item['phase'])
+                central.r.external_restart()
+                with central.lock(owner=self.OWNER):
+                    with self.assertRaises(w.Refused):
+                        central.reader.resume_unmodified(central.active())
+                durable=central.active()['reader']
+                self.assertNotIn('external_invocations',durable)
+                self.assertEqual(durable['units']['process'],admitted)
+                self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+
+    def test_a_reader_with_any_recorded_effect_is_never_adopted_even_in_an_effect_free_phase(self):
+        records={'exit':{'graceful':True},'handoff':{'forged':1},'preliminary':{'forged':1},'resumed_process':{'pid':1},
+                 'resume_custody':{'forged':1},'restore_intent':{'forged':1},'restore_plan':{'forged':1},
+                 'generation':{'id':'x'},'generations':{'x':{}},'checkpoints':[{'forged':1}],
+                 'checkpoint_intents':[{'forged':1}]}
+        self.assertEqual(set(records),set(w.Reader.EFFECT_RECORDS),'every effect record is judged')
+        for key,forged in records.items():
+            with self.subTest(record=key),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.strand(Path(temporary),'enabled')
+                admitted=dict(central.r.unit_process)
+                item=central.active();item['reader'][key]=forged;central.write(item,item['phase'])
+                central.r.external_restart()
+                with central.lock(owner=self.OWNER):
+                    with self.assertRaises(w.Refused):
+                        central.reader.resume_unmodified(central.active())
+                self.assertNotIn('external_invocations',central.active()['reader'])
+                self.assertEqual(central.active()['reader']['units']['process'],admitted)
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.strand(Path(temporary),'enabled')
+            item=central.active();item['reader']['cycle']=1;central.write(item,item['phase'])
+            central.r.external_restart()
+            with central.lock(owner=self.OWNER):
+                with self.assertRaises(w.Refused):
+                    central.reader.resume_unmodified(central.active())
+
+    def test_adoption_requires_the_genuine_journal_and_writer_ownership(self):
+        for fault in ('writer-owner','component','mode'):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.strand(Path(temporary),'enabled')
+                admitted=dict(central.r.unit_process);item=central.active()
+                central.r.external_restart()
+                marker={'owner':'2'*32 if fault=='writer-owner' else self.OWNER,
+                        'component':'agent' if fault=='component' else 'central','mode':'canary' if fault=='mode' else 'apply'}
+                w.atomic_json(w.HostWriter(central.root).path,marker)
+                with self.assertRaisesRegex(w.Refused,'genuine journal/writer ownership'):
+                    central.reader.resume_unmodified(item)
+                self.assertNotIn('external_invocations',central.active()['reader'])
+                self.assertEqual(central.active()['reader']['units']['process'],admitted)
+
+    def test_a_queued_job_on_a_running_reader_unit_is_waited_for_not_judged_while_it_is_pending(self):
+        # A restart queued behind another job leaves the unit 'active' (the new invocation already shows) with a
+        # pending Job: not yet settled, so recovery waits for the job instead of treating the reader as stopped.
+        for unit in ('service','socket'):
+            for outcome in ('finishes','never-finishes'):
+                with self.subTest(unit=unit,outcome=outcome),tempfile.TemporaryDirectory() as temporary:
+                    central,document,compose,spool=self.create(Path(temporary),None,'enabled')
+                    before=self.snapshot(spool);admitted=dict(central.r.unit_process)
+                    clock=SimulatedTime()
+                    def queued():
+                        central.r.external_restart()
+                        getattr(central.r,unit).update(Job='4711')
+                        if outcome=='finishes':
+                            clock.hooks.append(lambda now:getattr(central.r,unit).update(Job='')
+                                               if clock.waiting is not None and now>=clock.waiting+2 else None)
+                    self.after(central,'compose-stop',queued)
+                    waits,real=[],w.Reader.settled
+                    def settled(reader):
+                        started=clock.waiting=clock.now
+                        try:return real(reader)
+                        finally:waits.append(clock.now-started);clock.waiting=None
+                    with mock.patch.object(w,'time',clock),mock.patch.object(w.Reader,'settled',settled):
+                        with self.assertRaises(w.Refused) as caught:
+                            central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                    if outcome=='finishes':
+                        self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+                        self.assertTrue(2<=waits[0]<w.Reader.SETTLE_WAIT,waits)
+                        self.assert_adopted(central,spool,before,admitted,'producers-stopped')
+                    else:
+                        self.assertEqual(str(caught.exception.__cause__),self.STILL_STOPPED)
+                        self.assertTrue(w.Reader.SETTLE_WAIT<=waits[0]<w.Reader.SETTLE_WAIT+1,waits)
+                        self.assertEqual((central.r.unit_calls,central.r.unit_starts),([],[]))
+                        self.assertNotIn('external_invocations',central.active()['reader'])
+
+    def test_only_an_enabled_reader_with_no_recorded_effect_in_an_effect_free_phase_is_untouched(self):
+        # The recovery entry already returns before this for disabled/never; the predicate itself says the same.
+        for mode in ('disabled','never','enabled'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.strand(Path(temporary),mode)
+                reader=central.active()['reader']
+                self.assertEqual(central.reader.untouched(reader),mode=='enabled',(mode,reader['phase']))
+                for phase in sorted(w.READER_PHASES-w.NO_EFFECT_PHASES):
+                    self.assertFalse(central.reader.untouched(dict(reader,phase=phase)),(mode,phase))
+
+    def test_the_effect_free_phases_are_exactly_the_phases_only_entered_from_effect_free_phases(self):
+        # The recovery that adopts a changed invocation is only sound where no reader effect can have happened.
+        # Derive that set from the reader state machine itself and compare it with the one definition recovery
+        # reads, so a phase added to or rewired in READER_TRANSITIONS cannot silently become (or stop being) one.
+        graph=w.READER_TRANSITIONS
+        self.assertEqual(set(graph),set(w.READER_PHASES))
+        entered={phase:{source for source,targets in graph.items() if phase in targets and source!=phase}
+                 for phase in w.READER_PHASES}
+        free={phase for phase,sources in entered.items() if not sources}
+        self.assertEqual(free,{'admitted'},'the only start state is admitted')
+        while True:
+            more={phase for phase,sources in entered.items() if sources and sources<=free}-free
+            if not more:break
+            free|=more
+        self.assertEqual(free,set(w.NO_EFFECT_PHASES))
+        self.assertNotIn('drained',free,'drained is entered again after a stop')
+        self.assertTrue(w.NO_EFFECT_PHASES<=set(w.READER_PHASES))
 
 
 if __name__=='__main__':unittest.main()
