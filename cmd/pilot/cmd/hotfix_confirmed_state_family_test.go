@@ -56,6 +56,19 @@ var hotfixConfirmedStateFamily = map[string]hotfixConfirmedStateRow{
 			"docs/runbooks/hotfix-wazuh-agent-skew.md",
 		},
 	},
+	"wazuh-manager-migrate": {
+		confirmedVar: "pilot_migrate_confirmed_version",
+		build: func(vault vaultInput, extra []string) []string {
+			return hotfixMigrateArgs("inventory.yml", extra, vault)
+		},
+		extra:      []string{"stage=sandbox", "pilot_migrate_confirmed_version=4.14.1"},
+		consumedBy: "playbooks/apply/wazuh-manager-migrate-hotfix.yml",
+		refusal:    "its state changed after the plan was shown",
+		refusalIn: []string{
+			"playbooks/apply/wazuh-manager-migrate-hotfix.yml",
+			"docs/runbooks/hotfix-wazuh-manager-migrate.md",
+		},
+	},
 	"wazuh-manager-upgrade": {
 		confirmedVar: "wazuh_upgrade_only_from",
 		build: func(vault vaultInput, extra []string) []string {

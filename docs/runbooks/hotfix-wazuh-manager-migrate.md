@@ -67,6 +67,7 @@ rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_
 - B 有任何 Wazuh 中央元件的痕跡（容器、volume、`/opt/pilot/wazuh-docker`、journal、staging）；OS family 或架構與 A 不同；容量不足（大小 × 1.2 + 1 GiB）；
   連接埠 1514、1515、55000 已被占用；B 的 sshd 不允許 root 以金鑰登入；
 - stage 與環境 group 不一致、缺 staging／prod 確認或 attestation。
+- 來源的版本在計畫顯示之後變了：Play A 以 `its state changed after the plan was shown` 拒絕（操作者確認的版本由指令以 `-e pilot_migrate_confirmed_version=<版本>` 排在 vars 檔之後帶入，vars 檔取代不了它），沒有變更任何東西，重新執行 `pilot hotfix wazuh-manager-migrate` 重新計畫與確認。
 
 **image 身分是在 Play B 的步驟 ③ 比對 B 實際 pull 後的 ID**，不是 Play A 的唯讀判定；不同時整次在停止 A 之前結束，A 沒有被停過。
 
