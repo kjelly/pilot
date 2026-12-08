@@ -21,6 +21,12 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 `ansible-debug-markers.txt`、`ansible-failed-typed-refusal.txt` 是那個 hotfix 的真實擷取，見它的測試與
 `docs/verification/wazuh-fim-agent-skew-hotfix.md`。
 
+`ansible-skew-apply-failed-before-removal-play.txt`、`ansible-skew-apply-failed-in-removal-play.txt`（issue #522 review）：
+**真實的 `ansible-playbook` 渲染，不是 VM 擷取**：一個替身 playbook 帶有正式 playbook 的兩個 play 名稱與失敗任務名稱，
+第一個在唯讀 play 的 gate 失敗（逐台變更的 play 沒有開始），第二個在逐台變更的 play 的移除任務以 typed 拒絕 `manager release changed since it was confirmed`
+失敗並走到 rescue；`Origin:` 的路徑換成固定路徑。用來鎖定 CLI 依逐台變更 play 的橫幅區分兩種提示
+（`TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind`）；helper 在真實 VM 上的拒絕文字來源見 `docs/verification/wazuh-fim-agent-skew-hotfix.md`。
+
 ## ansible-core 2.22 的遮蔽輸出（issue #455，`pilot hotfix wazuh-manager-upgrade` 與其測試）
 
 `ansible-2.22-*` 的下列檔案是**真實的 ansible-core 2.22.1 輸出**（2026-12-07，本機 `ansible` / `ansible-playbook`，inventory 是

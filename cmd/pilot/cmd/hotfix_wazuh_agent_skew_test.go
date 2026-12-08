@@ -410,6 +410,65 @@ func TestHotfixSkewSaysWhenTheStateChangedAfterTheConfirmation(t *testing.T) {
 	}
 }
 
+func realHotfixSkewApplyFailure(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "hotfix", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// What a "the state changed after you confirmed" refusal says about the failing host depends on where the run
+// stopped (kjelly/pilot#522 review): a refusal of the read-only play touched nothing, but one of the play that
+// changes hosts can come after the agent was stopped and deregistered (the manager's release is re-read after the
+// deregistration), and then it must not promise "nothing was touched" and must say that pilot deploy enrolls the
+// host again when a rerun has nothing to do. Both outputs are real ansible-playbook renderings (testdata/README.md).
+func TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind(t *testing.T) {
+	markers := realHotfixMarkers(t)
+	run := func(t *testing.T, applyOut string) string {
+		t.Helper()
+		h := newHotfixSkewHarness(t, markers, applyOut, 0, 2)
+		hotfixSkewForceFlag = true
+		_, err := h.run()
+		if err == nil || !strings.Contains(err.Error(), "確認計畫之後狀態改變了") {
+			t.Fatalf("error = %v, want the state-changed hint", err)
+		}
+		return err.Error()
+	}
+
+	t.Run("before the play that changes hosts: nothing was touched", func(t *testing.T) {
+		msg := run(t, realHotfixSkewApplyFailure(t, "ansible-skew-apply-failed-before-removal-play.txt"))
+		for _, want := range []string{"沒有任何主機被動到", "重新執行同一個指令"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("hint lacks %q:\n%s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "pilot deploy") || strings.Contains(msg, "已取消登記") {
+			t.Errorf("a refusal before any change was told to re-enroll a host:\n%s", msg)
+		}
+	})
+
+	t.Run("in the play that changes hosts: the host may be stopped and deregistered", func(t *testing.T) {
+		msg := run(t, realHotfixSkewApplyFailure(t, "ansible-skew-apply-failed-in-removal-play.txt"))
+		for _, want := range []string{"不要假設被拒絕的那台沒有被動到", "停止", "取消登記", "不會接續", "pilot deploy --component wazuh-fim", "剩餘時間窗"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("hint lacks %q:\n%s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "沒有任何主機被動到") || strings.Contains(msg, "沒有被動到（") {
+			t.Errorf("a refusal after the removal play started was promised to have touched nothing:\n%s", msg)
+		}
+	})
+
+	t.Run("a masked play banner is not read as the read-only play", func(t *testing.T) {
+		out := strings.Replace(realHotfixSkewApplyFailure(t, "ansible-skew-apply-failed-in-removal-play.txt"), "PLAY [Wazuh agent skew hotfix \u2014 remove", "PLAY [$REDACTED$ \u2014 remove", 1)
+		if msg := run(t, out); strings.Contains(msg, "沒有任何主機被動到") {
+			t.Errorf("a masked banner was read as the read-only play:\n%s", msg)
+		}
+	})
+}
+
 // Only a residue host needs the hotfix: it is planned, confirmed and reported as a cleanup, never as a
 // removed agent, and the prompt does not tell the operator a package will be uninstalled.
 func TestHotfixSkewResidueOnlyIsPlannedAndReportedAsACleanup(t *testing.T) {

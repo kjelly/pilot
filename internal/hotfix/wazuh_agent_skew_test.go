@@ -510,3 +510,55 @@ func TestConfirmedStateNamesAreTheContractTheFamilyGuardStates(t *testing.T) {
 		t.Errorf("RefuseManagerChanged = %q", RefuseManagerChanged)
 	}
 }
+
+// The two apply failures are real ansible-playbook renderings of a stand-in playbook that carries the production
+// play names (testdata/README.md): a refusal of the read-only play stops the run before the removal play starts, a
+// refusal inside the removal play prints its banner first. The banner is the only thing that tells them apart.
+func TestReachedRemovalPlayTellsTheReadOnlyPlayFromTheRemovalPlay(t *testing.T) {
+	read := func(name string) string {
+		data, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	before := read("ansible-skew-apply-failed-before-removal-play.txt")
+	in := read("ansible-skew-apply-failed-in-removal-play.txt")
+	for name, text := range map[string]string{"before": before, "in": in} {
+		if !ConfirmedStateChanged(text) {
+			t.Fatalf("%s: fixture is not a state-changed refusal", name)
+		}
+	}
+	if ReachedRemovalPlay(before) {
+		t.Error("a refusal of the read-only play was read as reaching the removal play")
+	}
+	if !ReachedRemovalPlay(in) {
+		t.Error("a refusal inside the removal play was not read as reaching it")
+	}
+	// Ansible masks a vault value inside the banner (ansible-core 2.22): not provably the read-only play, so it counts.
+	masked := strings.Replace(before, "PLAY [Wazuh", "PLAY [$REDACTED$", 1)
+	if !ReachedRemovalPlay(masked) {
+		t.Error("a masked play banner was read as the read-only play")
+	}
+	// A task or a message that merely mentions the play does not count; only a banner does.
+	if ReachedRemovalPlay("msg: PLAY [" + RemovalPlayName + "]") {
+		t.Error("text that is not a play banner was read as one")
+	}
+}
+
+// RemovalPlayName is the second play's name in the playbook (AGENTS.md section 5.7: one fact, two places).
+func TestRemovalPlayNameIsThePlaybooksSecondPlay(t *testing.T) {
+	data, err := os.ReadFile("../../playbooks/apply/wazuh-fim-agent-skew-hotfix.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plays []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "- name: ") {
+			plays = append(plays, strings.TrimPrefix(line, "- name: "))
+		}
+	}
+	if len(plays) != 2 || plays[1] != RemovalPlayName {
+		t.Fatalf("playbook plays = %q, want the second to be %q", plays, RemovalPlayName)
+	}
+}

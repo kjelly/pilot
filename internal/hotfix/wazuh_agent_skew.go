@@ -411,6 +411,33 @@ func ConfirmedStateChanged(output string) bool {
 	return strings.Contains(text, RefuseAgentChanged) || strings.Contains(text, RefuseManagerChanged)
 }
 
+// RemovalPlayName is the name of the playbook's second play, the one that changes hosts one at a time
+// (playbooks/apply/wazuh-fim-agent-skew-hotfix.yml; a test keeps the two equal). Play A is read-only and refuses
+// before any change; this play stops and disables the agent, deregisters it from the manager and then removes it.
+const RemovalPlayName = "Wazuh agent skew hotfix \u2014 remove the actionable agents, one at a time"
+
+// ReachedRemovalPlay is whether a failed apply run got as far as the play that changes hosts: ansible-playbook prints
+// the banner of that play only when it starts it, and the run stops at the first failed host (any_errors_fatal), so
+// without the banner every refusal came from the read-only play and nothing was changed. With it, the failing host
+// may already have been stopped, disabled or deregistered (a refusal there can come after the stop: the manager's
+// release is re-read again right before the removal), and the output alone does not say which step it stopped at.
+// It only decides which hint to print after a failure the run already reported; nothing is decided from it.
+//
+// A play banner that Ansible masked (ansible-core 2.22 replaces a vault value in it, AGENTS.md section 4.5 point 21)
+// cannot be told from the removal play's, so it counts as having reached it: the hint then refuses to promise that
+// nothing was touched, which is the safe side.
+func ReachedRemovalPlay(output string) bool {
+	for _, line := range strings.Split(clean(output), "\n") {
+		if !strings.HasPrefix(line, "PLAY [") {
+			continue
+		}
+		if strings.Contains(line, "PLAY ["+RemovalPlayName+"]") || ansible.Masked(line) {
+			return true
+		}
+	}
+	return false
+}
+
 // Refusals returns the typed reasons the helper refused with, in order and without repeats, so a
 // failed run can say why: ansible's own failure line only says "non-zero return code". It only
 // describes a failure the run already reported (nothing is decided from it), so a reason that holds

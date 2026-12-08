@@ -231,7 +231,7 @@ func runHotfixSkewPlaybook(ctx context.Context, runner *ansible.Runner, args []s
 		return res, err
 	}
 	if res.ExitCode != 0 {
-		return res, fmt.Errorf("ansible-playbook 結束碼 %d：在逐台變更開始之前的失敗代表整次拒絕、沒有變更任何東西；若是逐台變更中途失敗，重跑同一個指令即可接續（每一步冪等；若主機已卸載 agent，重跑會把它列為「清除遺留的 audit plugin」）；被殺掉的 run 殘留的 writer marker 或卸載到一半的套件，先依 runbook 處理", res.ExitCode)
+		return res, fmt.Errorf("ansible-playbook 結束碼 %d：在逐台變更開始之前的失敗代表整次拒絕、沒有變更任何東西；若是逐台變更中途失敗，重跑同一個指令即可接續（每一步冪等；若主機已卸載 agent，重跑會把它列為「清除遺留的 audit plugin」；但若期間 manager 被升版、使該 agent 變成相容，重跑不會接續，見 runbook 的「剩餘時間窗」）；被殺掉的 run 殘留的 writer marker 或卸載到一半的套件，先依 runbook 處理", res.ExitCode)
 	}
 	return res, nil
 }
@@ -305,7 +305,24 @@ func hotfixSkewFailure(res *ansible.Result, err error) error {
 		reasons += "原因：" + reason + "\n"
 	}
 	if hotfix.ConfirmedStateChanged(output) {
-		reasons += "這是「確認計畫之後狀態改變了」的拒絕：已經處理完的主機維持完成，被拒絕的那台在比對不符之前沒有被動到（若是在 manager 登記表被改變、停掉 agent 之後才拒絕，只停了 agent，沒有取消登記也沒有卸載），後面的主機不會再處理。重新執行同一個指令，會重新偵測並請你確認新的計畫。\n"
+		reasons += hotfixSkewStateChangedHint(hotfix.ReachedRemovalPlay(output))
 	}
 	return fmt.Errorf("%w\n%s%s", err, reasons, ansible.FailureSummary(output))
+}
+
+// hotfixSkewStateChangedHint says what a "the state changed after you confirmed" refusal left behind. A refusal of the
+// read-only play (the gates before any change) touched nothing. A refusal of the play that changes hosts does not
+// guarantee that: the agent may already be stopped and disabled, and even deregistered on the manager (the manager's
+// release is re-read after the deregistration, right before the removal, so a refusal can come after both). If the
+// manager was upgraded in the meantime the agent can now be compatible, and a rerun then has nothing to do: the host
+// stays stopped and deregistered until `pilot deploy` enrolls it again (runbook, "剩餘時間窗").
+func hotfixSkewStateChangedHint(reachedRemovalPlay bool) string {
+	if !reachedRemovalPlay {
+		return "這是「確認計畫之後狀態改變了」的拒絕，發生在逐台變更開始之前：沒有任何主機被動到。重新執行同一個指令，會重新偵測並請你確認新的計畫。\n"
+	}
+	return "這是「確認計畫之後狀態改變了」的拒絕，發生在逐台變更的階段：已經處理完的主機維持完成，後面的主機不會再處理。" +
+		"請不要假設被拒絕的那台沒有被動到：它可能已經被停止並停用 agent，甚至已經在 manager 取消登記（套件仍在；若是 manager 在取消登記之後被升版，這就是結果）。" +
+		"重新執行同一個指令，會重新偵測並請你確認新的計畫；它仍比 manager 新時，會接續處理。" +
+		"但如果 manager 升版後它已經相容，重跑只會回報沒有事情要做，不會接續：該主機會維持停止、已取消登記，" +
+		"要執行 `pilot deploy --component wazuh-fim --limit <主機>` 重新納管（見 docs/runbooks/hotfix-wazuh-agent-skew.md 的「剩餘時間窗」一節）。\n"
 }
