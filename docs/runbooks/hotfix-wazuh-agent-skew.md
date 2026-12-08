@@ -111,11 +111,14 @@ pilot deploy --dir <workspace> -i inventory.yml --component wazuh-fim --limit <�
 | `agent state changed since it was confirmed`（後面可能接 `: …` 或 `(kind)` 等） | 這台主機現在的狀態與你確認的不同：變成相容（不再比 manager 新）、kind 改變（skewed 與 residue 互換）、已安裝版本改變、enrollment 的 ID 或 name 改變／出現／消失，或計畫沒有列出這台但它現在需要處理。helper 的拒絕在括號裡指名是哪一項（`(kind)`、`(installed version)`、`(enrollment)`），不印值 |
 | `manager release changed since it was confirmed`（後面可能接 `: …` 或 `(release)`） | manager 的原生版本或解析到的 manager 主機與計畫不同。**即使這個變動對這台 agent 的判定沒有影響（例如 4.14.1 變 4.14.2）也拒絕**：確認的是一個具體的版本，不是「大概相容」 |
 
-結束時 `pilot hotfix` 的輸出會多一段「這是「確認計畫之後狀態改變了」的拒絕」，依 ansible-playbook 停在哪一個 play 分兩種說法：
-停在唯讀的 play（逐台變更還沒開始，輸出裡沒有逐台變更 play 的橫幅）時，說明沒有任何主機被動到，並提示重新執行同一個指令；
-停在逐台變更的 play（輸出裡已有它的橫幅）時，**不保證**被拒絕的那台沒被動到——輸出只能判斷 play，不能判斷停在哪一步，
-所以訊息說它可能已被停止並停用、甚至已在 manager 取消登記，並說明重跑只在它仍比 manager 新時才會接續，manager 升版後它已相容時重跑
-不會接續，要用 `pilot deploy` 重新納管（見下面「剩餘時間窗」）；橫幅被 Ansible 遮蔽而無法判斷時也採這一種保守說法。結果 marker
+結束時 `pilot hotfix` 的輸出會多一段「這是「確認計畫之後狀態改變了」的拒絕」。`pilot hotfix wazuh-agent-skew` 對它啟動的每一次
+`ansible-playbook`（偵測與套用）固定輸出格式（`ANSIBLE_STDOUT_CALLBACK=default`、`ANSIBLE_CALLBACK_RESULT_FORMAT=json`，不上色），
+不受你的 shell 或 `ansible.cfg` 影響。**只有在能證明**時才保證沒有任何主機被動到：輸出是固定的預設格式、沒有被遮蔽、只出現唯讀 play 的
+橫幅（一個，且名稱是唯讀 play 的）、typed 拒絕文字出現在它與 `PLAY RECAP` 之間，而且 `PLAY RECAP` 存在（證明 run 走到結尾、輸出沒有被截斷）。
+這時訊息說明沒有任何主機被動到，並提示重新執行同一個指令。其他一切——逐台變更的 play 已開始、輸出被截斷或是空的、被 Ansible 遮蔽、
+橫幅不認得、拒絕文字只在 stderr——都**不保證**被拒絕的那台沒被動到（輸出只能判斷 play，不能判斷停在哪一步，沒有橫幅也不代表沒有開始逐台變更），
+訊息假設它可能已被停止並停用、甚至已在 manager 取消登記，並說明重跑只在它仍比 manager 新時才會接續，manager 升版後它已相容時重跑
+不會接續，要用 `pilot deploy` 重新納管（見下面「剩餘時間窗」）。 結果 marker
 （`PILOT_HOTFIX_RESULT … kind= source= manager= registration=`）由 helper 在變更當下回報，Go 與你確認過的計畫逐項比對；
 marker 與計畫不同、計畫主機被判成相容、marker 缺 outcome，都以非 0 結束，不會當成成功。
 

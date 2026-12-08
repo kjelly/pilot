@@ -59,6 +59,15 @@ func init() {
 	hotfixCmd.AddCommand(hotfixWazuhAgentSkewCmd)
 }
 
+// hotfixSkewOutputEnv pins the default stdout callback, JSON result payloads and no colour for every
+// ansible-playbook run of this command (see runHotfixWazuhAgentSkew).
+var hotfixSkewOutputEnv = []string{
+	"ANSIBLE_STDOUT_CALLBACK=default",
+	"ANSIBLE_CALLBACK_RESULT_FORMAT=json",
+	"ANSIBLE_NOCOLOR=1",
+	"ANSIBLE_FORCE_COLOR=0",
+}
+
 func runHotfixWazuhAgentSkew(cmd *cobra.Command, _ []string) error {
 	if hotfixSkewForceFlag && hotfixSkewPreviewOnlyFlag {
 		return fmt.Errorf("--force 不能與 --preview-only 同時使用")
@@ -92,7 +101,12 @@ func runHotfixWazuhAgentSkew(cmd *cobra.Command, _ []string) error {
 
 	runner := ansible.NewRunner()
 	runner.Timeout = timeout
-	runner.Env = append(append([]string{}, runtime.Env...), "ANSIBLE_NOCOLOR=1")
+	// Pin the output format every reader of this command was written against (ParseObservation, ParseResults,
+	// Refusals, FailureSummary, RefusedBeforeRemovalPlay read the default stdout callback with JSON result
+	// payloads). The runner inherits the operator's environment, and environment variables outrank ansible.cfg;
+	// exec keeps the LAST value of a repeated variable, so these win over a shell that selected json, minimal or
+	// oneline (precedent: internal/accessgrants driftProbeEnv). One runner serves the observe and the apply run.
+	runner.Env = append(append([]string{}, runtime.Env...), hotfixSkewOutputEnv...)
 	runner.LogPath = runtime.LogPath
 	runner.StderrWriter = cmd.ErrOrStderr()
 
@@ -305,19 +319,22 @@ func hotfixSkewFailure(res *ansible.Result, err error) error {
 		reasons += "原因：" + reason + "\n"
 	}
 	if hotfix.ConfirmedStateChanged(output) {
-		reasons += hotfixSkewStateChangedHint(hotfix.ReachedRemovalPlay(output))
+		reasons += hotfixSkewStateChangedHint(hotfix.RefusedBeforeRemovalPlay(res.Stdout))
 	}
 	return fmt.Errorf("%w\n%s%s", err, reasons, ansible.FailureSummary(output))
 }
 
-// hotfixSkewStateChangedHint says what a "the state changed after you confirmed" refusal left behind. A refusal of the
-// read-only play (the gates before any change) touched nothing. A refusal of the play that changes hosts does not
-// guarantee that: the agent may already be stopped and disabled, and even deregistered on the manager (the manager's
-// release is re-read after the deregistration, right before the removal, so a refusal can come after both). If the
-// manager was upgraded in the meantime the agent can now be compatible, and a rerun then has nothing to do: the host
-// stays stopped and deregistered until `pilot deploy` enrolls it again (runbook, "剩餘時間窗").
-func hotfixSkewStateChangedHint(reachedRemovalPlay bool) string {
-	if !reachedRemovalPlay {
+// hotfixSkewStateChangedHint says what a "the state changed after you confirmed" refusal left behind. Only when the
+// output PROVES the refusal came from the read-only play (provenUntouched: hotfix.RefusedBeforeRemovalPlay, the
+// pinned default format showing just that play and its recap) is the operator told nothing was touched. In every
+// other case, including output nobody can read (another callback, empty, truncated, masked), a host may have been
+// changed: a refusal of the play that changes hosts can come after the agent was stopped and disabled, and even
+// deregistered on the manager (the manager's release is re-read after the deregistration, right before the
+// removal). If the manager was upgraded in the meantime the agent can now be compatible, and a rerun then has
+// nothing to do: the host stays stopped and deregistered until `pilot deploy` enrolls it again (runbook,
+// "剩餘時間窗"). The zero value is the conservative text.
+func hotfixSkewStateChangedHint(provenUntouched bool) string {
+	if provenUntouched {
 		return "這是「確認計畫之後狀態改變了」的拒絕，發生在逐台變更開始之前：沒有任何主機被動到。重新執行同一個指令，會重新偵測並請你確認新的計畫。\n"
 	}
 	return "這是「確認計畫之後狀態改變了」的拒絕，發生在逐台變更的階段：已經處理完的主機維持完成，後面的主機不會再處理。" +

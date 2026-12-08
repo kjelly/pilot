@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 type hotfixSkewHarness struct {
 	t       *testing.T
 	argsLog string
+	envLog  string
 }
 
 func newHotfixSkewHarness(t *testing.T, observeOut, applyOut string, observeExit, applyExit int) *hotfixSkewHarness {
@@ -42,12 +44,15 @@ func newHotfixSkewHarness(t *testing.T, observeOut, applyOut string, observeExit
 	observe := write("observe.out", observeOut)
 	apply := write("apply.out", applyOut)
 	argsLog := filepath.Join(work, "args.log")
+	envLog := filepath.Join(work, "env.log")
 	inventory := `{"_meta":{"hostvars":{}},"all":{"children":["wazuh-fim","wazuh-manager"]},` +
 		`"wazuh-fim":{"hosts":["agent-new","agent-ok","agent-none","agent-left"]},"wazuh-manager":{"hosts":["mgr-1"]}}`
 	files := map[string]string{
 		"ansible-inventory": "#!/bin/sh\nprintf '%s\\n' '" + inventory + "'\n",
 		"ansible-playbook": `#!/bin/sh
 echo "$*" >> '` + argsLog + `'
+env | grep '^ANSIBLE_' | sort | tr '\n' ' ' >> '` + envLog + `'
+echo >> '` + envLog + `'
 case "$*" in
   *pilot_hotfix_mode=observe*) cat '` + observe + `'; exit ` + strconv.Itoa(observeExit) + ` ;;
   *) cat '` + apply + `'; exit ` + strconv.Itoa(applyExit) + ` ;;
@@ -84,7 +89,7 @@ esac
 	hotfixSkewForceFlag, hotfixSkewPreviewOnlyFlag = false, false
 	hotfixStdinIsTerminal = func() bool { return false }
 	activePromptAutomation = nil
-	return &hotfixSkewHarness{t: t, argsLog: argsLog}
+	return &hotfixSkewHarness{t: t, argsLog: argsLog, envLog: envLog}
 }
 
 func (h *hotfixSkewHarness) run() (string, error) {
@@ -105,6 +110,16 @@ func (h *hotfixSkewHarness) calls() []string {
 	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+// envs returns the ANSIBLE_* environment of each ansible-playbook invocation, one entry per start.
+func (h *hotfixSkewHarness) envs() []string {
+	h.t.Helper()
+	data, err := os.ReadFile(h.envLog)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -401,6 +416,10 @@ func TestHotfixSkewSaysWhenTheStateChangedAfterTheConfirmation(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "確認計畫之後狀態改變了") || !strings.Contains(err.Error(), "重新執行同一個指令") {
 				t.Fatalf("error = %v, want the state-changed hint", err)
 			}
+			// a bare failure line has no banner and no recap: nothing proves where it stopped
+			if strings.Contains(err.Error(), "沒有任何主機被動到") || !strings.Contains(err.Error(), "pilot deploy --component wazuh-fim") {
+				t.Errorf("output without positive evidence was promised to have touched nothing:\n%v", err)
+			}
 		})
 	}
 	h := newHotfixSkewHarness(t, markers, "fatal: [agent-new]: FAILED! => {\"msg\": \"something else\"}\n", 0, 2)
@@ -437,7 +456,7 @@ func TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind(t *testing.T) {
 		return err.Error()
 	}
 
-	t.Run("before the play that changes hosts: nothing was touched", func(t *testing.T) {
+	t.Run("proven to be the read-only play (pinned default format): nothing was touched", func(t *testing.T) {
 		msg := run(t, realHotfixSkewApplyFailure(t, "ansible-skew-apply-failed-before-removal-play.txt"))
 		for _, want := range []string{"沒有任何主機被動到", "重新執行同一個指令"} {
 			if !strings.Contains(msg, want) {
@@ -446,6 +465,51 @@ func TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind(t *testing.T) {
 		}
 		if strings.Contains(msg, "pilot deploy") || strings.Contains(msg, "已取消登記") {
 			t.Errorf("a refusal before any change was told to re-enroll a host:\n%s", msg)
+		}
+	})
+
+	// Output that is not the pinned default format has no play banners: the absence of the removal play's banner is
+	// not evidence (kjelly/pilot#522 merge-gate round 2). Real json and minimal callback renderings of the same two
+	// stand-in playbooks; none of them may promise that nothing was touched.
+	conservative := func(t *testing.T, applyOut string) {
+		t.Helper()
+		msg := run(t, applyOut)
+		for _, want := range []string{"不要假設被拒絕的那台沒有被動到", "pilot deploy --component wazuh-fim", "剩餘時間窗"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("hint lacks %q:\n%s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "沒有任何主機被動到") {
+			t.Errorf("output without positive evidence was promised to have touched nothing:\n%s", msg)
+		}
+	}
+	for _, c := range []struct{ name, fixture string }{
+		{"json callback, refusal in the removal play", "ansible-skew-apply-failed-in-removal-play-json-callback.json"},
+		{"json callback, refusal in the read-only play", "ansible-skew-apply-failed-before-removal-play-json-callback.json"},
+		{"minimal callback, refusal in the removal play", "ansible-skew-apply-failed-in-removal-play-minimal-callback.txt"},
+		{"minimal callback, refusal in the read-only play", "ansible-skew-apply-failed-before-removal-play-minimal-callback.txt"},
+	} {
+		t.Run(c.name+": the conservative text", func(t *testing.T) {
+			conservative(t, realHotfixSkewApplyFailure(t, c.fixture))
+		})
+	}
+	t.Run("the refusal text only on stderr and an empty stdout: the conservative text", func(t *testing.T) {
+		h := newHotfixSkewHarness(t, realHotfixMarkers(t), "", 0, 2)
+		// the harness prints the apply file on stdout; replace the fake with one that refuses on stderr only
+		bin := t.TempDir()
+		script := "#!/bin/sh\ncase \"$*\" in\n  *pilot_hotfix_mode=observe*) cat '" + filepath.Join(filepath.Dir(h.argsLog), "observe.out") + "'; exit 0 ;;\n" +
+			"  *) echo '" + hotfix.RefuseManagerChanged + "' >&2; exit 2 ;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(bin, "ansible-playbook"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		hotfixSkewForceFlag = true
+		_, err := h.run()
+		if err == nil || !strings.Contains(err.Error(), "確認計畫之後狀態改變了") {
+			t.Fatalf("error = %v, want the state-changed hint", err)
+		}
+		if strings.Contains(err.Error(), "沒有任何主機被動到") || !strings.Contains(err.Error(), "pilot deploy --component wazuh-fim") {
+			t.Errorf("empty stdout was promised to have touched nothing:\n%v", err)
 		}
 	})
 
@@ -466,7 +530,74 @@ func TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind(t *testing.T) {
 		if msg := run(t, out); strings.Contains(msg, "沒有任何主機被動到") {
 			t.Errorf("a masked banner was read as the read-only play:\n%s", msg)
 		}
+		out = strings.Replace(realHotfixSkewApplyFailure(t, "ansible-skew-apply-failed-before-removal-play.txt"), "PLAY [Wazuh", "PLAY [$REDACTED$", 1)
+		if msg := run(t, out); strings.Contains(msg, "沒有任何主機被動到") {
+			t.Errorf("a masked read-only banner was promised to have touched nothing:\n%s", msg)
+		}
 	})
+}
+
+// Every ansible-playbook this command starts (the observe run and the apply run) gets the output format the
+// readers were written for, whatever the operator's shell selected: environment variables outrank ansible.cfg, so
+// the pin has to be in the child's environment (kjelly/pilot#522 merge-gate round 2).
+func TestHotfixSkewPinsTheOutputFormatOfEveryPlaybookRun(t *testing.T) {
+	t.Setenv("ANSIBLE_STDOUT_CALLBACK", "ansible.posix.json")
+	t.Setenv("ANSIBLE_CALLBACK_RESULT_FORMAT", "yaml")
+	t.Setenv("ANSIBLE_FORCE_COLOR", "1")
+	h := newHotfixSkewHarness(t, realHotfixMarkers(t), realHotfixMarkers(t), 0, 0)
+	hotfixSkewForceFlag = true
+	if out, err := h.run(); err != nil {
+		t.Fatalf("error = %v\n%s", err, out)
+	}
+	envs := h.envs()
+	if len(envs) != 2 {
+		t.Fatalf("ansible-playbook started %d times, want the observe run and the apply run: %q", len(envs), envs)
+	}
+	for i, env := range envs {
+		for _, want := range []string{"ANSIBLE_STDOUT_CALLBACK=default ", "ANSIBLE_CALLBACK_RESULT_FORMAT=json ", "ANSIBLE_NOCOLOR=1 ", "ANSIBLE_FORCE_COLOR=0 "} {
+			if !strings.Contains(env+" ", want) {
+				t.Errorf("run %d did not get %q: %s", i+1, strings.TrimSpace(want), env)
+			}
+		}
+	}
+}
+
+// The pin works against a real ansible-playbook: an ANSIBLE_CONFIG that selects the minimal callback (which prints
+// no play banners) is overridden by the environment this command builds, so the banners the hint reads are there.
+func TestHotfixSkewOutputEnvBeatsAnsibleConfigUnderRealAnsible(t *testing.T) {
+	bin, err := exec.LookPath("ansible-playbook")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("ansible-playbook is required in CI: %v", err)
+		}
+		t.Skip("ansible-playbook not installed")
+	}
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cfg := write("ansible.cfg", "[defaults]\nstdout_callback = minimal\n")
+	inv := write("inv.ini", "h1 ansible_connection=local\n")
+	play := write("play.yml", "- name: "+hotfix.ObservePlayName+"\n  hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.debug: {msg: observed}\n")
+	run := func(env []string) string {
+		cmd := exec.Command(bin, "-i", inv, play)
+		cmd.Env = append(append(os.Environ(), "ANSIBLE_CONFIG="+cfg, "ANSIBLE_HOME="+t.TempDir()), env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("ansible-playbook: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	if out := run(nil); strings.Contains(out, "PLAY [") {
+		t.Fatalf("the control (minimal callback from ansible.cfg) printed a banner, so this test shows nothing:\n%s", out)
+	}
+	if out := run(hotfixSkewOutputEnv); !strings.Contains(out, "PLAY ["+hotfix.ObservePlayName+"]") || !strings.Contains(out, "PLAY RECAP") {
+		t.Fatalf("the pinned environment did not give the default callback's banners:\n%s", out)
+	}
 }
 
 // Only a residue host needs the hotfix: it is planned, confirmed and reported as a cleanup, never as a

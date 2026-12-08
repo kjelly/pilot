@@ -511,10 +511,12 @@ func TestConfirmedStateNamesAreTheContractTheFamilyGuardStates(t *testing.T) {
 	}
 }
 
-// The two apply failures are real ansible-playbook renderings of a stand-in playbook that carries the production
-// play names (testdata/README.md): a refusal of the read-only play stops the run before the removal play starts, a
-// refusal inside the removal play prints its banner first. The banner is the only thing that tells them apart.
-func TestReachedRemovalPlayTellsTheReadOnlyPlayFromTheRemovalPlay(t *testing.T) {
+// The apply failures are real ansible-playbook renderings of a stand-in playbook that carries the production play
+// names (testdata/README.md). RefusedBeforeRemovalPlay is positive evidence only: true for the pinned default
+// callback showing the read-only play, a typed refusal and the recap; false for everything else, including every
+// output that prints no play banners (json, minimal), where the old "no removal banner" inference promised that
+// nothing was touched after a refusal in the removal play.
+func TestRefusedBeforeRemovalPlayNeedsPositiveEvidence(t *testing.T) {
 	read := func(name string) string {
 		data, err := os.ReadFile("testdata/" + name)
 		if err != nil {
@@ -524,29 +526,58 @@ func TestReachedRemovalPlayTellsTheReadOnlyPlayFromTheRemovalPlay(t *testing.T) 
 	}
 	before := read("ansible-skew-apply-failed-before-removal-play.txt")
 	in := read("ansible-skew-apply-failed-in-removal-play.txt")
-	for name, text := range map[string]string{"before": before, "in": in} {
+	for name, text := range map[string]string{"before": before, "in": in,
+		"json before": read("ansible-skew-apply-failed-before-removal-play-json-callback.json"),
+		"json in":     read("ansible-skew-apply-failed-in-removal-play-json-callback.json"),
+		"minimal in":  read("ansible-skew-apply-failed-in-removal-play-minimal-callback.txt"),
+		"minimal pre": read("ansible-skew-apply-failed-before-removal-play-minimal-callback.txt")} {
 		if !ConfirmedStateChanged(text) {
 			t.Fatalf("%s: fixture is not a state-changed refusal", name)
 		}
 	}
-	if ReachedRemovalPlay(before) {
-		t.Error("a refusal of the read-only play was read as reaching the removal play")
+	// the banner line of the read-only play and the recap, to build the synthetic negatives from the real output
+	recapAt := strings.Index(before, "PLAY RECAP")
+	if recapAt < 0 {
+		t.Fatal("fixture has no recap")
 	}
-	if !ReachedRemovalPlay(in) {
-		t.Error("a refusal inside the removal play was not read as reaching it")
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"default callback, refusal in the read-only play", before, true},
+		{"default callback, refusal in the removal play", in, false},
+		{"json callback, refusal in the removal play (no banners at all)", read("ansible-skew-apply-failed-in-removal-play-json-callback.json"), false},
+		{"json callback, refusal in the read-only play (unknown format has no positive evidence)", read("ansible-skew-apply-failed-before-removal-play-json-callback.json"), false},
+		{"minimal callback, refusal in the removal play", read("ansible-skew-apply-failed-in-removal-play-minimal-callback.txt"), false},
+		{"minimal callback, refusal in the read-only play", read("ansible-skew-apply-failed-before-removal-play-minimal-callback.txt"), false},
+		{"empty output", "", false},
+		{"the refusal text alone", RefuseAgentChanged + ": agent-new", false},
+		{"truncated: the recap was cut off", before[:recapAt], false},
+		{"masked read-only banner", strings.Replace(before, "PLAY [Wazuh", "PLAY [$REDACTED$", 1), false},
+		{"masked recap banner", strings.Replace(before, "PLAY RECAP", "$REDACTED$ RECAP", 1), false},
+		{"masked recap counts", strings.Replace(before, "failed=1", "failed=$REDACTED$", 1), false},
+		{"a placeholder in any line", strings.Replace(before, "Gate: this host", "Gate: $REDACTED$ host", 1), false},
+		{"an extra unknown play banner", strings.Replace(before, "TASK [", "PLAY [something else] ***\n\nTASK [", 1), false},
+		{"the removal play's banner after the read-only play's", before[:recapAt] + "PLAY [" + RemovalPlayName + "] ***\n\n" + before[recapAt:], false},
+		{"an unknown first banner", strings.Replace(before, ObservePlayName, "some other play", 1), false},
+		{"the refusal text only after the recap", strings.Replace(before, "agent state changed since it was confirmed", "failed", 2) + RefuseAgentChanged + "\n", false},
+		{"a task that merely mentions the removal play", strings.Replace(before, "TASK [", "msg: PLAY ["+RemovalPlayName+"]\nTASK [", 1), true},
 	}
-	// Ansible masks a vault value inside the banner (ansible-core 2.22): not provably the read-only play, so it counts.
-	masked := strings.Replace(before, "PLAY [Wazuh", "PLAY [$REDACTED$", 1)
-	if !ReachedRemovalPlay(masked) {
-		t.Error("a masked play banner was read as the read-only play")
+	for _, c := range cases {
+		if got := RefusedBeforeRemovalPlay(c.out); got != c.want {
+			t.Errorf("%s: RefusedBeforeRemovalPlay = %v, want %v", c.name, got, c.want)
+		}
 	}
-	// A task or a message that merely mentions the play does not count; only a banner does.
-	if ReachedRemovalPlay("msg: PLAY [" + RemovalPlayName + "]") {
-		t.Error("text that is not a play banner was read as one")
+	// the typed refusal of the manager's release counts the same as the agent's
+	mgr := strings.ReplaceAll(before, RefuseAgentChanged, RefuseManagerChanged)
+	if !RefusedBeforeRemovalPlay(mgr) {
+		t.Error("a read-only-play refusal of the manager's release was not recognised")
 	}
 }
 
-// RemovalPlayName is the second play's name in the playbook (AGENTS.md section 5.7: one fact, two places).
+// ObservePlayName and RemovalPlayName are the playbook's first and second play names (AGENTS.md section 5.7: one
+// fact, two places).
 func TestRemovalPlayNameIsThePlaybooksSecondPlay(t *testing.T) {
 	data, err := os.ReadFile("../../playbooks/apply/wazuh-fim-agent-skew-hotfix.yml")
 	if err != nil {
@@ -558,7 +589,7 @@ func TestRemovalPlayNameIsThePlaybooksSecondPlay(t *testing.T) {
 			plays = append(plays, strings.TrimPrefix(line, "- name: "))
 		}
 	}
-	if len(plays) != 2 || plays[1] != RemovalPlayName {
-		t.Fatalf("playbook plays = %q, want the second to be %q", plays, RemovalPlayName)
+	if len(plays) != 2 || plays[0] != ObservePlayName || plays[1] != RemovalPlayName {
+		t.Fatalf("playbook plays = %q, want the first to be %q and the second %q", plays, ObservePlayName, RemovalPlayName)
 	}
 }

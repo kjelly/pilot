@@ -27,6 +27,15 @@ PLAY RECAP 行尾的空白與結尾的空行是原始輸出的一部分）。
 失敗並走到 rescue；`Origin:` 的路徑換成固定路徑。用來鎖定 CLI 依逐台變更 play 的橫幅區分兩種提示
 （`TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind`）；helper 在真實 VM 上的拒絕文字來源見 `docs/verification/wazuh-fim-agent-skew-hotfix.md`。
 
+`ansible-skew-apply-failed-before-removal-play-json-callback.json`、`ansible-skew-apply-failed-in-removal-play-json-callback.json`、
+`ansible-skew-apply-failed-before-removal-play-minimal-callback.txt`、`ansible-skew-apply-failed-in-removal-play-minimal-callback.txt`
+（issue #522 merge-gate round 2）：**真實的 `ansible-playbook` 渲染（ansible-core 2.19.2，不是 VM 擷取）**，與上面兩個預設格式的 fixture 同一組替身 playbook
+（正式的兩個 play 名稱與失敗任務名稱；唯讀 play 的 assert gate 失敗，或逐台變更 play 的移除任務以 typed 拒絕失敗並走到 rescue），
+分別以 `ANSIBLE_STDOUT_CALLBACK=ansible.posix.json`（`-json-callback`）與 `minimal`（`-minimal-callback`）執行。這兩種格式沒有 `PLAY [` 橫幅，
+「沒有逐台變更 play 的橫幅」因此不能當成沒有開始逐台變更的證據：`RefusedBeforeRemovalPlay` 對它們一律回傳 false
+（`TestRefusedBeforeRemovalPlayNeedsPositiveEvidence`、`TestHotfixSkewSaysWhatAStateChangedRefusalLeftBehind`）。替身 playbook 的路徑
+換成 `/srv/pilot/wazuh-fim-agent-skew-hotfix.yml`，時間戳與 id 是原始輸出，沒有秘密。
+
 ## ansible-core 2.22 的遮蔽輸出（issue #455，`pilot hotfix wazuh-manager-upgrade` 與其測試）
 
 `ansible-2.22-*` 的下列檔案是**真實的 ansible-core 2.22.1 輸出**（2026-12-07，本機 `ansible` / `ansible-playbook`，inventory 是
