@@ -104,22 +104,41 @@ func hotfixIncludedFiles(tasks []map[string]any) []string {
 // not part of the parsed YAML, so a comment that mentions a fact (the playbook explains why it never reads
 // it) is not a read.
 func hotfixSnapshotReads(playbook string, readFile func(string) (string, error)) ([]string, error) {
+	findings, _, err := hotfixSnapshotReadsWith(playbook, readFile, hotfixLintConfig{})
+	return findings, err
+}
+
+// hotfixLintConfig adapts the lint to a playbook whose shape differs from the skew hotfix. observeIndex is the
+// index of the read-only observation play (plays before it are controller-only gates and are not linted; the
+// default 0 is the skew shape). allowedReads names snapshot facts a mutating play may read, each with the
+// reason that read is safe; a fact listed there that nothing reads any more is a stale entry and fails the
+// test, so the table cannot outlive the code it excuses.
+type hotfixLintConfig struct {
+	observeIndex int
+	allowedReads map[string]string
+}
+
+// hotfixSnapshotReadsWith is hotfixSnapshotReads with a config. It also returns the allowed facts that were
+// actually read, so the caller can flag a stale allowlist entry.
+func hotfixSnapshotReadsWith(playbook string, readFile func(string) (string, error), cfg hotfixLintConfig) ([]string, map[string]bool, error) {
 	var plays []hotfixLintPlay
 	if err := yaml.Unmarshal([]byte(playbook), &plays); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(plays) < 2 {
-		return nil, fmt.Errorf("a hotfix playbook has an observation play and at least one mutating play; found %d plays", len(plays))
+	if len(plays) < cfg.observeIndex+2 {
+		return nil, nil, fmt.Errorf("a hotfix playbook has an observation play and at least one mutating play; found %d plays", len(plays))
 	}
-	observe := append(append([]map[string]any{}, plays[0].PreTasks...), plays[0].Tasks...)
+	obs := plays[cfg.observeIndex]
+	observe := append(append([]map[string]any{}, obs.PreTasks...), obs.Tasks...)
 	facts := hotfixSnapshotFacts(observe)
 	if len(facts) == 0 {
-		return nil, fmt.Errorf("the observation play records no fact, so there is nothing to keep the mutating plays away from")
+		return nil, nil, fmt.Errorf("the observation play records no fact, so there is nothing to keep the mutating plays away from")
 	}
 	var patterns []*regexp.Regexp
 	for _, fact := range facts {
 		patterns = append(patterns, regexp.MustCompile(`\b`+regexp.QuoteMeta(fact)+`\b`))
 	}
+	allowedUsed := map[string]bool{}
 	scan := func(where string, value any) []string {
 		raw, err := yaml.Marshal(value)
 		if err != nil {
@@ -128,13 +147,17 @@ func hotfixSnapshotReads(playbook string, readFile func(string) (string, error))
 		var found []string
 		for i, pattern := range patterns {
 			if pattern.Match(raw) {
+				if _, ok := cfg.allowedReads[facts[i]]; ok {
+					allowedUsed[facts[i]] = true
+					continue
+				}
 				found = append(found, fmt.Sprintf("%s reads %s, a fact the read-only play recorded", where, facts[i]))
 			}
 		}
 		return found
 	}
 	var findings []string
-	for _, play := range plays[1:] {
+	for _, play := range plays[cfg.observeIndex+1:] {
 		tasks := append(append([]map[string]any{}, play.PreTasks...), play.Tasks...)
 		findings = append(findings, scan(fmt.Sprintf("play %q (vars)", play.Name), play.Vars)...)
 		for _, task := range hotfixLintTasks(tasks) {
@@ -144,11 +167,11 @@ func hotfixSnapshotReads(playbook string, readFile func(string) (string, error))
 		for _, file := range hotfixIncludedFiles(tasks) {
 			text, err := readFile(file)
 			if err != nil {
-				return nil, fmt.Errorf("play %q includes %s: %w", play.Name, file, err)
+				return nil, nil, fmt.Errorf("play %q includes %s: %w", play.Name, file, err)
 			}
 			var included []map[string]any
 			if err := yaml.Unmarshal([]byte(text), &included); err != nil {
-				return nil, fmt.Errorf("%s: %w", file, err)
+				return nil, nil, fmt.Errorf("%s: %w", file, err)
 			}
 			for _, task := range hotfixLintTasks(included) {
 				name, _ := task["name"].(string)
@@ -157,7 +180,27 @@ func hotfixSnapshotReads(playbook string, readFile func(string) (string, error))
 		}
 	}
 	sort.Strings(findings)
-	return findings, nil
+	return findings, allowedUsed, nil
+}
+
+// hotfixLintConfigs holds the playbooks that are not the skew shape. Keyed by file name.
+//
+// wazuh-manager-migrate-hotfix.yml: Play 0 is a controller-only input gate (no host is touched), Play A (index 1)
+// is the read-only observation, Play B moves the stack. The decision to act is not taken from Play A's snapshot:
+// apply mode compares Play A's observation with the version the operator confirmed
+// (pilot_migrate_confirmed_version, the gate in Play A) and the helper re-checks capacity and the source under
+// its writer claim (writer-claim, then stop-source) before it stops anything. The facts below are read by Play B
+// only as inputs to those helper calls or to the result marker, never as the authority to proceed:
+var hotfixLintConfigs = map[string]hotfixLintConfig{
+	"wazuh-manager-migrate-hotfix.yml": {
+		observeIndex: 1,
+		allowedReads: map[string]string{
+			"migrate_info":           "inputs to the helper calls and the facts the result marker prints; the helper re-checks capacity under its writer claim (stop-source) before it stops anything",
+			"migrate_source_hosts":   "the inventory names of the source host, used to address the helper and to find the SIEM alias pin; no state of the host",
+			"migrate_target_address": "the address the operator gave for the target, an input, not an observation of host state",
+			"migrate_version":        "compared with the target version after the move and printed in the marker; the version the operator confirmed is gated in Play A",
+		},
+	},
 }
 
 // The playbooks the lint covers: every apply playbook of the hotfix family (observe, then change).
@@ -181,15 +224,21 @@ func TestRegression_HotfixMutatingPlaysNeverReadTheObservationSnapshot(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			findings, err := hotfixSnapshotReads(string(data), func(file string) (string, error) {
+			cfg := hotfixLintConfigs[filepath.Base(path)]
+			findings, used, err := hotfixSnapshotReadsWith(string(data), func(file string) (string, error) {
 				raw, err := os.ReadFile(filepath.Join(filepath.Dir(path), file))
 				return string(raw), err
-			})
+			}, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, finding := range findings {
 				t.Error(finding)
+			}
+			for fact := range cfg.allowedReads {
+				if !used[fact] {
+					t.Errorf("allowed read %s is not read by any mutating play any more; remove the stale entry", fact)
+				}
 			}
 		})
 	}
@@ -364,6 +413,65 @@ func TestHotfixSnapshotReadLintFires(t *testing.T) {
 	t.Run("an observation that records nothing is refused, not passed", func(t *testing.T) {
 		if _, err := hotfixSnapshotReads("- name: a\n  hosts: all\n  tasks: []\n- name: b\n  hosts: all\n  serial: 1\n  tasks: []\n", read); err == nil {
 			t.Fatal("an observation play with no recorded fact makes every mutating play look clean")
+		}
+	})
+}
+
+// TestHotfixSnapshotReadConfigFires gives the per-playbook config its passing and triggering cases: a controller-only
+// gate before the observation play is not linted, a listed read passes and is reported as used, an unlisted
+// snapshot fact is still a finding, and an allowed read nothing makes is visible to the caller as unused.
+func TestHotfixSnapshotReadConfigFires(t *testing.T) {
+	const text = `
+- name: gate
+  hosts: localhost
+  tasks:
+    - name: check inputs
+      ansible.builtin.assert:
+        that: [ "hotfix_old is not defined" ]
+- name: observe
+  hosts: all
+  tasks:
+    - name: record
+      ansible.builtin.set_fact:
+        hotfix_old: 1
+        hotfix_other: 2
+- name: change
+  hosts: all
+  tasks:
+    - name: act
+      ansible.builtin.command: "echo {{ hotfix_old }}"
+`
+	read := func(string) (string, error) { return "", fmt.Errorf("no includes expected") }
+	t.Run("default config takes the first play as the observation and fails on its emptiness", func(t *testing.T) {
+		if _, _, err := hotfixSnapshotReadsWith(text, read, hotfixLintConfig{}); err == nil {
+			t.Fatal("the controller-only gate records no fact; the default shape must refuse it")
+		}
+	})
+	t.Run("without an allowance the read is a finding", func(t *testing.T) {
+		findings, _, err := hotfixSnapshotReadsWith(text, read, hotfixLintConfig{observeIndex: 1})
+		if err != nil || len(findings) != 1 || !strings.Contains(findings[0], "reads hotfix_old") {
+			t.Fatalf("want one finding for hotfix_old, got %v (%v)", findings, err)
+		}
+	})
+	t.Run("a listed read passes and is reported as used", func(t *testing.T) {
+		cfg := hotfixLintConfig{observeIndex: 1, allowedReads: map[string]string{"hotfix_old": "an input"}}
+		findings, used, err := hotfixSnapshotReadsWith(text, read, cfg)
+		if err != nil || len(findings) != 0 || !used["hotfix_old"] {
+			t.Fatalf("want no finding and hotfix_old used, got %v %v (%v)", findings, used, err)
+		}
+	})
+	t.Run("an allowance nothing reads is reported as unused", func(t *testing.T) {
+		cfg := hotfixLintConfig{observeIndex: 1, allowedReads: map[string]string{"hotfix_old": "an input", "hotfix_other": "stale"}}
+		_, used, err := hotfixSnapshotReadsWith(text, read, cfg)
+		if err != nil || used["hotfix_other"] || !used["hotfix_old"] {
+			t.Fatalf("hotfix_other is not read and must be unused: %v (%v)", used, err)
+		}
+	})
+	t.Run("an unlisted fact stays a finding when another is allowed", func(t *testing.T) {
+		cfg := hotfixLintConfig{observeIndex: 1, allowedReads: map[string]string{"hotfix_other": "an input"}}
+		findings, _, err := hotfixSnapshotReadsWith(text, read, cfg)
+		if err != nil || len(findings) != 1 || !strings.Contains(findings[0], "reads hotfix_old") {
+			t.Fatalf("hotfix_old must still be a finding: %v (%v)", findings, err)
 		}
 	})
 }
