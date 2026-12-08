@@ -813,9 +813,10 @@ func TestAgentStartBudgetGuardFires(t *testing.T) {
 
 // systemdTimespan renders whole seconds the way `systemctl show` prints a TimeoutStartUSec of that length. Both forms
 // have been captured natively (2026-12-08, Ubuntu 24.04 systemd 255 and AlmaLinux 9 systemd 252; testdata/native-captures/
-// systemctl-show-wazuh-agent-timeouts.* and systemctl-show-wazuh-agent-failed-start.*): `45s` for upstream's default and
-// `5min` for pilot's 300 s. startBudgetProblems compares this rendering with those captures, so a new budget has to be
-// captured natively before it can be committed.
+// systemctl-show-wazuh-agent-timeouts.* and systemctl-show-wazuh-agent-failed-start.*): `45s` for upstream's default
+// (no drop-in on both OSes; with an operator's override.conf on Ubuntu 24.04 only) and `5min` for pilot's 300 s.
+// startBudgetProblems compares this rendering with those captures, so a new budget has to be captured natively before it
+// can be committed.
 func systemdTimespan(seconds int) (string, bool) {
 	switch {
 	case seconds < 60:
@@ -999,6 +1000,12 @@ func startBudgetProblems(s startBudgetSources) []string {
 			if v, ok := strings.CutPrefix(line, "TimeoutStartUSec="); ok {
 				got = append(got, v)
 			}
+			// The drop-in sets only TimeoutStartSec, so a capture that reads TimeoutStopUSec (the no-drop-in captures do;
+			// the captures with the drop-in loaded do not) must show upstream's stop timeout, which the coordinator's
+			// AGENT_STOP_TIMEOUT and every derived wait assume.
+			if v, ok := strings.CutPrefix(line, "TimeoutStopUSec="); ok && v != fmt.Sprintf("%ds", co["AGENT_STOP_TIMEOUT"]) {
+				add("native capture %s prints TimeoutStopUSec=%s, but AGENT_STOP_TIMEOUT is %d s", c.name, v, co["AGENT_STOP_TIMEOUT"])
+			}
 		}
 		if len(got) != 1 || got[0] != want {
 			add("native capture %s must print exactly one TimeoutStartUSec=%s (budget in effect: %v), got %v; capture the new rendering natively before changing the budget", c.name, want, c.budget, got)
@@ -1058,7 +1065,7 @@ func readBudgetSources(t *testing.T) startBudgetSources {
 	}{
 		{"systemctl-show-wazuh-agent-timeouts.ubuntu2404.txt", false},
 		{"systemctl-show-wazuh-agent-timeouts.almalinux9.txt", false},
-		{"systemctl-show-wazuh-agent-timeouts.operator-override.txt", false},
+		{"systemctl-show-wazuh-agent-timeouts.operator-override.ubuntu2404.txt", false},
 		{"systemctl-show-wazuh-agent-timeouts.dropin.ubuntu2404.txt", true},
 		{"systemctl-show-wazuh-agent-timeouts.dropin.almalinux9.txt", true},
 		{"systemctl-show-wazuh-agent-failed-start.exit-code.ubuntu2404.txt", true},
@@ -1154,6 +1161,11 @@ func TestAgentStartBudgetConsistencyFires(t *testing.T) {
 			c.text = replace(c.text, "TimeoutStartUSec=5min", "TimeoutStartUSec=10min")
 			s.captures = append(append([]budgetCapture{}, s.captures[:3]...), append([]budgetCapture{c}, s.captures[4:]...)...)
 		}, "native capture systemctl-show-wazuh-agent-timeouts.dropin.ubuntu2404.txt must print exactly one TimeoutStartUSec=5min"},
+		{"a native capture's TimeoutStopUSec is not the stop timeout the waits assume", func(s *startBudgetSources) {
+			c := s.captures[0]
+			c.text = replace(c.text, "TimeoutStopUSec=45s", "TimeoutStopUSec=90s")
+			s.captures = append([]budgetCapture{c}, s.captures[1:]...)
+		}, "native capture systemctl-show-wazuh-agent-timeouts.ubuntu2404.txt prints TimeoutStopUSec=90s"},
 		{"a native capture of upstream's default prints the budget", func(s *startBudgetSources) {
 			c := s.captures[0]
 			c.text = replace(c.text, "TimeoutStartUSec=45s", "TimeoutStartUSec=5min")

@@ -47,7 +47,7 @@ all:
 目前有效的行為（細節與數字以 spec §2「agent 啟動預算」為準）：套用在任何可能啟動或重啟 `wazuh-agent` 的步驟之前，
 由 coordinator 的 `agent-start-budget-ensure` 建立 `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`
 （只有 `[Service]` 與 `TimeoutStartSec=300`）並 `systemctl daemon-reload`。300 秒是 coordinator 的常數，不是 inventory
-變數；`TimeoutStopSec` 不變。pilot 對 agent 的等待時限由它推導（start 330 秒、restart 375 秒、Step 11a 的 `SETTLE_WAIT`
+變數；drop-in 只設 `TimeoutStartSec`，所以 `TimeoutStopSec` 不變（沒有 drop-in 的原生擷取讀到 45 秒）。pilot 對 agent 的等待時限由它推導（start 330 秒、restart 375 秒、Step 11a 的 `SETTLE_WAIT`
 465 秒）。驗收是 spec C12（`systemctl show wazuh-agent -p TimeoutStartUSec` 要是 `5min`）。
 
 操作者要點：
@@ -72,13 +72,13 @@ all:
   啟動。所有 `--tags` 的選擇都沒問題（預算 task 的 tag 涵蓋每個啟動步驟的 tag，由 regression 鎖住）；不要用
   `--skip-tags` 排除其中一個 row 來套用。另外，`--check` 預覽不會顯示 drop-in 的寫入（#551）。
 
-事實與假設（A1–A3 與 A4 的 AlmaLinux 9 部分已在 target 原生確認，2026-12-08；A4 的 Ubuntu 24.04 部分沒有結論）：
+事實與假設（A1、A3 與 A4 的 AlmaLinux 9 部分已在 target 原生確認，2026-12-08；A2 只在 Ubuntu 24.04 確認；A4 的 Ubuntu 24.04 部分沒有結論）：
 
 | # | 假設 | 狀態 |
 |---|------|------|
 | A1 | 上游 `wazuh-agent.service` 是 `Type=forking`、`KillMode=process`、`TimeoutSec=45`（start 與 stop 共用），沒有 drop-in 時 `TimeoutStartUSec=45s` | 已擷取：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）的 `systemctl show`，AlmaLinux 的 `systemctl cat`（`internal/spec/testdata/native-captures/systemctl-show-wazuh-agent-timeouts.*`、`systemctl-cat-wazuh-agent.almalinux9.txt`） |
-| A2 | `10-pilot-start-timeout.conf` 排在 `override.conf` 之前，所以 operator 的 override 勝出 | 已確認：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252），`override.conf` 設 `TimeoutStartSec=45` 時有效值是 `45s`，C12 的指令印 1（`systemctl-show-wazuh-agent-timeouts.operator-override.txt`） |
-| A3 | `TimeoutStartSec=300` 載入後 `systemctl show -p TimeoutStartUSec` 印 `TimeoutStartUSec=5min`（C12 比對的字串） | 已確認：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）（`systemctl-show-wazuh-agent-timeouts.dropin.*`）；啟動失敗後（`Result=exit-code`、`Result=timeout`）仍是 `5min`（`systemctl-show-wazuh-agent-failed-start.*`） |
+| A2 | `10-pilot-start-timeout.conf` 排在 `override.conf` 之前，所以 operator 的 override 勝出 | 已確認，**只在 Ubuntu 24.04（systemd 255）**，AlmaLinux 9 沒有做：`override.conf` 設 `TimeoutStartSec=45` 並 `daemon-reload` 後有效值是 `45s`、C12 的指令印 1，移除後又印 0（`systemctl-show-wazuh-agent-timeouts.operator-override.ubuntu2404.txt`） |
+| A3 | `TimeoutStartSec=300` 載入後 `systemctl show -p TimeoutStartUSec` 印 `TimeoutStartUSec=5min`（C12 比對的字串） | 已確認：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）在一個被拖慢到 150 秒的啟動成功之後，`-p Result -p TimeoutStartUSec -p ActiveState -p UnitFileState` 印 `5min`、`success`、`active`、`enabled`（`systemctl-show-wazuh-agent-timeouts.dropin.*`；載入 drop-in 後只讀了這四個屬性，`Type`、`TimeoutStopUSec`、`KillMode` 沒有重讀）；啟動失敗後（`Result=exit-code`、`Result=timeout`，`ActiveState=failed`、`UnitFileState=disabled`）仍是 `5min`（`systemctl-show-wazuh-agent-failed-start.*`） |
 | A4 | `systemctl reload`（ExecReload）與 `daemon-reload` 後待處理的 job 受 `TimeoutStartSec` 限制 | AlmaLinux 9（systemd 252）已確認：ExecReload 卡住時在剛好 `TimeoutStartSec` 逾時（`TimeoutStartSec` 20 秒、`TimeoutStopSec` 5 秒）。Ubuntu 24.04（systemd 255）的探測被 `Connection reset by peer` 在 7 秒時中斷，**沒有結論**；`SETTLE_WAIT`＝60＋預算＋45＋60＝465 秒在 Ubuntu 上仍採較長的假設，等待是輪詢、unit 一進入穩定狀態就結束 |
 
 這次沒有修正的部分（不要把它們當成已修；只有「在 300 秒內的慢啟動」被宣稱修正）：
@@ -409,6 +409,10 @@ spec 的 Command/Expected 欄位是跨主機共用的固定字串，沒辦法知
   （drop-in 不在、沒有 `daemon-reload`、或被 `override.conf` 蓋回 45 秒）；`5min` 但仍逾時表示 agent 的啟動真的超過 300 秒
   （見 §1.1 的 F1）。檢查：`systemctl cat wazuh-agent`（看有哪些 drop-in）與 `systemctl show wazuh-agent -p TimeoutStartUSec
   -p NeedDaemonReload`。
+  訊息裡的三種值要分清楚：`45s` 是上游的預設（drop-in 沒生效）、`5min` 是 pilot 的 drop-in 已生效、`1min 30s` 加
+  `Result=success` 是 systemd 的內建預設，表示 rescue 執行時 `wazuh-agent.service` 根本沒有被載入（例如全新主機在 agent
+  套件安裝之前就失敗），此時 systemd 沒有任何 agent 的啟動判決可以報告（這個形狀沒有為這兩個屬性做過原生擷取，只有
+  `LoadState=not-found` 的擷取）。
 - **C7-C9 fail（沒註冊）**：這是預期行為（見 spec §5），沒帶
   `-e wazuh_manager_host=` 就是如此；補跑一次 apply 帶上這個變數即可
   （agent-auth 會在 client.keys 為空時自動觸發，見 §5.3）。

@@ -37,24 +37,28 @@ func rescueDiagnosticTasks(t *testing.T) (read, fail map[string]any, readTags []
 	return read, fail, readTags, order
 }
 
-// captureDataLines returns the data lines (not the `# ` provenance header) of a committed native capture.
-func captureDataLines(t *testing.T, capture string) []string {
+// rescueReadOutput is what the rescue's own read prints for a committed native capture: the rescue asks only for
+// `-p Result -p TimeoutStartUSec`, and its failure message of the target run quoted them as "TimeoutStartUSec=5min,
+// Result=exit-code", so the lines are those two properties of the capture (which also holds ActiveState and
+// UnitFileState) in that order.
+func rescueReadOutput(t *testing.T, capture string) []string {
 	t.Helper()
-	var out []string
-	for _, line := range strings.Split(readCapture(t, capture), "\n") {
-		if line != "" && !strings.HasPrefix(line, "#") {
-			out = append(out, line)
-		}
+	var lines []string
+	for _, property := range []string{"TimeoutStartUSec", "Result"} {
+		lines = append(lines, strings.TrimSuffix(nativeShowProperty(t, capture, property), "\n"))
 	}
-	return out
+	return lines
 }
 
 // TestRegression_WazuhFimRescueReportsWhySystemdEndedTheStart runs the production ROLLBACK failure message through real
 // Ansible with the real `systemctl show -p Result -p TimeoutStartUSec` output of a start that failed under the budget
 // (committed native captures: exit-code after about 1 s, timeout at exactly 300 s, Ubuntu 24.04 and AlmaLinux 9), and
-// requires the sentence that the target run printed ("TimeoutStartUSec=5min, Result=timeout."). The cases without a
-// usable verdict (a failed read, an empty read, no read at all) must leave the sentence out and still produce the
-// original failure message, never a template error: the verdict is a diagnostic and must not hide the failure.
+// requires the sentence that the target run printed ("TimeoutStartUSec=5min, Result=timeout."). The shape of a unit that
+// is not loaded at all (systemd's own defaults, `1min 30s` and `Result=success`) is quoted as it is, so the operator
+// can tell it from 45 s (upstream) and 5min (pilot's drop-in); it is a synthetic case, not a capture (the native
+// not-found captures hold LoadState and ActiveState only). The cases without a usable verdict (a failed read, an empty
+// read, no read at all) must leave the sentence out and still produce the original failure message, never a template
+// error: the verdict is a diagnostic and must not hide the failure.
 func TestRegression_WazuhFimRescueReportsWhySystemdEndedTheStart(t *testing.T) {
 	requireAnsible(t)
 	read, fail, readTags, order := rescueDiagnosticTasks(t)
@@ -91,11 +95,12 @@ func TestRegression_WazuhFimRescueReportsWhySystemdEndedTheStart(t *testing.T) {
 		verdict map[string]any // nil: the verdict task registered nothing
 		want    string         // the quoted tail, empty when the sentence must be absent
 	}{
-		{"Ubuntu 24.04, exit-code under the budget (native)", verdict(0, captureDataLines(t, "systemctl-show-wazuh-agent-failed-start.exit-code.ubuntu2404.txt")), "TimeoutStartUSec=5min, Result=exit-code."},
-		{"AlmaLinux 9, exit-code under the budget (native)", verdict(0, captureDataLines(t, "systemctl-show-wazuh-agent-failed-start.exit-code.almalinux9.txt")), "TimeoutStartUSec=5min, Result=exit-code."},
-		{"Ubuntu 24.04, timeout at the budget (native)", verdict(0, captureDataLines(t, "systemctl-show-wazuh-agent-failed-start.timeout.ubuntu2404.txt")), "TimeoutStartUSec=5min, Result=timeout."},
-		{"AlmaLinux 9, timeout at the budget (native)", verdict(0, captureDataLines(t, "systemctl-show-wazuh-agent-failed-start.timeout.almalinux9.txt")), "TimeoutStartUSec=5min, Result=timeout."},
-		{"the read failed", verdict(1, captureDataLines(t, "systemctl-show-wazuh-agent-failed-start.timeout.ubuntu2404.txt")), ""},
+		{"Ubuntu 24.04, exit-code under the budget (native)", verdict(0, rescueReadOutput(t, "systemctl-show-wazuh-agent-failed-start.exit-code.ubuntu2404.txt")), "TimeoutStartUSec=5min, Result=exit-code."},
+		{"AlmaLinux 9, exit-code under the budget (native)", verdict(0, rescueReadOutput(t, "systemctl-show-wazuh-agent-failed-start.exit-code.almalinux9.txt")), "TimeoutStartUSec=5min, Result=exit-code."},
+		{"Ubuntu 24.04, timeout at the budget (native)", verdict(0, rescueReadOutput(t, "systemctl-show-wazuh-agent-failed-start.timeout.ubuntu2404.txt")), "TimeoutStartUSec=5min, Result=timeout."},
+		{"AlmaLinux 9, timeout at the budget (native)", verdict(0, rescueReadOutput(t, "systemctl-show-wazuh-agent-failed-start.timeout.almalinux9.txt")), "TimeoutStartUSec=5min, Result=timeout."},
+		{"the unit is not loaded: systemd's own defaults (synthetic, not natively captured for these properties)", verdict(0, []string{"TimeoutStartUSec=1min 30s", "Result=success"}), "TimeoutStartUSec=1min 30s, Result=success."},
+		{"the read failed", verdict(1, rescueReadOutput(t, "systemctl-show-wazuh-agent-failed-start.timeout.ubuntu2404.txt")), ""},
 		{"the read printed nothing", verdict(0, nil), ""},
 		{"the read never ran", nil, ""},
 	}

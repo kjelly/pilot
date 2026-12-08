@@ -72,7 +72,8 @@ coordinator 的 `agent-start-budget-ensure`（在套用持有的 writer／compon
 
 - 路徑 `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`，內容只有 `[Service]` 與
   `TimeoutStartSec=300`。300 秒是 coordinator 裡的常數（`AGENT_START_BUDGET`），不是 inventory 變數；
-  `TimeoutStopSec` 不變（維持上游的 45 秒）。
+  drop-in 只設 `TimeoutStartSec`，所以 `TimeoutStopSec` 不變、維持上游的 45 秒（沒有 drop-in 時的原生擷取讀到
+  `TimeoutStopUSec=45s`；載入 drop-in 之後沒有重讀這個屬性）。
 - 檔名排在 `override.conf` 之前，所以 operator 在 `override.conf` 設的值勝出；此時 C12 回報有效值不是 5 分鐘而 FAIL，
   這是刻意的：C12 驗的是有效狀態，不是 pilot 寫了什麼檔案。
 - 寫入或更新後執行 `systemctl daemon-reload`；寫入成功但 reload 失敗時，下一次套用以 `NeedDaemonReload=yes` 重試，
@@ -83,11 +84,20 @@ coordinator 的 `agent-start-budget-ensure`（在套用持有的 writer／compon
   stop 45＋預算＋30＝375 秒、Step 11a 的 `SETTLE_WAIT`＝60＋預算＋45＋60＝465 秒。數字在 coordinator 只有一份，
   `audit-whodata.py` 的對應副本與 apply 的 task timeout 由 regression 鎖住一致。
 - 超過 300 秒才啟動完的 agent 仍然在預算到期時失敗並走 rollback；這是有上限的失敗，不是無限等待。
-- 已在 target 原生確認（2026-12-08，拋棄式 vm-target VM；擷取在 `internal/spec/testdata/native-captures/`）：Ubuntu 24.04
-  （systemd 255）與 AlmaLinux 9（systemd 252）載入 drop-in 後，`systemctl show wazuh-agent -p TimeoutStartUSec` 印
-  `TimeoutStartUSec=5min`（C12 比對的字串）；沒有 drop-in 時是 `45s`；operator 的 `override.conf`（`TimeoutStartSec=45`）
-  排在 pilot 的 drop-in 之後而勝出時也是 `45s`，C12 的指令印 1。啟動失敗的兩種形狀都在預算之下：`ExecStartPre=/bin/false`
-  約 1 秒內 `Result=exit-code`（不是等滿 300 秒）、`ExecStartPre=/bin/sleep 400` 在剛好 300 秒 `Result=timeout`。
+- 已在 target 原生確認（2026-12-08，拋棄式 vm-target VM；擷取在 `internal/spec/testdata/native-captures/`，每個檔案的標頭寫明
+  哪些行是讀到的、哪些沒有讀）：
+  - 沒有 drop-in：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）都是 `TimeoutStartUSec=45s`，另有 `Type=forking`、
+    `TimeoutStopUSec=45s`、`KillMode=process`（只在沒有 drop-in 的擷取讀過，載入 drop-in 之後沒有重讀）。
+  - 載入 drop-in、一個被拖慢到 150 秒的啟動成功之後：兩個 OS 的 `systemctl show wazuh-agent -p Result -p TimeoutStartUSec
+    -p ActiveState -p UnitFileState` 都是 `TimeoutStartUSec=5min`（C12 比對的字串）、`Result=success`、`ActiveState=active`、
+    `UnitFileState=enabled`。
+  - 啟動失敗的兩種形狀都在預算之下，兩個 OS 相同：`ExecStartPre=/bin/false` 約 1 秒內 `Result=exit-code`（不是等滿 300 秒；
+    rescue 的失敗訊息印 `TimeoutStartUSec=5min, Result=exit-code`）；`ExecStartPre=/bin/sleep 400` 在剛好 300 秒
+    `Result=timeout`（journal 的 `start-pre operation timed out` 距 `Starting` 剛好 300 秒）；兩者都是 `ActiveState=failed`、
+    `UnitFileState=disabled`。
+  - operator 的 `override.conf`（`[Service]` `TimeoutStartSec=45`，排在 pilot 的 drop-in 之後）：**只在 Ubuntu 24.04（systemd 255）**
+    做過，AlmaLinux 9 沒有做：寫入並 `daemon-reload` 前 C12 的指令印 0（`TimeoutStartUSec=5min`）、之後有效值是 `45s` 而 C12
+    的指令印 1、移除後又印 0。
 - reload 受 `TimeoutStartSec` 限制：在 AlmaLinux 9（systemd 252）原生確認（ExecReload 卡住時在剛好 `TimeoutStartSec` 逾時，
   測試設 `TimeoutStartSec` 20 秒、`TimeoutStopSec` 5 秒）；Ubuntu 24.04（systemd 255）的同一個探測被 `Connection reset by
   peer` 在 7 秒時中斷，**沒有結論**，所以 `SETTLE_WAIT` 的推導在 Ubuntu 上仍採較長的假設。
@@ -423,9 +433,10 @@ V ≤ M。
 > 沒被載入（檔案在但 `daemon-reload` 沒做）、被 operator 的 `override.conf`（例如 `TimeoutStartSec=45`）蓋掉、或
 > unit 不存在（systemd 顯示它自己的預設值）都會 FAIL，不會因為檔案存在就 PASS；`systemctl` 不存在時管線沒有輸出，
 > `grep` 回 1，也是 FAIL。這個 row 只讀 systemd 的有效狀態，不需要 root。
-> **原生確認**（2026-12-08，Ubuntu 24.04 systemd 255 與 AlmaLinux 9 systemd 252）：300 秒的有效值顯示為 `5min`，沒有 drop-in
-> 時是 `45s`；operator 的 `override.conf`（`TimeoutStartSec=45`）排在 pilot 的 drop-in 之後而勝出時，有效值是 `45s`，C12 的
-> 指令印 1（擷取：`internal/spec/testdata/native-captures/systemctl-show-wazuh-agent-timeouts.*`）。預算改成別的值時，
+> **原生確認**（2026-12-08）：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）上 300 秒的有效值顯示為 `5min`，沒有
+> drop-in 時是 `45s`；operator 的 `override.conf`（`TimeoutStartSec=45`）排在 pilot 的 drop-in 之後而勝出時，有效值是 `45s`、
+> C12 的指令印 1，這一項**只在 Ubuntu 24.04（systemd 255）**做過，AlmaLinux 9 沒有做（擷取：
+> `internal/spec/testdata/native-captures/systemctl-show-wazuh-agent-timeouts.*`）。預算改成別的值時，
 > 顯示文字要先原生擷取，並同步改這個 row 與 `TestRegression_WazuhAgentStartBudgetHasOneSource`，不要放寬 Expected。
 
 ## 3. 證據收集
@@ -552,4 +563,4 @@ go run ./cmd/pilot vm-target run --name wazuh-fim \
 | 2026-11-12 | Issue #324 | 文件修正（無 Expected 變更，不新增、不收緊、不放寬任何 row）：「已知限制（其他元件）」改記 2026-11-12 在拋棄式 Ubuntu 24.04.4 VM 以 BASE 量到的 Wazuh 自癒行為（前兩次清除自行補回、連續第三次起退回 real-time 且不再恢復），EL 9.8 上 Step 8b 的 SIGHUP 已量過不是擾動，並明記既有的 EL 順序缺口（audit-log-forwarding 的 SIGHUP 先於 Wazuh agent 套件安裝 `af_wazuh.conf`，同機全新鏈套用後 endpoint 尚未 live，之後需要 `pkill -HUP -x auditd`；這個缺口已由 Issue #323 修復，不屬於 #324，與 main 整合後的鏈實跑見 `docs/evidence/audit-log-forwarding/LATEST.md`）。 | pilot |
 | 2026-11-12 | Issue #323 | EL 的一般套用建立 who-data endpoint，否則套用失敗：RedHat family 的 Step 4 安裝 `audispd-plugins`（C2 的 EL 檢查收緊為 `rpm -q audit audispd-plugins`）；新增 Step 11a（tag C11，只在 RedHat family 的一般套用）以 coordinator `agent-whodata-ensure` 在 agent 最後一次服務變更之後確保 endpoint：已存在且 syscheckd 已連線則不變更；listener 在但未連線則重啟一次 agent；endpoint 不存在且 plugin 啟用則一次 SIGHUP、等待、一次 agent 重啟並證明連線與至少一條 watch；其餘情形 typed refusal。新增 C11（EL；endpoint 為 socket 且 `wazuh-syscheckd` 已連線；不看 listener 程序、不要求 watch，原因見 §2 與 #324；Debian family 不涵蓋）。row 數 10 → 11；C1–C10 的 ID 與 Expected 不變，C2 的 EL 檢查收緊，沒有放寬任何 Expected。受控升級的 admission gate 不變；舊的 EL 主機須先完成一次一般套用才能升級。原生驗收以各 candidate 的 target evidence 為準（`docs/evidence/wazuh-fim/`）。 | pilot |
 | 2026-11-16 | Issue #330 | 文件更新（無 Expected 變更，不新增、不收緊、不放寬任何 row；C11 的文字不變；版本不變）：§2 Step 11a 補記重啟 `wazuh-agent` 前後的條件。agent 自己的 `restart.sh agent reload` 與 pilot 的 `systemctl restart` 重疊時，重啟被併入進行中的 job，舊 syscheckd 倖存；coordinator 現在先記下 endpoint 第一次被觀察到有 listener 的開機時鐘時間點，有上限（`SETTLE_WAIT`＝120 秒，fail-closed）地等 `wazuh-agent.service` 沒有進行中的 reload/restart，再看一次 syscheckd：恰好一個且不早於該時間點（reload 在 endpoint 之後啟動的）就不重啟、不殺，給它 `READY_WAIT` 就緒；時限內沒就緒才再確認一次 settle（不 settle 就以同一個 typed refusal 拒絕、不重啟），再最多重啟一次；沒有、多於一個、或比時間點早的 syscheckd 則在第一次 settle 之後直接最多重啟一次。重啟後要求恰好一個起始時間不早於該時間點的 syscheckd，並把原本單一的「stream 或 watch 沒有出現」拒絕拆成各自固定訊息的 typed refusal。第一版（只等 reload 結束再重啟）在 vm-target 實跑中，重啟殺掉了 reload 啟動、已啟動 who-data engine 而未就緒的 syscheckd，下一個 syscheckd 的 audit health check 失敗而沒有 watch；這是相關性，機制未證明，本列只據此記載行為，不宣稱機制。`changed` 只在本次送出 SIGHUP 或重啟時為 true；no-op 路徑除了一次唯讀的 `/proc/uptime` 讀取（讀不到則 fail closed）外沒有新動作（不探測 agent 服務、不送訊號、不重啟、不讀 `auditctl`），Debian 不變。既有 rescue 未改：同一次套用若也改了 `ossec.conf` 或 `/etc/hosts`，它還原檔案後仍會重啟 agent。實跑的 sanitized record 見 `docs/evidence/wazuh-fim/LATEST.md` 列出此變更時所指的那份。 | pilot |
-| 2026-12-08 | Issue #475 | 新增 C12（row 數 11 → 12；C1–C11 的 ID 與 Expected 不變，沒有放寬任何 Expected）並新增 §2「agent 啟動預算」：上游 `wazuh-agent.service` 的 `TimeoutSec=45`（start 與 stop 共用）讓啟動較慢的 agent 以 `Result=timeout` 結束，套用失敗、rescue 又把服務停用。套用在任何可能啟動或重啟 agent 的步驟之前，由 coordinator 的 `agent-start-budget-ensure`（writer／component lock 之下）寫入一個固定 drop-in `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`（只有 `TimeoutStartSec=300`，常數不是 inventory 變數，`TimeoutStopSec` 不變，排在 `override.conf` 之前所以 operator 的 override 勝出）並 `daemon-reload`；寫入成功但 reload 失敗由 `NeedDaemonReload` 在下一次重試。drop-in 不隨 rollback、hotfix 或 decommission 移除。pilot 等待 agent 的時限同步：start 等待 90 → 330 秒、restart 等待 90／120 → 375 秒、Step 11a 的 `SETTLE_WAIT` 120 → 465 秒（皆由預算推導，常數只有 coordinator 一份）。C12 以 `systemctl show wazuh-agent -p TimeoutStartUSec` 整行比對 `TimeoutStartUSec=5min`，讀 systemd 的有效值，單一整數 rc；`5min` 的顯示文字、operator override 蓋掉它的行為與兩種啟動失敗形狀已在 Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）原生確認（2026-12-08）；reload 受 `TimeoutStartSec` 限制只在 AlmaLinux 9 確認，Ubuntu 的探測沒有結論。未涵蓋：超過 300 秒才啟動完的 agent 仍在預算到期時失敗並 rollback；hotfix 的 stop 逾時殘留與 manager 重新註冊；`--check` 的擬真度。 | pilot |
+| 2026-12-08 | Issue #475 | 新增 C12（row 數 11 → 12；C1–C11 的 ID 與 Expected 不變，沒有放寬任何 Expected）並新增 §2「agent 啟動預算」：上游 `wazuh-agent.service` 的 `TimeoutSec=45`（start 與 stop 共用）讓啟動較慢的 agent 以 `Result=timeout` 結束，套用失敗、rescue 又把服務停用。套用在任何可能啟動或重啟 agent 的步驟之前，由 coordinator 的 `agent-start-budget-ensure`（writer／component lock 之下）寫入一個固定 drop-in `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`（只有 `TimeoutStartSec=300`，常數不是 inventory 變數，drop-in 不設 `TimeoutStopSec` 所以它不變，排在 `override.conf` 之前所以 operator 的 override 勝出）並 `daemon-reload`；寫入成功但 reload 失敗由 `NeedDaemonReload` 在下一次重試。drop-in 不隨 rollback、hotfix 或 decommission 移除。pilot 等待 agent 的時限同步：start 等待 90 → 330 秒、restart 等待 90／120 → 375 秒、Step 11a 的 `SETTLE_WAIT` 120 → 465 秒（皆由預算推導，常數只有 coordinator 一份）。C12 以 `systemctl show wazuh-agent -p TimeoutStartUSec` 整行比對 `TimeoutStartUSec=5min`，讀 systemd 的有效值，單一整數 rc；`5min` 的顯示文字與兩種啟動失敗形狀已在 Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）原生確認（2026-12-08）；operator override 蓋掉它的行為只在 Ubuntu 24.04（systemd 255）確認；reload 受 `TimeoutStartSec` 限制只在 AlmaLinux 9 確認，Ubuntu 的探測沒有結論。未涵蓋：超過 300 秒才啟動完的 agent 仍在預算到期時失敗並 rollback；hotfix 的 stop 逾時殘留與 manager 重新註冊；`--check` 的擬真度。 | pilot |
