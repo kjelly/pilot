@@ -906,6 +906,37 @@ is a state the fixtures left, from before the hotfix ran; C6 is correct to refus
 topology was torn down and rebuilt, the fixtures rerun, all three agents were `Active` with a known version before the
 snapshot, and the record above is that second chain, run once.
 
+### Arm A7: recovery from "stopped and deregistered, client.keys kept" (candidate `cee73f36`, emulated state)
+
+Why: the "state changed" hint printed after a refusal in the play that changes hosts tells the operator that, when a rerun has
+nothing to do (the manager was upgraded and the agent is compatible now), `pilot deploy --component wazuh-fim --limit <host>`
+enrolls the host again. A reviewer read `wazuh-fim-apply.yml` and concluded that this would not work, because Step 9 runs
+`agent-auth` only when `client.keys` is missing or empty and the refusal comes before the helper deletes it. This arm checks
+what actually happens.
+
+Run on the topology of the main chain above, on `wsk-ok` (Ubuntu 24.04, agent 4.14.1, registered as 002 and `Active`), after
+the chain, outside it. The state was **emulated by hand, not produced by a race**: `systemctl disable --now wazuh-agent` on the
+host, `manage_agents -r 002` inside the manager container, `client.keys` left in place (80 bytes). Then
+`ansible-playbook playbooks/apply/wazuh-fim-apply.yml -l wsk-ok -e stage=sandbox` (the playbook `pilot deploy` runs, started
+directly, not through the `pilot deploy` wizard).
+
+| Observation | Result |
+|---|---|
+| The apply | rc 0, `failed=0`, `changed=1`; `Step 9: Register with the manager via agent-auth` skipped (as the reviewer predicted) |
+| The agent service afterwards | `active` and `enabled` |
+| What the agent did by itself | `wazuh-agentd` was refused by the manager about four times (one attempt every 10 seconds), then requested a key (`Requesting a key from server`, `Using agent name as: wsk-ok`, `Valid key received`), re-read `client.keys` (now `004 wsk-ok`) and went online about a minute after the start |
+| The manager afterwards | `manage_agents -l`: `ID: 004, Name: wsk-ok`; `agent_control -l`: `004 wsk-ok Active` |
+| Pilot's own enrollment configuration | `wazuh-fim-apply.yml` writes no `<enrollment>` block; the agent used the Wazuh default |
+
+So the host does not stay unregistered: the agent registers itself again, under a **new ID** (002 became 004), and
+`pilot deploy` alone cannot show that, because Step 9 is skipped and spec row C9 only tests `test -s client.keys`.
+
+What this does not show (see also the limits below): it was a single observation on one Ubuntu host whose hostname equals its
+inventory name (the agent's own enrollment names the agent by its hostname, while Step 9 pins `-A <inventory name>`, so with
+a different hostname the agent would be registered under another name); a manager that requires an enrollment password or an
+agent with enrollment disabled were not tried; AlmaLinux 9 was not tried; the one minute is the agent's retry rhythm, not a
+guarantee.
+
 ## Not covered / limits (fill in)
 
 > Carried over from the record for `317b4e888c22`; re-check against this candidate.
@@ -929,10 +960,12 @@ snapshot, and the record above is that second chain, run once.
 - **Failure paths of the earlier record that were not rerun on this candidate.** The other arms of `pr-331.md` (candidate `2db490d3`, before this change touched Play B and the helper) were not repeated here: a writer-active leftover, a failed purge or a failed audit-service restart followed by a rerun, direct `--tags` runs, the stage refusals and the `SIGKILL` of the controller. They run through the changed Play B and helper and are covered here only by the repository's harness tests (the `--tags` matrix, writer release and the second registry comparison).
 - **The new hint text was not exercised on a target.** After the automated merge review of `d1347743`, a refusal that comes after
   the agent was stopped and deregistered no longer says the host was untouched and says that `pilot deploy` re-enrolls a host a
-  rerun cannot continue. That text is covered only by the repository's harness tests, which use real `ansible-playbook`
+  rerun cannot continue. The wording is covered only by the repository's harness tests, which use real `ansible-playbook`
   renderings of a stand-in playbook (`internal/hotfix/testdata/README.md`), not by a VM run: no run on a target made the
-  manager change between the stop and the removal. The arms above were not rerun on `cee73f36` (see "Which candidate the arms
-  below ran against").
+  manager change between the stop and the removal. The recovery step it names was exercised once on an emulated state (arm A7
+  above), with the limits listed there; the hint does not say that the agent gets a new ID, that this takes a minute or two,
+  or that the operator should confirm `Active` on the manager. The arms above were not rerun on `cee73f36` (see "Which
+  candidate the arms below ran against").
 - The reinstall after the hotfix (`pilot deploy --component wazuh-fim`) was not rerun for this change.
 - Per-run raw output and the pseudo-terminal drive were kept only for the duration of the run and are not part of this record.
 - The only edit made to the machine-generated part of this file is the removal of the local directory from the `pilot`
