@@ -52,6 +52,27 @@ def rsyslog_started():
     return float(output('date', '-d', stamp, '+%s.%N'))
 
 
+def run_under_utc(function, *args):
+    """Call function(*args) with TZ=UTC in this process's environment, then restore the old TZ.
+
+    pilot-siem-relp-check is loaded in-process (runpy), and its check_config asks systemd when
+    rsyslog started (the ActiveEnterTimestamp of the unit) and hands the text to date(1) with
+    whatever TZ this process has. That helper's bytes are pinned (kjelly/pilot#502).
+    Without TZ=UTC the text ends in the local zone's abbreviation, which uutils date reads from its
+    own table (CST is US Central, 14 h off in Asia/Taipei): a config newer than rsyslog is judged
+    loaded. The children it starts inherit os.environ (kjelly/pilot#534).
+    """
+    old = os.environ.get('TZ')
+    os.environ['TZ'] = 'UTC'
+    try:
+        return function(*args)
+    finally:
+        if old is None:
+            os.environ.pop('TZ', None)
+        else:
+            os.environ['TZ'] = old
+
+
 def check(facilities):
     transport = runpy.run_path('/usr/local/libexec/pilot-siem-relp-check')
     profile = transport['read_profile']('sender')
@@ -93,7 +114,7 @@ def check(facilities):
 
     # Apply validates the full configuration with rsyslogd -N1 before loading it.
     # Do not repeat that potentially slow DNS-dependent check in each spec row.
-    transport['check_config'](profile)
+    run_under_utc(transport['check_config'], profile)
     pid = output('systemctl', 'show', '-p', 'MainPID', '--value', 'rsyslog')
     if int(pid) <= 0:
         raise ValueError('rsyslog is not running')

@@ -58,14 +58,14 @@ print(json.dumps({str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in pat
         apply('mismatched-key-' + host, bad, 'playbooks/apply/' + play + '-apply.yml',
               ['--limit', host, '--tags', tag], failure=True)
         assert snapshot(host, role) == before, 'rollback changed material/config: ' + host
-        remote(host, "import subprocess; subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','" + role + "'],check=True,timeout=35)")
+        remote(host, "import subprocess; subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','" + role + "'],check=True,timeout=35)")
         print(host + ' material_and_config_restored=PASS', flush=True)
 
     before = {host: snapshot(host, 'sender') for host in ['aq-log', 'aq-ubuntu', 'aq-el']}
     apply('rotate', rotated)
     for host in before:
         assert snapshot(host, 'sender') != before[host], 'rotation did not change material'
-        print(host, remote(host, "import subprocess; subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','sender'],check=True,timeout=35); print('rotated_peer_and_ACK=PASS')").strip(), flush=True)
+        print(host, remote(host, "import subprocess; subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','sender'],check=True,timeout=35); print('rotated_peer_and_ACK=PASS')").strip(), flush=True)
 
     # Removing only this peer must deny the actual daemon, then recover all
     # numbered IDs without restarting that sender when the name is restored.
@@ -76,7 +76,7 @@ print(json.dumps({str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in pat
         apply('deny-client', denied, 'playbooks/apply/log-server-apply.yml')
         print(remote('aq-ubuntu', """
 import subprocess
-r=subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','sender'],capture_output=True,timeout=35)
+r=subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','sender'],capture_output=True,timeout=35)
 assert r.returncode!=0
 print('removed_peer=REFUSED')
 """).strip(), flush=True)
@@ -103,7 +103,7 @@ import pathlib,subprocess
 for role in ['sender','receiver']:
  d=pathlib.Path('/etc/rsyslog.d/pilot-relp-'+role)
  assert not list(d.glob('*.pem')), 'retired private material remains'
-subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','sender'],check=True,timeout=35)
+subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','sender'],check=True,timeout=35)
 print('TCP_delivery_and_private_material_retirement=PASS')
 """).strip(), flush=True)
     finally:

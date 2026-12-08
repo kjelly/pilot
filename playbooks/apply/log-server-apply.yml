@@ -617,22 +617,29 @@
         # repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
         # only err towards restarting, never away from it).
         # A start time that does not end in UTC, or cannot be read at all, is `pending`, so the
-        # restart below loads the current config. The config's own mtime is read first: with no
-        # config (--check on a fresh host) there is nothing to load (kjelly/pilot#408).
+        # restart below loads the current config. Without an RELP profile the config's own mtime is
+        # read first: with no config (--check on a fresh host) there is nothing to load
+        # (kjelly/pilot#408). With one, the decision is the pinned `pilot-siem-relp-check pending`
+        # (its bytes are pinned, kjelly/pilot#502): that helper reads the same start time with the
+        # TZ it is given, so it runs under TZ=UTC, and an empty or unreadable start time never
+        # reaches it (`date -d ""` is midnight today, which it would take for a start time).
+        # kjelly/pilot#534.
         - name: "Step 6a: Check whether rsyslog started before the receiver config was last written"
           tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
-              if test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
-                /usr/local/libexec/pilot-siem-relp-check pending receiver
-                exit $?
+              if ! test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
+                written=$(date -r {{ siem_receiver_conf | quote }} +%s.%N) || exit 0
               fi
-              written=$(date -r {{ siem_receiver_conf | quote }} +%s.%N) || exit 0
               v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
                 v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
               case "$v" in *' UTC') started=$(date -d "$v" +%s.%N) || started= ;; *) started= ;; esac
               [ -n "$started" ] || { echo pending; exit 0; }
+              if test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
+                TZ=UTC /usr/local/libexec/pilot-siem-relp-check pending receiver
+                exit $?
+              fi
               awk -v s="$started" -v w="$written" 'BEGIN { exit !(s < w) }' && echo pending
               exit 0
           register: log_server_restart_pending
@@ -710,7 +717,9 @@
         # only err towards restarting, never away from it).
         # A start time that does not end in UTC, or cannot be read at all, is not compared with the
         # config, but the listener checks still run: `not-listening` when they fail, otherwise
-        # `unknown`, which keeps the AppArmor rules (kjelly/pilot#408).
+        # `unknown`, which keeps the AppArmor rules (kjelly/pilot#408). The pinned
+        # `pilot-siem-relp-check receiver` (its bytes are pinned, kjelly/pilot#502) reads the start
+        # time again with the TZ it is given, so it runs under TZ=UTC (kjelly/pilot#534).
         - name: "Step 7: Check that rsyslog runs the receiver config and listens on its port"
           tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
           ansible.builtin.shell:
@@ -726,7 +735,7 @@
               fi
               ss -Hlntp "( sport = :{{ siem_receiver_tcp_port | int }} )" | grep -qF '"rsyslogd"' || { echo not-listening; exit 0; }
               if test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
-                /usr/local/libexec/pilot-siem-relp-check receiver || { echo not-listening; exit 0; }
+                TZ=UTC /usr/local/libexec/pilot-siem-relp-check receiver || { echo not-listening; exit 0; }
               fi
               [ -n "$started" ] || { echo unknown; exit 0; }
               echo ok
