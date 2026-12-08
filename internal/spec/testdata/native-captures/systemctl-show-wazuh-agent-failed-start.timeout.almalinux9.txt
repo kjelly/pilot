@@ -1,0 +1,9 @@
+# AlmaLinux 9, systemd 252, disposable vm-target i475 VM, wazuh-agent with pilot's drop-in 10-pilot-start-timeout.conf (TimeoutStartSec=300), 2026-12-08
+# (Issue #475). The start was made to fail by a test drop-in: ExecStartPre=/bin/sleep 400, so the start ended with Result=timeout at exactly the 300 s budget. Read-only. The lines are the `systemctl show` output that the
+# rescue of wazuh-fim-apply.yml reads before it rolls back; Root's run printed them in the failure message ("TimeoutStartUSec=5min,
+# Result=timeout.") because that task joins the stdout lines with ", ", so they are transcribed from that message (the raw run log is not
+# committed). Nothing secret.
+# `systemctl show wazuh-agent -p Result -p TimeoutStartUSec`
+# The return code was not recorded. The lines are in systemd's own output order.
+TimeoutStartUSec=5min
+Result=timeout

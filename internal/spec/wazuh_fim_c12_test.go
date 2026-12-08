@@ -89,11 +89,13 @@ type c12Systemctl struct {
 }
 
 // TestRegression_WazuhFimC12EffectiveStartBudget runs C12's own shell against what systemd prints for
-// TimeoutStartUSec. Every state that is not an unedited capture is MODELED and says so. Only the 45 s texts of an
-// unmodified host are native; `5min` is the rendering of the budget and has NOT been captured natively (the row's own
-// §2 note and the evidence say so). The "fails" cases are the ones that matter: they are the shapes in which the
-// budget is NOT in effect (no drop-in, drop-in not yet loaded, an operator override back to 45 s, another value), and a
-// row that passed any of them would report a host that still times out at 45 s as fixed.
+// TimeoutStartUSec. The texts of the cases that name a capture are NATIVE, unedited `systemctl show` output from the
+// disposable i475 VMs of 2026-12-08 (Ubuntu 24.04 systemd 255 and AlmaLinux 9 systemd 252): upstream's `45s` without the
+// drop-in, `5min` with pilot's drop-in loaded, `5min` after a start that failed under that budget, and `45s` again when
+// an operator's override.conf sorts after the drop-in. The remaining fail cases are synthetic variations (labelled in
+// `synthetic`). The "fails" cases are the ones that matter: they are the shapes in which the budget is NOT in effect (no
+// drop-in, drop-in not yet loaded, an operator override back to 45 s, another value), and a row that passed any of them
+// would report a host that still times out at 45 s as fixed.
 func TestRegression_WazuhFimC12EffectiveStartBudget(t *testing.T) {
 	command := c12Row(t)
 
@@ -110,18 +112,28 @@ func TestRegression_WazuhFimC12EffectiveStartBudget(t *testing.T) {
 		}
 	}
 
+	native := func(capture string) *c12Systemctl {
+		return &c12Systemctl{stdout: nativeShowProperty(t, capture, "TimeoutStartUSec"), rc: "0"}
+	}
 	cases := []struct {
-		name    string
-		systemd *c12Systemctl // nil: no systemctl on PATH
-		want    string
-		modeled string // empty: an unedited native capture; otherwise how the text was MODELED
+		name      string
+		systemd   *c12Systemctl // nil: no systemctl on PATH
+		want      string
+		synthetic string // empty: an unedited native capture; otherwise why this synthetic text is a state that must FAIL
 	}{
-		{"the pilot drop-in is loaded", &c12Systemctl{stdout: "TimeoutStartUSec=5min\n", rc: "0"}, "0",
-			"NOT captured natively: the rendering of 300 s that the spec expects (only `45s` has been captured)"},
+		{"Ubuntu 24.04, pilot drop-in loaded (native)", native("systemctl-show-wazuh-agent-timeouts.dropin.ubuntu2404.txt"), "0", ""},
+		{"AlmaLinux 9, pilot drop-in loaded (native)", native("systemctl-show-wazuh-agent-timeouts.dropin.almalinux9.txt"), "0", ""},
+		// C12 judges the budget systemd holds, not whether a start finished inside it: a start that failed under the
+		// 300 s budget (exit-code after about 1 s, timeout at exactly 300 s) still has the budget in effect.
+		{"Ubuntu 24.04, a start that failed with exit-code under the budget (native)", native("systemctl-show-wazuh-agent-failed-start.exit-code.ubuntu2404.txt"), "0", ""},
+		{"AlmaLinux 9, a start that failed with exit-code under the budget (native)", native("systemctl-show-wazuh-agent-failed-start.exit-code.almalinux9.txt"), "0", ""},
+		{"Ubuntu 24.04, a start that ended with timeout at the budget (native)", native("systemctl-show-wazuh-agent-failed-start.timeout.ubuntu2404.txt"), "0", ""},
+		{"AlmaLinux 9, a start that ended with timeout at the budget (native)", native("systemctl-show-wazuh-agent-failed-start.timeout.almalinux9.txt"), "0", ""},
 
-		{"Ubuntu 24.04, no drop-in (native)", &c12Systemctl{stdout: nativeShowProperty(t, "systemctl-show-wazuh-agent-timeouts.ubuntu2404.txt", "TimeoutStartUSec"), rc: "0"}, "1", ""},
-		{"AlmaLinux 9, no drop-in (native)", &c12Systemctl{stdout: nativeShowProperty(t, "systemctl-show-wazuh-agent-timeouts.almalinux9.txt", "TimeoutStartUSec"), rc: "0"}, "1", ""},
-		{"drop-in written but not loaded, or an operator override back to 45 s", &c12Systemctl{stdout: "TimeoutStartUSec=45s\n", rc: "0"}, "1",
+		{"Ubuntu 24.04, no drop-in (native)", native("systemctl-show-wazuh-agent-timeouts.ubuntu2404.txt"), "1", ""},
+		{"AlmaLinux 9, no drop-in (native)", native("systemctl-show-wazuh-agent-timeouts.almalinux9.txt"), "1", ""},
+		{"an operator's override.conf TimeoutStartSec=45 sorts after the pilot drop-in (native)", native("systemctl-show-wazuh-agent-timeouts.operator-override.txt"), "1", ""},
+		{"drop-in written but not loaded", &c12Systemctl{stdout: "TimeoutStartUSec=45s\n", rc: "0"}, "1",
 			"the same text systemd prints for the native default: what systemd has loaded is what it prints, however the 45 s got there"},
 
 		{"another budget is not the budget", &c12Systemctl{stdout: "TimeoutStartUSec=15min\n", rc: "0"}, "1", "a different value that merely resembles the expected text"},
@@ -136,7 +148,7 @@ func TestRegression_WazuhFimC12EffectiveStartBudget(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			got := c12Verdict(t, command, c.systemd)
 			if got != c.want+"\n" {
-				t.Fatalf("C12 printed %q, want %q (%s)", got, c.want+"\n", c.modeled)
+				t.Fatalf("C12 printed %q, want %q (%s)", got, c.want+"\n", c.synthetic)
 			}
 		})
 	}

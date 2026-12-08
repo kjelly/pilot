@@ -640,7 +640,7 @@ func agentStartBudgetProblems(playbook string, plays [][]budgetEntry, allow map[
 // agentStartBudgetAllowlist lists, with a reason each, the plays that can restart the agent without installing the
 // budget themselves. A ratchet: an entry that no longer matches a site fails the test.
 var agentStartBudgetAllowlist = map[string]string{
-	"playbooks/apply/audit-log-forwarding-apply.yml::Restart wazuh-agent once the audit endpoint is back and wait for the watches (bounded)": "the who-data re-arm restarts an agent that wazuh-fim installed (and gave the budget); it waits AGENT_RESTART_WAIT for it but does not install the drop-in (a host where wazuh-fim never ran keeps upstream's 45 s, as before this change)",
+	"playbooks/apply/audit-log-forwarding-apply.yml::Restart wazuh-agent once the audit endpoint is back and wait for the watches (bounded)": "kjelly/pilot#552: the who-data re-arm restarts the agent and waits AGENT_RESTART_WAIT for it, but it does not install the drop-in; the unit's start budget holds there only once wazuh-fim of this version has run on the host. In playbooks/site.yml audit-log-forwarding runs BEFORE wazuh-fim, so the first full-site deploy of a host that already has an agent still restarts it under upstream's 45 s at that step",
 }
 
 func readFileForBudget(path string) ([]byte, bool) {
@@ -687,9 +687,12 @@ func TestRegression_WazuhAgentStartBudgetPrecedesEveryStartSite(t *testing.T) {
 	for _, p := range problems {
 		t.Error(p)
 	}
-	for key := range agentStartBudgetAllowlist {
+	for key, reason := range agentStartBudgetAllowlist {
 		if !hit[key] {
 			t.Errorf("allowlist entry %q matches no site any more; remove it", key)
+		}
+		if !regexp.MustCompile(`^kjelly/pilot#\d+: `).MatchString(reason) {
+			t.Errorf("allowlist entry %q needs the follow-up Issue it waits for (\"kjelly/pilot#NNN: ...\"), got %q", key, reason)
 		}
 	}
 	// The detection is not vacuous: wazuh-fim-apply.yml has these, and every one was seen.
@@ -808,9 +811,11 @@ func TestAgentStartBudgetGuardFires(t *testing.T) {
 // C. one number, every copy and quotation of it equal
 // ---------------------------------------------------------------------------------------------------------------
 
-// systemdTimespan renders whole seconds the way `systemctl show` prints a TimeoutStartUSec of that length. Only the
-// `45s` form has been captured natively (testdata/native-captures/systemctl-show-wazuh-agent-timeouts.*); the minute
-// form is systemd's documented formatting and is the assumption spec row C12 carries (spec section 2, runbook A3).
+// systemdTimespan renders whole seconds the way `systemctl show` prints a TimeoutStartUSec of that length. Both forms
+// have been captured natively (2026-12-08, Ubuntu 24.04 systemd 255 and AlmaLinux 9 systemd 252; testdata/native-captures/
+// systemctl-show-wazuh-agent-timeouts.* and systemctl-show-wazuh-agent-failed-start.*): `45s` for upstream's default and
+// `5min` for pilot's 300 s. startBudgetProblems compares this rendering with those captures, so a new budget has to be
+// captured natively before it can be committed.
 func systemdTimespan(seconds int) (string, bool) {
 	switch {
 	case seconds < 60:
@@ -824,6 +829,13 @@ func systemdTimespan(seconds int) (string, bool) {
 // startBudgetSources are the texts whose agreement is checked; the self-test edits copies of them.
 type startBudgetSources struct {
 	coordinator, whodata, rearm, spec, runbook, fixture, selection string
+	captures                                                       []budgetCapture
+}
+
+// budgetCapture is a native `systemctl show wazuh-agent` capture and whether the pilot budget was in effect when it was taken.
+type budgetCapture struct {
+	name, text string
+	budget     bool
 }
 
 func pyConstText(src, name string) (string, bool) {
@@ -977,6 +989,21 @@ func startBudgetProblems(s startBudgetSources) []string {
 	if !strings.Contains(s.spec, "grep -qx 'TimeoutStartUSec="+rendered+"'") {
 		add("spec row C12 must compare the effective value with TimeoutStartUSec=%s (the rendering of %d s)", rendered, budget)
 	}
+	for _, c := range s.captures {
+		want := "45s"
+		if c.budget {
+			want = rendered
+		}
+		var got []string
+		for _, line := range strings.Split(c.text, "\n") {
+			if v, ok := strings.CutPrefix(line, "TimeoutStartUSec="); ok {
+				got = append(got, v)
+			}
+		}
+		if len(got) != 1 || got[0] != want {
+			add("native capture %s must print exactly one TimeoutStartUSec=%s (budget in effect: %v), got %v; capture the new rendering natively before changing the budget", c.name, want, c.budget, got)
+		}
+	}
 	section := sectionBetween(s.spec, "## 2. Checklist", "## 3. ")
 	for label, doc := range map[string]string{"spec section 2": section, "runbook": s.runbook} {
 		for _, want := range []string{fmt.Sprintf("TimeoutStartSec=%d", budget), dropin[strings.LastIndex(dropin, "/")+1:],
@@ -1002,6 +1029,11 @@ func startBudgetProblems(s startBudgetSources) []string {
 	} else if !(m[1] > "override.conf" && "override.conf" > dropin[strings.LastIndex(dropin, "/")+1:]) {
 		add("fixture: %s must sort after override.conf, which sorts after pilot's drop-in, so it only adds delay and never decides the timeout", m[1])
 	}
+	if m := regexp.MustCompile(`slow_start_fail_dropin: \S+/(\S+)\n`).FindStringSubmatch(s.fixture); m == nil {
+		add("fixture: no slow_start_fail_dropin")
+	} else if !(m[1] > "override.conf" && "override.conf" > dropin[strings.LastIndex(dropin, "/")+1:]) {
+		add("fixture: %s must sort after override.conf, which sorts after pilot's drop-in, so it only fails the start and never decides the timeout", m[1])
+	}
 	if m := regexp.MustCompile(`(?m)^    slow_start_seconds: (\d+)$`).FindStringSubmatch(s.fixture); m == nil {
 		add("fixture: no default slow_start_seconds")
 	} else if n, _ := strconv.Atoi(m[1]); n <= co["AGENT_STOP_TIMEOUT"] || n >= budget {
@@ -1019,10 +1051,27 @@ func readBudgetSources(t *testing.T) startBudgetSources {
 		}
 		return string(raw)
 	}
+	var captures []budgetCapture
+	for _, c := range []struct {
+		name   string
+		budget bool
+	}{
+		{"systemctl-show-wazuh-agent-timeouts.ubuntu2404.txt", false},
+		{"systemctl-show-wazuh-agent-timeouts.almalinux9.txt", false},
+		{"systemctl-show-wazuh-agent-timeouts.operator-override.txt", false},
+		{"systemctl-show-wazuh-agent-timeouts.dropin.ubuntu2404.txt", true},
+		{"systemctl-show-wazuh-agent-timeouts.dropin.almalinux9.txt", true},
+		{"systemctl-show-wazuh-agent-failed-start.exit-code.ubuntu2404.txt", true},
+		{"systemctl-show-wazuh-agent-failed-start.exit-code.almalinux9.txt", true},
+		{"systemctl-show-wazuh-agent-failed-start.timeout.ubuntu2404.txt", true},
+		{"systemctl-show-wazuh-agent-failed-start.timeout.almalinux9.txt", true},
+	} {
+		captures = append(captures, budgetCapture{c.name, read(filepath.Join("testdata", "native-captures", c.name)), c.budget})
+	}
 	return startBudgetSources{
 		coordinator: read(startBudgetCoordinatorPath), whodata: read(startBudgetWhodataPath), rearm: read(startBudgetRearmPath),
 		spec: read(startBudgetSpecPath), runbook: read(startBudgetRunbookPath), fixture: read(startBudgetFixturePath),
-		selection: read(startBudgetSelectionPath),
+		selection: read(startBudgetSelectionPath), captures: captures,
 	}
 }
 
@@ -1097,6 +1146,23 @@ func TestAgentStartBudgetConsistencyFires(t *testing.T) {
 		{"the fixture drop-in sorts before the override", func(s *startBudgetSources) {
 			s.fixture = replace(s.fixture, "zz-pilot-test-slow-start.conf\n", "20-pilot-test-slow-start.conf\n")
 		}, "must sort after override.conf"},
+		{"the fail drop-in sorts before the override", func(s *startBudgetSources) {
+			s.fixture = replace(s.fixture, "zz-pilot-test-fail-start.conf\n", "20-pilot-test-fail-start.conf\n")
+		}, "must sort after override.conf"},
+		{"a native capture of the budget prints another rendering", func(s *startBudgetSources) {
+			c := s.captures[3]
+			c.text = replace(c.text, "TimeoutStartUSec=5min", "TimeoutStartUSec=10min")
+			s.captures = append(append([]budgetCapture{}, s.captures[:3]...), append([]budgetCapture{c}, s.captures[4:]...)...)
+		}, "native capture systemctl-show-wazuh-agent-timeouts.dropin.ubuntu2404.txt must print exactly one TimeoutStartUSec=5min"},
+		{"a native capture of upstream's default prints the budget", func(s *startBudgetSources) {
+			c := s.captures[0]
+			c.text = replace(c.text, "TimeoutStartUSec=45s", "TimeoutStartUSec=5min")
+			s.captures = append([]budgetCapture{c}, s.captures[1:]...)
+		}, "native capture systemctl-show-wazuh-agent-timeouts.ubuntu2404.txt must print exactly one TimeoutStartUSec=45s"},
+		{"the budget changes without a new native capture", func(s *startBudgetSources) {
+			s.coordinator = replace(s.coordinator, "AGENT_START_BUDGET = 300", "AGENT_START_BUDGET = 600")
+			s.whodata = replace(s.whodata, "AGENT_START_BUDGET = 300", "AGENT_START_BUDGET = 600")
+		}, "capture the new rendering natively"},
 		{"the selection backend forgets the action", func(s *startBudgetSources) {
 			s.selection = strings.ReplaceAll(s.selection, "agent-start-budget-ensure", "agent-something-else")
 		}, "does not implement agent-start-budget-ensure"},

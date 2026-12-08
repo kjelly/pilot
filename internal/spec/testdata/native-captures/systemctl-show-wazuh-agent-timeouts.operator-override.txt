@@ -1,0 +1,8 @@
+# Disposable vm-target i475 VMs of Root's target arm (two Ubuntu 24.04 and one AlmaLinux 9; the report does not say which host printed
+# this), 2026-12-08 (Issue #475). Both pilot's drop-in 10-pilot-start-timeout.conf (TimeoutStartSec=300) and an operator's
+# /etc/systemd/system/wazuh-agent.service.d/override.conf with `[Service]` `TimeoutStartSec=45` were loaded (`daemon-reload` done):
+# override.conf sorts after the pilot drop-in, so it wins and systemd prints its value, not the budget. Read-only. Transcribed from the
+# target-arm report (the raw run log is not committed). Nothing secret.
+# `systemctl show wazuh-agent -p TimeoutStartUSec`
+# The return code was not recorded.
+TimeoutStartUSec=45s
