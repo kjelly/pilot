@@ -436,10 +436,13 @@ func TestWazuhAgentHotfixBlockReleasesTheWriterAndKeepsFailures(t *testing.T) {
 func TestWazuhAgentHotfixDeregisterIsExactAndIdempotent(t *testing.T) {
 	check := readHotfixFile(t, "../../playbooks/apply/tasks/wazuh-agent-hotfix-registry-check.yml")
 	for _, want := range []string{
-		"selectattr('0', 'equalto', hotfix_state.registration.id)",
-		"selectattr('1', 'equalto', hotfix_state.registration.name | lower)",
-		"rejectattr('0', 'equalto', hotfix_state.registration.id)",
-		"hotfix_registry_by_id[0][1] == (hotfix_state.registration.name | lower)",
+		// the check reads the CONFIRMED enrollment (hotfix_registry_subject), split once, never Play A's snapshot
+		"hotfix_registry_subject.split(':', 1)[0]",
+		"hotfix_registry_subject.split(':', 1)[1] | lower",
+		"selectattr('0', 'equalto', hotfix_registry_id)",
+		"selectattr('1', 'equalto', hotfix_registry_name)",
+		"rejectattr('0', 'equalto', hotfix_registry_id)",
+		"hotfix_registry_by_id[0][1] == hotfix_registry_name",
 		"hotfix_registry_elsewhere | length == 0",
 		"hotfix_registry_listing.stdout | lower",
 		"check_mode: false",

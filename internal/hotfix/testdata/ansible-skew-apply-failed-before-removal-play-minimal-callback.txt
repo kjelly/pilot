@@ -1,0 +1,14 @@
+[ERROR]: Task failed: Action failed: agent state changed since it was confirmed: agent-new needs the hotfix now but the confirmed plan does not list it. Nothing was changed.
+Origin: /srv/pilot/wazuh-fim-agent-skew-hotfix.yml:5:7
+
+3   gather_facts: false
+4   tasks:
+5     - name: "Gate: this host is one the operator confirmed"
+        ^ column 7
+
+agent-new | FAILED! => {
+    "assertion": false,
+    "changed": false,
+    "evaluated_to": false,
+    "msg": "agent state changed since it was confirmed: agent-new needs the hotfix now but the confirmed plan does not list it. Nothing was changed."
+}

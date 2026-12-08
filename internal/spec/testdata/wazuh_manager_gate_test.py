@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -406,6 +407,142 @@ class ManagerGateTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertEqual(ordinary, not ends)
                 self.assertEqual(markers, [], 'no marker without the version-only source')
+
+
+class ForwardingScopeTests(unittest.TestCase):
+    """Issue #529: real Ansible selection/request tasks over one legacy-only baseline.
+
+    The request enters the real Central.execute/Reader.admit through the existing
+    semantic transaction fixture. Docker, native reader observations and health
+    are modeled; admission, transaction policy, backups and file data are real.
+    """
+    TASKS = (UPGRADE_ONLY_GATE,
+             'Resolve inventory-overridable defaults without shadowing group_vars/host_vars',
+             'Resolve forwarding transport defaults under the Wazuh writer',
+             "Auto-detect SIEM forward host from this inventory's log-server group",
+             "Reset this play's actual forwarding selection",
+             'Mark selected forwarding intent without granting container authority',
+             'Settle the selected-forwarding fact for always-tagged consumers',
+             "Reset this invocation's bound receiver transport",
+             'Bind selected forwarding transport independently from TLS identity',
+             'Retain the receiver address before version and receipt admission',
+             'Build the secret-free selected reader request')
+
+    def request(self, only_from='4.14.1', check=False, auto_detect=False, flags=()):
+        play = yaml.safe_load((SOURCE / 'wazuh-manager-apply.yml').read_text())[0]
+        with tempfile.TemporaryDirectory(prefix='wazuh-forwarding-scope-') as temporary:
+            root = Path(temporary)
+            # Includes and scripts remain the production sources, including both endpoint tasks.
+            shutil.copytree(SOURCE / 'tasks', root / 'tasks')
+            shutil.copytree(SOURCE / 'files', root / 'files')
+            facts = root / 'request.json'
+            tasks = [picked(play, name) for name in self.TASKS]
+            tasks.append({'name': 'record request and endpoint execution', 'tags': ['always'], 'check_mode': False,
+                          'ansible.builtin.copy': {'dest': str(facts), 'mode': '0600', 'content':
+                              "{{ {'request': wazuh_reader_request, 'resolved': wazuh_endpoint_address is defined} | to_json }}"}})
+            values = dict(play['vars'], wazuh_upgrade=True, wazuh_docker_version='4.14.11',
+                          wazuh_reader_tools={})
+            if only_from is not None:
+                values['wazuh_upgrade_only_from'] = only_from
+            if not auto_detect:
+                values['siem_forward_host'] = '192.0.2.20'
+            inventory = root / 'inventory.yml'
+            inventory.write_text(yaml.safe_dump({'all': {'hosts': {'manager': {'ansible_connection': 'local'}},
+                'children': {'log-server': {'hosts': {'receiver': {'ansible_host': '192.0.2.20'}}}}}}))
+            playbook = root / 'play.yml'
+            playbook.write_text(yaml.safe_dump([{'hosts': 'manager', 'gather_facts': False,
+                                                 'vars': values, 'tasks': tasks}], sort_keys=False))
+            env = dict(os.environ, ANSIBLE_LOCAL_TEMP=str(root / 'local'), ANSIBLE_REMOTE_TEMP=str(root / 'remote'),
+                       ANSIBLE_NOCOLOR='1', PYTHONDONTWRITEBYTECODE='1')
+            run = subprocess.run(['ansible-playbook', '-i', str(inventory), str(playbook),
+                                  *(['--check'] if check else []), *flags], cwd=root, env=env,
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return json.loads(facts.read_text()), run.stdout
+
+    def central(self, request, check=False, only_from='4.14.1', source='4.14.1'):
+        # Reuse the hermetic transaction model, whose reader uses the real inspect/admit.
+        import wazuh_transaction_test as existing
+        w = existing.w
+        with tempfile.TemporaryDirectory(prefix='wazuh-forwarding-central-') as temporary:
+            root = Path(temporary)
+            central = existing.FakeCentral(root, source=source, migrate=False)
+            # Keep same-version directory admission real as well.
+            central.managed_root = root
+            project = root / ('wazuh-docker-' + source) / 'single-node'
+            project.parent.mkdir()
+            central.project.rename(project)
+            central.project, central.compose = project, project / 'docker-compose.yml'
+            before = central.compose.read_bytes()
+            owner = '5' * 32
+            writer = w.HostWriter(central.root)
+            writer.claim(owner, 'central')
+            try:
+                result = w.Central.execute(central, '4.14.11', upgrade=True, preview=check, owner=owner,
+                                           reader_request=request, reader_ack=True,
+                                           upgrade_only_from=only_from or '')
+            except w.Refused:
+                self.assertEqual(central.compose.read_bytes(), before)
+                self.assertEqual((central.volume / 'document').read_text(), 'original indexed data')
+                self.assertEqual(central.calls, [], 'mixed-change admission must refuse before touching the stack')
+                self.assertFalse(central.active())
+                raise
+            finally:
+                if not central.active():
+                    writer.release(owner)
+            self.assertFalse(central.active(), 'successful execution must settle its transaction')
+            self.assertEqual((central.volume / 'document').read_text(), 'original indexed data')
+            if check or source == '4.14.11':
+                self.assertEqual(central.compose.read_bytes(), before)
+                self.assertEqual(central.calls, [], 'preview/same-version must not touch the stack')
+            else:
+                self.assertNotEqual(central.compose.read_bytes(), before)
+                self.assertIn('wazuh/wazuh-manager:4.14.11', central.compose.read_text())
+                self.assertTrue(central.calls, 'apply must execute the transaction')
+            return result
+
+    def test_version_only_preview_and_apply_preserve_the_legacy_reader_with_inventory_forwarding(self):
+        for check in (False, True):
+            for auto_detect in (False, True):
+                with self.subTest(check=check, auto_detect=auto_detect):
+                    facts, output = self.request(check=check, auto_detect=auto_detect)
+                    request = facts['request']
+                    self.assertTrue(request['enabled'], 'the same inventory still desires forwarding')
+                    # Run admission before inspecting selection, so BASE reproduces the actual
+                    # mixed-change refusal rather than failing only an internal-fact assertion.
+                    result = self.central(request, check=check)
+                    self.assertEqual(result['outcome'], 'planned-upgrade' if check else 'upgraded')
+                    self.assertFalse(request['selected'], 'a version-only operation must not select forwarding')
+                    self.assertEqual(request['host'], '192.0.2.20')
+                    self.assertEqual(request['address'], '')
+                    self.assertFalse(facts['resolved'])
+                    self.assertNotIn('TASK [Associate the raw Wazuh endpoint', output)
+
+    def test_ordinary_upgrade_with_identical_forwarding_inputs_keeps_the_mixed_change_refusal(self):
+        import wazuh_transaction_test as existing
+        for check in (False, True):
+            for auto_detect in (False, True):
+                with self.subTest(check=check, auto_detect=auto_detect):
+                    facts, _ = self.request(only_from=None, check=check, auto_detect=auto_detect)
+                    self.assertTrue(facts['request']['selected'])
+                    self.assertTrue(facts['resolved'])
+                    self.assertEqual(facts['request']['address'], '192.0.2.20')
+                    with self.assertRaisesRegex(existing.w.Refused, 'mixed forwarding/profile and version transition refused'):
+                        self.central(facts['request'], check=check, only_from=None)
+
+    def test_ordinary_same_version_keeps_forwarding_selected_for_reconciliation(self):
+        for check in (False, True):
+            with self.subTest(check=check):
+                facts, _ = self.request(only_from=None, check=check)
+                self.assertTrue(facts['request']['selected'])
+                result = self.central(facts['request'], check=check, only_from=None, source='4.14.11')
+                self.assertFalse(result['changed'])
+                self.assertNotIn('version_only', result, 'ordinary apply must continue into reconciliation')
+
+    def test_ordinary_container_only_tags_do_not_select_forwarding(self):
+        facts, _ = self.request(only_from=None, flags=('--tags', 'C1'))
+        self.assertFalse(facts['request']['selected'])
+        self.assertFalse(facts['resolved'])
 
 
 class TopologyReceiverTests(unittest.TestCase):
