@@ -36,8 +36,8 @@
         - name: Install the exact Ubuntu runtime
           ansible.builtin.apt:
             name:
-              - rsyslog=8.2610.0-0adiscon1noble1
-              - rsyslog-relp=8.2610.0-0adiscon1noble1
+              - rsyslog=8.2612.0-0adiscon1noble1
+              - rsyslog-relp=8.2612.0-0adiscon1noble1
             update_cache: "{{ relp_test_apt_source is changed }}"
             state: present
     - name: Prepare EL9's signed upstream test packages
