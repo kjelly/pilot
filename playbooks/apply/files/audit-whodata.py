@@ -34,6 +34,17 @@ WAZUH_FIM_WATCH = r'(?:key=|\-k\s+)wazuh_fim(?:\s|$)'
 ENDPOINT = '/var/ossec/queue/sockets/audit'
 LISTENER = 'audisp-af_unix'
 
+# The wait on `systemctl restart wazuh-agent` has to outlast the unit's own stop and start budgets, or the re-arm
+# would report agent_restart_failed while systemd is still (successfully) starting the agent (Issue #475). The two
+# numbers are the coordinator's AGENT_START_BUDGET (the TimeoutStartSec of the one drop-in wazuh-fim-apply.yml
+# installs) and AGENT_STOP_TIMEOUT (upstream's TimeoutStopSec); this helper is copied on its own, so it carries its
+# own copy and TestRegression_WazuhAgentStartBudgetHasOneSource keeps all three places equal. systemctl blocks until
+# the job ends, so a restart that fails at once still returns at once.
+AGENT_START_BUDGET = 300
+AGENT_STOP_TIMEOUT = 45
+AGENT_WAIT_MARGIN = 30
+AGENT_RESTART_WAIT = AGENT_STOP_TIMEOUT + AGENT_START_BUDGET + AGENT_WAIT_MARGIN
+
 # `auditctl -l` prints a watch rule's key as `-k <key>` and a syscall rule's as
 # `-F key=<key>`; the rules files this role renders use `-k <key>` for both.
 KEY_FLAG = re.compile(r'(?:^|\s)-k\s+(\S+)')
@@ -220,7 +231,7 @@ def rearm(args):
                            wait_seconds=args.endpoint_timeout)
         time.sleep(interval)
 
-    restarted = run(['systemctl', 'restart', 'wazuh-agent'], 120)
+    restarted = run(['systemctl', 'restart', 'wazuh-agent'], AGENT_RESTART_WAIT)
     if restarted is None or restarted[0] != 0:
         return failure('agent_restart_failed', True)
 

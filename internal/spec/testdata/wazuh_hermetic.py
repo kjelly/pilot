@@ -32,7 +32,7 @@ HOST_STATE = (
     '/etc/rsyslog.d', '/etc/rsyslog.conf', '/etc/audit', '/etc/hosts',
     '/etc/dnf', '/etc/apparmor', '/etc/apparmor.d', '/etc/apt', '/etc/yum.repos.d',
     '/usr/local/libexec', '/usr/local/sbin/pilot-wazuh-transaction', '/opt/pilot', '/run/pilot',
-    '/usr/share/wazuh-indexer', '/usr/share/wazuh-dashboard',
+    '/usr/share/wazuh-indexer', '/usr/share/wazuh-dashboard', '/etc/systemd/system/wazuh-agent.service.d',
     '/sys/kernel/security',
 )
 MODE = os.environ.get('PILOT_WAZUH_HERMETIC', 'enforce')
@@ -208,6 +208,11 @@ def sandbox(module):
     if probe is not None and hasattr(probe, 'CONFIG_ROOT'):
         probe.CONFIG_ROOT = root / 'etc-rsyslog.d'
         probe.CONFIG_ANCHOR = root
+    # The agent's start-budget drop-in (Issue #475) lives in systemd's real unit tree: redirected, and starting
+    # absent, an action that reaches it without a patch of its own writes into this private tree, never into /etc.
+    budget = getattr(module, 'AgentStartBudget', None)
+    if budget is not None:
+        budget.DROPIN = str(root / 'etc-systemd-system-wazuh-agent.service.d' / '10-pilot-start-timeout.conf')
     return root
 
 

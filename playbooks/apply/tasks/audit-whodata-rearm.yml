@@ -57,7 +57,9 @@
       changed_when: >-
         audit_whodata_rearm_run.stdout | default('') is search('"restarted": true')
       failed_when: false
-      timeout: "{{ (audit_whodata_endpoint_timeout | default(30) | int) + (audit_whodata_watch_timeout | default(60) | int) + 180 }}"
+      # The helper's restart wait is AGENT_RESTART_WAIT = 375 s (stop 45 + start budget 300 + margin 30, Issue #475);
+      # the 60 s on top of it is the old restart-to-task margin. TestRegression_WazuhAgentStartBudgetHasOneSource ties it.
+      timeout: "{{ (audit_whodata_endpoint_timeout | default(30) | int) + (audit_whodata_watch_timeout | default(60) | int) + 435 }}"
       when: audit_whodata_writer.state in ['not_applicable', 'idle']
 
     - name: Record the who-data re-arm result
