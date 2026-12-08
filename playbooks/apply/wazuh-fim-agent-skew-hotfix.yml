@@ -24,17 +24,33 @@
 #           still running). In apply mode it also makes EVERY refusal that does not
 #           need a change first: the stage gates (confirm, environment-group
 #           cross-checks for the host and for the manager, prod attestation), the
-#           confirmed-host list, and the manager-registry check. Any host that
-#           cannot be judged, or any refusal, fails the WHOLE run here, before
-#           anything is changed ("fail closed for the whole run"). Play B's
-#           pre_tasks gates repeat the stage gates as defence in depth; Play B is
+#           confirmed-host list, the confirmed plan (below) and the manager-registry
+#           check. Any host that cannot be judged, or any refusal, fails the WHOLE run
+#           here, before anything is changed ("fail closed for the whole run"). Play
+#           B's pre_tasks gates repeat the stage gates as defence in depth; Play B is
 #           serial, so a gate there would already be running after the first host
 #           was changed and must never be the first to fail.
 #   Play B  (only the hosts Play A found actionable, serial 1, stops at the first
-#           failure) per host: claim the Wazuh writer -> stop the agent ->
-#           deregister it on the manager by recorded ID + name -> release pilot's
-#           hold -> drop client.keys -> purge the package -> retire the audit
-#           plugin -> verify -> release.
+#           failure) per host: claim the Wazuh writer -> re-read M and the manager's
+#           registry -> stop the agent -> deregister it on the manager by the
+#           CONFIRMED ID + name -> re-read M -> release pilot's hold -> drop
+#           client.keys -> purge the package -> retire the audit plugin -> verify ->
+#           release.
+#
+# The confirmed state. Play A's observation, and `pilot hotfix`'s plan built from it, are a snapshot;
+# the hosts and the manager change independently of it. So Play B never acts on that snapshot: it
+# hands the CONFIRMED state (hotfix_confirmed: the manager's release, the host's kind, the installed
+# version and the enrollment) to the helper, which re-reads all of it under this host's writer claim
+# and refuses, before its first effect, when anything differs (agent state changed since it was
+# confirmed / manager release changed since it was confirmed). The manager's release is re-read in
+# Play B (it is the one input the helper cannot read on an agent host) and handed over as --manager;
+# the deregistration and client.keys deletion use only the confirmed, already-compared enrollment; the
+# result marker reports what the helper found at mutation time, never Play A's snapshot. The confirmed
+# state is the plan `pilot hotfix` passes (-e '{"pilot_hotfix_confirmed_plan": {...}}'); a run with no
+# plan (vm-target) confirms its own Play A observation, so the same comparison protects it.
+# The manager's own writer is not claimed (wazuh-transaction.py is not touched), so a window of
+# seconds remains between the last re-read of M and the purge; docs/runbooks/hotfix-wazuh-agent-skew.md
+# says what it can and cannot cause.
 #
 # No rollback, by design: a purged package cannot be put back in place. Resumable
 # instead: every step is idempotent, and the order puts the purge after every step
@@ -51,7 +67,11 @@
 # needs no stage flags, and evaluates none of the apply-mode gates. -e
 # '{"pilot_hotfix_confirmed_hosts": [...]}' (a JSON object value, never key=[...])
 # restricts apply mode to the hosts the operator confirmed; undefined means no
-# restriction (vm-target runs).
+# restriction (vm-target runs). -e '{"pilot_hotfix_confirmed_plan": {"manager":
+# {"host", "version"}, "hosts": {"<lowercase inventory name>": {"kind": "skewed" |
+# "residue", "installed", "registration": {"id", "name"} | null}}}}' (also a JSON
+# object value) binds the run to the state the operator confirmed: any host or
+# manager that differs is refused before any change.
 #
 # Stage gating (same convention as every apply playbook):
 #   sandbox  default; runs immediately
@@ -118,11 +138,53 @@
         fail_msg: "Unknown effective Wazuh manager version; the hotfix refuses to judge any agent against it."
       tags: [always]
 
-    - name: "Inspect this host's agent against that manager version (read-only; the one place the comparison is made)"
+    # What the operator confirmed for THIS host, when pilot hotfix passed a plan in apply mode: the plan's entry
+    # (none for a host the plan does not list), spelled as the helper's tokens. The observation (pilot_hotfix_mode
+    # =observe) and a run with no plan have none. The tokens are the helper's own vocabulary: the manager's release,
+    # the kind (skewed | residue), the installed version ('none' without one) and the enrollment as lowercase
+    # '<id>:<name>' ('none' without one).
+    - name: "Resolve what the operator confirmed for this host (apply mode with a confirmed plan)"
+      ansible.builtin.set_fact:
+        hotfix_plan_entry: >-
+          {{ (pilot_hotfix_confirmed_plan['hosts'] | default({})).get(inventory_hostname | lower)
+             if (hotfix_apply_mode | bool and pilot_hotfix_confirmed_plan is defined) else none }}
+      tags: [always]
+
+    - name: "Spell that confirmation as the helper's tokens"
+      ansible.builtin.set_fact:
+        hotfix_plan_state: >-
+          {{ {'manager': pilot_hotfix_confirmed_plan['manager']['version'],
+              'kind': hotfix_plan_entry.kind,
+              'installed': (hotfix_plan_entry.installed | default('none', true)),
+              'registration': (((hotfix_plan_entry.registration.id ~ ':' ~ hotfix_plan_entry.registration.name)
+                                if hotfix_plan_entry.registration | default(none) else 'none') | lower)}
+             if hotfix_plan_entry is not none else none }}
+      tags: [always]
+
+    - name: "Gate: the manager is the host the operator confirmed (when pilot hotfix passed a plan)"
+      ansible.builtin.assert:
+        that:
+          - (pilot_hotfix_confirmed_plan['manager']['host'] | lower) == (hotfix_manager_host | lower)
+        fail_msg: >-
+          manager release changed since it was confirmed: the plan was made against manager
+          {{ pilot_hotfix_confirmed_plan['manager']['host'] }}, this run resolves {{ hotfix_manager_host }}.
+          Nothing was changed. Rerun `pilot hotfix wazuh-agent-skew` to plan and confirm again.
+      when:
+        - hotfix_apply_mode | bool
+        - pilot_hotfix_confirmed_plan is defined
+      tags: [always]
+
+    - name: "Inspect this host's agent against that manager version (read-only; the one place the comparison is made; with a confirmed plan, the one place it is compared with the confirmation)"
       ansible.builtin.script:
         cmd: >-
           files/wazuh-agent-hotfix.py inspect --family {{ ansible_os_family | quote }}
           --manager {{ (hotfix_manager_observed.stdout | from_json).version | quote }}
+          {% if hotfix_plan_state is not none %}
+          --confirmed-manager {{ hotfix_plan_state.manager | quote }}
+          --confirmed-kind {{ hotfix_plan_state.kind | quote }}
+          --confirmed-installed {{ hotfix_plan_state.installed | quote }}
+          --confirmed-registration {{ hotfix_plan_state.registration | quote }}
+          {% endif %}
         executable: python3
       register: hotfix_inspected
       changed_when: false
@@ -139,6 +201,21 @@
     - name: "Decide whether this run would change this host (newer than the manager, or residue)"
       ansible.builtin.set_fact:
         hotfix_actionable: "{{ hotfix_skewed | bool or hotfix_residue | bool }}"
+      tags: [always]
+
+    # What Play B is bound to for this host: the confirmed plan's entry when there is one (the inspection above has
+    # just compared it with what this host is NOW), otherwise this observation itself (a run nobody confirmed, such
+    # as vm-target). Play B hands exactly this to the helper and never reads hotfix_state or hotfix_residue.
+    - name: "Record the state Play B is bound to for this host (the confirmed plan's entry, else this observation)"
+      ansible.builtin.set_fact:
+        hotfix_confirmed: >-
+          {{ hotfix_plan_state
+             if hotfix_plan_state is not none else
+             {'manager': (hotfix_manager_observed.stdout | from_json).version,
+              'kind': ('skewed' if hotfix_skewed | bool else ('residue' if hotfix_residue | bool else 'none')),
+              'installed': (hotfix_state.installed | default('none', true)),
+              'registration': (((hotfix_state.registration.id ~ ':' ~ hotfix_state.registration.name)
+                                if hotfix_state.registration | default(none) else 'none') | lower)} }}
       tags: [always]
 
     - name: "Report the manager version for external tooling"
@@ -220,6 +297,19 @@
         - hotfix_actionable | bool
       tags: [always]
 
+    - name: "Gate: this host is one the operator confirmed, when pilot hotfix passed a confirmed plan (a host the plan never listed is refused)"
+      ansible.builtin.assert:
+        that:
+          - hotfix_plan_entry is not none
+        fail_msg: >-
+          agent state changed since it was confirmed: {{ inventory_hostname }} needs the hotfix now but the confirmed
+          plan does not list it. Nothing was changed. Rerun `pilot hotfix wazuh-agent-skew` to plan and confirm again.
+      when:
+        - hotfix_apply_mode | bool
+        - hotfix_actionable | bool
+        - pilot_hotfix_confirmed_plan is defined
+      tags: [always]
+
     - name: "Gate: every host this run would change is in the plan the operator confirmed (when pilot hotfix passed one)"
       ansible.builtin.assert:
         that:
@@ -242,10 +332,12 @@
         file: tasks/wazuh-agent-hotfix-registry-check.yml
         apply:
           tags: [always]
+      vars:
+        hotfix_registry_subject: "{{ hotfix_confirmed.registration }}"
       when:
         - hotfix_actionable | bool
         - pilot_hotfix_deregister | default(true) | bool
-        - hotfix_state.registration | default(none) is not none
+        - hotfix_confirmed.registration != 'none'
       tags: [always]
 
 - name: Wazuh agent skew hotfix — remove the actionable agents, one at a time
@@ -316,6 +408,7 @@
         hotfix_writer_owner: "{{ hotfix_writer_uuid.stdout }}"
         hotfix_writer_claimed: false
         hotfix_removed: false
+        hotfix_removal: {}
       tags: [always]
 
   tasks:
@@ -344,11 +437,45 @@
           when: hotfix_claim is defined and hotfix_claim is succeeded and hotfix_claim is not skipped
           tags: [always]
 
-        - name: "Stop and disable the agent (reversible; nothing is deleted yet)"
+        # Re-read the manager's release now that this host's writer is claimed: the helper cannot read it on an
+        # agent host, and it is the one input of "newer than the manager" that moves independently of this host.
+        # The helper compares it with the confirmed release before its first effect. Read-only (check_mode: false),
+        # and tagged with every mutation it guards (AGENTS.md section 4.4, reverse direction).
+        - name: "Re-read the manager's effective native Wazuh version now that this host's writer is claimed (read-only; what the helper judges against)"
+          ansible.builtin.script:
+            cmd: files/wazuh-transaction.py manager-version
+            executable: python3
+          delegate_to: "{{ hotfix_manager_host }}"
+          register: hotfix_manager_before_quiesce
+          when: not ansible_check_mode
+          changed_when: false
+          check_mode: false
+          tags: [C1, C2, C3, C4, C5, C6, C8]
+
+        # The registry is re-checked before the FIRST effect, not only before the deregistration: a registry that
+        # turned inconsistent since Play A refuses here with the agent still running, instead of after it was stopped.
+        - name: "Check the manager's registry against the confirmed enrollment before anything is stopped (read-only)"
+          ansible.builtin.include_tasks:
+            file: tasks/wazuh-agent-hotfix-registry-check.yml
+            apply:
+              tags: [C1, C2, C3, C4, C5, C6, C8]
+          vars:
+            hotfix_registry_subject: "{{ hotfix_confirmed.registration }}"
+          when:
+            - not ansible_check_mode
+            - pilot_hotfix_deregister | default(true) | bool
+            - hotfix_confirmed.registration != 'none'
+          tags: [C1, C2, C3, C4, C5, C6, C8]
+
+        - name: "Stop and disable the agent (reversible; nothing is deleted yet), if it is still exactly what was confirmed"
           ansible.builtin.script:
             cmd: >-
               files/wazuh-agent-hotfix.py quiesce --family {{ ansible_os_family | quote }}
-              --manager {{ hotfix_state.manager | quote }}
+              --manager {{ (hotfix_manager_before_quiesce.stdout | from_json).version | quote }}
+              --confirmed-manager {{ hotfix_confirmed.manager | quote }}
+              --confirmed-kind {{ hotfix_confirmed.kind | quote }}
+              --confirmed-installed {{ hotfix_confirmed.installed | quote }}
+              --confirmed-registration {{ hotfix_confirmed.registration | quote }}
               --owner {{ hotfix_writer_owner | quote }}
             executable: python3
           register: hotfix_quiesced
@@ -356,25 +483,44 @@
           changed_when: (hotfix_quiesced.stdout | default('{}') | from_json).get('changed', false) | bool
           tags: [C1, C2, C3, C4, C5, C6, C8]
 
-        - name: "Deregister the agent from the manager by its recorded ID and name"
+        - name: "Deregister the agent from the manager by its confirmed ID and name"
           ansible.builtin.include_tasks:
             file: tasks/wazuh-agent-hotfix-deregister.yml
             apply:
               tags: [C1, C3, C4, C5, C6, C8]
+          vars:
+            hotfix_registry_subject: "{{ hotfix_confirmed.registration }}"
           when:
             - not ansible_check_mode
             - pilot_hotfix_deregister | default(true) | bool
-            - hotfix_state.registration | default(none) is not none
+            - hotfix_confirmed.registration != 'none'
           tags: [C1, C3, C4, C5, C6, C8]
+
+        # The manager may have moved during the deregistration; the helper compares this read with the confirmed
+        # release again before it releases the hold, drops client.keys or purges anything.
+        - name: "Re-read the manager's effective native Wazuh version right before the removal (read-only; what the helper judges against)"
+          ansible.builtin.script:
+            cmd: files/wazuh-transaction.py manager-version
+            executable: python3
+          delegate_to: "{{ hotfix_manager_host }}"
+          register: hotfix_manager_before_remove
+          when: not ansible_check_mode
+          changed_when: false
+          check_mode: false
+          tags: [C1, C3, C4, C5, C8]
 
         # One helper action, in this order: release pilot's hold/versionlock/preference, drop client.keys,
         # purge the package, retire the orphaned audit plugin. The purge is the last step that can strand
         # the host (files/wazuh-agent-hotfix.py, "Resumability"); a residue host only does the last one.
-        - name: "Release pilot's hold or versionlock, drop client.keys, purge the package, then retire the orphaned audit plugin"
+        - name: "Release pilot's hold or versionlock, drop client.keys, purge the package, then retire the orphaned audit plugin, if the host is still exactly what was confirmed"
           ansible.builtin.script:
             cmd: >-
               files/wazuh-agent-hotfix.py remove --family {{ ansible_os_family | quote }}
-              --manager {{ hotfix_state.manager | quote }}
+              --manager {{ (hotfix_manager_before_remove.stdout | from_json).version | quote }}
+              --confirmed-manager {{ hotfix_confirmed.manager | quote }}
+              --confirmed-kind {{ hotfix_confirmed.kind | quote }}
+              --confirmed-installed {{ hotfix_confirmed.installed | quote }}
+              --confirmed-registration {{ hotfix_confirmed.registration | quote }}
               --owner {{ hotfix_writer_owner | quote }}
             executable: python3
           register: hotfix_purged
@@ -399,14 +545,25 @@
           when: hotfix_verified is defined and hotfix_verified is succeeded and hotfix_verified is not skipped
           tags: [always]
 
+        # What the removal found under the writer claim, before it changed anything, as the helper reported it:
+        # the kind, the installed version, the manager's release and the enrollment it acted on. Empty when the
+        # removal did not run in this play (a --tags selection without it, check mode).
+        - name: "Record what the removal found and changed (the helper's own report, not Play A's snapshot)"
+          ansible.builtin.set_fact:
+            hotfix_removal: "{{ hotfix_purged.stdout | from_json }}"
+          when: hotfix_purged is defined and hotfix_purged is succeeded and hotfix_purged is not skipped
+          tags: [always]
+
         - name: "Report the outcome for external tooling"
           ansible.builtin.debug:
             msg: >-
               PILOT_HOTFIX_RESULT host={{ inventory_hostname }}
               outcome={{ 'removed' if hotfix_removed | bool else 'would-remove' }}
-              residue={{ hotfix_residue | bool | lower }}
-              registration={{ (hotfix_state.registration.id ~ ':' ~ hotfix_state.registration.name)
-                              if hotfix_state.registration | default(none) else 'none' }}
+              kind={{ hotfix_removal.kind | default('none', true) }}
+              source={{ hotfix_removal.installed | default('none', true) }}
+              manager={{ hotfix_removal.manager | default('none', true) }}
+              registration={{ (hotfix_removal.registration.id ~ ':' ~ hotfix_removal.registration.name)
+                              if hotfix_removal.registration | default(none) else 'none' }}
           tags: [always]
 
       rescue:

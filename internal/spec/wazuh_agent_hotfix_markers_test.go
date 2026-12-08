@@ -86,6 +86,16 @@ func TestWazuhAgentHotfixMarkersAreTheRealCapture(t *testing.T) {
 			"hotfix_state":            state, "hotfix_skewed": h.skewed, "hotfix_residue": h.residue,
 			"hotfix_actionable": h.skewed || h.residue, "hotfix_removed": h.removing == "removed",
 		}
+		if h.removing != "" {
+			// what the helper's remove reported (describe(state) plus changed): the result marker is built from it, not
+			// from Play A's snapshot above (issue #522)
+			kind := "residue"
+			if h.skewed {
+				kind = "skewed"
+			}
+			vars["hotfix_removal"] = map[string]any{"kind": kind, "installed": h.installed, "manager": "4.14.1",
+				"registration": state["registration"], "changed": true}
+		}
 		data, err := yaml.Marshal(map[string]any{h.name: vars})
 		if err != nil {
 			t.Fatal(err)

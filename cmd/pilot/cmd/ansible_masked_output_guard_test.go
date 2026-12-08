@@ -187,6 +187,9 @@ var displayedOutputReaders = map[string]displayedReader{
 		reason: "opens the SSH connection with a no-op command and drops its output"},
 
 	// ---- reads a marker a playbook prints
+	"cmd/pilot/cmd/hotfix_wazuh_agent_skew.go::runHotfixWazuhAgentSkew": {class: displayedNotReader,
+		reason: "the entry point of `pilot hotfix wazuh-agent-skew`: it does not read the output, it pins the output format (the default stdout callback, hotfixSkewOutputEnv) of every ansible-playbook run the readers below were written against; the hint after a refusal (RefusedBeforeRemovalPlay) reads only the pinned default format, refuses masked output and has no positive evidence for any other",
+		tests:  []string{"TestHotfixSkewPinsTheOutputFormatOfEveryPlaybookRun", "TestHotfixSkewOutputEnvBeatsAnsibleConfigUnderRealAnsible"}},
 	"internal/hotfix/wazuh_agent_skew.go::ParseObservation": {class: displayedRefuses,
 		reason: "the plan of the Wazuh agent skew hotfix is read from PILOT_HOTFIX_* lines: a marker line that holds the placeholder is an error (a host name, a version or a verdict in it is not the real one)",
 		calls:  []string{"maskedMarkerError"}, tests: []string{"TestParseObservationRefusesAMaskedRun", "TestHotfixWazuhAgentSkewRefusesAMaskedObservation"}},
