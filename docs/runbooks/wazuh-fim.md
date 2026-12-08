@@ -58,31 +58,44 @@ all:
   比 300 秒更長時，pilot 可能在 systemd 之前放棄等待。
 - **drop-in 不會被移除**：rollback、`pilot hotfix wazuh-agent-skew` 與 host decommission 都不刪它（它只是 systemd 等待啟動的
   上限，不含 agent 的狀態；刪掉只會讓下一次安裝回到上游的 45 秒）。要手動移除：刪檔後 `systemctl daemon-reload`。
-- **測試用的慢啟動 fixture**：`playbooks/test/fixtures/wazuh-fim-slow-start-fixture.yml` 加一個
-  `zz-pilot-test-slow-start.conf`（`ExecStartPre=/bin/sleep <秒數>`，預設 150 秒，`-e slow_start_seconds=` 可改），
-  讓 agent 的啟動超過上游的 45 秒；`-e slow_start_mode=absent` 移除。它排在 pilot 的 drop-in 與 `override.conf` 之後，
-  只增加延遲、不決定逾時。apply 不讀也不寫這個檔案。
+- **測試用的慢啟動 fixture**：`playbooks/test/fixtures/wazuh-fim-slow-start-fixture.yml` 在 agent 上加一個測試用 drop-in，
+  讓 agent 的啟動變慢或失敗（兩個檔名都排在 pilot 的 drop-in 與 `override.conf` 之後，只增加延遲或失敗、不決定逾時）：
+  `-e slow_start_seconds=<秒>`（預設模式 `present`，`zz-pilot-test-slow-start.conf` 的 `ExecStartPre=/bin/sleep <秒>`，預設
+  150 秒）、`-e slow_start_mode=fail`（`zz-pilot-test-fail-start.conf` 的 `ExecStartPre=/bin/false`，啟動約 1 秒內
+  `Result=exit-code`）、`-e slow_start_mode=absent`（兩個都移除）；每個模式只留下自己的 drop-in，重跑 `changed=0`，
+  `--check` 不寫入也不 reload。整條版本鏈（docker、receiver、manager、agent）用
+  `playbooks/test/fixtures/wazuh-version-slow-start-topology.yml`：它與 `wazuh-version-topology.yml` 相同，只在
+  `wazuh-fim-apply.yml` 之前多匯入這個 fixture。apply 不讀也不寫這些檔案。
+- **已知限制（沒有程式修正）**：`--skip-tags` 只跳過 `C1`、`C2`、`C3`、`C4`、`C11`、`C12` 其中**一個** tag 時，預算 task
+  會被跳過（它帶這六個 tag），但仍有會啟動或重啟 agent 的步驟照跑（Step 10 帶 `C3`、`C4`，Step 11 帶 `C3`，RedHat 的
+  Step 11a 帶 `C11`；例如 `--skip-tags C1` 跳過預算 task、Step 10 照跑）。在還沒有 drop-in 的主機上，agent 就是在上游的 45 秒下
+  啟動。所有 `--tags` 的選擇都沒問題（預算 task 的 tag 涵蓋每個啟動步驟的 tag，由 regression 鎖住）；不要用
+  `--skip-tags` 排除其中一個 row 來套用。另外，`--check` 預覽不會顯示 drop-in 的寫入（#551）。
 
-假設（A1 已有原生擷取；A2–A4 沒有，由 target 實跑確認，在那之前不是已證實的事實）：
+事實與假設（A1–A3 與 A4 的 AlmaLinux 9 部分已在 target 原生確認，2026-12-08；A4 的 Ubuntu 24.04 部分沒有結論）：
 
 | # | 假設 | 狀態 |
 |---|------|------|
 | A1 | 上游 `wazuh-agent.service` 是 `Type=forking`、`KillMode=process`、`TimeoutSec=45`（start 與 stop 共用），沒有 drop-in 時 `TimeoutStartUSec=45s` | 已擷取：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）的 `systemctl show`，AlmaLinux 的 `systemctl cat`（`internal/spec/testdata/native-captures/systemctl-show-wazuh-agent-timeouts.*`、`systemctl-cat-wazuh-agent.almalinux9.txt`） |
-| A2 | `10-pilot-start-timeout.conf` 排在 `override.conf` 之前，所以 operator 的 override 勝出 | systemd 以檔名排序套用 drop-in（`man systemd.unit`）；本變更沒有擷取 override 實際勝出的輸出 |
-| A3 | `TimeoutStartSec=300` 載入後 `systemctl show -p TimeoutStartUSec` 印 `TimeoutStartUSec=5min`（C12 比對的字串） | 未擷取（只擷取過 `45s`）；systemd 的時間格式化預期如此 |
-| A4 | `systemctl reload`（ExecReload）與 `daemon-reload` 後待處理的 job 受 `TimeoutStartSec` 限制 | 未擷取；`SETTLE_WAIT`＝60＋預算＋45＋60＝465 秒採較長的假設，等待是輪詢、unit 一進入穩定狀態就結束 |
+| A2 | `10-pilot-start-timeout.conf` 排在 `override.conf` 之前，所以 operator 的 override 勝出 | 已確認：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252），`override.conf` 設 `TimeoutStartSec=45` 時有效值是 `45s`，C12 的指令印 1（`systemctl-show-wazuh-agent-timeouts.operator-override.txt`） |
+| A3 | `TimeoutStartSec=300` 載入後 `systemctl show -p TimeoutStartUSec` 印 `TimeoutStartUSec=5min`（C12 比對的字串） | 已確認：Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）（`systemctl-show-wazuh-agent-timeouts.dropin.*`）；啟動失敗後（`Result=exit-code`、`Result=timeout`）仍是 `5min`（`systemctl-show-wazuh-agent-failed-start.*`） |
+| A4 | `systemctl reload`（ExecReload）與 `daemon-reload` 後待處理的 job 受 `TimeoutStartSec` 限制 | AlmaLinux 9（systemd 252）已確認：ExecReload 卡住時在剛好 `TimeoutStartSec` 逾時（`TimeoutStartSec` 20 秒、`TimeoutStopSec` 5 秒）。Ubuntu 24.04（systemd 255）的探測被 `Connection reset by peer` 在 7 秒時中斷，**沒有結論**；`SETTLE_WAIT`＝60＋預算＋45＋60＝465 秒在 Ubuntu 上仍採較長的假設，等待是輪詢、unit 一進入穩定狀態就結束 |
 
-這次沒有修正的部分（不要把它們當成已修）：
+這次沒有修正的部分（不要把它們當成已修；只有「在 300 秒內的慢啟動」被宣稱修正）：
 
+- **F0 原始成因沒有重現**：Issue 的現場是一台約 49 萬個 process 的主機，啟動自然變慢；這次的驗證用 fixture
+  （`ExecStartPre` 的 sleep）模擬「啟動超過 45 秒」，沒有重現那個真實負載，所以沒有證據顯示該主機現在能在 300 秒內啟動完。
 - **F1 超過預算的啟動**：agent 啟動超過 300 秒時，systemd 仍在預算到期時以 `Result=timeout` 結束，套用失敗並 rollback
-  （有上限的失敗，不是無限等待）。失敗訊息會附上 systemd 在 rollback 之前對 agent 最後一次啟動的判決
-  （`Result` 與 `TimeoutStartUSec`），用它判斷是預算不夠還是別的原因。
+  （有上限的失敗，不是無限等待；實測在剛好 300 秒結束）。失敗訊息會附上 systemd 在 rollback 之前對 agent 最後一次啟動的
+  判決（`Result` 與 `TimeoutStartUSec`），用它判斷是預算不夠還是別的原因。全新安裝的啟動失敗之後，rollback 的終態（needs-decision）
+  還沒有決定：#549。
 - **F2 hotfix 的 stop 逾時殘留**：`pilot hotfix wazuh-agent-skew` 的停止仍受上游 `TimeoutStopSec=45` 約束，停止逾時時
-  已取消登記的 manager 端狀態與殘留，仍是 #522 記載的限制，這次沒有動 hotfix。
+  已取消登記的 manager 端狀態與殘留，仍是 #522 記載的限制；停止逾時的殘留與 manager 重新註冊由 #550 追蹤，這次沒有動 hotfix。
 - **F3 `--check` 的擬真度**：`agent-start-budget-ensure` 是 `script` task，`--check` 不執行（預覽不報告 drop-in 的
-  變更，也不模擬 drop-in 生效後的啟動）；全新主機第一次真的套用才會建立它。
-- **audit-log-forwarding 的 re-arm**：它重啟 agent 時等待 375 秒，但不建立 drop-in；在 wazuh-fim 從未套用過的主機上，
-  那次重啟仍受上游的 45 秒約束（與修正前相同）。
+  變更，也不模擬 drop-in 生效後的啟動）；全新主機第一次真的套用才會建立它：#551。
+- **audit-log-forwarding 的 re-arm**：它重啟 agent 時等待 375 秒，但不建立 drop-in（#552）。drop-in 只有在這個版本的
+  wazuh-fim 套用過之後才存在；`site.yml` 的順序是 audit-log-forwarding 先於 wazuh-fim，所以對一台已有 agent 的主機做
+  第一次全站部署時，那一步的重啟仍受上游的 45 秒約束。
 - **#352**：與 agent 等待常數有重疊的整理由 #352 追蹤；本變更只把 agent 啟動相關的等待改成由預算推導（coordinator 與
   `audit-whodata.py` 各一份，測試鎖兩份相等），沒有整理其他等待常數。
 
@@ -323,8 +336,8 @@ Step 11a 重啟 `wazuh-agent` 前後的行為與失敗原因（Issue #330）：�
 執行 `restart.sh agent reload`，與 pilot 的重啟重疊會出問題。所以 Step 11a 先等 agent 服務沒有進行中的 reload/restart
 （有上限、fail-closed：`SETTLE_WAIT`＝465 秒〔Issue #475 之前是 120 秒，現在由 agent 的 start 預算推導：60＋300＋45＋60〕，
 依上游行為與一次原生觀察訂定——`restart.sh` 最多等 unit active 60 秒，`systemctl reload` 的 ExecReload 在 unit 的 start
-預算下執行（上游 `TimeoutSec=45`，pilot 的 drop-in 提高為 300 秒；reload 是否受 `TimeoutStartSec` 限制沒有擷取，採較長的假設，
-見 §1.1 的 A4），曾見一個卡住的 reload job 歷經兩次 45 秒的 `Reload operation timed out` 才 `Reload failed`；等待是輪詢，
+預算下執行（上游 `TimeoutSec=45`，pilot 的 drop-in 提高為 300 秒；reload 受 `TimeoutStartSec` 限制已在 AlmaLinux 9 原生確認，Ubuntu 24.04 的探測沒有結論，
+Ubuntu 上仍採較長的假設，見 §1.1 的 A4），曾見一個卡住的 reload job 歷經兩次 45 秒的 `Reload operation timed out` 才 `Reload failed`；等待是輪詢，
 unit 一進入穩定狀態就結束；reload 留在進行中超過上限就拒絕、不重啟，下一次套用即可恢復）；再看 agent 的 syscheckd：若恰好
 一個、而且是在 endpoint 出現之後啟動的（例如 Wazuh 自己的 reload 啟動的），Step 11a **不重啟也不殺它**，最多等 60 秒讓它
 連上 endpoint 並出現 `wazuh_fim` watch，就緒即成功（這時 `ansible` 的 Step 11a 只有在本次送出了 SIGHUP 時才算 changed）；

@@ -680,10 +680,13 @@ class AuditRuntime:
     # refused without a restart; the next apply recovers. It is not one of the four bounds above and is never used
     # for them. Issue #475 raised the unit's start budget from the upstream 45 s to AGENT_START_BUDGET, so the bound
     # is derived from it: restart.sh's 60 s wait, one reload under the budget, one stop (AGENT_STOP_TIMEOUT) and 60 s
-    # of margin = 465 s. Whether a reload is bounded by TimeoutStartSec (rather than a longer TimeoutReloadSec) on the
-    # target systemd is not captured natively, so the longer of the two readings is assumed. The wait is a poll that
-    # ends the moment the unit is in a stable state (`failed` and `inactive` count), so a broken configuration still
-    # fails fast; only a unit that really stays `activating` or `reloading` uses the whole bound.
+    # of margin = 465 s. That a reload is bounded by TimeoutStartSec (not by a longer reload timeout of its own) was
+    # observed natively on AlmaLinux 9 (systemd 252, 2026-12-08): an ExecReload that hung timed out at exactly
+    # TimeoutStartSec (20 s with TimeoutStopSec=5). The same probe on Ubuntu 24.04 (systemd 255) was interrupted by a
+    # `Connection reset by peer` after 7 s and is INCONCLUSIVE, so on Ubuntu the longer of the two readings stays
+    # assumed. The wait is a poll that ends the moment the unit is in a stable state (`failed` and `inactive` count), so
+    # a broken configuration still fails fast; only a unit that really stays `activating` or `reloading` uses the whole
+    # bound.
     SETTLE_WAIT = 60 + AGENT_START_BUDGET + AGENT_STOP_TIMEOUT + 60
     AGENT_UNIT, AGENT_CGROUP, SYSCHECKD = 'wazuh-agent', 'wazuh-agent.service', '/var/ossec/bin/wazuh-syscheckd'
     RESTART_SCRIPT = 'active-response/bin/restart.sh'
