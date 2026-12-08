@@ -351,72 +351,88 @@ func TestRegression_LogServerReceiverProbes(t *testing.T) {
 		t.Fatal(failed)
 	}
 
-	// `systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog`
-	// and `ss -Hlntp "( sport = :514 )"` on pr79d-log; the python3 line is
-	// `python3 -m http.server` holding a port.
-	const started = "Fri 2026-10-16 05:53:23.314398 UTC"
+	// `ss -Hlntp "( sport = :514 )"` on pr79d-log; the python3 line is
+	// `python3 -m http.server` holding a port. systemctl is the shared fake of
+	// systemd_timestamp_utc_behavior_test.go, in each of its four systemd models
+	// (251 and later and the 249.11/250.4 stable releases apply --timestamp, 247, 248,
+	// 249.0-249.10 and 250.0-250.3 accept it and ignore it, 239 rejects it),
+	// answering in the zone of the TZ it is run with: the host is in
+	// Asia/Taipei, so a probe that does not run systemctl under TZ=UTC is told
+	// "... CST" (kjelly/pilot#408; the other zones, the dates and the start times
+	// that cannot be read are the matrix of that file).
+	mustZone(t, "Asia/Taipei")
+	realDate, err := exec.LookPath("date")
+	if err != nil {
+		t.Skipf("date not installed: %v", err)
+	}
 	startedAt := time.Date(2026, 10, 16, 5, 53, 23, 314398000, time.UTC)
 	const rsyslogd = "LISTEN 0      25     0.0.0.0:514 0.0.0.0:* users:((\"rsyslogd\",pid=3844,fd=6))\n" +
 		"LISTEN 0      25        [::]:514    [::]:* users:((\"rsyslogd\",pid=3844,fd=7))\n"
 	const python = "LISTEN 0      5      0.0.0.0:514 0.0.0.0:* users:((\"python3\",pid=8120,fd=3))\n"
 	cases := []struct {
-		name        string
+		name string
+		// active is rsyslog's state; written is the config's mtime relative to the moment rsyslog started.
 		active      bool
-		written     time.Time
+		written     time.Duration
 		ss          string
 		wantProbe   string
 		wantPending string
 	}{
-		{"running the config, listening", true, startedAt.Add(-time.Hour), rsyslogd, "ok", ""},
-		{"config written after the start", true, startedAt.Add(500 * time.Millisecond), rsyslogd, "pending-restart", "pending"},
-		{"another process holds the port", true, startedAt.Add(-time.Hour), python, "not-listening", ""},
-		{"nothing listens", true, startedAt.Add(-time.Hour), "", "not-listening", ""},
-		{"rsyslog stopped", false, startedAt.Add(-time.Hour), "", "inactive", ""},
+		{"running the config, listening", true, -time.Hour, rsyslogd, "ok", ""},
+		{"config written after the start", true, 500 * time.Millisecond, rsyslogd, "pending-restart", "pending"},
+		{"another process holds the port", true, -time.Hour, python, "not-listening", ""},
+		{"nothing listens", true, -time.Hour, "", "not-listening", ""},
+		{"rsyslog stopped", false, -time.Hour, "", "inactive", ""},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			conf2 := filepath.Join(dir, "10-siem-receiver.conf")
-			if err := os.WriteFile(conf2, []byte("# receiver\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chtimes(conf2, c.written, c.written); err != nil {
-				t.Fatal(err)
-			}
-			bin := filepath.Join(dir, "bin")
-			if err := os.Mkdir(bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			active := "exit 0"
-			if !c.active {
-				active = "exit 3"
-			}
-			fakes := map[string]string{
-				"systemctl": "#!/bin/sh\ncase \"$1\" in\n  is-active) " + active + " ;;\n  show) echo '" + started + "' ;;\nesac\n",
-				"ss":        "#!/bin/sh\nprintf '%s' '" + c.ss + "'\n",
-			}
-			for name, body := range fakes {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+	for _, model := range tsModels {
+		for _, c := range cases {
+			t.Run(model.name+"/"+c.name, func(t *testing.T) {
+				dir := t.TempDir()
+				conf2 := filepath.Join(dir, "10-siem-receiver.conf")
+				if err := os.WriteFile(conf2, []byte("# receiver\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
-			}
-			run := func(script string) string {
-				t.Helper()
-				cmd := exec.Command("/bin/sh", "-c", strings.ReplaceAll(script, conf, conf2))
-				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TZ=UTC")
-				out, err := cmd.Output()
-				if err != nil {
-					t.Fatalf("%v (output %q)", err, out)
+				written := model.started(startedAt).Add(c.written)
+				if err := os.Chtimes(conf2, written, written); err != nil {
+					t.Fatal(err)
 				}
-				return strings.TrimSpace(string(out))
-			}
-			if out := run(got["probe"].(string)); out != c.wantProbe {
-				t.Errorf("probe %q, want %q", out, c.wantProbe)
-			}
-			if out := run(got["pending"].(string)); out != c.wantPending {
-				t.Errorf("pending check %q, want %q", out, c.wantPending)
-			}
-		})
+				bin := filepath.Join(dir, "bin")
+				if err := os.Mkdir(bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				active := "exit 0"
+				if !c.active {
+					active = "exit 3"
+				}
+				fakes := map[string]string{
+					"systemctl": "#!/bin/sh\n" + tsShowStampShell + "case \"$1\" in\n  is-active) " + active + " ;;\n  show) shift; ts_show_stamp \"$@\" ;;\nesac\n",
+					"ss":        "#!/bin/sh\nprintf '%s' '" + c.ss + "'\n",
+				}
+				for name, body := range fakes {
+					if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				run := func(script string) string {
+					t.Helper()
+					cmd := exec.Command("/bin/sh", "-c", strings.ReplaceAll(script, conf, conf2))
+					cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TZ=Asia/Taipei", "LC_ALL=C",
+						"TS_MODEL="+model.model, "TS_REAL_DATE="+realDate,
+						fmt.Sprintf("TS_EPOCH=%d", startedAt.Unix()), fmt.Sprintf("TS_MICRO=%06d", startedAt.Nanosecond()/1000))
+					out, err := cmd.Output()
+					if err != nil {
+						t.Fatalf("%v (output %q)", err, out)
+					}
+					return strings.TrimSpace(string(out))
+				}
+				if out := run(got["probe"].(string)); out != c.wantProbe {
+					t.Errorf("probe %q, want %q", out, c.wantProbe)
+				}
+				if out := run(got["pending"].(string)); out != c.wantPending {
+					t.Errorf("pending check %q, want %q", out, c.wantPending)
+				}
+			})
+		}
 	}
 }
 

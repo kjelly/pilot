@@ -1,0 +1,45 @@
+
+PLAY [Wazuh agent skew hotfix — observe which agents are newer than the manager, and refuse before any change (read-only)] ***
+
+TASK [ansible.builtin.debug] ***************************************************
+ok: [agent-new] => {
+    "msg": "observed"
+}
+
+PLAY [Wazuh agent skew hotfix — remove the actionable agents, one at a time] ***
+
+TASK [Stop and disable the agent (reversible; nothing is deleted yet), if it is still exactly what was confirmed] ***
+ok: [agent-new] => {
+    "msg": "stopped"
+}
+
+TASK [Release pilot's hold or versionlock, drop client.keys, purge the package, then retire the orphaned audit plugin, if the host is still exactly what was confirmed] ***
+[ERROR]: Task failed: Module failed: non-zero return code
+Origin: /srv/pilot/wazuh-fim-agent-skew-hotfix.yml:14:11
+
+12         - name: "Stop and disable the agent (reversible; nothing is deleted yet), if it is still exactly what was ...
+13           ansible.builtin.debug: {msg: stopped}
+14         - name: "Release pilot's hold or versionlock, drop client.keys, purge the package, then retire the orphane...
+             ^ column 11
+
+fatal: [agent-new]: FAILED! => {"changed": true, "cmd": ["sh", "-c", "printf \"%s\\n\" \"{\\\"error\\\": \\\"manager release changed since it was confirmed (release)\\\", \\\"error_kind\\\": \\\"refused\\\"}\"; exit 1"], "delta": "0:00:00.002363", "end": "2026-12-08 08:17:07.346515", "msg": "non-zero return code", "rc": 1, "start": "2026-12-08 08:17:07.344152", "stderr": "", "stderr_lines": [], "stdout": "{\"error\": \"manager release changed since it was confirmed (release)\", \"error_kind\": \"refused\"}", "stdout_lines": ["{\"error\": \"manager release changed since it was confirmed (release)\", \"error_kind\": \"refused\"}"]}
+
+TASK [Say exactly which state this host was left in] ***************************
+ok: [agent-new] => {
+    "msg": "The hotfix stopped on agent-new."
+}
+
+TASK [ansible.builtin.fail] ****************************************************
+[ERROR]: Task failed: Action failed: Wazuh agent skew hotfix failed on agent-new; see the task above.
+Origin: /srv/pilot/wazuh-fim-agent-skew-hotfix.yml:20:11
+
+18           ansible.builtin.debug:
+19             msg: The hotfix stopped on {{ inventory_hostname }}.
+20         - ansible.builtin.fail: {msg: "Wazuh agent skew hotfix failed on {{ inventory_hostname }}; see the task ab...
+             ^ column 11
+
+fatal: [agent-new]: FAILED! => {"changed": false, "msg": "Wazuh agent skew hotfix failed on agent-new; see the task above."}
+
+PLAY RECAP *********************************************************************
+agent-new                  : ok=3    changed=0    unreachable=0    failed=1    skipped=0    rescued=1    ignored=0   
+

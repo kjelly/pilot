@@ -304,8 +304,8 @@ func evalWhen(t *testing.T, expr string, vars map[string]any, items []string) ma
 			Tasks []struct {
 				Hosts map[string]struct {
 					Results []struct {
-						Item    string `json:"item"`
-						Skipped bool   `json:"skipped"`
+						callbackLoopItem
+						Item string `json:"item"`
 					} `json:"results"`
 				} `json:"hosts"`
 			} `json:"tasks"`
@@ -318,7 +318,7 @@ func evalWhen(t *testing.T, expr string, vars map[string]any, items []string) ma
 	for _, p := range cb.Plays {
 		for _, task := range p.Tasks {
 			for _, r := range task.Hosts["localhost"].Results {
-				got[r.Item] = !r.Skipped
+				got[r.Item] = !r.skipped()
 			}
 		}
 	}

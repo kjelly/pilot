@@ -506,7 +506,9 @@ func TestGolangRunVarsInputIsTheAnsibleEnginesDefaultsVaultInput(t *testing.T) {
 }
 
 // The listing golangRunVars makes carries exactly the vault input above: the arguments of the real
-// ansible-inventory call are `-i <inv> --list -e @<absolute vault file>` and nothing else.
+// ansible-inventory call are `-i <inv> --list -e @<absolute vault file> --playbook-dir <dir>` and
+// nothing else but `--output /dev/stdout`, which has Ansible write the document itself, because
+// ansible-core 2.22 masks every vault value in a listing it displays (issue #455).
 func TestGolangRunVarsListsWithTheDefaultsVaultInput(t *testing.T) {
 	rosteroracletest.RequireAnsiblePlaybook(t)
 	secret := pwRefSecret(t)
@@ -532,7 +534,7 @@ func TestGolangRunVarsListsWithTheDefaultsVaultInput(t *testing.T) {
 			listing = c
 		}
 	}
-	if wantArgs := strings.Join(append([]string{"-i", "inventory.yml", "--list"}, golangRunVarsArgs(want, root)...), " "); listing != wantArgs {
+	if wantArgs := strings.Join(append(append([]string{"-i", "inventory.yml", "--list"}, golangRunVarsArgs(want, root)...), "--output", "/dev/stdout"), " "); listing != wantArgs {
 		t.Fatalf("the listing was %q, want %q", listing, wantArgs)
 	}
 	// The listing is the vault input and the playbook directory, nothing more.

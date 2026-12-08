@@ -1,0 +1,79 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-04T23:27:41.522038Z",
+                    "start": "2026-12-04T23:27:41.199133Z"
+                },
+                "id": "00000000-0000-ec67-2cac-000000000004",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "_ansible_no_log": false,
+                            "action": "command",
+                            "changed": false,
+                            "cmd": [
+                                "echo",
+                                "hi"
+                            ],
+                            "delta": null,
+                            "end": null,
+                            "exception": "(traceback unavailable)",
+                            "failed": true,
+                            "invocation": {
+                                "module_args": {
+                                    "_raw_params": "echo hi",
+                                    "_uses_shell": false,
+                                    "argv": null,
+                                    "chdir": "/nonexistent-sa-dir",
+                                    "cmd": null,
+                                    "creates": null,
+                                    "executable": null,
+                                    "expand_argument_vars": true,
+                                    "removes": null,
+                                    "stdin": null,
+                                    "stdin_add_newline": true,
+                                    "strip_empty_ends": true
+                                }
+                            },
+                            "msg": "Unable to change directory before execution.",
+                            "rc": null,
+                            "start": null,
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "",
+                            "stdout_lines": []
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-04T23:27:41.522038Z",
+                            "start": "2026-12-04T23:27:41.204637Z"
+                        },
+                        "id": "00000000-0000-ec67-2cac-000000000006",
+                        "name": "command",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 0,
+            "failures": 1,
+            "ignored": 0,
+            "ok": 0,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

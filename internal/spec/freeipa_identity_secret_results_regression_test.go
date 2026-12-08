@@ -357,7 +357,7 @@ func (r identityRun) ran(t *testing.T, name string) bool {
 	}
 	for _, each := range results {
 		if m, ok := each.(map[string]any); ok {
-			if skipped, _ := m["skipped"].(bool); !skipped {
+			if !callbackLoopItemOf(t, m).skipped() {
 				return true
 			}
 		}
@@ -373,7 +373,7 @@ func (r identityRun) iterated(t *testing.T, name string) []string {
 	results, _ := r.task(t, name)["results"].([]any)
 	for _, each := range results {
 		m, _ := each.(map[string]any)
-		if skipped, _ := m["skipped"].(bool); skipped {
+		if callbackLoopItemOf(t, m).skipped() {
 			continue
 		}
 		switch item := m["item"].(type) {

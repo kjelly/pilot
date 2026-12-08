@@ -121,7 +121,7 @@ func TestRegression_IdentitySSHCacheLiveSSH(t *testing.T) {
 					Tasks []struct {
 						Task  struct{ Name string } `json:"task"`
 						Hosts map[string]struct {
-							Results []struct{ Skipped bool } `json:"results"`
+							Results []callbackLoopItem `json:"results"`
 						} `json:"hosts"`
 					} `json:"tasks"`
 				} `json:"plays"`
@@ -133,12 +133,12 @@ func TestRegression_IdentitySSHCacheLiveSSH(t *testing.T) {
 			}
 			for _, play := range result.Plays {
 				for _, task := range play.Tasks {
-					if task.Task.Name != "Invalidate and verify the named user's SSSD SSH keys" && task.Task.Name != "Refresh SSSD caches on enrolled FreeIPA clients" {
+					if task.Task.Name != "Invalidate and verify the named user's SSSD SSH keys" && task.Task.Name != sudoRefreshInclude && task.Task.Name != sudoRefreshAttempt {
 						continue
 					}
 					for _, host := range task.Hosts {
 						for _, item := range host.Results {
-							if !item.Skipped {
+							if !item.skipped() {
 								t.Fatal("identical apply performed a client cache operation")
 							}
 						}

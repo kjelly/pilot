@@ -23,7 +23,7 @@ import (
 // first run of the playbook does not refresh the clients' caches before the Go HBAC stage
 // has written (the second run, `--tags client-cache`, does). Locked here:
 //
-//   - static: exactly the four tasks that refresh the caches or acknowledge the obligation
+//   - static: exactly the six tasks that refresh the caches or acknowledge the obligation
 //     carry the defer condition, and exactly the two rule-normalization tasks carry the
 //     engine condition, so a task added later is not left outside either;
 //   - the variables are `-e` variables of pilot's mixed run, never inventory inputs;
@@ -41,12 +41,18 @@ const (
 )
 
 var (
-	// The four tasks that refresh the clients' authorization caches or say the obligation is settled.
+	// The tasks of the playbook that refresh the clients' authorization caches or say the obligation
+	// is settled. The refresh itself is a looped include of tasks/freeipa-identity-sudo-refresh-round.yml
+	// (a condition on an include is not inherited by the included tasks, so the include and the two
+	// tasks that plan the first round are the ones that carry it: nothing in the round file runs
+	// unless the first round was planned).
 	settleGuarded = []string{
 		"Resolve the enrolled clients for the sudo full refresh",
 		"Refresh SSSD caches on enrolled FreeIPA clients",
 		"Gate: every enrolled client finished a sudo full refresh",
 		"Acknowledge legacy authorization cache recovery",
+		"Plan the first sudo full refresh round",
+		"Record the first sudo full refresh round",
 	}
 	// The two tasks that hand the roster's HBAC rules to the tasks that write them.
 	hbacEngineGuarded = []string{

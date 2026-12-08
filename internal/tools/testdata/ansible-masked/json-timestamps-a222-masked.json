@@ -1,0 +1,59 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "$REDACTED$0$REDACTED$6-1$REDACTED$-04T$REDACTED$3:$REDACTED$9:57.877883Z",
+                    "start": "$REDACTED$0$REDACTED$6-1$REDACTED$-04T$REDACTED$3:$REDACTED$9:57.519433Z"
+                },
+                "id": "00000000-0000-1c13-6b07-000000000004",
+                "name": "Ansible Ad-Hoc",
+                "path": ""
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "h1": {
+                            "action": "shell",
+                            "changed": true,
+                            "cmd": "true; echo $?",
+                            "delta": "0:00:00.003191",
+                            "end": "$REDACTED$0$REDACTED$6-1$REDACTED$-05 07:$REDACTED$9:57.844563",
+                            "msg": "",
+                            "rc": 0,
+                            "start": "$REDACTED$0$REDACTED$6-1$REDACTED$-05 07:$REDACTED$9:57.84137$REDACTED$",
+                            "stderr": "",
+                            "stderr_lines": [],
+                            "stdout": "0",
+                            "stdout_lines": [
+                                "0"
+                            ]
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "$REDACTED$0$REDACTED$6-1$REDACTED$-04T$REDACTED$3:$REDACTED$9:57.877883Z",
+                            "start": "$REDACTED$0$REDACTED$6-1$REDACTED$-04T$REDACTED$3:$REDACTED$9:57.5$REDACTED$5407Z"
+                        },
+                        "id": "00000000-0000-1c13-6b07-000000000006",
+                        "name": "shell",
+                        "path": ""
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "h1": {
+            "changed": 1,
+            "failures": 0,
+            "ignored": 0,
+            "ok": 1,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}
