@@ -1,6 +1,6 @@
 # Verification Spec — wazuh-fim（Wazuh agent：檔案完整性監控 FIM + auditd who-data）
 
-> 版本：v1.7
+> 版本：v1.8
 > 對齊規範：pilot 通用 config-only 服務規範；註冊目標為
 > `docs/verification/wazuh-manager.md`（Wazuh 中央伺服器），兩份 spec 搭配構成
 > 一組 Shape 3（agent+server）；`wazuh-manager.md` 再選填轉送至
@@ -61,6 +61,31 @@
 > 機制本身確實有生效」。
 
 ## 2. Checklist
+
+### agent 啟動預算（Issue #475，C12）
+
+上游的 `wazuh-agent.service` 是 `Type=forking`、`KillMode=process`，`TimeoutSec=45`（start 與 stop 共用；
+AlmaLinux 9 與 Ubuntu 24.04 的原生擷取：`systemctl show` 為 `TimeoutStartUSec=45s`、`TimeoutStopUSec=45s`）。
+`wazuh-control start` 超過 45 秒（行程表很大、CPU 飽和）時，systemd 以 `Result=timeout` 結束 start job，套用失敗，
+rescue 還原設定後把服務停用，主機留在套用前沒有的狀態。套用因此在**任何可能啟動或重啟 agent 的步驟之前**，由
+coordinator 的 `agent-start-budget-ensure`（在套用持有的 writer／component lock 之下）建立一個固定的 drop-in：
+
+- 路徑 `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`，內容只有 `[Service]` 與
+  `TimeoutStartSec=300`。300 秒是 coordinator 裡的常數（`AGENT_START_BUDGET`），不是 inventory 變數；
+  `TimeoutStopSec` 不變（維持上游的 45 秒）。
+- 檔名排在 `override.conf` 之前，所以 operator 在 `override.conf` 設的值勝出；此時 C12 回報有效值不是 5 分鐘而 FAIL，
+  這是刻意的：C12 驗的是有效狀態，不是 pilot 寫了什麼檔案。
+- 寫入或更新後執行 `systemctl daemon-reload`；寫入成功但 reload 失敗時，下一次套用以 `NeedDaemonReload=yes` 重試，
+  不會因為檔案內容已經正確就略過。內容、擁有者與權限都沒變、systemd 也沒有待重載時 `changed=0`。
+- drop-in **不**隨 rollback、`pilot hotfix wazuh-agent-skew` 或 host decommission 移除：它只是 systemd 等待啟動的上限，
+  不含 agent 的任何狀態，移除只會讓下一次安裝回到 45 秒。
+- pilot 對 agent 的等待時限跟著預算（`AGENT_WAIT_MARGIN`＝30 秒）：start 等待＝預算＋30＝330 秒、restart 等待＝
+  stop 45＋預算＋30＝375 秒、Step 11a 的 `SETTLE_WAIT`＝60＋預算＋45＋60＝465 秒。數字在 coordinator 只有一份，
+  `audit-whodata.py` 的對應副本與 apply 的 task timeout 由 regression 鎖住一致。
+- 超過 300 秒才啟動完的 agent 仍然在預算到期時失敗並走 rollback；這是有上限的失敗，不是無限等待。
+- 未以原生擷取證實（由 target 實跑確認）：300 秒的 `TimeoutStartUSec` 顯示文字是否為 `5min`（C12 比對的字串；
+  systemd 的時間格式化規則應如此，但本 spec 只擷取過 `45s`）；`daemon-reload` 與 reload job 是否受 `TimeoutStartSec`
+  限制（`SETTLE_WAIT` 的推導採較長的假設）。
 
 ### 版本與受控升級驗收契約（Issue #244）
 
@@ -143,9 +168,12 @@ EL 的 who-data endpoint 由一般套用建立，否則套用失敗（Issue #323
   重啟會把它啟動，與先前相同）。判斷所讀的文字與行程形狀取自 AlmaLinux 9.8 的原生擷取（`internal/spec/testdata/
   native-captures/` 的 `systemctl-show-wazuh-agent-job.*` 與 `proc-sampler.*`）：`systemctl show` 的各狀態文字與空白或
   數字的 `Job=`、`restart.sh` 的 comm／cmdline／cgroup、`wazuh-syscheckd` 的 exe／cgroup／starttime，以及 starttime 與
-  `/proc/uptime` 同一個開機時鐘；事件之間的先後效應（併入、殺掉後的下一個 syscheckd、就緒延遲）不在擷取內。這是有上限、fail-closed 的等待（`SETTLE_WAIT`＝120 秒），依上游行為（`restart.sh` 最多等
-  unit 變 active 60 秒，之後 `systemctl reload` 的 ExecReload 在 unit 的 `TimeoutSec=45` 下執行）與一次原生觀察（一個卡住
-  的 reload job 歷經兩次 45 秒的 `Reload operation timed out` 才 `Reload failed`）訂定；reload 留在進行中超過上限就
+  `/proc/uptime` 同一個開機時鐘；事件之間的先後效應（併入、殺掉後的下一個 syscheckd、就緒延遲）不在擷取內。這是有上限、fail-closed 的等待（`SETTLE_WAIT`＝465 秒；Issue #475 之前是 120 秒，現在由 agent 的 start 預算推導：
+  60＋預算 300＋stop 45＋60），依上游行為（`restart.sh` 最多等 unit 變 active 60 秒，之後 `systemctl reload` 的 ExecReload 在
+  unit 的 start 預算下執行；上游是 `TimeoutSec=45`，pilot 的 drop-in 把 start 預算提高為 300 秒，見本節開頭的「agent 啟動預算」；
+  reload 是否受 `TimeoutStartSec` 限制沒有原生擷取，所以假設較長的那一種）與一次原生觀察（一個卡住
+  的 reload job 歷經兩次 45 秒的 `Reload operation timed out` 才 `Reload failed`）訂定；等待是輪詢，unit 一進入穩定狀態
+  （含 `failed`、`inactive`）就結束，所以壞設定仍然很快失敗，只有真的卡在 `activating`／`reloading` 的 unit 才用滿上限；reload 留在進行中超過上限就
   typed refusal、Step 11a 自己**不重啟**（已經送出的 SIGHUP 不回復；既有 rescue 見下），下一次套用即可恢復；(3) 在 settle
   之後、重啟之前再看一次 agent 的 syscheckd：恰好一個、starttime 不早於該時間點（它在 endpoint 之後啟動，例如 Wazuh 自己的
   reload 啟動的）就**不重啟、不殺它**，給它 `READY_WAIT`（60 秒）連上 endpoint 並出現至少一條 `wazuh_fim` watch，就緒即
@@ -155,8 +183,9 @@ EL 的 who-data endpoint 由一般套用建立，否則套用失敗（Issue #323
   不重啟，settle 後才進入 (4)；(4) 最多重啟一次，沒有補救性的第二次重啟；重啟之後，該 service 的 cgroup 內必須恰好有一個
   `wazuh-syscheckd`（執行檔 `/var/ossec/bin/wazuh-syscheckd`），而且它的 starttime 不早於該時間點；比時間點更早的
   syscheckd 在重啟後仍在，代表重啟沒有換掉它，立刻 typed refusal（不等）。其餘條件在 `READY_WAIT`（60 秒）內輪詢，到期時
-  依成立的那一個各自 typed refusal（見下）。最壞耗時：plugin 60 + listener 30 + settle 120 + (3) 的 60 + 第二次 settle 120
-  （只在 (3) 的時限用盡之後）+ 重啟（最多 120）+ 重啟後的 60 秒。no-op 路徑（endpoint 有 listener 且 syscheckd 已連線）：
+  依成立的那一個各自 typed refusal（見下）。最壞耗時：plugin 60 + listener 30 + settle 465 + (3) 的 60 + 第二次 settle 465
+  （只在 (3) 的時限用盡之後）+ 重啟（最多 375：stop 45＋start 預算 300＋30 的餘量）+ 重啟後的 60 秒
+  （Issue #475 之前：settle 120、重啟 120）。no-op 路徑（endpoint 有 listener 且 syscheckd 已連線）：
   不探測 agent 服務、不送訊號、不重啟、不讀 `auditctl`；這條路徑唯一新增的動作是一次唯讀的 `/proc/uptime` 讀取（讀不到則
   fail closed）。pilot 不對任何 Wazuh 行程送訊號或殺掉，唯一的動作是那一次 `systemctl restart`。
 - 下列情形以 typed refusal 讓套用失敗，既有 rescue 隨後執行（rescue 永遠不重啟 auditd，SIGHUP 不回復）：
@@ -343,8 +372,9 @@ V ≤ M。
 | C9  | register  | 已完成向 manager 註冊（`client.keys` 非空）                             | 0        | sh -c 'test -s /var/ossec/etc/client.keys && echo 0 || echo 1' |
 | C10 | functional | 套件與 native agent release 相同、exact package 受 native hold／versionlock 保護、服務 active、沒有未完成交易 | 0 | sh -c 'if test -f /etc/debian_version; then wazuh_family=Debian; elif test -f /etc/redhat-release; then wazuh_family=RedHat; else exit 1; fi; /usr/local/sbin/pilot-wazuh-transaction agent-verify --family "$wazuh_family" >/dev/null && echo 0 || echo 1' |
 | C11 | functional | EL：who-data endpoint 是 socket，有 listener，且 `wazuh-syscheckd` 已連線（endpoint 路徑上有 LISTEN，以及 ESTAB 的 server 端，其 inode 與 `wazuh-syscheckd` 的 ESTAB client 互指；不看 listener 是哪個程序）；非 RPM 主機（Debian family）此列不涵蓋（直接為 0） | 0 | if command -v rpm >/dev/null 2>&1; then if test -S /var/ossec/queue/sockets/audit && ss -xHap 2>/dev/null | awk -v e=/var/ossec/queue/sockets/audit '$2=="LISTEN" && $5==e {l=1} $2=="ESTAB" && $5==e {s[$6" "$8]=1} $2=="ESTAB" && /wazuh-syscheckd/ {c[$8" "$6]=1} END {if (l) for (k in s) if (k in c) exit 0; exit 1}'; then echo 0; else echo 1; fi; else echo 0; fi |
+| C12 | service | `wazuh-agent.service` 的有效 start 預算（`TimeoutStartUSec`）是 pilot 設定的 5 分鐘（300 秒）；operator 的 `override.conf` 改回 45 秒時此列 FAIL（見 §2「agent 啟動預算」） | 0 | systemctl show wazuh-agent -p TimeoutStartUSec 2>/dev/null | grep -qx 'TimeoutStartUSec=5min'; echo $? |
 
-> C1–C11 全部用**正邏輯 rc**（`; echo $?` 或原生 rc），C9 用
+> C1–C12 全部用**正邏輯 rc**（`; echo $?` 或原生 rc），C9 用
 > `sh -c '... && echo 0 || echo 1'` 讓外層指令恆回 0，避免「未註冊」的合法
 > FAIL 判定結果被 ansible ad-hoc 誤判成 task FAILED（見
 > `verification-spec-template.md` 陷阱 1）。
@@ -383,25 +413,36 @@ V ≤ M。
 > 需要 verify 時的 privilege escalation（`ss ` 觸發 `spec.NeedsBecome`）。檢查它是否會誤判：用 `pilot verify
 > --probe '<cmd>' -i <inv> -l <host>` 在同一條管線下看實際 rc 與 stdout，不要憑猜測改 Expected。
 
+> C12（Issue #475）驗證 `wazuh-agent.service` **有效的** start 預算：`systemctl show wazuh-agent -p TimeoutStartUSec`
+> 與 `TimeoutStartUSec=5min` 整行比對（`grep -qx`），單一整數 rc。它讀 systemd 載入後的有效值，所以 pilot 的 drop-in
+> 沒被載入（檔案在但 `daemon-reload` 沒做）、被 operator 的 `override.conf`（例如 `TimeoutStartSec=45`）蓋掉、或
+> unit 不存在（systemd 顯示它自己的預設值）都會 FAIL，不會因為檔案存在就 PASS；`systemctl` 不存在時管線沒有輸出，
+> `grep` 回 1，也是 FAIL。這個 row 只讀 systemd 的有效狀態，不需要 root。
+> **未以原生擷取證實的一點**：`5min` 是 300 秒的顯示文字。本 spec 只擷取過 45 秒的 `45s`（Ubuntu 24.04 與 AlmaLinux 9，
+> `internal/spec/testdata/native-captures/systemctl-show-wazuh-agent-timeouts.*`）；systemd 的時間格式化把整數分鐘寫成 `Nmin`，
+> 預期是 `5min`，但要等 target 實跑（含故意放 `TimeoutStartSec=45` 的 operator override 看它 FAIL）確認。
+> 若實測顯示別的文字，要先改這個 row 與 `TestRegression_WazuhAgentStartBudgetHasOneSource`，不要放寬 Expected。
+
 ## 3. 證據收集
 
 - 工具：`go run ./cmd/pilot vm-target verify --name wazuh-fim docs/verification/wazuh-fim.md`
 - 輸出格式：`.verification/wazuh-fim-<UTC>.{ndjson,md}`
-- 預期 row 數：11（C1–C11）
+- 預期 row 數：12（C1–C12）
 
 ## 4. PASS / FAIL 規則
 
-- 全部 C1–C11 `status=pass` → **PASS**
+- 全部 C1–C12 `status=pass` → **PASS**
 - 任一 `status=fail` → **FAIL**，列出 fail id + actual + want
 
 ## 5. 例外與已知偏差
 
 | ID | 例外內容 | 適用環境 | 期限 |
 |----|---------|---------|------|
-| C7, C8, C9 | 這三條的前提是套用時提供了 `wazuh_manager_host`（見 §1.5，選填）。若 manager 尚未存在、套用時未帶這個變數，playbook 會跳過 `/etc/hosts` pin 與註冊，C7–C9 在 `pilot verify` 會回報 `fail`——這是**預期行為**，不是 bug：此時應驗證 C1–C6、C10 與 C11（本機 FIM 規則、服務、native version／pin 與 EL 的本機 who-data endpoint），待 manager 就緒、補跑一次 apply 帶上 `wazuh_manager_host` 後再驗全部 11 條 | 無 manager 的獨立部署 / manager 尚未就緒的過渡期 | 補上 `wazuh_manager_host` 並重新 apply 後即解除 |
+| C7, C8, C9 | 這三條的前提是套用時提供了 `wazuh_manager_host`（見 §1.5，選填）。若 manager 尚未存在、套用時未帶這個變數，playbook 會跳過 `/etc/hosts` pin 與註冊，C7–C9 在 `pilot verify` 會回報 `fail`——這是**預期行為**，不是 bug：此時應驗證 C1–C6、C10、C11 與 C12（本機 FIM 規則、服務、native version／pin、EL 的本機 who-data endpoint 與 agent 的 start 預算），待 manager 就緒、補跑一次 apply 帶上 `wazuh_manager_host` 後再驗全部 12 條 | 無 manager 的獨立部署 / manager 尚未就緒的過渡期 | 補上 `wazuh_manager_host` 並重新 apply 後即解除 |
 | C9 | 本 spec 只驗證「client.keys 非空」（agent 端已取得憑證），**不**驗證「manager 端也認得這把憑證、連線真的建立成功」——那需要去 manager 端跑 `agent_control -l` 或看 `wazuh-remoted` 的連線狀態，屬於跨主機 Shape 3 cross-check，做法見 `docs/runbooks/wazuh-fim.md` §4 | 所有環境 | 永久（設計如此，非暫時偏差） |
 | C5 | 只驗證「至少一個目錄設定 whodata」，不驗證特定站台實際監控的路徑清單是否符合預期（那是逐主機的 `wazuh_fim_directories` 設定責任，見 §1.5）；若要確保某台主機**一定**監控了某個特定路徑，需要另外針對該主機寫查核（例如部署後手動 `grep` 確認），不在本通用 spec 範圍內 | 所有環境 | 永久（設計如此，非暫時偏差） |
 | C11 | 只涵蓋 EL（RedHat family）：Debian family 直接為 0，不斷言任何 who-data 狀態（Ubuntu 22.04 的 `builtin_af_unix` 與 aarch64 依維護者決定不在涵蓋範圍）；不要求 kernel `wazuh_fim` watch（穩態 no-op 與 verify 不依賴它；在 #324 之前 `audit-log-forwarding` 的 `augenrules --load` 會把 watch 清為 0，現在由該模組的 C23 驗證）；不辨識 listener 是哪個程序，只證明 endpoint 的 server 端與 `wazuh-syscheckd` 互相連線 | 所有環境 | 永久（設計如此：watch 由 `audit-log-forwarding` 的 C23 驗證，本 row 的穩態判斷不依賴另一個模組的行為）；Debian family 不由本 row 涵蓋 |
+| C12 | 只驗證 systemd 載入的有效 `TimeoutStartUSec`＝`5min`，不驗證 agent 真的能在 300 秒內啟動完（那取決於主機負載）；operator 在 `override.conf`（或任何排在 `10-pilot-start-timeout.conf` 之後的 drop-in）刻意設了別的值時，此列 FAIL，這是預期行為：要保留自己的值，請在 target evidence 的未涵蓋項目載明，不要放寬 Expected；`5min` 的顯示文字尚未以原生擷取證實（見 §2 末的說明） | 所有環境 | `5min` 文字由 target 實跑確認後解除（其餘永久，設計如此） |
 | — | Enrollment 使用開放式註冊（manager 端 `use_password=no` 出廠預設），見 `wazuh-manager.md` §5 對應說明 | sandbox / demo | 正式站台上線前檢討 |
 
 ## 6. Playbook 對應
@@ -420,10 +461,11 @@ V ≤ M。
 | C9 | `agent-auth -m wazuh-manager`（只在 `client.keys` 為空且 manager 已提供時執行一次） | 非「每次都跑」，避免每次 apply 都重新註冊、破壞冪等性 |
 | C10 | coordinator `agent-verify`（native release、exact pin、服務 active） | 在設定區塊之外執行：驗證失敗不會觸發設定 rollback |
 | C11 | Step 11a：coordinator `agent-whodata-ensure`（只在 RedHat family 的一般套用、`--check` 不執行）：endpoint 已有 listener 且 syscheckd 已連線則只驗證；listener 在但未連線則重啟一次 agent；endpoint 不存在且 plugin `active = yes` 則對 auditd 主程序送一次 SIGHUP、等 endpoint、重啟一次 agent、再證明連線與至少一條 `wazuh_fim` watch | 排在 Step 11 的 agent 重啟之後、Step 11b／C10 之前，在一般套用的 rollback block 之內；單獨 `--tags C11` 可重跑；typed refusal 讓套用失敗，rescue 不重啟 auditd、不回復 SIGHUP；Debian family 不執行 |
+| C12 | Step 4：coordinator `agent-start-budget-ensure`（在 writer／component lock 之下建立 `10-pilot-start-timeout.conf`，只有 `TimeoutStartSec=300`，之後 `systemctl daemon-reload`；`--check` 不執行）；復原路徑（`wazuh_recovery_owner`）在 `agent-recovery` 之前執行同一個動作 | 排在任何可能啟動或重啟 agent 的步驟之前（Step 4a 安裝、Step 10 設定、Step 11 重啟、Step 11a、復原路徑），tags 涵蓋它之後所有帶 agent 啟動的 row tag（C1、C2、C3、C4、C11、C12）；drop-in 不在 rollback 範圍，rollback、hotfix、decommission 之後仍在 |
 
 ## 7. SOP
 
-### 7.1 標準情境：manager 已存在（註冊啟用，驗證全部 11 條）
+### 7.1 標準情境：manager 已存在（註冊啟用，驗證全部 12 條）
 
 > **Issue #244 起的前提**：啟用 enrollment 時，manager 必須是**同一份 inventory** 的 host
 > （`wazuh-manager` group 或 `wazuh_manager_inventory_host`），apply 才能在動 agent 之前讀它的
@@ -474,7 +516,7 @@ go run ./cmd/pilot vm-target exec --name wazuh-fim -- \
 ```bash
 go run ./cmd/pilot vm-target run --name wazuh-fim \
     playbooks/apply/wazuh-fim-apply.yml
-# verify 時 C7-C9 預期 fail（見 §5），檢查 C1-C6、C10 與 C11 是否全 pass
+# verify 時 C7-C9 預期 fail（見 §5），檢查 C1-C6、C10、C11 與 C12 是否全 pass
 
 # 之後 manager 就緒：
 go run ./cmd/pilot vm-target run --name wazuh-fim \
@@ -505,3 +547,4 @@ go run ./cmd/pilot vm-target run --name wazuh-fim \
 | 2026-11-12 | Issue #324 | 文件修正（無 Expected 變更，不新增、不收緊、不放寬任何 row）：「已知限制（其他元件）」改記 2026-11-12 在拋棄式 Ubuntu 24.04.4 VM 以 BASE 量到的 Wazuh 自癒行為（前兩次清除自行補回、連續第三次起退回 real-time 且不再恢復），EL 9.8 上 Step 8b 的 SIGHUP 已量過不是擾動，並明記既有的 EL 順序缺口（audit-log-forwarding 的 SIGHUP 先於 Wazuh agent 套件安裝 `af_wazuh.conf`，同機全新鏈套用後 endpoint 尚未 live，之後需要 `pkill -HUP -x auditd`；這個缺口已由 Issue #323 修復，不屬於 #324，與 main 整合後的鏈實跑見 `docs/evidence/audit-log-forwarding/LATEST.md`）。 | pilot |
 | 2026-11-12 | Issue #323 | EL 的一般套用建立 who-data endpoint，否則套用失敗：RedHat family 的 Step 4 安裝 `audispd-plugins`（C2 的 EL 檢查收緊為 `rpm -q audit audispd-plugins`）；新增 Step 11a（tag C11，只在 RedHat family 的一般套用）以 coordinator `agent-whodata-ensure` 在 agent 最後一次服務變更之後確保 endpoint：已存在且 syscheckd 已連線則不變更；listener 在但未連線則重啟一次 agent；endpoint 不存在且 plugin 啟用則一次 SIGHUP、等待、一次 agent 重啟並證明連線與至少一條 watch；其餘情形 typed refusal。新增 C11（EL；endpoint 為 socket 且 `wazuh-syscheckd` 已連線；不看 listener 程序、不要求 watch，原因見 §2 與 #324；Debian family 不涵蓋）。row 數 10 → 11；C1–C10 的 ID 與 Expected 不變，C2 的 EL 檢查收緊，沒有放寬任何 Expected。受控升級的 admission gate 不變；舊的 EL 主機須先完成一次一般套用才能升級。原生驗收以各 candidate 的 target evidence 為準（`docs/evidence/wazuh-fim/`）。 | pilot |
 | 2026-11-16 | Issue #330 | 文件更新（無 Expected 變更，不新增、不收緊、不放寬任何 row；C11 的文字不變；版本不變）：§2 Step 11a 補記重啟 `wazuh-agent` 前後的條件。agent 自己的 `restart.sh agent reload` 與 pilot 的 `systemctl restart` 重疊時，重啟被併入進行中的 job，舊 syscheckd 倖存；coordinator 現在先記下 endpoint 第一次被觀察到有 listener 的開機時鐘時間點，有上限（`SETTLE_WAIT`＝120 秒，fail-closed）地等 `wazuh-agent.service` 沒有進行中的 reload/restart，再看一次 syscheckd：恰好一個且不早於該時間點（reload 在 endpoint 之後啟動的）就不重啟、不殺，給它 `READY_WAIT` 就緒；時限內沒就緒才再確認一次 settle（不 settle 就以同一個 typed refusal 拒絕、不重啟），再最多重啟一次；沒有、多於一個、或比時間點早的 syscheckd 則在第一次 settle 之後直接最多重啟一次。重啟後要求恰好一個起始時間不早於該時間點的 syscheckd，並把原本單一的「stream 或 watch 沒有出現」拒絕拆成各自固定訊息的 typed refusal。第一版（只等 reload 結束再重啟）在 vm-target 實跑中，重啟殺掉了 reload 啟動、已啟動 who-data engine 而未就緒的 syscheckd，下一個 syscheckd 的 audit health check 失敗而沒有 watch；這是相關性，機制未證明，本列只據此記載行為，不宣稱機制。`changed` 只在本次送出 SIGHUP 或重啟時為 true；no-op 路徑除了一次唯讀的 `/proc/uptime` 讀取（讀不到則 fail closed）外沒有新動作（不探測 agent 服務、不送訊號、不重啟、不讀 `auditctl`），Debian 不變。既有 rescue 未改：同一次套用若也改了 `ossec.conf` 或 `/etc/hosts`，它還原檔案後仍會重啟 agent。實跑的 sanitized record 見 `docs/evidence/wazuh-fim/LATEST.md` 列出此變更時所指的那份。 | pilot |
+| 2026-12-08 | Issue #475 | 新增 C12（row 數 11 → 12；C1–C11 的 ID 與 Expected 不變，沒有放寬任何 Expected）並新增 §2「agent 啟動預算」：上游 `wazuh-agent.service` 的 `TimeoutSec=45`（start 與 stop 共用）讓啟動較慢的 agent 以 `Result=timeout` 結束，套用失敗、rescue 又把服務停用。套用在任何可能啟動或重啟 agent 的步驟之前，由 coordinator 的 `agent-start-budget-ensure`（writer／component lock 之下）寫入一個固定 drop-in `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`（只有 `TimeoutStartSec=300`，常數不是 inventory 變數，`TimeoutStopSec` 不變，排在 `override.conf` 之前所以 operator 的 override 勝出）並 `daemon-reload`；寫入成功但 reload 失敗由 `NeedDaemonReload` 在下一次重試。drop-in 不隨 rollback、hotfix 或 decommission 移除。pilot 等待 agent 的時限同步：start 等待 90 → 330 秒、restart 等待 90／120 → 375 秒、Step 11a 的 `SETTLE_WAIT` 120 → 465 秒（皆由預算推導，常數只有 coordinator 一份）。C12 以 `systemctl show wazuh-agent -p TimeoutStartUSec` 整行比對 `TimeoutStartUSec=5min`，讀 systemd 的有效值，單一整數 rc；`5min` 的顯示文字尚未以原生擷取證實（只擷取過 `45s`），由 target 實跑確認。未涵蓋：超過 300 秒才啟動完的 agent 仍在預算到期時失敗並 rollback；hotfix 的 stop 逾時殘留與 manager 重新註冊；`--check` 的擬真度。 | pilot |

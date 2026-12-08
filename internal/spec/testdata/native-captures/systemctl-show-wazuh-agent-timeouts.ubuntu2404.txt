@@ -1,0 +1,14 @@
+# Ubuntu 24.04 disposable vm-target VM, systemd 255 (255.4-1ubuntu8.16), read-only, 2026-12-08 (Issue #475). The agent was
+# inactive at capture time and the unit file was no longer on disk (the package had been removed) but the unit was still
+# loaded, so this is the effective view of the upstream wazuh-agent.service defaults with no pilot drop-in and no operator
+# override. Nothing was mutated. No secrets.
+# `systemctl show wazuh-agent -p Type -p KillMode -p TimeoutStartUSec -p TimeoutStopUSec -p Result -p ExecMainStatus -p LoadState -p ActiveState`
+# The return code was not recorded. The lines are in systemd's own output order.
+Type=forking
+TimeoutStartUSec=45s
+TimeoutStopUSec=45s
+Result=success
+ExecMainStatus=0
+KillMode=process
+LoadState=loaded
+ActiveState=inactive
