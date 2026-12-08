@@ -37,12 +37,24 @@ IDENTITY_COMMON = ("revision", "tree", "dirty", "run_id", "run_attempt", "go_ver
 PROVENANCE = ("dirty", "go_version", "platform", "revision", "run_attempt", "run_id", "tree")
 # The groups whose partition reads measured weights: the ones with a fixed package.
 WEIGHT_GROUPS = ("spec", "cmd")
+# The most shards one spec or cmd group may have (load_config; rest is always one). Every shard
+# is one Go job in each ansible lane (test and test-ansible-22), so a group that needs more than
+# this many has first to be looked at (which tests take the time, can they be cut or sped up),
+# not given one more job. The fewest shards a group needs for the go test -timeout is decided
+# by scripts/tests/test_ci_go_test_shards.py::PlannedBudgetTests, whose failure names the number
+# (min_shards_within_budget) and says so when even this many do not fit. Raise the limit here,
+# deliberately, when that is the answer (TESTING.md 1.1).
+MAX_SHARDS_PER_GROUP = 6
 # Stale-weights guard (TESTING.md 1.1). U is the share of a group's measured top-level test
 # time that ran without a committed weight when its partition was planned. verify-run warns
 # at WARN_UNKNOWN_PERCENT or when one unweighted test ran WARN_UNKNOWN_TEST_SECONDS or more;
-# enforce-freshness (main pushes only) fails at ENFORCE_UNKNOWN_PERCENT. With 3 spec shards the
-# largest shard is about T(1 + 2U)/3 and runs slower on a busy runner, so 25% is where a 45m
-# go test timeout stops having room; 20% leaves some for growth, 10% is the early signal.
+# enforce-freshness (main pushes only) fails at ENFORCE_UNKNOWN_PERCENT. With T the measured
+# top-level time of a group and N its shards, the weighted tests spread evenly (T(1 - U)/N per
+# shard) while the unweighted ones are planned at a default 1000 ms and can all land in one
+# shard, so the largest shard is about T(1 + (N - 1)U)/N and runs slower on a busy runner.
+# ENFORCE_UNKNOWN_PERCENT is the U where that leaves no room in the go test timeout; it was set
+# when spec had 3 shards and is not recomputed when T or N change, so check it against this
+# formula when they do. 20% leaves some room for growth, 10% is the early signal.
 WARN_UNKNOWN_PERCENT = 10
 ENFORCE_UNKNOWN_PERCENT = 20
 WARN_UNKNOWN_TEST_SECONDS = 120
@@ -63,7 +75,7 @@ LISTED_RUNS = 100
 # Every gh call is bounded (AGENTS.md 5.8); a hung or failed call is an explicit failure.
 GH_TIMEOUT_SECONDS = 120
 REFRESH_DIRECTORY = ROOT / ".verification/go-weights"
-# The shards of the groups the weights come from: spec-1-of-3, cmd-2-of-2, or spec when unsharded.
+# The shards of the groups the weights come from: spec-1-of-4, cmd-2-of-2, or spec when unsharded.
 WEIGHT_SHARD = re.compile(r"(?:spec|cmd)(?:-[1-9][0-9]{0,2}-of-[1-9][0-9]{0,2})?")
 
 
@@ -87,8 +99,10 @@ def load_config(path=CONFIG):
         if not isinstance(row, dict) or set(row) != {"package", "shards"} or row["package"] != package:
             raise ValueError(f"invalid package for {group}")
         count = row["shards"]
-        if type(count) is not int or not 1 <= count <= (1 if group == "rest" else 3):
-            raise ValueError(f"invalid shard count for {group}")
+        limit = 1 if group == "rest" else MAX_SHARDS_PER_GROUP
+        if type(count) is not int or not 1 <= count <= limit:
+            where = "rest is always one shard" if group == "rest" else "the limit is MAX_SHARDS_PER_GROUP in scripts/ci-go-test-shards.py"
+            raise ValueError(f"invalid shard count for {group}: it takes 1 to {limit} shards ({where}; TESTING.md 1.1)")
     return value
 
 
@@ -177,6 +191,29 @@ def partition(names, total, measured):
         raise ValueError("partition does not cover every test exactly once")
     return {"discovered": sorted(names), "shards": bins, "weights_ms": costs,
             "totals_ms": totals, "unknown": unknown, "obsolete_weights": obsolete}
+
+
+def largest_planned_shard_seconds(names, measured, count):
+    """The planned seconds of the largest of `count` shards: the real partition(), not a copy of it."""
+    return max(partition(names, count, measured)["totals_ms"]) / 1000
+
+
+def min_shards_within_budget(names, measured, timeout_seconds, share, limit=None):
+    """The fewest shards (1..limit, default MAX_SHARDS_PER_GROUP) whose largest planned shard is at most share x timeout_seconds.
+
+    None means that not even `limit` shards fit (nor one shard per test, when the group has fewer
+    tests than `limit`): the answer is then not a bigger number, it is to look at the tests or to
+    raise MAX_SHARDS_PER_GROUP on purpose. Nothing is ever cut down to the limit. partition() is
+    not guaranteed to get better with every extra shard, so this is the fewest that fits, which is
+    what the caller reports, not a claim about larger counts.
+    """
+    limit = MAX_SHARDS_PER_GROUP if limit is None else limit
+    if not names:
+        raise ValueError("invalid or empty partition")
+    for count in range(1, min(limit, len(names)) + 1):
+        if largest_planned_shard_seconds(names, measured, count) <= share * timeout_seconds:
+            return count
+    return None
 
 
 def load_weights(path):

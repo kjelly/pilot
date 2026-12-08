@@ -105,9 +105,16 @@ Makefile 的 `go test -timeout` 是同一個決定記在兩個地方，由
 ci-workflow-test`）用真正的 `partition()`、已提交的權重與 Makefile 的 `-timeout`
 檢查：每個 spec/cmd group（包含被改回單一 shard 的）最大的 planned shard 不可超過
 `-timeout` 的 75%。權重更新後這個測試變紅，代表該增加 `shards`，不是拉長
-`-timeout`。package selector 使用 race build 的 package 清單，新增 package 自動
-進入 rest。callback、skill、duplicate-key 與 Go fixture 測試都只在唯一的 rest entry
-執行。
+`-timeout`；失敗訊息用同一個 `partition()`（`min_shards_within_budget`）算出讓最大
+planned shard 回到 75% 以內的最小片數 N，並寫明把該 group 的 `shards` 改成 N。
+每個 group 的 `shards` 有上限 `MAX_SHARDS_PER_GROUP`（定義在
+`scripts/ci-go-test-shards.py`，`load_config` 用它檢查設定檔；rest 固定一組）：每一片
+在兩條 ansible lane 各是一個 Go job，所以需要的片數超過上限時，訊息會說「over the
+limit」而不是給出更大的數字，這時先處理測試（哪些測試佔了時間、能否拆開或加速），
+確實需要時才在該檔明確調高上限。設定檔裡超過上限的 `shards` 會被 `load_config`
+拒絕，訊息指向這個常數，`matrix` 也產生不出來。package selector 使用 race build 的
+package 清單，新增 package 自動進入 rest。callback、skill、duplicate-key 與 Go fixture
+測試都只在唯一的 rest entry 執行。
 
 [ci-go-test-weights.json](scripts/ci-go-test-weights.json) 保存 top-level 測試的
 毫秒權重（每個測試取所有來源 run 的中位數）及每個來源 run 的 candidate、run、
@@ -178,7 +185,10 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
 
 PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
 是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的
-過期規則，只看資料。看到警告或 main 上的失敗時：
+過期規則，只看資料。main 上的這個失敗不是測試壞了：它表示至少一個 group 有 20% 以上的
+測試時間是在沒有已提交權重的情況下排進 partition 的（預設權重 1,000 ms 會讓最重的測
+試集中到同一片，那一片逼近 `-timeout`），失敗的是 `Enforce fresh Go shard weights`
+步驟，所有 shard 的測試結果本身仍已核對並上傳。看到警告或 main 上的失敗時：
 
 ```bash
 make ci-go-weights-refresh                                   # 最近 5 次已完成、shard artifacts 通過核對的 main push CI run；可用的不到 3 次就失敗
@@ -210,6 +220,11 @@ main 變紅時的處理步驟：
 1. 跑 `make ci-go-weights-refresh`，確認輸出採用的 run 與略過的 run（及原因）。
 2. 檢查 `scripts/ci-go-test-weights.json` 的變更，當一般變更提交並跑完整 CI；提交前
    也跑 `make ci-workflow-test`（planned-budget 測試用新權重重算最大 shard）。
+   新權重通常比舊的更接近實際耗時，所以 planned-budget 在這一步變紅是預期內的：
+   依它的訊息把 `scripts/ci-go-test-shards.json` 對應 group 的 `shards` 增加到訊息指
+   定的片數，與權重放在同一個變更（不是拉長 `-timeout`）；訊息說超過上限時，依上文
+   先處理測試或明確調高 `MAX_SHARDS_PER_GROUP`。權重來源 run 的片數不必等於目前的
+   設定：每個 run 依它自己的 manifest 核對，改片數後仍能更新權重。
 3. Actions artifact 只保留 7 天，過期的 run 會被略過並印出原因，所以要在權重警告或
    main 失敗出現後趁 artifacts 還在時更新。main 超過 7 天沒有新的 push，artifacts
    都過期而可用的 run 不到下限時，對 main 最新的那次 run 用「Re-run all jobs」
