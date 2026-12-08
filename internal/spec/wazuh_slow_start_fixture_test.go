@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -173,8 +174,8 @@ func (h *slowStartRun) fail() string {
 	return filepath.Join(h.dir, "d", "zz-pilot-test-fail-start.conf")
 }
 
-// run applies the fixture with the given extra vars and returns (exit error, combined output); h.changed is the PLAY RECAP's changed count.
-func (h *slowStartRun) run(check bool, extra ...string) (error, string) {
+// run applies the fixture with the given extra vars and returns (combined output, exit error); h.changed is the PLAY RECAP's changed count.
+func (h *slowStartRun) run(check bool, extra ...string) (string, error) {
 	h.t.Helper()
 	args := []string{"-i", "localhost,", h.playbk,
 		"-e", "slow_start_dropin_dir=" + filepath.Join(h.dir, "d"),
@@ -190,11 +191,15 @@ func (h *slowStartRun) run(check bool, extra ...string) (error, string) {
 	cmd.Env = append(os.Environ(), "ANSIBLE_HOME="+filepath.Join(h.dir, "home"), "ANSIBLE_LOCALHOST_WARNING=False", "ANSIBLE_NOCOLOR=1")
 	out, err := cmd.CombinedOutput()
 	if m := regexp.MustCompile(`localhost\s*: ok=\d+\s+changed=(\d+)`).FindStringSubmatch(string(out)); m != nil {
-		fmt.Sscanf(m[1], "%d", &h.changed)
+		n, convErr := strconv.Atoi(m[1])
+		if convErr != nil {
+			h.t.Fatalf("the PLAY RECAP's changed count %q is not a number: %v", m[1], convErr)
+		}
+		h.changed = n
 	} else {
 		h.changed = -1
 	}
-	return err, string(out)
+	return string(out), err
 }
 
 func (h *slowStartRun) reloads() int {
@@ -234,7 +239,7 @@ func TestRegression_WazuhFimSlowStartFixtureModes(t *testing.T) {
 	apply := func(t *testing.T, h *slowStartRun, wantChange bool, extra ...string) {
 		t.Helper()
 		before := h.reloads()
-		if err, out := h.run(false, extra...); err != nil {
+		if out, err := h.run(false, extra...); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		if wantChange {
@@ -298,7 +303,7 @@ func TestRegression_WazuhFimSlowStartFixtureModes(t *testing.T) {
 		t.Parallel()
 		for _, mode := range []string{"present", "fail", "absent"} {
 			h := newSlowStartHarness(t)
-			if err, out := h.run(true, "slow_start_mode="+mode); err != nil {
+			if out, err := h.run(true, "slow_start_mode="+mode); err != nil {
 				t.Fatalf("mode %s in check mode: %v\n%s", mode, err, out)
 			}
 			expect(t, h, "", "")
@@ -310,7 +315,7 @@ func TestRegression_WazuhFimSlowStartFixtureModes(t *testing.T) {
 		h := newSlowStartHarness(t)
 		apply(t, h, true, "slow_start_mode=present")
 		before := h.reloads()
-		if err, out := h.run(true, "slow_start_mode=absent"); err != nil {
+		if out, err := h.run(true, "slow_start_mode=absent"); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		expect(t, h, slowText, "")
@@ -322,7 +327,7 @@ func TestRegression_WazuhFimSlowStartFixtureModes(t *testing.T) {
 		t.Parallel()
 		for _, extra := range [][]string{{"slow_start_mode=bogus"}, {"slow_start_seconds=0"}, {"slow_start_seconds=3601"}, {"slow_start_seconds=abc"}, {"slow_start_seconds=-5"}, {"slow_start_mode=fail", "slow_start_seconds=abc"}} {
 			h := newSlowStartHarness(t)
-			if err, _ := h.run(false, extra...); err == nil {
+			if _, err := h.run(false, extra...); err == nil {
 				t.Fatalf("%v was accepted", extra)
 			}
 			expect(t, h, "", "")

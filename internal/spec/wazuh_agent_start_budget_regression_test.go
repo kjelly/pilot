@@ -76,12 +76,12 @@ func pyMatchClose(src string, open int) int {
 	stack := []byte{closer[src[open]]}
 	for i := open + 1; i < len(src); i++ {
 		c := src[i]
-		switch {
-		case c == '#':
+		switch c {
+		case '#':
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
-		case c == '\'' || c == '"':
+		case '\'', '"':
 			triple := strings.Repeat(string(c), 3)
 			if strings.HasPrefix(src[i:], triple) {
 				end := strings.Index(src[i+3:], triple)
@@ -96,9 +96,9 @@ func pyMatchClose(src string, open int) int {
 					i++
 				}
 			}
-		case c == '(' || c == '[' || c == '{':
+		case '(', '[', '{':
 			stack = append(stack, closer[c])
-		case c == ')' || c == ']' || c == '}':
+		case ')', ']', '}':
 			if c != stack[len(stack)-1] {
 				return -1
 			}
@@ -657,7 +657,7 @@ func TestRegression_WazuhAgentStartBudgetPrecedesEveryStartSite(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() || !(strings.HasSuffix(path, ".yml") || strings.HasSuffix(path, ".yaml")) || strings.Contains(filepath.ToSlash(path), "/tasks/") || strings.Contains(filepath.ToSlash(path), "/files/") {
+			if d.IsDir() || (!strings.HasSuffix(path, ".yml") && !strings.HasSuffix(path, ".yaml")) || strings.Contains(filepath.ToSlash(path), "/tasks/") || strings.Contains(filepath.ToSlash(path), "/files/") {
 				return nil
 			}
 			raw, err := os.ReadFile(path)
@@ -1026,12 +1026,12 @@ func startBudgetProblems(s startBudgetSources) []string {
 	}
 	if m := regexp.MustCompile(`slow_start_dropin: \S+/(\S+)\n`).FindStringSubmatch(s.fixture); m == nil {
 		add("fixture: no slow_start_dropin")
-	} else if !(m[1] > "override.conf" && "override.conf" > dropin[strings.LastIndex(dropin, "/")+1:]) {
+	} else if m[1] <= "override.conf" || "override.conf" <= dropin[strings.LastIndex(dropin, "/")+1:] {
 		add("fixture: %s must sort after override.conf, which sorts after pilot's drop-in, so it only adds delay and never decides the timeout", m[1])
 	}
 	if m := regexp.MustCompile(`slow_start_fail_dropin: \S+/(\S+)\n`).FindStringSubmatch(s.fixture); m == nil {
 		add("fixture: no slow_start_fail_dropin")
-	} else if !(m[1] > "override.conf" && "override.conf" > dropin[strings.LastIndex(dropin, "/")+1:]) {
+	} else if m[1] <= "override.conf" || "override.conf" <= dropin[strings.LastIndex(dropin, "/")+1:] {
 		add("fixture: %s must sort after override.conf, which sorts after pilot's drop-in, so it only fails the start and never decides the timeout", m[1])
 	}
 	if m := regexp.MustCompile(`(?m)^    slow_start_seconds: (\d+)$`).FindStringSubmatch(s.fixture); m == nil {
