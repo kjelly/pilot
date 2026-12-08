@@ -196,8 +196,8 @@ var hotfixLintConfigs = map[string]hotfixLintConfig{
 		observeIndex: 1,
 		allowedReads: map[string]string{
 			"migrate_info":           "inputs to the helper calls and the facts the result marker prints; the helper re-checks capacity under its writer claim (stop-source) before it stops anything",
-			"migrate_source_hosts":   "the inventory names of the source host, used to address the helper and to find the SIEM alias pin; no state of the host",
-			"migrate_target_address": "the address the operator gave for the target, an input, not an observation of host state",
+			"migrate_source_hosts":   "the source /etc/hosts content read in Play A, used only to derive the SIEM alias pin written to the target (additive, target side, before the source is stopped); it never decides whether to stop the source",
+			"migrate_target_address": "the target address (the inventory ansible_host when it is a numeric IPv4, else the gathered default address), used to address the send, the probe and the agent alias switch; it never decides whether to proceed, and a wrong address fails closed before cutover because the target host key is pinned from the target itself",
 			"migrate_version":        "compared with the target version after the move and printed in the marker; the version the operator confirmed is gated in Play A",
 		},
 	},
