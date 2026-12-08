@@ -454,10 +454,14 @@ func systemdScanFiles(t *testing.T, root string) map[string][]byte {
 // already-deployed pilot wrote (kjelly/pilot#502, TestRegression_WazuhJournalPinnedHelpersKeepTheirBytes):
 // recovery refuses a journal whose pinned helper differs from the tracked source, so a one-byte
 // change strands a held host. They keep the `--timestamp=us` they shipped with (no TZ=UTC) until #502
-// gives recovery a path that accepts the old digests; the same fix then applies to them. A new
+// gives recovery a path that accepts the old digests; the same fix then applies to them. Until then
+// their callers carry the fix (kjelly/pilot#534): every place that starts one of them in a mode that
+// reads the start time runs it under TZ=UTC and refuses an unreadable start time itself, and
+// TestRegression_PinnedStartTimeHelpersAreCalledUnderUTC
+// (pinned_helper_callers_utc_regression_test.go) fails for a caller that does not. A new
 // violating command, or a file whose count changes (up or down), fails: run systemctl under TZ=UTC,
 // or fix the count here with a reason. Each of the three has one site.
-const systemdPinnedReason = "pinned by SHA-256 into the Wazuh transaction journal (kjelly/pilot#502): a changed byte strands a held host; fix together with the recovery compatibility path, then drop this entry (kjelly/pilot#408 left it)"
+const systemdPinnedReason = "pinned by SHA-256 into the Wazuh transaction journal (kjelly/pilot#502): a changed byte strands a held host; kjelly/pilot#534 runs every caller of it under TZ=UTC (TestRegression_PinnedStartTimeHelpersAreCalledUnderUTC) and the caller refuses an unreadable start time, so drop this entry together with the recovery compatibility path of #502 (kjelly/pilot#408 left it)"
 
 var systemdTimestampAllowlist = map[string]string{
 	"playbooks/files/pilot-siem-relp-check::1": systemdPinnedReason,
@@ -509,14 +513,15 @@ func TestRegression_SystemdRealtimeTimestampsAreReadInUTC(t *testing.T) {
 	// The scan must be seeing the commands it exists for: the probes of the fix (shell in YAML, two
 	// commands each, with --timestamp=us and without, and a Python argument list), and the three
 	// pinned helpers.
-	if total < 14 {
-		t.Errorf("the scan found %d realtime-timestamp `systemctl show` commands, want at least 14 (ten in the five playbook probes, one in queue-check and the three pinned helpers); the scanner is broken or the probes moved", total)
+	if total < 16 {
+		t.Errorf("the scan found %d realtime-timestamp `systemctl show` commands, want at least 16 (twelve in the six playbook probes, one in queue-check and the three pinned helpers); the scanner is broken or the probes moved", total)
 	}
 	for rel, want := range map[string]int{
 		"playbooks/apply/freeipa-server-replica-apply.yml": 2,
 		"playbooks/apply/audit-log-forwarding-apply.yml":   2,
 		"playbooks/apply/log-server-apply.yml":             4,
 		"playbooks/apply/tasks/wazuh-alert-forward.yml":    2,
+		"playbooks/apply/tasks/rsyslog-relp-retire.yml":    2,
 		"playbooks/files/pilot-siem-queue-check":           1,
 	} {
 		sites := systemdScanFile(rel, files[rel])
@@ -529,7 +534,7 @@ func TestRegression_SystemdRealtimeTimestampsAreReadInUTC(t *testing.T) {
 			}
 		}
 	}
-	if compliant < 11 {
+	if compliant < 13 {
 		t.Errorf("only %d of the commands run under TZ=UTC; the fixed probes are not being recognised", compliant)
 	}
 }

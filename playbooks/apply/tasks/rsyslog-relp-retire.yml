@@ -1,9 +1,36 @@
 ---
 # Remove private material only after the daemon demonstrably uses the new
 # non-RELP config. In check mode a fresh target has no helper yet.
+#
+# The helper decides "the daemon runs the current config" from when rsyslog started, read from
+# `systemctl show` and date(1) with the TZ it is given. Its bytes are pinned (kjelly/pilot#502), so
+# this file does the two things around it (kjelly/pilot#534):
+#   - the helper runs under TZ=UTC: otherwise the start time ends in the local zone's abbreviation,
+#     which uutils date reads from its own table (CST is US Central, 14 h off in Asia/Taipei), and a
+#     config newer than rsyslog is judged loaded;
+#   - the start time must be readable as a UTC time stamp before the helper runs, and the play fails
+#     closed when it is not: an empty answer is read by `date -d ""` as midnight today, which makes a
+#     config older than today look loaded, and the keys below would be removed while the daemon still
+#     runs the old config. TZ=UTC makes every systemd version print `... UTC` (`--timestamp` is not
+#     needed: it is applied only from systemd 251, backported in 249.11 and 250.4).
+- name: "RELP: the rsyslog start time must be readable as UTC before key removal"
+  ansible.builtin.shell:
+    executable: /bin/sh
+    cmd: |
+      v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
+        v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
+      case "$v" in
+        *' UTC') date -d "$v" +%s.%N >/dev/null || exit 1 ;;
+        *) echo "cannot read when rsyslog started as a UTC time stamp: $v" >&2; exit 1 ;;
+      esac
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: "RELP: verify the non-TLS configuration is loaded before key removal"
   ansible.builtin.command:
     argv: [/usr/local/libexec/pilot-siem-relp-check, "{{ 'receiver' if siem_tls_role == 'receiver' else 'sender-config' }}"]
+  environment:
+    TZ: UTC
   changed_when: false
   when: not ansible_check_mode
 

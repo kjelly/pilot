@@ -142,13 +142,24 @@ def agent_plan(installed, manager, requested='', upgrade=False):
             'change': change, 'install': not installed, 'manager': manager}
 
 
+# The three pinned inspection helpers (pilot-wazuh-heartbeat inspect-reader, pilot-wazuh-delivery
+# local, which also runs pilot-siem-relp-check) read when rsyslog started from `systemctl show` and
+# date(1) in whatever zone they run in; their bytes are pinned by the journal (kjelly/pilot#502).
+# Without TZ=UTC the text ends in the local zone's abbreviation, which uutils date (the Ubuntu 25.10+
+# default) reads from its own table (CST is US Central, 14 h off in Asia/Taipei): the start time is
+# read late and a config newer than rsyslog is judged loaded. Only the three places that start a
+# pinned helper pass this (kjelly/pilot#534); the rest of the coordinator's commands keep the
+# caller's zone.
+PINNED_HELPER_ENV = {'TZ': 'UTC'}
+
+
 class Runner:
-    def run(self, argv, cwd=None, allowed=(0,), timeout=900, input=None, operation=None):
+    def run(self, argv, cwd=None, allowed=(0,), timeout=900, input=None, operation=None, env=None):
         label = operation or str(argv[0])
         try:
             result = subprocess.run([str(a) for a in argv], cwd=cwd, input=input,
                                     text=True, capture_output=True, timeout=timeout,
-                                    env=dict(os.environ, LC_ALL='C'))
+                                    env={**os.environ, 'LC_ALL': 'C', **(env or {})})
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Refused('operation unavailable or timed out: ' + label) from exc
         if result.returncode not in allowed:
@@ -4120,7 +4131,7 @@ class Reader:
         # /proc census (PreviewTools.remove), which retains scope and writer.
         arguments=['inspect-reader'] + ([] if loaded else ['--cold'])
         argv=preview_argv(self.preview_tools,'pilot-wazuh-heartbeat',self.checker_hash,*arguments) if self.preview_tools else [checker,*arguments]
-        return self.r.json(argv, timeout=40,
+        return self.r.json(argv, timeout=40, env=PINNED_HELPER_ENV,
                            operation='inspect effective owned reader baseline')
 
     def inspect(self, state=None, loaded=True):
@@ -4438,7 +4449,7 @@ class Reader:
         if self.preview_tools:
             argv=preview_argv(self.preview_tools,'pilot-wazuh-delivery',self.request.get('tools',{}).get('pilot-wazuh-delivery'),
                   'local','--preview-tools-json',json.dumps(self.preview_tools.value,sort_keys=True))
-        self.r.run(argv,timeout=50,operation=operation)
+        self.r.run(argv,timeout=50,env=PINNED_HELPER_ENV,operation=operation)
 
     def use(self, item):
         value = item['reader']
@@ -5076,7 +5087,7 @@ class ReplayReceipt:
                 for name in sorted(self.preview_tools.NAMES):preview_tool(self.preview_tools,name,retained.get(name))
             if not value:
                 if action == 'verify':
-                    self.r.run(['/usr/local/libexec/pilot-wazuh-delivery', 'local'], timeout=50,
+                    self.r.run(['/usr/local/libexec/pilot-wazuh-delivery', 'local'], timeout=50, env=PINNED_HELPER_ENV,
                                operation='selected precommit local C11')
                 return {'pending': False}
             if action == 'admit':

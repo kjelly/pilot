@@ -98,7 +98,7 @@ while True:
         for host in ['aq-ubuntu', 'aq-el']:
             print(host, remote(args.pilot, host, '''
 import subprocess
-r=subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','sender'],capture_output=True,text=True,timeout=20)
+r=subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','sender'],capture_output=True,text=True,timeout=20)
 assert r.returncode!=0,(r.stdout,r.stderr)
 print('C22_without_RELP_ACK=REFUSED')
 ''').strip(), flush=True)
