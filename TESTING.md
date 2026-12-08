@@ -186,9 +186,10 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
 PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
 是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的
 過期規則，只看資料。main 上的這個失敗不是測試壞了：它表示至少一個 group 有 20% 以上的
-測試時間是在沒有已提交權重的情況下排進 partition 的（預設權重 1,000 ms 會讓最重的測
-試集中到同一片，那一片逼近 `-timeout`），失敗的是 `Enforce fresh Go shard weights`
-步驟，所有 shard 的測試結果本身仍已核對並上傳。看到警告或 main 上的失敗時：
+測試時間是在沒有已提交權重的情況下排進 partition 的（沒有權重的測試都被當成 1,000 ms
+排進 partition，實際很重的測試可能因此排到同一片，那一片逼近 `-timeout`），失敗的是
+`Enforce fresh Go shard weights` 步驟，所有 shard 的測試結果本身仍已核對並上傳。看到警告
+或 main 上的失敗時：
 
 ```bash
 make ci-go-weights-refresh                                   # 最近 5 次已完成、shard artifacts 通過核對的 main push CI run；可用的不到 3 次就失敗

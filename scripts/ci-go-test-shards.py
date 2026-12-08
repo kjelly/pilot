@@ -52,9 +52,12 @@ MAX_SHARDS_PER_GROUP = 6
 # top-level time of a group and N its shards, the weighted tests spread evenly (T(1 - U)/N per
 # shard) while the unweighted ones are planned at a default 1000 ms and can all land in one
 # shard, so the largest shard is about T(1 + (N - 1)U)/N and runs slower on a busy runner.
-# ENFORCE_UNKNOWN_PERCENT is the U where that leaves no room in the go test timeout; it was set
-# when spec had 3 shards and is not recomputed when T or N change, so check it against this
-# formula when they do. 20% leaves some room for growth, 10% is the early signal.
+# ENFORCE_UNKNOWN_PERCENT was set when spec had 3 shards and has not been recomputed since T
+# and N changed. With the weights committed when spec went to 4 shards (T about 6359 s) this
+# worst case is about 2544 s at U = 20%, around 94% of the 45m (2700 s) go test timeout, so the
+# threshold no longer keeps room for a busy runner; it reaches the timeout at about U = 23%.
+# Whether to lower it is a separate decision, not made here (change the value only on purpose,
+# after checking it against this formula for the T and N of the day). 10% is the early signal.
 WARN_UNKNOWN_PERCENT = 10
 ENFORCE_UNKNOWN_PERCENT = 20
 WARN_UNKNOWN_TEST_SECONDS = 120

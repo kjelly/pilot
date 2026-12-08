@@ -5,6 +5,7 @@ import errno
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -2176,8 +2177,27 @@ class PlannedBudgetTests(unittest.TestCase):
                 self.assertIn("the largest planned shard is", problems[0])
 
     def test_a_shorter_timeout_is_caught(self):
-        problems = planned_budget_problems(self.configuration, self.measured, 30 * 60)
-        self.assertEqual([p.split(":")[0] for p in problems], ["spec"])
+        # No timeout is hard-coded. A group fits a timeout when its largest planned shard (the committed config's shard count,
+        # the real partition) is at most PLANNED_SHARE_OF_TIMEOUT x the timeout, so each group has a smallest whole-second
+        # timeout it fits. Between cmd's and spec's, spec is caught and cmd is not; one second under cmd's both are caught;
+        # at spec's neither is. If the data stops having a whole second between the two, the premise below says so.
+        fits_from = {}
+        for group in shards.WEIGHT_GROUPS:
+            package = shards.PACKAGES[group]
+            worst = shards.largest_planned_shard_seconds(sorted(self.measured[package]), self.measured[package],
+                                                         self.configuration["groups"][group]["shards"])
+            fits_from[group] = math.ceil(worst / PLANNED_SHARE_OF_TIMEOUT)
+        self.assertLess(fits_from["cmd"], fits_from["spec"],
+                        "premise: spec's largest planned shard is bigger than cmd's by more than a whole second of timeout, "
+                        f"so some timeout catches spec and not cmd (smallest fitting timeouts: {fits_from})")
+        self.assertGreater(fits_from["cmd"], 1)
+
+        def caught(timeout):
+            return [p.split(":")[0] for p in planned_budget_problems(self.configuration, self.measured, timeout)]
+
+        self.assertEqual(caught((fits_from["cmd"] + fits_from["spec"] - 1) // 2), ["spec"])
+        self.assertEqual(caught(fits_from["cmd"] - 1), ["spec", "cmd"])
+        self.assertEqual(caught(fits_from["spec"]), [])
 
     def test_a_weight_that_grew_is_caught(self):
         # Grow the heaviest spec test by just what puts it over the share of the timeout on its own: whichever shard it lands
