@@ -21,6 +21,17 @@ Actions
             running
   verify    the end state checks of the spec (C1-C5, C8), fail-closed
 
+The confirmed state. What the operator confirmed (or, in a run nobody confirmed, what the
+playbook's read-only play observed) is handed to every mutating action as --confirmed-manager,
+--confirmed-kind, --confirmed-installed and --confirmed-registration, and the action compares it
+with what it reads NOW, under the Wazuh writer claim, before its first effect. Any difference is a
+typed refusal with nothing changed: the manager's release, the host's kind (newer than the manager
+or the residue of an earlier removal), the installed package version and the enrollment (id and name,
+case-insensitive) must all still be what was confirmed. The client.keys deletion compares the
+enrollment once more right before it unlinks. Without the whole confirmed state a mutating action
+refuses; `inspect` takes the same options, so the observation can be checked against a confirmed plan
+by the one comparison. The comparison is made in exactly one place (require_confirmed).
+
 Resumability. A removal has no rollback (a purged package cannot be put back), so what
 matters is what a rerun can still see. `skewed` is only ever true while the package is
 installed, and the purge is the one step that makes it false; every step before the purge
@@ -43,6 +54,7 @@ not touched); internal/spec/wazuh_agent_hotfix_regression_test.go locks them
 equal.
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -78,10 +90,64 @@ CLIENT_KEY_ID = re.compile(r'^[0-9]{3,}$')
 OWNER = re.compile(r'^[a-f0-9]{32}$')
 DPKG_ABSENT = 'dpkg-query: no packages found matching wazuh-agent'
 RPM_ABSENT = 'package wazuh-agent is not installed'
+# The typed refusal texts of the confirmed-state comparison. They are an operator-facing contract (the
+# runbook lists them; pilot hotfix shows them), so a suffix may say WHICH field differed but never the values.
+REFUSE_AGENT_CHANGED = 'agent state changed since it was confirmed'
+REFUSE_MANAGER_CHANGED = 'manager release changed since it was confirmed'
+REFUSE_NOT_CONFIRMED = 'a mutating action requires the confirmed state (--confirmed-manager, --confirmed-kind, --confirmed-installed and --confirmed-registration)'
+CONFIRMED_KINDS = ('skewed', 'residue')
+NONE_TOKEN = 'none'
+CONFIRMED_REGISTRATION = re.compile(r'^[0-9]{3,}:[^\s]+$')
 
 
 class Refused(RuntimeError):
     """A typed, fixed-text refusal. Never built from tool output."""
+
+
+# What the operator confirmed, in the shape inspect reports it: manager release, kind ('skewed' or
+# 'residue'), installed package version ('' when none) and the enrollment as lowercase '<id>:<name>'
+# ('none' when the host has none).
+Confirmed = collections.namedtuple('Confirmed', 'manager kind installed registration')
+
+
+def registration_token(registration):
+    """The enrollment as one comparable token: '<id>:<name>' with the name lowercased, 'none' without one.
+
+    Names are hostnames, which do not distinguish case (AGENTS.md section 5.13), so the case a client.keys or a
+    plan happens to spell never makes two spellings of one enrollment differ.
+    """
+    if not registration:
+        return NONE_TOKEN
+    return registration['id'] + ':' + registration['name'].lower()
+
+
+def kind_of(state):
+    return 'skewed' if state['skewed'] else 'residue' if state['residue'] else NONE_TOKEN
+
+
+def describe(state):
+    """The part of an inspection a mutating action reports: what it found, under the writer claim, before it changed anything."""
+    return {'kind': kind_of(state), 'installed': state['installed'], 'manager': state['manager'],
+            'registration': state['registration']}
+
+
+def confirmed_from_args(args):
+    """The confirmed state the command line carries, None when it carries none, a refusal when it is partial or malformed."""
+    values = (args.confirmed_manager, args.confirmed_kind, args.confirmed_installed, args.confirmed_registration)
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise Refused(REFUSE_NOT_CONFIRMED)
+    manager, kind, installed, registration = values
+    if not MANAGER_RELEASE.fullmatch(manager) or kind not in CONFIRMED_KINDS:
+        raise Refused('the confirmed manager release or kind is not one this hotfix knows')
+    if installed != NONE_TOKEN:
+        release_tuple(installed.split('-')[0], AGENT_RELEASE, 'confirmed agent')
+    if (kind == 'skewed') == (installed == NONE_TOKEN):
+        raise Refused('the confirmed kind and installed version contradict each other')
+    if registration != NONE_TOKEN and not CONFIRMED_REGISTRATION.fullmatch(registration):
+        raise Refused('the confirmed enrollment is not <id>:<name>')
+    return Confirmed(manager, kind, '' if installed == NONE_TOKEN else installed, registration.lower())
 
 
 def typed_error(kind, text):
@@ -344,17 +410,38 @@ class Host:
 
     # -- mutation ---------------------------------------------------------------------
 
-    def require_actionable(self, manager, owner):
-        """Re-read the state; only a skewed host, or the residue of an earlier removal, may be changed."""
+    @staticmethod
+    def require_confirmed(state, confirmed):
+        """Refuse unless what was just read is what was confirmed. The one comparison, made before any effect.
+
+        The manager first: a release that moved changes what 'newer than the manager' means for every host, and it
+        is the cause when the agent now looks different too. The suffix names the field, never a value.
+        """
+        if state['manager'] != confirmed.manager:
+            raise Refused(REFUSE_MANAGER_CHANGED + ' (release)')
+        if kind_of(state) != confirmed.kind:
+            raise Refused(REFUSE_AGENT_CHANGED + ' (kind)')
+        if state['installed'] != confirmed.installed:
+            raise Refused(REFUSE_AGENT_CHANGED + ' (installed version)')
+        if registration_token(state['registration']) != confirmed.registration:
+            raise Refused(REFUSE_AGENT_CHANGED + ' (enrollment)')
+
+    def require_actionable(self, manager, owner, confirmed):
+        """Re-read the state under our writer claim; change a host only if it is still exactly what was confirmed.
+
+        Only a skewed host, or the residue of an earlier removal, may be changed, and the confirmed kind is one of
+        those two, so a state that equals the confirmation is actionable by construction.
+        """
         if not owner:
             raise Refused('a mutating action requires the owner of this hotfix\'s Wazuh writer claim')
+        if confirmed is None:
+            raise Refused(REFUSE_NOT_CONFIRMED)
         state = self.inspect(manager, owner)
-        if not state['skewed'] and not state['residue']:
-            raise Refused('this host is not newer than the manager; refusing to change it')
+        self.require_confirmed(state, confirmed)
         return state
 
-    def quiesce(self, manager, owner=''):
-        state = self.require_actionable(manager, owner)
+    def quiesce(self, manager, owner='', confirmed=None):
+        state = self.require_actionable(manager, owner, confirmed)
         changed = False
         if state['installed']:
             active, enabled = self.unit_state()
@@ -366,10 +453,10 @@ class Host:
                 changed = True
             if self.unit_state()[0] == 'active':
                 raise Refused('the agent is still active after stop')
-        return {'changed': changed, 'registration': state['registration']}
+        return dict(describe(state), changed=changed)
 
-    def remove(self, manager, owner=''):
-        state = self.require_actionable(manager, owner)
+    def remove(self, manager, owner='', confirmed=None):
+        state = self.require_actionable(manager, owner, confirmed)
         changed = False
         if state['skewed']:
             # The order is the resumability guarantee: nothing before the purge changes whether the
@@ -377,7 +464,7 @@ class Host:
             # rerun selects it. The purge goes last because it is the step that makes `skewed` false.
             if self.release_policy(state):
                 changed = True
-            if self.drop_client_keys():
+            if self.drop_client_keys(confirmed):
                 changed = True
             self.purge_package()
             changed = True
@@ -385,7 +472,7 @@ class Host:
         # only here for this, and nothing else of it is touched.
         if self.retire_audit_plugin():
             changed = True
-        return {'changed': changed}
+        return dict(describe(state), changed=changed)
 
     def release_policy(self, state):
         """Release pilot's own hold, apt preference or versionlock block. Foreign content never reaches here."""
@@ -404,8 +491,14 @@ class Host:
             changed = True
         return changed
 
-    @staticmethod
-    def drop_client_keys():
+    def drop_client_keys(self, confirmed):
+        """Delete client.keys, but only the enrollment that was confirmed: it is read again right before the unlink.
+
+        The deregistration on the manager used the confirmed ID; a client.keys that holds another enrollment now
+        (a re-enrollment since the confirmation) would be deleted with no manager-side counterpart.
+        """
+        if registration_token(self.registration()) != confirmed.registration:
+            raise Refused(REFUSE_AGENT_CHANGED + ' (enrollment)')
         if CLIENT_KEYS.exists() or CLIENT_KEYS.is_symlink():
             os.unlink(CLIENT_KEYS)
             return True
@@ -457,23 +550,38 @@ class Host:
         return {'removed': True}
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['inspect', 'quiesce', 'remove', 'verify'])
     parser.add_argument('--family', required=True, choices=['Debian', 'RedHat'])
     parser.add_argument('--manager', default='')
     parser.add_argument('--owner', default='')
+    # The confirmed state (see the module docstring). All four or none; quiesce and remove require them.
+    parser.add_argument('--confirmed-manager')
+    parser.add_argument('--confirmed-kind')
+    parser.add_argument('--confirmed-installed')
+    parser.add_argument('--confirmed-registration')
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         parser.error('the Wazuh agent hotfix requires root')
     try:
+        confirmed = confirmed_from_args(args)
+        if confirmed is not None and args.action == 'verify':
+            raise Refused('verify takes no confirmed state')
         host = Host(args.family)
         if args.action == 'inspect':
             value = host.inspect(args.manager)
+            if confirmed is not None:
+                host.require_confirmed(value, confirmed)
         elif args.action == 'quiesce':
-            value = host.quiesce(args.manager, args.owner)
+            value = host.quiesce(args.manager, args.owner, confirmed)
         elif args.action == 'remove':
-            value = host.remove(args.manager, args.owner)
+            value = host.remove(args.manager, args.owner, confirmed)
         else:
             value = host.verify()
         print(json.dumps(value, sort_keys=True))
