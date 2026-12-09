@@ -5,6 +5,7 @@ import errno
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -2102,12 +2103,16 @@ class RefreshWeightsTests(unittest.TestCase):
 
 # The planned-budget invariant (AGENTS.md 5.7: the shard count in scripts/ci-go-test-shards.json and the -timeout in
 # the Makefile are one decision recorded in two places). It runs the REAL partition() over the committed weights, so it
-# says what the committed numbers plan, not what a copy of the algorithm would. Honest limit: it passes on the base
-# commit as well, because the stale weights underestimate: they know 539 of the 752 spec tests and plan 895 s for them
-# at two shards (33% of the timeout; 1002 s per shard once the unknown tests are planned at 1000 ms), while the real
-# shards of main run 47070730250 ran 2617 s and 2319 s. So it locks the shard-count decision made with fresh weights;
-# it is not the regression test of the stale-weights root cause (the guard tests above are). It also covers a group
-# set back to one shard: nothing is partitioned then, but the whole group has to fit the same budget.
+# says what the committed numbers plan, not what a copy of the algorithm would. Honest limit: the committed weights are
+# one measurement, and the shards of a real run vary around what they plan (a busy runner, tests that have no weight
+# yet): the 75% is the room left for that. So it locks the shard-count decision made with fresh weights; it is not the
+# regression test of the stale-weights root cause (the guard tests above are), and refreshing the weights is exactly
+# what turns it red when the count has to grow (#547: the refreshed weights planned the largest of 3 spec shards at
+# 79% of the timeout; 4 shards plan 59%). Its failure names the fewest shards that fit (min_shards_within_budget),
+# and the shard count it may ask for is bounded by MAX_SHARDS_PER_GROUP in the script, which load_config enforces:
+# test_the_fewest_shards_that_fit_are_accepted_and_one_fewer_is_not keeps the two from drifting apart (#547: the
+# count was raised in the config but load_config still refused anything above 3). It also covers a group set back to
+# one shard: nothing is partitioned then, but the whole group has to fit the same budget.
 PLANNED_SHARE_OF_TIMEOUT = 0.75
 
 
@@ -2124,11 +2129,16 @@ def planned_budget_problems(configuration, measured, timeout_seconds, share=PLAN
     problems = []
     for group in shards.WEIGHT_GROUPS:
         package = shards.PACKAGES[group]
-        plan = shards.partition(sorted(measured[package]), configuration["groups"][group]["shards"], measured[package])
-        worst = max(plan["totals_ms"]) / 1000
+        names = sorted(measured[package])
+        worst = shards.largest_planned_shard_seconds(names, measured[package], configuration["groups"][group]["shards"])
         if worst > share * timeout_seconds:
+            needed = shards.min_shards_within_budget(names, measured[package], timeout_seconds, share)
+            what = (f"raise `shards` for {group} in scripts/ci-go-test-shards.json to {needed} (the fewest that fit)" if needed is not None else
+                    f"over the limit: not even {shards.MAX_SHARDS_PER_GROUP} shards, the most a group may have (MAX_SHARDS_PER_GROUP in "
+                    f"scripts/ci-go-test-shards.py), fit, and load_config refuses more; first look at the slowest {group} tests, or raise "
+                    "MAX_SHARDS_PER_GROUP on purpose")
             problems.append(f"{group}: the largest planned shard is {worst:.0f} s, {100 * worst / timeout_seconds:.0f}% of the {timeout_seconds} s "
-                            f"go test timeout (limit {100 * share:.0f}%): raise `shards` for {group} in scripts/ci-go-test-shards.json; "
+                            f"go test timeout (limit {100 * share:.0f}%): {what}; "
                             "a longer -timeout in the Makefile needs the job budgets in ci.yml to grow with it (TESTING.md 1.1)")
     return problems
 
@@ -2167,14 +2177,131 @@ class PlannedBudgetTests(unittest.TestCase):
                 self.assertIn("the largest planned shard is", problems[0])
 
     def test_a_shorter_timeout_is_caught(self):
-        problems = planned_budget_problems(self.configuration, self.measured, 30 * 60)
-        self.assertEqual([p.split(":")[0] for p in problems], ["spec"])
+        # No timeout is hard-coded. A group fits a timeout when its largest planned shard (the committed config's shard count,
+        # the real partition) is at most PLANNED_SHARE_OF_TIMEOUT x the timeout, so each group has a smallest whole-second
+        # timeout it fits. Between cmd's and spec's, spec is caught and cmd is not; one second under cmd's both are caught;
+        # at spec's neither is. If the data stops having a whole second between the two, the premise below says so.
+        fits_from = {}
+        for group in shards.WEIGHT_GROUPS:
+            package = shards.PACKAGES[group]
+            worst = shards.largest_planned_shard_seconds(sorted(self.measured[package]), self.measured[package],
+                                                         self.configuration["groups"][group]["shards"])
+            fits_from[group] = math.ceil(worst / PLANNED_SHARE_OF_TIMEOUT)
+        self.assertLess(fits_from["cmd"], fits_from["spec"],
+                        "premise: spec's largest planned shard is bigger than cmd's by more than a whole second of timeout, "
+                        f"so some timeout catches spec and not cmd (smallest fitting timeouts: {fits_from})")
+        self.assertGreater(fits_from["cmd"], 1)
+
+        def caught(timeout):
+            return [p.split(":")[0] for p in planned_budget_problems(self.configuration, self.measured, timeout)]
+
+        self.assertEqual(caught((fits_from["cmd"] + fits_from["spec"] - 1) // 2), ["spec"])
+        self.assertEqual(caught(fits_from["cmd"] - 1), ["spec", "cmd"])
+        self.assertEqual(caught(fits_from["spec"]), [])
 
     def test_a_weight_that_grew_is_caught(self):
+        # Grow the heaviest spec test by just what puts it over the share of the timeout on its own: whichever shard it lands
+        # in is then over the limit, so no growth is hard-coded and the case does not depend on the shard count or on how the
+        # partition places the other tests. The group's other weights stay as they are.
         grown = copy.deepcopy(self.measured)
-        grown[SPEC]["TestWazuhSelectionTaskGraph"] += 1_300_000
+        heaviest = max(grown[SPEC], key=lambda name: (grown[SPEC][name], name))
+        limit_ms = int(PLANNED_SHARE_OF_TIMEOUT * self.timeout * 1000)
+        grown[SPEC][heaviest] = limit_ms + 1
+        self.assertGreater(grown[SPEC][heaviest], self.measured[SPEC][heaviest], "the growth is real, not a no-op")
         self.assertEqual([p.split(":")[0] for p in planned_budget_problems(self.configuration, grown, self.timeout)], ["spec"])
         self.assertEqual(planned_budget_problems(self.configuration, self.measured, self.timeout), [], "the copy was what changed")
+
+    def test_the_fewest_shards_that_fit_are_accepted_and_one_fewer_is_not(self):
+        # Per group: the fewest count the committed weights need, found by the script and re-checked here with the real
+        # partition() (it fits, and one fewer does not). That count must load, make a matrix and plan within the budget;
+        # one fewer must be reported with this very number. On a script whose load_config refuses the count (#547: spec
+        # needs 4 and the limit was 3) the load below fails.
+        budget = PLANNED_SHARE_OF_TIMEOUT * self.timeout
+        with tempfile.TemporaryDirectory() as directory:
+            for group in shards.WEIGHT_GROUPS:
+                package = shards.PACKAGES[group]
+                names = sorted(self.measured[package])
+                needed = shards.min_shards_within_budget(names, self.measured[package], self.timeout, PLANNED_SHARE_OF_TIMEOUT)
+                with self.subTest(group=group, needed=needed):
+                    self.assertIsNotNone(needed, f"{group} does not fit even {shards.MAX_SHARDS_PER_GROUP} shards")
+                    self.assertLessEqual(max(shards.partition(names, needed, self.measured[package])["totals_ms"]) / 1000, budget)
+                    if needed > 1:
+                        self.assertGreater(max(shards.partition(names, needed - 1, self.measured[package])["totals_ms"]) / 1000, budget)
+                    configuration = copy.deepcopy(self.configuration)
+                    configuration["groups"][group]["shards"] = needed
+                    path = Path(directory) / f"{group}.json"
+                    shards.write_json(path, configuration)
+                    loaded = shards.load_config(path)
+                    entries = shards.matrix(loaded)["include"]
+                    self.assertEqual([e["total"] for e in entries if e["group"] == group], [needed] * needed)
+                    code, out, err = cli("matrix", "--config", path, "--github-output")
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn(f"max_parallel={len(entries)}", out)
+                    self.assertEqual([p for p in planned_budget_problems(loaded, self.measured, self.timeout) if p.startswith(group + ":")], [])
+                    if needed > 1:
+                        configuration["groups"][group]["shards"] = needed - 1
+                        problems = [p for p in planned_budget_problems(configuration, self.measured, self.timeout) if p.startswith(group + ":")]
+                        self.assertEqual(len(problems), 1)
+                        self.assertIn(f"raise `shards` for {group} in scripts/ci-go-test-shards.json to {needed} (the fewest that fit)", problems[0])
+
+    def test_the_shard_count_limit_is_one_named_constant(self):
+        # Both sides of the limit, for each group that is partitioned: the limit passes, one more is refused and the refusal
+        # says where the limit is. rest never takes more than one shard.
+        self.assertIsInstance(shards.MAX_SHARDS_PER_GROUP, int)
+        self.assertGreater(shards.MAX_SHARDS_PER_GROUP, 3, "the limit must leave room above the 3 shards that were once the ceiling")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            for group in shards.WEIGHT_GROUPS:
+                for count, accepted in ((1, True), (shards.MAX_SHARDS_PER_GROUP, True), (shards.MAX_SHARDS_PER_GROUP + 1, False), (0, False)):
+                    configuration = copy.deepcopy(self.configuration)
+                    configuration["groups"][group]["shards"] = count
+                    shards.write_json(path, configuration)
+                    with self.subTest(group=group, shards=count):
+                        if accepted:
+                            self.assertEqual(len(shards.matrix(shards.load_config(path))["include"]),
+                                             sum(g["shards"] for g in configuration["groups"].values()))
+                        else:
+                            with self.assertRaises(ValueError) as refused:
+                                shards.load_config(path)
+                            self.assertIn(f"invalid shard count for {group}", str(refused.exception))
+                            self.assertIn("MAX_SHARDS_PER_GROUP", str(refused.exception))
+                            code, out, err = cli("matrix", "--config", path)
+                            self.assertEqual((code, out), (2, ""))
+                            self.assertIn("MAX_SHARDS_PER_GROUP", err)
+            configuration = copy.deepcopy(self.configuration)
+            configuration["groups"]["rest"]["shards"] = 2
+            shards.write_json(path, configuration)
+            with self.assertRaisesRegex(ValueError, "invalid shard count for rest: it takes 1 to 1 shards .rest is always one shard"):
+                shards.load_config(path)
+
+    def test_a_group_that_needs_more_than_the_limit_says_so_instead_of_being_cut_down(self):
+        # One test alone is over the budget, so no number of shards fits: the helper says None (never the limit) and the
+        # failure points at the tests and the constant, not at a bigger `shards`.
+        measured = {"TestHuge": int(self.timeout * 1000), "TestSmallA": 1_000, "TestSmallB": 1_000}
+        names = sorted(measured)
+        self.assertIsNone(shards.min_shards_within_budget(names, measured, self.timeout, PLANNED_SHARE_OF_TIMEOUT))
+        configuration = copy.deepcopy(self.configuration)
+        configuration["groups"]["spec"]["shards"] = 2
+        problems = planned_budget_problems(configuration, {**self.measured, SPEC: measured}, self.timeout)
+        self.assertEqual([p.split(":")[0] for p in problems], ["spec"])
+        self.assertIn("over the limit", problems[0])
+        self.assertIn("MAX_SHARDS_PER_GROUP", problems[0])
+        self.assertNotRegex(problems[0], r"raise `shards` for spec in scripts/ci-go-test-shards.json to \d")
+
+    def test_the_fewest_shards_helper_on_a_known_case(self):
+        # Six tests of 100 s: 600 s on one shard, 300 s on two, 200 s on three; the budget is share x timeout = 250 s.
+        measured = {f"TestSix{i}": 100_000 for i in range(6)}
+        names = sorted(measured)
+        for share, timeout, limit, want in ((0.5, 500, None, 3),      # 250 s: three shards (200 s) fit, two (300 s) do not
+                                            (0.5, 400, None, 3),      # 200 s: exactly the planned 200 s fits (at most, not under)
+                                            (0.5, 399, None, 6),      # just under 200 s: only one test per shard (100 s) fits
+                                            (0.5, 1200, None, 1),     # 600 s: one shard already fits
+                                            (0.5, 399, 5, None),      # one test per shard needs 6, the limit is 5: reported, not cut down
+                                            (0.5, 1, None, None)):    # nothing fits
+            with self.subTest(share=share, timeout=timeout, limit=limit):
+                self.assertEqual(shards.min_shards_within_budget(names, measured, timeout, share, limit), want)
+        with self.assertRaises(ValueError):
+            shards.min_shards_within_budget([], {}, 500, 0.5)
 
     def test_the_makefile_recipe_is_found_and_a_missing_one_is_not_guessed(self):
         self.assertEqual(go_test_timeout_seconds("\tgo test -race -count=1 -timeout 50m ./...\n"), 3000)
