@@ -1090,6 +1090,53 @@
           register: migrate_agent_pinned
           tags: [C13]
 
+        # The restart below can start wazuh-agent, so it gets the same start budget every other pilot start of the
+        # agent gets (spec C12 of wazuh-fim, Issue #475): an agent deployed before that drop-in existed would
+        # otherwise be restarted under upstream's TimeoutSec=45 and a slow start would be recorded as a failed move
+        # after the data already reached the target. The coordinator action needs the host-wide writer claim of the
+        # agent component, so it is taken for exactly this action and released again (the same three steps as
+        # wazuh-fim-apply.yml Step 0/4/end). A claim that cannot be taken (another Wazuh operation is running on
+        # the host) or a budget that cannot be installed fails this block, so the agent is not restarted and is
+        # reported as failed (migrate_agent_outcome), never restarted under the short budget.
+        - name: "Allocate an independent writer owner for the agent start budget"
+          ansible.builtin.command:
+            argv: [python3, -c, "import uuid; print(uuid.uuid4().hex)"]
+          register: migrate_agent_budget_uuid
+          changed_when: false
+          tags: [always]
+
+        - name: "Reset this block's writer claim state"
+          ansible.builtin.set_fact:
+            migrate_agent_budget_claimed: false
+          tags: [always]
+
+        - name: "Claim the host-wide agent writer for the start budget action"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-transaction.py writer-claim
+              --component agent --owner {{ migrate_agent_budget_uuid.stdout | quote }}
+              --mode apply
+            executable: python3
+          changed_when: false
+          tags: [C13]
+
+        - name: "Record that this block holds the writer claim"
+          ansible.builtin.set_fact:
+            migrate_agent_budget_claimed: true
+          tags: [always]
+
+        - name: "Give wazuh-agent.service its start budget before restarting it (wazuh-fim spec C12)"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-transaction.py agent-start-budget-ensure
+              --owner {{ migrate_agent_budget_uuid.stdout | quote }}
+            executable: python3
+          register: migrate_agent_budget
+          changed_when: >-
+            migrate_agent_budget.rc == 0 and
+            ((migrate_agent_budget.stdout | from_json).changed | default(false) | bool)
+          tags: [C13]
+
         - name: "Restart the agent so it reconnects to the target"
           ansible.builtin.systemd:
             name: wazuh-agent
@@ -1105,6 +1152,16 @@
         - name: "Record that this agent could not be moved"
           ansible.builtin.set_fact:
             migrate_agent_outcome: failed
+          tags: [always]
+      always:
+        - name: "Release only the writer claim this block took"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-transaction.py writer-release
+              --owner {{ migrate_agent_budget_uuid.stdout | quote }}
+            executable: python3
+          changed_when: false
+          when: migrate_agent_budget_claimed | default(false) | bool
           tags: [always]
 
     - name: "Report this agent for external tooling"

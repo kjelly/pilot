@@ -44,6 +44,7 @@ writer marker 與暫時金鑰（見 §5.3），所以預設寧可寬鬆。
    ⑨ **切換點**：寫下 `migrated-away.json`（A 的三個容器的 `restart=no` 在停機當下 ④ 就已經設好並讀回確認，這裡只驗證它）；這個檔案是「切換發生了」唯一的事實，在它之後任何失敗都**不會**再啟動 A。
 3. **Play C（agent）**：對 `wazuh-fim` group 中 `/etc/hosts` 的 `wazuh-manager` 別名指向 A 位址的 agent，把別名改指 B 並重啟 `wazuh-agent`；等切換前在 A 上為
    Active 的 agent 在 B 變成 Active。別名改不動、重啟失敗或連不上的 agent，整次 run 會失敗（即使它自己讀了新的 `/etc/hosts` 重新連上 B）。
+   重啟之前，每台被切換的 agent 先取得自己的 host-wide writer claim（`component=agent`），經 `wazuh-transaction.py agent-start-budget-ensure` 裝好 `wazuh-agent.service` 的啟動預算 drop-in（wazuh-fim spec C12、Issue #475），重啟後釋放這個 claim：在 #475 之前部署的 agent 沒有這個 drop-in，重啟會落在 upstream 的 `TimeoutSec=45`，啟動較慢的 agent 就會被記成「搬移失敗」。取不到 claim（這台 agent 上另一個 Wazuh 作業正在進行）或裝不了預算的 agent，**不會被重啟**，結果標為 failed，整次 run 失敗並指名它；資料已在 B，A 維持停止。drop-in 不會在 rollback 或之後的 decommission 移除（與 wazuh-fim 相同）。
 
 失敗處理是**順序與證明的承諾，不是 rollback**。停機當下 A 的三個容器的 restart policy 先記進 journal 再全部改成 `no`（官方 compose 是 `always`，不改的話冷備份期間
 docker 重啟會把停掉的 A 帶回來）。run 失敗時 rescue 在當下重新讀 A 上的 `migrated-away.json` 決定切換有沒有發生（讀不到就是「不知道」，什麼都不做）：

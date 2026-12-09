@@ -45,6 +45,9 @@ type rescueScenario struct {
 	Helper map[string]rescueAnswer `json:"helper"`
 	// ReleaseRC is the return code of the n-th writer-release call (default 0).
 	ReleaseRC []int `json:"release_rc"`
+	// CoordinatorRC makes the fake coordinator fail an action other than a release with that return code (for
+	// example the agent's writer-claim or agent-start-budget-ensure).
+	CoordinatorRC map[string]int `json:"coordinator_rc"`
 	// Marker: "exists", "absent" or "unreadable" (the marker's parent is a regular file: stat fails with ENOTDIR).
 	Marker string `json:"-"`
 	// Claimed says per host whether it holds the writer claim this run took (default true).
@@ -78,6 +81,10 @@ with open(%s, 'a') as log:
 counter = %s
 n = int(open(counter).read()) if os.path.exists(counter) else 0
 open(counter, 'w').write(str(n + 1))
+failing = (scn.get('coordinator_rc') or {}).get(action)
+if failing:
+    print('{}')
+    sys.exit(failing)
 codes = scn.get('release_rc') or []
 rc = codes[n] if n < len(codes) else 0
 print(json.dumps({'released': rc == 0}))

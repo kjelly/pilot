@@ -36,11 +36,13 @@ type bkAgent struct {
 }
 
 type bkScenario struct {
-	Helper      map[string]rescueAnswer
-	ReleaseRC   []int
-	Unreachable []string // hosts of the move play that are gone from the first connection on
-	Probe       bool     // the block starts with a command on every host
-	BlockFails  bool     // the block then fails on the source before the cutover
+	Helper    map[string]rescueAnswer
+	ReleaseRC []int
+	// CoordinatorRC fails a coordinator action other than a release (the agent's writer-claim or start budget).
+	CoordinatorRC map[string]int
+	Unreachable   []string // hosts of the move play that are gone from the first connection on
+	Probe         bool     // the block starts with a command on every host
+	BlockFails    bool     // the block then fails on the source before the cutover
 	// FailAfterCutover makes the block fail right after the cutover marker and the "move finished" record, before the
 	// journal is cleared: the rescue then reads cutover=yes while no journal was cleared.
 	FailAfterCutover bool
@@ -55,6 +57,43 @@ type bkScenario struct {
 type bkRun struct {
 	rescueRun
 	Cleanup map[string]string
+}
+
+// managerReleases counts the writer releases of the two manager hosts: the agents' own start-budget claim is taken
+// and released afterwards (the first writer-claim event is always an agent's, the managers' claims are taken before
+// the stand-ins run), so everything before it belongs to the managers.
+func (r bkRun) managerReleases() int {
+	n := 0
+	for _, e := range r.Events {
+		if e == "writer-claim" {
+			break
+		}
+		if e == "writer-release" {
+			n++
+		}
+	}
+	return n
+}
+
+// agentBudgetOrder says whether the agent's events run in the order the restart needs: claim, start budget,
+// restart, and only then the release of that claim.
+func (r bkRun) agentBudgetOrder() bool {
+	idx := func(name string, from int) int {
+		for i := from; i < len(r.Events); i++ {
+			if r.Events[i] == name {
+				return i
+			}
+		}
+		return -1
+	}
+	c := idx("writer-claim", 0)
+	if c < 0 {
+		return false
+	}
+	b := idx("agent-start-budget-ensure", c)
+	rs := idx("agent-restart", b)
+	rel := idx("writer-release", rs)
+	return b > c && rs > b && rel > rs
 }
 
 var bkHelperDefaults = map[string]rescueAnswer{
@@ -151,7 +190,7 @@ func runBookkeeping(t *testing.T, sc bkScenario) bkRun {
 		}
 	}
 	defaults, _ := json.Marshal(bkHelperDefaults)
-	body, _ := json.Marshal(rescueScenario{Helper: sc.Helper, ReleaseRC: sc.ReleaseRC})
+	body, _ := json.Marshal(rescueScenario{Helper: sc.Helper, ReleaseRC: sc.ReleaseRC, CoordinatorRC: sc.CoordinatorRC})
 	write(scenarioPath, string(body))
 	write(filepath.Join(files, "wazuh-manager-migrate.py"), fmt.Sprintf(rescueHelperSource, pyQuote(scenarioPath), pyQuote(log), string(defaults)))
 	write(filepath.Join(files, "wazuh-transaction.py"), fmt.Sprintf(rescueCoordinatorSource, pyQuote(scenarioPath), pyQuote(log), pyQuote(counter)))
@@ -351,7 +390,7 @@ func TestRegression_WazuhManagerMigrateBookkeepingCleanRunIsReportedClean(t *tes
 		t.Fatalf("a clean run must end with rc 0 and no rescue (rc %d, rescue %v):\n%s", r.RC, r.Marker, r.Out)
 	}
 	r.wantCleanup(t, bkAllDone)
-	if r.count("agent-restart") != 1 || r.count("clear-journal") != 2 || r.count("key-remove") != 2 || r.count("writer-release") != 2 {
+	if r.count("agent-restart") != 1 || r.count("clear-journal") != 2 || r.count("key-remove") != 2 || r.managerReleases() != 2 || r.count("writer-release") != 3 || r.count("agent-start-budget-ensure") != 1 || !r.agentBudgetOrder() {
 		t.Errorf("events %v", r.Events)
 	}
 	if got := r.agentLine(bkAgentC); got != "switched" {
@@ -381,7 +420,7 @@ func TestRegression_WazuhManagerMigrateBookkeepingOnAHostLostAfterTheCutoverDoes
 		"source_key": "left", "source_claim": "left", "source_journal": "left",
 		"target_key": "removed", "target_claim": "released", "target_journal": "cleared",
 	})
-	if r.count("writer-release") != 1 || r.count("key-remove") != 1 || r.count("clear-journal") != 1 {
+	if r.managerReleases() != 1 || r.count("key-remove") != 1 || r.count("clear-journal") != 1 {
 		t.Errorf("the reachable host's bookkeeping was skipped: %v", r.Events)
 	}
 	if r.RC == 0 {
@@ -418,7 +457,7 @@ func TestRegression_WazuhManagerMigrateAFailedBookkeepingStepNeverSkipsTheNextOn
 				t.Fatalf("a failed %s sent a finished migration into the rescue: %v\n%s", tc.action, r.Marker, r.Out)
 			}
 			r.wantCleanup(t, tc.want)
-			if r.count("writer-release") != 2 || r.count("agent-restart") != 1 || r.agentLine(bkAgentC) != "switched" {
+			if r.managerReleases() != 2 || r.count("agent-restart") != 1 || !r.agentBudgetOrder() || r.agentLine(bkAgentC) != "switched" {
 				t.Errorf("a step after the failed %s was skipped: %v\n%s", tc.action, r.Events, r.Out)
 			}
 			if r.RC != 2 || !strings.Contains(r.Out, tc.phrase) {
@@ -614,4 +653,39 @@ func TestRegression_WazuhManagerMigrateATargetLostAfterTheCutoverIsReportedAsLef
 	}
 	r.wantCleanup(t, map[string]string{"target_key": "left", "target_claim": "left", "target_journal": "left",
 		"source_key": "removed", "source_claim": "released", "source_journal": "cleared"})
+}
+
+// A restart of the agent happens only after the agent's start budget is installed (wazuh-fim spec C12, Issue #475).
+// When the budget cannot be installed, or the writer claim it needs cannot be taken, the agent is not restarted: it is
+// reported as failed and the run fails, and a claim that was taken is still released. The data is already on the
+// target, so the stack's own bookkeeping is unaffected.
+func TestRegression_WazuhManagerMigrateAgentIsNeverRestartedWithoutItsStartBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fail      string
+		wantClaim bool
+	}{
+		{"the start budget cannot be installed", "agent-start-budget-ensure", true},
+		{"the writer claim cannot be taken", "writer-claim", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runBookkeeping(t, bkScenario{CoordinatorRC: map[string]int{tc.fail: 1}})
+			if r.count("agent-restart") != 0 {
+				t.Errorf("the agent was restarted without its start budget (events %v):\n%s", r.Events, r.Out)
+			}
+			if got := r.agentLine(bkAgentC); got != "failed" {
+				t.Errorf("agent outcome %q, want failed:\n%s", got, r.Out)
+			}
+			if r.RC == 0 {
+				t.Errorf("the run ended green although an agent could not be moved:\n%s", r.Out)
+			}
+			if tc.wantClaim && r.count("writer-release") != r.managerReleases()+1 {
+				t.Errorf("the agent's writer claim was not released after the failure (events %v)", r.Events)
+			}
+			if !tc.wantClaim && r.count("writer-release") != r.managerReleases() {
+				t.Errorf("a claim that was never taken was released (events %v)", r.Events)
+			}
+			r.wantCleanup(t, bkAllDone)
+		})
+	}
 }
