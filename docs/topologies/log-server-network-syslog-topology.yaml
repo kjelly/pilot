@@ -1,0 +1,52 @@
+# Disposable two-node topology for the external-device syslog receiver of
+# log-server (docs/verification/log-server.md C14-C17,
+# docs/superpowers/specs/2026-12-04-log-server-external-syslog-spec.md).
+#
+#   esl-srv  log-server (also an audit-log-forwarding client of itself, as in
+#            every supported deployment; C7/C8 inject locally and need that).
+#            The receiver is turned on by the chain playbook with TCP and UDP
+#            on the node's own address, and the allowlist is the device's
+#            address.
+#   esl-dev  a plain Ubuntu host standing in for a network device. It has no
+#            role: it only sends syslog (logger over TCP and UDP) to the
+#            receiver.
+#
+# The per-host values cannot live in this file, and the addresses are only
+# known once the nodes are up, so the chain playbooks set them with set_fact
+# in their first play:
+#
+#   playbooks/test/log-server-network-syslog-chain.yml      idempotent chain
+#   playbooks/test/log-server-network-syslog-lifecycle.yml  one-shot: port
+#       change, disable, re-enable, refusals (not idempotent by design)
+#
+# Commands (fresh nodes: L3 check-mode, apply, verify, second apply with
+# changed=0):
+#
+#   pilot vm-target topology up --fresh \
+#       --topology docs/topologies/log-server-network-syslog-topology.yaml
+#   pilot vm-target topology test \
+#       --topology docs/topologies/log-server-network-syslog-topology.yaml \
+#       --playbook playbooks/test/log-server-network-syslog-chain.yml \
+#       --verify docs/verification/log-server.md=log-server \
+#       --verify-timeout 120 \
+#       -- -e stage=sandbox
+services: none
+nodes:
+  - name: esl-srv
+    base_image: ubuntu-24.04
+    memory: 2560
+    vcpus: 2
+    disk: 30
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups: [log-server, audit-log-forwarding]
+  - name: esl-dev
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 1
+    disk: 20
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups: [network-device]

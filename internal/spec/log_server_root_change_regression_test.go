@@ -270,7 +270,10 @@ func TestRegression_LogServerDropsOldRootRulesOnlyAfterTheRestart(t *testing.T) 
 	var tasks []any
 	for i, s := range states {
 		tasks = append(tasks, map[string]any{
-			"vars": map[string]any{"log_server_receiver_state": map[string]any{"stdout": s}},
+			"vars": map[string]any{
+				"log_server_receiver_state": map[string]any{"stdout": s},
+				"siem_network_state":        map[string]any{"stdout": "ok"},
+			},
 			"ansible.builtin.set_fact": map[string]any{
 				fmt.Sprintf("narrow%d", i): conds(narrow),
 				fmt.Sprintf("pass%d", i):   "{{ " + that + " }}",
@@ -286,14 +289,32 @@ func TestRegression_LogServerDropsOldRootRulesOnlyAfterTheRestart(t *testing.T) 
 			"ansible.builtin.set_fact": map[string]any{fmt.Sprintf("restart%d", i): conds(restart)},
 		})
 	}
+	// The receiver's own check gates the narrowing too: the AppArmor rules
+	// for the old root stay while the external receiver sockets are wrong,
+	// or while its check never ran.
+	for i, out := range []any{map[string]any{"stdout": "not-listening"}, nil} {
+		vars := map[string]any{"log_server_receiver_state": map[string]any{"stdout": "ok"}}
+		if out != nil {
+			vars["siem_network_state"] = out
+		}
+		tasks = append(tasks, map[string]any{
+			"vars":                     vars,
+			"ansible.builtin.set_fact": map[string]any{fmt.Sprintf("netnarrow%d", i): conds(narrow)},
+		})
+	}
 	var names []string
 	for i := range states {
 		names = append(names, fmt.Sprintf("narrow%d", i), fmt.Sprintf("pass%d", i))
 	}
-	tasks = append(tasks, showTask(append(names, "restart0", "restart1")))
+	tasks = append(tasks, showTask(append(names, "restart0", "restart1", "netnarrow0", "netnarrow1")))
 	got, failed := tryInventoryPlay(t, "log-server", nil, tasks, nil)
 	if failed != "" {
 		t.Fatal(failed)
+	}
+	for i := 0; i < 2; i++ {
+		if got[fmt.Sprintf("netnarrow%d", i)] != false {
+			t.Errorf("Step 7a ran although the external receiver check %d did not pass", i)
+		}
 	}
 	for i, s := range states {
 		if got[fmt.Sprintf("narrow%d", i)] != wantNarrow[s] {
@@ -573,6 +594,7 @@ func TestRegression_LogServerRescueKeepsTheRootRsyslogWrites(t *testing.T) {
 				showTask([]string{"reloads", "final", "writes", "message"}))
 			got, failed := tryInventoryPlay(t, "log-server", map[string]any{
 				"siem_receiver_conf": conf, "siem_logrotate_conf": rotate, "siem_log_root_real": run,
+				"siem_network_conf": filepath.Join(dir, "20-pilot-network-receiver.conf"), "siem_network_state_file": filepath.Join(dir, "network-syslog-state.json"),
 			}, tasks, nil)
 			if failed != "" {
 				t.Fatal(failed)

@@ -1,7 +1,8 @@
-# Apply playbook for docs/verification/log-server.md v2.2
+# Apply playbook for docs/verification/log-server.md v2.3
 # rsyslog central receiver (TCP plus optional RELP with mandatory mTLS)
-# client hosts. It writes two drop-ins (10-siem-receiver.conf,
-# siem-incoming) and, for a siem_log_root outside /var/log, a block in the
+# client hosts. It writes two drop-ins (10-siem-receiver.conf and
+# siem-incoming), 20-pilot-network-receiver.conf when the external-device
+# receiver is on and, for a siem_log_root outside /var/log, a block in the
 # existing /etc/apparmor.d/local/usr.sbin.rsyslogd (Ubuntu) or an SELinux
 # file-context rule (EL). A changed root is added to the AppArmor block
 # before rsyslog restarts, and the old root's rules are dropped only after
@@ -24,19 +25,21 @@
 #
 # Variables (all optional, see docs/verification/log-server.md §1.5):
 #   siem_receiver_tcp_port  default: 514
+#   siem_network_syslog_*   external-device receiver, default: off
 #   siem_log_root           default: /var/log/siem
 #   siem_logrotate_rotate   default: 14
 #   siem_logrotate_maxage   default: 90
 #
-# TCP only (v1.2, 2026-08-06): audit-log-forwarding-apply.yml only ever
-# forwards over TCP (`@@`), and nothing else in this repo forwards syslog at
-# all — v1.0/v1.1's UDP receiver (imudp) was unused capability that existed
-# only for a hypothetical future non-TCP producer. Dropped entirely rather
-# than kept conditional: simpler to reason about, nothing to lose today, and
-# it removes the whole 514/udp-vs-wazuh-manager-compose conflict this file
-# used to work around (siem_receiver_udp_enabled, now gone). If a real UDP
-# syslog producer (e.g. a network appliance) ever needs this, re-add imudp
-# then — TCP-only until that's an actual requirement, not a speculative one.
+# UDP and external devices (v2.3): the SIEM receiver itself is TCP only
+# (v1.2, 2026-08-06): audit-log-forwarding-apply.yml only ever forwards over
+# TCP (`@@`), and v1.0/v1.1's conditional imudp was unused capability. Devices
+# that are not Pilot hosts (Firewall, Switch, NAS) are a real producer, so the
+# optional siem_network_syslog_* settings add a second drop-in,
+# 20-pilot-network-receiver.conf, with its own ruleset: TCP by default, UDP
+# only when asked for, one management address, exact sender addresses, and
+# files under <siem_log_root>/net-<sender IP>/network.log. It is Ubuntu only,
+# off by default, and refused while RELP is enabled. imudp is loaded only by
+# that drop-in, and only when UDP is on.
 #
 # Stage gating (same convention as freeipa-server-apply.yml):
 #   sandbox  default; runs immediately
@@ -53,6 +56,11 @@
     staging_attested_within_hours: 168
     siem_receiver_conf: /etc/rsyslog.d/10-siem-receiver.conf
     siem_logrotate_conf: /etc/logrotate.d/siem-incoming
+    # External-device syslog receiver: its own drop-in, and the record of what
+    # rsyslog was last applied with (see pilot-log-server-network-check).
+    siem_network_conf: /etc/rsyslog.d/20-pilot-network-receiver.conf
+    siem_network_state_file: /var/lib/pilot/log-server/network-syslog-state.json
+    siem_network_check: /usr/local/libexec/pilot-log-server-network-check
     # Debian/Ubuntu's rsyslog package creates and runs rsyslogd as the
     # unprivileged "syslog" user; RHEL/EL historically runs it as root
     # with no dedicated syslog user. The landing dir must be owned by
@@ -147,6 +155,28 @@
       vars:
         siem_tls_role: receiver
         siem_tls_enabled: "{{ siem_receiver_relp_enabled | bool }}"
+      tags: [always]
+
+    # The external-device syslog receiver is off unless an operator turns it
+    # on. Unset, null and "" mean the default; any other value is passed on
+    # unchanged for the gates to judge (0 or "no" must be refused, not
+    # replaced by the default).
+    - name: "Resolve inventory-overridable defaults for the external syslog receiver"
+      ansible.builtin.set_fact:
+        siem_network_syslog_enabled: "{{ siem_network_syslog_enabled if (siem_network_syslog_enabled is defined and siem_network_syslog_enabled is not none and (siem_network_syslog_enabled | string) != '') else false }}"
+        siem_network_syslog_tcp_enabled: "{{ siem_network_syslog_tcp_enabled if (siem_network_syslog_tcp_enabled is defined and siem_network_syslog_tcp_enabled is not none and (siem_network_syslog_tcp_enabled | string) != '') else true }}"
+        siem_network_syslog_udp_enabled: "{{ siem_network_syslog_udp_enabled if (siem_network_syslog_udp_enabled is defined and siem_network_syslog_udp_enabled is not none and (siem_network_syslog_udp_enabled | string) != '') else false }}"
+        siem_network_syslog_tcp_port: "{{ siem_network_syslog_tcp_port if (siem_network_syslog_tcp_port is defined and siem_network_syslog_tcp_port is not none and (siem_network_syslog_tcp_port | string) != '') else 5514 }}"
+        siem_network_syslog_udp_port: "{{ siem_network_syslog_udp_port if (siem_network_syslog_udp_port is defined and siem_network_syslog_udp_port is not none and (siem_network_syslog_udp_port | string) != '') else 5514 }}"
+        siem_network_syslog_bind_address: "{{ siem_network_syslog_bind_address if (siem_network_syslog_bind_address is defined and siem_network_syslog_bind_address is not none) else '' }}"
+        siem_network_syslog_allowed_senders: "{{ siem_network_syslog_allowed_senders if (siem_network_syslog_allowed_senders is defined and siem_network_syslog_allowed_senders is not none) else [] }}"
+      tags: [always]
+
+    - name: "Gate: external-device syslog receiver"
+      ansible.builtin.include_tasks:
+        file: tasks/log-server-network-inputs.yml
+        apply:
+          tags: [always]
       tags: [always]
 
     # Step 2 makes siem_log_root owned by the rsyslog user (file:
@@ -286,11 +316,11 @@
     # grant to the new root and restarted rsyslog, which still wrote the old
     # one (PR #79 review, 2026-10-15). Step 1 installs what Steps 4 and 5 run.
     - name: "Step 1: Install rsyslog (Debian family)"
-      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
       ansible.builtin.include_tasks:
         file: tasks/apt-package-install.yml
         apply:
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
       vars:
         pilot_apt_packages: "{{ ['rsyslog', 'rsyslog-relp', 'openssl'] if siem_receiver_relp_enabled | bool else ['rsyslog'] }}"
         pilot_apt_policy: tolerant
@@ -301,7 +331,7 @@
       when: ansible_os_family == "Debian"
 
     - name: "Step 1a: Install rsyslog (RedHat family)"
-      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
       ansible.builtin.dnf:
         name: "{{ ['rsyslog', 'rsyslog-relp', 'openssl'] if siem_receiver_relp_enabled | bool else ['rsyslog'] }}"
         state: present
@@ -312,11 +342,11 @@
     # pilot-target-ubuntu do not ship it. Tagged with Step 4's rows so a
     # --tags C9/C10/C12 run installs it too.
     - name: "Step 1b: Install logrotate (Debian family)"
-      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
       ansible.builtin.include_tasks:
         file: tasks/apt-package-install.yml
         apply:
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
       vars:
         pilot_apt_packages: [logrotate]
         pilot_apt_policy: tolerant
@@ -327,7 +357,7 @@
       when: ansible_os_family == "Debian"
 
     - name: "Step 1c: Install logrotate (RedHat family)"
-      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+      tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
       ansible.builtin.dnf:
         name: logrotate
         state: present
@@ -335,11 +365,11 @@
 
     - block:
         - name: "Step 1d: Provision the receiver TLS profile and snapshot its material"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.include_tasks:
             file: tasks/rsyslog-relp-tls.yml
             apply:
-              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           vars:
             siem_tls_role: receiver
             siem_tls_enabled: "{{ siem_receiver_relp_enabled | bool }}"
@@ -356,6 +386,8 @@
           loop:
             - "{{ siem_receiver_conf }}"
             - "{{ siem_logrotate_conf }}"
+            - "{{ siem_network_conf }}"
+            - "{{ siem_network_state_file }}"
             - /etc/apparmor.d/local/usr.sbin.rsyslogd
           register: log_server_snapshot_stat
 
@@ -379,7 +411,7 @@
         - name: "Step 2: Ensure {{ siem_log_root }} exists"
           # C7, C8: Step 2a labels this directory under SELinux and runs
           # under those tags too.
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.file:
             # The gates checked the directory siem_log_root resolves to. Work
             # on that path and do not follow a symlink: on Ubuntu the rsyslog
@@ -398,7 +430,7 @@
         # files and discarded every message while the apply succeeded (see
         # the task file).
         - name: "Step 2a: Reset the log-root access results"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.set_fact:
             rsyslog_apparmor_local: {}
             rsyslog_apparmor_reload: {}
@@ -407,11 +439,11 @@
             rsyslog_selinux_relabel: {}
 
         - name: "Step 2a: Let a confined rsyslogd write siem_log_root"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.include_tasks:
             file: tasks/rsyslog-confined-log-root.yml
             apply:
-              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           vars:
             rsyslog_log_root: "{{ siem_log_root_real }}"
             rsyslog_log_root_phase: grant
@@ -422,31 +454,31 @@
         # label added earlier in this site.yml run (by another play on this
         # host) does not trigger the restart below.
         - name: "Step 2b: Reset the SELinux port label result"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.set_fact:
             rsyslog_selinux_port_label: {}
 
         - name: "Step 2b: Let rsyslogd bind siem_receiver_tcp_port under SELinux"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.include_tasks:
             file: tasks/rsyslog-selinux-tcp-port.yml
             apply:
-              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           vars:
             rsyslog_selinux_tcp_port: "{{ siem_receiver_tcp_port }}"
 
         - name: "Step 2b: Label the RELP receiver port under SELinux"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.include_tasks:
             file: tasks/rsyslog-selinux-tcp-port.yml
             apply:
-              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           vars:
             rsyslog_selinux_tcp_port: "{{ siem_relp_port }}"
           when: siem_receiver_relp_enabled | bool
 
         - name: "Install the Wazuh real-delivery oracle"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.copy:
             src: ../files/pilot-wazuh-delivery
             dest: /usr/local/libexec/pilot-wazuh-delivery
@@ -455,7 +487,7 @@
             mode: "0755"
 
         - name: "Step 3: Render 10-siem-receiver.conf (imtcp + %HOSTNAME% dynaFile routing)"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.copy:
             dest: "{{ siem_receiver_conf }}"
             owner: root
@@ -536,6 +568,69 @@
               {% endif %}
           register: siem_receiver_conf_result
 
+        # The check helper reads and records the state of both drop-ins; it is
+        # installed whether or not the external receiver is wanted, so that
+        # the spec rows can show a disabled receiver too.
+        - name: "Install the external syslog receiver check helper"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.copy:
+            src: ../files/pilot-log-server-network-check
+            dest: "{{ siem_network_check }}"
+            owner: root
+            group: root
+            mode: "0755"
+
+        # External devices (Firewall, Switch, NAS ...) write plain syslog to
+        # the management address. Their own drop-in and ruleset: nothing they
+        # send can reach siemReceiver (10-siem-receiver.conf) or the default
+        # ruleset, so it is never matched by a forwarding rule. The sender
+        # address, not a name inside the message, decides who may write and
+        # which directory receives it (net-<IP>, one level below the root).
+        # secpath-replace stays the only option of the path property (see the
+        # note at SiemAuditPath). imtcp is loaded by 10-siem-receiver.conf.
+        - name: "Step 3b: Render 20-pilot-network-receiver.conf (external-device syslog, networkReceiver ruleset)"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.copy:
+            dest: "{{ siem_network_conf }}"
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              # Managed by ansible (log-server-apply.yml) — DO NOT EDIT BY HAND
+              # External-device syslog receiver (docs/verification/log-server.md C14-C17).
+              # Senders that are not Pilot hosts write here, and only here.
+              {% if siem_network_udp_on | bool %}
+              module(load="imudp")
+              {% endif %}
+
+              template(name="PilotNetworkLogPath" type="string" string="{{ siem_log_root }}/net-%fromhost-ip:::secpath-replace%/network.log")
+              template(name="PilotNetworkLogLine" type="string" string="%rawmsg:::drop-last-lf%\n")
+
+              ruleset(name="networkReceiver") {
+                  if ({% for sender in siem_network_senders %}$fromhost-ip != "{{ sender }}"{% if not loop.last %} and {% endif %}{% endfor %}) then {
+                      stop
+                  }
+                  action(type="omfile" dynaFile="PilotNetworkLogPath" template="PilotNetworkLogLine" createDirs="on" fileCreateMode="0640" dirCreateMode="0750" fileGroup="adm" dirGroup="adm")
+                  stop
+              }
+
+              {% if siem_network_tcp_on | bool %}
+              input(type="imtcp" address="{{ siem_network_bind }}" port="{{ siem_network_tcp_port_n }}" ruleset="networkReceiver")
+              {% endif %}
+              {% if siem_network_udp_on | bool %}
+              input(type="imudp" address="{{ siem_network_bind }}" port="{{ siem_network_udp_port_n }}" ruleset="networkReceiver")
+              {% endif %}
+          register: siem_network_conf_result
+          when: siem_network_on | bool
+
+        - name: "Step 3b: Remove 20-pilot-network-receiver.conf (external-device syslog is off)"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.file:
+            path: "{{ siem_network_conf }}"
+            state: absent
+          register: siem_network_conf_removed
+          when: not (siem_network_on | bool)
+
         # The policy rotates as siem_log_owner (`su` below), not as root.
         # logrotate expands siem_log_root/*/*.log as root and then renames,
         # creates, compresses and deletes by full path. It refuses a symlinked
@@ -554,7 +649,7 @@
         # switches back before it forks them), so the HUP below is unchanged.
         # Spec row C12 reads the effective identity from `logrotate -d`.
         - name: "Step 4: Render /etc/logrotate.d/siem-incoming"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.copy:
             dest: "{{ siem_logrotate_conf }}"
             owner: root
@@ -588,14 +683,14 @@
               }
 
         - name: "Step 5: Validate the effective rsyslog config (rsyslogd -N1)"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.command: rsyslogd -N1 -f /etc/rsyslog.conf
           register: rsyslog_syntax
           changed_when: false
           failed_when: rsyslog_syntax.rc != 0
 
         - name: "Step 6: Ensure rsyslog enabled + started (spec C2, C5)"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.systemd:
             name: rsyslog
             state: started
@@ -625,7 +720,7 @@
         # reaches it (`date -d ""` is midnight today, which it would take for a start time).
         # kjelly/pilot#534.
         - name: "Step 6a: Check whether rsyslog started before the receiver config was last written"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
@@ -646,13 +741,25 @@
           changed_when: false
           check_mode: false
 
+        # Whether rsyslog runs both drop-ins as they are now comes from the
+        # digest the last successful apply recorded, not from a timestamp: an
+        # apply that wrote the drop-in and died before restarting, and a
+        # disable, leave a record that differs from the files.
+        - name: "Step 6a: Check whether rsyslog runs the external syslog receiver as it was last applied"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.command: "{{ siem_network_check }} pending"
+          register: siem_network_pending
+          changed_when: false
+          check_mode: false
+          when: not ansible_check_mode
+
         # A confined rsyslogd that was refused the log root keeps that dynaFile
         # action failed and its imtcp queue full until it restarts (captured
         # 2026-10-15: after reloading the AppArmor profile, nothing landed
         # until rsyslog restarted), so a reload that changed the loaded
         # AppArmor profile, or an SELinux relabel, restarts it too.
         - name: "Step 6a: Restart rsyslog only if the receiver config, its SELinux port label or its log-root access changed"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.systemd:
             name: rsyslog
             state: restarted
@@ -664,10 +771,13 @@
             or (rsyslog_selinux_any_port_changed | default(false) | bool)
             or ((rsyslog_apparmor_reload | default({})) is changed)
             or ((rsyslog_selinux_relabel | default({})) is changed)
+            or ((siem_network_conf_result | default({})) is changed)
+            or ((siem_network_conf_removed | default({})) is changed)
+            or ((siem_network_pending.stdout | default('')) == 'pending')
             or ((log_server_restart_pending.stdout | default('')) == 'pending')
 
         - name: "Step 6a: Best-effort firewall opening — ufw (Debian)"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           when: ansible_os_family == "Debian"
           block:
             - name: "Check ufw status"
@@ -682,7 +792,7 @@
               when: "'Status: active' in ufw_status.stdout"
 
         - name: "Step 6b: Best-effort firewall opening — firewalld (RedHat)"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           when: ansible_os_family == "RedHat"
           block:
             - name: "Check firewalld state"
@@ -721,7 +831,7 @@
         # `pilot-siem-relp-check receiver` (its bytes are pinned, kjelly/pilot#502) reads the start
         # time again with the TZ it is given, so it runs under TZ=UTC (kjelly/pilot#534).
         - name: "Step 7: Check that rsyslog runs the receiver config and listens on its port"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
@@ -748,7 +858,7 @@
           when: not ansible_check_mode
 
         - name: "Step 7: rsyslog is running and listens on the receiver port"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.assert:
             that: log_server_receiver_state.stdout not in ['inactive', 'not-listening']
             fail_msg: >-
@@ -757,28 +867,60 @@
                  if log_server_receiver_state.stdout == 'not-listening' else '' }}.
           when: not ansible_check_mode
 
+        # Every socket the external receiver asks for is held by rsyslogd, and
+        # none recorded earlier but no longer wanted is (a disable or a port
+        # change). The record is written only after this passes.
+        - name: "Step 7b: Check the external syslog receiver sockets"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.command: "{{ siem_network_check }} verify"
+          register: siem_network_state
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          until: siem_network_state.rc == 0 and siem_network_state.stdout == 'ok'
+          retries: 10
+          delay: 1
+          when: not ansible_check_mode
+
+        - name: "Step 7b: rsyslog holds the external syslog receiver sockets as configured"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.assert:
+            that: siem_network_state.rc == 0 and siem_network_state.stdout == 'ok'
+            fail_msg: >-
+              rsyslog does not run the external syslog receiver as configured:
+              {{ siem_network_state.stderr | default('') }}{{ siem_network_state.stdout | default('') }}
+          when: not ansible_check_mode
+
+        - name: "Step 7b: Record what rsyslog was last applied with"
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
+          ansible.builtin.command: "{{ siem_network_check }} record"
+          register: siem_network_record
+          changed_when: siem_network_record.stdout == 'changed'
+          when: not ansible_check_mode
+
         - name: "Step 7a: Retire receiver TLS material after disabling RELP"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.include_tasks:
             file: tasks/rsyslog-relp-retire.yml
             apply:
-              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           vars:
             siem_tls_role: receiver
           when: not (siem_receiver_relp_enabled | bool)
 
         - name: "Step 7a: Drop the AppArmor rules for roots rsyslog no longer writes"
-          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.include_tasks:
             file: tasks/rsyslog-confined-log-root.yml
             apply:
-              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
+              tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           vars:
             rsyslog_log_root: "{{ siem_log_root_real }}"
             rsyslog_log_root_phase: narrow
           when:
             - not ansible_check_mode
             - log_server_receiver_state.stdout == 'ok'
+            - siem_network_state.stdout | default('') == 'ok'
 
       rescue:
         - name: "ROLLBACK — restore receiver TLS material before restoring the service"

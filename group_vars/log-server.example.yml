@@ -9,3 +9,22 @@
 # private per-host/vault variables. The receiver certificate needs serverAuth;
 # a host also forwarding its own logs needs clientAuth too.
 # Certificates are operator-issued; pilot neither creates a CA nor renews them.
+
+# External-device syslog (Firewall, Switch, Router, NAS, other hosts that are
+# not managed by Pilot). Off by default. Ubuntu only. Refused while
+# siem_receiver_relp_enabled is true: a plaintext listener beside the mTLS
+# one would widen the trust boundary, so use a separate relay instead.
+# The listener binds one management IPv4 address of this host and writes each
+# allowed sender to <siem_log_root>/net-<sender IP>/network.log. Plain
+# TCP/UDP syslog has no authentication and UDP source addresses can be
+# spoofed: restrict the port to these senders in the management network's
+# firewall as well (Pilot does not open or manage a firewall rule for it).
+# siem_network_syslog_enabled: true
+# siem_network_syslog_tcp_enabled: true
+# siem_network_syslog_udp_enabled: false
+# siem_network_syslog_tcp_port: 5514
+# siem_network_syslog_udp_port: 5514   # 514 for UDP-only devices; TCP 514 is untouched
+# siem_network_syslog_bind_address: 10.20.0.10
+# siem_network_syslog_allowed_senders:
+#   - 10.20.0.1
+#   - 10.20.0.2
