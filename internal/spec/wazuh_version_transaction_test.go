@@ -403,6 +403,14 @@ func TestWazuhWhodataEnsureBehavior(t *testing.T) {
 	runWazuhHarness(t, "testdata/wazuh_whodata_ensure_test.py", "Wazuh who-data endpoint ensure controls")
 }
 
+// The wazuh-agent.service start budget (Issue #475): the coordinator action that installs the one fixed drop-in under
+// the claimed writer lock, and the waits on the agent that are derived from the same number, run against the real
+// coordinator over a temporary host tree with a recording systemctl.
+
+func TestWazuhStartBudgetBehavior(t *testing.T) {
+	runWazuhHarness(t, "testdata/wazuh_start_budget_test.py", "Wazuh agent start budget controls")
+}
+
 // A prerequisite that is missing must stop the harness loudly. Each case puts a
 // shim first on PATH that behaves like the broken environment and checks the
 // probe's message names the fix, so a CI job without PyYAML or the pinned

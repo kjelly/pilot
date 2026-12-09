@@ -1071,21 +1071,26 @@
         # repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
         # only err towards restarting, never away from it).
         # A start time that does not end in UTC, or cannot be read at all, is `pending`: the restart
-        # below loads the current config (kjelly/pilot#408).
+        # below loads the current config (kjelly/pilot#408). That check comes before the RELP
+        # profile branch, which hands the decision to the pinned `pilot-siem-relp-check pending`
+        # (its bytes are pinned, kjelly/pilot#502): that helper reads the same start time with the
+        # TZ it is given, so it runs under TZ=UTC, and an empty or unreadable start time never
+        # reaches it (`date -d ""` is midnight today, which it would take for a start time).
+        # kjelly/pilot#534.
         - name: "Step 9a: Detect a forward config written after rsyslog started"
           tags: [C16, C17, C19]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
               test -f {{ siem_forward_conf | quote }} || exit 0
-              if test -f /etc/rsyslog.d/pilot-relp-sender/profile.json; then
-                /usr/local/libexec/pilot-siem-relp-check pending sender
-                exit $?
-              fi
               v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
                 v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
               case "$v" in *' UTC') started=$(date -d "$v" +%s.%N) || started= ;; *) started= ;; esac
               [ -n "$started" ] || { echo pending; exit 0; }
+              if test -f /etc/rsyslog.d/pilot-relp-sender/profile.json; then
+                TZ=UTC /usr/local/libexec/pilot-siem-relp-check pending sender
+                exit $?
+              fi
               written=$(date -r {{ siem_forward_conf | quote }} +%s.%N) || exit 1
               awk -v s="$started" -v w="$written" 'BEGIN { exit !(s < w) }' && echo pending
               exit 0
