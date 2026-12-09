@@ -5,7 +5,9 @@ matcher. The file-level manifest and the tar round trip run on real files with t
 boundary is a scripted fake (the shapes it returns are the ones the helper's own parsers were written for:
 `docker inspect` JSON, `agent_control -l` lines, the indexer's `_count` JSON).
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -24,9 +26,25 @@ mig = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mig)
 
 OWNER = 'a1' * 16
+# What the source stack runs and what the operator confirmed: three different images, one id each.
+IMAGES = {
+    'manager': ('wazuh/wazuh-manager:4.14.1', 'sha256:' + 'a1' * 32),
+    'indexer': ('wazuh/wazuh-indexer:4.14.1', 'sha256:' + 'b2' * 32),
+    'dashboard': ('wazuh/wazuh-dashboard:4.14.1', 'sha256:' + 'c3' * 32),
+}
+CONFIRMED_VERSION = '4.14.1'
+CONFIRMED_IMAGES = ','.join(IMAGES[s][0] + '=' + IMAGES[s][1] for s in ('manager', 'indexer', 'dashboard'))
+# `wazuh-control info` as the real 4.14.1 manager prints it (internal/spec/testdata/native-captures); a refusal case
+# changes only the WAZUH_VERSION line and so keeps the captured shape.
+INFO_CAPTURE = (REPO / 'internal/spec/testdata/native-captures/wazuh-control-info.manager.rc0.txt').read_text()
 OTHER = 'b2' * 16
 SHA = 'c0' * 32
 PUB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlaceholderPlaceholderPlaceholder12 ' + mig.KEY_MARK + '-' + OWNER
+
+
+def info_for(version):
+    assert 'WAZUH_VERSION="v4.14.1"\n' in INFO_CAPTURE, 'the captured wazuh-control info changed shape'
+    return INFO_CAPTURE.replace('WAZUH_VERSION="v4.14.1"', 'WAZUH_VERSION="v' + version + '"')
 
 
 class Result:
@@ -425,7 +443,9 @@ class StackFake:
     policy is state that `docker update` really changes and `docker inspect` reads back. Knobs inject the faults."""
 
     def __init__(self, running=True, policies=None, agents=AGENTS, counts=(7,), fail_update=(), fail_stop=(),
-                 start_effect=True, health=200, manager_answers=True, missing=()):
+                 start_effect=True, health=200, manager_answers=True, missing=(), images=None, info=None, info_rc=0):
+        self.images = dict(IMAGES, **(images or {}))
+        self.info, self.info_rc = INFO_CAPTURE if info is None else info, info_rc
         self.state = {s: {'running': running, 'policy': (policies or {}).get(s, 'always')} for s in mig.SERVICES}
         self.agents, self.counts = agents, list(counts)
         self.fail_update, self.fail_stop, self.start_effect = set(fail_update), set(fail_stop), start_effect
@@ -451,7 +471,7 @@ class StackFake:
                       'com.docker.compose.project.config_files': str(mig.COMPOSE_ROOT / 'wazuh-docker-4.14.1' / 'single-node' / 'docker-compose.yml')}
             mounts = [{'Type': 'volume', 'Name': 'single-node_wazuh_etc', 'Destination': '/var/ossec/etc'}]
             return Result(stdout=json.dumps([{'Name': '/' + argv[2], 'State': {'Running': self.state[service]['running']},
-                                              'Image': 'sha256:' + SHA, 'Config': {'Image': 'wazuh/x:4.14.1', 'Labels': labels},
+                                              'Image': self.images[service][1], 'Config': {'Image': self.images[service][0], 'Labels': labels},
                                               'Mounts': mounts,
                                               'HostConfig': {'RestartPolicy': {'Name': name, 'MaximumRetryCount': int(retries or 0)}}}]))
         if argv[:2] == ['docker', 'update']:
@@ -473,6 +493,8 @@ class StackFake:
         if argv[:2] == ['docker', 'exec'] and argv[2] == mig.CONTAINERS['manager']:
             if not self.state['manager']['running'] or not self.manager_answers:
                 return Result(returncode=1)
+        if argv[:2] == ['docker', 'exec'] and argv[-2:] == ['/var/ossec/bin/wazuh-control', 'info']:
+            return Result(returncode=self.info_rc, stdout=self.info)
         if argv[:2] == ['docker', 'exec'] and 'curl' in argv:
             url = argv[-1]
             if url.endswith('/wazuh-alerts-*/_count'):
@@ -502,6 +524,11 @@ def claim(owner=OWNER):
     (mig.ROOT / 'writer-active.json').write_text(json.dumps({'owner': owner, 'component': 'central', 'mode': 'apply'}))
 
 
+def stop(fake, version=CONFIRMED_VERSION, images=CONFIRMED_IMAGES, owner=OWNER):
+    """stop-source with what the operator confirmed (by default exactly what the fake stack runs)."""
+    return fake.host().stop_source(owner, version, images)
+
+
 def source_host_room():
     """The capacity answers of a host with plenty of room, as one patch context."""
     return unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: 10 ** 12))
@@ -516,7 +543,7 @@ class StopSourceControls(unittest.TestCase):
         with Sandbox(), source_host_room():
             claim()
             fake = StackFake(counts=[5, 7, 7, 7])
-            state = fake.host().stop_source(OWNER)
+            state = stop(fake)
             stops = [c[-1] for c in fake.calls('docker', 'stop')]
             self.assertEqual(stops, [mig.CONTAINERS['manager'], mig.CONTAINERS['dashboard'], mig.CONTAINERS['indexer']])
             self.assertEqual(state['alerts_docs'], 7)
@@ -527,7 +554,7 @@ class StopSourceControls(unittest.TestCase):
         with Sandbox(), source_host_room():
             claim()
             fake = StackFake(agents='', counts=[7])
-            state = fake.host().stop_source(OWNER)
+            state = stop(fake)
             self.assertEqual(state['active_agent_ids'], [])
             self.assertEqual(state['agent_count'], 1, 'only the manager itself (ID 000) is registered')
 
@@ -536,17 +563,17 @@ class StopSourceControls(unittest.TestCase):
             claim()
             fake = StackFake(counts=list(range(1, 100)))
             with self.assertRaises(mig.Refused):
-                fake.host().stop_source(OWNER)
+                stop(fake)
             self.assertNotIn(mig.CONTAINERS['indexer'], [c[-1] for c in fake.calls('docker', 'stop')])
 
     def test_stopping_needs_the_writer_this_run_holds(self):
         with Sandbox(), source_host_room():
             fake = StackFake()
             with self.assertRaises(mig.Refused):
-                fake.host().stop_source(OWNER)
+                stop(fake)
             claim(OTHER)
             with self.assertRaises(mig.Refused):
-                fake.host().stop_source(OWNER)
+                stop(fake)
             self.assertEqual(fake.calls('docker', 'stop'), [])
             self.assertEqual(fake.calls('docker', 'update'), [])
 
@@ -556,7 +583,7 @@ class StopSourceControls(unittest.TestCase):
         with Sandbox(), source_host_room():
             claim()
             fake = StackFake(policies={'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'on-failure:3'})
-            fake.host().stop_source(OWNER)
+            stop(fake)
             self.assertEqual(fake.policies(), {s: 'no' for s in mig.SERVICES})
             self.assertEqual(sorted(c[-1] for c in fake.calls('docker', 'update')), sorted(mig.CONTAINERS.values()))
             first_stop = fake.runner.calls.index(fake.calls('docker', 'stop')[0])
@@ -574,10 +601,10 @@ class StopSourceControls(unittest.TestCase):
                 with unittest.mock.patch.object(mig.Host, 'tree_bytes', lambda self, paths: size), \
                         unittest.mock.patch.object(mig.Host, 'free_bytes', staticmethod(lambda p: 5 * 10 ** 9)):
                     if size == 1000:
-                        fake.host().stop_source(OWNER)
+                        stop(fake)
                         continue
                     with self.assertRaises(mig.Refused) as raised:
-                        fake.host().stop_source(OWNER)
+                        stop(fake)
                 self.assertEqual(str(raised.exception), mig.INSUFFICIENT_BACKUP_ROOM)
                 self.assertEqual(fake.calls('docker', 'update'), [])
                 self.assertEqual(fake.calls('docker', 'stop'), [])
@@ -594,7 +621,7 @@ class StopSourceControls(unittest.TestCase):
                 original = {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'always'}
                 fake = StackFake(policies=original, fail_update={failing})
                 with self.assertRaises(mig.Refused):
-                    fake.host().stop_source(OWNER)
+                    stop(fake)
                 self.assertEqual(fake.calls('docker', 'stop'), [], 'a stack whose policy could not be changed must not be stopped')
                 fake.fail_update = set()
                 result = fake.host().resume_source(OWNER)
@@ -615,8 +642,187 @@ class StopSourceControls(unittest.TestCase):
                 return real(argv)
             fake.runner.script = lying
             with self.assertRaises(mig.Refused):
-                fake.host().stop_source(OWNER)
+                stop(fake)
             self.assertEqual(fake.calls('docker', 'stop'), [])
+
+
+class StopSourceRereadsWhatWasConfirmedControls(unittest.TestCase):
+    """Class confirmed-state-not-rechecked-under-lock: Play A observed the source and the operator confirmed what it
+    showed; stop-source runs later, under the writer claim, and must compare the source with the confirmed state before
+    the first call that changes it. Every refusal here has the passing twin below it (the same fake stack, the confirmed
+    state equal to what it runs), and every one proves the source was left exactly as it was."""
+
+    def setUp(self):
+        self.addCleanup(unittest.mock.patch.stopall)
+        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
+
+    def assert_untouched(self, fake, why):
+        # Nothing that changes the source ran: no policy update, no stop, no start, and no journal or backup directory.
+        self.assertEqual(fake.calls('docker', 'update'), [], why)
+        self.assertEqual(fake.calls('docker', 'stop'), [], why)
+        self.assertEqual(fake.calls('docker', 'start'), [], why)
+        self.assertFalse(mig.JOURNAL.exists(), 'a refusal before the first change must leave no journal: ' + why)
+        self.assertFalse((mig.ROOT / (mig.OUT_PREFIX + OWNER)).exists(), why)
+        self.assertEqual(fake.policies(), {s: 'always' for s in mig.SERVICES}, why)
+        self.assertEqual(fake.running(), {s: True for s in mig.SERVICES}, why)
+
+    def refused(self, fake, text, **confirmed):
+        with self.assertRaises(mig.Refused) as raised:
+            stop(fake, **confirmed)
+        self.assertIn(text, str(raised.exception))
+        return str(raised.exception)
+
+    def index_of(self, fake, *prefix):
+        for i, call in enumerate(fake.runner.calls):
+            if call[:len(prefix)] == list(prefix) or (len(prefix) == 1 and prefix[0] in call):
+                return i
+        self.fail('the call ' + ' '.join(prefix) + ' never happened: ' + str(fake.runner.calls))
+
+    def test_the_passing_twin_reads_the_identity_after_the_capacity_and_before_the_first_change(self):
+        for what, images in (('as confirmed', CONFIRMED_IMAGES),
+                             ('the same three pairs in another order', ','.join(reversed(CONFIRMED_IMAGES.split(','))))):
+            with self.subTest(what), Sandbox(), source_host_room():
+                claim()
+                fake = StackFake()
+                state = stop(fake, images=images)
+                self.assertEqual(state['agent_count'], 3)
+                self.assertEqual(json.loads(mig.JOURNAL.read_text())['phase'], 'stopped')
+                du = self.index_of(fake, 'du')
+                info = self.index_of(fake, 'docker', 'exec', mig.CONTAINERS['manager'], '/var/ossec/bin/wazuh-control', 'info')
+                update = self.index_of(fake, 'docker', 'update')
+                self.assertLess(du, info, 'the capacity is measured first: the identity is read as late as it can be')
+                self.assertLess(info, update, 'the native version is read before the first call that changes the source')
+
+    def test_a_version_that_changed_after_the_plan_was_shown_refuses_before_any_change(self):
+        # The supported manager upgrade (4.14.1 -> 4.14.11, or a patch release) finished between Play A and the claim.
+        for now in ('4.14.2', '4.14.11', '4.14.0'):
+            with self.subTest(now), Sandbox(), source_host_room():
+                claim()
+                fake = StackFake(info=info_for(now))
+                text = self.refused(fake, mig.SOURCE_CHANGED)
+                self.assertIn(now, text)
+                self.assertIn(CONFIRMED_VERSION, text)
+                self.assertIn('Nothing on the source was changed', text)
+                self.assertEqual(len(mig.typed_error('refused', text)['error']), len(text), 'the typed text must not be cut off')
+                self.assert_untouched(fake, now)
+                self.assertGreater(self.index_of(fake, 'docker', 'exec', mig.CONTAINERS['manager'], '/var/ossec/bin/wazuh-control', 'info'),
+                                   self.index_of(fake, 'du'))
+
+    def test_an_image_that_changed_refuses_before_any_change_for_each_of_the_three_services(self):
+        for service in mig.SERVICES:
+            ref, ident = IMAGES[service]
+            for what, replacement in (('the image id', (ref, 'sha256:' + 'f9' * 32)), ('the image ref', (ref.replace('4.14.1', '4.14.11'), ident))):
+                with self.subTest(service + ' ' + what), Sandbox(), source_host_room():
+                    claim()
+                    fake = StackFake(images={service: replacement})
+                    text = self.refused(fake, mig.SOURCE_CHANGED)
+                    self.assertIn(service, text)
+                    self.assertIn(replacement[0], text)
+                    self.assertIn(replacement[1][:19], text)
+                    self.assertIn('Nothing on the source was changed', text)
+                    self.assertEqual(len(mig.typed_error('refused', text)['error']), len(text), 'the typed text must not be cut off')
+                    self.assert_untouched(fake, service + ' ' + what)
+
+    def test_a_version_that_cannot_be_read_is_a_refusal_not_a_pass(self):
+        cases = {'the control tool fails': dict(info_rc=1, info=''), 'it prints nothing': dict(info=''),
+                 'two release lines': dict(info='WAZUH_VERSION="v4.14.1"\nWAZUH_VERSION="v4.14.2"\n'),
+                 'another major': dict(info=info_for('4.14.1').replace('v4.14.1', 'v5.0.0')),
+                 'the line is indented': dict(info=' WAZUH_VERSION="v4.14.1"\n')}
+        for what, kwargs in cases.items():
+            with self.subTest(what), Sandbox(), source_host_room():
+                claim()
+                fake = StackFake(**kwargs)
+                with self.assertRaises(mig.Refused):
+                    stop(fake)
+                self.assert_untouched(fake, what)
+
+    def test_a_missing_or_malformed_confirmation_refuses_before_any_docker_call(self):
+        text = 'stop-source needs the version and images the operator confirmed'
+        bad = {'no version': dict(version=''), 'a version that is not 4.14.x': dict(version='4.14'),
+               'a version with a suffix': dict(version='4.14.1; rm'), 'no images': dict(images=''),
+               'two images': dict(images=','.join(CONFIRMED_IMAGES.split(',')[:2])),
+               'four images': dict(images=CONFIRMED_IMAGES + ',' + CONFIRMED_IMAGES.split(',')[0]),
+               'an image without an identity': dict(images=CONFIRMED_IMAGES.replace('=' + IMAGES['manager'][1], '')),
+               'an unsafe reference': dict(images=CONFIRMED_IMAGES.replace('wazuh/wazuh-manager:4.14.1', 'Wazuh/$(x)'))}
+        for what, confirmed in bad.items():
+            with self.subTest(what), Sandbox(), source_host_room():
+                claim()
+                fake = StackFake()
+                self.refused(fake, text, **confirmed)
+                self.assertEqual(fake.runner.calls, [], 'the confirmed values are judged before any docker call')
+                self.assert_untouched(fake, what)
+
+    def test_a_host_reader_that_appeared_after_the_plan_refuses_before_any_change(self):
+        with Sandbox(), source_host_room():
+            claim()
+            mig.RSYSLOG_DIR.mkdir()
+            (mig.RSYSLOG_DIR / '31-pilot-wazuh.conf').write_text('input(type="imfile" Tag="' + mig.READER_TAG + '")\n')
+            fake = StackFake()
+            self.refused(fake, 'a host rsyslog reader of the Wazuh alerts is configured')
+            self.assert_untouched(fake, 'reader')
+        with Sandbox(), source_host_room():  # the passing twin: an unrelated rsyslog file is not a reader
+            claim()
+            mig.RSYSLOG_DIR.mkdir()
+            (mig.RSYSLOG_DIR / '50-default.conf').write_text('*.* /var/log/syslog\n')
+            stop(StackFake())
+
+    def test_a_source_that_already_migrated_away_is_named_not_reported_as_stopped_stack(self):
+        with Sandbox(), source_host_room():
+            claim()
+            mig.AWAY.write_text('{}')
+            fake = StackFake(running=False)  # the real shape: the stack is down, the marker is the reason
+            self.refused(fake, 'already migrated its Wazuh manager away')
+            self.assertEqual(fake.calls('docker', 'update'), [])
+            self.assertEqual(fake.calls('docker', 'start'), [])
+            self.assertFalse(mig.JOURNAL.exists())
+        with Sandbox(), source_host_room():  # the passing twin: without the marker the same running stack is stopped
+            claim()
+            stop(StackFake())
+
+    def test_main_needs_the_confirmed_values_and_hands_them_to_the_stop(self):
+        def run(argv, fake):
+            out = io.StringIO()
+            with unittest.mock.patch.object(mig, 'Runner', lambda: fake.runner), \
+                    unittest.mock.patch.object(mig.os, 'geteuid', lambda: 0), contextlib.redirect_stdout(out):
+                code = mig.main(argv)
+            return code, json.loads(out.getvalue())
+        with Sandbox(), source_host_room():
+            claim()
+            for what, argv in (('no version', ['stop-source', '--owner', OWNER, '--images', CONFIRMED_IMAGES]),
+                               ('no images', ['stop-source', '--owner', OWNER, '--confirmed-version', CONFIRMED_VERSION])):
+                fake = StackFake()
+                code, result = run(argv, fake)
+                self.assertEqual((code, result['error_kind']), (1, 'refused'), what)
+                self.assertIn('needs the version and images', result['error'], what)
+                self.assertEqual(fake.runner.calls, [], what)
+            fake = StackFake(info=info_for('4.14.2'))
+            code, result = run(['stop-source', '--owner', OWNER, '--confirmed-version', CONFIRMED_VERSION, '--images', CONFIRMED_IMAGES], fake)
+            self.assertEqual(code, 1)
+            self.assertIn(mig.SOURCE_CHANGED, result['error'])
+            self.assert_untouched(fake, 'main, version changed')
+            fake = StackFake()  # the passing twin
+            code, result = run(['stop-source', '--owner', OWNER, '--confirmed-version', CONFIRMED_VERSION, '--images', CONFIRMED_IMAGES], fake)
+            self.assertEqual(code, 0)
+            self.assertEqual(result['agent_count'], 3)
+
+    def test_the_images_string_has_one_definition_and_both_actions_read_it(self):
+        # inspect-source reports it, pull-images and stop-source both take it: the pairs they read are the pairs the
+        # stack runs, in the order of SERVICES, and an unsafe reference is refused where it is first produced.
+        found = {s: {'Config': {'Image': IMAGES[s][0]}, 'Image': IMAGES[s][1]} for s in mig.SERVICES}
+        self.assertEqual(mig.images_arg(found), CONFIRMED_IMAGES)
+        self.assertEqual(mig.parse_images(CONFIRMED_IMAGES), [IMAGES[s] for s in ('manager', 'indexer', 'dashboard')])
+        for bad in ('', ',', 'ref-without-identity'):
+            with self.subTest(bad), self.assertRaises(mig.Refused):
+                mig.parse_images(bad)
+        found['indexer']['Config']['Image'] = 'x,y=z'
+        with self.assertRaises(mig.Refused):
+            mig.images_arg(found)
+
+    def test_the_refusal_sentence_is_one_text_the_playbook_the_runbook_and_the_spec_quote(self):
+        playbook = (REPO / 'playbooks/apply/wazuh-manager-migrate-hotfix.yml').read_text()
+        for path in ('docs/runbooks/hotfix-wazuh-manager-migrate.md', 'docs/verification/wazuh-manager-migrate-hotfix.md'):
+            self.assertIn(mig.SOURCE_CHANGED, (REPO / path).read_text(), path)
+        self.assertIn(mig.SOURCE_CHANGED + '.', ' '.join(playbook.split()), 'Play A gate must say the same sentence')
 
 
 class ResumeSourceControls(unittest.TestCase):

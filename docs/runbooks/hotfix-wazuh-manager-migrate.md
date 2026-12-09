@@ -37,7 +37,7 @@ writer marker 與暫時金鑰（見 §5.3），所以預設寧可寬鬆。
    ① 兩台各取得 host-wide Wazuh writer；② A 產生本次 run 才存在的 ed25519 金鑰，B 的 `authorized_keys` 加一行
    `restrict,from="<A 位址>",command="tar -xpf - -C <staging> --no-same-owner"`，並用「空封存」探測 A 連得到 B（B 的 host key 由 controller 讀出來釘進 A 的暫時
    known_hosts，沒有 first-use trust）；③ B 先 pull 三個 image 並要求 image ID 與 A 相同（A 還在跑，沒有停機）；
-   ④ **依序**停 A 的 manager、dashboard，等 indexer 的 `wazuh-alerts-*` 文件數穩定，記錄文件數與 agent 清單，再停 indexer；
+   ④ `stop-source` 在 writer 之下、**第一個變更之前**重讀操作者確認過的 A 的狀態並逐項比對（原生版本、三個容器各自的 image 身分、沒有主機 rsyslog reader、沒有 `migrated-away.json`，再加上冷備份容量），任何一項不同就以 `its state changed after the plan was shown`（reader 與 `migrated-away.json` 用既有的拒絕文字）拒絕，A 完全沒有被動；通過之後才記錄 restart policy 到 journal、改成 `no`，**依序**停 A 的 manager、dashboard，等 indexer 的 `wazuh-alerts-*` 文件數穩定，記錄文件數與 agent 清單，再停 indexer；
    ⑤ 在 A 做冷備份：每個 volume 與 `/opt/pilot/wazuh-docker` 一個 tar（`--acls --xattrs --numeric-owner --sparse`）加一份逐檔清單（型態、大小、mode、uid、gid、sha256）；
    ⑥ 傳到 B，B 驗證每個檔案的 sha256；⑦ B 還原並逐檔與 A 的清單比對（不符一筆就失敗），啟動三個容器；
    ⑧ B 驗證：原生版本等於 A 的、`central-verify`、`client.keys` sha256、agent 登記數、文件數不小於停機時的數字；
@@ -69,8 +69,9 @@ rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_
   連接埠 1514、1515、55000 已被占用；B 的 sshd 不允許 root 以金鑰登入；
 - stage 與環境 group 不一致、缺 staging／prod 確認或 attestation。
 - 來源的版本在計畫顯示之後變了：Play A 以 `its state changed after the plan was shown` 拒絕（操作者確認的版本由指令以 `-e pilot_migrate_confirmed_version=<版本>` 排在 vars 檔之後帶入，vars 檔取代不了它），沒有變更任何東西，重新執行 `pilot hotfix wazuh-manager-migrate` 重新計畫與確認。
+- 來源的狀態在 Play A 之後、**writer claim 之後**才變了（例如受支援的 manager 升級剛好在這段時間完成，或三個容器之一的 image 被換掉，或新出現主機 rsyslog reader）：`stop-source` 在持有 claim 的 helper 裡、第一個變更之前重讀並比對，同一句 typed 文字 `its state changed after the plan was shown` 加上現在的值與確認的值，後面接 `Nothing on the source was changed`；A 沒有被停、沒有寫 journal、沒有改 restart policy，rescue 走 §5.1 的順序（見 §5.4「A 從未停止的 rescue」）。重新執行 `pilot hotfix wazuh-manager-migrate`。這個比對是 Play A 那一道的第二道，不是它的替代：兩者讀的是同一份確認過的值。B 端的版本比對（Play B 的 ⑧）保留，是最後一道，只在停機與還原之後才拒絕。
 
-**image 身分是在 Play B 的步驟 ③ 比對 B 實際 pull 後的 ID**，不是 Play A 的唯讀判定；不同時整次在停止 A 之前結束，A 沒有被停過。
+**image 身分是在 Play B 的步驟 ③ 比對 B 實際 pull 後的 ID**，不是 Play A 的唯讀判定；不同時整次在停止 A 之前結束，A 沒有被停過。同一組身分（Play A 記錄的 `ref=image_id` 字串，`pull-images` 與 `stop-source` 讀同一個字串）也在 `stop-source` 拿來與 A 此刻三個容器實際跑的 `Config.Image` 與 `Image` 比對：A 的 image 在 Play A 之後被換掉，B 拉到的就不是 A 現在跑的。
 
 ## 4. 搬完之後（操作者要做的）
 
@@ -165,6 +166,18 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 | B 在切換之後連不上（沒有 rescue 回報、沒有 RESULT） | 保守的結果：agent 照常切換，但 RESULT 與最後的失敗訊息不會印（結束碼 4），`PILOT_MIGRATE_CLEANUP` 對 B 回報 `target_*=left`；指令走「沒有看到 rescue 的回報，不知道」。這時搬移有沒有完成要看 A 的 `migrated-away.json` 與 B 的容器，不要重跑，B 回來後依 §5.3 只處理 `left` 的項目 |
 | 讀不到標記，不知道切換有沒有發生 | rescue 什麼都沒動：兩台各自檢查 A 的 `migrated-away.json`、兩邊的容器，A 與 B 不可同時執行 manager |
 | 沒有看到 rescue 的回報、或回報讀不到（含被 ansible-core 2.22 遮蔽） | 指令不知道狀態，等同「不知道」；不要重跑，依 §5.3 檢查 |
+
+**A 從未停止的 rescue（`stop-source` 在 claim 之下拒絕）。** 當 `stop-source` 因為 A 的狀態與確認的不同而拒絕時（§3），它還沒有寫 journal、改 restart policy 或停任何東西，但 run 仍然失敗，所以 rescue 照常執行同一條順序：B 的容器移除（B 上本來就沒有，證明為 `yes`）→ `resume-source` → `cleanup-target` → 移除暫時金鑰並釋放兩台的 claim。這時 `resume-source` 對一個**從未被停過**的 A 是「沒有這次 run 的 journal，所以不啟動任何東西、不改任何 restart policy」，只證明三個容器在跑、manager 與 indexer 有回應。所以：
+
+- `PILOT_MIGRATE_RESCUE … source_resumed=yes` 的意思是「A 的三個容器在跑、manager 與 indexer 回應、restart policy 沒被改過或已還原」，**不是**「A 被重新啟動過」；指令的說法也是「A 的三個容器在跑、manager 與 indexer 回應：已證實」。
+- `PILOT_MIGRATE_CLEANUP … source_journal=cleared` 在 A 根本沒有 journal 時仍可能出現：`cleared` 只代表**負責刪它的那一步（`resume-source`）被證實**，不代表曾經有一份 journal 被刪掉。
+- 完整的預期輸出是 `PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no`，兩台的 claim 都已釋放，run 失敗並印出 typed 文字。
+
+**B 在這類 rescue 之後留下的東西**（B 還沒有 journal 時 `cleanup-target` 只清 staging 目錄，不是把 B 還原成從沒碰過）：已 pull 的三個 image、`vm.max_map_count=262144` 的 sysctl 設定、`/etc/hosts` 裡的 `siem-log-server` 那一行（這兩項在 claim 之前寫入）、`/usr/local/sbin/pilot-wazuh-transaction` 與 `coordinator.lock`。這些都是 B 為了成為 manager 主機而準備的，沒有資料；要乾淨移除請自行處理，不要把這一行 rescue 輸出讀成「B 被清乾淨」。
+
+**已知的限制（M4，後續工作）。** B 的「全新」、port 與容量只在 Play A 判斷一次，`stop-source` 的重讀只涵蓋 A；視窗內被人為改動 B（A 的升級不會改變 B）時：B 多出 `single-node` volume 或容量不夠，`restore` 才拒絕，A 已經停機、白白停機，rescue 之後回復；B 多出 project 容器則 `stop-target` 拒絕，A 維持停止、claim 保留，依 §5.3 手動收尾。
+
+**剩下的視窗。** `stop-source` 的比對與它的第一個變更（`docker update`）之間仍有數秒：docker 沒有鎖，非 pilot 的手動 `docker compose` 或 `docker pull` 若恰好落在這段，不會被偵測。持有 Wazuh writer claim 擋得住的是其他 pilot 的 Wazuh 作業，擋不住人直接下 docker 指令。
 
 這些行為（rescue 的順序、每一步的判斷、claim 的保留與釋放、切換之後釋放失敗的回報）由 `internal/spec/wazuh_manager_migrate_rescue_test.go` 以真實 `ansible-playbook`
 （兩台 local 主機、假的 helper 與 coordinator）鎖住；切換點之後的善後與跨 play 的行為（連不上的主機、善後某一步失敗、搬移沒完成時不改 agent、釋放決定不讀沒被 rescue 到的主機、agent 主機連不上、

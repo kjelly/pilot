@@ -415,6 +415,12 @@ func (r MigrateRescue) Recovered() bool {
 	return r.Cutover == "no" && ok(r.TargetStopped) && ok(r.SourceResumed) && ok(r.TargetCleaned) && !r.ClaimsKept
 }
 
+// migrateSourceBackStep names what resume-source proves of A: its three containers run and the manager and the
+// indexer answer, and its restart policies are the recorded ones. It is true whether or not the run ever stopped A
+// (a refusal under the writer claim, before the first change, sends the rescue through resume-source for a stack that
+// never stopped), so it must not say "restarted".
+const migrateSourceBackStep = "A 的三個容器在跑、manager 與 indexer 回應"
+
 // migrateStep words one rescue step's result: only what the report proves, "not done or not proven" otherwise.
 func migrateStep(name, value string) string {
 	switch value {
@@ -440,9 +446,9 @@ func (r MigrateRescue) Describe(source, target string) string {
 		return text
 	case r.Recovered():
 		return fmt.Sprintf("切換沒有發生，已回復（%s；%s；%s）。writer claim、暫時金鑰與 journal 有沒有收乾淨，只看 PILOT_MIGRATE_CLEANUP 的回報（claims_kept 只是 rescue 的決定，不是釋放的結果）。",
-			migrateStep("B 的容器移除", r.TargetStopped), migrateStep("A 重新啟動並回應", r.SourceResumed), migrateStep("B 上本次建立的東西的清理", r.TargetCleaned))
+			migrateStep("B 的容器移除", r.TargetStopped), migrateStep(migrateSourceBackStep, r.SourceResumed), migrateStep("B 上本次建立的東西的清理", r.TargetCleaned))
 	}
-	text := fmt.Sprintf("切換沒有發生，但回復沒有全部證實（%s；%s；%s）。", migrateStep("B 的容器移除", r.TargetStopped), migrateStep("A 重新啟動並回應", r.SourceResumed), migrateStep("B 上本次建立的東西的清理", r.TargetCleaned))
+	text := fmt.Sprintf("切換沒有發生，但回復沒有全部證實（%s；%s；%s）。", migrateStep("B 的容器移除", r.TargetStopped), migrateStep(migrateSourceBackStep, r.SourceResumed), migrateStep("B 上本次建立的東西的清理", r.TargetCleaned))
 	if r.ClaimsKept {
 		text += "沒有證實的步驟之後的動作都沒有做，rescue 決定不釋放 writer claim；journal 只在對應的步驟被證實時才會被刪，哪些 journal 還在看 PILOT_MIGRATE_CLEANUP；先依 runbook 檢查兩台主機，不要重跑。"
 	}

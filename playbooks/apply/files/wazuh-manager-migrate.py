@@ -20,8 +20,10 @@ Actions (A = source, B = target)
   key-install      B  authorize that key: restrict, from=<A>, forced command = untar into staging
   key-remove       A,B remove this run's key (or every pilot-wazuh-migrate key with --all)
   pull-images      B  pull the three images and require the identity A runs
-  stop-source      A  re-check capacity, record then set restart policy no, stop manager, dashboard, let the
-                      indexer settle, record counts, stop indexer
+  stop-source      A  under the writer claim re-check what the operator confirmed (native version, the three image
+                      identities, no host reader, no migrated-away marker) and the capacity, all before any change;
+                      then record and set restart policy no, stop manager, dashboard, let the indexer settle,
+                      record counts, stop indexer
   resume-source    A  undo stop-source before the cutover: refuses once migrated-away.json exists; starts the
                       stack, restores the recorded restart policies, and deletes the journal and the cold backup
                       only after the running stack was verified
@@ -72,6 +74,10 @@ JOURNAL = ROOT / 'migration-active.json'
 RESULT = ROOT / 'migration-result.json'
 AWAY = ROOT / 'migrated-away.json'
 INSUFFICIENT_BACKUP_ROOM = 'insufficient backup capacity before downtime'
+# The one sentence every "the source is not what the operator confirmed" refusal carries: Play A's gate says it
+# (wazuh-manager-migrate-hotfix.yml), stop-source says it, and the runbook and the spec quote it. A test locks them equal.
+SOURCE_CHANGED = 'its state changed after the plan was shown'
+RERUN = 'Nothing on the source was changed. Rerun pilot hotfix wazuh-manager-migrate to plan and confirm again.'
 KEY_MARK = 'pilot-wazuh-migrate'
 WRITER_MARKERS = ('writer-active.json', 'agent-active.json', 'central-active.json')
 SERVER_PORTS = (1514, 1515, 55000)
@@ -85,6 +91,7 @@ AGENT_LINE = re.compile(r'^\s*ID: ([0-9]{3,}), Name: ([^,]+), IP: ([^,]+), (\S+)
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 SAFE_REF = re.compile(r'^[a-z0-9][a-z0-9._/-]{0,127}(:[A-Za-z0-9_.-]{1,64})?$')
 IMAGE_ID = re.compile(r'^sha256:[a-f0-9]{64}$')
+CONFIRMED_VERSION = re.compile(r'^4\.14\.[0-9]+$')
 POLICY_ARG = re.compile(r'^(no|always|unless-stopped|on-failure(:[0-9]{1,6})?)$')
 PERMIT_KEYS = ('yes', 'prohibit-password', 'without-password', 'forced-commands-only')
 # Cold archives are uncompressed: need size plus 20% and 1 GiB (the formula of wazuh-transaction.py capacity()).
@@ -105,6 +112,29 @@ class Refused(RuntimeError):
 def typed_error(kind, text):
     assert kind in ('refused', 'native')
     return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:300], 'error_kind': kind}
+
+
+def images_arg(found):
+    """The three images a stack runs as the one `ref=image_id,...` string pull-images and stop-source both take.
+
+    Written here once, in the order of SERVICES, from `docker inspect` records (Config.Image and Image): inspect-source
+    reports it, the playbook hands the same string to both actions, and parse_images reads it back.
+    """
+    pairs = []
+    for service in SERVICES:
+        ref, want = found[service]['Config']['Image'], found[service]['Image']
+        if not SAFE_REF.fullmatch(ref) or not IMAGE_ID.fullmatch(want):
+            raise Refused('unsafe image reference or identity')
+        pairs.append(ref + '=' + want)
+    return ','.join(pairs)
+
+
+def parse_images(text):
+    """`ref=image_id,...` back into (ref, image_id) pairs; the structure only (callers judge the values)."""
+    pairs = [tuple(item.split('=', 1)) for item in (text or '').split(',') if item]
+    if not pairs or any(len(p) != 2 for p in pairs):
+        raise Refused('no image identities given')
+    return pairs
 
 
 class Runner:
@@ -437,6 +467,7 @@ class Host:
             raise Refused(INSUFFICIENT_BACKUP_ROOM)
         return {
             'containers': {s: {'ref': r['Config']['Image'], 'image_id': r['Image']} for s, r in found.items()},
+            'images': images_arg(found),
             'volumes': [{'name': v['name'], 'labels': v['labels']} for v in volumes],
             'compose': compose, 'etc_volume': etc_volume, 'bytes': size,
             'root_free_bytes': free, 'need_bytes': self.need(size),
@@ -553,9 +584,33 @@ class Host:
     def policy_name(record):
         return (record.get('HostConfig', {}).get('RestartPolicy') or {}).get('Name') or 'no'
 
-    def stop_source(self, owner):
+    def stop_source(self, owner, confirmed_version, confirmed_images):
+        """Stop the source stack, after proving under the writer claim that it is still what the operator confirmed.
+
+        The order is the point (class confirmed-state-not-rechecked-under-lock): Play A observed the source and the
+        operator confirmed what it showed, but a supported manager upgrade, an image change or a new host reader can
+        land between that observation and this claim. Everything the plan showed that this run relies on is read again
+        here, under the claim, and compared with the confirmed values BEFORE the first call that changes the source
+        (the journal, `docker update --restart=no`, `docker stop`): a mismatch refuses with SOURCE_CHANGED and leaves the
+        source exactly as it was. The slow capacity measurement (`du` can take minutes) comes before the identity checks,
+        so the window between reading the identity and acting on it is as short as it can be.
+          1. the owner, and the confirmed values themselves are well formed (before any docker call);
+          2. the writer claim this run holds, the cutover marker, the three containers running, the capacity;
+          3. the three containers' image identities, the native version and the host reader, read now;
+          4. only then are the restart policies recorded, the journal written and the stack stopped.
+        """
         self.check_owner(owner)
+        if not CONFIRMED_VERSION.fullmatch(confirmed_version or ''):
+            raise Refused('stop-source needs the version and images the operator confirmed')
+        try:
+            wanted = parse_images(confirmed_images)
+        except Refused as exc:
+            raise Refused('stop-source needs the version and images the operator confirmed') from exc
+        if len(wanted) != len(SERVICES) or any(not SAFE_REF.fullmatch(r) or not IMAGE_ID.fullmatch(i) for r, i in wanted):
+            raise Refused('stop-source needs the version and images the operator confirmed')
         self.writer_idle(owner)
+        if AWAY.exists() or AWAY.is_symlink():
+            raise Refused('this host already migrated its Wazuh manager away; see migrated-away.json')
         found = self.containers()
         for service in SERVICES:
             if service not in found or not found[service]['State']['Running']:
@@ -565,6 +620,24 @@ class Host:
         size, need, free = self.source_capacity()
         if free < need:
             raise Refused(INSUFFICIENT_BACKUP_ROOM)
+        # What the operator confirmed, read again now. The restart policies recorded below come from this same read,
+        # so they are the policies of the containers whose images were just compared.
+        found = self.containers()
+        remaining = list(wanted)
+        for service in SERVICES:
+            if service not in found or not found[service]['State']['Running']:
+                raise Refused('the stack is not running; refusing to start a migration')
+            pair = (found[service]['Config']['Image'], found[service]['Image'])
+            if pair not in remaining:
+                raise Refused('the source runs ' + service + ' image ' + pair[0] + ' (' + pair[1][:19] + ') now, not the confirmed one; '
+                              + SOURCE_CHANGED + '. ' + RERUN)
+            remaining.remove(pair)
+        now = self.native_version()['version']
+        if now != confirmed_version:
+            raise Refused('the source manager is at ' + now + ' now, the confirmed plan showed ' + confirmed_version + '; '
+                          + SOURCE_CHANGED + '. ' + RERUN)
+        if self.reader_present():
+            raise Refused('a host rsyslog reader of the Wazuh alerts is configured; the migration does not carry its state')
         policies = {service: self.policy_arg(found[service]) for service in SERVICES}
         # The journal records the restart policies BEFORE they are changed: a run that dies at any later point can
         # put them back (resume-source), and the journal is the only place they are kept.
@@ -1034,6 +1107,7 @@ def main(argv):
     parser.add_argument('--source-address', default='')
     parser.add_argument('--all', action='store_true')
     parser.add_argument('--images', default='')
+    parser.add_argument('--confirmed-version', default='')
     parser.add_argument('--host', default='')
     parser.add_argument('--host-key', default='')
     parser.add_argument('--probe', action='store_true')
@@ -1066,12 +1140,9 @@ def main(argv):
         elif action == 'key-remove':
             result = host.key_remove(args.owner, args.all)
         elif action == 'pull-images':
-            pairs = [tuple(item.split('=', 1)) for item in args.images.split(',') if item]
-            if not pairs or any(len(p) != 2 for p in pairs):
-                raise Refused('no image identities given')
-            result = host.pull_images(pairs)
+            result = host.pull_images(parse_images(args.images))
         elif action == 'stop-source':
-            result = host.stop_source(args.owner)
+            result = host.stop_source(args.owner, args.confirmed_version, args.images)
         elif action == 'resume-source':
             result = host.resume_source(args.owner)
         elif action == 'stop-target':

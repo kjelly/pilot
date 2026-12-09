@@ -54,12 +54,23 @@ type rescueScenario struct {
 	Claimed map[string]bool `json:"-"`
 	// BlockFails makes the block fail (the rescue runs); otherwise the block succeeds.
 	BlockFails bool `json:"-"`
+	// Tasks are production tasks put at the start of the block (before the injected failure, or before the success
+	// record), so a scenario can run the real task and let the fake helper answer it.
+	Tasks []any `json:"-"`
+	// Confirmed is passed as -e pilot_migrate_confirmed_version (empty: not passed, as a run that does not come through
+	// pilot hotfix); ObservedVersion and Images are the source's migrate_version and migrate_info.images that Play A would
+	// have recorded.
+	Confirmed       string `json:"-"`
+	ObservedVersion string `json:"-"`
+	Images          string `json:"-"`
 }
 
 type rescueRun struct {
 	Out    string
 	RC     int
 	Events []string
+	// Argv is the arguments (after the script name) of every call of the fake helper, in order.
+	Argv   [][]string
 	Marker map[string]string
 }
 
@@ -68,6 +79,8 @@ scn = json.load(open(%s))
 action = sys.argv[1]
 with open(%s, 'a') as log:
     log.write(action + '\n')
+    with open(log.name + '.argv', 'a') as argv_log:
+        argv_log.write(json.dumps(sys.argv[1:]) + '\n')
 spec = (scn.get('helper') or {}).get(action) or %s.get(action) or {'rc': 0, 'out': '{}'}
 print(spec['out'])
 sys.exit(spec['rc'])
@@ -134,6 +147,7 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 		t.Fatal(err)
 	}
 	log, scenarioPath, counter := filepath.Join(dir, "events.log"), filepath.Join(dir, "scenario.json"), filepath.Join(dir, "release.count")
+	argvLog := log + ".argv"
 	defaults, _ := json.Marshal(rescueHelperDefaults)
 	write := func(path, text string) {
 		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
@@ -167,7 +181,7 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 		}
 		return true
 	}
-	block := []any{}
+	block := append([]any{}, sc.Tasks...)
 	if sc.BlockFails {
 		block = append(block, map[string]any{"name": "the injected failure", "ansible.builtin.fail": map[string]any{"msg": "injected"}, "tags": []string{"always"}})
 	} else {
@@ -198,15 +212,24 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 		t.Fatal(err)
 	}
 	write(filepath.Join(dir, "play.yml"), string(playbook))
+	sourceVars := map[string]any{"ansible_connection": "local", "ansible_python_interpreter": "{{ ansible_playbook_python }}", "scenario_claimed": claimed(rescueSource)}
+	if sc.Images != "" || sc.ObservedVersion != "" {
+		sourceVars["migrate_info"] = map[string]any{"images": sc.Images}
+		sourceVars["migrate_version"] = sc.ObservedVersion
+	}
 	inventory := map[string]any{"all": map[string]any{"hosts": map[string]any{
-		rescueSource: map[string]any{"ansible_connection": "local", "ansible_python_interpreter": "{{ ansible_playbook_python }}", "scenario_claimed": claimed(rescueSource)},
+		rescueSource: sourceVars,
 		rescueTarget: map[string]any{"ansible_connection": "local", "ansible_python_interpreter": "{{ ansible_playbook_python }}", "scenario_claimed": claimed(rescueTarget)},
 	}}}
 	inv, _ := yaml.Marshal(inventory)
 	write(filepath.Join(dir, "inventory.yml"), string(inv))
 	write(filepath.Join(dir, "ansible.cfg"), "[defaults]\nhost_key_checking = False\ngathering = explicit\ninterpreter_python = auto_silent\nlocalhost_warning = False\n")
 
-	cmd := exec.Command("ansible-playbook", "-i", filepath.Join(dir, "inventory.yml"), filepath.Join(dir, "play.yml"))
+	args := []string{"-i", filepath.Join(dir, "inventory.yml"), filepath.Join(dir, "play.yml")}
+	if sc.Confirmed != "" {
+		args = append(args, "-e", "pilot_migrate_confirmed_version="+sc.Confirmed)
+	}
+	cmd := exec.Command("ansible-playbook", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "ANSIBLE_CONFIG="+filepath.Join(dir, "ansible.cfg"), "ANSIBLE_HOME="+filepath.Join(dir, "home"),
 		"ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "tmp"), "ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0")
@@ -219,6 +242,15 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 	}
 	if raw, err := os.ReadFile(log); err == nil {
 		run.Events = strings.Fields(string(raw))
+	}
+	if raw, err := os.ReadFile(argvLog); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var one []string
+			if err := json.Unmarshal([]byte(line), &one); err != nil {
+				t.Fatalf("the fake helper wrote an argv line that is not JSON: %q", line)
+			}
+			run.Argv = append(run.Argv, one)
+		}
 	}
 	if m := regexp.MustCompile(`PILOT_MIGRATE_RESCUE ([^"\\]*)`).FindStringSubmatch(run.Out); m != nil {
 		run.Marker = map[string]string{}

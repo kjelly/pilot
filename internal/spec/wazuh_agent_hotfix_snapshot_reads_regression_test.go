@@ -188,17 +188,19 @@ func hotfixSnapshotReadsWith(playbook string, readFile func(string) (string, err
 // wazuh-manager-migrate-hotfix.yml: Play 0 is a controller-only input gate (no host is touched), Play A (index 1)
 // is the read-only observation, Play B moves the stack. The decision to act is not taken from Play A's snapshot:
 // apply mode compares Play A's observation with the version the operator confirmed
-// (pilot_migrate_confirmed_version, the gate in Play A) and the helper re-checks capacity and the source under
-// its writer claim (writer-claim, then stop-source) before it stops anything. The facts below are read by Play B
-// only as inputs to those helper calls or to the result marker, never as the authority to proceed:
+// (pilot_migrate_confirmed_version, the gate in Play A), and stop-source, run under Play B's writer claim, reads again
+// before it changes anything what the operator confirmed (the native version, the three image identities, the host
+// reader, the migrated-away marker) and the capacity, and refuses with "its state changed after the plan was shown"
+// when it differs. The facts below are read by Play B only as inputs to those helper calls or to the result marker,
+// never as the authority to proceed:
 var hotfixLintConfigs = map[string]hotfixLintConfig{
 	"wazuh-manager-migrate-hotfix.yml": {
 		observeIndex: 1,
 		allowedReads: map[string]string{
-			"migrate_info":           "inputs to the helper calls and the facts the result marker prints; the helper re-checks capacity under its writer claim (stop-source) before it stops anything",
+			"migrate_info":           "inputs to the helper calls (pull-images and stop-source both take migrate_info.images; stop-source compares them with the source it reads again under the writer claim, before it changes anything) and the facts the result marker prints",
 			"migrate_source_hosts":   "the source /etc/hosts content read in Play A, used only to derive the SIEM alias pin written to the target (additive, target side, before the source is stopped); it never decides whether to stop the source",
 			"migrate_target_address": "the target address (the inventory ansible_host when it is a numeric IPv4, else the gathered default address), used to address the send, the probe and the agent alias switch; it never decides whether to proceed, and a wrong address fails closed before cutover because the target host key is pinned from the target itself",
-			"migrate_version":        "compared with the target version after the move and printed in the marker; the version the operator confirmed is gated in Play A",
+			"migrate_version":        "compared with the target version after the move, printed in the marker, and handed to stop-source as the confirmed version when pilot hotfix passed none (the vm-target chain); stop-source reads the native version again under the writer claim and refuses a different one before it changes anything",
 		},
 	},
 }

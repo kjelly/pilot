@@ -491,18 +491,23 @@
         - name: "Pull the three images on the target and require the identity the source runs"
           ansible.builtin.script:
             cmd: >-
-              files/wazuh-manager-migrate.py pull-images --images
-              {{ hostvars[pilot_migrate_source].migrate_info.containers.values()
-                 | map(attribute='ref') | zip(hostvars[pilot_migrate_source].migrate_info.containers.values()
-                 | map(attribute='image_id')) | map('join', '=') | join(',') | quote }}
+              files/wazuh-manager-migrate.py pull-images
+              --images {{ hostvars[pilot_migrate_source].migrate_info.images | quote }}
             executable: python3
           when: inventory_hostname == pilot_migrate_target
           tags: [C1, C2]
 
         # From here the source is down. Everything before this line changed nothing on the source.
+        # stop-source runs under this play's writer claim and re-reads, before it changes anything, what the operator
+        # confirmed: the native version and the three image identities (the very string the pull above was given), plus
+        # the host reader and the migrated-away marker. Without a confirmed version (a run that does not come through
+        # pilot hotfix, the vm-target chain) the version Play A observed is the confirmed one, as in the skew hotfix.
         - name: "Stop the source stack: manager, dashboard, let the indexer settle, record the counts, stop the indexer"
           ansible.builtin.script:
-            cmd: files/wazuh-manager-migrate.py stop-source --owner {{ migrate_owner | quote }}
+            cmd: >-
+              files/wazuh-manager-migrate.py stop-source --owner {{ migrate_owner | quote }}
+              --confirmed-version {{ (pilot_migrate_confirmed_version | default(hostvars[pilot_migrate_source].migrate_version)) | string | quote }}
+              --images {{ hostvars[pilot_migrate_source].migrate_info.images | quote }}
             executable: python3
           register: migrate_stopped
           when: inventory_hostname == pilot_migrate_source

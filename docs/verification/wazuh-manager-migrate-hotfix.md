@@ -48,7 +48,7 @@
    - Play B（順序即保證）：
      ① 兩台各取得 host-wide Wazuh writer（`writer-claim`，之後每個變更動作以 `--owner` 驗證）；
      ② 在 B 預先 pull 並確認 image 身分（A 還在跑，這一步不造成停機）；
-     ③ 先在 Play A 判斷過 A 的冷備份容量，停機前在 writer 之下**再判斷一次**（資料量可能在兩者之間成長，不夠就拒絕，A 完全沒有被動）；記錄三個容器的重啟政策並全部改成 `no`（官方 compose 是 `restart: always`，不改的話冷備份期間 docker 重啟會把 A 的 stack 帶回來），確認改成功才**依序**停止 A 的 manager → dashboard，等 manager 內的 filebeat 送完（觀察 indexer 的 `wazuh-alerts-*` 文件數連續兩次不變），**此時**記錄 indexer 的文件數與各索引 health，再停 indexer；全部 persistent volume 只在三個容器都停止後才讀；
+     ③ `stop-source` 在 writer 之下、**第一個變更之前**（寫 journal、改重啟政策、停止任何容器之前）把操作者確認過、Play A 觀察到的來源狀態重讀一次並逐項比對：A 的原生版本、三個容器各自的 image 身分（`Config.Image` 與 `Image`，與 ② pull 用的同一個字串）、沒有主機 rsyslog reader、沒有 `migrated-away.json`；任何一項與確認過的不同，整次以 `its state changed after the plan was shown`（或該項既有的拒絕文字）拒絕，A 完全沒有被動，rescue 走既有路徑（沒有 journal，所以 `resume-source` 不啟動任何東西、不改任何 policy）。再判斷一次 A 的冷備份容量（Play A 判斷過，資料量可能在兩者之間成長，不夠就拒絕，A 完全沒有被動；容量排在身分檢查之前，因為 `du` 可能要數分鐘，這樣讀到身分之後到動手之間的視窗最短）；之後才記錄三個容器的重啟政策並全部改成 `no`（官方 compose 是 `restart: always`，不改的話冷備份期間 docker 重啟會把 A 的 stack 帶回來），確認改成功才**依序**停止 A 的 manager → dashboard，等 manager 內的 filebeat 送完（觀察 indexer 的 `wazuh-alerts-*` 文件數連續兩次不變），**此時**記錄 indexer 的文件數與各索引 health，再停 indexer；全部 persistent volume 只在三個容器都停止後才讀；
      ④ 在 A 建立冷備份：每個 volume 與 `/opt/pilot/wazuh-docker` 的 tar（`--acls --xattrs --numeric-owner --sparse`），產生 `(path, size, mode, sha256)` 的檔案清單與整體 sha256；
      ⑤ 以暫時金鑰從 A 傳到 B（金鑰只存在於本次 run：B 的 `authorized_keys` 條目帶 `restrict,from=<A 位址>` 與標記字串，A 的私鑰在 `always` 區段刪除）；B 上重算 sha256，不符就拒絕並走失敗處理；
      ⑥ 在 B 還原（volume 名稱、owner、權限、xattr 與 A 相同）、重建 compose project，啟動三個容器；
@@ -93,7 +93,7 @@
 | `pilot_migrate_source` | A 的 inventory 名稱（`pilot hotfix` 以 `--from` 帶入） | 是 | 無 |
 | `pilot_migrate_target` | B 的 inventory 名稱（`pilot hotfix` 以 `--to` 帶入） | 是 | 無 |
 | `pilot_migrate_mode` | `apply`（預設）或 `observe`（只跑 Play A 的唯讀偵測，`pilot hotfix` 用它產生計畫）；其他值被拒絕 | 否 | `apply` |
-| `pilot_migrate_confirmed_version` | 操作者在計畫畫面確認過的 A 的 manager 原生版本（`pilot hotfix` 單次以 `-e` 帶入、不持久化）；套用前 A 的實際版本與它不同就整次拒絕，避免確認之後 A 被改動（TOCTOU） | 套用時是 | 無 |
+| `pilot_migrate_confirmed_version` | 操作者在計畫畫面確認過的 A 的 manager 原生版本（`pilot hotfix` 單次以 `-e` 帶入、不持久化）；Play A 與 `stop-source`（在 writer 之下、第一個變更之前重讀 A 的原生版本）都拿 A 的實際版本與它比對，不同就整次拒絕，避免確認之後 A 被改動（TOCTOU）。沒有給時（vm-target 的 chain 不經 `pilot hotfix`）以 Play A 自己觀察到的版本當確認值，與 skew hotfix 相同 | 套用時是 | 無 |
 | `stage`、`confirm_staging`、`confirm_prod`、`staging_attested_within_hours` | 同 §4.3 的 stage gate | 視 stage | `sandbox`／`false`／`false`／`168` |
 
 `pilot_migrate_source`／`pilot_migrate_target` 在 `hosts:` 以 `default('!all')` 讀取（讓不帶 `-e` 的 `--syntax-check` 通過），所以 playbook 的第一個 play 是只在 controller 上、唯讀的 gate：兩者都要給、各是單一 inventory host 名稱（不是 pattern 或 group）、互不相同，否則結束碼 2、沒有任何主機被動到。
@@ -151,6 +151,7 @@
   14. **搬移沒有完成時不動 agent**：Play B 在切換點之前被截斷（例如來源主機連不上，any_errors_fatal 下連不上的主機不會讓後面的 play 停下），Play C 拒絕（`The stack move did not finish in this run`），沒有任何 agent 的別名被改、`wazuh-agent` 沒被重啟、沒有 claim 被釋放。
   15. **釋放決定不讀沒被 rescue 到的主機**：rescue 前就掉線的主機保留 reset 時的事實；回復沒有被證明時（例如 B 連不上而移除不了 B 的容器）兩台的 claim 都保留（`PILOT_MIGRATE_CLEANUP … source_claim=kept target_claim=kept`），沒有任何 `writer-release`。
   16. **連不上的 agent 主機被指名**：`wazuh-fim` 的 agent 主機在證明任何事之前掉線，結果是 `unknown` 而不是 `skipped`：最後的失敗訊息列出它；別名不指向 A 的 agent 是 `skipped` 且不被列出。
+  17. **claim 之後 A 的狀態改變**：Play A 與操作者確認之後、`stop-source` 之前，A 的狀態變了（受支援的 manager 升級在這段時間完成〔版本分支〕，或三個容器之一的 image 被換成別的 ref 或 id〔image 分支〕）。兩個分支結果相同：整次在 `stop-source` 的第一個變更之前被拒絕，輸出含 typed 文字 `its state changed after the plan was shown` 與兩個值（版本分支是 A 現在的版本與確認的版本；image 分支是 service、現在的 ref 與 id）與 `Nothing on the source was changed`；A 的三個容器的 StartedAt 與之前相同、restart policy 都還是 `always`、沒有 `migration-active.json` 與 `migrate-out-*`、A 上沒有任何 `docker update`／`stop`；rescue 印 `PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no`，兩台的 claim 都已釋放，run 失敗。（Play A 的版本 gate 擋的是 Play A 之前就變了的版本；這一案擋的是 Play A 之後、claim 之後才變的，兩者都要。B 端 ⑦ 的版本比對保留，作為最後一道，只在停機與還原之後才拒絕。）
 
 ## 5. 例外與已知偏差
 
@@ -161,6 +162,7 @@
 | — | 不支援 airgap：B 必須能取得與 A 相同身分的三個官方 image | 所有環境 | 待有需求再開（可改用 `docker save`／`load`） |
 | — | v1 只支援單一 `wazuh-manager` 與單節點 Docker 部署 | 所有環境 | 待有多 manager 需求再開 |
 | — | controller 被殺或逾時：writer marker 與暫時金鑰會留著，由 runbook 的手動收尾處理 | 所有環境 | 永久 |
+| M4 | B 的「全新」、port 與容量只在 Play A 判斷一次，claim 之後不在 B 上重判（`inspect-target` 沒有在 writer 之下再跑）。視窗內被人為改動時的傷害：B 多出 `single-node` 的 volume 或容量不夠時，`restore` 才拒絕（A 已經停機，白白停機，rescue 之後 A 回復）；B 多出 project 容器時 `stop-target` 拒絕，A 維持停止、claim 保留，要依 runbook 手動收尾。理由：B 不是操作者確認的狀態，也不受 A 的升級影響，只有人為改動才會發生；A 的狀態（版本、image、reader、away marker）已在 `stop-source` 於 claim 之下重讀，這是同一個 class 的另一半，列為後續工作 | 所有環境 | 後續工作 |
 
 ## 已確認的設計決定（2026-12-07，原待確認項）
 
@@ -184,3 +186,4 @@
 | 2026-12-08 | #532 | 收緊（不放寬）：切換點之後的善後失敗或主機連不上不得改變已完成搬移的結果（§4 案例 12 加上連不上的主機與善後結果的回報）；Play C 只在 Play B 證明切換點已過時才動 agent（新增案例 14）；釋放決定只由 rescue 的 run_once 執行者做出（案例 15）；連不上的 agent 主機被指名（案例 16）。checklist row 與 Expected 沒有變動 |
 | 2026-12-08 | #532 | 收緊（不放寬）：`PILOT_MIGRATE_CLEANUP` 的 journal 欄位在清除任務沒有執行時不再回報 `na`（`kept`／`cleared`／`left`），報告不再說比 marker 證明的更多；playbook 印出的文字不再提到 marker 名稱（指令以名稱計數解析）。checklist row 與 Expected 沒有變動 |
 | 2026-12-09 | — | 合併 main 後（#475 的 `agent-start-budget-ensure` 守衛 `TestRegression_WazuhAgentStartBudgetPrecedesEveryStartSite` 指名 Play C 的 agent 重啟）：重啟之前先取得該 agent 的 writer claim 並確保啟動預算 drop-in，重啟後釋放；沒有 checklist row、command、Expected 或變數契約變更 |
+| 2026-12-09 | #532 | 收緊（不放寬）：`stop-source` 在 writer 之下、第一個變更之前重讀 A 的原生版本、三個容器的 image 身分、主機 rsyslog reader 與 `migrated-away.json`，與操作者確認的（`pilot_migrate_confirmed_version`、Play A 記錄的 `migrate_info.images` 的同一個字串）逐項比對，不符以 `its state changed after the plan was shown` 在任何變更之前拒絕（新增 §4 案例 17）；Play A 的版本 gate 保留，B 端的版本 gate 保留。§5 新增 M4（B 的狀態在 claim 之下不重判，後續工作）。沒有 checklist row、command、Expected 或變數契約的名稱變更 |

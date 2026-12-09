@@ -200,7 +200,9 @@ func TestWazuhManagerMigrateConstantsAgree(t *testing.T) {
 		}
 	}
 	// The native version is read with the coordinator's own pattern (the coordinator refuses that read while a
-	// writer is active, and this run holds the writer until the end).
+	// writer is active, and this run holds the writer until the end). The same read is used twice: target-version
+	// after the move, and stop-source on the source, under the claim, to compare it with the confirmed version
+	// before anything is changed.
 	const versionPattern = `^WAZUH_VERSION="v?(4\.14\.[0-9]+)"$`
 	if !strings.Contains(tx, "r'"+versionPattern+"'") || !strings.Contains(helper, "r'"+versionPattern+"'") {
 		t.Error("the native version pattern differs between the coordinator's manager-version and the helper's target-version")

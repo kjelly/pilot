@@ -666,3 +666,27 @@ func TestMigrateRescueDescribeNeverClaimsAnUnprovenRecovery(t *testing.T) {
 		}
 	}
 }
+
+// resume-source proves "the three containers run, the manager and the indexer answer"; the rescue of a run that was
+// refused under the writer claim, before anything on A changed, reaches it for a stack that never stopped. The words the
+// operator reads must therefore not say A was restarted, in the recovered report and in the unproven one.
+func TestMigrateRescueDescribeDoesNotSayASourceThatNeverStoppedWasRestarted(t *testing.T) {
+	recovered, _, _ := ParseMigrateRescue(debugLine(migRescueOK))
+	half := recovered
+	half.SourceResumed = "no"
+	for name, r := range map[string]MigrateRescue{"recovered": recovered, "A not proven": half} {
+		text := r.Describe("a", "b")
+		if strings.Contains(text, "重新啟動") {
+			t.Errorf("%s: %q says A was restarted", name, text)
+		}
+		if !strings.Contains(text, "A 的三個容器在跑、manager 與 indexer 回應") {
+			t.Errorf("%s: %q does not say what resume-source proves of A", name, text)
+		}
+	}
+	if got := recovered.Describe("a", "b"); !strings.Contains(got, "A 的三個容器在跑、manager 與 indexer 回應：已證實") {
+		t.Errorf("the proven step must read as proven: %q", got)
+	}
+	if got := half.Describe("a", "b"); !strings.Contains(got, "A 的三個容器在跑、manager 與 indexer 回應：沒有做完或沒有證實") {
+		t.Errorf("the unproven step must read as unproven: %q", got)
+	}
+}
