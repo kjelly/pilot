@@ -40,8 +40,8 @@ WEIGHT_GROUPS = ("spec", "cmd")
 # Stale-weights guard (TESTING.md 1.1). U is the share of a group's measured top-level test
 # time that ran without a committed weight when its partition was planned. verify-run warns
 # at WARN_UNKNOWN_PERCENT or when one unweighted test ran WARN_UNKNOWN_TEST_SECONDS or more;
-# enforce-freshness (main pushes only) fails at ENFORCE_UNKNOWN_PERCENT. With 3 spec shards the
-# largest shard is about T(1 + 2U)/3 and runs slower on a busy runner, so 25% is where a 45m
+# enforce-freshness (main pushes only) fails at ENFORCE_UNKNOWN_PERCENT. With 4 spec shards the
+# largest shard is about T(1 + 3U)/4 and runs slower on a busy runner, so 25% is where a 45m
 # go test timeout stops having room; 20% leaves some for growth, 10% is the early signal.
 WARN_UNKNOWN_PERCENT = 10
 ENFORCE_UNKNOWN_PERCENT = 20
@@ -63,7 +63,7 @@ LISTED_RUNS = 100
 # Every gh call is bounded (AGENTS.md 5.8); a hung or failed call is an explicit failure.
 GH_TIMEOUT_SECONDS = 120
 REFRESH_DIRECTORY = ROOT / ".verification/go-weights"
-# The shards of the groups the weights come from: spec-1-of-3, cmd-2-of-2, or spec when unsharded.
+# The shards of the groups the weights come from: spec-1-of-4, cmd-2-of-2, or spec when unsharded.
 WEIGHT_SHARD = re.compile(r"(?:spec|cmd)(?:-[1-9][0-9]{0,2}-of-[1-9][0-9]{0,2})?")
 
 
@@ -87,7 +87,7 @@ def load_config(path=CONFIG):
         if not isinstance(row, dict) or set(row) != {"package", "shards"} or row["package"] != package:
             raise ValueError(f"invalid package for {group}")
         count = row["shards"]
-        if type(count) is not int or not 1 <= count <= (1 if group == "rest" else 3):
+        if type(count) is not int or not 1 <= count <= (1 if group == "rest" else 4):
             raise ValueError(f"invalid shard count for {group}")
     return value
 
