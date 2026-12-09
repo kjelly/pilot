@@ -1,0 +1,31 @@
+agent-new | SUCCESS => {
+    "msg": "observed"
+}
+agent-new | SUCCESS => {
+    "msg": "stopped"
+}
+[ERROR]: Task failed: Module failed: non-zero return code
+Origin: /srv/pilot/wazuh-fim-agent-skew-hotfix.yml:13:11
+
+11         - name: "Stop and disable the agent (reversible; nothing is deleted yet), if it is still exactly what was ...
+12           ansible.builtin.debug: {msg: stopped}
+13         - name: "Release pilot's hold or versionlock, drop client.keys, purge the package, then retire the orphane...
+             ^ column 11
+
+agent-new | FAILED | rc=1 >>
+{"error": "manager release changed since it was confirmed (release)", "error_kind": "refused"}non-zero return code
+agent-new | SUCCESS => {
+    "msg": "The hotfix stopped on agent-new."
+}
+[ERROR]: Task failed: Action failed: Wazuh agent skew hotfix failed on agent-new; see the task above.
+Origin: /srv/pilot/wazuh-fim-agent-skew-hotfix.yml:20:11
+
+18           ansible.builtin.debug:
+19             msg: The hotfix stopped on {{ inventory_hostname }}.
+20         - ansible.builtin.fail: {msg: "Wazuh agent skew hotfix failed on {{ inventory_hostname }}; see the task ab...
+             ^ column 11
+
+agent-new | FAILED! => {
+    "changed": false,
+    "msg": "Wazuh agent skew hotfix failed on agent-new; see the task above."
+}

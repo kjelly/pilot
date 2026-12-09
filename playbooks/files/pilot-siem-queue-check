@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Verify the loaded SIEM action queues, including their live worker threads."""
 
+import os
 import pathlib
 import re
 import subprocess
@@ -19,6 +20,57 @@ def worker_name(action):
 
 def output(*args):
     return subprocess.check_output(args, text=True, timeout=3).strip()
+
+
+def rsyslog_started():
+    """Unix time at which the running rsyslog started, read from systemd in UTC.
+
+    TZ=UTC makes every systemd version print `... UTC`. The default text ends in the local
+    zone's abbreviation, which date(1) reads from its own table (uutils date, the Ubuntu 25.10+
+    default, reads CST as US Central: 14 h off in Asia/Taipei), and an empty answer is read as
+    midnight today. This does not depend on `--timestamp`: upstream `systemctl show` applied it
+    only from systemd 251 (a59e5c625d); the v249 and v250 stable branches backported it in
+    249.11 and 250.4, so Ubuntu 22.04's 249.11 honours it (captured on a VM). 247, 248,
+    249.0-249.10 and 250.0-250.3 accept the option and ignore it (from the upstream source; not
+    observed on a host), and 239 rejects it. `unix` exists only from 251. `--timestamp=us` is
+    tried first for the microseconds and the call is repeated without it when systemctl rejects
+    it (whole seconds, rounded down: a start time that is too early only makes the check
+    stricter, never looser) (kjelly/pilot#408).
+    """
+    for options in (['--timestamp=us'], []):
+        try:
+            stamp = subprocess.check_output(
+                ['systemctl', 'show', *options, '-p', 'ActiveEnterTimestamp', '--value', 'rsyslog'],
+                text=True, timeout=3, stderr=subprocess.DEVNULL, env={**os.environ, 'TZ': 'UTC'}).strip()
+            break
+        except subprocess.CalledProcessError:
+            continue
+    else:
+        raise ValueError('cannot read when rsyslog started: systemctl show failed')
+    if not stamp.endswith(' UTC'):
+        raise ValueError('cannot read when rsyslog started as a UTC time stamp: ' + repr(stamp))
+    return float(output('date', '-d', stamp, '+%s.%N'))
+
+
+def run_under_utc(function, *args):
+    """Call function(*args) with TZ=UTC in this process's environment, then restore the old TZ.
+
+    pilot-siem-relp-check is loaded in-process (runpy), and its check_config asks systemd when
+    rsyslog started (the ActiveEnterTimestamp of the unit) and hands the text to date(1) with
+    whatever TZ this process has. That helper's bytes are pinned (kjelly/pilot#502).
+    Without TZ=UTC the text ends in the local zone's abbreviation, which uutils date reads from its
+    own table (CST is US Central, 14 h off in Asia/Taipei): a config newer than rsyslog is judged
+    loaded. The children it starts inherit os.environ (kjelly/pilot#534).
+    """
+    old = os.environ.get('TZ')
+    os.environ['TZ'] = 'UTC'
+    try:
+        return function(*args)
+    finally:
+        if old is None:
+            os.environ.pop('TZ', None)
+        else:
+            os.environ['TZ'] = old
 
 
 def check(facilities):
@@ -62,13 +114,11 @@ def check(facilities):
 
     # Apply validates the full configuration with rsyslogd -N1 before loading it.
     # Do not repeat that potentially slow DNS-dependent check in each spec row.
-    transport['check_config'](profile)
+    run_under_utc(transport['check_config'], profile)
     pid = output('systemctl', 'show', '-p', 'MainPID', '--value', 'rsyslog')
     if int(pid) <= 0:
         raise ValueError('rsyslog is not running')
-    started = float(output('date', '-d', output('systemctl', 'show', '--timestamp=us',
-                                             '-p', 'ActiveEnterTimestamp', '--value',
-                                             'rsyslog'), '+%s.%N'))
+    started = rsyslog_started()
     if started < CONFIG.stat().st_mtime:
         raise ValueError('rsyslog has not loaded the current forwarding config')
 

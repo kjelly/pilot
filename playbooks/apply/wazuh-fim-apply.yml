@@ -185,6 +185,22 @@
           when: wazuh_recovery_owner | default('') | length > 0
           tags: [always]
 
+        # The same start budget (Issue #475) before the recovery path can start the agent: the interrupted run may have
+        # failed exactly because the agent could not be started within upstream's 45 s. `always` like the rest of
+        # this path; the coordinator checks the exact resumed writer owner itself.
+        - name: "Give wazuh-agent.service its start budget before the recovery path can start it (spec C12)"
+          ansible.builtin.script:
+            cmd: >-
+              files/wazuh-transaction.py agent-start-budget-ensure
+              --owner {{ wazuh_writer_owner | quote }}
+            executable: python3
+          register: wazuh_agent_start_budget_recovery
+          changed_when: >-
+            wazuh_agent_start_budget_recovery.rc == 0 and
+            ((wazuh_agent_start_budget_recovery.stdout | from_json).changed | default(false) | bool)
+          when: wazuh_recovery_owner | default('') | length > 0
+          tags: [always]
+
         - name: "Use the sanctioned owned-agent recovery path"
           ansible.builtin.include_tasks:
             file: tasks/wazuh-agent-recover.yml
@@ -477,6 +493,32 @@
               when:
                 - ansible_os_family == 'RedHat'
                 - not ansible_check_mode
+
+            # Issue #475: upstream's wazuh-agent.service is Type=forking with TimeoutSec=45 for start and stop, and
+            # `wazuh-control start` takes longer than that on a host with a huge process table or a saturated CPU:
+            # systemd ends the start with Result=timeout, the apply fails, and its rollback used to leave the agent
+            # disabled. pilot manages ONE fixed drop-in, 10-pilot-start-timeout.conf, that sets only TimeoutStartSec
+            # (the coordinator's AGENT_START_BUDGET = 300; a constant, not an inventory variable; TimeoutStopSec is not
+            # touched), and every client-side wait on the agent is derived from the same number. It is installed here,
+            # before the first task that can start or restart the agent: the package installs below, the version
+            # transaction, Step 10, Step 11 and Step 11a, and the ordinary rollback in the rescue (which restarts
+            # the agent only when a task tagged C3, C4 or C11 snapshotted it). So its tags are the union of theirs, plus
+            # C12 (its spec row). An operator's own `override.conf` sorts after it and wins. The drop-in is deliberately
+            # NOT part of any rollback: it only bounds how long systemd waits, it is not state an apply changed the
+            # agent through. It is skipped by --check (nothing here is simulated, so a preview does not report it).
+            # The explicit recovery path installs it too, further up. Spec C12 verifies the effective TimeoutStartUSec.
+            - name: "Step 4: Give wazuh-agent.service its start budget before anything can start or restart it (spec C12)"
+              ansible.builtin.script:
+                cmd: >-
+                  files/wazuh-transaction.py agent-start-budget-ensure
+                  --owner {{ wazuh_writer_owner | quote }}
+                executable: python3
+              register: wazuh_agent_start_budget
+              changed_when: >-
+                wazuh_agent_start_budget.rc == 0 and
+                ((wazuh_agent_start_budget.stdout | from_json).changed | default(false) | bool)
+              when: not ansible_check_mode
+              tags: [C1, C2, C3, C4, C11, C12]
 
             - name: "Step 4a: Install a fresh exact Debian agent through the sanctioned APT framework"
               ansible.builtin.include_tasks:
@@ -803,6 +845,20 @@
                   tags: [C1, C2]
 
               rescue:
+                # Read systemd's verdict FIRST, before the rollback below starts the agent again and overwrites it:
+                # `Result` names why the last start ended (`timeout` = the unit's start budget ran out, `exit-code` =
+                # the agent itself failed, e.g. a broken configuration) and `TimeoutStartUSec` is the budget that was in
+                # effect (`45s` = upstream's default, the drop-in of Step 4 is not in effect; `5min` = pilot's).
+                # Read-only, fixed vocabulary, nothing secret; a failed read only leaves it out of the message.
+                - name: "ROLLBACK — read systemd's verdict on the agent's last start before anything restarts it (read-only)"
+                  ansible.builtin.command:
+                    argv: [systemctl, show, wazuh-agent, -p, Result, -p, TimeoutStartUSec]
+                  register: wazuh_agent_unit_verdict
+                  changed_when: false
+                  failed_when: false
+                  check_mode: false
+                  tags: [always]
+
                 - name: "ROLLBACK — recover the owned version transaction including original configuration"
                   ansible.builtin.include_tasks:
                     file: tasks/wazuh-agent-recover.yml
@@ -830,6 +886,10 @@
                       restores only this invocation's selected attempted config
                       and service resources; completed enrollment remains valid
                       for retry. A verifier-only failure grants no config cleanup.
+                      {{ ('systemd reported for wazuh-agent before the rollback: '
+                          ~ (wazuh_agent_unit_verdict.stdout_lines | default([]) | join(', ')) ~ '.')
+                         if ((wazuh_agent_unit_verdict.rc | default(1)) == 0
+                             and ((wazuh_agent_unit_verdict.stdout | default('')) | length > 0)) else '' }}
 
             # The native verification sits OUTSIDE the block whose rescue reverts
             # configuration (but inside the writer-owning block, so it still runs

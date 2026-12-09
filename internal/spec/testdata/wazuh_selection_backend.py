@@ -160,6 +160,12 @@ try:
             if a.family != 'RedHat': raise w.Refused('the who-data endpoint ensure supports only the RedHat family')
             if settings.get('fail_whodata'): raise w.Refused('controlled who-data endpoint failure')
             result = {'changed': False, 'watches': 2}
+    elif action == 'agent-start-budget-ensure':
+        # Declared native leaf (Issue #475): the drop-in file and systemd are not modeled in this graph (the real action
+        # runs against a temporary drop-in and a recording runner in wazuh_start_budget_test.py). The call is recorded
+        # (event above, with its position in the play) and the writer ownership guard is the production one.
+        with host.guard(a.owner, 'agent'):
+            result = {'changed': False, 'budget': w.AGENT_START_BUDGET}
     elif action == 'agent-runtime': result = runtime()
     elif action == 'verify-agent':
         with host.reader('central'):

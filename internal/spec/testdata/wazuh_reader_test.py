@@ -190,6 +190,8 @@ class ReaderFilesystemTests(unittest.TestCase):
             central.r=existing.Commands();receipt.r=central.r
             def run(argv,**kwargs):
                 self.assertEqual(argv,['/usr/local/libexec/pilot-wazuh-delivery','local'])
+                # kjelly/pilot#534: the pinned helper reads when rsyslog started, so it runs under TZ=UTC.
+                self.assertEqual(kwargs.get('env'),w.PINNED_HELPER_ENV)
                 return subprocess.CompletedProcess(argv,0,'local proof','')
             with mock.patch.object(w.Reader,'verify_tools',lambda _:None),mock.patch.object(central.r,'run',run):
                 receipt.operation(owner,operation,'verify')
@@ -199,6 +201,15 @@ class ReaderFilesystemTests(unittest.TestCase):
             history=central.root/('reader-replay-ack-'+operation+'.json')
             self.assertEqual(json.loads(history.read_text())['status'],'locally_acknowledged')
             self.assertEqual(queue.read_bytes(),b'OLD1\nTARGET2_AFTER_BACKUP\n')
+            # kjelly/pilot#534: with no pending receipt the same local check runs before the commit (the third
+            # place that starts the pinned pilot-wazuh-delivery), and it too runs under TZ=UTC.
+            precommit=[]
+            def precommit_run(argv,**kwargs):
+                precommit.append((argv,kwargs.get('env')))
+                return subprocess.CompletedProcess(argv,0,'local proof','')
+            with mock.patch.object(central.r,'run',precommit_run):
+                self.assertEqual(receipt.operation(owner,'7'*32,'verify'),{'pending':False})
+            self.assertEqual(precommit,[(['/usr/local/libexec/pilot-wazuh-delivery','local'],w.PINNED_HELPER_ENV)])
             w.HostWriter(central.root).release(owner)
 
     def test_receipt_preview_and_pure_failure_have_no_other_generation_authority(self):
@@ -792,9 +803,11 @@ class ReaderInspectionTests(unittest.TestCase):
         self.enterContext(mock.patch.object(Path,'lstat',trusted(original_lstat)))
         self.enterContext(mock.patch.object(env['subprocess'],'run',native))
         state={'paths':[str(source)],'images':{},'docker_root':str(docker)}
+        # (command, env) of every coordinator command: the environment the Runner was asked to add.
+        self.envs=envs=[]
         class Native:
             def run(self,command,**kwargs):
-                calls.append(command)
+                calls.append(command);envs.append((command,kwargs.get('env')))
                 if engine.run(command) is not None:return engine.run(command)
                 if command[:3]==['docker','ps','-aq']:text='c'*64+'\n'
                 elif command[:2]==['docker','info']:text=str(docker)+'\n'
@@ -802,7 +815,7 @@ class ReaderInspectionTests(unittest.TestCase):
                 else:raise AssertionError('undeclared coordinator command '+repr(command))
                 return subprocess.CompletedProcess(command,0,text,'')
             def json(self,command,**kwargs):
-                calls.append(command)
+                calls.append(command);envs.append((command,kwargs.get('env')))
                 if str(command[0])==str(checker):
                     return inspect(cold='--cold' in command)
                 if command[:2]==['docker','inspect']:
@@ -861,6 +874,28 @@ class ReaderInspectionTests(unittest.TestCase):
             with self.assertRaisesRegex(w.Refused,'capture'):
                 reader.admit(state)
 
+
+    def test_pinned_helpers_are_started_under_utc_and_nothing_else_is(self):
+        # kjelly/pilot#534. The pinned pilot-wazuh-heartbeat and pilot-wazuh-delivery read when rsyslog started
+        # from `systemctl show` and `date -d` in the zone they run in; with uutils date a zone abbreviation
+        # (CST in Asia/Taipei) is read as US Central and a config newer than rsyslog is judged loaded. Their
+        # bytes are pinned, so the coordinator starts them with TZ=UTC. Only them: every other native
+        # command keeps the caller's environment.
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);reader,state,inspect,extra,profile,owner,source,argv,calls=self.fixture(root,True,True)
+            reader.observe()
+            reader.observe(loaded=False)
+            reader.local('selected local C11')
+            reader.admit(state)
+            observed=[env for command,env in self.envs if str(command[0])==str(reader.CHECKER)]
+            self.assertEqual(observed,[w.PINNED_HELPER_ENV]*len(observed))
+            self.assertGreaterEqual(len(observed),3,'observe(), observe(loaded=False) and admit() each run the inspector')
+            local=[env for command,env in self.envs if command==['/usr/local/libexec/pilot-wazuh-delivery','local']]
+            self.assertTrue(local,'Reader.local ran the delivery helper');self.assertEqual(local,[w.PINNED_HELPER_ENV]*len(local))
+            others=[(command,env) for command,env in self.envs
+                    if str(command[0])!=str(reader.CHECKER) and command!=['/usr/local/libexec/pilot-wazuh-delivery','local']]
+            self.assertTrue(others,'the fixture ran other native commands (docker, rsyslogd): they must be unchanged')
+            self.assertEqual([(command,env) for command,env in others if env is not None],[])
 
     # --- Issue #244 native run 19cfe69b, defect D4: a fresh standalone manager whose ordinary apply recorded
     # the (never-configured or disabled) reader state without restarting rsyslog has a profile/include newer
@@ -1067,5 +1102,34 @@ class SourceProcessClosureTests(unittest.TestCase):
             with self.assertRaisesRegex(w.Refused,'unowned process'):
                 reader.source_users(state,source,101,producers=False)
             self.assertEqual(data.read_text(),'old data')
+
+class RunnerEnvironmentTests(unittest.TestCase):
+    """kjelly/pilot#534: the Runner adds an environment only to the call that asks for it."""
+    SHOW=['sh','-c','printf "%s,%s" "${TZ-unset}" "$LC_ALL"']
+
+    def run_with(self,zone,**kwargs):
+        environment=dict(os.environ)
+        environment.pop('TZ',None)
+        if zone:environment['TZ']=zone
+        with mock.patch.dict(os.environ,environment,clear=True):
+            return w.Runner().run(self.SHOW,**kwargs).stdout
+
+    def test_only_the_call_that_asks_runs_under_utc(self):
+        self.assertEqual(w.PINNED_HELPER_ENV,{'TZ':'UTC'})
+        self.assertEqual(self.run_with('Asia/Taipei'),'Asia/Taipei,C')
+        self.assertEqual(self.run_with('Asia/Taipei',env=w.PINNED_HELPER_ENV),'UTC,C')
+        self.assertEqual(self.run_with(None),'unset,C')
+        self.assertEqual(self.run_with(None,env=w.PINNED_HELPER_ENV),'UTC,C')
+
+    def test_the_environment_of_one_call_does_not_leak_into_the_next_or_into_the_process(self):
+        self.run_with('Asia/Taipei',env=w.PINNED_HELPER_ENV)
+        self.assertEqual(self.run_with('Asia/Taipei'),'Asia/Taipei,C')
+        self.assertEqual(w.PINNED_HELPER_ENV,{'TZ':'UTC'},'the shared mapping is never mutated')
+
+    def test_a_json_probe_passes_the_environment_through(self):
+        with mock.patch.dict(os.environ,{'TZ':'Asia/Taipei'}):
+            value=w.Runner().json(['sh','-c','printf \'{"tz":"%s"}\' "$TZ"'],env=w.PINNED_HELPER_ENV)
+        self.assertEqual(value,{'tz':'UTC'})
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

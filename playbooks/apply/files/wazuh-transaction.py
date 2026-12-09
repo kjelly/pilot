@@ -74,6 +74,25 @@ AGENT_RECOVERY = {
 # are a separate rule (agent_plan) and are not listed here.
 CENTRAL_TRANSITIONS = (('4.14.1', '4.14.9'), ('4.14.1', '4.14.11'))
 
+# The one start budget of wazuh-agent.service, in seconds (Issue #475). Upstream ships the unit Type=forking with
+# `TimeoutSec=45` for start and stop, and `wazuh-control start` of a host with a huge process table or a saturated CPU
+# takes longer: systemd then ends the start with Result=timeout and the apply fails (and its rollback used to leave the
+# agent disabled). pilot manages ONE fixed drop-in, AgentStartBudget.DROPIN, that sets only `TimeoutStartSec` to this
+# value; TimeoutStopSec is deliberately not touched. It is a constant, not an inventory variable: a per-host value
+# would be a second thing to keep equal to every client-side wait below. An operator who needs another value overrides
+# it with a later-sorting drop-in (`override.conf`); `TimeoutStartUSec` in spec row C12 then shows the difference.
+# Every other number here is derived from these two, and tests keep audit-whodata.py, the playbooks and spec row C12
+# equal to them (TestRegression_WazuhAgentStartBudgetHasOneSource).
+AGENT_START_BUDGET = 300
+AGENT_STOP_TIMEOUT = 45  # upstream TimeoutStopSec of wazuh-agent.service (unchanged by pilot)
+AGENT_WAIT_MARGIN = 30
+SERVICE_WAIT = 90  # what a plain start or stop of an ordinary unit (auditd, a stop of the agent) may take
+# A client-side wait on `systemctl start` / `restart` must outlast the unit's own budget, or pilot would give up and report a
+# failure while systemd is still (successfully) starting the agent. systemctl blocks until the job ends, so a start that
+# fails at once (broken configuration) still returns at once: the margin is only paid when systemd itself is waiting.
+AGENT_START_WAIT = AGENT_START_BUDGET + AGENT_WAIT_MARGIN
+AGENT_RESTART_WAIT = AGENT_STOP_TIMEOUT + AGENT_START_BUDGET + AGENT_WAIT_MARGIN
+
 
 class Refused(RuntimeError):
     pass
@@ -142,13 +161,24 @@ def agent_plan(installed, manager, requested='', upgrade=False):
             'change': change, 'install': not installed, 'manager': manager}
 
 
+# The three pinned inspection helpers (pilot-wazuh-heartbeat inspect-reader, pilot-wazuh-delivery
+# local, which also runs pilot-siem-relp-check) read when rsyslog started from `systemctl show` and
+# date(1) in whatever zone they run in; their bytes are pinned by the journal (kjelly/pilot#502).
+# Without TZ=UTC the text ends in the local zone's abbreviation, which uutils date (the Ubuntu 25.10+
+# default) reads from its own table (CST is US Central, 14 h off in Asia/Taipei): the start time is
+# read late and a config newer than rsyslog is judged loaded. Only the three places that start a
+# pinned helper pass this (kjelly/pilot#534); the rest of the coordinator's commands keep the
+# caller's zone.
+PINNED_HELPER_ENV = {'TZ': 'UTC'}
+
+
 class Runner:
-    def run(self, argv, cwd=None, allowed=(0,), timeout=900, input=None, operation=None):
+    def run(self, argv, cwd=None, allowed=(0,), timeout=900, input=None, operation=None, env=None):
         label = operation or str(argv[0])
         try:
             result = subprocess.run([str(a) for a in argv], cwd=cwd, input=input,
                                     text=True, capture_output=True, timeout=timeout,
-                                    env=dict(os.environ, LC_ALL='C'))
+                                    env={**os.environ, 'LC_ALL': 'C', **(env or {})})
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Refused('operation unavailable or timed out: ' + label) from exc
         if result.returncode not in allowed:
@@ -656,11 +686,19 @@ class AuditRuntime:
     # restarts it (Issue #330): a `systemctl restart` issued while Wazuh's own `restart.sh agent reload` runs is merged
     # into that job and leaves the old wazuh-syscheckd running. A bounded, fail-closed wait sized from upstream
     # behaviour (restart.sh waits up to 60 s for the unit to be active, then `systemctl reload` runs ExecReload under
-    # the unit's TimeoutSec=45) and one native observation of a reload job that hung through two 45 s "Reload
+    # the unit's start budget) and one native observation of a reload job that hung through two 45 s "Reload
     # operation timed out" cycles before "Reload failed". A reload that stays in flight longer than the bound is
     # refused without a restart; the next apply recovers. It is not one of the four bounds above and is never used
-    # for them.
-    SETTLE_WAIT = 120
+    # for them. Issue #475 raised the unit's start budget from the upstream 45 s to AGENT_START_BUDGET, so the bound
+    # is derived from it: restart.sh's 60 s wait, one reload under the budget, one stop (AGENT_STOP_TIMEOUT) and 60 s
+    # of margin = 465 s. That a reload is bounded by TimeoutStartSec (not by a longer reload timeout of its own) was
+    # observed natively on AlmaLinux 9 (systemd 252, 2026-12-08): an ExecReload that hung timed out at exactly
+    # TimeoutStartSec (20 s with TimeoutStopSec=5). The same probe on Ubuntu 24.04 (systemd 255) was interrupted by a
+    # `Connection reset by peer` after 7 s and is INCONCLUSIVE, so on Ubuntu the longer of the two readings stays
+    # assumed. The wait is a poll that ends the moment the unit is in a stable state (`failed` and `inactive` count), so
+    # a broken configuration still fails fast; only a unit that really stays `activating` or `reloading` uses the whole
+    # bound.
+    SETTLE_WAIT = 60 + AGENT_START_BUDGET + AGENT_STOP_TIMEOUT + 60
     AGENT_UNIT, AGENT_CGROUP, SYSCHECKD = 'wazuh-agent', 'wazuh-agent.service', '/var/ossec/bin/wazuh-syscheckd'
     RESTART_SCRIPT = 'active-response/bin/restart.sh'
     # `systemctl show -p ActiveState` values: a state in flight (or a queued job) means a transition is not finished.
@@ -4004,6 +4042,12 @@ READER_TRANSITIONS = {
     'active': {'drained', 'reader-stopped', 'queue-sealed', 'producers-start-intent', 'final'},
     'final': {'drained', 'reader-stopped', 'queue-sealed', 'producers-start-intent', 'final'},
 }
+# The reader phases a transaction can still be in while it has done nothing to the reader: no stop was requested
+# and no queue, cursor or handoff custody exists. They are exactly the phases READER_TRANSITIONS enters only from
+# other such phases (a test derives that set from the graph and compares it with this one): 'drained' is not one,
+# it is entered again from the phases after a stop, and the preliminary proof is written before it. Single
+# definition, read by Reader.untouched; recovery may adopt a reader invocation that changed only in these phases.
+NO_EFFECT_PHASES = frozenset({'admitted', 'producer-stop-intent', 'producers-stopped'})
 
 
 
@@ -4077,6 +4121,19 @@ class Reader:
     CONFIG = Path('/etc/rsyslog.d/31-pilot-wazuh.conf')
     CHECKER = Path('/usr/local/libexec/pilot-wazuh-heartbeat')
     RSYSLOG = Path('/etc/rsyslog.conf')
+    # Fields of a reader process this transaction relies on being the admitted executable, account and MAC
+    # context: a reader the transaction started (start_reader) and one it adopts (adopt_external_invocation).
+    IDENTITY_FIELDS = ('exe', 'argv', 'executable_sha256', 'uid', 'gid', 'mac', 'boot')
+    # Journal records only an effect on the reader writes. While none exists and the phase is in NO_EFFECT_PHASES
+    # the transaction never touched the reader, so a changed invocation is somebody else's act, not an effect.
+    EFFECT_RECORDS = ('exit', 'handoff', 'preliminary', 'resumed_process', 'resume_custody', 'restore_intent',
+                      'restore_plan', 'generation', 'generations', 'checkpoints', 'checkpoint_intents')
+    # Bound, in seconds, of the wait for an in-flight start, stop or restart of the reader units (a queued job or
+    # a transitional state) to finish before recovery judges them. Longer than that is judged as not running.
+    SETTLE_WAIT = 30
+    # resume_unmodified result: the reader was found stopped before any effect; the stack may be restored but the
+    # transaction cannot be completed until the operator starts the reader again.
+    STOPPED_OUTSIDE = 'reader-stopped-outside-the-transaction'
     def __init__(self, central, checker_hash='', request=None, ack=False, preview=None):
         self.preview_tools=preview
         self.t, self.r = central, central.r
@@ -4120,7 +4177,7 @@ class Reader:
         # /proc census (PreviewTools.remove), which retains scope and writer.
         arguments=['inspect-reader'] + ([] if loaded else ['--cold'])
         argv=preview_argv(self.preview_tools,'pilot-wazuh-heartbeat',self.checker_hash,*arguments) if self.preview_tools else [checker,*arguments]
-        return self.r.json(argv, timeout=40,
+        return self.r.json(argv, timeout=40, env=PINNED_HELPER_ENV,
                            operation='inspect effective owned reader baseline')
 
     def inspect(self, state=None, loaded=True):
@@ -4438,7 +4495,7 @@ class Reader:
         if self.preview_tools:
             argv=preview_argv(self.preview_tools,'pilot-wazuh-delivery',self.request.get('tools',{}).get('pilot-wazuh-delivery'),
                   'local','--preview-tools-json',json.dumps(self.preview_tools.value,sort_keys=True))
-        self.r.run(argv,timeout=50,operation=operation)
+        self.r.run(argv,timeout=50,env=PINNED_HELPER_ENV,operation=operation)
 
     def use(self, item):
         value = item['reader']
@@ -4692,6 +4749,17 @@ class Reader:
         value['data_epoch'] = value['restore_plan']['epoch']
         self.t.write(item, item['phase'])
 
+    def readmit_units(self, item, value):
+        """Fresh native proof of the running reader, bound to the static policy admitted for this transaction.
+
+        The one place that re-admits a running reader: the first reader boundary (pause) and recovery that adopts
+        an invocation which changed before any reader effect (adopt_external_invocation) both read it.
+        """
+        proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)], qualify=False)
+        if ReaderUnits.static(proof) != ReaderUnits.static(value['units']):
+            raise Refused('recovery reader differs from the admitted native policy')
+        return proof
+
     def pause(self, item, restoring=False):
         value = self.use(item)
         if value['mode'] == 'never':
@@ -4708,9 +4776,7 @@ class Reader:
                 expected = value.get('resumed_process', value['units']['process'])
                 if process != expected and value['phase'] != 'exposure-intent':
                     raise Refused('reader invocation changed outside a recorded exposure')
-                proof = self.units.admit(protected=[*item['paths'], str(ROOT), str(self.SPOOL)], qualify=False)
-                if ReaderUnits.static(proof) != ReaderUnits.static(value['units']):
-                    raise Refused('recovery reader differs from the admitted native policy')
+                proof = self.readmit_units(item, value)
                 value['units'] = proof
                 self.context(item)
                 first = self.cursor(item, pid=process['pid'], retry=True)
@@ -4812,12 +4878,68 @@ class Reader:
             else:
                 self.resume(item)
             return
+        if self.untouched(value):
+            # Nothing was ever done to the reader, so the stop/handoff proofs below cannot exist and are not
+            # the question: the reader is either running a new invocation (adopt it) or not running (see below).
+            return self.adopt_external_invocation(item)
         try:
             self.cold_ready(item)
         except Refused:
             self.resume_same_epoch(item)
         else:
             self.resume(item)
+
+    def untouched(self, value):
+        """Whether this transaction has not acted on the reader (phase and records, see NO_EFFECT_PHASES)."""
+        return (value['mode'] == 'enabled' and value['phase'] in NO_EFFECT_PHASES and not value.get('cycle')
+                and not any(value.get(key) for key in self.EFFECT_RECORDS))
+
+    def settled(self):
+        """Both reader units once no start, stop or restart is in flight (bounded by SETTLE_WAIT)."""
+        deadline = time.monotonic() + self.SETTLE_WAIT
+        while True:
+            units = self.units.show(ReaderUnits.SERVICE), self.units.show(ReaderUnits.SOCKET)
+            if all(unit['Job'] in ('', '0') and unit['ActiveState'] not in AuditRuntime.TRANSITIONAL_STATES
+                   for unit in units) or time.monotonic() >= deadline:
+                return units
+            time.sleep(0.25)
+
+    @staticmethod
+    def invocation(proof):
+        return {'pid': proof['process']['pid'], 'start': proof['process']['start'],
+                'invocation': proof['invocation'], 'start_monotonic': proof['start_monotonic']}
+
+    def adopt_external_invocation(self, item):
+        """Cancel a transaction that never touched the reader, whatever happened to the reader meanwhile.
+
+        Unlike every later phase this needs no stop proof, handoff certificate or frozen source: there is no
+        stop to prove and the reader's queue and cursor were never sealed or moved. A reader that somebody
+        restarted keeps reading the same source from its own state, so the new invocation is adopted once it is
+        again the admitted native policy (same static units, executable and MAC) and the engine boundary holds;
+        it is never stopped or started here. A reader that is not running is not adopted and not started by
+        this transaction (it did not stop it, nobody authorized it to start it): the caller restores the
+        producers and then refuses, and the operator starts the reader and recovers again.
+        """
+        value = self.use(item)
+        self.context(item)
+        service, socket = self.settled()
+        if (service['ActiveState'] != 'active' or socket['ActiveState'] != 'active'
+                or service['Job'] not in ('', '0') or socket['Job'] not in ('', '0')):
+            return self.STOPPED_OUTSIDE
+        recorded = value['units']
+        process = self.units.process(int(service['MainPID']))
+        if process != recorded['process']:
+            proof = self.readmit_units(item, value)
+            if proof['process'] != process:
+                raise Refused('reader invocation changed during re-admission')
+            for field in self.IDENTITY_FIELDS:
+                if process.get(field) != recorded['process'].get(field):
+                    raise Refused('adopted reader differs from admitted executable/privileges/MAC')
+            value['units'] = proof
+            value.setdefault('external_invocations', []).append(
+                {'phase': value['phase'], 'previous': self.invocation(recorded), 'current': self.invocation(proof)})
+            self.t.write(item, item['phase'])
+        self.boundary(item, running=True)
 
     def unchanged_queue(self, item):
         value = self.use(item)
@@ -4963,7 +5085,7 @@ class Reader:
         value = self.use(item)
         value['resumed_process'] = self.units.start(value['units'])
         expected, current = value['units']['process'], value['resumed_process']
-        for field in ('exe', 'argv', 'executable_sha256', 'uid', 'gid', 'mac', 'boot'):
+        for field in self.IDENTITY_FIELDS:
             if current.get(field) != expected.get(field):
                 raise Refused('resumed reader differs from admitted executable/privileges/MAC')
         self.write(item, 'reader-active')
@@ -5076,7 +5198,7 @@ class ReplayReceipt:
                 for name in sorted(self.preview_tools.NAMES):preview_tool(self.preview_tools,name,retained.get(name))
             if not value:
                 if action == 'verify':
-                    self.r.run(['/usr/local/libexec/pilot-wazuh-delivery', 'local'], timeout=50,
+                    self.r.run(['/usr/local/libexec/pilot-wazuh-delivery', 'local'], timeout=50, env=PINNED_HELPER_ENV,
                                operation='selected precommit local C11')
                 return {'pending': False}
             if action == 'admit':
@@ -5637,14 +5759,19 @@ class Central(Transaction):
         for service, image in item['images'].items():
             self.r.run(['docker', 'image', 'tag', image['id'],
                         'wazuh/' + service.replace('.', '-') + ':' + item['version']], timeout=30)
+        left_stopped = False
         if 'reader' in item:
             value = self.reader.use(item)
-            self.reader.resume_unmodified(item)
+            left_stopped = self.reader.resume_unmodified(item) == Reader.STOPPED_OUTSIDE
         self.compose_run(item, 'up', '-d', '--pull', 'never')
         self.wait(item['version'], item['images'])
         self.check_data(item['data'])
         self.canary()
         ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+        if left_stopped:
+            # The stack is back, so producers are available again; the journal and writer stay until the reader
+            # runs and a rerun of recovery adopts it (the reader proofs below need a running reader).
+            raise Refused('reader stopped outside the transaction before any reader effect; producers restored, start the reader and rerun recovery')
         self.final_reader(item, restored=True)
         self.finish(item, 'recovered-before-switch')
 
@@ -6055,17 +6182,111 @@ class ConfigSnapshots:
                 if actual['enabled'] != before['enabled']:
                     self.r.run(['systemctl', 'enable' if before['enabled'] == 'enabled' else 'disable', unit], timeout=60)
                     services.append(resource)
+                # Only the agent can take longer than 90 s: it is given its start budget (AGENT_START_WAIT, derived from
+                # AGENT_START_BUDGET, Issue #475). A stop, and auditd, keep the bound they always had.
+                start_wait = AGENT_START_WAIT if resource == 'agent-service' else SERVICE_WAIT
                 if actual['active'] != before['active']:
-                    self.r.run(['systemctl', 'start' if before['active'] else 'stop', unit], timeout=90)
+                    self.r.run(['systemctl', 'start' if before['active'] else 'stop', unit],
+                               timeout=start_wait if before['active'] else SERVICE_WAIT)
                     services.append(resource)
                 elif resource == 'agent-service' and before['active'] and restored:
                     # Only a service selected/attempted by this invocation can
                     # have loaded its changed config. Never restart auditd.
-                    self.r.run(['systemctl', 'restart', unit], timeout=90)
+                    self.r.run(['systemctl', 'restart', unit], timeout=AGENT_RESTART_WAIT)
                     services.append(resource)
                 if self.service(unit) != before:
                     raise Refused('selected ordinary service state was not restored')
             return {'restored': sorted(restored), 'services': sorted(set(services))}
+
+
+class AgentStartBudget:
+    """The one fixed systemd drop-in that gives wazuh-agent.service its start budget (Issue #475).
+
+    Upstream's unit starts with `TimeoutSec=45`; a host whose process table is huge or whose CPU is saturated takes
+    longer for `wazuh-control start`, systemd ends the start with Result=timeout, the apply fails, and its rollback
+    used to leave the agent disabled. This action writes exactly one drop-in, `10-pilot-start-timeout.conf`, whose only
+    content is `[Service]` and `TimeoutStartSec=AGENT_START_BUDGET`, then asks systemd to read it. It sorts before the
+    conventional `override.conf`, so an operator's own override wins; TimeoutStopSec is not changed. The drop-in is
+    never part of a rollback: it is a bound on how long systemd waits, not state an apply changed the agent through,
+    and it stays after a rollback, a hotfix and a decommission (documented in docs/runbooks/wazuh-fim.md).
+
+    Safe to repeat: the file is rewritten only when its bytes, owner or mode differ, and `systemctl daemon-reload` runs
+    only when the file was written or systemd itself says the unit's definition on disk is newer than what it loaded
+    (`NeedDaemonReload=yes`), so a daemon-reload that failed once is retried by the next run instead of leaving the
+    budget unloaded. The result is `{changed, budget}`; `changed` is true iff this call wrote the file or reloaded.
+    It runs under the exact host-wide writer owner of the apply, before anything that can start or restart the agent.
+    """
+    UNIT = 'wazuh-agent.service'
+    DROPIN = '/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf'
+    TEXT = '[Service]\nTimeoutStartSec=' + str(AGENT_START_BUDGET) + '\n'
+
+    def __init__(self, owner, runner=None, root=None, dropin=None):
+        if not re.fullmatch('[a-f0-9]{32}', owner or ''):
+            raise Refused('invalid Wazuh agent start budget identity')
+        self.owner, self.r, self.root = owner, runner or Runner(), Path(ROOT if root is None else root)
+        self.dropin = Path(self.DROPIN if dropin is None else dropin)
+
+    def directory(self):
+        """The drop-in directory, created root-owned 0755 when absent; refused when it is not safe to trust."""
+        path = path_shape(self.dropin.parent, 'directory', missing=True)
+        if not path.exists():
+            path.mkdir(mode=0o755)
+            path.chmod(0o755)
+            sync_directory(path.parent)
+            sync_directory(path)
+            return path
+        info = path.lstat()
+        if info.st_uid != os.geteuid():
+            raise Refused('the wazuh-agent drop-in directory has a foreign owner')
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise Refused('the wazuh-agent drop-in directory is writable by group or others')
+        return path
+
+    def current(self):
+        """True when the drop-in already holds exactly TEXT with the owner and mode this action gives it."""
+        path = path_shape(self.dropin, 'file', missing=True)
+        if not path.exists():
+            return False
+        info = path.lstat()
+        if info.st_uid != os.geteuid():
+            raise Refused('the wazuh-agent start budget drop-in has a foreign owner')
+        return (stat.S_IMODE(info.st_mode) == 0o644 and info.st_gid == os.getegid()
+                and path.read_bytes() == self.TEXT.encode())
+
+    def write(self):
+        """Durable replacement with exactly TEXT, owned by the coordinator, mode 0644."""
+        tmp = self.dropin.with_name(self.dropin.name + '.' + uuid.uuid4().hex)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                stream.write(self.TEXT)
+                stream.flush()
+                os.fchmod(stream.fileno(), 0o644)
+                os.fchown(stream.fileno(), os.geteuid(), os.getegid())
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.dropin)
+            sync_directory(self.dropin.parent)
+        finally:
+            if tmp.exists():
+                durable_unlink(tmp)
+
+    def needs_reload(self):
+        value = self.r.run(['systemctl', 'show', self.UNIT, '-p', 'NeedDaemonReload', '--value'], timeout=30,
+                           operation='native Wazuh agent unit reload state').stdout.strip()
+        if value not in ('yes', 'no'):
+            raise Refused('the systemd reload state of the Wazuh agent unit could not be read')
+        return value == 'yes'
+
+    def ensure(self):
+        with HostWriter(self.root).guard(self.owner, 'agent'):
+            self.directory()
+            written = not self.current()
+            if written:
+                self.write()
+            reload = written or self.needs_reload()
+            if reload:
+                self.r.run(['systemctl', 'daemon-reload'], timeout=120, operation='reload systemd for the wazuh-agent start budget')
+            return {'changed': reload, 'budget': AGENT_START_BUDGET}
 
 
 class Agent(Transaction):
@@ -6120,8 +6341,10 @@ class Agent(Transaction):
         SETTLE_WAIT, and a unit that does not settle is refused with the same text and no restart; the paths with no
         window go to the restart straight after the first settle. After the restart exactly one syscheckd must be
         running in the service's cgroup and it must have started at or after the mark. Worst case: PLUGIN 60 +
-        LISTENER 30 + SETTLE 120 + READY 60 (the chance given to a post-endpoint syscheckd) + SETTLE 120 (again, only
-        after that window) + restart (up to 120) + READY 60 seconds. No Wazuh process is ever signalled or killed by
+        LISTENER 30 + SETTLE 465 + READY 60 (the chance given to a post-endpoint syscheckd) + SETTLE 465 (again, only
+        after that window) + restart (up to AGENT_RESTART_WAIT = 375) + READY 60 seconds (Issue #475 derived SETTLE and
+        the restart bound from the agent's start budget; a broken configuration still ends each wait at once, only a
+        unit that really stays in flight uses it). No Wazuh process is ever signalled or killed by
         pilot other than through that one `systemctl restart`.
 
         Everything else is a typed refusal that changes nothing further, each with its own fixed text: a plugin
@@ -6190,7 +6413,7 @@ class Agent(Transaction):
                 if watches:
                     return {'changed': signalled, 'watches': len(watches)}
                 settle()
-            self.r.run(['systemctl', 'restart', 'wazuh-agent'], timeout=120,
+            self.r.run(['systemctl', 'restart', 'wazuh-agent'], timeout=AGENT_RESTART_WAIT,
                        operation='restart wazuh-agent so its who-data engine connects to the audit endpoint')
             return {'changed': True, 'watches': len(runtime.await_fresh_stream(mark))}
 
@@ -6840,7 +7063,9 @@ class Agent(Transaction):
     def restore_service(self, item):
         if item['enabled'] in ('enabled', 'disabled'):
             self.r.run(['systemctl', 'enable' if item['enabled'] == 'enabled' else 'disable', 'wazuh-agent'], timeout=60)
-        self.r.run(['systemctl', 'start' if item['active'] else 'stop', 'wazuh-agent'], timeout=90)
+        # A start is given the agent's start budget (Issue #475); a stop keeps the SERVICE_WAIT it always had.
+        self.r.run(['systemctl', 'start' if item['active'] else 'stop', 'wazuh-agent'],
+                   timeout=AGENT_START_WAIT if item['active'] else SERVICE_WAIT)
         active = self.r.run(['systemctl', 'is-active', 'wazuh-agent'], allowed=(0, 3, 4)).returncode == 0
         if active != item['active']:
             raise Refused('previous agent availability was not restored')
@@ -6986,6 +7211,7 @@ def main():
                                          'agent-install', 'agent-recovery', 'agent-restore', 'agent-recovery-commit', 'agent-commit', 'agent-activate',
                                          'agent-policy-check', 'agent-protect', 'agent-apt-plan', 'agent-rpm-fresh',
                                          'agent-hook-prepare', 'agent-hook-cleanup', 'agent-whodata-ensure', 'agent-config-save', 'agent-config-restore',
+                                         'agent-start-budget-ensure',
                                          'reader-tools-check', 'reader-enable-admit', 'reader-enable-expose', 'reader-enable-verify', 'reader-enable-complete', 'reader-enable-failed'])
     parser.add_argument('--version', default='')
     parser.add_argument('--legacy', default='')
@@ -7058,6 +7284,8 @@ def main():
             value = ReplayReceipt(Central(),assets).operation(args.owner, args.operation,
                         args.action.removeprefix('reader-enable-'),
                         args.ack_rsyslog_downtime_and_replay, args.preview)
+        elif args.action == 'agent-start-budget-ensure':
+            value = AgentStartBudget(args.owner).ensure()
         elif args.action in ('agent-config-save', 'agent-config-restore'):
             snapshot = ConfigSnapshots(args.owner, args.operation)
             value = snapshot.save(args.resource, args.path) if args.action == 'agent-config-save' else snapshot.restore(json.loads(args.resources))

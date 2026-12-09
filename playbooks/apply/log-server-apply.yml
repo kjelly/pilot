@@ -701,17 +701,40 @@
         # rsyslog running an older config; the next run sees no change in
         # Step 3. rsyslog that started before the config was last written
         # restarts too.
+        # TZ=UTC makes every systemd version print `... UTC`. The default text ends in the local
+        # zone's abbreviation, which uutils date reads as US Central (CST in Asia/Taipei is 14 h
+        # off), and an empty answer would be read as midnight today. The probe does not depend on
+        # `--timestamp`: upstream `systemctl show` applied it only from systemd 251 (a59e5c625d); the
+        # v249 and v250 stable branches backported it in 249.11 and 250.4, so Ubuntu 22.04's 249.11
+        # honours it (captured on a VM). 247, 248, 249.0-249.10 and 250.0-250.3 accept the option and
+        # ignore it (from the upstream source; not observed on a host), and 239 rejects it. `unix`
+        # exists only from 251. `--timestamp=us` is tried first for the microseconds and the call is
+        # repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
+        # only err towards restarting, never away from it).
+        # A start time that does not end in UTC, or cannot be read at all, is `pending`, so the
+        # restart below loads the current config. Without an RELP profile the config's own mtime is
+        # read first: with no config (--check on a fresh host) there is nothing to load
+        # (kjelly/pilot#408). With one, the decision is the pinned `pilot-siem-relp-check pending`
+        # (its bytes are pinned, kjelly/pilot#502): that helper reads the same start time with the
+        # TZ it is given, so it runs under TZ=UTC, and an empty or unreadable start time never
+        # reaches it (`date -d ""` is midnight today, which it would take for a start time).
+        # kjelly/pilot#534.
         - name: "Step 6a: Check whether rsyslog started before the receiver config was last written"
           tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
+              if ! test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
+                written=$(date -r {{ siem_receiver_conf | quote }} +%s.%N) || exit 0
+              fi
+              v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
+                v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
+              case "$v" in *' UTC') started=$(date -d "$v" +%s.%N) || started= ;; *) started= ;; esac
+              [ -n "$started" ] || { echo pending; exit 0; }
               if test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
-                /usr/local/libexec/pilot-siem-relp-check pending receiver
+                TZ=UTC /usr/local/libexec/pilot-siem-relp-check pending receiver
                 exit $?
               fi
-              started=$(date -d "$(systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog)" +%s.%N) || exit 0
-              written=$(date -r {{ siem_receiver_conf | quote }} +%s.%N) || exit 0
               awk -v s="$started" -v w="$written" 'BEGIN { exit !(s < w) }' && echo pending
               exit 0
           register: log_server_restart_pending
@@ -792,19 +815,39 @@
         # config: it is active, it started after the config was last written,
         # and rsyslogd listens on the receiver port. This step checks that
         # itself rather than trusting that Step 6a ran.
+        # TZ=UTC makes every systemd version print `... UTC`. The default text ends in the local
+        # zone's abbreviation, which uutils date reads as US Central (CST in Asia/Taipei is 14 h
+        # off), and an empty answer would be read as midnight today. The probe does not depend on
+        # `--timestamp`: upstream `systemctl show` applied it only from systemd 251 (a59e5c625d); the
+        # v249 and v250 stable branches backported it in 249.11 and 250.4, so Ubuntu 22.04's 249.11
+        # honours it (captured on a VM). 247, 248, 249.0-249.10 and 250.0-250.3 accept the option and
+        # ignore it (from the upstream source; not observed on a host), and 239 rejects it. `unix`
+        # exists only from 251. `--timestamp=us` is tried first for the microseconds and the call is
+        # repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
+        # only err towards restarting, never away from it).
+        # A start time that does not end in UTC, or cannot be read at all, is not compared with the
+        # config, but the listener checks still run: `not-listening` when they fail, otherwise
+        # `unknown`, which keeps the AppArmor rules (kjelly/pilot#408). The pinned
+        # `pilot-siem-relp-check receiver` (its bytes are pinned, kjelly/pilot#502) reads the start
+        # time again with the TZ it is given, so it runs under TZ=UTC (kjelly/pilot#534).
         - name: "Step 7: Check that rsyslog runs the receiver config and listens on its port"
           tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
               systemctl is-active --quiet rsyslog || { echo inactive; exit 0; }
-              started=$(date -d "$(systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog)" +%s.%N) || { echo unknown; exit 0; }
+              v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
+                v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
+              case "$v" in *' UTC') started=$(date -d "$v" +%s.%N) || started= ;; *) started= ;; esac
               written=$(date -r {{ siem_receiver_conf | quote }} +%s.%N) || { echo unknown; exit 0; }
-              awk -v s="$started" -v w="$written" 'BEGIN { exit !(s >= w) }' || { echo pending-restart; exit 0; }
+              if [ -n "$started" ]; then
+                awk -v s="$started" -v w="$written" 'BEGIN { exit !(s >= w) }' || { echo pending-restart; exit 0; }
+              fi
               ss -Hlntp "( sport = :{{ siem_receiver_tcp_port | int }} )" | grep -qF '"rsyslogd"' || { echo not-listening; exit 0; }
               if test -f /etc/rsyslog.d/pilot-relp-receiver/profile.json; then
-                /usr/local/libexec/pilot-siem-relp-check receiver || { echo not-listening; exit 0; }
+                TZ=UTC /usr/local/libexec/pilot-siem-relp-check receiver || { echo not-listening; exit 0; }
               fi
+              [ -n "$started" ] || { echo unknown; exit 0; }
               echo ok
           register: log_server_receiver_state
           changed_when: false

@@ -1060,17 +1060,37 @@
           register: siem_forward_rsyslog_start_result
           when: not ansible_check_mode
 
+        # TZ=UTC makes every systemd version print `... UTC`. The default text ends in the local
+        # zone's abbreviation, which uutils date reads as US Central (CST in Asia/Taipei is 14 h
+        # off), and an empty answer would be read as midnight today. The probe does not depend on
+        # `--timestamp`: upstream `systemctl show` applied it only from systemd 251 (a59e5c625d); the
+        # v249 and v250 stable branches backported it in 249.11 and 250.4, so Ubuntu 22.04's 249.11
+        # honours it (captured on a VM). 247, 248, 249.0-249.10 and 250.0-250.3 accept the option and
+        # ignore it (from the upstream source; not observed on a host), and 239 rejects it. `unix`
+        # exists only from 251. `--timestamp=us` is tried first for the microseconds and the call is
+        # repeated without it when systemctl rejects it (whole seconds, rounded down: the answer can
+        # only err towards restarting, never away from it).
+        # A start time that does not end in UTC, or cannot be read at all, is `pending`: the restart
+        # below loads the current config (kjelly/pilot#408). That check comes before the RELP
+        # profile branch, which hands the decision to the pinned `pilot-siem-relp-check pending`
+        # (its bytes are pinned, kjelly/pilot#502): that helper reads the same start time with the
+        # TZ it is given, so it runs under TZ=UTC, and an empty or unreadable start time never
+        # reaches it (`date -d ""` is midnight today, which it would take for a start time).
+        # kjelly/pilot#534.
         - name: "Step 9a: Detect a forward config written after rsyslog started"
           tags: [C16, C17, C19]
           ansible.builtin.shell:
             executable: /bin/sh
             cmd: |
               test -f {{ siem_forward_conf | quote }} || exit 0
+              v=$(TZ=UTC systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog 2>/dev/null) ||
+                v=$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value rsyslog) || v=
+              case "$v" in *' UTC') started=$(date -d "$v" +%s.%N) || started= ;; *) started= ;; esac
+              [ -n "$started" ] || { echo pending; exit 0; }
               if test -f /etc/rsyslog.d/pilot-relp-sender/profile.json; then
-                /usr/local/libexec/pilot-siem-relp-check pending sender
+                TZ=UTC /usr/local/libexec/pilot-siem-relp-check pending sender
                 exit $?
               fi
-              started=$(date -d "$(systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog)" +%s.%N) || exit 1
               written=$(date -r {{ siem_forward_conf | quote }} +%s.%N) || exit 1
               awk -v s="$started" -v w="$written" 'BEGIN { exit !(s < w) }' && echo pending
               exit 0

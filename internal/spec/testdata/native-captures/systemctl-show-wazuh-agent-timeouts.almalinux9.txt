@@ -1,0 +1,12 @@
+# AlmaLinux 9 disposable vm-target VM, systemd 252 (252-67.el9_8.4.alma.1), wazuh-agent 4.14.1, read-only, 2026-12-08
+# (Issue #475). The agent was active, with no pilot drop-in and no operator override. Nothing was mutated. No secrets.
+# `systemctl show wazuh-agent -p Type -p KillMode -p TimeoutStartUSec -p TimeoutStopUSec -p Result -p ExecMainStatus -p LoadState -p ActiveState`
+# The return code was not recorded. The lines are in systemd's own output order.
+Type=forking
+TimeoutStartUSec=45s
+TimeoutStopUSec=45s
+Result=success
+ExecMainStatus=0
+KillMode=process
+LoadState=loaded
+ActiveState=active

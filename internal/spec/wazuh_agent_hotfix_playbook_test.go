@@ -18,33 +18,106 @@ import (
 // event log. The point is the ORDER of events: which refusals happen before the first mutating call,
 // and that a refused run leaves no mutating call at all. What the real helper decides is covered by
 // testdata/wazuh_agent_hotfix_test.py; what the fake says here is just the inspect JSON the playbook
-// reads (its keys are locked to the real helper's below).
+// reads (its keys are locked to the real helper's below), and what the fake helper refuses is the
+// confirmed-state comparison (locked to the real helper's by TestWazuhAgentHotfixFakeAgreesWithTheRealHelper).
+//
+// The world changes while the run is going: a host's state, and the manager's release, can be scheduled to
+// change AFTER a given event (hotfixLater, hotfixManagerChange), which is how the time-of-check/time-of-use
+// cases are made: confirmed as one thing, found to be another when the writer is claimed.
 
+// The fake coordinator answers manager-version from the manager schedule: the last entry whose trigger event is
+// already in the log (an entry with no trigger is the starting value). It logs every call.
 const hotfixFakeTransaction = `import json, os, pathlib, sys
 d = pathlib.Path(os.environ['HOTFIX_TEST_DIR'])
 action = sys.argv[1]
+log = d / 'events.log'
+seen = set(log.read_text().splitlines())
 if action == 'manager-version':
-    print(json.dumps({'version': '4.14.1'}))
+    version = '4.14.1'
+    schedule = d / 'manager.json'
+    if schedule.exists():
+        for change in json.loads(schedule.read_text()):
+            if not change['after'] or change['after'] in seen:
+                version = change['version']
+    with open(log, 'a') as out:
+        out.write('transaction manager-version\n')
+    print(json.dumps({'version': version}))
 else:
-    with open(d / 'events.log', 'a') as log:
-        log.write('transaction ' + action + '\n')
+    with open(log, 'a') as out:
+        out.write('transaction ' + action + '\n')
     print(json.dumps({}))
 `
 
 // The helper runs on every host; the playbook gives each its own ansible_remote_tmp, so the script's
-// own path says which host called it.
+// own path says which host called it. Every call's options are recorded in calls.jsonl, so a test can say
+// exactly what the playbook handed over. The world: state/<host>.json, replaced by the last entry of
+// state/<host>.later.json whose trigger event is already in the log. skewed and manager are computed the way the
+// real helper computes them (from the installed release and the --manager it was given); registration is only
+// read for a skewed host. The confirmed-state comparison is the real helper's contract: manager first, then kind,
+// installed version and enrollment; a refusal is the typed JSON with exit 1 and is logged as '<host> <action> refused'
+// (it changed nothing). A mutating call that carries no confirmed state is let through on purpose: the real helper
+// refuses it, and a playbook that stopped passing it is caught by the assertions on calls.jsonl, not hidden by a refusal.
 const hotfixFakeHelper = `import json, os, pathlib, sys
 d = pathlib.Path(os.environ['HOTFIX_TEST_DIR'])
 parts = pathlib.Path(__file__).resolve().parts
 host = parts[parts.index('remote') + 1]
 action = sys.argv[1]
-with open(d / 'events.log', 'a') as log:
-    log.write(host + ' ' + action + '\n')
+opts = dict(zip(sys.argv[2::2], sys.argv[3::2]))
+log = d / 'events.log'
+seen = set(log.read_text().splitlines())
+with open(d / 'calls.jsonl', 'a') as calls:
+    calls.write(json.dumps({'host': host, 'action': action, 'opts': opts}) + '\n')
+
+def event(line):
+    with open(log, 'a') as out:
+        out.write(host + ' ' + line + '\n')
+
+state = json.loads((d / 'state' / (host + '.json')).read_text())
+later = d / 'state' / (host + '.later.json')
+if later.exists():
+    for change in json.loads(later.read_text()):
+        if change['after'] in seen:
+            state = change['state']
+
+def release(value):
+    return tuple(int(part) for part in value.split('.'))
+
+manager = opts.get('--manager', '')
+state['manager'] = manager
+state['skewed'] = bool(state['installed'] and manager) and release(state['installed'].split('-')[0]) > release(manager)
+if not state['skewed']:
+    state['registration'] = None
+kind = 'skewed' if state['skewed'] else 'residue' if state['residue'] else 'none'
+token = (state['registration']['id'] + ':' + state['registration']['name'].lower()) if state['registration'] else 'none'
+
+def refusal():
+    if '--confirmed-manager' not in opts:
+        return None
+    if state['manager'] != opts['--confirmed-manager']:
+        return 'manager release changed since it was confirmed (release)'
+    if kind != opts['--confirmed-kind']:
+        return 'agent state changed since it was confirmed (kind)'
+    if (state['installed'] or 'none') != opts['--confirmed-installed']:
+        return 'agent state changed since it was confirmed (installed version)'
+    if token != opts['--confirmed-registration'].lower():
+        return 'agent state changed since it was confirmed (enrollment)'
+    return None
+
+if action in ('inspect', 'quiesce', 'remove'):
+    why = refusal()
+    if why:
+        event(action + ' refused')
+        print(json.dumps({'error': why, 'error_kind': 'refused'}))
+        sys.exit(1)
 if action == 'inspect':
-    sys.stdout.write((d / 'state' / (host + '.json')).read_text())
+    event('inspect')
+    print(json.dumps(state))
 elif action in ('quiesce', 'remove'):
-    print(json.dumps({'changed': True}))
+    event(action)
+    print(json.dumps({'changed': True, 'kind': kind, 'installed': state['installed'], 'manager': manager,
+                      'registration': state['registration']}))
 else:
+    event(action)
     print(json.dumps({'removed': True}))
 `
 
@@ -79,6 +152,36 @@ type hotfixHost struct {
 	name   string
 	groups []string       // inventory groups besides wazuh-fim / wazuh-manager, e.g. "staging"
 	state  map[string]any // what the helper's inspect prints; nil for the manager
+	later  []hotfixLater  // how the host changes while the run is going
+}
+
+// hotfixLater replaces a host's state once the event after has been logged (an event is the whole log line,
+// e.g. "agent1 inspect"). The host's later entries are applied in order; the last whose event has happened wins.
+type hotfixLater struct {
+	after string
+	state map[string]any
+}
+
+// hotfixManagerChange moves the manager's release once the event after has been logged ("" is the starting value).
+type hotfixManagerChange struct {
+	after   string
+	version string
+}
+
+// hotfixWorld is everything a run needs: the hosts, what the manager's registry lists (and the n-th listing, when
+// it answers differently), and how the manager's release moves.
+type hotfixWorld struct {
+	hosts    []hotfixHost
+	registry string
+	numbered map[int]string
+	manager  []hotfixManagerChange
+}
+
+// hotfixHelperCall is one call of the fake helper: what the playbook handed it.
+type hotfixHelperCall struct {
+	Host   string            `json:"host"`
+	Action string            `json:"action"`
+	Opts   map[string]string `json:"opts"`
 }
 
 // agentState is the inspect JSON of one agent host, with the keys the real helper emits.
@@ -111,10 +214,12 @@ type hotfixPlaybookRun struct {
 	skipped  map[string][]string // task name -> hosts for which it was skipped
 	msgs     []string            // every debug message
 	stdout   string
+	calls    []hotfixHelperCall // every helper call and the options it carried
 }
 
 type hotfixFailure struct {
 	play, task, host, msg string
+	stdout                string // what the failed task printed (a helper's typed refusal is in it)
 }
 
 // mutations are the events that change a host or the manager. Everything else (inspect, manager-version,
@@ -172,6 +277,13 @@ func requireHotfixAnsible(t *testing.T) string {
 // `manage_agents -l` text the manager answers with; numbered answers the n-th listing differently.
 func runHotfixPlaybook(t *testing.T, hosts []hotfixHost, registry string, numbered map[int]string, args ...string) hotfixPlaybookRun {
 	t.Helper()
+	return runHotfixWorld(t, hotfixWorld{hosts: hosts, registry: registry, numbered: numbered}, args...)
+}
+
+// runHotfixWorld is runHotfixPlaybook for a world that changes while the run is going.
+func runHotfixWorld(t *testing.T, world hotfixWorld, args ...string) hotfixPlaybookRun {
+	t.Helper()
+	hosts, registry, numbered := world.hosts, world.registry, world.numbered
 	python := requireHotfixAnsible(t)
 	root := t.TempDir()
 	write := func(path, body string, mode os.FileMode) {
@@ -196,6 +308,18 @@ func runHotfixPlaybook(t *testing.T, hosts []hotfixHost, registry string, number
 		write(filepath.Join(root, fmt.Sprintf("registry.%d.txt", n)), text, 0o644)
 	}
 	write(filepath.Join(root, "events.log"), "", 0o644)
+	write(filepath.Join(root, "calls.jsonl"), "", 0o644)
+	if len(world.manager) > 0 {
+		var changes []map[string]string
+		for _, change := range world.manager {
+			changes = append(changes, map[string]string{"after": change.after, "version": change.version})
+		}
+		data, err := json.Marshal(changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(root, "manager.json"), string(data), 0o644)
+	}
 
 	groups := map[string][]string{}
 	var inventory strings.Builder
@@ -209,6 +333,17 @@ func runHotfixPlaybook(t *testing.T, hosts []hotfixHost, registry string, number
 				t.Fatal(err)
 			}
 			write(filepath.Join(root, "state", h.name+".json"), string(data), 0o644)
+			if len(h.later) > 0 {
+				var changes []map[string]any
+				for _, change := range h.later {
+					changes = append(changes, map[string]any{"after": change.after, "state": change.state})
+				}
+				data, err := json.Marshal(changes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(root, "state", h.name+".later.json"), string(data), 0o644)
+			}
 		}
 		groups[kind] = append(groups[kind], h.name)
 		for _, g := range h.groups {
@@ -268,7 +403,8 @@ func runHotfixPlaybook(t *testing.T, hosts []hotfixHost, registry string, number
 			for host, result := range task.Hosts {
 				if failed, _ := result["failed"].(bool); failed {
 					msg, _ := result["msg"].(string)
-					run.failures = append(run.failures, hotfixFailure{play: play.Play.Name, task: task.Task.Name, host: host, msg: msg})
+					stdout, _ := result["stdout"].(string)
+					run.failures = append(run.failures, hotfixFailure{play: play.Play.Name, task: task.Task.Name, host: host, msg: msg, stdout: stdout})
 				}
 				if skipped, _ := result["skipped"].(bool); skipped {
 					run.skipped[task.Task.Name] = append(run.skipped[task.Task.Name], host)
@@ -289,6 +425,20 @@ func runHotfixPlaybook(t *testing.T, hosts []hotfixHost, registry string, number
 		if line != "" {
 			run.events = append(run.events, line)
 		}
+	}
+	calls, err := os.ReadFile(filepath.Join(root, "calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if line == "" {
+			continue
+		}
+		var call hotfixHelperCall
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatalf("calls.jsonl: %v: %s", err, line)
+		}
+		run.calls = append(run.calls, call)
 	}
 	return run
 }
@@ -491,34 +641,51 @@ func TestWazuhAgentHotfixRegistryRefusalsComeBeforeTheFirstChange(t *testing.T) 
 }
 
 // Play A checked the registry, but it can change before Play B gets to a host. Play B repeats the same
-// read-only check right before it removes the registration, so a registry that turned inconsistent in
-// between refuses there: the agent was only quiesced (reversible), nothing was deregistered or purged, and
-// the writer is still released.
+// read-only check twice under the writer claim: once before the quiesce (a registry that turned inconsistent
+// after Play A refuses before the first change to the host) and once right before the registration is removed
+// (a registry that turned inconsistent while the agent was being quiesced: the agent was only quiesced, which is
+// reversible; nothing was deregistered or purged, and the writer is still released).
 func TestWazuhAgentHotfixRegistryIsCheckedAgainRightBeforeTheRemoval(t *testing.T) {
 	requireHotfixAnsible(t)
-	// listing 1 is Play A's check of agent1; listing 2 is Play B's re-check of agent1
-	run := runHotfixPlaybook(t, agentsWithOwnIDs(nil, nil, nil)[:2], agentRegistry(entry("001", "agent1.example")),
-		map[int]string{2: agentRegistry(entry("001", "somebody-else.example"))}, "-e", "stage=sandbox")
-	if run.rc == 0 || len(run.failures) == 0 {
-		t.Fatalf("rc=%d failures=%+v events=%v", run.rc, run.failures, run.events)
+	// listing 1 is Play A's check of agent1; listing 2 is Play B's check before the quiesce; listing 3 is the one
+	// right before the removal (inside the deregister include); listing 4 is the check that the ID is gone
+	cases := []struct {
+		name     string
+		numbered map[int]string
+		quiesced bool
+	}{
+		{"it turned inconsistent after Play A", map[int]string{2: agentRegistry(entry("001", "somebody-else.example"))}, false},
+		{"it turned inconsistent while the agent was being quiesced", map[int]string{3: agentRegistry(entry("001", "somebody-else.example"))}, true},
 	}
-	// the re-check fails first; the rescue then ends in its own fail task (a rescue never turns a failure into success)
-	f := run.failures[0]
-	if f.play != playB || f.host != "agent1" || !strings.Contains(f.task, "an entry under the recorded ID carries the recorded name") {
-		t.Errorf("first failure = %+v, want Play B's re-check on agent1", f)
-	}
-	for _, other := range run.failures {
-		if other.play != playB || other.host != "agent1" {
-			t.Errorf("unexpected failure %+v", other)
-		}
-	}
-	for _, event := range run.events {
-		if strings.HasPrefix(event, "docker remove") || event == "agent1 remove" || event == "agent1 verify" {
-			t.Errorf("%q ran although the re-check refused (events %v)", event, run.events)
-		}
-	}
-	if !containsString(run.events, "agent1 quiesce") || run.events[len(run.events)-1] != "transaction writer-release" {
-		t.Errorf("the agent should have been quiesced and the writer released: %v", run.events)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := runHotfixPlaybook(t, agentsWithOwnIDs(nil, nil, nil)[:2], agentRegistry(entry("001", "agent1.example")), tc.numbered, "-e", "stage=sandbox")
+			if run.rc == 0 || len(run.failures) == 0 {
+				t.Fatalf("rc=%d failures=%+v events=%v", run.rc, run.failures, run.events)
+			}
+			// the re-check fails first; the rescue then ends in its own fail task (a rescue never turns a failure into success)
+			f := run.failures[0]
+			if f.play != playB || f.host != "agent1" || !strings.Contains(f.task, "an entry under the recorded ID carries the recorded name") {
+				t.Errorf("first failure = %+v, want Play B's re-check on agent1", f)
+			}
+			for _, other := range run.failures {
+				if other.play != playB || other.host != "agent1" {
+					t.Errorf("unexpected failure %+v", other)
+				}
+			}
+			for _, event := range run.events {
+				if strings.HasPrefix(event, "docker remove") || event == "agent1 remove" || event == "agent1 verify" {
+					t.Errorf("%q ran although the re-check refused (events %v)", event, run.events)
+				}
+			}
+			if got := containsString(run.events, "agent1 quiesce"); got != tc.quiesced {
+				t.Errorf("quiesce ran = %v, want %v (events %v)", got, tc.quiesced, run.events)
+			}
+			if run.events[len(run.events)-1] != "transaction writer-release" {
+				t.Errorf("the writer was not released: %v", run.events)
+			}
+		})
 	}
 }
 
@@ -601,8 +768,10 @@ func TestWazuhAgentHotfixTagsKeepEachGuardWithItsMutation(t *testing.T) {
 		tag  string
 		want []string // from the writer claim on
 	}{
-		{"C6", []string{"transaction writer-claim", "agent1 quiesce", "docker list", "docker remove 001", "docker list", "transaction writer-release"}},
-		{"C5", []string{"transaction writer-claim", "agent1 quiesce", "docker list", "docker remove 001", "docker list", "agent1 remove", "agent1 verify", "transaction writer-release"}},
+		// the manager release and the registry are read again under the claim before the quiesce, and the release
+		// once more before the remove, each under the tags of the mutation it guards (issue #522)
+		{"C6", []string{"transaction writer-claim", "transaction manager-version", "docker list", "agent1 quiesce", "docker list", "docker remove 001", "docker list", "transaction writer-release"}},
+		{"C5", []string{"transaction writer-claim", "transaction manager-version", "docker list", "agent1 quiesce", "docker list", "docker remove 001", "docker list", "transaction manager-version", "agent1 remove", "agent1 verify", "transaction writer-release"}},
 		{"C7", []string{"transaction writer-claim", "transaction writer-release"}},
 	}
 	for _, tc := range cases {
@@ -650,7 +819,7 @@ func TestWazuhAgentHotfixResidueHostIsGatedAndCleanedLikeAnyOther(t *testing.T) 
 		if len(run.docker()) != 0 {
 			t.Errorf("a residue host has no registration, yet the manager was called: %v", run.docker())
 		}
-		if !strings.Contains(strings.Join(run.msgs, "\n"), "PILOT_HOTFIX_RESULT host=left outcome=removed residue=true registration=none") {
+		if !strings.Contains(strings.Join(run.msgs, "\n"), "PILOT_HOTFIX_RESULT host=left outcome=removed kind=residue source=none manager=4.14.1 registration=none") {
 			t.Errorf("the result does not say this was a residue host:\n%s", strings.Join(run.msgs, "\n"))
 		}
 	})

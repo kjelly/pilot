@@ -59,8 +59,14 @@ func TestParseResultsRefusesAMaskedRun(t *testing.T) {
 	if !strings.Contains(err.Error(), ansible.MaskPlaceholder) || !strings.Contains(err.Error(), "PILOT_HOTFIX") {
 		t.Fatalf("the refusal does not name the masking and the markers: %v", err)
 	}
-	if got, err := ParseResults(strings.NewReplacer(ansible.MaskPlaceholder, "2").Replace(masked)); err != nil || len(got) != 2 {
-		t.Fatalf("the unmasked twin: results = %v, err = %v", got, err)
+	// This capture predates the result marker's kind/source/manager fields (issue #522) and cannot be regenerated
+	// without an ansible-core 2.22 (testdata/README.md): any masked PILOT_HOTFIX_ line is refused whatever its
+	// shape, which is what it proves. Without the placeholder the same text is refused for what it IS, a result line
+	// of the old shape (it lacks the fields), so the masking refusal is not what rejects every run; the twin that is
+	// read is the unmasked real capture in TestParseResults.
+	_, err = ParseResults(strings.NewReplacer(ansible.MaskPlaceholder, "2").Replace(masked))
+	if err == nil || strings.Contains(err.Error(), ansible.MaskPlaceholder) || !strings.Contains(err.Error(), "lacks a field") {
+		t.Fatalf("the unmasked old-shape text must be refused as a malformed result line, not as masked: %v", err)
 	}
 }
 

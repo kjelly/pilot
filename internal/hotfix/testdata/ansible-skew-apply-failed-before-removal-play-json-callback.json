@@ -1,0 +1,54 @@
+{
+    "custom_stats": {},
+    "global_custom_stats": {},
+    "plays": [
+        {
+            "play": {
+                "duration": {
+                    "end": "2026-12-08T01:48:41.066782Z",
+                    "start": "2026-12-08T01:48:41.053441Z"
+                },
+                "id": "d843aed6-143c-46b5-0393-000000000002",
+                "name": "Wazuh agent skew hotfix \u2014 observe which agents are newer than the manager, and refuse before any change (read-only)",
+                "path": "/srv/pilot/wazuh-fim-agent-skew-hotfix.yml:1"
+            },
+            "tasks": [
+                {
+                    "hosts": {
+                        "agent-new": {
+                            "_ansible_no_log": false,
+                            "_ansible_verbose_always": true,
+                            "action": "ansible.builtin.assert",
+                            "assertion": false,
+                            "changed": false,
+                            "evaluated_to": false,
+                            "exception": "(traceback unavailable)",
+                            "failed": true,
+                            "msg": "agent state changed since it was confirmed: agent-new needs the hotfix now but the confirmed plan does not list it. Nothing was changed."
+                        }
+                    },
+                    "task": {
+                        "duration": {
+                            "end": "2026-12-08T01:48:41.066782Z",
+                            "start": "2026-12-08T01:48:41.057275Z"
+                        },
+                        "id": "d843aed6-143c-46b5-0393-000000000004",
+                        "name": "Gate: this host is one the operator confirmed",
+                        "path": "/srv/pilot/wazuh-fim-agent-skew-hotfix.yml:5"
+                    }
+                }
+            ]
+        }
+    ],
+    "stats": {
+        "agent-new": {
+            "changed": 0,
+            "failures": 1,
+            "ignored": 0,
+            "ok": 0,
+            "rescued": 0,
+            "skipped": 0,
+            "unreachable": 0
+        }
+    }
+}

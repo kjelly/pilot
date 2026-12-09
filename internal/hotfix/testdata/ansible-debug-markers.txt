@@ -32,11 +32,11 @@ ok: [agent-left] => {
 TASK [ansible.builtin.debug] ***************************************************
 skipping: [agent-ok]
 ok: [agent-new] => {
-    "msg": "PILOT_HOTFIX_RESULT host=agent-new outcome=removed residue=false registration=003:agent-new"
+    "msg": "PILOT_HOTFIX_RESULT host=agent-new outcome=removed kind=skewed source=4.14.9-1 manager=4.14.1 registration=003:agent-new"
 }
 skipping: [agent-none]
 ok: [agent-left] => {
-    "msg": "PILOT_HOTFIX_RESULT host=agent-left outcome=removed residue=true registration=none"
+    "msg": "PILOT_HOTFIX_RESULT host=agent-left outcome=removed kind=residue source=none manager=4.14.1 registration=none"
 }
 
 PLAY RECAP *********************************************************************

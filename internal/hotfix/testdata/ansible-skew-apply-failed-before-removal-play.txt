@@ -1,0 +1,22 @@
+
+PLAY [Wazuh agent skew hotfix — observe which agents are newer than the manager, and refuse before any change (read-only)] ***
+
+TASK [Gate: this host is one the operator confirmed] ***************************
+[ERROR]: Task failed: Action failed: agent state changed since it was confirmed: agent-new needs the hotfix now but the confirmed plan does not list it. Nothing was changed.
+Origin: /srv/pilot/wazuh-fim-agent-skew-hotfix.yml:5:7
+
+3   gather_facts: false
+4   tasks:
+5     - name: "Gate: this host is one the operator confirmed"
+        ^ column 7
+
+fatal: [agent-new]: FAILED! => {
+    "assertion": false,
+    "changed": false,
+    "evaluated_to": false,
+    "msg": "agent state changed since it was confirmed: agent-new needs the hotfix now but the confirmed plan does not list it. Nothing was changed."
+}
+
+PLAY RECAP *********************************************************************
+agent-new                  : ok=0    changed=0    unreachable=0    failed=1    skipped=0    rescued=0    ignored=0   
+
