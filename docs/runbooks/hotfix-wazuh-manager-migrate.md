@@ -191,12 +191,12 @@ B 停不下來、journal 損毀、policy 還原失敗、回復已證實但釋放
 
 | 項目 | 結果 |
 |------|------|
-| 全新三台 VM 的 `topology test --ephemeral`（L1 跳過、L3 `--check --diff`、L4 套用、L5 驗收、L6） | 見 evidence |
+| 全新三台 VM 的 `topology test --ephemeral`（L1 語法檢查、L3 `--check --diff`、L4 套用、L5 驗收、L6） | 見 evidence |
 | C1–C13 | 對 A 與 B 各 13/0/0；每一列另外各製造過一次會讓它失敗的狀態，確認會 FAIL（見 §7 第 1 點） |
-| 資料保留：B 端逐檔比對（`manifest_mismatches`）與 seed 探測文件／探測檔的 nonce；搬完後在 A 上重新比對 15 棵樹與冷備份清單 | 通過；A 的 1750 個檔案 0 個不同，三個容器停止、restart policy `no` |
+| 資料保留：B 端逐檔比對（`manifest_mismatches`）與 seed 探測文件／探測檔的 nonce；A 端的 volume 檔案在搬移後與 A 冷下來時逐檔相同 | 通過（B 端見主鏈的驗收，A 端見 evidence 失敗路徑表的 N1-A）；A 的三個容器停止、restart policy `no` |
 | 搬完後對 A 跑 `wazuh-manager-apply.yml`（plain、`--check`、`--tags C3`） | 三種都被 `migrated-away.json` 擋下（結束碼 2、changed=0），容器維持停止 |
 | 搬完後再跑一次同一個指令 | Play A 的 gate 拒絕並指名 `migrated-away.json` 與下一步（結束碼 2、兩台 changed=0），沒有任何變更 |
-| agent 切換失敗（unit masked） | 修正前：agent 自己重連時 run 回報成功（真實缺陷）；修正後在 VM 上實測：run 以結束碼 2 失敗並指名該 agent，A 維持停止 |
+| agent 切換失敗 | 見 evidence 失敗路徑表的 C6：run 以非 0 結束碼失敗、指名該 agent，搬移已完成，A 維持停止，資料在 B |
 
 L6 的語意：搬移本身不可重複（來源已退役，不會再被套用），所以 `topology test` 的冪等階段重跑的是 chain 的**可重跑部分**：chain 在第二輪看到 `migrated-away.json` 就
 跳過會碰到已退役來源或已搬走 agent 的步驟，只斷言 `changed=0`。「搬移不能做兩次」的保證由 §5.1 與上表的重跑案例負責，不由 L6。
