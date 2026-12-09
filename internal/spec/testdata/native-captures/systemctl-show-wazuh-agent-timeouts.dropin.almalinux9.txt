@@ -1,0 +1,12 @@
+# AlmaLinux 9, systemd 252, disposable vm-target i475 VM, 2026-12-08 (Issue #475). wazuh-agent with pilot's drop-in
+# 10-pilot-start-timeout.conf (the drop-in sets only `[Service]` `TimeoutStartSec=300`), read after a start that had been
+# made slow (150 s) and had succeeded. Read-only. Transcribed from the target-arm report of Root's run (the raw run log is not
+# committed). Nothing secret.
+# `systemctl show wazuh-agent -p Result -p TimeoutStartUSec -p ActiveState -p UnitFileState`
+# The return code was not recorded; the lines are listed in the order of the report. These four properties are all that was read
+# with the drop-in present: Type, TimeoutStopUSec and KillMode were NOT re-read (the drop-in does not set them; their values are
+# in the no-drop-in capture systemctl-show-wazuh-agent-timeouts.almalinux9.txt). 300 s is printed as `5min`.
+TimeoutStartUSec=5min
+Result=success
+ActiveState=active
+UnitFileState=enabled

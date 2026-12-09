@@ -107,8 +107,13 @@ func (m tsModel) started(at time.Time) time.Time {
 // `systemctl show ... -p ActiveEnterTimestamp`. It reads TS_MODEL (honour, backport, ignore or
 // reject), the TZ it is run with, TS_EPOCH and TS_MICRO (the start time), TS_REAL_DATE (the date it
 // formats with) and, for a start time that cannot be read, TS_MODE (never: an empty line, as systemd
-// 259 prints for a unit that was never active; na: `n/a`, as 249.11 prints) and TS_FIXTURES.
+// 259 prints for a unit that was never active; na: `n/a`, as 249.11 prints) and TS_FIXTURES. A
+// `-p MainPID` question is answered with TS_PID (default 4242), the way a running rsyslog is: the
+// helpers that decide whether rsyslog is running ask for it before the start time (kjelly/pilot#534).
 const tsShowStampShell = `ts_show_stamp() {
+  for a in "$@"; do
+    if [ "$a" = MainPID ]; then printf '%s\n' "${TS_PID:-4242}"; return 0; fi
+  done
   style=; given=; prev=
   for a in "$@"; do
     case "$prev" in --timestamp) style=$a; given=1 ;; esac

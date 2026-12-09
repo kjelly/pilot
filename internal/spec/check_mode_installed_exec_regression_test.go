@@ -59,8 +59,9 @@ var (
 	checkModeInstallers    = []string{"ansible.builtin.copy", "copy", "ansible.builtin.template", "template", "ansible.builtin.get_url", "get_url"}
 	checkModeInstalledDirs = []string{"/usr/local/sbin/", "/usr/local/libexec/", "/usr/local/bin/"}
 	// An absolute path in command position of a shell script: first on its line, or after a
-	// control operator or keyword.
-	shellCommandPosition = regexp.MustCompile(`(?m)(?:^|[;&|({]|\b(?:then|do|else|elif|exec)\b)[ \t]*(/[^\s;&|(){}'"]+)`)
+	// control operator or keyword, behind any `env` word and `NAME=value` assignments
+	// (`TZ=UTC /usr/local/libexec/x` runs the same file, kjelly/pilot#534).
+	shellCommandPosition = regexp.MustCompile(`(?m)(?:^|[;&|({]|\b(?:then|do|else|elif|exec)\b)[ \t]*(?:env[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|(){}'"]*[ \t]+)*(/[^\s;&|(){}'"]+)`)
 	quotedAbsolutePath   = regexp.MustCompile(`['"](/[^'"\s]+)['"]`)
 )
 
@@ -576,6 +577,9 @@ func TestCheckModeInstalledExecFires(t *testing.T) {
 		{"free-form command", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.command: /usr/local/libexec/helper check\n      check_mode: false\n")}, []string{"apply/p.yml::policy"}},
 		{"sh -c argv wrapper", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.command:\n        argv: [sh, -c, \"/usr/local/sbin/x check >/dev/null && echo 0\"]\n      check_mode: false\n")}, []string{"apply/p.yml::policy"}},
 		{"shell statement after a keyword", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.shell:\n        cmd: |\n          if test -f /etc/x; then\n            /usr/local/libexec/x check\n          fi\n      check_mode: false\n")}, []string{"apply/p.yml::policy"}},
+		{"shell statement behind an environment assignment (kjelly/pilot#534)", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.shell:\n        cmd: |\n          if test -f /etc/x; then\n            TZ=UTC /usr/local/libexec/x check\n          fi\n      check_mode: false\n")}, []string{"apply/p.yml::policy"}},
+		{"shell statement behind env and assignments", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.shell: env A=1 TZ=UTC /usr/local/libexec/x check\n      check_mode: false\n")}, []string{"apply/p.yml::policy"}},
+		{"an assignment whose value merely names the path is not an exec", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.shell: X=/usr/local/libexec/x echo done\n      check_mode: false\n")}, nil},
 		{"shell that only names the path as an argument", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.shell: ls -l /usr/local/sbin/x\n      check_mode: false\n")}, nil},
 		{"computed argv naming a literal installed path", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.command:\n        argv: \"{{ ['/usr/local/sbin/x', 'a'] + extra }}\"\n      check_mode: false\n")}, []string{"apply/p.yml::policy"}},
 		{"computed argv naming no installed path", map[string]string{"apply/p.yml": play("    - name: policy\n      ansible.builtin.command:\n        argv: \"{{ ['dig', 'a'] + extra }}\"\n      check_mode: false\n")}, nil},

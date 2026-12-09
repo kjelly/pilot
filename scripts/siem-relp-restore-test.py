@@ -89,10 +89,10 @@ if SCENARIO=='partial':
                 apply(host, role, name + '-bad-key', bad, failure=True)
                 assert snapshot(host, role) == before, name + ' did not restore the exact original files/modes'
                 if scenario == 'existing-relp':
-                    remote(host, "import subprocess;subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','" + role + "'],check=True,timeout=35)")
+                    remote(host, "import subprocess;subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','" + role + "'],check=True,timeout=35)")
                 print(name + ' material_and_profile_restored unrelated_basenames_preserved=PASS', flush=True)
                 apply(host, role, name + '-recover', base)
-                remote(host, "import subprocess;subprocess.run(['/usr/local/libexec/pilot-siem-relp-check','" + role + "'],check=True,timeout=35)")
+                remote(host, "import subprocess;subprocess.run(['env','TZ=UTC','/usr/local/libexec/pilot-siem-relp-check','" + role + "'],check=True,timeout=35)")
         finally:
             remote(host, """
 import pathlib,shutil

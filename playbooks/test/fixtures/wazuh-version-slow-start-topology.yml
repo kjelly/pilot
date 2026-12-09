@@ -1,0 +1,48 @@
+---
+# Test-only (Issue #475): the chain of wazuh-version-topology.yml (docker, the receiver and its sender, the manager, then the
+# agents, then the alert-delivery fixture), with ONE addition: wazuh-fim-slow-start-fixture.yml runs right before the agents are
+# applied, so every wazuh-agent.service start of that apply is slowed down or made to fail. Everything else is the version
+# wrapper byte for byte (TestWazuhVersionSlowStartTopologyWrapper compares the two), so a slow-start arm exercises exactly the
+# chain the version contract does. Use it with the same topology descriptor and `pilot vm-target topology test` arguments as the
+# version wrapper, and pick the arm with a trailing `-e` (the fixture documents the modes):
+#   -e slow_start_seconds=150   a start that takes 150 s: fails with Result=timeout under upstream's 45 s, succeeds under the budget
+#   -e slow_start_mode=fail     a start that fails at once (ExecStartPre=/bin/false): Result=exit-code in about 1 s, not after the budget
+#   -e slow_start_seconds=400   a start longer than the 300 s budget: bounded Result=timeout at exactly 300 s, then the rollback
+#   -e slow_start_mode=absent   the control arm: the same chain with a normal start (it also removes both test drop-ins)
+# Without any of these the fixture applies its default, a 150 s slow start. The fixture is not part of any component and no apply
+# playbook reads or writes its drop-ins. Selectors remain inherited from the actual component imports.
+- name: Install the fresh manager's Docker prerequisite first
+  ansible.builtin.import_playbook: ../../apply/docker-apply.yml
+  tags: [docker]
+
+- name: Deploy the actual independent SIEM receiver before forwarding
+  ansible.builtin.import_playbook: ../../apply/log-server-apply.yml
+  tags: [log-server]
+
+# log-server C7/C8 require its own canonical local audit/auth sender.
+# Keep this receiver-only baseline before the cohosted FIM/audit configuration.
+- name: Deploy the receiver self-test forwarding prerequisite
+  ansible.builtin.import_playbook: ../../apply/audit-log-forwarding-apply.yml
+  tags: [log-server, audit-log-forwarding]
+
+- name: Deploy the central Wazuh stack first
+  ansible.builtin.import_playbook: ../../apply/wazuh-manager-apply.yml
+  tags: [wazuh-manager]
+
+# The only difference from wazuh-version-topology.yml. It must stay immediately before the agents' apply and carry the same
+# tag: a start-slowing drop-in that runs after the apply would test nothing.
+- name: Make wazuh-agent.service slow (or failing) to start before the agents are applied
+  ansible.builtin.import_playbook: wazuh-fim-slow-start-fixture.yml
+  tags: [wazuh-fim]
+
+- name: Deploy compatible Wazuh agents last
+  ansible.builtin.import_playbook: ../../apply/wazuh-fim-apply.yml
+  tags: [wazuh-fim]
+
+
+# Explicit diagnostic fixture emits one genuine engine alert and a new receiver
+# challenge each apply. It is deferred during the mandatory pristine dry-run.
+- name: Generate a fresh native alert challenge for actual receiver verification
+  ansible.builtin.import_playbook: wazuh-alert-delivery-fixtures.yml
+  when: not ansible_check_mode
+  tags: [wazuh-delivery]
