@@ -333,25 +333,11 @@ func TestRegression_LogServerRescueRestoresWhatItChanged(t *testing.T) {
 	if validate < 0 || restart < 0 || validate > restart {
 		t.Errorf("the rescue must validate the restored configuration before restarting rsyslog; got indexes %d, %d", validate, restart)
 	}
-	if loop, _ := stat["loop"].([]any); len(loop) != 3 || loop[2] != "/etc/apparmor.d/local/usr.sbin.rsyslogd" {
-		t.Fatalf("the snapshot must cover the receiver config, the logrotate policy and the AppArmor local file; got %v", stat["loop"])
+	if loop, _ := stat["loop"].([]any); len(loop) != 5 || loop[2] != "{{ siem_network_conf }}" ||
+		loop[3] != "{{ siem_network_state_file }}" || loop[4] != "/etc/apparmor.d/local/usr.sbin.rsyslogd" {
+		t.Fatalf("the snapshot must cover the receiver config, the logrotate policy, the external receiver drop-in and its applied-state record, and the AppArmor local file; got %v", stat["loop"])
 	}
 
-	dir := t.TempDir()
-	conf := filepath.Join(dir, "10-siem-receiver.conf")
-	rotate := filepath.Join(dir, "siem-incoming")
-	local := filepath.Join(dir, "usr.sbin.rsyslogd")
-	if err := os.WriteFile(conf, []byte("# the receiver config before the run\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(local, nil, 0o644); err != nil { // 0 bytes, as Ubuntu ships it
-		t.Fatal(err)
-	}
-	statCopy := map[string]any{}
-	for k, v := range stat {
-		statCopy[k] = v
-	}
-	statCopy["loop"] = []any{conf, rotate, local}
 	without := func(task map[string]any, key string) map[string]any {
 		c := map[string]any{}
 		for k, v := range task {
@@ -361,34 +347,109 @@ func TestRegression_LogServerRescueRestoresWhatItChanged(t *testing.T) {
 		}
 		return c
 	}
-	tasks := []any{
-		without(statCopy, "tags"), without(slurp, "tags"),
-		map[string]any{"name": "the failed run changes them", "ansible.builtin.shell": "printf 'new root\\n' > " + conf +
-			" && printf 'rotate\\n' > " + rotate + " && printf '/srv/siem/ rw,\\n' > " + local},
-		without(restore, "tags"), without(remove, "tags"),
-		map[string]any{"ansible.builtin.set_fact": map[string]any{
-			"conf":       "{{ lookup('file', '" + conf + "') }}",
-			"local":      "{{ lookup('file', '" + local + "') }}",
-			"rotate":     "{{ '" + rotate + "' is exists }}",
-			"conf_mode":  "{{ lookup('pipe', 'stat -c %a " + conf + "') }}",
-			"local_size": "{{ lookup('pipe', 'stat -c %s " + local + "') }}",
-		}},
-		showTask([]string{"conf", "local", "rotate", "conf_mode", "local_size"}),
+	// before is what a file held before the failed run (nil = it was not
+	// there), during what the failed run left in it (nil = it removed it).
+	type fileState struct{ before, during *string }
+	str := func(s string) *string { return &s }
+	scenarios := []struct {
+		name           string
+		netConf, state fileState
+	}{
+		{"the drop-in was there and the failed run rewrote it, the record was not there and was created",
+			fileState{str("# the drop-in before the run\n"), str("# the drop-in the failed run wrote\n")},
+			fileState{nil, str("{\"sockets\": [\"new\"]}\n")}},
+		{"the drop-in was not there and was created, the record was there and was rewritten",
+			fileState{nil, str("# the drop-in the failed run wrote\n")},
+			fileState{str("{\"sockets\": [\"old\"]}\n"), str("{\"sockets\": [\"new\"]}\n")}},
+		{"the failed run removed the drop-in of a receiver it disabled",
+			fileState{str("# the drop-in before the run\n"), nil},
+			fileState{str("{\"sockets\": [\"old\"]}\n"), str("{\"sockets\": []}\n")}},
 	}
-	got, failed := tryInventoryPlay(t, "log-server", map[string]any{
-		"siem_receiver_conf": conf, "siem_logrotate_conf": rotate,
-	}, tasks, nil)
-	if failed != "" {
-		t.Fatal(failed)
-	}
-	want := map[string]any{
-		"conf": "# the receiver config before the run", "local": "", "rotate": false,
-		"conf_mode": "640", "local_size": "0",
-	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("after the rescue %s = %#v, want %#v", k, got[k], v)
-		}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			conf := filepath.Join(dir, "10-siem-receiver.conf")
+			rotate := filepath.Join(dir, "siem-incoming")
+			local := filepath.Join(dir, "usr.sbin.rsyslogd")
+			netConf := filepath.Join(dir, "20-pilot-network-receiver.conf")
+			netState := filepath.Join(dir, "network-syslog-state.json")
+			if err := os.WriteFile(conf, []byte("# the receiver config before the run\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(local, nil, 0o644); err != nil { // 0 bytes, as Ubuntu ships it
+				t.Fatal(err)
+			}
+			if sc.netConf.before != nil {
+				if err := os.WriteFile(netConf, []byte(*sc.netConf.before), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sc.state.before != nil {
+				if err := os.WriteFile(netState, []byte(*sc.state.before), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statCopy := map[string]any{}
+			for k, v := range stat {
+				statCopy[k] = v
+			}
+			statCopy["loop"] = []any{conf, rotate, netConf, netState, local}
+			// What the failed run does to the two files of the external receiver.
+			change := ""
+			for _, f := range []struct {
+				path string
+				st   fileState
+			}{{netConf, sc.netConf}, {netState, sc.state}} {
+				if f.st.during != nil {
+					change += " && printf '%s\\n' '" + strings.TrimSuffix(*f.st.during, "\n") + "' > " + f.path
+				} else {
+					change += " && rm -f " + f.path
+				}
+			}
+			tasks := []any{
+				without(statCopy, "tags"), without(slurp, "tags"),
+				map[string]any{"name": "the failed run changes them", "ansible.builtin.shell": "printf 'new root\\n' > " + conf +
+					" && printf 'rotate\\n' > " + rotate + " && printf '/srv/siem/ rw,\\n' > " + local + change},
+				without(restore, "tags"), without(remove, "tags"),
+				map[string]any{"ansible.builtin.set_fact": map[string]any{
+					"conf":       "{{ lookup('file', '" + conf + "') }}",
+					"local":      "{{ lookup('file', '" + local + "') }}",
+					"rotate":     "{{ '" + rotate + "' is exists }}",
+					"conf_mode":  "{{ lookup('pipe', 'stat -c %a " + conf + "') }}",
+					"local_size": "{{ lookup('pipe', 'stat -c %s " + local + "') }}",
+					"net_conf":   "{{ lookup('file', '" + netConf + "', errors='ignore') if '" + netConf + "' is exists else '__absent__' }}",
+					"net_state":  "{{ lookup('file', '" + netState + "', errors='ignore') if '" + netState + "' is exists else '__absent__' }}",
+				}},
+				showTask([]string{"conf", "local", "rotate", "conf_mode", "local_size", "net_conf", "net_state"}),
+			}
+			got, failed := tryInventoryPlay(t, "log-server", map[string]any{
+				"siem_receiver_conf": conf, "siem_logrotate_conf": rotate,
+			}, tasks, nil)
+			if failed != "" {
+				t.Fatal(failed)
+			}
+			expectFile := func(before *string) any {
+				if before == nil {
+					return "__absent__"
+				}
+				return strings.TrimSuffix(*before, "\n")
+			}
+			want := map[string]any{
+				"conf": "# the receiver config before the run", "local": "", "rotate": false,
+				"conf_mode": "640", "local_size": "0",
+				// The drop-in and the applied-state record of the external
+				// receiver go back to what they were, or go away when the failed
+				// run created them.
+				"net_conf":  expectFile(sc.netConf.before),
+				"net_state": expectFile(sc.state.before),
+			}
+			for k, v := range want {
+				if got[k] != v {
+					t.Errorf("after the rescue %s = %#v, want %#v", k, got[k], v)
+				}
+			}
+		})
 	}
 }
 

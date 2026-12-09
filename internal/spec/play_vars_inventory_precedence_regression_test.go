@@ -368,7 +368,11 @@ var playVarsCases = []playVarsCase{
 		"promtail_job_label": "pilot-siem", "promtail_wazuh_job_label": "pilot-siem-wazuh-alerts"}},
 	{"log-server-apply.yml", "log-server", map[string]any{
 		"siem_log_root": "/var/log/siem", "siem_receiver_tcp_port": "514",
-		"siem_logrotate_rotate": 14, "siem_logrotate_maxage": 90}},
+		"siem_logrotate_rotate": 14, "siem_logrotate_maxage": 90,
+		"siem_network_syslog_enabled": false, "siem_network_syslog_tcp_enabled": true,
+		"siem_network_syslog_udp_enabled": false, "siem_network_syslog_tcp_port": 5514,
+		"siem_network_syslog_udp_port": 5514, "siem_network_syslog_bind_address": "",
+		"siem_network_syslog_allowed_senders": []any{}}},
 	{"pilot-session-store-apply.yml", "pilot-session-store", map[string]any{"pilot_session_store_ingest_port": 18443}},
 	{"prometheus-apply.yml", "prometheus", map[string]any{
 		"docker_network_name": "pilot-metrics", "thanos_s3_alias": "thanos-s3-backend", "thanos_s3_port": 8333,
