@@ -1,0 +1,4 @@
+TASK [Report what the bookkeeping left behind, for external tooling (one line)] ***
+ok: [src-a] => {
+    "msg": "PILOT_MIGRATE_CLEANUP source_key=removed target_key=removed source_claim=kept target_claim=kept source_journal=kept target_journal=kept"
+}

@@ -1,0 +1,18 @@
+ok: [wmg-a] => {
+    "msg": "PILOT_MIGRATE_SOURCE host=wmg-a version=4.14.1 agents=1 active=1 bytes=7371624448 volumes=14 reader=false"
+}
+ok: [wmg-b] => {
+    "msg": "PILOT_MIGRATE_TARGET host=wmg-b fresh=true free_bytes=94191136768"
+}
+ok: [wmg-agent] => {
+    "msg": "PILOT_MIGRATE_AGENT host=wmg-agent outcome=switched"
+}
+ok: [wmg-b] => {
+    "msg": "PILOT_MIGRATE_RESULT outcome=migrated source=wmg-a target=wmg-b version=4.14.1 agents_switched=1 agents_pending=0"
+}
+
+PLAY RECAP *********************************************************************
+wmg-a                      : ok=37   changed=6    unreachable=0    failed=0    skipped=34   rescued=0    ignored=0   
+wmg-agent                  : ok=9    changed=2    unreachable=0    failed=0    skipped=5    rescued=0    ignored=0   
+wmg-b                      : ok=39   changed=6    unreachable=0    failed=0    skipped=29   rescued=0    ignored=0   
+

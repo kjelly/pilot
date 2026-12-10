@@ -1,0 +1,17 @@
+ok: [$REDACTED$-a] => {
+    "msg": "PILOT_MIGRATE_SOURCE host=$REDACTED$-a version=4.14.1 agents=1 active=1 bytes=7371624448 volumes=14 reader=false"
+}
+ok: [$REDACTED$-b] => {
+    "msg": "PILOT_MIGRATE_TARGET host=$REDACTED$-b fresh=true free_bytes=94191136768"
+}
+ok: [$REDACTED$-agent] => {
+    "msg": "PILOT_MIGRATE_AGENT host=$REDACTED$-agent outcome=switched"
+}
+ok: [$REDACTED$-b] => {
+    "msg": "PILOT_MIGRATE_RESULT outcome=migrated source=$REDACTED$-a target=$REDACTED$-b version=4.14.1 agents_switched=1 agents_pending=0"
+}
+
+PLAY RECAP *********************************************************************
+$REDACTED$-a                      : ok=2    changed=0    unreachable=0    failed=0    skipped=3    rescued=0    ignored=0   
+$REDACTED$-agent                  : ok=1    changed=0    unreachable=0    failed=0    skipped=4    rescued=0    ignored=0   
+$REDACTED$-b                      : ok=2    changed=0    unreachable=0    failed=0    skipped=3    rescued=0    ignored=0   
