@@ -85,7 +85,7 @@ rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_
 
 ### 5.1 切換點之前失敗（Play A 拒絕、或 Play B 前段失敗）
 
-A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §2 與 §5.4）。下表是在拋棄式 VM 上製造過並讀回狀態的失敗案例；前三列是先前 candidate 的 dev-level 觀察，最後一列在目前 candidate 上實跑。現行 rescue 的順序與逐步證明由 §2、§5.4 說明，並由本機的真實 `ansible-playbook` 測試鎖住；
+A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §2 與 §5.4）。下表是在拋棄式 VM 上製造過並讀回狀態的失敗案例；前三列是先前 candidate 的 dev-level 觀察（image ID 那一列在目前 candidate 也實跑過），最後一列在目前 candidate 上實跑。現行 rescue 的順序與逐步證明由 §2、§5.4 說明，並由本機的真實 `ansible-playbook` 測試鎖住；
 每個 candidate 在 VM 上實際涵蓋了哪些失敗路徑、哪些只是推論，只以 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準：
 
 | 製造的狀態 | 結果 |
