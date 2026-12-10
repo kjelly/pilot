@@ -30,6 +30,14 @@ import (
 var tolerantDelegatedLoopAllowlist = map[string]string{
 	"playbooks/apply/freeipa-identity-apply.yml::Invalidate and verify the named user's SSSD SSH keys": "kjelly/pilot#526: the SSH key cache invalidation is a durable per-(user, host) plan that is " +
 		"re-driven by the next apply; it has the same single-attempt shape as the sudo refresh had, and is deliberately not changed by #470",
+	// The two bookkeeping loops of `pilot hotfix wazuh-manager-migrate` run after the cutover (or in the always section) and are deliberately a
+	// single attempt: the move is already finished (or already rolled back), a second attempt would act on a host whose state this run can no longer
+	// vouch for, and a client that could not be reached is reported by the one PILOT_MIGRATE_CLEANUP line (key/claim/journal `left`), makes the run
+	// fail at the end, and is cleaned by hand following docs/runbooks/hotfix-wazuh-manager-migrate.md 5.3/5.4. Tracked in PR #532 (kjelly/pilot).
+	"playbooks/apply/wazuh-manager-migrate-hotfix.yml::Remove this run's temporary transfer key on both hosts": "kjelly/pilot#532: post-cutover bookkeeping, one attempt by design; " +
+		"an unreachable host is reported as `left` in PILOT_MIGRATE_CLEANUP and the run fails, the cleanup is manual (runbook 5.4)",
+	"playbooks/apply/wazuh-manager-migrate-hotfix.yml::Release the Wazuh writer on every host that this play claimed it on": "kjelly/pilot#532: the claim release is " +
+		"decided once by the run_once executor and reported as `left` when it cannot be done; never retried by design (runbook 5.4)",
 }
 
 var issueRefRe = regexp.MustCompile(`#[0-9]+`)

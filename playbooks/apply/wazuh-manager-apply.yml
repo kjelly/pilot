@@ -142,6 +142,29 @@
       when: stage == 'prod'
       tags: [always]
 
+    # `pilot hotfix wazuh-manager-migrate` moved this host's stack to another host and left this one stopped
+    # with its data (docs/verification/wazuh-manager-migrate-hotfix.md). Applying here would start a second
+    # manager over the same client.keys, so this refuses until the marker is removed on purpose. The check is
+    # read-only and runs in check mode too, so a preview refuses the same way.
+    - name: "Read the migrated-away marker (read-only)"
+      ansible.builtin.stat:
+        path: /var/backups/pilot/wazuh/migrated-away.json
+      register: wazuh_migrated_away
+      check_mode: false
+      tags: [always]
+
+    - name: "Gate: this host's Wazuh manager was migrated to another host; refuse to start a second manager"
+      ansible.builtin.assert:
+        that:
+          - not wazuh_migrated_away.stat.exists
+        fail_msg: >-
+          {{ inventory_hostname }} has /var/backups/pilot/wazuh/migrated-away.json: its Wazuh manager was moved to
+          another host by `pilot hotfix wazuh-manager-migrate`. Applying wazuh-manager here would start a second
+          manager over the same client.keys. Change the inventory so the wazuh-manager group holds the new host
+          (see docs/runbooks/hotfix-wazuh-manager-migrate.md). If this host really is the manager again, remove that
+          file by hand first.
+      tags: [always]
+
     # Values an operator may set in group_vars/host_vars (contract groupVars,
     # group_vars/<role>.example.yml). They are defaulted here instead of in
     # the play's vars:, which outrank group_vars/host_vars and silently

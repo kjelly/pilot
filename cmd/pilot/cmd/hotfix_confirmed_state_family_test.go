@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -20,7 +21,12 @@ import (
 //     precedence; ansibleExtraVarArgs, which pilot deploy uses, puts the file last on purpose and so cannot be used),
 //  3. have the playbook consume that variable, and
 //  4. refuse with a stable typed text, in the code that makes the refusal and in the runbook that tells the operator
-//     what it means.
+//     what it means, and
+//  5. make that refusal in code that runs under the lock the run holds (the helper or the coordinator, a .py file),
+//     before its first change. A refusal that only the playbook makes was made before the claim: the state it compared
+//     can move between that check and the claim, and nothing then compares it again (kjelly/pilot#532: the migrate
+//     hotfix's version check lived only in Play A, so a supported manager upgrade that finished between Play A and the
+//     claim was stopped, copied and restarted from a plan that was no longer true; the third occurrence of the class).
 //
 // A new subcommand without a row fails the completeness check; a row for a subcommand that no longer exists fails
 // too. The rows use literals, not the Go constants, so that the guard states the contract from outside: the
@@ -39,6 +45,9 @@ type hotfixConfirmedStateRow struct {
 	// refuses, and the runbook).
 	refusal   string
 	refusalIn []string
+	// underLock is the subset of refusalIn that runs under the lock the run holds and makes the refusal before the first
+	// change: the helper or the coordinator, always a .py file, never the playbook or the runbook.
+	underLock []string
 }
 
 var hotfixConfirmedStateFamily = map[string]hotfixConfirmedStateRow{
@@ -55,6 +64,22 @@ var hotfixConfirmedStateFamily = map[string]hotfixConfirmedStateRow{
 			"playbooks/apply/wazuh-fim-agent-skew-hotfix.yml",
 			"docs/runbooks/hotfix-wazuh-agent-skew.md",
 		},
+		underLock: []string{"playbooks/apply/files/wazuh-agent-hotfix.py"},
+	},
+	"wazuh-manager-migrate": {
+		confirmedVar: "pilot_migrate_confirmed_version",
+		build: func(vault vaultInput, extra []string) []string {
+			return hotfixMigrateArgs("inventory.yml", extra, vault)
+		},
+		extra:      []string{"stage=sandbox", "pilot_migrate_confirmed_version=4.14.1"},
+		consumedBy: "playbooks/apply/wazuh-manager-migrate-hotfix.yml",
+		refusal:    "its state changed after the plan was shown",
+		refusalIn: []string{
+			"playbooks/apply/files/wazuh-manager-migrate.py",
+			"playbooks/apply/wazuh-manager-migrate-hotfix.yml",
+			"docs/runbooks/hotfix-wazuh-manager-migrate.md",
+		},
+		underLock: []string{"playbooks/apply/files/wazuh-manager-migrate.py"},
 	},
 	"wazuh-manager-upgrade": {
 		confirmedVar: "wazuh_upgrade_only_from",
@@ -68,6 +93,7 @@ var hotfixConfirmedStateFamily = map[string]hotfixConfirmedStateRow{
 			"playbooks/apply/files/wazuh-transaction.py",
 			"docs/runbooks/hotfix-wazuh-manager-upgrade.md",
 		},
+		underLock: []string{"playbooks/apply/files/wazuh-transaction.py"},
 	},
 }
 
@@ -108,6 +134,17 @@ func hotfixConfirmedStateProblems(name string, row hotfixConfirmedStateRow, argv
 	for _, file := range row.refusalIn {
 		if !strings.Contains(texts[file], row.refusal) {
 			problems = append(problems, fmt.Sprintf("%s: %s does not say the typed refusal %q", name, file, row.refusal))
+		}
+	}
+	if len(row.underLock) == 0 {
+		problems = append(problems, fmt.Sprintf("%s: no code that runs under the lock makes the typed refusal %q: a refusal only the playbook makes was made before the claim and nothing compares the state again under it", name, row.refusal))
+	}
+	for _, file := range row.underLock {
+		switch {
+		case !strings.HasSuffix(file, ".py"):
+			problems = append(problems, fmt.Sprintf("%s: %s is not code that runs under the lock (the helper or the coordinator, a .py file)", name, file))
+		case !slices.Contains(row.refusalIn, file):
+			problems = append(problems, fmt.Sprintf("%s: %s runs under the lock but is not in refusalIn, so nothing checks that it says the typed refusal %q", name, file, row.refusal))
 		}
 	}
 	return problems
@@ -161,11 +198,19 @@ func TestHotfixConfirmedStateGuardFires(t *testing.T) {
 		consumedBy:   "play.yml",
 		refusal:      "state changed since it was confirmed",
 		refusalIn:    []string{"helper.py", "runbook.md"},
+		underLock:    []string{"helper.py"},
 	}
 	goodTexts := map[string]string{
 		"play.yml":   "when: pilot_confirmed is defined",
 		"helper.py":  "raise Refused('state changed since it was confirmed')",
 		"runbook.md": "`state changed since it was confirmed`",
+	}
+	withRow := func(mutate func(*hotfixConfirmedStateRow)) hotfixConfirmedStateRow {
+		r := row
+		r.refusalIn = slices.Clone(row.refusalIn)
+		r.underLock = slices.Clone(row.underLock)
+		mutate(&r)
+		return r
 	}
 	copyWith := func(path, content string) map[string]string {
 		out := map[string]string{}
@@ -177,6 +222,7 @@ func TestHotfixConfirmedStateGuardFires(t *testing.T) {
 	}
 	cases := []struct {
 		name  string
+		row   *hotfixConfirmedStateRow // nil: the base row
 		argv  []string
 		texts map[string]string
 		want  string // empty: must pass
@@ -201,12 +247,32 @@ func TestHotfixConfirmedStateGuardFires(t *testing.T) {
 			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: copyWith("helper.py", "raise Refused('something else')")},
 		{name: "the runbook does not say the typed refusal", want: "runbook.md does not say the typed refusal",
 			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: copyWith("runbook.md", "nothing here")},
+		// Obligation 5: the refusal has to be made by code that runs under the lock.
+		{name: "no code under the lock at all (the helper left out of the row)", want: "no code that runs under the lock makes the typed refusal",
+			row:  ptr(withRow(func(r *hotfixConfirmedStateRow) { r.underLock = nil; r.refusalIn = []string{"runbook.md"} })),
+			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: goodTexts},
+		{name: "the refusal is only in the playbook and the runbook", want: "no code that runs under the lock makes the typed refusal",
+			row:  ptr(withRow(func(r *hotfixConfirmedStateRow) { r.underLock = nil; r.refusalIn = []string{"play.yml", "runbook.md"} })),
+			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: copyWith("play.yml", "when: pilot_confirmed is defined\nfail_msg: state changed since it was confirmed")},
+		{name: "the code under the lock is the playbook, not a .py file", want: "is not code that runs under the lock",
+			row: ptr(withRow(func(r *hotfixConfirmedStateRow) {
+				r.underLock = []string{"play.yml"}
+				r.refusalIn = []string{"play.yml", "runbook.md"}
+			})),
+			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: copyWith("play.yml", "when: pilot_confirmed is defined\nfail_msg: state changed since it was confirmed")},
+		{name: "the code under the lock is not checked for the refusal", want: "is not in refusalIn",
+			row:  ptr(withRow(func(r *hotfixConfirmedStateRow) { r.refusalIn = []string{"runbook.md"} })),
+			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: goodTexts},
 		{name: "a file that could not be read says nothing", want: "helper.py does not say the typed refusal",
 			argv: []string{"pb.yml", "-e", "@/ops/vars.yml", "-e", "pilot_confirmed=x"}, texts: map[string]string{"play.yml": goodTexts["play.yml"], "runbook.md": goodTexts["runbook.md"]}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			problems := hotfixConfirmedStateProblems("sub", row, tc.argv, tc.texts)
+			r := row
+			if tc.row != nil {
+				r = *tc.row
+			}
+			problems := hotfixConfirmedStateProblems("sub", r, tc.argv, tc.texts)
 			if tc.want == "" {
 				if len(problems) != 0 {
 					t.Fatalf("a subcommand that meets every obligation was flagged: %v", problems)

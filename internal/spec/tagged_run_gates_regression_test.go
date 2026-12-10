@@ -463,11 +463,19 @@ func TestRegression_ApplyPlaysWithConfirmGateHaveCrossCheck(t *testing.T) {
 // TestRegression_EveryApplyPlayHasAStageGate: a purely read-only play that
 // mutates nothing, whose file header says why it needs no gate (AGENTS.md
 // §4.3 point 4). Keys are "<playbook>|<play name>" (a name that appears twice
-// in one file cannot be listed), values the reason. It is empty: every play
-// in playbooks/apply/ carries the gates. An entry that matches no play, or
-// whose play has since gained a gate, fails the test, so entries can only be
+// in one file cannot be listed), values the reason. Every other play in
+// playbooks/apply/ carries the gates. An entry that matches no play, or whose
+// play has since gained a gate, fails the test, so entries can only be
 // removed.
-var everyApplyPlayStageGateAllowlist = map[string]string{}
+//
+// The one entry is the input gate of the Wazuh manager migration hotfix: a
+// play on localhost (the controller) whose only task is an assert on the two
+// host inputs and the inventory. It changes nothing on any host, which is the
+// AGENTS.md §4.3 exception, and the plays after it (which carry all the
+// gates) take their hosts from the inputs it checks.
+var everyApplyPlayStageGateAllowlist = map[string]string{
+	"playbooks/apply/wazuh-manager-migrate-hotfix.yml|Wazuh manager migration — gate the host inputs (controller only, read-only)": "pure read-only gate on localhost: asserts the two host inputs (defined, single inventory host names, different, in the inventory) so the later plays' defaulted `hosts:` can never select nobody and exit 0; it mutates nothing on any host (header of the playbook)",
+}
 
 // TestRegression_EveryApplyPlayHasAStageGate locks the AGENTS.md §4.3 set
 // rule: every play in playbooks/apply/*.yml has the staging/prod confirm gate

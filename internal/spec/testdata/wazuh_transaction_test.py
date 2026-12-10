@@ -199,6 +199,11 @@ class TypedErrorContractTests(unittest.TestCase):
             ('Central.check_agents', "'a registered agent is newer than the central release (agent ID ' + identifier[:9] + ')'"),
             # Fixed ValueError literals of pilot-wazuh-delivery (TypedErrorContractTests below).
             ('preview_tools', 'str(exc)'), ('preview_tool', 'str(exc)'), ('preview_argv', 'str(exc)'),
+            # kjelly/pilot#326: names the process whose FD table did not settle. The text is the fixed prefix plus the caller's
+            # integer pid, the process's comm and exe (read from its own /proc entry, each reduced to typed_error's alphabet and
+            # cut), the round count and the changed descriptor NUMBERS (digits), at most 280 characters in all; cmdline, environ,
+            # cwd and FD link targets are never read (FdTableSettlingTests.test_the_refusal_never_carries_what_it_must_not_read).
+            ('ReaderSource.fds', 'self.unsettled(pid, moved)'),
         }, 'a new non-literal Refused message can carry tool output or secrets onto the screen')
 
     def test_every_delivery_value_error_is_a_fixed_literal(self):
@@ -247,6 +252,142 @@ class TypedErrorContractTests(unittest.TestCase):
                 self.assertEqual(pattern.search(encoded).group(0), value['error'])
         with self.assertRaises(AssertionError):
             w.typed_error('anything-else', 'x')
+
+
+class ProcFdTableScanTests(unittest.TestCase):
+    """kjelly/pilot#326: every walk over a process's descriptor directory goes through ReaderSource.fds, where it is bounded, backed
+    off and refused with the process named. A second, unreviewed scan would bring back the immediate retry and the anonymous refusal.
+
+    The guard reads the coordinator's syntax tree for calls that iterate a directory (iterdir, listdir, scandir, glob, rglob, iglob,
+    walk) whose path mentions an ``fd`` or ``fdinfo`` component, directly or through a name assigned from such a path in the same
+    function. It reads text: it cannot see a path built at run time from pieces, or kept on an attribute and iterated by another
+    method; those need review. What it must not flag is not an iteration over the table: os.readlink('/proc/self/fd/N') (the
+    service-data namespace check), iterating /proc or /proc/<pid>/ for process ids, and reading one fdinfo file.
+
+    Honest scope: the structure this guard checks already holds before the change that introduced it; the behavior the change fixes is
+    locked by FdTableSettlingTests and LiveFdTableTests. What this adds is that a NEW scan cannot appear unreviewed.
+    """
+    SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
+    SCAN = 'ReaderSource.fds'
+    ITERATING = {'iterdir', 'listdir', 'scandir', 'glob', 'rglob', 'iglob', 'walk'}
+    COMPONENTS = {'fd', 'fdinfo'}
+    # Reviewed scans outside ReaderSource.fds; each says why it is not the closed-set classification of #326.
+    ALLOWED = {
+        'agent_socket_gate': '#561: looks up which processes own a given socket inode and compares no two listings of a table, so '
+                             'there is no settling to bound. It skips a whole process when one of its descriptors vanishes '
+                             'mid-listing, the same fail-open shape #326 fixed in ReaderSource.fds: a separate defect (a different '
+                             'invariant, the owner of one socket), tracked in #561 and not fixed here',
+    }
+
+    @classmethod
+    def names_fd(cls, node, tainted):
+        for part in ast.walk(node):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str) and cls.COMPONENTS & set(part.value.split('/')):
+                return True
+            if isinstance(part, ast.Name) and part.id in tainted:
+                return True
+        return False
+
+    @classmethod
+    def taint(cls, function, inherited):
+        tainted = set(inherited)
+        for _ in range(4):
+            for node in ast.walk(function):
+                if isinstance(node, ast.Assign) and cls.names_fd(node.value, tainted):
+                    for target in node.targets:
+                        tainted.update(name.id for name in ast.walk(target) if isinstance(name, ast.Name))
+        return tainted
+
+    @classmethod
+    def iterates_fd(cls, call, tainted):
+        func = call.func
+        if isinstance(func, ast.Attribute) and func.attr in cls.ITERATING:
+            # a method on a path (folder.iterdir()) or a module function (os.listdir(x), glob.glob(x))
+            return cls.names_fd(func.value, tainted) or any(cls.names_fd(arg, tainted) for arg in call.args)
+        if isinstance(func, ast.Name) and func.id in cls.ITERATING:
+            return any(cls.names_fd(arg, tainted) for arg in call.args)
+        return False
+
+    @classmethod
+    def scans(cls, source):
+        """[(enclosing function, call text)] of every iteration over a descriptor directory."""
+        found = []
+        def visit(node, scope, tainted):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit(child, scope + '.' + child.name if scope else child.name, cls.taint(child, tainted))
+                elif isinstance(child, ast.ClassDef):
+                    visit(child, scope + '.' + child.name if scope else child.name, tainted)
+                else:
+                    if isinstance(child, ast.Call) and cls.iterates_fd(child, tainted):
+                        found.append((scope, ast.unparse(child)))
+                    visit(child, scope, tainted)
+        visit(ast.parse(source), '', set())
+        return found
+
+    @classmethod
+    def unreviewed(cls, source):
+        return sorted({scope for scope, _ in cls.scans(source) if scope != cls.SCAN and scope not in cls.ALLOWED})
+
+    def test_every_descriptor_directory_scan_is_the_bounded_one_or_reviewed(self):
+        source = self.SOURCE.read_text()
+        scans = self.scans(source)
+        owners = {scope for scope, _ in scans}
+        self.assertIn(self.SCAN, owners, 'the guard must see the classification scan it protects')
+        self.assertEqual(self.unreviewed(source), [],
+                         'a new walk over /proc/<pid>/fd must go through ReaderSource.fds (bounded, backed off, names the '
+                         'process), or be listed in ALLOWED with the reason it is not the same scan')
+        self.assertEqual(sorted(set(self.ALLOWED) - owners), [], 'an ALLOWED entry whose scan is gone must be deleted')
+        for scope, reason in self.ALLOWED.items():
+            self.assertRegex(reason, r'#[0-9]+', scope + ': the reason names the issue that reviewed it')
+
+    def test_a_new_scan_appended_to_the_real_coordinator_is_found(self):
+        source = self.SOURCE.read_text()
+        extra = "\n\ndef extra(pid):\n    return sorted(path.name for path in (Path('/proc') / str(pid) / 'fd').iterdir())\n"
+        self.assertEqual(self.unreviewed(source + extra), ['extra'])
+
+    def test_the_guard_fires_on_what_it_must_catch_and_passes_what_it_must_not(self):
+        fires = {
+            'a path joined with fd': ("def a(pid):\n    return list((Path('/proc') / str(pid) / 'fd').iterdir())\n", 'a'),
+            'a name assigned from such a path': (
+                "def a(pid):\n    folder = Path('/proc') / str(pid) / 'fd'\n    return sorted(p.name for p in folder.iterdir())\n", 'a'),
+            'a name assigned from a name assigned from one': (
+                "def a(pid):\n    base = Path('/proc') / str(pid)\n    folder = base / 'fd'\n    same = folder\n"
+                "    return list(same.iterdir())\n", 'a'),
+            'os.listdir of a formatted path': ("def a(pid):\n    return os.listdir('/proc/%d/fd' % pid)\n", 'a'),
+            'os.scandir of an f-string': ("def a(pid):\n    return os.scandir(f'/proc/{pid}/fd')\n", 'a'),
+            'a glob across every process': ("def a():\n    return glob.glob('/proc/*/fd/*')\n", 'a'),
+            'fdinfo': ("def a(pid):\n    return list(Path('/proc/' + str(pid) + '/fdinfo').iterdir())\n", 'a'),
+            'Path.glob on a name': ("def a(folder):\n    fd = folder / 'fd'\n    return list(fd.glob('*'))\n", 'a'),
+            'os.walk of os.path.join': ("def a(pid):\n    return os.walk(os.path.join('/proc', str(pid), 'fd'))\n", 'a'),
+            'a method of a class': (
+                "class K:\n    def a(self, pid):\n        return os.listdir(os.path.join('/proc', str(pid), 'fd'))\n", 'K.a'),
+            'a nested function that reads its outer name': (
+                "def a(pid):\n    folder = Path('/proc') / str(pid) / 'fd'\n    def inner():\n        return list(folder.iterdir())\n"
+                "    return inner()\n", 'a.inner'),
+        }
+        for name, (source, scope) in fires.items():
+            with self.subTest(fires=name):
+                self.assertEqual([found for found, _ in self.scans(source)], [scope])
+        passes = {
+            'readlink of one descriptor (the namespace check)': "def a(n):\n    return os.readlink('/proc/self/fd/' + str(n))\n",
+            'iterating /proc for process ids': "def a():\n    return [p for p in Path('/proc').iterdir() if p.name.isdecimal()]\n",
+            'iterating an unrelated directory': "def a(database):\n    return list(database.iterdir())\n",
+            'a variable that is merely called fd': "def a(fd):\n    return os.listdir(fd)\n",
+            'reading one fdinfo file': "def a(pid, n):\n    return (Path('/proc') / str(pid) / 'fdinfo' / n).read_text()\n",
+            'a name assigned in another function': (
+                "def a(pid):\n    folder = Path('/proc') / str(pid) / 'fd'\n    return folder\n\n"
+                "def b(folder):\n    return list(folder.iterdir())\n"),
+            'a path that only contains the letters fd': "def a(pid):\n    return os.listdir('/proc/%d/cgroup-fdisk' % pid)\n",
+            'a string method that takes fd': "def a(text):\n    return text.split('fd')\n",
+        }
+        for name, source in passes.items():
+            with self.subTest(passes=name):
+                self.assertEqual(self.scans(source), [])
+        # The reviewed exception is exactly the function it names, and the bounded scan is the one allowed owner.
+        self.assertEqual(self.unreviewed("def agent_socket_gate(p):\n    return list((p / 'fd').iterdir())\n"), [])
+        self.assertEqual(self.unreviewed("class ReaderSource:\n    def fds(self, p):\n        return list((p / 'fd').iterdir())\n"), [])
+        self.assertEqual(self.unreviewed("def elsewhere(p):\n    return list((p / 'fd').iterdir())\n"), ['elsewhere'])
 
 
 class PolicyTests(unittest.TestCase):

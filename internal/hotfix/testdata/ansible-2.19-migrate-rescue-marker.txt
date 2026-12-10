@@ -1,0 +1,9 @@
+TASK [Rescue: report what was done, for external tooling (one line)] ***********
+ok: [src-a] => {
+    "msg": "PILOT_MIGRATE_RESCUE cutover=no target_stopped=no source_resumed=no target_cleaned=no claims_kept=yes"
+}
+
+TASK [Rescue: say exactly which state the hosts were left in] ******************
+ok: [src-a] => {
+    "msg": "The migration stopped on src-a.  The cutover did not happen. Target containers removed and proven gone: no; source restarted and proven running and answering: no; target cleaned: no (yes, no, or na when it did not apply).  A step is not proven, so nothing further was done and the writer claims and journals stay. Check both hosts with docs/runbooks/hotfix-wazuh-manager-migrate.md before anything else."
+}
