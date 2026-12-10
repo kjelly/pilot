@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -157,6 +158,11 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             elif argv[1]=='ps':
                 selected=set(self.present)
                 if 'label=com.docker.compose.service=wazuh.manager' in argv:selected &= {'wazuh.manager'}
+                # kjelly/pilot#559: docker applies `--filter name=<regex>` and `--filter id=<prefix>` to the container itself; the modeled
+                # stack has no known source observer, so those lookups select nothing (they must not return every container).
+                for value in argv:
+                    if value.startswith('name='):selected={service for service in selected if re.search(value[5:],'/container-'+service)}
+                    if value.startswith('id='):selected={service for service in selected if ('container-'+service).startswith(value[3:])}
                 text='\n'.join('container-'+service for service in sorted(selected))
                 if self.foreign_consumer and any(value.startswith('volume=') for value in argv):
                     text+='\nforeign-container'

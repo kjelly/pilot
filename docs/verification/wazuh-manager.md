@@ -411,6 +411,36 @@ container 才能放掉 FD。這只忽略該 FD，不授權它：非 orphan 的 c
 group／mount／flags 檢查，其餘路徑（含 reader 自己的 FD）不變。不能用去掉 suffix、特定 FD
 編號或 512 offset 豁免。watch 證明不是 drain 證明。
 
+上述「主機 process」規則只有一個例外：coordinator 內建常數 `KNOWN_OBSERVERS` 登記的「已知唯讀觀察者」（不是 inventory 輸入，
+也不能由旗標、vars 檔或答案改變；目前只有 log-shipping 的 `pilot-promtail`，kjelly/pilot#559）。同機的 log-shipping 以唯讀
+bind mount 把 Wazuh logs volume 的 `_data` 掛進 `pilot-promtail` 並 tail `alerts/alerts.json`，不經這個例外時 admission
+與 preview 都因 `unowned process retains a Wazuh producer source FD` 被拒絕，`pilot hotfix wazuh-manager-upgrade`
+無法進行。例外只在每一項都成立時成立，每次都重新驗證，任何疑慮都在第一個變更之前拒絕：
+
+- 容器身分：以固定名稱（錨定的 `^/?pilot-promtail$`，不是子字串，`pilot-promtail2` 之類的同名前綴不算）找到恰好一個容器；`Name`
+  是 `/pilot-promtail`、`Id` 是 64 位十六進位、`Config.Image` 去掉 tag 與 digest 後是 `grafana/promtail`（並記錄 image id）、
+  不是 privileged；與所選 stack 的任何路徑重疊的 mount 恰好一個，而且必須是 bind、`Source` 與 `Destination` 都等於這次
+  Docker 解析出的 owned logs `_data`、`RW` 為 false 且 `Mode` 為 `ro`；沒有其他 mount 與 stack 路徑或 Docker volumes
+  根目錄重疊。同名但沒有重疊 mount 的容器被忽略（它若仍持有 source FD，原本的拒絕照舊成立）。
+- process 身分：只接受該容器的 init process（`State.Pid`），其 cgroup 含 `docker-<Id>.scope`、`/proc/<pid>/exe` 等於登記的
+  `/usr/bin/promtail`；同一個 cgroup 的其他 process（例如 `docker exec` 起的 `tail`）不被接受，仍以原本的訊息拒絕。它持有的
+  每一個 source FD 都必須是 `O_RDONLY`、不是 `O_PATH`，且所在 mount 在該 process 的 mountinfo 是 per-mount `ro`；
+  orphan（nlink=0）與未知 inode 的規則不放寬。FD 掃描前後各重新 inspect 一次（Id、image、`State.Pid`、`StartedAt`、
+  `Running`、mounts、`Privileged`），任何一項改變就拒絕。
+- 只有 admission 與 preview 接納它，preview 不停止、不啟動、不改動任何東西；pause、cold_ready、resume 與其他所有檢查維持嚴格：
+  觀察者在那些時點仍在執行，仍是 `unowned`，不放寬。
+- 套用時：journal 在 `stopping` 的同一次寫入記下「停止意圖」（先於任何停止），producer 停止意圖之後、compose stop 之前
+  以 `docker stop` 停止同一個 Id 並確認已停止；admission 時就沒有在執行的觀察者只記錄、永不啟動。
+- 每一個終態都重新啟動「這次交易停止的同一個容器」，而且只有一個共用步驟：commit、rollback、兩個 `--recover` 入口都在寫入
+  終態 phase 之後、移除 journal 之前執行它。已在執行就不再呼叫 `docker start`；啟動後要有界等待 `Running` 與 pid，且
+  `/proc/<pid>/root/<Destination>` 的 `(st_dev, st_ino)` 必須等於主機上目前 `_data` 的（還原會換掉目錄，仍指向舊 inode 的
+  觀察者讀的是過期的資料）。Id 已不存在時，只有「同名容器恰好一個、通過同樣的身分檢查、正在執行、並已接到目前的
+  `_data`」才算履行；其餘一律拒絕。
+- 重啟失敗時 journal 與 host writer 保留，結果不得是成功：commit 之後的失敗回報 `central upgrade committed but a known source
+  observer it stopped did not restart; journal retained`，recovery 之後的失敗回報 `central upgrade failed and was recovered, but a
+  known source observer it stopped did not restart; journal retained`；`pilot hotfix` 以非 0 結束、不印 upgraded，之後以
+  `wazuh_recover=true` 重跑 recovery 會補完（runbook 的 break-glass）。已 commit 的升級不會因此被回復。
+
 資格化 native build（系列、套件完整性與行為 probe，不是精確 build hash）與完整 canonical single-line input/module attrs；額外 multiline、
 regex、trim、rate、delay 等 record-processing 選項不得繼承此證明。先停止三個 producer
 並排除外部存取，凍結 current 與所有相關 retained inode groups 的 identity、封閉 aliases、
@@ -693,3 +723,4 @@ Issue #505（`wazuh_indexer_heap_mb`）新增 C13；驗收一樣看外部行為�
 | 2026-12-06 | Issue #505 | rescue 範圍修正（自動審查 P2）：rescue 原本在 Step 9 讀過 live 設定後的任何失敗都重建 manager 並等 1514（Step 9 只讀、`changed_when: false`，register 一跑過就不是 skipped），Indexer heap 新增的 Step 11b–11d 失敗點讓「只改 heap」的 run 在失敗時中斷 manager 的收件與分析；indexer 的重建只看改寫（檔案）而不看 Step 8（process），改寫之後、Step 8 之前失敗也會重啟沒被動過的 indexer；Step 11b 在每次管理 heap 的 run 都等 yellow，沒重建 indexer 的 run 在 cluster 因無關原因變紅時也會失敗並進 rescue。現在：manager 只在原條件成立且這次 run 動過 Manager 設定（Step 7／7a changed，或 Step 9a changed／failed）時重建並等 1514；indexer 只在這次 run 改寫了 heap（changed）且 Step 8 changed 或 failed 時重建並等 401；Step 11b 只在 Step 8 changed 時等 yellow。這些結果在 `always` 的重設任務歸為 skipped，Step 7 的 register 改名避免與 audit-log-forwarding 的同名結果混用。C13 的 Command 與 Expected、Step 11c／11d 的斷言、所有 row 的 Expected 都不變，未放寬任何 Expected。 |
 | 2026-12-07 | Issue #503 | 交易尚未對 reader 做任何事（reader phase 為 `admitted`／`producer-stop-intent`／`producers-stopped` 且沒有任何 effect 記錄）時，reader 在 admission 與第一個 boundary 之間被交易之外重啟，前進的 pause 照舊拒絕，但 recovery 原本沒有「交易從未動過 reader」的路徑，落到需要 handoff／frozen source 證明的冷回復，那些證明在此時不可能存在，結果是 journal 與 host writer 永久卡住。現在取消這個狀態時：等 unit 穩定（最多 30 秒），兩個 unit 都 active 就以同一個 static policy 重新 admission、要求 executable／argv／hash／uid／gid／MAC／boot 與記錄相同並先持久記錄新 invocation 才驗 boundary，不停止也不啟動 reader；reader 不在運作則不採用、不啟動，還原舊 stack 與 producer 後以 typed 拒絕保留 journal，操作者啟動 reader 後重跑 recovery。前進的 pause、boundary 拒絕、reader effect 之後的 phase 與 disabled／never 不變，未放寬任何 Expected，C1–C13 的 Command 與 Expected 都不變。 |
 | 2026-12-08 | Issue #534 | C11 的指令改成以 `TZ=UTC` 開頭執行 `sh -c` 內的 helper（只改指令，Expected、row 數與其他 row 都不變，沒有放寬或收緊任何檢查）：被固定位元組（SHA-256 寫進 Wazuh 交易 journal，#502）的 delivery 與 heartbeat 兩個 helper（delivery 的 local 模式還會再執行 relp-check 的 wazuh-sender 檢查）用 systemd 回報的 ActiveEnterTimestamp 文字加 `date -d` 讀 rsyslog 的啟動時間；沒有 `TZ=UTC` 時那段文字以當地時區縮寫結尾，uutils `date`（Ubuntu 25.10 以後的預設）從自己的美國時區表讀它（`CST` 讀成 US Central，在 Asia/Taipei 差 14 小時），比 rsyslog 晚的設定被判成已載入。helper 的位元組不能改，所以由呼叫端以 `TZ=UTC` 執行：這一列，以及 coordinator（`wazuh-transaction.py`）啟動這兩個 helper 的三個地方，只對那一次呼叫加上 `TZ=UTC`（其他指令維持原本的時區）。helper 自己讀到空的啟動時間時會把它讀成今天午夜（`date -d ""`），這在固定的位元組裡無法修正，只由呼叫端把關；根本修正在 #502 |
+| 2026-12-10 | Issue #559 | `pilot hotfix wazuh-manager-upgrade`（coordinator 的 source admission 與 preview）在 log-shipping 與 Wazuh 同機時被拒絕：`pilot-promtail` 以唯讀 bind mount 持有 Wazuh logs volume 的 `alerts/alerts.json` FD，被當成 `unowned process retains a Wazuh producer source FD`，連 preview 都過不了（kjelly/pilot#559）。新增唯一例外：內建常數 `KNOWN_OBSERVERS`（不是 inventory 輸入）登記的已知唯讀觀察者，每次嚴格驗證容器與 process 身分（固定名稱、Id、image 倉庫、非 privileged、唯一重疊 mount 是 owned `_data` 的唯讀 bind、只認 init pid 與 exe、FD 為 `O_RDONLY` 且在 per-mount `ro` 上），preview 只接納不改動，套用時 journal 先記停止意圖再 `docker stop`，commit、rollback 與兩個 recovery 入口都經同一個步驟重啟同一個容器並驗證它接到目前的 `_data`，重啟失敗保留 journal 與 writer 並誠實回報。pause、cold_ready、resume 的嚴格檢查不放寬；C1–C13 的 Command 與 Expected 都不變，未放寬任何 Expected。 |

@@ -73,6 +73,15 @@ AGENT_RECOVERY = {
 # in Central.execute and the spec/runbook/example tables are kept equal to it by tests (Issue #488). Agents
 # are a separate rule (agent_plan) and are not listed here.
 CENTRAL_TRANSITIONS = (('4.14.1', '4.14.9'), ('4.14.1', '4.14.11'))
+# The one exception to "a host process that holds a Wazuh producer source FD is refused" (kjelly/pilot#559): read-only readers of the
+# Wazuh logs volume that another pilot role runs next to the stack (log-shipping's pilot-promtail tails alerts/alerts.json). A
+# container is admitted only while KnownObservers.verify holds for every field below and the process is its init process; a central
+# transaction stops it before the stack and restarts the SAME container in every terminal path (Central.finish). This is a constant,
+# not an inventory input: an operator cannot widen who may hold the source. internal/spec/wazuh_known_observers_regression_test.go
+# keeps it equal to log-shipping-apply.yml, and fails when another container mounts the Wazuh logs without being listed here.
+KNOWN_OBSERVERS = (
+    {'name': 'pilot-promtail', 'repository': 'grafana/promtail', 'exe': '/usr/bin/promtail'},
+)
 
 # The one start budget of wazuh-agent.service, in seconds (Issue #475). Upstream ships the unit Type=forking with
 # `TimeoutSec=45` for start and stop, and `wazuh-control start` of a host with a huge process table or a saturated CPU
@@ -96,6 +105,14 @@ AGENT_RESTART_WAIT = AGENT_STOP_TIMEOUT + AGENT_START_BUDGET + AGENT_WAIT_MARGIN
 
 class Refused(RuntimeError):
     pass
+
+
+class ObserverRestartFailed(Refused):
+    """The transaction reached its terminal phase but a known source observer it stopped did not restart.
+
+    The journal and the host writer are retained (a rerun with wazuh_recover=true retries only the restart), and the
+    failure handler of Central.execute must not run another recovery over an already finished transaction.
+    """
 
 
 def typed_error(kind, text):
@@ -4184,6 +4201,31 @@ def preview_argv(capability,name,required,*arguments):
     try:return capability.argv(name,required,*arguments)
     except ValueError as exc:raise Refused(str(exc)) from exc
 
+def container_scope(cgroups, identity):
+    """Does this /proc/<pid>/cgroup text place the process in the Docker container whose full id is identity?"""
+    return bool(re.search(r'(?:/docker/' + re.escape(identity) + r'(?:/|$)|/docker-' + re.escape(identity) + r'\.scope(?:/|$))', cgroups))
+
+
+def observer_reads(proc, pid, observers, executable, cgroups, records):
+    """May this process hold the source FDs `records` because it is a verified known observer? (kjelly/pilot#559)
+
+    Only the container's init process counts (State.Pid at admission, in the container's cgroup, running the registered
+    executable): another process in the same cgroup, such as a `docker exec` shell, is a different pid and stays unowned.
+    Every FD it holds must be read-only (not O_PATH either) and on a mount that is read-only in its own mount namespace.
+    """
+    entry = next((value for value in observers if value['state'] == 'admitted' and value['pid'] == pid), None)
+    spec = next((value for value in KNOWN_OBSERVERS if entry and value['name'] == entry['name']), None)
+    if not spec or executable != spec['exe'] or not container_scope(cgroups, entry['id']):
+        return False
+    table = MountTable((Path(proc) / str(pid) / 'mountinfo').read_text())
+    for record in records:
+        rows = [row for row in table.rows if row['id'] == str(record['mount'])]
+        if ((record['flags'] & os.O_ACCMODE) != os.O_RDONLY or record['flags'] & getattr(os, 'O_PATH', 0)
+                or len(rows) != 1 or rows[0]['writable']):
+            raise Refused('known source observer holds a writable or opaque source FD or one on a writable mount')
+    return True
+
+
 class Reader:
     """Current queue custody. Cursor archives/evidence are never restore input."""
     PROC = Path('/proc')
@@ -4333,7 +4375,7 @@ class Reader:
             missing = (str(source),)
         return ReaderSource(source, self.t.root, self.PROC, missing)
 
-    def source_users(self, state, source, reader_pid=None, producers=True, reader_fds=True):
+    def source_users(self, state, source, reader_pid=None, producers=True, reader_fds=True, observers=()):
         capability = self.source_capability(state, source)
         containers = {entry['container'] for entry in state['images'].values()} if producers else set()
         for process in self.PROC.iterdir():
@@ -4343,13 +4385,13 @@ class Reader:
                 if Path(executable.removesuffix(' (deleted)')).name == 'rsyslogd' and pid != reader_pid:
                     raise Refused('unknown additional native reader invocation')
                 cgroups = (process / 'cgroup').read_text()
-                container = any(re.search(r'(?:/docker/' + re.escape(identity) + r'(?:/|$)|/docker-' + re.escape(identity) + r'\.scope(?:/|$))', cgroups)
-                                for identity in containers if re.fullmatch('[a-f0-9]{64}', identity))
+                container = any(container_scope(cgroups, identity) for identity in containers if re.fullmatch('[a-f0-9]{64}', identity))
                 # Classify container ownership BEFORE FD admission: the orphan
                 # gate must know whether this is a selected-stack producer.
                 records = capability.fds(pid, reader=pid == reader_pid,
                                          producer=container and pid != reader_pid)
-                if records and not (reader_fds and pid == reader_pid) and not container:
+                if (records and not (reader_fds and pid == reader_pid) and not container
+                        and not observer_reads(self.PROC, pid, observers, executable, cgroups, records)):
                     raise Refused('unowned process retains a Wazuh producer source FD')
             except (FileNotFoundError, ProcessLookupError):
                 if reader_pid and int(process.name) == reader_pid:
@@ -4490,7 +4532,7 @@ class Reader:
             result['data_epoch'] = result['source_epoch']
         if mode == 'never':
             source = result['source']
-            self.source_users(state, source, observed['pid'] or None, reader_fds=False)
+            self.source_users(state, source, observed['pid'] or None, reader_fds=False, observers=state.get('observers', ()))
             if observed['pid'] and (self.fds(observed['pid'], source)
                     or any(fnmatch.fnmatchcase(str(Path(source) / 'alerts/alerts.json'), entry.get('file', ''))
                            for entry in observed.get('imfile_inputs', []))):
@@ -4499,7 +4541,7 @@ class Reader:
                 raise Refused('retained Wazuh data cannot be classified as never configured')
             return result
         source = result['source']
-        self.source_users(state, source, observed['pid'] or None, reader_fds=mode == 'enabled')
+        self.source_users(state, source, observed['pid'] or None, reader_fds=mode == 'enabled', observers=state.get('observers', ()))
         if observed['profile']['source'] not in (source, ''):
             raise Refused('owned reader profile source differs from the actual volume')
         if self.SPOOL.exists():
@@ -5337,6 +5379,143 @@ class ReplayReceipt:
             atomic_json(self.path, value)
             return {'pending': True, 'operation': operation}
 
+class KnownObservers:
+    """Registered read-only readers of the Wazuh logs volume (KNOWN_OBSERVERS) that a central transaction stops and restarts (kjelly/pilot#559).
+
+    Admission only reads. The journal records an observer's journey in item['observers'] (admitted | not-running -> stop-intent ->
+    stopped -> resumed | replaced): intent is durable before the stop, and a finished transaction removes its journal only after
+    resume() has put the SAME container back. Anything that does not match the registered identity is refused, never trusted.
+    """
+    PENDING = ('stop-intent', 'stopped')
+    START_WAIT = 30
+
+    def __init__(self, runner, proc):
+        self.r, self.proc, self.seen = runner, Path(proc), {}
+
+    @staticmethod
+    def overlaps(left, right):
+        left, right = Path(os.path.realpath(left)), Path(os.path.realpath(right))
+        return left == right or left in right.parents or right in left.parents
+
+    def find(self, name):
+        return self.r.run(['docker', 'ps', '-aq', '--no-trunc', '--filter', 'name=^/?' + name + '$'], timeout=30,
+                          operation='known source observer lookup').stdout.split()
+
+    def exists(self, identity):
+        return identity in self.r.run(['docker', 'ps', '-aq', '--no-trunc', '--filter', 'id=' + identity], timeout=30,
+                                      operation='known source observer lookup').stdout.split()
+
+    def inspect(self, identity):
+        document = self.r.json(['docker', 'inspect', identity], timeout=30, operation='known source observer inspect')[0]
+        try:
+            return {'id': document['Id'], 'name': document['Name'], 'image': document['Image'], 'configured': document['Config']['Image'],
+                    'privileged': document['HostConfig']['Privileged'], 'running': document['State']['Running'],
+                    'pid': document['State']['Pid'], 'started': document['State']['StartedAt'],
+                    'mounts': sorted((m['Type'], m['Source'], m['Destination'], m['RW'], m['Mode']) for m in document['Mounts'])}
+        except (KeyError, TypeError) as exc:
+            raise Refused('known source observer inspect result is not understood') from exc
+
+    def verify(self, spec, view, paths, source):
+        """False: this container does not touch the stack (not an observer, ignored). True: it is the registered read-only observer.
+
+        A same-named container that touches the stack's paths and differs in any way from the registered shape is refused.
+        """
+        touching = [mount for mount in view['mounts'] if any(self.overlaps(mount[1], path) for path in paths)]
+        if not touching:
+            return False
+        image = view['configured'].split('@', 1)[0]
+        head, _, last = image.rpartition('/')
+        repository = (head + '/' if head else '') + last.split(':', 1)[0]
+        logs = str(canonical(source()))
+        if (view['name'] != '/' + spec['name'] or not re.fullmatch('[a-f0-9]{64}', view['id']) or repository != spec['repository']
+                or view['privileged'] is not False or len(touching) != 1 or touching[0][0] != 'bind' or touching[0][3] is not False
+                or 'ro' not in str(touching[0][4]).split(',') or not touching[0][1] == touching[0][2] == logs):
+            raise Refused('known source observer does not match its registered identity')
+        return True
+
+    def admit(self, state, source):
+        entries = []
+        for spec in KNOWN_OBSERVERS:
+            found = self.find(spec['name'])
+            if len(found) > 1:
+                raise Refused('known source observer name is ambiguous')
+            if not found:
+                continue
+            view = self.inspect(found[0])
+            if view['id'] != found[0] or not self.verify(spec, view, state['paths'], source):
+                continue
+            self.seen[spec['name']] = view
+            entries.append({'name': spec['name'], 'id': view['id'], 'image': view['image'], 'started_at': view['started'],
+                            'source': str(canonical(source())), 'pid': view['pid'],
+                            'state': 'admitted' if view['running'] else 'not-running'})
+        return entries
+
+    def recheck(self, entries):
+        for entry in entries:
+            if self.inspect(entry['id']) != self.seen[entry['name']]:
+                raise Refused('known source observer changed during source exclusion')
+
+    def registered(self, entry):
+        return next(spec for spec in KNOWN_OBSERVERS if spec['name'] == entry['name'])
+
+    def stop(self, item):
+        """Stop every observer this transaction owns that is running (idempotent: a rollback or a recovery stops it again)."""
+        for entry in item.get('observers', ()):
+            if entry['state'] not in self.PENDING or not self.exists(entry['id']):
+                continue  # a vanished container holds nothing; finish() decides whether that may be accepted
+            view = self.inspect(entry['id'])
+            if (not self.verify(self.registered(entry), view, item['paths'], lambda: entry['source'])
+                    or view['image'] != entry['image']):
+                raise Refused('known source observer changed since it was admitted')
+            if view['running']:
+                self.r.run(['docker', 'stop', '--time', '30', entry['id']], timeout=90, operation='stop known source observer')
+                if self.inspect(entry['id'])['running']:
+                    raise Refused('known source observer did not stop')
+            entry['state'] = 'stopped'
+
+    def attached(self, pid, destination):
+        """Does the running container see the source directory that exists NOW? (A restore replaces it: a container kept running sees the old one.)"""
+        try:
+            seen, host = os.stat(self.proc / str(pid) / 'root' / destination.lstrip('/')), os.stat(destination)
+        except OSError:
+            return False
+        return (seen.st_dev, seen.st_ino) == (host.st_dev, host.st_ino)
+
+    def resume(self, item, save):
+        """Put every observer this transaction stopped back, once: the same container, started only if it is not running."""
+        for entry in item.get('observers', ()):
+            if entry['state'] not in self.PENDING:
+                continue
+            spec = self.registered(entry)
+            if self.exists(entry['id']):
+                view = self.inspect(entry['id'])
+                if not self.verify(spec, view, item['paths'], lambda: entry['source']) or view['image'] != entry['image']:
+                    raise Refused('known source observer stopped by this transaction is missing or replaced; journal retained')
+            else:
+                # Somebody recreated it (a log-shipping apply): accepted only when it is the one registered container, running and
+                # already attached to the source as it is now, never started or stopped here.
+                found = self.find(spec['name'])
+                view = self.inspect(found[0]) if len(found) == 1 else None
+                if (not view or not self.verify(spec, view, item['paths'], lambda: entry['source']) or not view['running']
+                        or not self.attached(view['pid'], entry['source'])):
+                    raise Refused('known source observer stopped by this transaction is missing or replaced; journal retained')
+                entry.update(state='replaced', replaced=entry['id'], id=view['id'])
+                save()
+                continue
+            if not view['running']:
+                self.r.run(['docker', 'start', entry['id']], timeout=60, operation='start known source observer')
+                deadline = time.monotonic() + self.START_WAIT
+                while not (view['running'] and view['pid'] > 0):
+                    if time.monotonic() >= deadline:
+                        raise Refused('known source observer did not start; journal retained')
+                    time.sleep(0.5)
+                    view = self.inspect(entry['id'])
+            if not self.attached(view['pid'], entry['source']):
+                raise Refused('known source observer is attached to a stale source; journal retained')
+            entry['state'] = 'resumed'
+            save()
+
+
 class Central(Transaction):
     def __init__(self, managed_root=Path('/opt/pilot/wazuh-docker'), **kwargs):
         super().__init__('central', **kwargs)
@@ -5347,6 +5526,22 @@ class Central(Transaction):
 
     def make_reader(self, checker_hash='', request=None, ack=False):
         return Reader(self, checker_hash, request, ack)
+
+    def finish(self, item, phase):
+        """Write the terminal phase, put back every known source observer this transaction stopped, then drop the journal.
+
+        The ONLY place an observer is restarted: commit, rollback and both recovery entries all end here. A restart that fails
+        keeps the journal (and so the host writer) and the transaction is reported as failed even though its stack outcome stands.
+        """
+        self.write(item, phase)
+        if item.get('observers'):
+            try:
+                KnownObservers(self.r, self.reader.PROC).resume(item, lambda: self.write(item, phase))
+            except Exception as failure:
+                if phase == 'committed':
+                    raise ObserverRestartFailed('central upgrade committed but a known source observer it stopped did not restart; journal retained') from failure
+                raise ObserverRestartFailed('central upgrade failed and was recovered, but a known source observer it stopped did not restart; journal retained') from failure
+        durable_unlink(self.path)
 
     def project_directory(self, directory):
         directory = canonical(directory)
@@ -5884,6 +6079,10 @@ class Central(Transaction):
         self.write(active, 'recovering')
         item.clear()
         item.update(active)
+        if item.get('observers'):
+            # A retried restore stops an observer somebody started meanwhile; the restart is finish(), after the stack is back.
+            KnownObservers(self.r, self.reader.PROC).stop(item)
+            self.write(item, 'recovering')
         if 'reader' in item:
             self.reader.boundary(item)
         self.r.run(['docker', 'image', 'load', '--input', item['image_archive']['path']], timeout=1800,
@@ -6034,7 +6233,12 @@ class Central(Transaction):
                         'directory': state['directory']}
             if not upgrade or (state['version'], target) not in CENTRAL_TRANSITIONS:
                 raise Refused('only explicit central 4.14.1 -> 4.14.9 and 4.14.1 -> 4.14.11 upgrades are supported')
+            observers = KnownObservers(self.r, self.reader.PROC)
+            known = observers.admit(state, lambda: self.reader.source(state))
+            if known:
+                state['observers'] = known
             state['reader'] = self.reader.admit(state, preview)
+            observers.recheck(known)
             state['previous_reader_receipt'] = ReplayReceipt(self).inspect()
             state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root)
             image_bytes = sum(image['size'] for image in state['images'].values())
@@ -6077,8 +6281,12 @@ class Central(Transaction):
             try:
                 self.retain_images(item)
                 ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+                for entry in item.get('observers', ()):
+                    if entry['state'] == 'admitted':
+                        entry['state'] = 'stop-intent'  # durable in the same write as `stopping`, before any stop
                 self.write(item, 'stopping')
                 self.reader.write(item, 'producer-stop-intent')
+                observers.stop(item)
                 self.compose_run(item, 'stop', '--timeout', '60')
                 for image in item['images'].values():
                     stopped = self.r.json(['docker', 'inspect', image['container']], timeout=30)[0]
@@ -6121,6 +6329,8 @@ class Central(Transaction):
                 if upgrade_only_from:
                     result.update(version_only=True, outcome='upgraded', source=state['version'])
                 return result
+            except ObserverRestartFailed:
+                raise  # finish() already wrote the terminal phase; only the observer is outstanding, a recovery rerun retries it
             except Exception as failure:
                 try:
                     if item['phase'] in ('backed-up', 'switching', 'validating', 'recovering'):
@@ -6129,6 +6339,8 @@ class Central(Transaction):
                         # Backup failure changed no package/data. Restart old
                         # stack without restoring an incomplete archive.
                         self.recover_pre_switch(item)
+                except ObserverRestartFailed:
+                    raise
                 except Exception as recovery:
                     raise Refused('central upgrade failed AND recovery failed; persistent journal retained') from recovery
                 raise Refused('central upgrade failed; previous images, data and availability recovered') from failure

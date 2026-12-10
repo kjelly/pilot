@@ -1,6 +1,6 @@
 # Verification Spec — log-shipping (Promtail：log-server → dashboard Loki)
 
-> 版本：v1.8（2026-12-04：Loki 別名也寫進 `pilot-promtail` 容器的 `/etc/hosts`，見 §1.5、§6）
+> 版本：v1.9（2026-12-10：同機 Wazuh 中央交易會短暫停止並重啟 `pilot-promtail`，見 §1.5、§6；v1.8：Loki 別名也寫進 `pilot-promtail` 容器的 `/etc/hosts`）
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `audit-log-forwarding.md`
 > 的「client 端疊一個轉送 agent、central 端固定變數」模式）
 > 維護者：sre
@@ -109,6 +109,21 @@
 > 一律同時寫、不受 `<logall>`/`<logall_json>` 影響（那兩個設定管的是
 > archives 而非 alerts），所以這個修法不需要額外開啟任何 Wazuh manager
 > 設定。
+>
+> **同機 Wazuh 中央交易與 `pilot-promtail`（kjelly/pilot#559）**：`pilot-promtail` 以唯讀 bind mount
+> （`Source` 與 `Destination` 相同、`:ro`）持有同機 Wazuh logs volume 的 `_data`，並 tail
+> `alerts/alerts.json`；`pilot hotfix wazuh-manager-upgrade`（coordinator `wazuh-transaction.py`）的
+> source admission 因此把它當成「未授權的 source FD 持有者」。coordinator 內建常數 `KNOWN_OBSERVERS`
+> （不是 inventory 輸入）登記了這個容器的身分（名稱 `pilot-promtail`、image 倉庫 `grafana/promtail`、
+> 非 privileged、唯一與 Wazuh stack 重疊的 mount 是上述唯讀 bind、process 是 `/usr/bin/promtail`），
+> 每次嚴格驗證後才接納；套用時交易會先 `docker stop` 這個容器、在 commit、rollback 或 recovery 之後
+> 重啟同一個容器並確認它接到目前的 `_data`。**這段期間 Promtail 不讀取也不轉送 Wazuh alerts**
+> （重啟後從 positions 檔記錄的位置續讀，Loki 端只是延遲，不是遺失）；重啟失敗時交易保留 journal
+> 與 writer 並回報失敗，操作者以 `wazuh_recover=true` 補完。因此：本角色的 container 名稱、image 倉庫、
+> Wazuh logs mount 的形狀（唯讀、同路徑 bind）與「不使用 privileged」是 coordinator 常數的一部分，
+> 改動其中任何一項必須同步 `playbooks/apply/files/wazuh-transaction.py` 的 `KNOWN_OBSERVERS`
+> （`internal/spec/wazuh_known_observers_regression_test.go` 鎖住）；任何其他掛載 Wazuh logs 的容器
+> 不在登記表內，仍會讓中央交易拒絕。本 spec 的 C1–C9 不變。
 
 ## 2. Checklist
 
@@ -191,3 +206,4 @@
 | 2026-11-13 | v1.6 | minimal-PoC 五節點實跑發現（F4）：C9 用 `$(hostname)`（加入 FreeIPA 後是 FQDN）查 `host` label，但 `pilot-siem` job 的 label 是 rsyslog `%HOSTNAME%`（預設去掉網域的短名稱），已 enroll 的主機永遠查不到自己。改用 `$(hostname -s)`。Expected 不變（仍要求用本機自己的名字篩出自己剛注入的訊息）；regression test 同步 | sre |
 | 2026-11-20 | v1.7 | C3 讀 log-server 接收設定根目錄的 sed 改成同時接受 `%HOSTNAME%` 與 `%HOSTNAME:::secpath-replace%`；`log-server.md` v2.2 把 `SiemAuditPath` template 改成後者（來源 hostname 轉成落地根目錄底下的單一層目錄名，kjelly/pilot#363），舊 sed 讀不出根目錄，C3 會 FAIL。Expected 不變，其餘 row 不變。附帶：`log-server.md` C13 每次驗證會在 `<根目錄>/_./audit.log` 留一行 selftest，Promtail 會把它以 `host=_.` 送進 Loki | pilot |
 | 2026-12-04 | v1.8 | kjelly/pilot#506：`loki_alias` 只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 `pilot-promtail` 用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理）Promtail 解析不到 Loki，push 全部失敗，容器仍 running、`/ready` 仍 200，C1/C2/C4/C5 都抓不到，C6/C9 在 systemd-resolved stub 的主機（stock Ubuntu）則因 resolved 替容器回答主機 `/etc/hosts` 而通過。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進 `pilot-promtail`（外部 endpoint 不變）；row 沒有變動，C5 的說明改成只涵蓋主機，並寫明 C6/C9 在哪種環境有鑑別力 | pilot |
+| 2026-12-10 | v1.9 | kjelly/pilot#559：說明同機 Wazuh 中央交易（`pilot hotfix wazuh-manager-upgrade`）會以 coordinator 內建的 `KNOWN_OBSERVERS` 接納 `pilot-promtail`、交易期間短暫停止並在每個終態重啟它（期間不讀取 Wazuh alerts，重啟後續讀），以及本角色的容器名稱、image 倉庫、Wazuh logs mount 形狀與非 privileged 是該常數的一部分、由一致性測試鎖住。只加說明，C1–C9 的 Command 與 Expected 都不變，未放寬任何 Expected。 | pilot |
