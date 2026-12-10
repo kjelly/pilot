@@ -48,6 +48,9 @@ type rescueScenario struct {
 	// CoordinatorRC makes the fake coordinator fail an action other than a release with that return code (for
 	// example the agent's writer-claim or agent-start-budget-ensure).
 	CoordinatorRC map[string]int `json:"coordinator_rc"`
+	// ClaimRefused makes the fake coordinator refuse the writer-claim on a host with that typed answer (the helper's
+	// own shape: rc 1 and {"error": ..., "error_kind": "refused"}); the other hosts keep a real claim file.
+	ClaimRefused map[string]string `json:"claim_refused"`
 	// Marker: "exists", "absent" or "unreadable" (the marker's parent is a regular file: stat fails with ENOTDIR).
 	Marker string `json:"-"`
 	// Claimed says per host whether it holds the writer claim this run took (default true).
@@ -57,6 +60,10 @@ type rescueScenario struct {
 	// Tasks are production tasks put at the start of the block (before the injected failure, or before the success
 	// record), so a scenario can run the real task and let the fake helper answer it.
 	Tasks []any `json:"-"`
+	// RealClaims runs the claim through the production claim, record and fail tasks (put into Tasks by the scenario)
+	// instead of seeding migrate_writer_claimed, and gives every host its own claim file: the fake coordinator creates
+	// it on a writer-claim and removes it on a writer-release, so what a host still holds at the end is visible.
+	RealClaims bool `json:"-"`
 	// Confirmed is passed as -e pilot_migrate_confirmed_version (empty: not passed, as a run that does not come through
 	// pilot hotfix); ObservedVersion and Images are the source's migrate_version and migrate_info.images that Play A would
 	// have recorded.
@@ -72,6 +79,10 @@ type rescueRun struct {
 	// Argv is the arguments (after the script name) of every call of the fake helper, in order.
 	Argv   [][]string
 	Marker map[string]string
+	// HostEvents is "<host> <action>" for every coordinator call, and Claims the hosts whose claim file is still
+	// there at the end (both only in a RealClaims scenario).
+	HostEvents []string
+	Claims     []string
 }
 
 const rescueHelperSource = `import json, sys
@@ -94,6 +105,21 @@ with open(%s, 'a') as log:
 counter = %s
 n = int(open(counter).read()) if os.path.exists(counter) else 0
 open(counter, 'w').write(str(n + 1))
+host, claims = os.environ.get('PILOT_FAKE_HOST'), os.environ.get('PILOT_FAKE_CLAIMS')
+if host and claims:
+    with open(log.name + '.hosts', 'a') as hosts_log:
+        hosts_log.write(host + ' ' + action + '\n')
+    claim_file = os.path.join(claims, host)
+    if action == 'writer-claim':
+        refused = (scn.get('claim_refused') or {}).get(host)
+        if refused:
+            print(json.dumps({'error': refused, 'error_kind': 'refused'}))
+            sys.exit(1)
+        open(claim_file, 'w').write(sys.argv[sys.argv.index('--owner') + 1])
+        print(json.dumps({'owner': 'x', 'component': 'central', 'mode': 'apply'}))
+        sys.exit(0)
+    if action == 'writer-release' and os.path.exists(claim_file):
+        os.remove(claim_file)
 failing = (scn.get('coordinator_rc') or {}).get(action)
 if failing:
     print('{}')
@@ -181,6 +207,10 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 		}
 		return true
 	}
+	claimsDir := filepath.Join(dir, "claims")
+	if err := os.MkdirAll(claimsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	block := append([]any{}, sc.Tasks...)
 	if sc.BlockFails {
 		block = append(block, map[string]any{"name": "the injected failure", "ansible.builtin.fail": map[string]any{"msg": "injected"}, "tags": []string{"always"}})
@@ -193,18 +223,26 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 	moveTasks := []any{
 		map[string]any{"name": "the owner", "ansible.builtin.set_fact": map[string]any{"migrate_owner_uuid": map[string]any{"stdout": "0123456789abcdef0123456789abcdef"}}},
 		reset,
-		map[string]any{"name": "the scenario's claims", "ansible.builtin.set_fact": map[string]any{"migrate_writer_claimed": "{{ scenario_claimed | bool }}"}},
-		map[string]any{
-			"name":   "the move block",
-			"block":  block,
-			"rescue": rescueSection(t, "rescue", markerPath),
-			"always": rescueSection(t, "always", markerPath),
-		},
 	}
+	if !sc.RealClaims {
+		moveTasks = append(moveTasks, map[string]any{"name": "the scenario's claims", "ansible.builtin.set_fact": map[string]any{"migrate_writer_claimed": "{{ scenario_claimed | bool }}"}})
+	}
+	moveTasks = append(moveTasks, map[string]any{
+		"name":   "the move block",
+		"block":  block,
+		"rescue": rescueSection(t, "rescue", markerPath),
+		"always": rescueSection(t, "always", markerPath),
+	})
 	agentTail := []any{rescuePlayTask(t, plays[2], "Fail the run when an agent could not be moved", false)}
+	move := map[string]any{"name": "move", "hosts": rescueSource + "," + rescueTarget, "gather_facts": false, "become": false, "any_errors_fatal": true,
+		"vars": map[string]any{"pilot_migrate_source": rescueSource, "pilot_migrate_target": rescueTarget}, "tasks": moveTasks}
+	if sc.RealClaims {
+		// The two hosts are the same machine here; the fake coordinator tells them apart by this environment. A release is
+		// run once and delegated to each host in turn: the host it acts on is the loop item, not the host it runs for.
+		move["environment"] = map[string]any{"PILOT_FAKE_HOST": "{{ item if item is defined else inventory_hostname }}", "PILOT_FAKE_CLAIMS": claimsDir}
+	}
 	playbook, err := yaml.Marshal([]map[string]any{
-		{"name": "move", "hosts": rescueSource + "," + rescueTarget, "gather_facts": false, "become": false, "any_errors_fatal": true,
-			"vars": map[string]any{"pilot_migrate_source": rescueSource, "pilot_migrate_target": rescueTarget}, "tasks": moveTasks},
+		move,
 		{"name": "agents", "hosts": rescueSource + "," + rescueTarget, "gather_facts": false, "become": false, "any_errors_fatal": false,
 			"vars": map[string]any{"pilot_migrate_source": rescueSource, "pilot_migrate_target": rescueTarget}, "tasks": agentTail},
 	})
@@ -250,6 +288,14 @@ func runRescueScenario(t *testing.T, sc rescueScenario) rescueRun {
 				t.Fatalf("the fake helper wrote an argv line that is not JSON: %q", line)
 			}
 			run.Argv = append(run.Argv, one)
+		}
+	}
+	if raw, err := os.ReadFile(log + ".hosts"); err == nil {
+		run.HostEvents = strings.Split(strings.TrimSpace(string(raw)), "\n")
+	}
+	if left, err := os.ReadDir(claimsDir); err == nil {
+		for _, e := range left {
+			run.Claims = append(run.Claims, e.Name())
 		}
 	}
 	if m := regexp.MustCompile(`PILOT_MIGRATE_RESCUE ([^"\\]*)`).FindStringSubmatch(run.Out); m != nil {

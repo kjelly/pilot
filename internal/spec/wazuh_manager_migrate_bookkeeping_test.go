@@ -52,6 +52,9 @@ type bkScenario struct {
 	FinishOnSource bool
 	Agents         []bkAgent
 	Claimed        map[string]bool
+	// RealClaims runs the production claim, record and fail tasks first (see rescueScenario.RealClaims) instead of seeding
+	// migrate_writer_claimed from Claimed.
+	RealClaims bool
 }
 
 type bkRun struct {
@@ -215,6 +218,13 @@ func runBookkeeping(t *testing.T, sc bkScenario) bkRun {
 		gone[h] = true
 	}
 	block := []any{}
+	claimsDir := filepath.Join(dir, "claims")
+	if err := os.MkdirAll(claimsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if sc.RealClaims {
+		block = append(block, claimTasks(t)...)
+	}
 	if sc.Probe {
 		block = append(block, map[string]any{"name": "probe every host", "ansible.builtin.command": "/bin/true", "changed_when": false})
 	}
@@ -233,14 +243,16 @@ func runBookkeeping(t *testing.T, sc bkScenario) bkRun {
 	moveTasks := []any{
 		map[string]any{"name": "the owner", "ansible.builtin.set_fact": map[string]any{"migrate_owner_uuid": map[string]any{"stdout": "0123456789abcdef0123456789abcdef"}}},
 		reset,
-		map[string]any{"name": "the scenario's claims", "ansible.builtin.set_fact": map[string]any{"migrate_writer_claimed": "{{ scenario_claimed | bool }}"}},
-		map[string]any{
-			"name":   "the move block",
-			"block":  block,
-			"rescue": rescueSection(t, "rescue", markerPath),
-			"always": rescueSection(t, "always", markerPath),
-		},
 	}
+	if !sc.RealClaims {
+		moveTasks = append(moveTasks, map[string]any{"name": "the scenario's claims", "ansible.builtin.set_fact": map[string]any{"migrate_writer_claimed": "{{ scenario_claimed | bool }}"}})
+	}
+	moveTasks = append(moveTasks, map[string]any{
+		"name":   "the move block",
+		"block":  block,
+		"rescue": rescueSection(t, "rescue", markerPath),
+		"always": rescueSection(t, "always", markerPath),
+	})
 
 	agents := sc.Agents
 	if agents == nil {
@@ -258,9 +270,13 @@ func runBookkeeping(t *testing.T, sc bkScenario) bkRun {
 		"tasks":     bkReplaceSystemd(bkRoundTrip(t, plays[2].Tasks, same), log),
 	}
 	moveVars := map[string]any{"pilot_migrate_source": bkSource, "pilot_migrate_target": bkTarget}
+	move := map[string]any{"name": "move", "hosts": bkSource + "," + bkTarget, "gather_facts": false, "become": false,
+		"any_errors_fatal": true, "vars": moveVars, "tasks": moveTasks}
+	if sc.RealClaims {
+		move["environment"] = map[string]any{"PILOT_FAKE_HOST": "{{ item if item is defined else inventory_hostname }}", "PILOT_FAKE_CLAIMS": claimsDir}
+	}
 	playbook, err := yaml.Marshal([]any{
-		map[string]any{"name": "move", "hosts": bkSource + "," + bkTarget, "gather_facts": false, "become": false,
-			"any_errors_fatal": true, "vars": moveVars, "tasks": moveTasks},
+		move,
 		agentPlay,
 	})
 	if err != nil {
@@ -326,6 +342,14 @@ func runBookkeeping(t *testing.T, sc bkScenario) bkRun {
 	}
 	if raw, err := os.ReadFile(log); err == nil {
 		run.Events = strings.Fields(string(raw))
+	}
+	if raw, err := os.ReadFile(log + ".hosts"); err == nil {
+		run.HostEvents = strings.Split(strings.TrimSpace(string(raw)), "\n")
+	}
+	if left, err := os.ReadDir(claimsDir); err == nil {
+		for _, e := range left {
+			run.Claims = append(run.Claims, e.Name())
+		}
 	}
 	fields := func(re string) map[string]string {
 		m := regexp.MustCompile(re + ` ([^"\\]*)`).FindStringSubmatch(run.Out)

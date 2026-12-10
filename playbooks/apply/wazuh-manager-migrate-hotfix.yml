@@ -428,6 +428,14 @@
             - migrate_siem_pin | length > 0
           tags: [C1, C12]
 
+        # Both hosts claim in this one task, and this play is any_errors_fatal. A claim that fails on one host ends the
+        # play as soon as the task is over, and a host that already took its claim then goes straight to the rescue
+        # without running anything that comes after the task: a record kept in a LATER task never exists for it, so its
+        # real writer-active.json would be reported as "no claim" and never released. So the claim must not fail the
+        # play by itself (the literal ignore_errors: true; ignore_unreachable for a host that went away just now), the
+        # result is recorded for each host from its own return code, and only then does a separate task fail the play
+        # on the host(s) that could not claim. A host that did not take a claim has nothing recorded and is never
+        # released; a host that did is released by the always section like any other claim of this run.
         - name: "Claim the host-wide Wazuh writer on this host (refuses while another writer owns it)"
           ansible.builtin.script:
             cmd: >-
@@ -436,14 +444,39 @@
             executable: python3
           register: migrate_claim
           changed_when: false
+          ignore_errors: true
+          ignore_unreachable: true
           tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
 
-        # always, so the release in the always: section can read it under any --tags selection
+        # always, so the release in the always: section can read it under any --tags selection. Only a return code of
+        # 0 is a claim: an unreachable host has no rc, and a result that "succeeded" only because it carries no
+        # failed key is not one either.
         - name: "Record this play's successful writer claim"
           ansible.builtin.set_fact:
             migrate_writer_claimed: true
-          when: migrate_claim is defined and migrate_claim is succeeded and migrate_claim is not skipped
+          when:
+            - migrate_claim is defined
+            - migrate_claim is not skipped
+            - not (migrate_claim.unreachable | default(false))
+            - (migrate_claim.rc | default(1)) == 0
           tags: [always]
+
+        # Same tags as the claim, so a tagged run that took (or tried) the claim also refuses to go on without it.
+        # Everything after this task needs the claim on both hosts; the helper's typed answer is secret-free.
+        - name: "Fail the run on a host whose writer claim could not be taken (a claim the other host took is released)"
+          ansible.builtin.fail:
+            msg: >-
+              {% set _reason = ((migrate_claim.stdout | default('')) | string | regex_findall('"error": "([^"]*)"') | first | default('')) %}
+              The Wazuh writer claim could not be taken on {{ inventory_hostname }}, so the migration did not start
+              (no container was stopped or started; another Wazuh writer may own that host, inspect it before anything
+              else): {{ _reason if _reason | length > 0 else (migrate_claim.msg | default('no answer from the host') | string | truncate(300)) }}.
+              A claim the other host already took in this run is released by the always section; the bookkeeping
+              report at the end of the move play says which claim was released and which host never held one.
+          when:
+            - migrate_claim is defined
+            - migrate_claim is not skipped
+            - not (migrate_writer_claimed | default(false) | bool)
+          tags: [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]
 
         - name: "Generate the temporary transfer key on the source"
           ansible.builtin.script:
