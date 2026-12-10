@@ -62,7 +62,10 @@ func alive(pid int) bool {
 // synchronization point that guarantees the write happened (the writer has
 // exited, a line the fake prints only after recording it was read, or a
 // bounded waitForFile of a file written atomically). Seeing some other
-// process's file, or a timer elapsing, is not one.
+// process's file is not one, and neither is a context deadline:
+// TestRunStopsAtTheDeadlineWithItsHelper (and the same pattern in other
+// packages) currently relies on its 1s margin, not on ordering; tracked in
+// https://github.com/kjelly/pilot/issues/572.
 func pidFrom(t *testing.T, path string) int {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -151,6 +154,7 @@ func TestRunStopsAtTheDeadlineWithItsHelper(t *testing.T) {
 			if elapsed > time.Second+2*time.Second+5*time.Second {
 				t.Fatalf("returned after %s, want about the 1s deadline", elapsed)
 			}
+			// The 1s deadline is the only ordering for these pid files: see #572.
 			mustBeGone(t, "ssh", pidFrom(t, filepath.Join(pids, "ssh")))
 			mustBeGone(t, "the helper in ssh's group", pidFrom(t, filepath.Join(pids, "helper")))
 		})
