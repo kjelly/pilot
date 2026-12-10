@@ -88,4 +88,3 @@ class RealManifestDeclarations(unittest.TestCase):
         """Negative control: the glob this declaration deliberately is not."""
         wider = {**MANIFEST, "non_execution_paths": MANIFEST["non_execution_paths"] + ["internal/**/testdata/**"]}
         self.assertIn("internal/factcache/factcachetest/testdata/dump-jsonfile.json", declared_embeds(wider))
-
