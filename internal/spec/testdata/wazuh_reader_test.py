@@ -4,12 +4,18 @@ These do not certify systemd, native queue-save, Wazuh rotation or delivery.
 The paired isolated native engine experiment and full candidate target evidence
 are independently required.
 """
+import ast
+import contextlib
 import copy
 import json
 import os
 from pathlib import Path
+import re
+import secrets
+import shutil
 import subprocess
 import tempfile
+import types
 import unittest
 from unittest import mock
 import datetime
@@ -1102,6 +1108,458 @@ class SourceProcessClosureTests(unittest.TestCase):
             with self.assertRaisesRegex(w.Refused,'unowned process'):
                 reader.source_users(state,source,101,producers=False)
             self.assertEqual(data.read_text(),'old data')
+
+class FdTableSettlingTests(unittest.TestCase):
+    """kjelly/pilot#326: a live process's FD table is classified in bounded, backed-off rounds; a table that does not settle is
+    refused with the process named, and a descriptor that vanishes from a live process is a changed round, not an absence.
+
+    The table is driven from outside, one step per classification round. ReaderSource.fds() takes the process identity once and
+    then once per round (after that round's classification, before its second listing): the n-th call after the first is that
+    moment of round n. `descriptor` classifies one FD, so a slot removed just before it raises the FileNotFoundError the kernel
+    raises for a closed one. Extra descriptors are directories: like the sockets and pipes of a real process they change the
+    table without being a source FD. The clock is stopped (time.sleep records its argument). This is a synthetic /proc, so it
+    proves the classification and refusal logic; the real /proc is exercised in wazuh_reader_logical_test.py.
+    """
+    PREFIX = 'source FD set changed during bounded classification'
+    ROUNDS = 6                                  # the bound, spelled here so a behavior failure is not an AttributeError
+    SCHEDULE = [0.05, 0.1, 0.2, 0.4, 0.8]       # 0.05 doubled between the six rounds: 1.55 s in all
+    STATE = {'images': {'wazuh.manager': {'container': 'a' * 64}}}
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.worlds = 0
+
+    def world(self):
+        """A fresh source and proc (one per case: the rounds mutate the proc)."""
+        self.worlds += 1
+        root = self.base / ('world%d' % self.worlds)
+        source = root / 'source'
+        (source / 'alerts').mkdir(parents=True)
+        (source / 'alerts/alerts.json').write_text('old data')
+        proc = root / 'proc'
+        proc.mkdir()
+        return types.SimpleNamespace(root=root, source=source, proc=proc)
+
+    @staticmethod
+    def capability(world):
+        return w.ReaderSource(world.source, world.root / 'private', world.proc)
+
+    @staticmethod
+    def host(world, pid, exe='/usr/bin/tail', comm=None):
+        """A modeled process holding the source in fd 5."""
+        return native_model.process(world.proc, world.source, pid, exe, comm=comm)
+
+    @staticmethod
+    def reader(world):
+        reader = w.Reader(Journal(world.root / 'private'))
+        reader.PROC = world.proc
+        return reader
+
+    @staticmethod
+    def appear(folder, *numbers):
+        for number in numbers: (folder / 'fd' / str(number)).mkdir()
+
+    @staticmethod
+    def vanishing(folder, pid, limit=None):
+        """Descriptor 40+n, listed at the start of round n, is closed just before it is classified (rounds up to ``limit``)."""
+        def hook(who, round, number):
+            if who == pid and number == str(40 + round) and (limit is None or round <= limit):
+                (folder / 'fd' / number).rmdir()
+        return hook
+
+    @contextlib.contextmanager
+    def driven(self, after_classification=None, before_descriptor=None, after_identity=None):
+        calls, sleeps = {}, []
+        process, descriptor = w.ReaderSource.process, w.ReaderSource.descriptor
+        def identity(capability, pid):
+            calls[pid] = calls.get(pid, 0) + 1
+            if after_classification and calls[pid] > 1:
+                after_classification(pid, calls[pid] - 1)
+            value = process(capability, pid)
+            if after_identity and calls[pid] > 1:
+                after_identity(pid, calls[pid] - 1)
+            return value
+        def classify(capability, pid, number, *args, **kwargs):
+            if before_descriptor: before_descriptor(pid, calls.get(pid, 0), number)
+            return descriptor(capability, pid, number, *args, **kwargs)
+        with (mock.patch.object(w.ReaderSource, 'process', identity),
+              mock.patch.object(w.ReaderSource, 'descriptor', classify),
+              mock.patch.object(w.time, 'sleep', side_effect=sleeps.append)):
+            yield types.SimpleNamespace(sleeps=sleeps, rounds=lambda pid: calls.get(pid, 0) - 1)
+
+    def assertSleeps(self, run, expected):
+        self.assertEqual([round(value, 6) for value in run.sleeps], expected)
+
+    def expected(self, pid, comm, exe, fds, total):
+        return ('%s: pid=%s comm=[%s] exe=[%s] rounds=%d fds=%s total=%d'
+                % (self.PREFIX, pid, comm, exe, self.ROUNDS, fds, total))
+
+    # AC1: settling
+
+    def test_a_quiet_table_is_classified_in_one_round_without_waiting(self):
+        world = self.world()
+        self.host(world, 202)
+        with self.driven() as run:
+            records = self.capability(world).fds(202)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(run.rounds(202), 1)
+        self.assertSleeps(run, [])
+
+    def test_a_table_that_settles_within_the_bound_is_accepted_with_the_quiet_result(self):
+        for changed in range(self.ROUNDS):
+            with self.subTest(changed_rounds=changed):
+                world = self.world()
+                folder = self.host(world, 202)
+                capability = self.capability(world)
+                quiet = capability.fds(202)
+                self.assertEqual(len(quiet), 1)
+                def churn(pid, round):
+                    if round <= changed: self.appear(folder, 100 + round)
+                with self.driven(after_classification=churn) as run:
+                    records = capability.fds(202)
+                self.assertEqual(records, quiet, 'a settled table classifies exactly as a quiet one')
+                self.assertEqual(run.rounds(202), changed + 1)
+                self.assertSleeps(run, self.SCHEDULE[:changed])
+
+    def test_a_removal_or_a_swap_is_a_change_as_well(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        self.appear(folder, 70, 71)
+        capability = self.capability(world)
+        quiet = capability.fds(202)
+        def churn(pid, round):
+            if round == 1: (folder / 'fd/70').rmdir()                          # one entry fewer
+            elif round == 2:
+                (folder / 'fd/71').rmdir(); (folder / 'fd/72').mkdir()          # same count, another name
+        with self.driven(after_classification=churn) as run:
+            records = capability.fds(202)
+        self.assertEqual(records, quiet)
+        self.assertEqual(run.rounds(202), 3)
+        self.assertSleeps(run, self.SCHEDULE[:2])
+
+    # AC2: a table that never settles
+
+    def test_a_table_that_never_settles_is_refused_inside_the_bound_and_names_the_process(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        capability = self.capability(world)
+        def churn(pid, round):
+            self.appear(folder, *(100 + 3 * round + step for step in range(3)))
+        with self.driven(after_classification=churn) as run:
+            with self.assertRaises(w.Refused) as caught:
+                capability.fds(202)
+        self.assertEqual(run.rounds(202), self.ROUNDS)
+        self.assertSleeps(run, self.SCHEDULE)
+        self.assertLessEqual(sum(run.sleeps), 2.0, 'the wait added to one process stays bounded')
+        message = str(caught.exception)
+        self.assertEqual(message, self.expected(202, 'tail', '/usr/bin/tail', '103,104,105,106,107,108,...', 18))
+        self.assertEqual(w.typed_error('refused', message)['error'], message)
+
+    def test_a_table_that_changes_only_in_the_last_round_is_still_refused(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        def churn(pid, round):
+            if round <= self.ROUNDS: self.appear(folder, 100 + round)
+        with self.driven(after_classification=churn) as run:
+            with self.assertRaisesRegex(w.Refused, '^' + self.PREFIX):
+                self.capability(world).fds(202)
+        self.assertEqual(run.rounds(202), self.ROUNDS)
+        self.assertEqual(len(run.sleeps), self.ROUNDS - 1, 'no wait follows the last round')
+
+    # AC3: a descriptor that vanishes from a live process
+
+    def test_a_descriptor_that_keeps_vanishing_is_refused_and_named_not_retried_into_absence(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        self.appear(folder, *range(41, 50))
+        with self.driven(before_descriptor=self.vanishing(folder, 202)) as run:
+            with self.assertRaises(w.Refused) as caught:
+                self.capability(world).fds(202)
+        self.assertEqual(run.rounds(202), self.ROUNDS)
+        self.assertSleeps(run, self.SCHEDULE)
+        self.assertEqual(str(caught.exception), self.expected(202, 'tail', '/usr/bin/tail', '41,42,43,44,45,46', 6))
+
+    def test_a_vanishing_descriptor_that_stops_vanishing_is_accepted(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        self.appear(folder, *range(41, 50))
+        capability = self.capability(world)
+        quiet = capability.fds(202)
+        with self.driven(before_descriptor=self.vanishing(folder, 202, limit=2)) as run:
+            records = capability.fds(202)
+        self.assertEqual(records, quiet)
+        self.assertEqual(run.rounds(202), 3)
+        self.assertSleeps(run, self.SCHEDULE[:2])
+
+    def test_a_host_process_holding_the_source_that_keeps_losing_a_descriptor_is_refused_not_skipped(self):
+        # Before: the third round re-raised FileNotFoundError and source_users skipped the pid, so a host process that holds the
+        # source in fd 5 passed the exclusion because another of its descriptors kept disappearing.
+        world = self.world()
+        self.host(world, 101, '/usr/sbin/rsyslogd')
+        other = self.host(world, 102)
+        self.appear(other, *range(41, 50))
+        reader = self.reader(world)
+        with self.driven(before_descriptor=self.vanishing(other, 102)):
+            with self.assertRaises(w.Refused) as caught:
+                reader.source_users(self.STATE, world.source, 101)
+        self.assertEqual(str(caught.exception), self.expected(102, 'tail', '/usr/bin/tail', '41,42,43,44,45,46', 6))
+        # The same process with a table that does not vanish is refused for what it holds, as before.
+        quiet = self.world()
+        self.host(quiet, 101, '/usr/sbin/rsyslogd')
+        self.host(quiet, 102)
+        with self.assertRaisesRegex(w.Refused, 'unowned process'):
+            self.reader(quiet).source_users(self.STATE, quiet.source, 101)
+
+    def test_the_reader_that_keeps_losing_a_descriptor_is_named_not_reported_as_gone(self):
+        world = self.world()
+        folder = self.host(world, 101, '/usr/sbin/rsyslogd')
+        self.appear(folder, *range(41, 50))
+        with self.driven(before_descriptor=self.vanishing(folder, 101)):
+            with self.assertRaises(w.Refused) as caught:
+                self.reader(world).source_users(self.STATE, world.source, 101)
+        message = str(caught.exception)
+        self.assertEqual(message, self.expected(101, 'rsyslogd', '/usr/sbin/rsyslogd', '41,42,43,44,45,46', 6))
+        self.assertNotIn('disappeared', message)
+
+    def test_a_process_that_really_ends_is_still_skipped_and_a_reader_that_ends_is_still_refused(self):
+        # The process itself is gone (its stat is unreadable), which is not a vanished descriptor of a live process.
+        for when in ('while a descriptor is classified', 'between classification and the identity check',
+                     'between the identity check and the re-listing'):
+            for is_reader in (False, True):
+                with self.subTest(when=when, reader=is_reader):
+                    world = self.world()
+                    if not is_reader: self.host(world, 101, '/usr/sbin/rsyslogd')
+                    other = self.host(world, 102, '/usr/sbin/rsyslogd' if is_reader else '/usr/bin/tail')
+                    def end(pid, round, number=None):
+                        if pid == 102 and round == 1 and other.exists(): shutil.rmtree(other)
+                    hooks = {'while a descriptor is classified': {'before_descriptor': end},
+                             'between classification and the identity check': {'after_classification': end},
+                             'between the identity check and the re-listing': {'after_identity': end}}[when]
+                    reader = self.reader(world)
+                    with self.driven(**hooks) as run:
+                        if is_reader:
+                            with self.assertRaisesRegex(w.Refused, 'native reader disappeared during source exclusion'):
+                                reader.source_users(self.STATE, world.source, 102)
+                        else:
+                            reader.source_users(self.STATE, world.source, 101)     # skipped: it is gone
+                    self.assertFalse(other.exists())
+                    self.assertSleeps(run, [])
+
+    def test_a_changed_process_identity_is_refused_as_changed_vanished_descriptor_or_not(self):
+        for case in ('descriptor vanished', 'table changed'):
+            with self.subTest(case=case):
+                world = self.world()
+                folder = self.host(world, 202)
+                self.appear(folder, 41)
+                vanish = self.vanishing(folder, 202)
+                def restart():                        # a new process now has this pid: another start time
+                    (folder / 'stat').write_text('202 (native-model) S ' + '0 ' * 18 + '124\n')
+                def vanish_and_restart(pid, round, number):
+                    vanish(pid, round, number)
+                    restart()
+                hooks = ({'before_descriptor': vanish_and_restart} if case == 'descriptor vanished'
+                         else {'after_classification': lambda pid, round: restart()})
+                with self.driven(**hooks) as run:
+                    with self.assertRaisesRegex(w.Refused, 'source FD process changed during classification'):
+                        self.capability(world).fds(202)
+                self.assertSleeps(run, [])
+
+    # AC4: the refusal is safe to print
+
+    def test_the_refusal_is_typed_clean_and_bounded_for_the_worst_process(self):
+        world = self.world()
+        pid = 1234567
+        folder = self.host(world, pid, '/' + 'e' * 499)
+        (folder / 'comm').write_bytes('a"{}\\é中z'.encode('utf-8') + b'\n')
+        def churn(who, round):
+            self.appear(folder, *(9000000000 + 3 * round + step for step in range(3)))
+        with self.driven(after_classification=churn):
+            with self.assertRaises(w.Refused) as caught:
+                self.capability(world).fds(pid)
+        message = str(caught.exception)
+        self.assertRegex(message, '^' + re.escape(self.PREFIX) + r': pid=1234567 comm=\[a\?{6}z\] exe=\[\.\.\.e{77}\] rounds=6 ')
+        self.assertLessEqual(len(message), 300)
+        self.assertEqual(w.typed_error('refused', message)['error'], message)
+        self.assertTrue(message.isascii())
+        self.assertFalse(set(message) & set('"{}\\'))
+        self.assertIn('fds=9000000003,9000000004,9000000005,9000000006,9000000007,9000000008,... total=18', message)
+
+    def test_the_refusal_stays_bounded_for_any_number_of_changed_descriptors(self):
+        world = self.world()
+        folder = self.host(world, 202, '/' + 'x' * 120, comm='c' * 15)
+        capability = self.capability(world)
+        names = {str(number) for number in range(30000)} | {'x' * 5000, '٣٤', '1' * 11}
+        message = capability.unsettled(202, names)
+        self.assertEqual(w.typed_error('refused', message)['error'], message)
+        self.assertIn(' fds=0,1,2,3,4,5,... total=30003', message)
+        # Every field at its widest: a ten digit pid and ten digit descriptor numbers.
+        wide = world.proc / '9999999999'
+        shutil.copytree(folder, wide, symlinks=True)
+        widest = capability.unsettled(9999999999, {str(9000000000 + number) for number in range(10 ** 5)})
+        self.assertEqual(w.typed_error('refused', widest)['error'], widest)
+        self.assertLessEqual(len(widest), 280, 'the documented bound of ReaderSource.unsettled')
+        self.assertIn('pid=9999999999 comm=[' + 'c' * 15 + '] exe=[...' + 'x' * 77 + ']', widest)
+
+    def test_the_refusal_is_read_by_the_playbook_extraction_and_by_the_hotfix(self):
+        # The two consumers of a typed coordinator refusal, taken from their own source so that a change of either pattern is seen here:
+        # the manager playbook's rescue (Jinja regex_search on the coordinator's stdout) and internal/hotfix.CoordinatorRefusals.
+        playbook = (existing.REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error"')}
+        hotfix = (existing.REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
+        disclosed_pattern = re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', hotfix).group(1)
+        world = self.world()
+        folder = self.host(world, 1234567, '/' + 'e' * 499)
+        (folder / 'comm').write_bytes('a"{}\\\u00e9\u4e2dz'.encode('utf-8') + b'\n')
+        for pid, name in ((202, 'tail'), (1234567, 'hostile')):
+            with self.subTest(process=name):
+                if pid == 202: self.host(world, 202)
+                moved = {str(number) for number in range(30000)}
+                message = self.capability(world).unsettled(pid, moved)
+                printed = json.dumps(w.typed_error('refused', message))
+                self.assertEqual(re.search(error_pattern, printed).group(0), message)
+                line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % message
+                self.assertEqual(re.search(disclosed_pattern, line).group(1), 'central refused: ' + message)
+
+    def test_the_refusal_never_carries_what_it_must_not_read(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        sentinel = secrets.token_hex(12)
+        (folder / 'cmdline').write_bytes(('tail\0--sentinel=' + sentinel + '\0').encode())
+        (folder / 'environ').write_bytes(('SECRET=' + sentinel + '\0').encode())
+        (world.root / ('cwd-' + sentinel)).mkdir()
+        (folder / 'cwd').symlink_to(world.root / ('cwd-' + sentinel))
+        (world.root / ('fd-target-' + sentinel)).mkdir()
+        (folder / 'fd/60').symlink_to(world.root / ('fd-target-' + sentinel))
+        def churn(pid, round): self.appear(folder, 100 + round)
+        with self.driven(after_classification=churn):
+            with self.assertRaises(w.Refused) as caught:
+                self.capability(world).fds(202)
+        self.assertNotIn(sentinel, str(caught.exception))
+        # The code that builds the refusal does not even name the files that carry them.
+        production = (existing.REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text()
+        tree = ast.parse(production)
+        klass = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == 'ReaderSource')
+        named = {node.value for node in ast.walk(klass) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        self.assertFalse(named & {'cmdline', 'environ', 'cwd'}, 'only comm and exe are read for the diagnosis')
+
+    def test_unreadable_comm_or_exe_is_a_question_mark_and_still_a_refusal(self):
+        for case, comm, exe in (('both missing', '?', '?'), ('comm is a directory', '?', '/usr/bin/tail'),
+                                ('comm is empty', '?', '/usr/bin/tail'), ('exe is not a link', 'tail', '?')):
+            with self.subTest(case=case):
+                world = self.world()
+                folder = self.host(world, 202)
+                if case == 'both missing': (folder / 'comm').unlink(); (folder / 'exe').unlink()
+                elif case == 'comm is a directory': (folder / 'comm').unlink(); (folder / 'comm').mkdir()
+                elif case == 'comm is empty': (folder / 'comm').write_text('\n')
+                else: (folder / 'exe').unlink(); (folder / 'exe').write_text('not a link')
+                def churn(pid, round): self.appear(folder, 100 + round)
+                with self.driven(after_classification=churn):
+                    with self.assertRaises(w.Refused) as caught:
+                        self.capability(world).fds(202)
+                message = str(caught.exception)
+                self.assertTrue(message.startswith(self.PREFIX + ': pid=202 comm=[' + comm + '] exe=[' + exe + '] '), message)
+                self.assertEqual(w.typed_error('refused', message)['error'], message)
+
+    # AC5: the source projection
+
+    def many_unrelated_descriptors(self, world, folder, count):
+        unrelated = world.root / 'unrelated'
+        unrelated.write_text('not the source')
+        for number in range(10, 10 + count):
+            (folder / 'fd' / str(number)).symlink_to(unrelated)
+            (folder / 'fdinfo' / str(number)).write_text(
+                'pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t%d\n' % unrelated.stat().st_ino)
+
+    def test_the_source_projection_is_computed_once_per_capability_not_once_per_descriptor(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        self.many_unrelated_descriptors(world, folder, 40)
+        capability = self.capability(world)
+        real, asked = capability.mounts.project, []
+        def counted(path):
+            if path == capability.source: asked.append(path)
+            return real(path)
+        def churn(pid, round):
+            if round <= 2: self.appear(folder, 100 + round)
+        with mock.patch.object(capability.mounts, 'project', side_effect=counted), self.driven(after_classification=churn) as run:
+            records = capability.fds(202)
+        self.assertEqual(run.rounds(202), 3, '40 descriptors in each of three rounds')
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(len(records), 1)
+
+    def test_the_cached_projection_classifies_exactly_as_a_fresh_one(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        self.many_unrelated_descriptors(world, folder, 12)
+        cached = self.capability(world)
+        fresh = self.capability(world)
+        fresh.source_projection = lambda: fresh.mounts.project(fresh.source)
+        self.assertEqual(cached.fds(202), fresh.fds(202))
+        self.assertEqual(cached.fds(202), fresh.fds(202), 'and the second use of the cache')
+
+    def test_a_projection_that_is_refused_is_raised_again_by_every_use_and_never_kept(self):
+        world = self.world()
+        self.host(world, 202)
+        capability = self.capability(world)
+        good = capability.mounts
+        capability.mounts = w.MountTable('1 0 8:1 / /elsewhere rw - ext4 fixture rw\n')
+        real, asked = capability.mounts.project, []
+        def counted(path):
+            if path == capability.source: asked.append(path)
+            return real(path)
+        with mock.patch.object(capability.mounts, 'project', side_effect=counted):
+            for _ in range(2):
+                with self.assertRaisesRegex(w.Refused, 'no known enclosing host mount'):
+                    capability.fds(202)
+        self.assertEqual(len(asked), 2)
+        self.assertIsNone(capability.projection)
+        capability.mounts = good
+        self.assertEqual(len(capability.fds(202)), 1)
+        self.assertIsNotNone(capability.projection)
+
+    def test_the_projection_is_not_taken_when_the_capability_is_built(self):
+        # Callers that only read ``current`` or call frozen() must not be refused for a mount table that does not cover the source.
+        world = self.world()
+        self.host(world, 202)
+        (world.proc / 'self/mountinfo').write_text('1 0 8:1 / /elsewhere rw - ext4 fixture rw\n')
+        capability = self.capability(world)
+        self.assertIsNone(capability.projection)
+        self.assertEqual(len(capability.frozen({capability.current})), 1)
+        with self.assertRaisesRegex(w.Refused, 'no known enclosing host mount'):
+            capability.fds(202)
+
+    # AC6: what the rounds do not change
+
+    def test_the_other_refusals_of_the_scan_are_unchanged(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        capability = self.capability(world)
+        self.appear(folder, 'abc')
+        with self.driven() as run, self.assertRaisesRegex(w.Refused, 'unknown source FD entry'):
+            capability.fds(202)
+        self.assertSleeps(run, [])
+        (folder / 'fd/abc').rmdir()
+        self.appear(folder, *range(100, 100 + 4096))
+        with self.driven() as run, self.assertRaisesRegex(w.Refused, 'source FD count exceeds bound'):
+            capability.fds(202)
+        self.assertSleeps(run, [])
+        for number in range(100, 100 + 4096): (folder / 'fd' / str(number)).rmdir()
+        (folder / 'stat').write_text('202 (native-model) Z ' + '0 ' * 18 + '123\n')
+        with self.assertRaisesRegex(w.Refused, 'source FD process is not live'):
+            capability.fds(202)
+        with self.assertRaisesRegex(w.Refused, 'never classified as a producer'):
+            capability.fds(202, reader=True, producer=True)
+
+    # AC7: the bound
+
+    def test_the_wait_added_to_one_process_is_pinned(self):
+        self.assertEqual(w.ReaderSource.FD_ROUNDS, self.ROUNDS)
+        self.assertEqual(len(self.SCHEDULE), self.ROUNDS - 1)
+        self.assertEqual(w.ReaderSource.FD_WAIT_FIRST, 0.05)
+        longest = sum(w.ReaderSource.FD_WAIT_FIRST * 2 ** step for step in range(w.ReaderSource.FD_ROUNDS - 1))
+        self.assertAlmostEqual(longest, 1.55)
+        self.assertLessEqual(longest, 2.0, 'source_users() scans every process of the host; do not enlarge this quietly')
+
 
 class RunnerEnvironmentTests(unittest.TestCase):
     """kjelly/pilot#534: the Runner adds an environment only to the call that asks for it."""

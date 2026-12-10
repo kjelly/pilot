@@ -2260,12 +2260,26 @@ def imfile_id(data):
 
 class ReaderSource:
     """Fresh Docker-bound source closure; proc names never grant FD authority."""
+
+    # kjelly/pilot#326: a live process's FD table is classified in bounded rounds. A round that saw the table change (the listing
+    # taken before differs from the one taken after, or a descriptor vanished while it was classified) is followed by a wait that
+    # doubles from FD_WAIT_FIRST; only a changed round waits, and none follows the last round. FD_ROUNDS rounds therefore add at most
+    # FD_WAIT_FIRST * (2 ** (FD_ROUNDS - 1) - 1) = 0.05 * 31 = 1.55 s to one process; a table that never settles is still refused
+    # (fail-closed), now with the process named. The bound is a design choice, not an oracle: long enough for a short burst of
+    # descriptor churn to settle, short enough that source_users(), which scans EVERY process on the host, stays bounded when
+    # several processes churn. A test pins both constants so the bound is not enlarged quietly.
+    FD_ROUNDS = 6
+    FD_WAIT_FIRST = 0.05
+    # How many changed descriptor numbers a refusal names (the rest are only counted): the message must stay inside typed_error's 300.
+    FD_NAMES_SHOWN = 6
+
     def __init__(self, source, backup, proc=Path('/proc'), missing=()):
         self.source, self.backup, self.proc = canonical(source), backup, Path(proc)
         self.layout = ScopeLayout.inspect({str(self.source): 'directory'}, backup, missing=missing)
         # Explicit host/process mount namespaces: pure projection, not restore
         # policy or an assumption that container paths use host spelling.
         self.mounts = MountTable((self.proc / 'self/mountinfo').read_text())
+        self.projection = None
         self.groups = {}
         for name, node in self.layout['nodes'].items():
             if node['type'] == 'file':
@@ -2315,6 +2329,20 @@ class ReaderSource:
         return (physical is not None and alerts in physical.parents) or any(
             self.alert_name(name) for name in self.groups.get(key, ()))
 
+    def source_projection(self):
+        """The source's (device, physical location), computed on first use and kept (kjelly/pilot#326).
+
+        It is a pure function of the mount table and the source path, both fixed when this capability was built, so every
+        later call returns exactly what a fresh projection would. descriptor() needs it for every regular-file FD of every
+        process, and each projection scans the whole mount table: recomputing it stretched one classification round of a
+        host with many descriptors to seconds, which is the window in which another process can change the table. Only a
+        success is kept; a refusal is raised again by every use (it is computed lazily, never in __init__, because callers that
+        only read ``current`` or call frozen() must not be refused for it).
+        """
+        if self.projection is None:
+            self.projection = self.mounts.project(self.source)
+        return self.projection
+
     def descriptor(self, pid, number, protected_reader=False, producer=False):
         folder = self.proc / str(pid)
         link = folder / 'fd' / number
@@ -2322,7 +2350,7 @@ class ReaderSource:
         if not stat.S_ISREG(info.st_mode): return None
         name = os.readlink(link)
         key = (info.st_dev, info.st_ino)
-        if (key not in self.groups and str(os.major(info.st_dev)) + ':' + str(os.minor(info.st_dev)) != self.mounts.project(self.source)[0]
+        if (key not in self.groups and str(os.major(info.st_dev)) + ':' + str(os.minor(info.st_dev)) != self.source_projection()[0]
                 and not name.startswith(str(self.source) + '/')):
             return None  # Different backing filesystem cannot alias this source.
         raw = (folder / 'fdinfo' / number).read_text()
@@ -2348,7 +2376,7 @@ class ReaderSource:
         physical = None
         if label.is_absolute() and (label == row['point'] or row['point'] in label.parents):
             physical = row['root'] / label.relative_to(row['point'])
-        source_device, source_location = self.mounts.project(self.source)
+        source_device, source_location = self.source_projection()
         related = (key in self.groups or (row['device'] == source_device and physical is not None
                    and (physical == source_location or source_location in physical.parents)))
         if not related: return None
@@ -2398,7 +2426,8 @@ class ReaderSource:
             raise Refused('a native reader is never classified as a producer container')
         before = self.process(pid)
         folder = self.proc / str(pid) / 'fd'
-        for attempt in range(3):
+        moved, wait = set(), self.FD_WAIT_FIRST
+        for attempt in range(self.FD_ROUNDS):
             names = sorted(path.name for path in folder.iterdir())
             if len(names) > 4096: raise Refused('source FD count exceeds bound')
             result = []
@@ -2410,15 +2439,55 @@ class ReaderSource:
             except FileNotFoundError:
                 # A closed slot may vanish in a live FD table. A reused or
                 # foreign descriptor is a Refused, never retried into absence.
+                # A process that itself ended raises FileNotFoundError from
+                # process() below (the caller skips it); one that is still the
+                # same process but lost a descriptor is a changed round.
                 if self.process(pid) != before:
                     raise Refused('source FD process changed during classification')
-                if attempt == 2: raise
-                continue
-            if self.process(pid) != before:
-                raise Refused('source FD process changed during classification')
-            if sorted(path.name for path in folder.iterdir()) == names:
-                return result
-        raise Refused('source FD set changed during bounded classification')
+                moved.add(number)
+            else:
+                if self.process(pid) != before:
+                    raise Refused('source FD process changed during classification')
+                after = sorted(path.name for path in folder.iterdir())
+                if after == names:
+                    return result
+                moved.update(set(names) ^ set(after))
+            if attempt + 1 < self.FD_ROUNDS:
+                time.sleep(wait)
+                wait *= 2
+        raise Refused(self.unsettled(pid, moved))
+
+    @staticmethod
+    def label(value, limit):
+        """A process-controlled string reduced to what typed_error keeps unchanged, cut to ``limit`` (its tail is kept)."""
+        text = re.sub(r'[^A-Za-z0-9._+:@/() -]', '?', value)
+        return text if len(text) <= limit else '...' + text[len(text) - limit + 3:]
+
+    def unsettled(self, pid, moved):
+        """The refusal for a live FD table that did not settle in FD_ROUNDS rounds (kjelly/pilot#326).
+
+        It names the process and the descriptor numbers that kept changing, so an operator can tell which process to look at. The
+        prefix is the fixed text the playbook and the hotfix already extract. Everything after it is built from five values and
+        nothing else: the pid, the process's comm and exe, the round count and the changed descriptor NUMBERS. comm and exe are
+        read best effort from this capability's own proc root ('?' when unreadable: the refusal must still be a Refused) and are
+        controlled by the process, so each is reduced to a typed_error-clean alphabet and cut; cmdline, environ, cwd and the
+        targets of the FD links are never read. The result is at most 280 characters, inside typed_error's 300.
+        """
+        folder = self.proc / str(pid)
+        try:
+            comm = (folder / 'comm').read_bytes().decode('utf-8', 'replace').split('\n')[0]
+        except OSError:
+            comm = ''
+        try:
+            exe = os.readlink(folder / 'exe')
+        except OSError:
+            exe = ''
+        numbers = sorted(int(name) for name in moved if re.fullmatch(r'[0-9]{1,10}', name))
+        shown = numbers[:self.FD_NAMES_SHOWN]
+        listed = ','.join(map(str, shown)) + (',...' if len(moved) > len(shown) else '')
+        return ('source FD set changed during bounded classification: pid=%s comm=[%s] exe=[%s] rounds=%d fds=%s total=%d'
+                % (self.label(str(pid), 10), self.label(comm, 16) or '?', self.label(exe, 80) or '?',
+                   self.FD_ROUNDS, listed or '?', len(moved)))
 
     def frozen(self, keys):
         result = {}
