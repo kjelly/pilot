@@ -125,7 +125,7 @@ func TestRegression_WriteFileKeepsForksOutOfTheWriteWindow(t *testing.T) {
 // swap os.WriteFile for execfile.WriteFile: the same file, the same mode, the
 // same truncation, the same errors, and no lock left behind.
 func TestWriteFileHasOsWriteFileSemantics(t *testing.T) {
-	both := func(t *testing.T, apply func(write writeFunc, dir string) error) (stdErr, helperErr error, stdDir, helperDir string) {
+	both := func(t *testing.T, apply func(write writeFunc, dir string) error) (stdDir, helperDir string, stdErr, helperErr error) {
 		t.Helper()
 		stdDir, helperDir = t.TempDir(), t.TempDir()
 		stdErr = apply(os.WriteFile, stdDir)
@@ -135,7 +135,7 @@ func TestWriteFileHasOsWriteFileSemantics(t *testing.T) {
 			t.Fatal("execfile.WriteFile returned with syscall.ForkLock still read-locked")
 		}
 		syscall.ForkLock.Unlock()
-		return stdErr, helperErr, stdDir, helperDir
+		return stdDir, helperDir, stdErr, helperErr
 	}
 	read := func(t *testing.T, dir, name string) ([]byte, fs.FileMode) {
 		t.Helper()
@@ -152,7 +152,7 @@ func TestWriteFileHasOsWriteFileSemantics(t *testing.T) {
 	}
 
 	t.Run("creates the file with the permission", func(t *testing.T) {
-		stdErr, helperErr, stdDir, helperDir := both(t, func(write writeFunc, dir string) error {
+		stdDir, helperDir, stdErr, helperErr := both(t, func(write writeFunc, dir string) error {
 			return write(filepath.Join(dir, "f"), script, 0o750)
 		})
 		if stdErr != nil || helperErr != nil {
@@ -174,7 +174,7 @@ func TestWriteFileHasOsWriteFileSemantics(t *testing.T) {
 	})
 
 	t.Run("truncates and keeps the mode of an existing file", func(t *testing.T) {
-		stdErr, helperErr, stdDir, helperDir := both(t, func(write writeFunc, dir string) error {
+		stdDir, helperDir, stdErr, helperErr := both(t, func(write writeFunc, dir string) error {
 			p := filepath.Join(dir, "f")
 			if err := os.WriteFile(p, []byte("a much longer previous content\n"), 0o600); err != nil {
 				return err
@@ -195,7 +195,7 @@ func TestWriteFileHasOsWriteFileSemantics(t *testing.T) {
 	})
 
 	t.Run("a missing directory is the same error", func(t *testing.T) {
-		stdErr, helperErr, _, _ := both(t, func(write writeFunc, dir string) error {
+		_, _, stdErr, helperErr := both(t, func(write writeFunc, dir string) error {
 			return write(filepath.Join(dir, "no", "such", "dir", "f"), script, 0o755)
 		})
 		if stdErr == nil || helperErr == nil {
@@ -208,7 +208,7 @@ func TestWriteFileHasOsWriteFileSemantics(t *testing.T) {
 	})
 
 	t.Run("an empty write leaves an empty file", func(t *testing.T) {
-		stdErr, helperErr, stdDir, helperDir := both(t, func(write writeFunc, dir string) error {
+		stdDir, helperDir, stdErr, helperErr := both(t, func(write writeFunc, dir string) error {
 			return write(filepath.Join(dir, "f"), nil, 0o644)
 		})
 		if stdErr != nil || helperErr != nil {
