@@ -120,7 +120,7 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
    ```bash
    python3 -c 'import json; j = json.load(open("/var/backups/pilot/wazuh/migration-active.json")); print(j.get("role"), j.get("owner")); print(json.dumps(j.get("policies"), indent=1, sort_keys=True))'
    ```
-   `role` 要是 `source`，`policies` 的值是 `docker update --restart=` 接受的字串（`always`、`unless-stopped`、`on-failure:3`……）。
+   `role` 要是 `source`，`policies` 要剛好有 `manager`、`indexer`、`dashboard` 三個 key（缺任何一個就依步驟 4 處理，不要只還原記得到的那幾個），值是 `docker update --restart=` 接受的字串（`always`、`unless-stopped`、`on-failure:3`……）。
 3. **啟動 A（依 indexer → manager → dashboard 的順序）並還原 restart policy，讀回確認：**
    ```bash
    docker start single-node-wazuh.indexer-1     # 等 indexer 回應後再啟動下一個
@@ -133,7 +133,7 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
    ```
    讀回的 policy 要等於記下的原值（`on-failure:3` 讀回的名稱是 `on-failure`，次數在 `.HostConfig.RestartPolicy.MaximumRetryCount`）、三個都是 `true`。**policy 沒有還原並讀回確認之前不要刪 journal**：
    容器被啟動但 policy 還是 `no` 時，A 在 docker 或主機重啟之後不會自己回來。
-4. **journal 損毀或讀不到**（步驟 2 的指令報錯、JSON 壞掉、不是物件、沒有 `policies`）：`resume-source`、`stop-target`、`clear-journal` 這時一律拒絕（寧可停著，也不在沒有原值時猜），所以只能手動：
+4. **journal 損毀、讀不到或記得不完整**（步驟 2 的指令報錯、JSON 壞掉、不是物件、`policies` 缺任何一個容器的原值）：journal 讀不到、不是合法 JSON 或不是物件時，`resume-source`、`stop-target`、`clear-journal` 一律拒絕；來源的 journal 少了任何一個容器的 policy 時，`resume-source` 在啟動任何容器之前拒絕（journal 與冷備份都保留）。寧可停著，也不在沒有原值時猜，所以只能手動：
    先保留一份 `cp -p /var/backups/pilot/wazuh/migration-active.json /root/migration-active.json.bak`，原值改從 A 上沒被修改過的 compose 宣告取得（A 的 compose root 全程不被修改）：
    ```bash
    grep -n 'restart:' /opt/pilot/wazuh-docker/wazuh-docker-4.14.*/single-node/*.yml

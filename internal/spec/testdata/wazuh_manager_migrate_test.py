@@ -953,6 +953,219 @@ class ResumeSourceControls(unittest.TestCase):
             self.assertEqual(fake.calls('docker', 'update'), [])
 
 
+class SourceJournalPoliciesControls(unittest.TestCase):
+    """resume-source restores from the journal's recorded restart policies, so the journal must record exactly one usable
+    policy per container. stop-source writes all three before its first `docker update` and every later phase carries
+    them forward: an incomplete journal of this run cannot come from the helper, and read as "nothing to restore" it
+    used to start the stack, delete the journal and the cold backup and report verified while a container stayed at
+    restart=no. Every refusal here happens before the first docker call and leaves the journal and the backup as they were."""
+
+    def setUp(self):
+        self.addCleanup(unittest.mock.patch.stopall)
+        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
+
+    PHRASE = 'one usable restart policy'
+    FULL = {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'on-failure:3'}
+
+    def kept(self, journal):
+        """A stopped source (every policy at no) with this journal on disk and a cold backup of this run."""
+        claim()
+        fake = StackFake(running=False, policies={s: 'no' for s in mig.SERVICES})
+        mig.JOURNAL.write_text(json.dumps(journal))
+        out = mig.ROOT / (mig.OUT_PREFIX + OWNER)
+        out.mkdir()
+        (out / 'vol.tar').write_text('x')
+        return fake, out, mig.JOURNAL.read_bytes()
+
+    def assertNothingChanged(self, fake, out, journal_bytes, label):
+        self.assertEqual(fake.runner.calls, [], label + ': no docker call (inspect, start or update) may precede the refusal')
+        self.assertEqual(mig.JOURNAL.read_bytes(), journal_bytes, label + ': the journal is kept byte for byte')
+        self.assertTrue(out.is_dir() and (out / 'vol.tar').read_text() == 'x', label + ': the cold backup is kept')
+        self.assertEqual(fake.policies(), {s: 'no' for s in mig.SERVICES}, label)
+        self.assertEqual(fake.running(), {s: False for s in mig.SERVICES}, label)
+
+    def incomplete(self):
+        base = {'owner': OWNER, 'role': 'source', 'phase': 'backed-up'}
+        cases = {'policies absent': dict(base), 'policies null': dict(base, policies=None),
+                 'policies empty': dict(base, policies={}), 'policies a list': dict(base, policies=[]),
+                 'policies a string': dict(base, policies=''),
+                 'only the manager': dict(base, policies={'manager': 'always'}),
+                 'three plus an unknown service': dict(base, policies=dict(self.FULL, nginx='always')),
+                 'a value that is a number': dict(base, policies=dict(self.FULL, manager=1)),
+                 'a value that is null': dict(base, policies=dict(self.FULL, indexer=None)),
+                 'a value that is not a policy': dict(base, policies=dict(self.FULL, dashboard='bogus')),
+                 'a value that carries a command': dict(base, policies=dict(self.FULL, dashboard='always; rm -rf /'))}
+        for missing in mig.SERVICES:
+            cases['without the ' + missing + ' policy'] = dict(base, policies={s: v for s, v in self.FULL.items() if s != missing})
+        return cases
+
+    def test_a_source_journal_without_one_policy_per_service_is_refused_before_anything_starts(self):
+        for label, journal in self.incomplete().items():
+            with self.subTest(label), Sandbox():
+                fake, out, before = self.kept(journal)
+                with self.assertRaises(mig.Refused) as raised:
+                    fake.host().resume_source(OWNER)
+                self.assertIn(self.PHRASE, str(raised.exception), label)
+                self.assertNothingChanged(fake, out, before, label)
+
+    def test_the_same_refusal_comes_out_of_main_as_a_typed_refused(self):
+        for label in ('policies absent', 'only the manager', 'a value that is not a policy'):
+            with self.subTest(label), Sandbox():
+                fake, out, before = self.kept(self.incomplete()[label])
+                stdout = io.StringIO()
+                with unittest.mock.patch.object(mig, 'Runner', lambda: fake.runner), \
+                        unittest.mock.patch.object(mig.os, 'geteuid', lambda: 0), contextlib.redirect_stdout(stdout):
+                    code = mig.main(['resume-source', '--owner', OWNER])
+                result = json.loads(stdout.getvalue())
+                self.assertEqual((code, result['error_kind']), (1, 'refused'), label)
+                self.assertIn(self.PHRASE, result['error'], label)
+                self.assertNothingChanged(fake, out, before, label)
+
+    def test_a_journal_of_this_run_that_is_not_a_source_journal_is_refused(self):
+        for label, journal in (('a target journal', {'owner': OWNER, 'role': 'target', 'phase': 'restoring', 'policies': self.FULL}),
+                               ('no role', {'owner': OWNER, 'phase': 'stopped', 'policies': self.FULL}),
+                               ('a target journal without policies', {'owner': OWNER, 'role': 'target', 'phase': 'started'})):
+            with self.subTest(label), Sandbox():
+                fake, out, before = self.kept(journal)
+                with self.assertRaises(mig.Refused) as raised:
+                    fake.host().resume_source(OWNER)
+                self.assertIn('not a source journal', str(raised.exception), label)
+                self.assertNothingChanged(fake, out, before, label)
+
+    def test_a_complete_journal_is_the_passing_twin_of_every_refusal(self):
+        # The same fixture shape as the refusals, one policy per container and nothing else different.
+        with Sandbox():
+            fake, out, _ = self.kept({'owner': OWNER, 'role': 'source', 'phase': 'backed-up', 'policies': self.FULL})
+            result = fake.host().resume_source(OWNER)
+            self.assertTrue(result['verified'])
+            self.assertEqual(fake.policies(), self.FULL)
+            self.assertEqual(fake.running(), {s: True for s in mig.SERVICES})
+            self.assertFalse(out.exists())
+            self.assertFalse(mig.JOURNAL.exists())
+
+    def test_what_stop_source_wrote_and_the_later_phases_carried_forward_is_complete_and_is_restored(self):
+        # The round trip the tightening must not break: the only writer of `policies` is stop-source, and every later
+        # phase carries them forward, so the journal resume-source reads after a backup is complete.
+        with Sandbox(), source_host_room():
+            claim()
+            fake = StackFake(policies=self.FULL)
+            stop(fake)
+            fake.host().journal(OWNER, 'source', 'backed-up')
+            recorded = json.loads(mig.JOURNAL.read_text())
+            self.assertEqual(recorded['phase'], 'backed-up')
+            self.assertEqual(recorded['policies'], self.FULL)
+            out = mig.ROOT / (mig.OUT_PREFIX + OWNER)
+            out.mkdir()
+            result = fake.host().resume_source(OWNER)
+            self.assertTrue(result['verified'])
+            self.assertEqual(fake.policies(), self.FULL)
+            self.assertEqual(fake.running(), {s: True for s in mig.SERVICES})
+            self.assertFalse(out.exists())
+            self.assertFalse(mig.JOURNAL.exists())
+
+    def test_no_journal_and_another_runs_journal_keep_the_behaviour_they_had(self):
+        # Deliberately unchanged: with no journal there is nothing recorded to judge (a stack that stop-source never
+        # touched is a verified no-op), and another run's journal is neither restored from nor deleted.
+        with Sandbox():
+            claim()
+            fake = StackFake(policies={s: 'always' for s in mig.SERVICES})
+            self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+            self.assertEqual(fake.calls('docker', 'start') + fake.calls('docker', 'update'), [])
+        with Sandbox():
+            claim()
+            fake = StackFake(running=False, policies={s: 'no' for s in mig.SERVICES})
+            mig.JOURNAL.write_text(json.dumps({'owner': OTHER, 'role': 'target', 'phase': 'started'}))
+            fake.host().resume_source(OWNER)
+            self.assertTrue(mig.JOURNAL.exists())
+
+
+class StageVerifyControls(unittest.TestCase):
+    """stage-verify (B): what arrived in the staging directory is exactly the backup the manifest describes. Each
+    refusal is one change to an otherwise passing staged directory, so the pass control is the same directory untouched."""
+
+    VOLUME, COMPOSE = 'single-node_wazuh_etc', 'compose'
+
+    def staged(self, owner=OWNER, mutate=None):
+        """A staged directory as `send` leaves it: a manifest with its checksum, and a tar and a file list per tree."""
+        mig.STAGING.mkdir(parents=True)
+        trees = []
+        for kind, name, tar_name in (('volume', self.VOLUME, 'vol-' + self.VOLUME + '.tar'), ('compose', self.COMPOSE, 'compose.tar')):
+            files_name = 'files-' + name + '.json'
+            (mig.STAGING / tar_name).write_bytes(b'tar bytes of ' + name.encode())
+            (mig.STAGING / files_name).write_text(json.dumps({'a': {'size': 1}}))
+            trees.append({'kind': kind, 'name': name, 'tar': tar_name, 'tar_sha256': mig.digest(mig.STAGING / tar_name),
+                          'files': files_name, 'files_sha256': mig.digest(mig.STAGING / files_name), 'labels': {}})
+        manifest = {'version': 1, 'owner': owner, 'trees': trees}
+        if mutate:
+            mutate(manifest)
+        self.write_manifest(manifest)
+        return manifest
+
+    @staticmethod
+    def write_manifest(manifest):
+        (mig.STAGING / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True))
+        (mig.STAGING / 'manifest.sha256').write_text(mig.digest(mig.STAGING / 'manifest.json') + '\n')
+
+    @staticmethod
+    def flip(path):
+        data = bytearray(path.read_bytes())
+        data[0] ^= 0x01
+        path.write_bytes(bytes(data))
+
+    def refused(self, text, owner=OWNER):
+        with self.assertRaises(mig.Refused) as raised:
+            mig.Host(FakeRunner()).stage_verify(owner)
+        self.assertIn(text, str(raised.exception))
+
+    def test_a_staged_directory_that_matches_its_manifest_passes(self):
+        with Sandbox():
+            self.staged()
+            self.assertEqual(mig.Host(FakeRunner()).stage_verify(OWNER), {'ok': True, 'trees': 2})
+
+    def test_one_flipped_byte_in_any_staged_tar_or_file_list_is_refused_and_names_the_file(self):
+        for name in ('vol-' + StageVerifyControls.VOLUME + '.tar', 'files-' + StageVerifyControls.VOLUME + '.json', 'compose.tar', 'files-compose.json'):
+            with self.subTest(name), Sandbox():
+                self.staged()
+                self.flip(mig.STAGING / name)
+                self.refused('a staged file does not match its checksum (' + name + ')')
+
+    def test_a_manifest_that_changed_after_its_checksum_was_written_is_refused(self):
+        with Sandbox():
+            self.staged()
+            path = mig.STAGING / 'manifest.json'
+            path.write_text(path.read_text() + ' ')
+            self.refused('the staged manifest is missing or does not match its checksum')
+        with Sandbox():
+            self.staged()
+            (mig.STAGING / 'manifest.json').unlink()
+            self.refused('the staged manifest is missing or does not match its checksum')
+
+    def test_a_manifest_that_is_consistent_but_not_this_migrations_is_refused(self):
+        with Sandbox():
+            self.staged(owner=OTHER)
+            self.refused('the staged backup does not belong to this migration')
+        with Sandbox():
+            self.staged()
+            self.refused('the staged backup does not belong to this migration', owner=OTHER)
+        with Sandbox():
+            self.staged(mutate=lambda m: m.update(version=2))
+            self.refused('the staged backup does not belong to this migration')
+
+    def test_an_unsafe_name_in_a_consistent_manifest_is_refused(self):
+        with Sandbox():
+            self.staged(mutate=lambda m: m['trees'][0].update(tar='../escape.tar'))
+            self.refused('unsafe name in the staged manifest')
+        with Sandbox():
+            self.staged(mutate=lambda m: m['trees'][0].update(name='bad/name'))
+            self.refused('unsafe volume name in the staged manifest')
+
+    def test_a_file_the_manifest_does_not_list_is_refused(self):
+        with Sandbox():
+            self.staged()
+            (mig.STAGING / 'extra.tar').write_text('x')
+            self.refused('the staging directory does not hold exactly the backup')
+
+
 class RetireSourceControls(unittest.TestCase):
     def stopped(self, policies='no'):
         claim()
@@ -1181,7 +1394,10 @@ class VersionAndRescueCleanupControls(unittest.TestCase):
             for d in (mine, theirs):
                 d.mkdir()
                 (d / 'vol.tar').write_text('x')
-            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'stopped'}))
+            # What stop-source writes: one recorded policy per container (a journal without them is refused, see
+            # SourceJournalPoliciesControls).
+            mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'source', 'phase': 'stopped',
+                                               'policies': {'manager': 'always', 'indexer': 'always', 'dashboard': 'always'}}))
             fake = StackFake(running=False)
             fake.host().resume_source(OWNER)
             self.assertFalse(mine.exists())

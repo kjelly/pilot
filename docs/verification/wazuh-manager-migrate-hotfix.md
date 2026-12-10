@@ -145,7 +145,7 @@
   8. **split-brain 防護**：搬完之後對 A 跑 `wazuh-manager-apply.yml`，被 `migrated-away.json` 擋下，三個容器維持停止。
   9. **A 的容量不足**：讓 A 的 `/var/backups/pilot/wazuh` 所在檔案系統的剩餘空間小於冷備份需要的量，整次在 Play A 被拒絕（訊息 `insufficient backup capacity before downtime`），A 的三個容器全程未停、重啟政策未改；另在停機前一刻讓空間不夠（writer 之下的再判斷）同樣在任何變更之前拒絕，A 沒有 journal。
   10. **停機後、切換前失敗且 B 的容器停不掉**：A 維持停止，兩台的 writer claim 與 journal 保留，輸出為 `PILOT_MIGRATE_RESCUE … target_stopped=no source_resumed=no … claims_kept=yes` 與 `PILOT_MIGRATE_CLEANUP … source_journal=kept target_journal=kept`，指令說回復沒有全部證實、journal 還在、不要重跑，且不說任何「沒有殘留」「已清除」「已釋放」。
-  11. **回復過程中 journal 或重啟政策還原失敗**：A 沒有被證明回復，不清 B、不釋放 claim。
+  11. **回復過程中 journal 或重啟政策還原失敗**：A 沒有被證明回復，不清 B、不釋放 claim。journal 缺任何一個容器的原重啟政策（`policies` 不是剛好 manager、indexer、dashboard 各一個可用值，或這次 run 的 journal 不是 source journal）時，`resume-source` 在啟動任何容器之前拒絕：A 沒有被證明回復，B 不清，claim 保留，journal 與冷備份保留。
   12. **切換之後的 bookkeeping 失敗**：`migrated-away.json` 寫成之後 journal 清除、暫時金鑰移除或 writer 釋放失敗（回傳碼非 0，或那台主機連不上），不進 rescue、不啟動 A、不執行任何切換前的回復；其他主機上的善後與 agent 切換照常完成；`PILOT_MIGRATE_CLEANUP` 對沒做完的項目回報 `left`，最後一個 play 指名那台主機與項目並讓 run 失敗（不是綠燈）。
   13. **沒有 Active agent 的搬移**：搬移前 A 沒有任何 Active 的 agent，marker 的 `active_agent_ids` 是 `[]`，C13 回 0（沒有東西要等）；欄位不存在或含非數字的 id 時回 1。
   14. **搬移沒有完成時不動 agent**：Play B 在切換點之前被截斷（例如來源主機連不上，any_errors_fatal 下連不上的主機不會讓後面的 play 停下），Play C 拒絕（`The stack move did not finish in this run`），沒有任何 agent 的別名被改、`wazuh-agent` 沒被重啟、沒有 claim 被釋放。
@@ -187,3 +187,4 @@
 | 2026-12-08 | #532 | 收緊（不放寬）：`PILOT_MIGRATE_CLEANUP` 的 journal 欄位在清除任務沒有執行時不再回報 `na`（`kept`／`cleared`／`left`），報告不再說比 marker 證明的更多；playbook 印出的文字不再提到 marker 名稱（指令以名稱計數解析）。checklist row 與 Expected 沒有變動 |
 | 2026-12-09 | — | 合併 main 後（#475 的 `agent-start-budget-ensure` 守衛 `TestRegression_WazuhAgentStartBudgetPrecedesEveryStartSite` 指名 Play C 的 agent 重啟）：重啟之前先取得該 agent 的 writer claim 並確保啟動預算 drop-in，重啟後釋放；沒有 checklist row、command、Expected 或變數契約變更 |
 | 2026-12-09 | #532 | 收緊（不放寬）：`stop-source` 在 writer 之下、第一個變更之前重讀 A 的原生版本、三個容器的 image 身分、主機 rsyslog reader 與 `migrated-away.json`，與操作者確認的（`pilot_migrate_confirmed_version`、Play A 記錄的 `migrate_info.images` 的同一個字串）逐項比對，不符以 `its state changed after the plan was shown` 在任何變更之前拒絕（新增 §4 案例 17）；Play A 的版本 gate 保留，B 端的版本 gate 保留。§5 新增 M4（B 的狀態在 claim 之下不重判，後續工作）。沒有 checklist row、command、Expected 或變數契約的名稱變更 |
+| 2026-12-10 | #532 | 收緊（不放寬）：`resume-source` 只接受這次 run 的 source journal 剛好記錄 manager、indexer、dashboard 各一個可用重啟政策；缺任何一個（缺、null、空、子集、多出未知服務、值不可用）或 journal 不是 source journal 時，在啟動任何容器、更新任何政策之前拒絕，journal 與冷備份保留（§4 案例 11 加上這一項）。原本只檢查「有記錄的 key」，缺的容器會被留在 `restart=no` 卻回報已證實回復。checklist row、command 與 Expected 沒有變動 |

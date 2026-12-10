@@ -24,9 +24,11 @@ Actions (A = source, B = target)
                       identities, no host reader, no migrated-away marker) and the capacity, all before any change;
                       then record and set restart policy no, stop manager, dashboard, let the indexer settle,
                       record counts, stop indexer
-  resume-source    A  undo stop-source before the cutover: refuses once migrated-away.json exists; starts the
-                      stack, restores the recorded restart policies, and deletes the journal and the cold backup
-                      only after the running stack was verified
+  resume-source    A  undo stop-source before the cutover: refuses once migrated-away.json exists, and refuses
+                      (nothing started, journal and cold backup kept) when this run's journal does not record one
+                      valid restart policy for each of manager, indexer and dashboard; starts the stack, restores
+                      the recorded restart policies, and deletes the journal and the cold backup only after the
+                      running stack was verified
   stop-target      B  remove the containers this run created on B and prove none is left
   backup           A  manifest every tree, tar it, checksum everything
   send             A  stream the backup to B (--probe sends an empty archive)
@@ -112,6 +114,29 @@ class Refused(RuntimeError):
 def typed_error(kind, text):
     assert kind in ('refused', 'native')
     return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:300], 'error_kind': kind}
+
+
+def recorded_policies(mark, owner):
+    """The restart policies this run's source journal recorded: exactly one per container in SERVICES, each a usable
+    `docker update --restart=` argument; None when the journal is absent or another run's (not this run's to restore).
+
+    stop-source writes all three before its first `docker update`, and every later phase carries them forward, so a
+    journal of this run that records fewer (none, null, {}, a subset), more (an unknown service) or an unusable value
+    cannot come from this helper. Read as "nothing to restore", resume-source would start the stack, delete the
+    journal and the cold backup and report a verified stack while the containers it left at restart=no stay so. This
+    refuses instead, with nothing started and nothing deleted. A journal of this run that is not a source journal is
+    refused for the same reason: resume-source would delete it without having anything to restore from it.
+    """
+    if not mark or mark.get('owner') != owner:
+        return None
+    if mark.get('role') != 'source':
+        raise Refused('the journal of this run is not a source journal; nothing was started and the journal and the cold backup are kept')
+    policies = mark.get('policies')
+    if not isinstance(policies, dict) or set(policies) != set(SERVICES) or not all(
+            isinstance(v, str) and POLICY_ARG.fullmatch(v) for v in policies.values()):
+        raise Refused('the journal does not record one usable restart policy for each of the three containers; '
+                      'nothing was started and the journal and the cold backup are kept')
+    return policies
 
 
 def images_arg(found):
@@ -684,18 +709,18 @@ class Host:
         The cutover is decided by one durable fact, migrated-away.json on this host: once it exists the target owns
         the data and this action refuses, whatever the caller believes (two managers must never hold one client.keys).
         Before it, the stack is started, the restart policies stop-source recorded are put back, and only a stack
-        that is verified running and answering lets the journal and this run's cold backup go.
+        that is verified running and answering lets the journal and this run's cold backup go. A journal of this run
+        must record one valid policy for each of the three containers (recorded_policies): an incomplete one is
+        refused before any docker call, with the journal and the cold backup kept, because the containers it does
+        not cover would stay at restart=no behind a "verified" result.
         """
         if AWAY.exists() or AWAY.is_symlink():
             raise Refused('this host already migrated its Wazuh manager away; refusing to start it')
         self.check_owner(owner)
         self.writer_idle(owner)
-        mark = self.read_journal()
-        mine = mark if mark.get('owner') == owner and mark.get('role') == 'source' else {}
-        policies = mine.get('policies') or {}
-        if not isinstance(policies, dict) or set(policies) - set(SERVICES) or not all(
-                isinstance(v, str) and POLICY_ARG.fullmatch(v) for v in policies.values()):
-            raise Refused('the journal records a restart policy this action cannot restore')
+        policies = recorded_policies(self.read_journal(), owner)
+        mine = policies is not None
+        policies = policies or {}
         found = self.containers()
         missing = [s for s in SERVICES if s not in found]
         if missing:
