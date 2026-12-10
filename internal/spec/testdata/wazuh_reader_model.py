@@ -46,15 +46,18 @@ def proc_root(proc, source):
     return text
 
 
-def process(proc, source, pid, exe='/usr/sbin/rsyslogd', opened=True, cgroup='', maps=None):
+def process(proc, source, pid, exe='/usr/sbin/rsyslogd', opened=True, cgroup='', maps=None, comm=None):
     """One modeled rsyslogd process. maps is its /proc/<pid>/maps text; the default is the
     native capture of a rsyslogd that loaded no imfile (what a disabled or never-configured
-    host runs), so an enabled reader must pass Rsyslog.maps(imfile=True) explicitly."""
+    host runs), so an enabled reader must pass Rsyslog.maps(imfile=True) explicitly.
+    comm is its /proc/<pid>/comm text (kernel shape: at most 15 bytes and a newline); the default is the
+    first 15 bytes of the executable's name, as the kernel derives it."""
     proc=Path(proc);text=proc_root(proc,source);folder=proc/str(pid)
     (folder/'fd').mkdir(parents=True,exist_ok=True);(folder/'fdinfo').mkdir(exist_ok=True)
     (folder/'ns').mkdir(exist_ok=True);(folder/'ns/mnt').touch()
     (folder/'stat').write_text(str(pid)+' (native-model) S '+'0 '*18+'123\n')
     (folder/'mountinfo').write_text(text);(folder/'cgroup').write_text(cgroup)
+    (folder/'comm').write_text((Path(exe).name[:15] if comm is None else comm)+'\n')
     (folder/'maps').write_text(wazuh_models.capture('rsyslog-maps.no-imfile.ubuntu2404.txt') if maps is None else maps)
     for name,target in [('exe',exe),('root','/')]:
         path=folder/name
