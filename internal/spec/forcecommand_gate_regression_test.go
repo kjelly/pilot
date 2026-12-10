@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // The gateway and the Directory install an sshd ForceCommand drop-in that
@@ -360,7 +362,7 @@ func fcHost(t *testing.T, pb fcPlaybook, dir string) (dropin string) {
 		}
 	}
 	for _, f := range []string{filepath.Join(dir, "libexec", filepath.Base(pb.wrapper)), filepath.Join(dir, "bin", "pilot")} {
-		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		if err := execfile.WriteFile(f, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // netGateBase is a valid external receiver configuration on a host whose
@@ -43,7 +45,7 @@ func fakeSSDir(t *testing.T, tcp, udp string) string {
 		if name == "ss" {
 			mode = 0o755
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), mode); err != nil {
+		if err := execfile.WriteFile(filepath.Join(dir, name), []byte(content), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

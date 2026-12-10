@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Issue #473, PR 2: a restic repository per host. Which hosts share a
@@ -457,7 +459,7 @@ func TestRegression_ResticBackupIsolationRowC13(t *testing.T) {
 			}
 			// The fake restic records the repository it was asked for, then answers.
 			shim := "#!/bin/sh\necho \"$@\" >> '" + filepath.Join(dir, "restic.args") + "'\n" + tc.restic + "\n"
-			if err := os.WriteFile(filepath.Join(bin, "restic"), []byte(shim), 0o755); err != nil {
+			if err := execfile.WriteFile(filepath.Join(bin, "restic"), []byte(shim), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			cmdText := strings.ReplaceAll(command, "/etc/pilot/restic-env", envPath)

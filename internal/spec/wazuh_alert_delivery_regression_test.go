@@ -197,17 +197,7 @@ func TestRegression_WazuhNativeImfileDeliveryAndRotation(t *testing.T) {
 	}
 	// A private byte-identical copy avoids the host's path-attached AppArmor
 	// profile; VM tests separately exercise the installed confined service.
-	binary, err := exec.LookPath("rsyslogd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	binaryBytes, err := os.ReadFile(binary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "rsyslogd"), binaryBytes, 0755); err != nil {
-		t.Fatal(err)
-	}
+	privateDaemonCopy(t, "rsyslogd", root)
 	const harness = `import json,os,pathlib,runpy,socket,subprocess,sys,time,uuid
 root=pathlib.Path(sys.argv[1]); (root/'source/alerts').mkdir(parents=True);(root/'spool/state').mkdir(parents=True)
 source=root/'source/alerts/alerts.json';month=source.parent/'2026/Nov';month.mkdir(parents=True)

@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // This file runs the PRODUCTION first play of playbooks/apply/audit-log-forwarding-apply.yml, with real
@@ -443,7 +445,7 @@ func runAuditScenario(t *testing.T, sc auditScenario) auditObservation {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		if err := execfile.WriteFile(path, []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

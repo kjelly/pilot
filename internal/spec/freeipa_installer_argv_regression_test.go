@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Issue #359: the FreeIPA installers (ipa-server-install, ipa-replica-install,
@@ -218,7 +220,7 @@ func runInstallerArgvTask(t *testing.T, task map[string]any, c installerArgvCase
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, program), []byte(fakeArgvProgram), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, program), []byte(fakeArgvProgram), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	key := commandModuleKey(task)

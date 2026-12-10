@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // netCheck runs playbooks/files/pilot-log-server-network-check against a
@@ -37,7 +39,7 @@ func newNetCheck(t *testing.T) *netCheck {
 		t.Fatal(err)
 	}
 	fake := "#!/bin/sh\ncase \"$1\" in\n-Hlntp) cat \"" + filepath.Join(dir, "ss-tcp") + "\" ;;\n-Hlnup) cat \"" + filepath.Join(dir, "ss-udp") + "\" ;;\n*) exit 2 ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(bin, "ss"), []byte(fake), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, "ss"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	c.setSockets("", "")

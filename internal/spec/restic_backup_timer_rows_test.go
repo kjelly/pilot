@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Behavior tests for the restic-backup.md rows that compare the declared timer
@@ -255,7 +257,7 @@ func shimDir(t *testing.T) string {
 	t.Helper()
 	dir := plainTempDir(t)
 	for name, body := range map[string]string{"systemctl": replaySystemctl, "restic": replayRestic} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+		if err := execfile.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

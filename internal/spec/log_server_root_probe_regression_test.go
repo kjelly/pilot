@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // TestRegression_LogServerProbesUseTheEffectiveRoot runs log-server.md's
@@ -61,12 +63,12 @@ func TestRegression_LogServerProbesUseTheEffectiveRoot(t *testing.T) {
 	fake := "#!/bin/sh\n[ -e " + filepath.Join(dir, "STOPPED") + " ] && exit 0\n" +
 		"case \"$2\" in local6.*) f=audit.log;; *) f=auth.log;; esac\n" +
 		"mkdir -p " + root + "/testhost && printf '%s\\n' \"$3\" >> " + root + "/testhost/$f\n"
-	if err := os.WriteFile(filepath.Join(bin, "logger"), []byte(fake), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, "logger"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// The fake logger delivers at once, so C7/C8 need not wait between
 	// their polls; without this the two refused cases take 6 s each.
-	if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	run := func(command string) string {

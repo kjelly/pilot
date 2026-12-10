@@ -140,18 +140,7 @@ func startNetworkReceiver(t *testing.T, senders []string, mutate func(string) st
 		t.Fatal(err)
 	}
 
-	bin, err := exec.LookPath("rsyslogd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(bin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	daemon := filepath.Join(ctl, "rsyslogd")
-	if err := os.WriteFile(daemon, raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	daemon := privateDaemonCopy(t, "rsyslogd", ctl)
 	if out, err := exec.Command(daemon, "-N1", "-f", h.conf).CombinedOutput(); err != nil {
 		t.Fatalf("rsyslogd -N1 rejects the rendered external receiver drop-in: %v\n%s", err, out)
 	}

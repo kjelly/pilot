@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // After a failed switch the rescue restored the archive, but the old realm
@@ -154,7 +156,7 @@ func TestRegression_RealmReplacementRescueReenrollsTheOldRealm(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, name := range []string{"ipa-client-install", "ipa-rmkeytab", "tar"} {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte(realmStubScript), 0o755); err != nil {
+				if err := execfile.WriteFile(filepath.Join(bin, name), []byte(realmStubScript), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
