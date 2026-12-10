@@ -169,10 +169,19 @@ target run never reads) and `non_execution_exclude` (globs that never count, eve
 when a `non_execution_paths` glob matches). A path matching a `required_paths` glob of
 any required record is never non-execution either. This repository declares agent
 skills (`.agents/**`) and the `.claude/skills/**` symlinks into them, top-level and `docs/`
-Markdown except specs (`docs/verification/**`), Go test files and `.github/**`: the pilot
-binary is built without `*_test.go`, and no playbook, spec, contract or inventory reads
-the others. The manifest is read from the base branch, so a glob added to it takes
-effect for a PR only after it is merged.
+Markdown except specs (`docs/verification/**`), Go test files, `internal/spec/testdata/**` and
+`.github/**`: the pilot binary is built without `*_test.go`, and no playbook, spec, contract or
+inventory reads the others. `internal/spec/testdata/**` holds the captures the `internal/spec`
+Go tests read and the Python harness tests those Go tests launch (CI runs them as native-tool
+tests); nothing outside `internal/spec/*_test.go` reads it (no `go:embed`, no non-test code,
+no Makefile target, no playbook; only comments mention it). It is declared one directory, not
+as `internal/**/testdata/**`: `internal/factcache/factcachetest` is a non-test package that
+`go:embed`s its own `testdata/`, so a wider glob would declare a build input non-execution.
+The glob concerns files imported from the base, not the PR's own edits of them. A record whose
+closure names a file there still needs a new run for it, because the closure-reach test applies
+to every declared non-execution path.
+The manifest is read from the base branch, so a glob added to it takes effect for a PR only
+after it is merged.
 
 For a `kind: target-run` record, with no `target_reuse` at all, the gate accepts the
 original candidate when:
