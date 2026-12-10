@@ -211,7 +211,9 @@ Agent 判讀先讀 command result 或 compact summary：candidate/tree、exit co
 
 - **只帶進 `non_execution_paths`**（`.github/pr-evidence.json` 宣告 target run 不會讀的檔案：
   `.agents/**`、`.claude/skills/**`（skill 的 symlink）、最上層與 `docs/` 的 Markdown
-  （`docs/verification/**` 除外）、Go test 檔、`.github/**`），且都是純 upstream 匯入、
+  （`docs/verification/**` 除外）、Go test 檔、`internal/spec/testdata/**`（`internal/spec`
+  的 Go 測試讀的擷取與它們啟動的 Python harness；只宣告這一個目錄，因為
+  `internal/factcache/factcachetest` 會 `go:embed` 自己的 `testdata/`）、`.github/**`），且都是純 upstream 匯入、
   一般檔案或 symlink、不在 machine record closure 的 files/patterns/unresolved 參考可觸及的
   範圍內：gate 自動沿用，不需 reviewer 盤點；pr-ready 的 independent review 也沿用。
   symlink 只看它指向哪裡：link 自己的路徑已宣告、target 是留在 repo 內的相對路徑，且（不經過其他
