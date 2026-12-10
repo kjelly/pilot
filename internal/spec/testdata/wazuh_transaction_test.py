@@ -273,10 +273,10 @@ class ProcFdTableScanTests(unittest.TestCase):
     COMPONENTS = {'fd', 'fdinfo'}
     # Reviewed scans outside ReaderSource.fds; each says why it is not the closed-set classification of #326.
     ALLOWED = {
-        'agent_socket_gate': '#326: looks up which processes own a given socket inode and compares no two listings of a table, so '
+        'agent_socket_gate': '#561: looks up which processes own a given socket inode and compares no two listings of a table, so '
                              'there is no settling to bound. It skips a whole process when one of its descriptors vanishes '
                              'mid-listing, the same fail-open shape #326 fixed in ReaderSource.fds: a separate defect (a different '
-                             'invariant, the owner of one socket), left to a follow-up Issue and not fixed here',
+                             'invariant, the owner of one socket), tracked in #561 and not fixed here',
     }
 
     @classmethod

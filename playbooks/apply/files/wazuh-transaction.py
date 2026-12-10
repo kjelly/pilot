@@ -2470,7 +2470,9 @@ class ReaderSource:
         prefix is the fixed text the playbook and the hotfix already extract. Everything after it is built from five values and
         nothing else: the pid, the process's comm and exe, the round count and the changed descriptor NUMBERS. comm and exe are
         read best effort from this capability's own proc root ('?' when unreadable: the refusal must still be a Refused) and are
-        controlled by the process, so each is reduced to a typed_error-clean alphabet and cut; cmdline, environ, cwd and the
+        controlled by the process, so each is reduced to a typed_error-clean alphabet and cut; ``fds`` is the symmetric difference of
+        the two listings of a changed round, plus the slot being classified when a descriptor vanished (the ENOENT may have come from
+        that slot's fdinfo or mountinfo rather than from the link itself); cmdline, environ, cwd and the
         targets of the FD links are never read. The result is at most 280 characters, inside typed_error's 300.
         """
         folder = self.proc / str(pid)
