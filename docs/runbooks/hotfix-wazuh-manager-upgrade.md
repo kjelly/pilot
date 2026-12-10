@@ -41,7 +41,7 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
    `planned-upgrade` 且來源等於偵測到的版本；回報 `already-target` 代表偵測之後別的執行已完成升級，這次什麼都不套用（已取消的紀錄，不是錯誤）。
    沒有這一行（即使結束碼是 0）整次拒絕。`--preview-only` 到此為止。
 3. **確認**（預設 No；`--force` 略過）後才套用：coordinator 在 host writer lock 之內**重新**比對 manager 的原生版本（見 §5.4），
-   然後停止 manager、indexer、dashboard，冷備份全部 persistent volume，只把三個官方 image
+   然後停止 manager、indexer、dashboard（同機有 log-shipping 的 `pilot-promtail` 時，先停止它、每個終態再重啟同一個容器，見下面「同機的 log-shipping」），冷備份全部 persistent volume，只把三個官方 image
    換成 4.14.11，驗證原生版本與資料；任何一步失敗就回復舊版本與舊資料並回報。套用必須回報 `upgraded`（來源等於偵測到的版本）或 `already-target`
    （確認之後別的執行已完成升級，這次沒有做升級，輸出不會說「已升級」）。
 4. **事後讀回與驗收**：再讀一次 manager 的原生版本，必須是 4.14.11；接著執行 [wazuh-manager.md](../verification/wazuh-manager.md) 的 **C1、C2、C3、C12**
@@ -81,6 +81,25 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 只做版本升級，不會動轉送設定（實測：[console 觀察](../evidence/wazuh-manager/issue-488-console-observations.md)：rsyslog 行程不變，舊式 `<syslog_output>` 與 `wazuh-csyslogd` 升級後仍在）。本指令絕不遷移或變更轉送設定。
 要改目的地、TLS 或 profile，先完成版本升級，再另跑一般 apply。指令無法得知 manager 屬於哪一種，所以計畫畫面兩種情況都寫明。
 
+### 同機的 log-shipping（`pilot-promtail`，kjelly/pilot#559）
+
+log-shipping 與 Wazuh manager 在同一台主機時，`pilot-promtail` 容器以唯讀 bind mount 把 manager 的 logs volume（`_data`，容器內外路徑相同）掛進去並 tail
+`alerts/alerts.json`。coordinator 內建一個已知唯讀觀察者登記 `KNOWN_OBSERVERS`（目前只有這個容器；不是 inventory 輸入，沒有旗標、vars 檔或答案可以改變）：
+
+- 預覽與套用的 admission 每次都重新、嚴格地驗證它的身分：容器名稱固定、image 倉庫是 `grafana/promtail`、不是 privileged、與 stack 路徑重疊的 mount 恰好一個，而且是
+  logs `_data` 的唯讀同路徑 bind、只認容器的 init process（同一個 cgroup 的其他 process，例如 `docker exec` 起的 shell，不被接納）、它持有的每個 source FD 都是唯讀、
+  不是 `O_PATH`、所在 mount 是唯讀。通過驗證才不被當成「未授權的 source FD 持有者」；預覽只做這項接納，不停止也不啟動任何東西。沒有這個容器、容器沒有掛載 stack 的任何路徑，或容器沒在執行（只記錄，絕不由交易啟動），行為都與沒有 log-shipping 的主機相同。
+- 套用時，coordinator 先把「停止意圖」寫進 journal，再 `docker stop` 這個容器，然後才停止 manager、indexer、dashboard。**所以升級期間 `pilot-promtail` 是停止的，不讀取 Wazuh alerts**；
+  這段期間寫入的 alerts，在容器重新啟動後會被讀到。
+- 升級完成、失敗回復（coordinator 自己的回復）與 break-glass 回復的每個終態，都由同一個步驟重新啟動**同一個容器**（已經在執行就不再 `docker start`），並確認它看到的是主機上目前的 `_data`
+  （回復會換掉目錄；仍指向舊目錄的容器讀的是過期資料），之後才移除 journal。重啟失敗時升級的結果不變，但指令以非 0 結束、journal 與 host writer 保留，見 §5.5。
+- 升級期間不要對這台主機執行 log-shipping 的 `pilot deploy`（它會重建容器）。
+- **沒有驗證**：停機期間的 alerts 是否完整送到 Loki、重啟後追趕時 Loki 是否回 429（rate limit），都沒有驗證。驗證用的拓樸
+  （[wazuh-observer-topology.yaml](../topologies/wazuh-observer-topology.yaml)）沒有部署 Loki，promtail 的 Loki 目標是 `127.0.0.1`，只能證明容器能啟動、接上 logs volume 並讀到 `alerts.json`。
+  不要把「重啟後續讀」當成「Loki 一定完整」；停機期間的告警在 Loki 端是否完整，要自己確認。
+
+驗收契約見 [wazuh-manager.md](../verification/wazuh-manager.md) 的「已知唯讀觀察者」段與 [log-shipping.md](../verification/log-shipping.md) §1.5。
+
 ### 逾時（`--timeout`，預設 2h）
 
 `--timeout` 是每次 ansible 呼叫（唯讀偵測、預覽、套用、事後讀回各自計時）的**上限**，不是預期時間。vm-target 上實測（manager 約 8.7 GiB 的 docker volume，console 觀察見 [issue-488-console-observations.md](../evidence/wazuh-manager/issue-488-console-observations.md)；
@@ -105,6 +124,16 @@ playbook 一律只對那一台跑）、`--stage`、`--staging-attested-within-ho
 | 有被中斷、尚未回復的交易（一般 apply） | `another Wazuh writer owns this host; inspect and explicitly resume if interrupted` |
 | 版本組合不是轉換表列出的 `wazuh_upgrade_only_from` 來源，或 `--upgrade-only-from` 搭配 `--recover` 或沒有 `--upgrade`（只有直接用 `ansible-playbook` 手動帶 `wazuh_upgrade_only_from` 才會碰到） | `upgrade-only source is not a listed central transition source of the target`、`upgrade-only cannot be combined with recovery`、`upgrade-only requires the explicit upgrade authorization` |
 | 有被中斷、尚未回復的交易（hotfix 的偵測階段） | `active Wazuh writer prevents a stable external read`，並指向本文 §5 |
+
+同機有 log-shipping 的 `pilot-promtail`（§2「同機的 log-shipping」）時，另有下列拒絕與處置。這些文字取自 coordinator 的原始碼與它的原生測試（以真實擷取建出的 Docker 模型），**還沒有在 target 上逐一觸發**；
+target 上實際跑過什麼，以 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。除了最後一列，都在 admission 階段拒絕（preview 也會），沒有改動任何東西：
+
+| 情況 | 操作者看到的 typed 文字 | 狀態與處置 |
+|------|------------------------|------------|
+| 有不明的 process 持有 `alerts.json`：主機上的 `tail -F`，或 `docker exec` 進 `pilot-promtail` 起的 shell（同一個 cgroup、但不是容器的 init process，不被接納） | `central refused: unowned process retains a Wazuh producer source FD` | 沒有改動。結束那個 process（或等它結束）後重跑 `--preview-only` |
+| 登記的容器身分或形狀不符：image 倉庫不同、privileged、logs 掛載不是唯讀同路徑 bind 或有多個與 stack 重疊的 mount、init process 的 FD 可寫、不透明或在可寫 mount 上、admission 之後容器被改動、名稱查詢回傳多個容器 | `central refused: known source observer does not match its registered identity`、`central refused: known source observer holds a writable or opaque source FD or one on a writable mount`、`central refused: known source observer changed during source exclusion`、`central refused: known source observer name is ambiguous` | 沒有改動。用 `docker inspect pilot-promtail` 對照 §2 的條件；不符的容器先用 log-shipping 的一般部署重建成登記的形狀，或自行移除該容器（升級後再部署 log-shipping），再重跑 `--preview-only` |
+| 剛過 UTC 00:00 的 Wazuh alerts 輪替之後，持有檔案的 process（含 `pilot-promtail`）還握著已被輪替掉、沒有名字的舊檔案（短暫，預期會發生；持續多久沒有量測） | `central refused: orphan or unknown protected source FD` | 沒有改動。稍後重跑 `--preview-only`。orphan 的判斷刻意不為觀察者放寬，不要為此改 coordinator；任何其他 process 持有不明或已無名字的 alerts 檔也是這個訊息 |
+| 套用已經開始、停止 stack 之前，觀察者被改動（`known source observer changed since it was admitted`）或 `docker stop` 後仍在執行（`known source observer did not stop`），或停止後它的 process 仍持有 alerts 檔 | `central refused: central upgrade failed; previous images, data and availability recovered`；內層原因不顯示（kjelly/pilot#504） | coordinator 自己回復舊 stack 並重啟觀察者（不需要 break-glass）。回復後重跑前，先 `docker inspect pilot-promtail` 找出被改動的地方。回復時重啟失敗則是 §5.5 的情形 |
 
 另外：
 
@@ -145,7 +174,8 @@ spec 定義的 break-glass 參數直接執行 `ansible-playbook`；`pilot hotfix
 實測的做法是在 `switching` 階段用 `SIGSTOP` 凍結、再 `SIGKILL` coordinator 與 controller 端的 hotfix 與 ansible-playbook（注意：coordinator 的行程名稱是
 `/usr/local/sbin/pilot-wazuh-transaction` 與 Ansible 暫存目錄裡的 `wazuh-transaction.py`，用 `pkill -f 'wazuh-[t]ransaction'` 才會兩者都比對到）。此時：
 
-- 三個容器是 exited，`/var/backups/pilot/wazuh/central-active.json` 的 phase 是 `switching`，`writer-active.json` 存在。
+- 三個容器是 exited，`/var/backups/pilot/wazuh/central-active.json` 的 phase 是 `switching`，`writer-active.json` 存在。同機有 log-shipping 的 `pilot-promtail` 時，它在這個狀態也是停止的
+  （journal `observers` 的 `state` 是 `stopped`）；下面的回復指令在 stack 還原之後的終態重啟它，失敗時見 §5.5。
 - 一般 apply（帶或不帶升級變數）被拒絕：`another Wazuh writer owns this host; inspect and explicitly resume if interrupted`；`pilot hotfix --preview-only`
   在偵測階段被拒絕：`active Wazuh writer prevents a stable external read`。
 - 錯的 resume owner 被拒絕（`interrupted writer owner or component does not match`），缺確認旗標被拒絕
@@ -175,6 +205,7 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 
 這種情況 coordinator 自己回復，不需要 break-glass：實測在 indexer 切換到 4.14.11 時被停掉，hotfix 結束碼 1，原因 `central upgrade failed; previous images, data and availability recovered`，
 容器、image id 與 compose 雜湊回到升級前、沒有留下 journal，manager 12/0/0 與 wazuh-fim 33/0/0，冷備份保留；回復後重跑同一個指令成功（6 分 44 秒）。
+同機有 log-shipping 的 `pilot-promtail` 時，coordinator 自己的回復也會在資料還原之後重啟同一個容器（那次實跑的拓樸沒有 `pilot-promtail`，這一點目前只有 coordinator 的原生測試覆蓋）；重啟失敗時見 §5.5。
 
 ### 5.4 偵測之後 manager 的版本變了（確認之後的競態）
 
@@ -188,6 +219,48 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 | 其他版本、全新（沒有 stack）、有 `--recover` | typed 拒絕，沒有任何變更：`manager release changed since it was confirmed`、`upgrade-only found no central stack; a fresh install is not a version-only operation`、`upgrade-only cannot be combined with recovery` |
 
 typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再決定下一步；不要直接重跑 `--force`。
+
+### 5.5 同機 `pilot-promtail` 重啟失敗（stack 的結果成立，journal 與 writer 保留）
+
+只在同機有 log-shipping 的 `pilot-promtail`（§2「同機的 log-shipping」）時才會碰到。coordinator 在寫完終態 phase 之後、移除 journal 之前重啟它停止過的容器；重啟沒成功時，
+指令**不回報成功**，也**不回復已經 commit 的升級**，而是以非 0 結束，並印出下列兩種 typed 文字之一：
+
+| 重啟失敗時交易的終態 | typed 文字 |
+|----------------------|------------|
+| 升級已 commit（stack 在 4.14.11） | `central refused: central upgrade committed but a known source observer it stopped did not restart; journal retained` |
+| 升級失敗並已回復（stack 回到 4.14.1），或停止 stack 之前就回復 | `central refused: central upgrade failed and was recovered, but a known source observer it stopped did not restart; journal retained` |
+
+此時的狀態：
+
+- stack 的結果成立：第一種是 4.14.11、第二種是 4.14.1（兩者的資料與容器都已完成各自的驗證）。指令不印「已升級」，執行紀錄是 `failed`。
+- `/var/backups/pilot/wazuh/central-active.json` 還在，phase 是 `committed`、`recovered` 或 `recovered-before-switch`，`writer-active.json` 也還在，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
+  journal 的 `observers` 欄位記錄它停止的容器；`state` 是 `stop-intent` 或 `stopped` 就是還欠一次重啟。
+- `pilot-promtail` 通常是停止的（也可能是在執行、但接在已被換掉的舊 `_data` 上）。內層原因（容器不見了或被換掉、`docker start` 失敗、啟動後沒有 pid、接在舊的目錄上）不會顯示在 typed 文字裡，要自己看容器。
+
+先檢查（在 manager 主機上以 root）：
+
+```bash
+docker ps -a --filter 'name=^/?pilot-promtail$' --no-trunc --format '{{.ID}} {{.Names}} {{.Status}}'
+docker inspect pilot-promtail --format '{{.Id}} running={{.State.Running}} pid={{.State.Pid}}'
+docker logs --tail 50 pilot-promtail
+python3 -c "import json;d=json.load(open('/var/backups/pilot/wazuh/central-active.json'));print(d['phase'],[(o['name'],o['id'],o['state']) for o in d.get('observers',[])])"
+```
+
+重試：用 §5.1 同一個 break-glass 回復指令（`wazuh_recover=true`，owner 是上面 `central-active.json` 的 `owner` 欄位；staging／prod 要帶與一般 apply 相同的 stage 與確認變數）。
+phase 已是終態，所以回復只會確認 stack 的有效狀態仍與 journal 相符，然後重啟同一個容器（已經在執行就不再 `docker start`）、確認它看到目前的 `_data`，成功才移除 journal 並放掉 writer；
+再失敗會是同一種 typed 文字，journal 與 writer 繼續保留，修好容器後再重跑。
+
+容器被刪除或重建時：journal 記錄的容器 Id 若已不存在，只有「名稱是 `pilot-promtail` 的容器恰好一個、通過與 admission 相同的身分檢查、正在執行、並且已經接在主機上目前的 `_data`」才被接受
+（journal 記為 `replaced`，交易不會替它 `start` 或 `stop`）。所以要先讓這樣一個容器存在：用 log-shipping 的一般部署重建（`pilot deploy --component log-shipping`），確認 `docker inspect` 顯示它在執行，再重跑回復指令。
+任何一項不符（沒有容器、有兩個、image 或掛載與登記的形狀不同、沒在執行、接在舊的目錄上）都會再次拒絕，不會替你啟動或改動它。要手動確認它接在目前的 `_data`（volume 名稱以 `docker inspect pilot-promtail` 的 Mounts 為準，單節點 stack 是 `single-node_wazuh_logs`）：
+
+```bash
+pid=$(docker inspect -f '{{.State.Pid}}' pilot-promtail)
+d=/var/lib/docker/volumes/single-node_wazuh_logs/_data
+stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
+```
+
+限制：這一節的步驟（重試與重建後的重試）只有 coordinator 的原生測試（以真實擷取建出的 Docker 模型）覆蓋，沒有在 target 上實跑；`pilot-promtail` 停止期間的 alerts 在 Loki 端是否完整、追趕時 Loki 是否回 429，仍然沒有驗證。
 
 ## 6. 驗收結果
 
@@ -211,5 +284,6 @@ typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再�
 
 尚未涵蓋、沒有證據的限制：`4.14.9 → 4.14.11`（不在轉換表）、已停用但保留 queue 的 reader 模式的升級、AlmaLinux 等其他作業系統上的 manager、
 資料量大於測試資料集時的時長與備份大小、每個失敗與回復路徑只各注入一次，以及正式環境實際的 rsyslog build 與 reader 組合（本次沒有碰正式環境）。
+同機有 log-shipping 的 `pilot-promtail` 時的升級（§2「同機的 log-shipping」、§3 的第二張表、§5.5）不在上表任何一列的涵蓋範圍內，那些列都是沒有 `pilot-promtail` 的拓樸；它的 target 結果只以 evidence 為準，Loki 端完整性仍未驗證。
 `wazuh-agent-skew` 有同型的「偵測與套用之間」缺口，另案追蹤。
 Deploy workflow（部署設定 repo）對這個子指令名稱（`operation=hotfix`）的 preview 與 staging gate 也沒有驗證，在部署設定 repo 端。

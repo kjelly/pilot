@@ -145,6 +145,13 @@ downgrade protection. Each attempt keeps a cold backup under `/var/backups/pilot
 automatically (spec section 2, known limitation). An interrupted upgrade leaves a journal that blocks ordinary runs;
 it is recovered only with the break-glass parameters of the spec, on the deployment host.
 
+When log-shipping runs on the same host, its `pilot-promtail` container reads the Wazuh logs volume. The coordinator
+admits that one container as a known read-only observer (the built-in `KNOWN_OBSERVERS` constant, not an inventory
+input), stops it before the stack and restarts the same container at the end of every terminal path; it reads no
+Wazuh alerts meanwhile, and completeness at Loki after the restart is not verified. See
+[hotfix-wazuh-manager-upgrade](hotfix-wazuh-manager-upgrade.md) (section 2, the refusals in section 3, and
+section 5.5 for a failed restart).
+
 ## 4. 版本交易與 rsyslog 資格化（Issue #491）
 
 中央版本交易會暫停共用的 rsyslog，並把保留的 cursor／queue 交給**同一個 native rsyslog** 日後重播。因此交易在

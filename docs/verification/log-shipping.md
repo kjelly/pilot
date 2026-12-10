@@ -118,7 +118,7 @@
 > 非 privileged、唯一與 Wazuh stack 重疊的 mount 是上述唯讀 bind、process 是 `/usr/bin/promtail`），
 > 每次嚴格驗證後才接納；套用時交易會先 `docker stop` 這個容器、在 commit、rollback 或 recovery 之後
 > 重啟同一個容器並確認它接到目前的 `_data`。**這段期間 Promtail 不讀取也不轉送 Wazuh alerts**
-> （重啟後從 positions 檔記錄的位置續讀，Loki 端只是延遲，不是遺失）；重啟失敗時交易保留 journal
+> （重啟後 Promtail 是否補讀、Loki 是否完整收到停止期間的告警，以及補送時是否出現 429，都沒有驗證）；重啟失敗時交易保留 journal
 > 與 writer 並回報失敗，操作者以 `wazuh_recover=true` 補完。因此：本角色的 container 名稱、image 倉庫、
 > Wazuh logs mount 的形狀（唯讀、同路徑 bind）與「不使用 privileged」是 coordinator 常數的一部分，
 > 改動其中任何一項必須同步 `playbooks/apply/files/wazuh-transaction.py` 的 `KNOWN_OBSERVERS`
