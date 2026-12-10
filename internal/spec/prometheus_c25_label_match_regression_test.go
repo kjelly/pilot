@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Prometheus spec row C25 compares the site Prometheus was configured with
@@ -104,7 +106,7 @@ case "$url" in
   *) echo "unexpected url $url" >&2; exit 22 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "C25_ALERTS_FILE=" + alerts}

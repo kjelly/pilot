@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Harness for the Indexer JVM heap tasks of wazuh-manager-apply.yml (Issue
@@ -269,7 +271,7 @@ func runHeap(t *testing.T, c heapCase) heapResult {
 			t.Fatal(err)
 		}
 		script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HEAP_DOCKER_LOG\"\n" + c.fakeDocker + "\n"
-		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
+		if err := execfile.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "HEAP_DOCKER_LOG="+dockerLog)

@@ -253,18 +253,7 @@ func startSiemReceiver(t *testing.T, mutate func(h *siemReceiverHarness, text st
 
 	// A private byte-identical copy of the daemon avoids the host's
 	// path-attached AppArmor profile, as the Wazuh native harness does.
-	bin, err := exec.LookPath("rsyslogd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(bin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	daemon := filepath.Join(ctl, "rsyslogd")
-	if err := os.WriteFile(daemon, raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	daemon := privateDaemonCopy(t, "rsyslogd", ctl)
 	if out, err := exec.Command(daemon, "-N1", "-f", h.conf).CombinedOutput(); err != nil {
 		t.Fatalf("rsyslogd -N1 rejects the receiver config: %v\n%s", err, out)
 	}

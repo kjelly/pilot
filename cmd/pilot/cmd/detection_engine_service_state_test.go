@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // loadDetectionEnginePlay returns the real install block, its real rescue and the real
@@ -229,7 +231,7 @@ func (h harness) run(t *testing.T) harnessResult {
 		}
 	}
 	write := func(path, content string, mode os.FileMode) {
-		if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		if err := execfile.WriteFile(path, []byte(content), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

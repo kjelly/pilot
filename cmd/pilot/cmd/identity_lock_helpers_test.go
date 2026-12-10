@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/execfile"
 	"github.com/kjelly/pilot/internal/identitylock"
 	"github.com/kjelly/pilot/internal/identitylock/identitylocktest"
 )
@@ -120,7 +121,7 @@ func readEvents(t *testing.T, path string) []string {
 func writeScript(t *testing.T, name, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+	if err := execfile.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return path

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // apparmorLocal is the AppArmor local file log-server writes its rules into.
@@ -430,7 +432,7 @@ func TestRegression_LogServerReceiverProbes(t *testing.T) {
 					"ss":        "#!/bin/sh\nprintf '%s' '" + c.ss + "'\n",
 				}
 				for name, body := range fakes {
-					if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+					if err := execfile.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 						t.Fatal(err)
 					}
 				}

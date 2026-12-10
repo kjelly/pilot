@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // A --check preview does not install docker, so on a host that has never had it
@@ -380,7 +382,7 @@ func newPreviewCell(t *testing.T, ansible string, h previewHarness, inDockerGrou
 		t.Fatal(err)
 	}
 	// systemctl: rc 1 = no docker.service, rc 0 = present.
-	if err := os.WriteFile(filepath.Join(dir, "bin", "systemctl"), []byte(fmt.Sprintf("#!/bin/sh\nexit %d\n", dockerRC)), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(dir, "bin", "systemctl"), []byte(fmt.Sprintf("#!/bin/sh\nexit %d\n", dockerRC)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	inv := "[dcgm-exporter]\nlocalhost ansible_connection=local\n"

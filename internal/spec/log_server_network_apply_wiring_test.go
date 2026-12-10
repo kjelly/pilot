@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // The apply of the external-device syslog receiver decides in three places
@@ -53,8 +55,7 @@ func newNetApply(t *testing.T) *netApply {
 			t.Fatal(err)
 		}
 	}
-	a.write(filepath.Join(a.dir, "bin", "systemctl"), fakeSystemctlShim)
-	if err := os.Chmod(filepath.Join(a.dir, "bin", "systemctl"), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(a.dir, "bin", "systemctl"), []byte(fakeSystemctlShim), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// rsyslog is installed, enabled and running.

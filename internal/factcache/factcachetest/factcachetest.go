@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 //go:embed testdata/dump-jsonfile.json testdata/dump-cache-jsonfile.json
@@ -68,7 +70,7 @@ func fixture(t testing.TB, name string) string {
 
 func write(t testing.TB, path, content string, mode os.FileMode) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+	if err := execfile.WriteFile(path, []byte(content), mode); err != nil {
 		t.Fatal(err)
 	}
 }
