@@ -177,8 +177,9 @@ tests); nothing outside `internal/spec/*_test.go` reads it (no `go:embed`, no no
 no Makefile target, no playbook; only comments mention it). It is declared one directory, not
 as `internal/**/testdata/**`: `internal/factcache/factcachetest` is a non-test package that
 `go:embed`s its own `testdata/`, so a wider glob would declare a build input non-execution.
-A record whose closure names a file there (several older records list it) still needs a new
-run for it, because the closure-reach test applies to every declared non-execution path.
+The glob concerns files imported from the base, not the PR's own edits of them. A record whose
+closure names a file there still needs a new run for it, because the closure-reach test applies
+to every declared non-execution path.
 The manifest is read from the base branch, so a glob added to it takes effect for a PR only
 after it is merged.
 
