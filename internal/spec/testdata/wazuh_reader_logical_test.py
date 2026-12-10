@@ -4,6 +4,7 @@ Real filesystem/proc FDs, native-shaped state and actual private journals/caller
 are used. Docker and systemd leaves in recovery.fixture are explicit models;
 these tests do not certify native queue save, service/MAC or delivery.
 """
+import contextlib
 import copy
 import hashlib
 import json
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import wazuh_transaction_test as existing
@@ -380,6 +382,180 @@ class ProducerOrphanTests(unittest.TestCase):
                     cap.fds(4242, reader=False, producer=False)
                 with self.assertRaisesRegex(w.Refused, 'never classified as a producer'):
                     cap.fds(4242, reader=True, producer=True)
+
+
+class LiveFdTableTests(unittest.TestCase):
+    """kjelly/pilot#326 on the real /proc: a real child process changes its own descriptor table while ReaderSource.fds() scans it.
+
+    The child opens and closes descriptors when it is asked to (one line on its stdin, one answer on its stdout), so every step is
+    ordered and nothing depends on timing. The hooks run once per classification round: ``after`` between a round's classification
+    and its second listing (the child changes the table, so the two listings differ) and ``before`` just before one descriptor is
+    classified (the child closes it, so the kernel answers ENOENT for a slot the listing named: a vanished descriptor of a process
+    that is still alive). The clock is stopped. comm and exe are what the kernel reports for the child, read here independently.
+    """
+    PROGRAM = ('import os,sys\nprint(os.open(sys.argv[1],os.O_RDONLY),flush=True)\n'
+               'for line in sys.stdin:\n'
+               ' word=line.split()\n'
+               ' if word[0]=="open":print(os.open(word[1],os.O_RDONLY),flush=True)\n'
+               ' elif word[0]=="close":os.close(int(word[1]));print("closed",flush=True)\n'
+               ' elif word[0]=="quit":break\n')
+    PREFIX = 'source FD set changed during bounded classification'
+    ROUNDS = 6                                  # the bound (ReaderSource.FD_ROUNDS, pinned in FdTableSettlingTests)
+    SCHEDULE = [0.05, 0.1, 0.2, 0.4, 0.8]
+
+    def live(self, root):
+        source = root / 'source'
+        (source / 'alerts').mkdir(parents=True)
+        (source / 'alerts/alerts.json').write_bytes(b'live\n')
+        child = subprocess.Popen([sys.executable, '-u', '-c', self.PROGRAM, str(source / 'alerts/alerts.json')],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop, child)
+        child.stdout.readline()                      # the child holds the source's current input in one descriptor
+        return source, child
+
+    @staticmethod
+    def stop(child):
+        if child.poll() is None:
+            try:
+                child.stdin.write('quit\n'); child.stdin.flush()
+            except OSError:
+                child.kill()
+        child.wait(timeout=10)
+        try: child.stdin.close()
+        except OSError: pass
+        child.stdout.close()
+
+    @staticmethod
+    def ask(child, command):
+        child.stdin.write(command + '\n'); child.stdin.flush()
+        return child.stdout.readline().strip()
+
+    @contextlib.contextmanager
+    def driven(self, capability, after=None, before=None):
+        calls, sleeps = [], []
+        process, descriptor = capability.process, capability.descriptor
+        def identity(pid):
+            calls.append(1)
+            if after and len(calls) > 1: after(len(calls) - 1)
+            return process(pid)
+        def classify(pid, number, *args, **kwargs):
+            if before: before(len(calls), number)
+            return descriptor(pid, number, *args, **kwargs)
+        with (mock.patch.object(capability, 'process', side_effect=identity),
+              mock.patch.object(capability, 'descriptor', side_effect=classify),
+              mock.patch.object(w.time, 'sleep', side_effect=sleeps.append)):
+            yield types.SimpleNamespace(sleeps=sleeps, rounds=lambda: len(calls) - 1)
+
+    def assertSleeps(self, run, expected):
+        self.assertEqual([round(value, 6) for value in run.sleeps], expected)
+
+    def expected_message(self, child, numbers):
+        comm = (Path('/proc') / str(child.pid) / 'comm').read_text().strip()
+        exe = os.readlink(Path('/proc') / str(child.pid) / 'exe')
+        listed = ','.join(map(str, sorted(map(int, numbers))[:6])) + (',...' if len(numbers) > 6 else '')
+        return comm, exe, ' fds=%s total=%d' % (listed, len(numbers))
+
+    def test_a_real_table_that_changes_for_three_rounds_and_then_settles_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            quiet = capability.fds(child.pid)
+            self.assertEqual(len(quiet), 1)
+            opened = []
+            def after(round):
+                if round <= 3: opened.append(self.ask(child, 'open /dev/null'))
+            with self.driven(capability, after=after) as run:
+                records = capability.fds(child.pid)
+            self.assertEqual(len(opened), 3)
+            self.assertEqual(records, quiet)
+            self.assertEqual(run.rounds(), 4)
+            self.assertSleeps(run, self.SCHEDULE[:3])
+
+    def test_a_real_table_that_never_settles_is_refused_and_names_the_real_process(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            opened = []
+            def after(round): opened.append(self.ask(child, 'open /dev/null'))
+            with self.driven(capability, after=after) as run:
+                with self.assertRaises(w.Refused) as caught:
+                    capability.fds(child.pid)
+            self.assertEqual(run.rounds(), self.ROUNDS)
+            self.assertSleeps(run, self.SCHEDULE)
+            comm, exe, fds = self.expected_message(child, opened)
+            message = str(caught.exception)
+            self.assertTrue(message.startswith('%s: pid=%d comm=[%s] exe=[' % (self.PREFIX, child.pid, comm)), message)
+            self.assertIn(os.path.basename(exe), message)
+            self.assertTrue(message.endswith(fds), message)
+            self.assertEqual(w.typed_error('refused', message)['error'], message)
+
+    def test_a_real_descriptor_that_vanishes_from_a_live_process_is_refused_and_named(self):
+        # The kernel answers ENOENT for a slot the listing named; the process is still the same live process.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            extras = [self.ask(child, 'open /dev/null') for _ in range(8)]
+            def close(round, number):
+                if round <= len(extras) and number == extras[round - 1]: self.ask(child, 'close ' + number)
+            with self.driven(capability, before=close) as run:
+                with self.assertRaises(w.Refused) as caught:
+                    capability.fds(child.pid)
+            self.assertEqual(run.rounds(), self.ROUNDS)
+            self.assertSleeps(run, self.SCHEDULE)
+            comm, exe, fds = self.expected_message(child, extras[:6])
+            message = str(caught.exception)
+            self.assertTrue(message.startswith('%s: pid=%d comm=[%s] exe=[' % (self.PREFIX, child.pid, comm)), message)
+            self.assertTrue(message.endswith(fds), message)
+
+    def test_a_real_vanishing_descriptor_that_stops_vanishing_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            extras = [self.ask(child, 'open /dev/null') for _ in range(8)]
+            quiet = capability.fds(child.pid)
+            def close(round, number):
+                if round <= 2 and number == extras[round - 1]: self.ask(child, 'close ' + number)
+            with self.driven(capability, before=close) as run:
+                records = capability.fds(child.pid)
+            self.assertEqual(records, quiet)
+            self.assertEqual(run.rounds(), 3)
+            self.assertSleeps(run, self.SCHEDULE[:2])
+
+    def test_a_real_process_that_ends_is_gone_not_refused(self):
+        # What the real kernel raises once the process is gone: the callers (source_users) skip exactly these.
+        for moment in ('before', 'after'):
+            with self.subTest(moment=moment), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); source, child = self.live(root)
+                capability = w.ReaderSource(source, root / 'private')
+                extras = [self.ask(child, 'open /dev/null') for _ in range(2)]
+                def end():
+                    child.kill(); child.wait()       # no timeout: Popen.wait(timeout) polls with time.sleep, which is stopped here
+                hooks = ({'before': lambda round, number: end() if child.poll() is None else None} if moment == 'before'
+                         else {'after': lambda round: end() if child.poll() is None else None})
+                with self.driven(capability, **hooks) as run:
+                    with self.assertRaises((FileNotFoundError, ProcessLookupError)):
+                        capability.fds(child.pid)
+                self.assertSleeps(run, [])
+
+    def test_real_regular_file_descriptors_ask_for_the_source_projection_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            unrelated = root / 'unrelated'
+            unrelated.write_bytes(b'not the source\n')
+            for _ in range(60): self.ask(child, 'open ' + str(unrelated))
+            capability = w.ReaderSource(source, root / 'private')
+            real, asked = capability.mounts.project, []
+            def counted(path):
+                if path == capability.source: asked.append(path)
+                return real(path)
+            opened = []
+            def after(round):
+                if round <= 2: opened.append(self.ask(child, 'open /dev/null'))
+            with mock.patch.object(capability.mounts, 'project', side_effect=counted), self.driven(capability, after=after) as run:
+                records = capability.fds(child.pid)
+            self.assertEqual(run.rounds(), 3, 'sixty regular files in each of three rounds')
+            self.assertEqual(len(records), 1, 'only the descriptor on the source is a record')
+            self.assertEqual(len(asked), 1)
 
 
 class HandoffCallerTests(recovery.RecoveryEntryTests):
