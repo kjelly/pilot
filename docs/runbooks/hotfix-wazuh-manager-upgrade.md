@@ -125,7 +125,7 @@ log-shipping 與 Wazuh manager 在同一台主機時，`pilot-promtail` 容器�
 | 版本組合不是轉換表列出的 `wazuh_upgrade_only_from` 來源，或 `--upgrade-only-from` 搭配 `--recover` 或沒有 `--upgrade`（只有直接用 `ansible-playbook` 手動帶 `wazuh_upgrade_only_from` 才會碰到） | `upgrade-only source is not a listed central transition source of the target`、`upgrade-only cannot be combined with recovery`、`upgrade-only requires the explicit upgrade authorization` |
 | 有被中斷、尚未回復的交易（hotfix 的偵測階段） | `active Wazuh writer prevents a stable external read`，並指向本文 §5 |
 
-同機有 log-shipping 的 `pilot-promtail`（§2「同機的 log-shipping」）時，另有下列拒絕與處置。這些文字取自 coordinator 的原始碼與它的原生測試（以真實擷取建出的 Docker 模型），**還沒有在 target 上逐一觸發**；
+同機有 log-shipping 的 `pilot-promtail`（§2「同機的 log-shipping」）時，另有下列拒絕與處置。這些文字取自 coordinator 的原始碼與它的原生測試（以真實擷取建出的 Docker 模型）。已在 target 上觸發過的有：不明 process（容器內 `docker exec` 起的 `tail`、主機上的 `tail -F`、另一個以可寫 bind 掛載的容器）被拒絕、升級已提交後觀察者無法重啟（COMMITTED 文字，journal 與 writer 保留，`wazuh_recover=true` 在修好後完成）、admission 之後 `docker stop` 之前觀察者被改動（RECOVERED 文字，stack 沒被動過，同樣要 break-glass）、被重建的同名容器在回復時被接受；其餘的列（例如 `docker stop` 後仍在執行、回復之後重啟失敗）**還沒有在 target 上逐一觸發**；
 target 上實際跑過什麼，以 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。除了最後一列，都在 admission 階段拒絕（preview 也會），沒有改動任何東西：
 
 | 情況 | 操作者看到的 typed 文字 | 狀態與處置 |
