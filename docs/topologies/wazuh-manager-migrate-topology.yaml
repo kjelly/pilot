@@ -1,0 +1,44 @@
+# Disposable topology for the Wazuh manager migration hotfix
+# (docs/verification/wazuh-manager-migrate-hotfix.md, `pilot hotfix wazuh-manager-migrate`).
+#
+# - wmg-a is the source: docker and the Wazuh manager stack (4.14.1, the repo default), the only
+#   member of group wazuh-manager.
+# - wmg-b is the target: docker only (a fresh host in group docker, NOT in wazuh-manager), with
+#   room for the stack. Both manager-sized hosts have more than the central contract's 8192 MiB.
+# - wmg-agent is one enrolled agent (group wazuh-fim). The migration must move its alias to wmg-b
+#   and the agent must be Active there with the registration it already had.
+#
+# The node names must be unique on the machine that builds the VMs: check `pilot vm-target list`
+# first and rename the nodes here if one is taken.
+services: none
+nodes:
+  - name: wmg-a
+    base_image: ubuntu-24.04
+    memory: 9216
+    vcpus: 4
+    disk: 100
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups: [sandbox, docker, wazuh-manager]
+    wire: ["wmg-b"]
+  - name: wmg-b
+    base_image: ubuntu-24.04
+    memory: 9216
+    vcpus: 4
+    disk: 100
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups: [sandbox, docker]
+    wire: ["wmg-a"]
+  - name: wmg-agent
+    base_image: ubuntu-24.04
+    memory: 2048
+    vcpus: 2
+    disk: 30
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups: [sandbox, wazuh-fim]
+    wire: ["wmg-a", "wmg-b"]

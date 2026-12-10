@@ -34,6 +34,7 @@
 | **Wazuh agent：檔案完整性監控(FIM) + auditd who-data** | [`runbooks/wazuh-fim.md`](./runbooks/wazuh-fim.md) |
 | **`pilot hotfix wazuh-agent-skew`：移除版本比 manager 新的 Wazuh agent，之後可用 `pilot deploy` 重裝** | [`runbooks/hotfix-wazuh-agent-skew.md`](./runbooks/hotfix-wazuh-agent-skew.md) |
 | **`pilot hotfix wazuh-manager-upgrade`：把 Wazuh manager 從 4.14.1 受控升級到 4.14.11（#476 的根因修正）** | [`runbooks/hotfix-wazuh-manager-upgrade.md`](./runbooks/hotfix-wazuh-manager-upgrade.md) |
+| **`pilot hotfix wazuh-manager-migrate`：把 Wazuh manager（含全部資料）從 A 主機冷搬到 B 主機，A 保留且不再被套用** | [`runbooks/hotfix-wazuh-manager-migrate.md`](./runbooks/hotfix-wazuh-manager-migrate.md) |
 | **S3 相容物件儲存（SeaweedFS）** | [`runbooks/seaweedfs-s3.md`](./runbooks/seaweedfs-s3.md) |
 | **跨主機通用備份到 S3（restic），含 FreeIPA 災難復原(DR)演練** | [`runbooks/restic-backup.md`](./runbooks/restic-backup.md) |
 | **被監控主機的監控 agent（node_exporter，強制 Basic Auth）** | [`runbooks/host-monitoring.md`](./runbooks/host-monitoring.md) |

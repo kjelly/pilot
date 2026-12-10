@@ -1,0 +1,60 @@
+# Test fixture for docs/verification/wazuh-manager-migrate-hotfix.md: puts two things on the source that only
+# a real data move can carry to the target, so the chain can prove them there afterwards:
+#   * one document in an index that matches wazuh-alerts-* (the Indexer's own data, not a file we copy)
+#   * one file in the manager's etc volume
+# Not a component. Idempotent: `_create` answers 409 for a document that already exists.
+---
+- name: Seed data on the source that only a real move can carry
+  hosts: wazuh-manager
+  become: true
+  gather_facts: false
+  vars:
+    migrate_seed_doc: pilot-migrate-probe
+    migrate_seed_index: wazuh-alerts-4.x-pilot-migrate
+    migrate_seed_nonce: "pilot-migrate-{{ inventory_hostname }}-nonce"
+    migrate_certs: /usr/share/wazuh-indexer/config/certs
+  tasks:
+    - name: Create the probe document in the Indexer
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - single-node-wazuh.indexer-1
+          - curl
+          - -sk
+          - --cacert
+          - "{{ migrate_certs }}/root-ca.pem"
+          - --cert
+          - "{{ migrate_certs }}/admin.pem"
+          - --key
+          - "{{ migrate_certs }}/admin-key.pem"
+          - -X
+          - PUT
+          - -H
+          - "Content-Type: application/json"
+          - -o
+          - /dev/null
+          - -w
+          - "%{http_code}"
+          - -d
+          - '{"pilot_migrate_probe": "{{ migrate_seed_nonce }}", "@timestamp": "2026-01-01T00:00:00Z"}'
+          - "https://wazuh.indexer:9200/{{ migrate_seed_index }}/_create/{{ migrate_seed_doc }}"
+      register: seed_doc
+      changed_when: seed_doc.stdout == '201'
+      failed_when: seed_doc.stdout not in ['201', '409']
+      when: not ansible_check_mode
+
+    - name: Write the probe file into the manager's etc volume
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - single-node-wazuh.manager-1
+          - sh
+          - -c
+          - >-
+            test "$(cat /var/ossec/etc/pilot-migrate-probe.txt 2>/dev/null)" = "{{ migrate_seed_nonce }}"
+            || { printf %s "{{ migrate_seed_nonce }}" > /var/ossec/etc/pilot-migrate-probe.txt; echo CHANGED; }
+      register: seed_file
+      changed_when: "'CHANGED' in seed_file.stdout"
+      when: not ansible_check_mode
