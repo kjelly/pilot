@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Shared harness for the restic-backup / restic-maintenance behavior tests
@@ -243,7 +245,7 @@ func (h *resticHarness) write(rel, content string, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		h.t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+	if err := execfile.WriteFile(path, []byte(content), mode); err != nil {
 		h.t.Fatal(err)
 	}
 	if err := os.Chmod(path, mode); err != nil {

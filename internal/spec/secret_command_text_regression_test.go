@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // PR #92 review: the replica forwarder task fed ipa_admin_password to kinit
@@ -940,7 +942,7 @@ func runStdinTask(t *testing.T, task map[string]any, c stdinCase, program string
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, program), []byte(fakeProgram), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, program), []byte(fakeProgram), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if c.output != "" {

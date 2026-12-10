@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Issue #168: C3/C4/C5/C6/C7 read what pilot wrote or the first answer, never
@@ -132,7 +134,7 @@ func newC8Env(t *testing.T) *c8Env {
 
 func (e *c8Env) install(t *testing.T, name, script string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(e.bin, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(e.bin, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }

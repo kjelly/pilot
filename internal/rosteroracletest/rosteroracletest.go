@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/execfile"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -273,7 +274,7 @@ func Env(t *testing.T, dir string) []string {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "hostname"), []byte("#!/bin/sh\necho ipa.oracle.test\n"), 0o700); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, "hostname"), []byte("#!/bin/sh\necho ipa.oracle.test\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(dir, "ansible.cfg")

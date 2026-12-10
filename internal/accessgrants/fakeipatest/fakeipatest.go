@@ -24,6 +24,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Failure makes one fake FreeIPA call raise an exception of class Error from
@@ -117,7 +119,7 @@ func (s Scenario) Install(t *testing.T) Env {
 	// would without a private cache.
 	kinit := "#!/bin/sh\ncat > \"" + e.KinitStdin + "\"\necho ticket > \"${KRB5CCNAME#FILE:}\"\n"
 	for name, script := range map[string]string{"kinit": kinit, "ipa": "#!/bin/sh\nexit 0\n"} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+		if err := execfile.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // These tests run the REAL wazuh-fim-agent-skew-hotfix.yml (byte for byte, with its two real task
@@ -291,7 +293,7 @@ func runHotfixWorld(t *testing.T, world hotfixWorld, args ...string) hotfixPlayb
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		if err := execfile.WriteFile(path, []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

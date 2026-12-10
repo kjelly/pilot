@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // loadTaskFile reads a playbooks/apply/tasks file as a task list.
@@ -257,7 +259,7 @@ func TestRegression_LogServerAppArmorReloadScript(t *testing.T) {
 				"  change) echo 832737b8143fc7a41197e9b0661bbc00f6336110524028e025119eb5bc900a11 > " + sha + " ;;\n" +
 				"  fail) echo 'AppArmor parser error' >&2; exit 1 ;;\n" +
 				"esac\n"
-			if err := os.WriteFile(filepath.Join(bin, "apparmor_parser"), []byte(fake), 0o755); err != nil {
+			if err := execfile.WriteFile(filepath.Join(bin, "apparmor_parser"), []byte(fake), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			body := strings.ReplaceAll(scripts[c.mode], "/sys/kernel/security/apparmor/policy/profiles", profiles)

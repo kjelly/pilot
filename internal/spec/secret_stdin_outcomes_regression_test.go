@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // Issue #118, batch 2: the fixtures that set a Kerberos password with
@@ -131,7 +133,7 @@ func TestRegression_KadminCpwOutcomesAreJudgedFromItsOutput(t *testing.T) {
 					}
 				}
 				for name, script := range map[string]string{"kadmin.local": fakeKadminScript, "kinit": fakeProbeKinitScript} {
-					if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+					if err := execfile.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -375,7 +377,7 @@ func TestRegression_AuditLogDummyWriteFailsLoudly(t *testing.T) {
 			if err := os.Mkdir(bin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(bin, "ldapmodify"), []byte(fakeLdapmodifyScript), 0o755); err != nil {
+			if err := execfile.WriteFile(filepath.Join(bin, "ldapmodify"), []byte(fakeLdapmodifyScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			auditFile := filepath.Join(dir, "audit")

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/execfile"
 )
 
 // The effective-value side of the Indexer heap (Issue #505, spec C13): what
@@ -242,8 +244,7 @@ case "$1" in
   *) echo "unexpected docker $*" >&2; exit 9 ;;
 esac
 `
-	writeFile(t, filepath.Join(bin, "docker"), script)
-	if err := os.Chmod(filepath.Join(bin, "docker"), 0o755); err != nil {
+	if err := execfile.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return bin
