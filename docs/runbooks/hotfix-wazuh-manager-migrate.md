@@ -180,7 +180,7 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 不論另一台是否成功），rescue 之後由 `always` 區段釋放，`PILOT_MIGRATE_CLEANUP` 對它回報 `released`，對沒有取得 claim 的那台回報 `na`（那台從沒持有、也不會被釋放）。兩台都取不到時兩台都是 `na`，兩台各自印出失敗。
 這時 `PILOT_MIGRATE_RESCUE` 的三個步驟欄位只有取得 claim 的那台對應的步驟會是 `yes`，沒有 claim 的那台對應的步驟是 `na`（例如只有 B 取得 claim：`target_stopped=yes source_resumed=na target_cleaned=yes`；兩台都取不到：三個都 `na`），
 指令對這種全部 `na` 的回報仍會說「切換沒有發生，已回復」，意思只是沒有任何東西需要回復。連不上的主機也不算取得 claim：rescue 讀不到 A 的標記而什麼都不做時，另一台的 claim 依規則保留，回報 `kept`，依 §5.3 檢查並手動釋放。
-這些行為由 `internal/spec/wazuh_manager_migrate_claim_failure_test.go` 以真實 `ansible-playbook`（假的 coordinator 為每台主機各留一個 claim 檔）鎖住；這一段沒有在 vm-target 實跑。
+這些行為由 `internal/spec/wazuh_manager_migrate_claim_failure_test.go` 以真實 `ansible-playbook`（假的 coordinator 為每台主機各留一個 claim 檔）鎖住；在 vm-target 上實際演練了哪些情形，只以 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準。
 
 **B 在這類 rescue 之後留下的東西**（B 還沒有 journal 時 `cleanup-target` 只清 staging 目錄，不是把 B 還原成從沒碰過）：已 pull 的三個 image、`vm.max_map_count=262144` 的 sysctl 設定、`/etc/hosts` 裡的 `siem-log-server` 那一行（這兩項在 claim 之前寫入）、`/usr/local/sbin/pilot-wazuh-transaction` 與 `coordinator.lock`。這些都是 B 為了成為 manager 主機而準備的，沒有資料；要乾淨移除請自行處理，不要把這一行 rescue 輸出讀成「B 被清乾淨」。
 
