@@ -4,8 +4,9 @@
 # known read-only observer of the logs volume, stop it before the stack and
 # restart it afterwards. Chain: playbooks/test/wazuh-observer-chain.yml.
 # No Loki is deployed: promtail's loki target is 127.0.0.1 in the chain, so the
-# chain only proves that pilot-promtail starts, attaches to the Wazuh logs
-# volume and reads alerts.json; it does not prove delivery to Loki.
+# chain only proves that pilot-promtail starts and attaches to the Wazuh logs
+# volume; whether it reads alerts.json after a stop/start is observed by the
+# hotfix drills of the evidence record, and delivery to Loki is not proven.
 # No cache service dependency: upstream official Wazuh and Promtail images are used.
 nodes:
   - name: i559-obs-mgr

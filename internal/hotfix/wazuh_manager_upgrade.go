@@ -276,8 +276,8 @@ func (p ManagerUpgradePlan) RenderPlan(w io.Writer) {
 		fmt.Fprintln(w, "    若從未有 reader（只用 legacy container 的 <syslog_output>）：只做版本升級，不會動轉送設定")
 		fmt.Fprintln(w, "  • 本指令不會遷移或變更轉送設定")
 		fmt.Fprintln(w, "  • 若同一台主機有 log-shipping 的 pilot-promtail 容器（唯讀掛載 Wazuh 的 logs）：套用時先停止它再停止 manager 的三個容器，")
-		fmt.Fprintln(w, "    並在升級完成、失敗回復或之後的回復處理結束時重新啟動同一個容器；這段期間它不讀取 Wazuh alerts，重啟後從 positions 續讀")
-		fmt.Fprintln(w, "    （Loki 是否完整收到、追趕時是否回 429 尚未驗證）；升級期間不要對這台執行 log-shipping 的 pilot deploy")
+		fmt.Fprintln(w, "    並在升級完成、失敗回復或之後的回復處理結束時重新啟動同一個容器；這段期間它不讀取 Wazuh alerts")
+		fmt.Fprintln(w, "    （重啟後是否補讀停止期間寫入的 alerts、Loki 是否完整收到、追趕時是否回 429 尚未驗證）；升級期間不要對這台執行 log-shipping 的 pilot deploy")
 		fmt.Fprintln(w, "  • 登記表有版本為 (null) 的 agent、未完成的交易，或表外的版本組合時，在停機前就會被拒絕")
 	}
 }

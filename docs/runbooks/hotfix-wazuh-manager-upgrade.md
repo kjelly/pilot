@@ -133,7 +133,8 @@ target 上實際跑過什麼，以 [docs/evidence/wazuh-manager/LATEST.md](../ev
 | 有不明的 process 持有 `alerts.json`：主機上的 `tail -F`，或 `docker exec` 進 `pilot-promtail` 起的 shell（同一個 cgroup、但不是容器的 init process，不被接納） | `central refused: unowned process retains a Wazuh producer source FD` | 沒有改動。結束那個 process（或等它結束）後重跑 `--preview-only` |
 | 登記的容器身分或形狀不符：image 倉庫不同、privileged、logs 掛載不是唯讀同路徑 bind 或有多個與 stack 重疊的 mount、init process 的 FD 可寫、不透明或在可寫 mount 上、admission 之後容器被改動、名稱查詢回傳多個容器 | `central refused: known source observer does not match its registered identity`、`central refused: known source observer holds a writable or opaque source FD or one on a writable mount`、`central refused: known source observer changed during source exclusion`、`central refused: known source observer name is ambiguous` | 沒有改動。用 `docker inspect pilot-promtail` 對照 §2 的條件；不符的容器先用 log-shipping 的一般部署重建成登記的形狀，或自行移除該容器（升級後再部署 log-shipping），再重跑 `--preview-only` |
 | 剛過 UTC 00:00 的 Wazuh alerts 輪替之後，持有檔案的 process（含 `pilot-promtail`）還握著已被輪替掉、沒有名字的舊檔案（短暫，預期會發生；持續多久沒有量測） | `central refused: orphan or unknown protected source FD` | 沒有改動。稍後重跑 `--preview-only`。orphan 的判斷刻意不為觀察者放寬，不要為此改 coordinator；任何其他 process 持有不明或已無名字的 alerts 檔也是這個訊息 |
-| 套用已經開始、停止 stack 之前，觀察者被改動（`known source observer changed since it was admitted`）或 `docker stop` 後仍在執行（`known source observer did not stop`），或停止後它的 process 仍持有 alerts 檔 | `central refused: central upgrade failed; previous images, data and availability recovered`；內層原因不顯示（kjelly/pilot#504） | coordinator 自己回復舊 stack 並重啟觀察者（不需要 break-glass）。回復後重跑前，先 `docker inspect pilot-promtail` 找出被改動的地方。回復時重啟失敗則是 §5.5 的情形 |
+| 套用已經開始、`docker stop` 之前，觀察者被改動（`known source observer changed since it was admitted`：例如被重建、換 image、加 privileged、logs 掛載不見；admission 之後可能隔了數個 image 下載的時間） | `central refused: central upgrade failed and was recovered, but a known source observer it stopped did not restart; journal retained`（文字說它「停止過」，實際上這種情況它**沒有被停止也沒有被啟動**；內層原因不顯示，kjelly/pilot#504） | stack 沒有被動過（回到 4.14.1，沒有留下新容器），但 journal 與 host writer 保留，一般 apply 與 hotfix 都被拒絕，**需要 §5.5 的 break-glass**（`wazuh_recover=true`）：先用 `docker inspect pilot-promtail` 找出被改動的地方並修好或用 log-shipping 的一般部署重建，再跑回復指令 |
+| 套用已經開始、停止 stack 之前，`docker stop` 後觀察者仍在執行（`known source observer did not stop`），或停止後它的 process 仍持有 alerts 檔 | `central refused: central upgrade failed; previous images, data and availability recovered`；內層原因不顯示（kjelly/pilot#504） | coordinator 自己回復舊 stack 並重啟觀察者（不需要 break-glass）。回復後重跑前，先檢查 `pilot-promtail` 為什麼停不下來。回復時重啟失敗則是 §5.5 的情形 |
 
 另外：
 
@@ -236,6 +237,7 @@ typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再�
 - `/var/backups/pilot/wazuh/central-active.json` 還在，phase 是 `committed`、`recovered` 或 `recovered-before-switch`，`writer-active.json` 也還在，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
   journal 的 `observers` 欄位記錄它停止的容器；`state` 是 `stop-intent` 或 `stopped` 就是還欠一次重啟。
 - `pilot-promtail` 通常是停止的（也可能是在執行、但接在已被換掉的舊 `_data` 上）。內層原因（容器不見了或被換掉、`docker start` 失敗、啟動後沒有 pid、接在舊的目錄上）不會顯示在 typed 文字裡，要自己看容器。
+  第二種文字也會出現在「admission 之後、`docker stop` 之前觀察者被改動」的情況（§3 第二張表第一列）：那時容器其實沒有被停止過，stack 也沒有被動過，但 journal 與 writer 同樣保留，處置相同。
 
 先檢查（在 manager 主機上以 root）：
 
