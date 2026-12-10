@@ -85,16 +85,15 @@ rescue 只印一行 `PILOT_MIGRATE_RESCUE cutover=… target_stopped=… source_
 
 ### 5.1 切換點之前失敗（Play A 拒絕、或 Play B 前段失敗）
 
-A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §2 與 §5.4）。下表是開發階段在拋棄式 VM 上製造過並讀回狀態的失敗案例，**是先前 candidate 的
-dev-level 觀察，不是目前 candidate 的驗收**：其中的 rescue 是舊順序（先重啟 A、再清 B）的實作，現行順序與逐步證明由 §2、§5.4 說明，並由本機的真實 `ansible-playbook` 測試鎖住；
-目前 candidate 在 VM 上實際涵蓋了哪些失敗路徑，只以 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準：
+A 的資料從未被修改。rescue 先移除 B 的容器並證明已無，再重新啟動 A 並證明回復，之後才清除 B（見 §2 與 §5.4）。下表是在拋棄式 VM 上製造過並讀回狀態的失敗案例；前三列是先前 candidate 的 dev-level 觀察，最後一列在目前 candidate 上實跑。現行 rescue 的順序與逐步證明由 §2、§5.4 說明，並由本機的真實 `ansible-playbook` 測試鎖住；
+每個 candidate 在 VM 上實際涵蓋了哪些失敗路徑、哪些只是推論，只以 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md) 為準：
 
 | 製造的狀態 | 結果 |
 |------|------|
 | B 已有 `single-node` 的 volume | Play A 拒絕：`the target already has Wazuh central volumes`；A 的 3 個容器沒被動 |
 | A 有 writer marker | Play A 拒絕：`active Wazuh writer prevents a stable external read`；`Stop the source stack` 任務從沒執行 |
 | B 取得的 image ID 與 A 不同（在 B 的 PATH 前面放一個改寫 `docker image inspect` 的 wrapper） | 步驟 ③ 拒絕：`the image the target obtains is not the image the source runs`；A 沒被停，B、金鑰、journal 都清乾淨 |
-| 傳輸中改一個位元組（A 的 PATH 前面放一個翻轉第 100,000,000 個 byte 的 `ssh` wrapper） | `a staged file does not match its checksum (vol-single-node_wazuh_queue.tar)`；（舊順序的 rescue）重啟 A、清 B，A 上沒有留下冷備份與 journal，沒有殘留金鑰 |
+| B 收到的檔案被改一個 byte（B 的 PATH 前面放一個 `tar` wrapper：真實 `tar` 收完之後，翻轉最小的 `vol-*.tar` 中間的一個 byte） | `stage-verify` 拒絕：`a staged file does not match its checksum (vol-single-node_wazuh_var_multigroups.tar)`（要從 Ansible 的輸出讀，指令的摘要不顯示原因）；B 沒有執行 `restore`，rescue 全部 `yes`：A 重新啟動、restart policy 讀回原值，A 上沒有留下冷備份與 journal，B 的 staging、金鑰、journal 與 writer claim 都收乾淨，agent 不變。這是「在 B 上被改動的檔案」，不是傳輸途中的錯誤（途中的錯誤會被 ssh 自己的完整性檢查在 `tar` 之前擋下） |
 
 ### 5.2 切換點之後失敗（agent 切換）
 
@@ -144,7 +143,7 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 6. 釋放 writer：用 `migration-active.json` 或 `writer-active.json` 裡的 `owner` 執行 `pilot-wazuh-transaction writer-release --owner <owner>`（journal 損毀時 owner 取自 `writer-active.json`），
    **最後**才刪掉 `migration-active.json`（步驟 3 讀回確認之後）；A 上這次的冷備份 `migrate-out-<owner>` 是 A 的回復點，確認 A 穩定後再自行處理。
 
-這一段已在 vm-target 上對目前 candidate 實跑兩次（B 的 `docker rm` 被拒、A 的 `docker update --restart=<原值>` 被拒各一次；其中一次另把 journal 弄壞再走步驟 4），結果見 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)；沒有實跑的是 controller 被殺（`always` 區段不執行）後的殘留。
+這一段已在 vm-target 上實跑：目前 candidate 一次（A 的 journal 缺一個容器的 policy，依序做步驟 1、2、4、3、5、6，A 的三個容器讀回 `always` 且在跑，之後的 `--preview-only` 偵測 A 與 B 回到原狀）；先前 candidate 三次（B 的 `docker rm` 被拒、A 的 `docker update --restart=<原值>` 被拒、其中兩次把 journal 弄壞再走步驟 4）。結果與各自的 candidate 見 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)；沒有實跑的是 controller 被殺（`always` 區段不執行）後的殘留。
 
 ### 5.4 rescue 的回報與沒有被證明的回復
 
@@ -181,8 +180,8 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 
 這些行為（rescue 的順序、每一步的判斷、claim 的保留與釋放、切換之後釋放失敗的回報）由 `internal/spec/wazuh_manager_migrate_rescue_test.go` 以真實 `ansible-playbook`
 （兩台 local 主機、假的 helper 與 coordinator）鎖住；切換點之後的善後與跨 play 的行為（連不上的主機、善後某一步失敗、搬移沒完成時不改 agent、釋放決定不讀沒被 rescue 到的主機、agent 主機連不上、
-容量 gate）由 `internal/spec/wazuh_manager_migrate_bookkeeping_test.go` 以同樣的方式（連不上的主機用 ssh 連到關閉的連接埠）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。這些路徑中，下列已在 vm-target 對目前 candidate 實跑並記在 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)：A 容量不足（Play A 與停機當下各一次）、B 啟動後失敗的 rescue 順序與 A 的 restart policy 讀回、
-B 停不下來、journal 損毀、policy 還原失敗、回復已證實但釋放 claim 失敗、切換之後來源或目標連不上、空的 `active_agent_ids`、冷備份期間重啟 docker daemon。
+容量 gate）由 `internal/spec/wazuh_manager_migrate_bookkeeping_test.go` 以同樣的方式（連不上的主機用 ssh 連到關閉的連接埠）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。這些路徑中，下列已在 vm-target 實跑並記在 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)（每一項是在目前 candidate 還是在先前 candidate 上跑的，以 evidence 的兩張表為準，沒有重跑的項目寫明了沿用的理由與限制）：A 容量不足（Play A 與停機當下各一次）、B 收到的檔案被改一個 byte、B 啟動後失敗的 rescue 順序與 A 的 restart policy 讀回、
+B 停不下來、journal 損毀、journal 缺一個容器的 policy（`resume-source` 在啟動任何容器之前拒絕）、policy 還原失敗、回復已證實但釋放 claim 失敗、切換之後來源或目標連不上、空的 `active_agent_ids`、冷備份期間重啟 docker daemon。
 **尚未實跑**：controller 被殺或逾時（`always` 區段不執行）後的殘留、`rescue` 在連不上的主機上的行為、EL 目標。
 
 ## 6. 驗收結果
