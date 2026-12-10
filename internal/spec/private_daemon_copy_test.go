@@ -45,7 +45,8 @@ func privateDaemonCopy(t *testing.T, name, dir string) string {
 // parallel test of the package that starts a command. With a plain os.WriteFile in privateDaemonCopy
 // the run fails with "text file busy" within the first dozens of copies; with execfile.WriteFile it
 // never does. The program is rsyslogd when it is installed (the real case) and true(1) otherwise: the
-// race does not depend on which binary is copied.
+// race does not depend on which binary is copied. Each copy is removed once it has run, so the disk
+// in use stays at one copy per writer, not at all 1000.
 func TestRegression_PrivateDaemonCopyIsRaceFreeUnderAForkStorm(t *testing.T) {
 	program, args := "rsyslogd", []string{"-v"}
 	if _, err := exec.LookPath(program); err != nil {
@@ -71,6 +72,12 @@ func TestRegression_PrivateDaemonCopyIsRaceFreeUnderAForkStorm(t *testing.T) {
 					}
 					copyOf := privateDaemonCopy(t, program, sub)
 					err := exec.Command(copyOf, args...).Run()
+					// Drop the copy as soon as it has run: kept until the subtest ends,
+					// 1000 copies of rsyslogd (about 820 KB each) fill a small tmpfs.
+					// The peak is one copy per writer.
+					if rmErr := os.RemoveAll(sub); rmErr != nil {
+						t.Fatal(rmErr)
+					}
 					ran.Add(1)
 					switch {
 					case err == nil:
