@@ -57,6 +57,12 @@ func alive(pid int) bool {
 
 // pidFrom reads a recorded pid and kills it when the test ends, so a helper
 // that is meant to survive, or one a failing run leaves, never outlives it.
+//
+// It reads the file once, without waiting: the caller must already be past a
+// synchronization point that guarantees the write happened (the writer has
+// exited, a line the fake prints only after recording it was read, or a
+// bounded waitForFile of a file written atomically). Seeing some other
+// process's file, or a timer elapsing, is not one.
 func pidFrom(t *testing.T, path string) int {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -449,14 +455,21 @@ func TestDialerCloseEndsATunnelNobodyClosed(t *testing.T) {
 // that is stalled (its caller gets an error, not ErrDialerClosed) and a held
 // lock (Lost fires).
 func TestDialerCloseEndsARemoteCommandAndAHeldLock(t *testing.T) {
+	// AcquireLock returns as soon as it reads "locked", so the pid file has to
+	// exist (record writes it atomically, tmp then mv) before that line is
+	// printed: recording after it leaves the test reading a file that may not
+	// be there yet.
 	ssh, pids := scriptedSSH(t, `
 case "$*" in
-*flock*) echo locked; record lock $$; exec cat ;;
+*flock*) record lock $$; echo locked; exec cat ;;
 *"hostname -f"*) record fqdn $$; exec sleep 300 ;;
 esac
 exit 99
 `)
 	d := &Dialer{Target: Target{Host: "ipa1.example.test"}, SSH: ssh}
+	// A failing run must not leave the fake ssh sleeping for 5 minutes; a second
+	// Close is harmless.
+	t.Cleanup(d.Close)
 	lock, err := d.AcquireLock(context.Background(), LockOptions{Path: "/etc/ipa"})
 	if err != nil {
 		t.Fatal(err)
