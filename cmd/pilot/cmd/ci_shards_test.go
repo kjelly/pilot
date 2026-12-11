@@ -171,59 +171,49 @@ func TestCIGoShardsCoverAllPackagesExactlyOnce(t *testing.T) {
 	}
 }
 
-func TestCIIntegrationSuitesRemainParallelAndBlocking(t *testing.T) {
+func TestCIGoTestEnforcesContainerAndObserverTests(t *testing.T) {
 	var wf struct {
 		Jobs map[string]struct {
-			Needs    any
-			If       string
-			Timeout  int `yaml:"timeout-minutes"`
-			Strategy struct {
-				FailFast bool `yaml:"fail-fast"`
-				Matrix   yaml.Node
+			Needs any
+			If    string
+			Steps []struct {
+				Name string
+				If   string
+				Run  string
+				Env  map[string]string
 			}
-			Steps []struct{ Run string }
 		}
 	}
 	if err := yaml.Unmarshal([]byte(readCIYAML(t)), &wf); err != nil {
 		t.Fatal(err)
 	}
-	job := wf.Jobs["playbook-integration"]
-	var integrationMatrix struct{ Target []string }
-	if err := job.Strategy.Matrix.Decode(&integrationMatrix); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"alert-rules-test", "identity-noop-test", "identity-ssh-cache-test", "identity-secret-test", "freeipa-server-pool-test", "site-day2-roles-test", "container-host-alias-test"}
-	if !slices.Equal(integrationMatrix.Target, want) || job.Strategy.FailFast {
-		t.Fatal("each required runtime suite must run in its own non-fail-fast matrix job")
-	}
+	job := wf.Jobs["test"]
 	if job.If != "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'" || !slices.Contains(ciNeedsList(job.Needs), "changes") {
-		t.Fatal("runtime reuse must depend on candidate validation")
+		t.Fatal("test job reuse must depend on candidate validation")
 	}
-	mk, err := os.ReadFile(filepath.Join(repoRootForTest(t), "Makefile"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range want {
-		if time.Duration(job.Timeout)*time.Minute < makeTargetTimeoutCaps(t, string(mk), target)+ciGoTestSetupMargin {
-			t.Fatalf("integration job budget does not cover %s and setup", target)
-		}
-		for _, step := range wf.Jobs["playbook-lint"].Steps {
-			if strings.Contains(step.Run, target) {
-				t.Fatalf("%s is still serialized in lint", target)
-			}
-		}
-	}
-	found := false
+	installedRequests, enforcedContainer, ranObserver := false, false, false
 	for _, step := range job.Steps {
-		if step.Run == `make "$TARGET"` {
-			found = true
+		if strings.Contains(step.Run, "pip install") && strings.Contains(step.Run, "requests") {
+			installedRequests = true
+		}
+		if strings.TrimSpace(step.Run) == "make test-race" && step.Env["PILOT_REQUIRE_CONTAINER_TESTS"] == "1" {
+			enforcedContainer = true
+		}
+		if strings.Contains(step.Run, "playbooks/check/files/test_identity_object_observer.py") && step.If == "matrix.group == 'rest'" {
+			ranObserver = true
 		}
 	}
-	if !found {
-		t.Fatal("matrix target must actually execute")
+	if !installedRequests {
+		t.Fatal("test job must install requests for container_host_alias/prometheus tests")
 	}
-	if !slices.Contains(ciNeedsList(wf.Jobs["image"].Needs), "playbook-integration") {
-		t.Fatal("image must wait for integration")
+	if !enforcedContainer {
+		t.Fatal("test job must set PILOT_REQUIRE_CONTAINER_TESTS=1 on make test-race")
+	}
+	if !ranObserver {
+		t.Fatal("test job must run test_identity_object_observer.py on matrix.group == 'rest'")
+	}
+	if !slices.Contains(ciNeedsList(wf.Jobs["image"].Needs), "go-test-results") {
+		t.Fatal("image must wait for go-test-results")
 	}
 	if !slices.Contains(ciNeedsList(wf.Jobs["ci-receipt"].Needs), "image") {
 		t.Fatal("receipt must wait for full image validation")

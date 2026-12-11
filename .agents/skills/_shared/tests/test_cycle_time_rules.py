@@ -1,13 +1,13 @@
 """Consistency and stale-sentence guard for the cycle-time instructions (kjelly/pilot#432, items 2, 1 and 6).
 
 One fact lives in several files: the Coder runs the tests of what it changed and the planned `make skill-test` (the suites
-the change can reach, kjelly/pilot#430; CI runs the full one except for its docs profile) runs once, as the receipt on the committed HEAD (item 2); a commit that was read and scanned is pushed before its review, so CI
+the change can reach, kjelly/pilot#430; CI runs the full one only when a changed path is one a skill suite can read) runs once, as the receipt on the committed HEAD (item 2); a commit that was read and scanned is pushed before its review, so CI
 runs beside it, and the first push of issue-to-pr stays after GATE-PASS (item 1); one Coder dispatch carries every
 request known for the PR (item 6). AGENTS.md section 5.7: two copies of one fact need a consistency test that has been
 seen to fail. SAYS lists, per file, the phrases of each sentence that carries the fact; STALE lists the sentences this
 change replaced, all of them on the base, so this module fails there. Both directions are exercised (section 5.12):
 dropping a phrase is reported, and putting a replaced sentence back is reported. A class-level guard (kjelly/pilot#452)
-requires every sentence that says CI runs the full make skill-test to name its docs profile exception.
+requires every sentence that says CI runs the full make skill-test to name the condition (a changed path a skill suite can read).
 
 This is a consistency and stale-sentence guard only. It does not show that an agent follows the text (a wording test is
 no proof of behaviour, issue-to-pr/references/quality-gate.md): the behaviour scenarios of the change are answered
@@ -21,6 +21,10 @@ from pathlib import Path
 SKILLS = Path(__file__).resolve().parents[4] / ".agents" / "skills"
 RULES_HEADING = "## Pilot: cycle-time rules"
 
+# The one sentence that says how far CI runs make skill-test (scripts/ci-impact.py `needs_skill_tests`, derived and checked
+# against skill_suites.py by scripts/tests/test_ci_impact.py); the files say it in these words.
+CI_RUNS = "CI runs the full make skill-test when a changed path is one a skill suite can read, and skips it otherwise"
+
 # The validation item of the Coder's dispatch envelope: one fact in three files (F2 of the review of 986bf7d9).
 ENVELOPE = ("the tests of what it changed; not the planned make skill-test (Root runs that once, as the receipt)")
 
@@ -32,11 +36,11 @@ SAYS = {
         "the skills it changed: .agents/skills/_shared/local-validation.md",
         "every non-empty change plans it; a path no suite is known to read, such as a Go-only, playbook-only or docs-only "
         "change, selects every suite; otherwise the plan narrows it to the suites the change can reach and prints the "
-        "reason for each; CI runs the full make skill-test except for a change in its docs profile;",
+        "reason for each; " + CI_RUNS + ";",
         "freeze the code and push it (rule 9), review it,",
         "for a skill change, that skill's tests (the planned make skill-test, for the suites the change can reach or for "
         "every suite when a changed path is unknown, deleted or renamed, runs once, as the receipt; CI runs the full make "
-        "skill-test except for a change in its docs profile)",
+        "skill-test when a changed path is one a skill suite can read, and skips it otherwise)",
         "Dispatch it on a commit that is already pushed, except one that adds real captures, which is reviewed first "
         "(cycle-time rule 9)",
         "Push each commit as soon as it has been read and scanned for secrets, before its review and receipts "
@@ -80,13 +84,13 @@ SAYS = {
     "pr-ready/references/roles.md": (
         "for a skill change, the tests of the skills it changed: the one planned make skill-test, for the suites the "
         "change can reach (every suite when a changed path is unknown, deleted or renamed), is the receipt on the "
-        "committed HEAD, and CI runs the full make skill-test except for a change in its docs profile "
+        "committed HEAD, and " + CI_RUNS + " "
         "(.agents/skills/_shared/local-validation.md)",
     ),
     "pr-ready/README.md": (
         "plan 把 make skill-test 縮到變更碰得到的 suites 並印出每個的理由（沒有任何 suite 讀的路徑、刪除、改名、類型變更或 "
         "derivation 失敗則選全部，所以只動 Go、playbook 或文件的變更也計畫完整的 make skill-test；只有空 diff 沒有），"
-        "那個 planned make skill-test 只在 committed HEAD 上以 receipt 跑一次（CI 除了 docs profile 的變更以外都跑完整的 make skill-test）",
+        "那個 planned make skill-test 只在 committed HEAD 上以 receipt 跑一次（CI 在變更的路徑是某個 skill suite 讀得到的路徑時才跑完整的 make skill-test，其餘變更略過）",
         "再派 Reviewer 並跑 receipts，讓 CI 與它們同時進行（Draft 不會被 pr-review-merge 與 merge train 處理；",
         "真實擷取的輸出等審查後才 push",
         "一輪交給一個 Coder（rule 10）",
@@ -111,7 +115,7 @@ SAYS = {
         "failure or a review finding); the first push stays after GATE-PASS",
         "the Coder runs that skill's tests while it works and the planned make skill-test (the suites the change can "
         "reach, with the reason for each, or every suite when a changed path is unknown, deleted or renamed; CI runs "
-        "the full make skill-test except for a change in its docs profile) runs once, as the receipt on the committed HEAD "
+        "the full make skill-test when a changed path is one a skill suite can read, and skips it otherwise) runs once, as the receipt on the committed HEAD "
         "(.agents/skills/_shared/local-validation.md)",
         "Give the Coder every blocker of the review, with any other request known for this Issue, in one dispatch; a "
         "request whose answer changes another goes first",
@@ -134,8 +138,8 @@ SAYS = {
     ),
     "issue-to-pr/README.md": (
         "the planned make skill-test (the suites the change can reach, with the reason for each, or every suite when a "
-        "changed path is unknown, deleted or renamed; CI runs the full make skill-test except for a change in its docs "
-        "profile) runs once, as the receipt on the committed HEAD",
+        "changed path is unknown, deleted or renamed; CI runs the full make skill-test when a changed path is one a skill "
+        "suite can read, and skips it otherwise) runs once, as the receipt on the committed HEAD",
         "one Coder dispatch carries every blocker, with any other request known for the Issue",
         "The first push stays after the gate (a branch with no PR gets no automatic CI; kjelly/pilot#433)",
         "push the scanned commit, repeat test/review while its CI runs and re-check CI on it",
@@ -162,16 +166,18 @@ SAYS = {
         "a deleted, renamed or type-changed path, a path that is not canonical, and any error while deriving the suites, "
         "select all of them (the plain make skill-test); only an empty diff plans no skill command",
         "Keep the plan JSON next to the receipt, for the reviewers",
-        "CI's Skill and repository contracts job skips make skill-test for a change in its docs profile and otherwise runs "
-        "the full make skill-test; Ready requires the job's result",
+        "CI's Skill and repository contracts job runs the full make skill-test when a changed path is one a skill suite "
+        "can read, and skips it otherwise: the step is gated on run_skill_tests",
+        "a change that touches none of them (a Go-only or playbook-only change, for example) skips it. Ready requires the "
+        "job's result",
         "A CI failure in a suite the plan left out is a defect of the selection: repair the selection and the suite, and "
         "never list it as an unrelated_failing_checks entry",
         "pr-review-merge ignores the selection: it runs the full suite on its own candidate",
         "the make skill-test that pr-review-merge runs (its SKILL.md) is a separate gate on a separate candidate",
     ),
-    # kjelly/pilot#452: the planner's docstring says CI runs the whole suite either way except for the docs profile
+    # the planner's docstring says CI runs the whole suite either way, when a changed path is one a skill suite can read
     "_shared/scripts/local_test_plan.py": (
-        "CI runs the whole make skill-test either way, except for a change in its docs profile, which skips it",
+        "CI runs the whole make skill-test either way, when a changed path is one a skill suite can read",
     ),
 }
 
@@ -193,11 +199,16 @@ STALE = (
     "make skill-test for .agents/skills changes",
     "plans all of them when a path is deleted, renamed or unattributed",
     "all of them when the mapping is unknown or a path is deleted or renamed",
-    # kjelly/pilot#452: CI skips make skill-test for a change in its docs profile, so a sentence that stops at "full" may not return
+    # CI skips make skill-test for a change no skill suite reads (it once said "except for a docs profile"), so a sentence
+    # that stops at "full", or names only the docs profile, may not return
     "CI runs the full make skill-test;",                                   # pr-ready SKILL.md cycle-time rule 1
     "CI runs the full make skill-test)",                                   # pr-ready SKILL.md step 3, issue-to-pr SKILL.md, README.md
     "and CI runs the full make skill-test (.agents/skills/_shared/local-validation.md)",  # pr-ready references/roles.md
     "CI 仍跑完整的 make skill-test",                                        # pr-ready README.md
+    "CI runs the full make skill-test except for a change in its docs profile",
+    "CI runs the whole make skill-test either way, except for a change in its docs profile, which skips it",
+    "CI's Skill and repository contracts job skips make skill-test for a change in its docs profile and otherwise runs",
+    "CI 除了 docs profile 的變更以外都跑完整的 make skill-test",
 )
 
 # The numbers other files cite ("cycle-time rule 3", "rule 9"): appended, never renumbered.
@@ -270,18 +281,20 @@ def bad_references(texts, numbers=frozenset(RULE_TITLES)):
 
 
 CI_FULL_SUITE = "CI runs the full make skill-test"
-DOCS_EXCEPTION_WITHIN = 60
+CONDITION = "a skill suite can read"
+CONDITION_WITHIN = 60
 
 
-def docs_exception_problems(texts, within=DOCS_EXCEPTION_WITHIN):
+def condition_problems(texts, within=CONDITION_WITHIN):
     """texts: file -> flat text. One entry per sentence that says CI runs the full make skill-test and does not name the
-    docs profile within `within` characters after it (kjelly/pilot#452: CI skips the step for a change in that profile)."""
+    condition (a changed path a skill suite can read) within `within` characters after it: CI skips the step for any change
+    no suite reads, not only for a docs change (scripts/ci-impact.py needs_skill_tests)."""
     found = []
     for rel, text in texts.items():
         for hit in re.finditer(re.escape(CI_FULL_SUITE), text):
-            if "docs profile" not in text[hit.end():hit.end() + within]:
+            if CONDITION not in text[hit.end():hit.end() + within]:
                 seen = text[hit.start():hit.end() + within]
-                found.append(f"{rel}: says {CI_FULL_SUITE!r} without the docs profile exception: {seen!r}")
+                found.append(f"{rel}: says {CI_FULL_SUITE!r} without the condition {CONDITION!r}: {seen!r}")
     return found
 
 
@@ -335,24 +348,25 @@ class CycleTimeInstructionTests(unittest.TestCase):
                 self.assertTrue(bad_references({"x.md": text}))
         self.assertEqual([], bad_references({"x.md": "cycle-time rules 2 and 5, and cycle-time rule 10"}))
 
-    def test_every_sentence_that_says_ci_runs_the_full_suite_names_its_docs_profile_exception(self):
-        self.assertEqual([], docs_exception_problems(self.cited))
+    def test_every_sentence_that_says_ci_runs_the_full_suite_names_the_condition(self):
+        self.assertEqual([], condition_problems(self.cited))
         sites = sum(text.count(CI_FULL_SUITE) for text in self.cited.values())
         self.assertGreaterEqual(sites, 5, "the scan sees the sentences")
 
-    def test_a_sentence_without_the_docs_profile_exception_is_reported(self):
+    def test_a_sentence_without_the_condition_is_reported(self):
         # built from CI_FULL_SUITE, so the replaced sentences stay spelled out only in STALE
         old = "the planned make skill-test runs once, as the receipt; " + CI_FULL_SUITE + ") runs once"
-        new = ("the planned make skill-test runs once, as the receipt; " + CI_FULL_SUITE
-               + " except for a change in its docs profile) runs once")
-        self.assertEqual(1, len(docs_exception_problems({"x.md": old})))
-        self.assertEqual([], docs_exception_problems({"x.md": new}))
-        # the exception must be near: a later mention of the profile in the same file does not excuse the sentence
-        far = CI_FULL_SUITE + "; " + "and so on, " * 10 + "the docs profile is described below"
-        self.assertEqual(1, len(docs_exception_problems({"x.md": far})))
+        docs_only = old.replace(") runs once", " except for a change in its docs profile) runs once")
+        new = "the planned make skill-test runs once, as the receipt; " + CI_RUNS + ") runs once"
+        self.assertEqual(1, len(condition_problems({"x.md": old})))
+        self.assertEqual(1, len(condition_problems({"x.md": docs_only})), "the old docs-profile wording is not the condition")
+        self.assertEqual([], condition_problems({"x.md": new}))
+        # the condition must be near: a later mention in the same file does not excuse the sentence
+        far = CI_FULL_SUITE + "; " + "and so on, " * 10 + "a skill suite can read it below"
+        self.assertEqual(1, len(condition_problems({"x.md": far})))
         # every occurrence is judged on its own: a correct one does not excuse a later bad one
-        self.assertEqual(1, len(docs_exception_problems({"x.md": new + "; elsewhere: " + old})))
-        self.assertEqual(2, len(docs_exception_problems({"x.md": old, "y.md": old})))
+        self.assertEqual(1, len(condition_problems({"x.md": new + "; elsewhere: " + old})))
+        self.assertEqual(2, len(condition_problems({"x.md": old, "y.md": old})))
 
 
 if __name__ == "__main__":

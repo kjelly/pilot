@@ -4,6 +4,9 @@ The other suites build their own manifests, so nothing there notices a glob in t
 declares a build input non-execution. `internal/spec/testdata/**` is declared because the `internal/spec`
 Go tests and the Python harness tests they launch are its only readers; that holds only while no
 non-test Go code `go:embed`s it. Each declared path has a counterexample that must stay execution.
+
+The embed scan reads every non-test Go file of the tree through `git grep`, which no changed-path list can name, so the `skills`
+job of CI runs this module for every change, with no condition, as `make skill-tree-test` (it is also part of `make skill-test`).
 """
 import fnmatch
 import json

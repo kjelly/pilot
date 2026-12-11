@@ -53,28 +53,17 @@ func TestRegression_IdentityNoopCISelectsEveryCase(t *testing.T) {
 	}
 	var workflow struct {
 		Jobs map[string]struct {
-			Strategy struct{ Matrix yaml.Node }
-			Steps    []struct{ Run, Uses string }
+			Steps []struct {
+				Run, Uses string
+				Env       map[string]string
+			}
 		}
 	}
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
 	}
 	ansible, goSetup, selected := -1, -1, -1
-	job := workflow.Jobs["playbook-integration"]
-	var integrationMatrix struct{ Target []string }
-	if err := job.Strategy.Matrix.Decode(&integrationMatrix); err != nil {
-		t.Fatal(err)
-	}
-	listed := false
-	for _, target := range integrationMatrix.Target {
-		if target == "identity-noop-test" {
-			listed = true
-		}
-	}
-	if !listed {
-		t.Fatal("required integration matrix omits identity-noop-test")
-	}
+	job := workflow.Jobs["test"]
 	for i, step := range job.Steps {
 		if strings.Contains(step.Run, "pip install") && strings.Contains(step.Run, "ansible-core") {
 			ansible = i
@@ -82,12 +71,12 @@ func TestRegression_IdentityNoopCISelectsEveryCase(t *testing.T) {
 		if strings.HasPrefix(step.Uses, "actions/setup-go@") {
 			goSetup = i
 		}
-		if strings.TrimSpace(step.Run) == `make "$TARGET"` {
+		if strings.TrimSpace(step.Run) == "make test-race" && step.Env["PILOT_REQUIRE_CONTAINER_TESTS"] == "1" {
 			selected = i
 		}
 	}
 	if selected < 0 || ansible < 0 || goSetup < 0 || ansible >= selected || goSetup >= selected {
-		t.Fatalf("required identity CI recipe must follow Ansible and Go setup: ansible=%d go=%d recipe=%d", ansible, goSetup, selected)
+		t.Fatalf("required identity CI recipe must follow Ansible and Go setup with PILOT_REQUIRE_CONTAINER_TESTS=1: ansible=%d go=%d recipe=%d", ansible, goSetup, selected)
 	}
 }
 

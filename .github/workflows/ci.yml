@@ -36,6 +36,7 @@ jobs:
       go_test_matrix: ${{ steps.go_matrix.outputs.matrix }}
       go_test_max_parallel: ${{ steps.go_matrix.outputs.max_parallel }}
       profile: ${{ steps.impact.outputs.profile }}
+      run_skill_tests: ${{ steps.impact.outputs.run_skill_tests }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,7 +97,7 @@ jobs:
       # the collections to survive it.
       - name: Install Ansible toolchain and PyYAML (pinned like the delivery image)
         run: |
-          python3 -m pip install "ansible-core==2.19.*" pyyaml
+          python3 -m pip install "ansible-core==2.19.*" pyyaml requests
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
           ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
 
@@ -173,6 +174,7 @@ jobs:
           CI_SHARD_INDEX: ${{ matrix.index }}
           GO_TEST_JSON: '1'
           GO_TEST_REPORT_DIR: .verification/go-shard-${{ matrix.shard }}
+          PILOT_REQUIRE_CONTAINER_TESTS: '1'
         run: make test-race
 
       - name: Upload Go shard evidence
@@ -192,6 +194,10 @@ jobs:
       - name: ansible_callback unit tests
         if: matrix.group == 'rest'
         run: make test-callback
+
+      - name: Identity object observer unit tests
+        if: matrix.group == 'rest'
+        run: python3 -I playbooks/check/files/test_identity_object_observer.py
 
       - name: Go CI evidence runtime tests
         if: matrix.group == 'rest'
@@ -276,7 +282,7 @@ jobs:
   test-ansible-22:
     name: Go test, ansible-core 2.22 (${{ matrix.shard }})
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.changes.outputs.go_test_max_parallel) }}
@@ -301,7 +307,7 @@ jobs:
       # is the only difference, and the pin guard checks that both are what they say.
       - name: Install Ansible toolchain and PyYAML (second supported series)
         run: |
-          python3 -m pip install "ansible-core==2.22.*" pyyaml
+          python3 -m pip install "ansible-core==2.22.*" pyyaml requests
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
           ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
 
@@ -336,6 +342,7 @@ jobs:
           CI_SHARD_INDEX: ${{ matrix.index }}
           GO_TEST_JSON: '1'
           GO_TEST_REPORT_DIR: .verification/go-shard-ansible-22-${{ matrix.shard }}
+          PILOT_REQUIRE_CONTAINER_TESTS: '1'
         run: make test-race
 
       - name: Upload Go shard evidence
@@ -356,7 +363,7 @@ jobs:
   go-test-results-ansible-22:
     name: Verify Go shard execution (ansible-core 2.22)
     needs: [changes, test-ansible-22]
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -408,36 +415,6 @@ jobs:
 
       - name: make playbook-lint
         run: make playbook-lint
-
-  playbook-integration:
-    name: Playbook integration (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [alert-rules-test, identity-noop-test, identity-ssh-cache-test, identity-secret-test, freeipa-server-pool-test, site-day2-roles-test, container-host-alias-test]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install ansible toolchain
-        run: |
-          python3 -m pip install "ansible-core==2.19.*" ansible-lint pyyaml requests
-          ansible-galaxy collection install ansible.posix community.docker community.postgresql community.general
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      # Each Make target retains its required-container flags and assertions.
-      - name: Run integration suite
-        env:
-          TARGET: ${{ matrix.target }}
-        run: make "$TARGET"
 
   root-tests:
     needs: changes
@@ -551,7 +528,7 @@ jobs:
 
       - name: Install Ansible toolchain and PyYAML (pinned like the delivery image)
         run: |
-          python3 -m pip install "ansible-core==2.19.*" pyyaml
+          python3 -m pip install "ansible-core==2.19.*" pyyaml requests
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
           ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
 
@@ -595,10 +572,14 @@ jobs:
       - name: Install tmux
         run: command -v tmux || (sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux)
       - name: Agent skill unit tests (make skill-test)
-        if: needs.changes.outputs.profile != 'docs'
+        if: needs.changes.outputs.run_skill_tests == 'true'
         env:
           PR_LOOP_REQUIRE_TMUX: "1"
         run: make skill-test
+      # No `if:`: these suites read the whole tracked tree (every symlink, every go:embed), which a changed-path list
+      # cannot name, so the run_skill_tests selection above must not skip them (make skill-tree-test).
+      - name: Whole-tree invariants of the skill suites, for every change (make skill-tree-test)
+        run: make skill-tree-test
       - name: Verify skill layout
         run: go test -count=1 -timeout 5m ./cmd/pilot/cmd -run '^TestAgentSkill'
       - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)
@@ -618,8 +599,22 @@ jobs:
     #   pull_request, or a fork -> build only, nothing is pushed
     # :latest is moved only by the promote job below.
     name: pilot-cli image
-    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.changes.outputs.profile == 'full' &&
+      needs.changes.outputs.evidence_only != 'true' &&
+      needs.changes.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.go-test-results.result == 'success' &&
+      needs.playbook-lint.result == 'success' &&
+      needs.root-tests.result == 'success' &&
+      needs.thanos-retention.result == 'success' &&
+      needs.lint.result == 'success' &&
+      needs.pilot-mcp-cross.result == 'success' &&
+      needs.mcp-remote.result == 'success' &&
+      needs.skills.result == 'success' &&
+      (github.event_name == 'pull_request' || (needs.test-ansible-22.result == 'success' && needs.go-test-results-ansible-22.result == 'success'))
     runs-on: ubuntu-latest
     # A cold-cache build took 3 min on 2026-10-27.
     timeout-minutes: 20
@@ -696,7 +691,21 @@ jobs:
   ci-receipt:
     name: Record full candidate validation
     needs: [changes, image]
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    # A job whose `if` has no status function gets an implicit success(), and a
+    # skipped job anywhere in its needs chain skips it: on a pull request
+    # test-ansible-22 and go-test-results-ansible-22 are skipped by design, image
+    # survives that through its own `!failure()`, but this job, further down the
+    # same chain, did not, and ci-results then failed on "ci-receipt: expected
+    # success, got skipped". So it opts out of the implicit check and requires
+    # image to have succeeded itself, which keeps it fail-closed: no successful
+    # image, no receipt (TestCISkippedAncestorsDoNotSkipLaterJobs).
+    if: >-
+      !failure() && !cancelled() &&
+      needs.image.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.changes.outputs.profile == 'full' &&
+      needs.changes.outputs.evidence_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -718,7 +727,7 @@ jobs:
   ci-results:
     name: CI required checks
     if: always()
-    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills, image, ci-receipt]
+    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills, image, ci-receipt]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -729,6 +738,7 @@ jobs:
           CI_PROFILE: ${{ needs.changes.outputs.profile }}
           EVIDENCE_ONLY: ${{ needs.changes.outputs.evidence_only }}
           RECEIPT_REQUIRED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          ANSIBLE_22_REQUIRED: ${{ github.event_name != 'pull_request' }}
         run: python3 scripts/ci-impact.py --check-results
 
   promote:

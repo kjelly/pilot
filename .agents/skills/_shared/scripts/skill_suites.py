@@ -3,7 +3,9 @@
 
 `make skill-test` runs every suite under `.agents/skills/*/tests`. This module derives, from the tests' own code, what each
 suite can read, and maps a diff to the suites that can reach a changed path. It is a PURE module: it parses Python with
-`ast` and walks the file tree, and starts no process and uses no network. CI keeps running the whole `make skill-test`; the
+`ast` and walks the file tree, and starts no process and uses no network. CI never narrows `make skill-test` to a
+selection: it runs the whole target, and only when a changed path is one a suite can read (`scripts/ci-impact.py`
+`needs_skill_tests`; `scripts/tests/test_ci_impact.py` fails when a path `derive` reports is missing from that list). The
 selection only decides what runs before a push, as the local receipt (`local_test_plan.py` prints it).
 
 The invariant: the local receipt runs every skill suite whose tests can import, load or read a changed path; all suites when
@@ -37,7 +39,7 @@ suite failed or no suite was found; the reason names the first such path or caus
 an unknown path. Otherwise `.agents/skills/<S>/...` selects S and every suite whose sources match the path; a suite with an
 unbounded read is selected. The consequence is plain: a Go-only, playbook-only or docs-only change reaches no suite, is an
 unknown path to every suite, and so selects the full suite (the local plan runs the plain `make skill-test` for it); CI's own
-`docs` profile that skips `make skill-test` for such a change is not consulted.
+trigger list, which skips `make skill-test` for such a change, is not consulted.
 
 Two oracles keep the derivation honest. `test_skill_suites.py` loads every suite's test modules under an audit hook and checks
 that every file the LOAD touches is a derived source (it sees import-time reads only). Each suite also records what its own

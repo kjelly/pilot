@@ -231,7 +231,7 @@ func TestCIMakeHelpClaimsAgainstTheRealWorkflow(t *testing.T) {
 	const skillRepoLint = "skill-repo-lint: ## Run the repo-wide Go lints that read .agents/.claude " +
 		"(the skills/docs CI profiles skip the Go shards; CI runs this)\n"
 	got := checkMakeHelpCIClaims(skillTest, ci)
-	if len(got) != 1 || !strings.Contains(got[0], "Makefile target skill-test:") || !strings.Contains(got[0], "needs.changes.outputs.profile != 'docs'") {
+	if len(got) != 1 || !strings.Contains(got[0], "Makefile target skill-test:") || !strings.Contains(got[0], "needs.changes.outputs.run_skill_tests == 'true'") {
 		t.Errorf("the skill-test help from before #507 was not reported against ci.yml: %q", got)
 	}
 	if got := checkMakeHelpCIClaims(skillRepoLint, ci); len(got) != 0 {

@@ -227,28 +227,17 @@ func TestRegression_FreeIPAServerPoolCIRequiresAnsible(t *testing.T) {
 	}
 	var workflow struct {
 		Jobs map[string]struct {
-			Strategy struct{ Matrix yaml.Node }
-			Steps    []struct{ Run, Uses string }
+			Steps []struct {
+				Run, Uses string
+				Env       map[string]string
+			}
 		}
 	}
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
 	}
 	ansible, goSetup, recipe := -1, -1, -1
-	job := workflow.Jobs["playbook-integration"]
-	var integrationMatrix struct{ Target []string }
-	if err := job.Strategy.Matrix.Decode(&integrationMatrix); err != nil {
-		t.Fatal(err)
-	}
-	listed := false
-	for _, target := range integrationMatrix.Target {
-		if target == "freeipa-server-pool-test" {
-			listed = true
-		}
-	}
-	if !listed {
-		t.Fatal("required integration matrix omits freeipa-server-pool-test")
-	}
+	job := workflow.Jobs["test"]
 	for i, step := range job.Steps {
 		if strings.Contains(step.Run, "pip install") && strings.Contains(step.Run, "ansible-core") {
 			ansible = i
@@ -256,11 +245,11 @@ func TestRegression_FreeIPAServerPoolCIRequiresAnsible(t *testing.T) {
 		if strings.HasPrefix(step.Uses, "actions/setup-go@") {
 			goSetup = i
 		}
-		if strings.TrimSpace(step.Run) == `make "$TARGET"` {
+		if strings.TrimSpace(step.Run) == "make test-race" && step.Env["PILOT_REQUIRE_CONTAINER_TESTS"] == "1" {
 			recipe = i
 		}
 	}
 	if recipe < 0 || ansible < 0 || goSetup < 0 || recipe <= ansible || recipe <= goSetup {
-		t.Fatalf("CI's integration job must run the selected target after installing Ansible and Go: ansible=%d go=%d recipe=%d", ansible, goSetup, recipe)
+		t.Fatalf("CI's test job must run make test-race with PILOT_REQUIRE_CONTAINER_TESTS=1 after installing Ansible and Go: ansible=%d go=%d recipe=%d", ansible, goSetup, recipe)
 	}
 }

@@ -17,9 +17,10 @@ import (
 func checkCIImpactWorkflow(body string) string {
 	var wf struct {
 		Jobs map[string]struct {
-			Needs any
-			If    string
-			Steps []struct {
+			Needs   any
+			If      string
+			Outputs map[string]string
+			Steps   []struct {
 				Run string
 				If  string
 				Env map[string]string
@@ -50,28 +51,37 @@ func checkCIImpactWorkflow(body string) string {
 	}
 	env := gate.Steps[1].Env
 	for key, value := range map[string]string{
-		"NEEDS_JSON":       "${{ toJSON(needs) }}",
-		"CI_PROFILE":       "${{ needs.changes.outputs.profile }}",
-		"EVIDENCE_ONLY":    "${{ needs.changes.outputs.evidence_only }}",
-		"RECEIPT_REQUIRED": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}",
+		"NEEDS_JSON":          "${{ toJSON(needs) }}",
+		"CI_PROFILE":          "${{ needs.changes.outputs.profile }}",
+		"EVIDENCE_ONLY":       "${{ needs.changes.outputs.evidence_only }}",
+		"RECEIPT_REQUIRED":    "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}",
+		"ANSIBLE_22_REQUIRED": "${{ github.event_name != 'pull_request' }}",
 	} {
 		if env[key] != value {
 			return "result checker input drift: " + key
 		}
 	}
+	if wf.Jobs["changes"].Outputs["run_skill_tests"] != "${{ steps.impact.outputs.run_skill_tests }}" {
+		return "changes job must expose run_skill_tests output"
+	}
 	if wf.Jobs["skills"].If != "" || !slices.Contains(ciNeedsList(wf.Jobs["skills"].Needs), "changes") {
 		return "skill contract job must run for every profile"
 	}
-	foundSkillTests, foundLayout, foundRepoLint := false, false, false
+	foundSkillTests, foundLayout, foundRepoLint, foundTree := false, false, false, false
 	for _, step := range wf.Jobs["skills"].Steps {
 		if step.Run == "make skill-test" {
-			foundSkillTests = step.If == "needs.changes.outputs.profile != 'docs'"
+			foundSkillTests = step.If == "needs.changes.outputs.run_skill_tests == 'true'"
 		}
 		if strings.Contains(step.Run, "-run '^TestAgentSkill'") {
 			foundLayout = step.If == ""
 		}
 		if step.Run == "make skill-repo-lint" {
 			foundRepoLint = step.If == ""
+		}
+		// The whole-tree readers (every tracked symlink, every go:embed) cannot be named by a changed-path list, so
+		// this step must not take the run_skill_tests selection.
+		if step.Run == "make skill-tree-test" {
+			foundTree = step.If == ""
 		}
 	}
 	if !foundSkillTests || !foundLayout {
@@ -80,8 +90,14 @@ func checkCIImpactWorkflow(body string) string {
 	if !foundRepoLint {
 		return "narrow validation lost the unconditional repo-wide lints that read .agents and .claude (make skill-repo-lint)"
 	}
-	const receiptGuard = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
-	if wf.Jobs["ci-receipt"].If != receiptGuard {
+	if !foundTree {
+		return "narrow validation lost the unconditional whole-tree invariants of the skill suites (make skill-tree-test)"
+	}
+	// The leading status function and the image result are what keep the receipt
+	// from being skipped with the pull-request-skipped 2.22 jobs above image,
+	// and fail-closed when image did not succeed (TestCISkippedAncestorsDoNotSkipLaterJobs).
+	const receiptGuard = "!failure() && !cancelled() && needs.image.result == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
+	if strings.Join(strings.Fields(wf.Jobs["ci-receipt"].If), " ") != receiptGuard {
 		return "only full validation may issue a reusable receipt"
 	}
 	return ""
@@ -100,10 +116,15 @@ func TestCIImpactWorkflowContractCatchesDrift(t *testing.T) {
 		{"mcp-remote, skills, image, ci-receipt]", "mcp-remote, skills, image]", "result gate dependencies"},
 		{"python3 scripts/ci-impact.py --check-results", "echo success", "execute the result checker"},
 		{"NEEDS_JSON: ${{ toJSON(needs) }}", "NEEDS_JSON: '{}'", "input drift"},
-		{"    if: needs.changes.outputs.profile != 'docs'", "    if: false", "lost skill tests"},
+		{"    if: needs.changes.outputs.run_skill_tests == 'true'", "    if: false", "lost skill tests"},
 		{"        run: make skill-repo-lint\n", "        if: needs.changes.outputs.profile == 'full'\n        run: make skill-repo-lint\n", "lost the unconditional repo-wide lints"},
 		{"      - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)\n        run: make skill-repo-lint\n", "", "lost the unconditional repo-wide lints"},
-		{"needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "only full validation"},
+		{"        run: make skill-tree-test\n", "        if: needs.changes.outputs.run_skill_tests == 'true'\n        run: make skill-tree-test\n", "whole-tree invariants"},
+		{"        run: make skill-tree-test\n", "        if: needs.changes.outputs.profile == 'full'\n        run: make skill-tree-test\n", "whole-tree invariants"},
+		{"      - name: Whole-tree invariants of the skill suites, for every change (make skill-tree-test)\n        run: make skill-tree-test\n", "", "whole-tree invariants"},
+		{"      needs.changes.outputs.profile == 'full' &&\n      needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "      needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "only full validation"},
+		{"      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "      github.event_name == 'pull_request' &&", "only full validation"},
+		{"      !failure() && !cancelled() &&\n      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "only full validation"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			if !strings.Contains(body, tc.old) {

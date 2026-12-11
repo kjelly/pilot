@@ -903,8 +903,8 @@ class MakefileTests(unittest.TestCase):
         return found
 
     def test_the_help_text_does_not_say_that_ci_runs_the_suites_because_ci_skips_them_for_a_docs_change(self):
-        # kjelly/pilot#507: the `skills` job runs `make skill-test` only when the profile is not `docs` (ci.yml), so
-        # "CI runs this" in the help was false for a docs-only change; the one place that says which changes
+        # kjelly/pilot#507: the `skills` job runs `make skill-test` only when `run_skill_tests` is true (ci.yml), so
+        # "CI runs this" in the help was false for a change no suite reads; the one place that says which changes
         # (.agents/skills/_shared/local-validation.md) is named instead of a second copy of the claim.
         helps = self.help_lines(MAKEFILE.read_text())
         self.assertIn("skill-test", helps)

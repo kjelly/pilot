@@ -163,28 +163,17 @@ func TestRegression_IdentitySecretCIRequiresAnsible(t *testing.T) {
 	}
 	var workflow struct {
 		Jobs map[string]struct {
-			Strategy struct{ Matrix yaml.Node }
-			Steps    []struct{ Run, Uses string }
+			Steps []struct {
+				Run, Uses, If string
+				Env           map[string]string
+			}
 		}
 	}
 	if err := yaml.Unmarshal(body, &workflow); err != nil {
 		t.Fatal(err)
 	}
-	ansible, setupGo, recipe := -1, -1, -1
-	job := workflow.Jobs["playbook-integration"]
-	var integrationMatrix struct{ Target []string }
-	if err := job.Strategy.Matrix.Decode(&integrationMatrix); err != nil {
-		t.Fatal(err)
-	}
-	listed := false
-	for _, target := range integrationMatrix.Target {
-		if target == "identity-secret-test" {
-			listed = true
-		}
-	}
-	if !listed {
-		t.Fatal("required integration matrix omits identity-secret-test")
-	}
+	ansible, setupGo, recipe, observer := -1, -1, -1, -1
+	job := workflow.Jobs["test"]
 	for i, step := range job.Steps {
 		if strings.Contains(step.Run, "pip install") && strings.Contains(step.Run, "ansible-core") {
 			ansible = i
@@ -192,12 +181,15 @@ func TestRegression_IdentitySecretCIRequiresAnsible(t *testing.T) {
 		if strings.HasPrefix(step.Uses, "actions/setup-go@") {
 			setupGo = i
 		}
-		if strings.TrimSpace(step.Run) == `make "$TARGET"` {
+		if strings.TrimSpace(step.Run) == "make test-race" && step.Env["PILOT_REQUIRE_CONTAINER_TESTS"] == "1" {
 			recipe = i
 		}
+		if strings.Contains(step.Run, "playbooks/check/files/test_identity_object_observer.py") && step.If == "matrix.group == 'rest'" {
+			observer = i
+		}
 	}
-	if recipe < 0 || ansible < 0 || setupGo < 0 || recipe <= ansible || recipe <= setupGo {
-		t.Fatalf("CI recipe must follow Ansible and Go setup: %d %d %d", ansible, setupGo, recipe)
+	if recipe < 0 || ansible < 0 || setupGo < 0 || observer < 0 || recipe <= ansible || recipe <= setupGo {
+		t.Fatalf("CI test job must run make test-race (PILOT_REQUIRE_CONTAINER_TESTS=1) and test_identity_object_observer.py after Ansible and Go setup: %d %d %d %d", ansible, setupGo, recipe, observer)
 	}
 }
 
