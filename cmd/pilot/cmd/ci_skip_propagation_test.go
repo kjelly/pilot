@@ -261,8 +261,7 @@ func ciSimulateSkips(ciYAML string, sc ciSkipScenario) (map[string]ciSkipOutcome
 	}
 	out := map[string]ciSkipOutcome{}
 	state := map[string]int{} // 1 visiting, 2 done
-	var ancestors func(string) (map[string]bool, error)
-	ancestors = func(job string) (map[string]bool, error) {
+	ancestors := func(job string) (map[string]bool, error) {
 		seen := map[string]bool{}
 		var walk func(string) error
 		walk = func(j string) error {
