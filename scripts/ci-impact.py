@@ -36,11 +36,33 @@ SKILL_PREFIXES = (".agents/skills/", ".claude/skills/", ".claude/agents/")
 SKILL_FILES = frozenset({"scripts/pr_loop.py"})
 # Only Markdown below these directories is a documentation change.
 DOC_PREFIXES = ("docs/superpowers/plans/", "docs/superpowers/specs/", "docs/evidence/")
-SKILL_TEST_TRIGGER_PREFIXES = (".agents/", ".claude/")
+# Paths the `skills` job's `make skill-test` can read: a change to none of them skips the step. The list is DERIVED
+# and CHECKED, not trusted: scripts/tests/test_ci_impact.py runs .agents/skills/_shared/scripts/skill_suites.py `derive`
+# (what every suite's tests import, load or read) and fails when a derived file, subtree or glob is not matched here.
+# Every entry below is justified by a derived source:
+#   .agents/ .claude/ .codex/  the suites themselves, their symlinked copies (.claude/skills) and `.codex/**` (role prompts).
+#   files   exact paths read by name (pr-evidence.json and secret-scan.json by the manifest and secret-scan suites, the
+#           evidence-controller image files by the evidence tests, README.md/AGENTS.md/CLAUDE.md/go.mod/Makefile as
+#           documents or project markers, the two secret-fixture Go guards); the Go files and `internal/loginprobe`,
+#           `capture_p24*`, `write_captures` paths are the files `.github/secret-scan.json` exempts, which the secret-scan
+#           suite reads to check each exemption is still needed (a changed exempted file can make an exemption stale).
+#   globs   (directory, suffix) pairs for one-level globs: scripts/*.py and internal/freeiparpc/testdata/*.json.
+# Reads the derivation reports as `wide` are not followed (a path no suite names): see the test for the ones judged.
+SKILL_TEST_TRIGGER_PREFIXES = (".agents/", ".claude/", ".codex/")
 SKILL_TEST_TRIGGER_FILES = frozenset({
     "scripts/pr_loop.py", "Makefile", ".github/workflows/ci.yml",
     "scripts/ci-impact.py", "AGENTS.md", "CLAUDE.md",
+    "README.md", "go.mod",
+    ".github/pr-evidence.json", ".github/secret-scan.json",
+    "images/evidence-controller/Dockerfile", "images/evidence-controller/ansible.cfg",
+    "images/evidence-controller/launch.py", "images/evidence-controller/probe.py",
+    "images/evidence-controller/profile.lock.json",
+    "internal/freeipaaccess/testdata/host_show_userclass_rights.json",
+    "internal/freeiparpc/fixture_secrets_test.go", "internal/freeiparpc/capture_p24_test.go",
+    "internal/freeiparpc/capture_p24_compare_test.go", "internal/freeiparpc/write_captures_test.go",
+    "internal/loginprobe/redact_test.go",
 })
+SKILL_TEST_TRIGGER_GLOBS = (("scripts/", ".py"), ("internal/freeiparpc/testdata/", ".json"))
 
 
 def needs_skill_tests(paths):
@@ -52,6 +74,10 @@ def needs_skill_tests(paths):
                 or path.startswith(SKILL_TEST_TRIGGER_PREFIXES)
                 or path in SKILL_TEST_TRIGGER_FILES):
             return True
+        for directory, suffix in SKILL_TEST_TRIGGER_GLOBS:
+            name = path[len(directory):]
+            if path.startswith(directory) and "/" not in name and name.endswith(suffix):
+                return True
     return False
 
 

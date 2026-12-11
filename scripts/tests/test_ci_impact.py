@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-impact.py"
 spec = importlib.util.spec_from_file_location("impact", SCRIPT)
@@ -200,6 +201,23 @@ class SelectionTests(unittest.TestCase):
             ("scripts/ci-impact.py", "full", "true"),
             ("AGENTS.md", "full", "true"),
             ("CLAUDE.md", "full", "true"),
+            # Read by a skill suite (derived: see SkillTestTriggerTests).
+            (".github/pr-evidence.json", "full", "true"),
+            (".github/secret-scan.json", "full", "true"),
+            (".codex/agents/pr-reviewer.toml", "full", "true"),
+            ("images/evidence-controller/launch.py", "full", "true"),
+            ("internal/freeiparpc/testdata/user-show.json", "full", "true"),
+            ("scripts/ci-validation-reuse.py", "full", "true"),
+            ("README.md", "full", "true"),
+            ("go.mod", "full", "true"),
+            # Not read by any suite: a glob is one level deep, a file entry is exact.
+            ("scripts/sub/x.py", "full", "false"),
+            ("scripts/x.sh", "full", "false"),
+            ("internal/freeiparpc/testdata/x.status", "full", "false"),
+            ("internal/freeiparpc/client.go", "full", "false"),
+            ("images/evidence-controller/new.txt", "full", "false"),
+            ("go.sum", "full", "false"),
+            ("playbooks/apply/x.yml", "full", "false"),
         ):
             with self.subTest(path=path):
                 out = self.outputs_of(lambda p=path: self.write(p, "changed"))
@@ -268,6 +286,166 @@ class SelectionTests(unittest.TestCase):
         env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(path),
                "GITHUB_REPOSITORY": "acme/pilot", "GITHUB_SHA": merge}
         self.assertEqual(self.cli(env=env).stdout, "profile=skills\nrun_skill_tests=true\n")
+
+
+def _load(name, path):
+    found = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    return module
+
+
+REPO = SCRIPT.parents[1]
+# The hand-written list this check replaced: the paths the first version of needs_skill_tests knew.
+FIRST_TRIGGER_PREFIXES = (".agents/", ".claude/")
+FIRST_TRIGGER_FILES = frozenset({"scripts/pr_loop.py", "Makefile", ".github/workflows/ci.yml",
+                                 "scripts/ci-impact.py", "AGENTS.md", "CLAUDE.md"})
+# Paths a skill suite reads that the first list did not name (each is a tracked file).
+MISSED_BY_THE_FIRST_LIST = (".github/pr-evidence.json", ".github/secret-scan.json", ".codex/agents/pr-reviewer.toml",
+                            "images/evidence-controller/launch.py", "internal/freeiparpc/testdata/user-show.json",
+                            "scripts/ci-validation-reuse.py", "README.md", "go.mod")
+# A derived "file" source that names a tracked DIRECTORY: the derivation cannot say which files below it are read, so each
+# one needs a reason here (and must still be a derived source, or the entry is stale).
+DIRECTORY_SOURCES = {
+    "scripts": "a sys.path entry of test_pr_loop.py: only scripts/pr_loop.py is imported, and it is a trigger file",
+}
+
+
+def trigger_gaps(derived, tracked, needs=None):
+    """What `derive` says some suite reads that `needs_skill_tests` would not run the suites for.
+
+    derived: the result of skill_suites.derive. tracked: the tracked paths. Every derived file is checked by its name;
+    every derived glob against each tracked path it matches; a source naming a tracked directory is a gap unless every
+    tracked file below it runs the suites or DIRECTORY_SOURCES gives a reason; a failed derivation is a gap. Returns
+    sorted "path (suite: why)" strings."""
+    needs = needs or impact.needs_skill_tests
+    tracked = list(tracked)
+    gaps = []
+    for suite, info in sorted(derived.items()):
+        if "error" in info:
+            gaps.append(f"{suite}: the derivation failed ({info['error']}), so what it reads is not known")
+            continue
+        for source, why in sorted(info["files"].items()):
+            below = [path for path in tracked if path.startswith(source + "/")]
+            if below:
+                if source not in DIRECTORY_SOURCES and not all(needs([path]) for path in below):
+                    gaps.append(f"{source} (a directory read by {suite}: {why}; some files below it do not run the "
+                                "suites: give it a reason in DIRECTORY_SOURCES)")
+            elif not needs([source]):
+                gaps.append(f"{source} ({suite}: {why})")
+        for pattern, why in sorted(info["globs"].items()):
+            for path in tracked:
+                if _SUITES.matches(pattern, path) and not needs([path]):
+                    gaps.append(f"{path} ({suite}: {pattern}, {why})")
+    return sorted(set(gaps))
+
+
+def stale_directory_reasons(derived, tracked):
+    """DIRECTORY_SOURCES entries that no suite reads as a directory any more, or whose files all run the suites anyway."""
+    read = {source for info in derived.values() for source in info.get("files", {})}
+    return sorted(f"DIRECTORY_SOURCES names {name}: no suite reads it as a directory any more, or every file below it "
+                  "already runs the suites; remove it" for name in DIRECTORY_SOURCES
+                  if name not in read or all(impact.needs_skill_tests([path]) for path in tracked
+                                              if path.startswith(name + "/")))
+
+
+_SUITES = _load("skill_suites", REPO / ".agents/skills/_shared/scripts/skill_suites.py")
+
+
+class SkillTestTriggerTests(unittest.TestCase):
+    """The trigger list of needs_skill_tests must cover everything the skill suites can read (AGENTS.md section 5.7).
+
+    The `skills` job's `make skill-test` step is skipped when no changed path is in the list, so a path a suite reads
+    that is missing from it lets a PR go green and fail on main. The list is checked against the repository's own
+    derivation of what the suites read (`skill_suites.derive`: pure `ast` analysis, no process, no network)."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], capture_output=True, check=True, timeout=60)
+        cls.tracked = [name.decode() for name in done.stdout.split(b"\0") if name]
+        cls.derived = _SUITES.derive(str(REPO))
+
+    def patched(self, prefixes=None, files=None, globs=None):
+        stack = [mock.patch.object(impact, "SKILL_TEST_TRIGGER_PREFIXES",
+                                   impact.SKILL_TEST_TRIGGER_PREFIXES if prefixes is None else prefixes),
+                 mock.patch.object(impact, "SKILL_TEST_TRIGGER_FILES",
+                                   impact.SKILL_TEST_TRIGGER_FILES if files is None else files),
+                 mock.patch.object(impact, "SKILL_TEST_TRIGGER_GLOBS",
+                                   impact.SKILL_TEST_TRIGGER_GLOBS if globs is None else globs)]
+        for each in stack:
+            each.start()
+            self.addCleanup(each.stop)
+
+    def test_every_path_a_suite_reads_runs_the_suites(self):
+        self.assertEqual([], trigger_gaps(self.derived, self.tracked))
+        self.assertEqual([], stale_directory_reasons(self.derived, self.tracked))
+
+    def test_the_derivation_found_something_to_check(self):
+        # A derivation that returned nothing would make the check above pass for the wrong reason.
+        self.assertGreaterEqual(len(self.derived), 6, sorted(self.derived))
+        sources = [s for info in self.derived.values() for key in ("files", "globs") for s in info.get(key, {})]
+        self.assertGreater(len(sources), 150)
+        for expected in (".github/pr-evidence.json", "internal/freeiparpc/testdata/*.json", "scripts/*.py", ".codex/**"):
+            self.assertIn(expected, sources)
+
+    def test_every_secret_scan_exemption_names_a_path_that_runs_the_suites(self):
+        # test_secret_scan reads every file an exemption names to check the exemption is still needed. The derivation
+        # reports that read as wide (the paths come from the JSON), so the data is read here.
+        allowed = json.loads((REPO / ".github/secret-scan.json").read_text())["allow"]
+        self.assertTrue(allowed)
+        for entry in allowed:
+            with self.subTest(path=entry["path_glob"]):
+                self.assertIn(entry["path_glob"], self.tracked)
+                self.assertTrue(impact.needs_skill_tests([entry["path_glob"]]))
+
+    def test_the_check_reports_a_derived_file_the_list_lacks(self):
+        self.patched(files=impact.SKILL_TEST_TRIGGER_FILES - {".github/pr-evidence.json"})
+        gaps = trigger_gaps(self.derived, self.tracked)
+        self.assertEqual({".github/pr-evidence.json"}, {g.split(" (")[0] for g in gaps}, gaps)
+        self.assertEqual(2, len(gaps), "both suites that read it are reported")
+
+    def test_the_check_reports_a_derived_glob_and_prefix_the_list_lacks(self):
+        self.patched(prefixes=(".agents/", ".claude/"),
+                     globs=(("scripts/", ".py"),))
+        gaps = trigger_gaps(self.derived, self.tracked)
+        self.assertTrue(gaps)
+        self.assertTrue(all(g.startswith((".codex/", "internal/freeiparpc/testdata/")) for g in gaps), gaps)
+        self.assertTrue(any(g.startswith(".codex/agents/") for g in gaps))
+        self.assertTrue(any(g.startswith("internal/freeiparpc/testdata/user-show.json") for g in gaps))
+
+    def test_the_check_reports_a_made_up_source_exactly(self):
+        fake = {"fake": {"files": {"scripts/new/thing.sh": "read_text at t.py:1", "README.md": "read"},
+                         "globs": {"zzz/*.txt": "glob at t.py:2", "scripts/*.py": "glob"}}}
+        tracked = ["zzz/a.txt", "zzz/b.md", "zzz/sub/c.txt", "scripts/x.py", "scripts/new/thing.sh"]
+        self.assertEqual(["scripts/new/thing.sh (fake: read_text at t.py:1)", "zzz/a.txt (fake: zzz/*.txt, glob at t.py:2)"],
+                         trigger_gaps(fake, tracked))
+
+    def test_the_check_reports_a_failed_derivation_and_an_unexplained_directory(self):
+        failed = {"s": {"error": "boom"}}
+        self.assertEqual(["s: the derivation failed (boom), so what it reads is not known"], trigger_gaps(failed, []))
+        directory = {"s": {"files": {"internal": "process argument"}, "globs": {}}}
+        gaps = trigger_gaps(directory, ["internal/x.go"])
+        self.assertEqual(1, len([g for g in gaps if g.startswith("internal (a directory read by s")]))
+        # a directory whose files all run the suites needs no reason; the explained one (scripts) is not reported
+        self.assertEqual([], trigger_gaps({"s": {"files": {".agents": "cwd", "scripts": "sys.path"}, "globs": {}}},
+                                          [".agents/x", "scripts/x.sh"]))
+
+    def test_a_stale_directory_reason_is_reported(self):
+        self.assertEqual(1, len(stale_directory_reasons({"s": {"files": {}, "globs": {}}}, ["scripts/pr_loop.py"])))
+        self.assertEqual(1, len(stale_directory_reasons({"s": {"files": {"scripts": "x"}, "globs": {}}},
+                                                        ["scripts/pr_loop.py"])), "every file below it runs the suites")
+        self.assertEqual([], stale_directory_reasons({"s": {"files": {"scripts": "x"}, "globs": {}}},
+                                                     ["scripts/pr_loop.py", "scripts/x.sh"]))
+
+    def test_the_first_hand_written_list_fails_the_check(self):
+        self.patched(prefixes=FIRST_TRIGGER_PREFIXES, files=FIRST_TRIGGER_FILES, globs=())
+        gaps = trigger_gaps(self.derived, self.tracked)
+        named = {g.split(" (")[0] for g in gaps}
+        self.assertEqual([], [p for p in MISSED_BY_THE_FIRST_LIST if p not in named])
+        self.assertGreater(len(gaps), 100, "the paths the first list missed (about 300 tracked paths)")
+        for path in MISSED_BY_THE_FIRST_LIST:
+            self.assertIn(path, self.tracked)
+            self.assertFalse(impact.needs_skill_tests([path]), path)
 
 
 class ResultTests(unittest.TestCase):
