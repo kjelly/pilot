@@ -1630,6 +1630,35 @@ class RecoveryEntryTests(unittest.TestCase):
                     oracle=False
                 self.assertEqual(manifest['outcome']['c12_pass'],oracle,'the recovery receipt claims what Central.verify() would say')
 
+    def test_a_baseline_that_is_already_incompatible_keeps_its_name_whatever_registers_later(self):
+        # Precedence: an incompatible baseline outranks a newer or an unverified late agent (kjelly/pilot#576 review).
+        for reported in ('(null)','4.14.9'):
+            with self.subTest(late=reported),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),'partial')
+                central.r.agents={'001':'4.14.9'}
+                self.enroll(central,'002',reported)
+                self.restored(central)
+                outcome=self.committed(central)['outcome']
+                self.assertEqual(outcome['outcome'],'restored_preexisting_incompatible_baseline')
+                self.assertEqual((outcome['fleet_compatible'],outcome['overall_success'],outcome['c12_pass']),(False,False,False))
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_an_explicit_recovery_with_an_unverified_late_agent_finishes_degraded_and_fails_the_command(self):
+        # The receipt `main()` turns into the exit code: finished and released, but not a success (rc 2), as for a preexisting skew.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.prepare(Path(temporary))
+            item=central.active();item['registry']={'001':'4.14.1'};central.r.agents={'001':'4.14.1'}  # a compatible baseline
+            central.write(item,'recovering')
+            self.enroll(central,'002','(null)')
+            w.HostWriter(central.root).resume(self.OWNER,'central','recover',confirmed=True)
+            result=central.execute('4.14.9',recover=True,owner=self.OWNER)
+            self.assertTrue(result['recovered'])
+            self.assertEqual(result['outcome'],'restored_baseline_with_unverified_agent')
+            self.assertEqual((result['fleet_compatible'],result['overall_success'],result['c12_pass']),(False,False,False))
+            self.assertEqual(result['new_agents'],{'002':'unknown'})
+            self.assertIsNone(central.active(),'the journal is finalized')
+            w.HostWriter(central.root).release(self.OWNER)
+
     def test_without_a_new_agent_the_outcome_is_exactly_what_it_always_was(self):
         for registry,outcome,compatible in (({'001':'4.14.1'},'restored_baseline',True),
                                             ({'001':'4.14.9'},'restored_preexisting_incompatible_baseline',False)):

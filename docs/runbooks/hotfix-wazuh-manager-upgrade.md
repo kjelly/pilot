@@ -226,6 +226,10 @@ ansible-playbook -i <workspace>/inventory.yml playbooks/apply/wazuh-manager-appl
 容器、image id 與 compose 雜湊回到升級前、沒有留下 journal，manager 12/0/0 與 wazuh-fim 33/0/0，冷備份保留；回復後重跑同一個指令成功（6 分 44 秒）。
 同機有 log-shipping 的 `pilot-promtail` 時，coordinator 自己的回復也會在資料還原之後重啟同一個容器（`docs/evidence/wazuh-manager/LATEST.md` 的手動演練 F5 在升級中途失敗後驗證了這一點：回復後重啟同一個容器並接上目前的 `_data`；上面 §5.3 的其餘回復案例那次實跑的拓樸沒有 `pilot-promtail`）；重啟失敗時見 §5.5。
 
+升級失敗、回復成功，但回復期間有 agent 註冊進來且版本讀不到（或比還原後的 manager 新）時，指令仍照上面的文字說「已回復」；
+`fleet_compatible=false` 的降級結果（`restored_baseline_with_unverified_agent` 或 `restored_baseline_with_newer_agent`）只記在 coordinator 的結果與 manifest 的 `new_agents`。
+下一次升級會在 admission 以 `unknown retained agent version in manager registry (agent ID <N>)` 拒絕，所以不會在沒有處理那個 agent 的情況下繼續（依 §3 處理後再升級）。
+
 ### 5.4 偵測之後 manager 的版本變了（確認之後的競態）
 
 偵測、預覽、確認與套用之間有時間差：這段期間別的執行（另一個人跑同一個 hotfix、一般 apply 帶授權）可能已改變 manager。coordinator 在 host writer lock

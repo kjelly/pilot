@@ -349,7 +349,7 @@ admission 時任何一項不成立，一律在停機或 mutation 之前以固定
 `restored_baseline_with_newer_agent`、`fleet_compatible=false` 回報；版本讀不到（`unknown`：尚未連線、pre-4.14）的同樣不能算相容
 （C12 的 `Central.verify()` 會拒絕這份登記表），以 `restored_baseline_with_unverified_agent`、`fleet_compatible=false`、
 `overall_success=false`、`c12_pass=false` 回報，回復仍完成並釋放 exact owner。
-真正 restore／reader／identity 失敗或未知 registry 仍留存 journal。明示 recovery
+真正 restore／reader／identity 失敗，或 baseline 內的 agent 還原後不見／版本不同，仍留存 journal；還原期間才註冊的 agent 不屬於這一類（見上）。明示 recovery
 須回報 degraded 非零結果，完成後另以新 owner 明示重試 upgrade；recover 不自動升級中央
 或降級 agents。C12 永遠驗目前實際版本相容性，不因回復完成而變成 PASS。
 
