@@ -576,6 +576,10 @@ jobs:
         env:
           PR_LOOP_REQUIRE_TMUX: "1"
         run: make skill-test
+      # No `if:`: these suites read the whole tracked tree (every symlink, every go:embed), which a changed-path list
+      # cannot name, so the run_skill_tests selection above must not skip them (make skill-tree-test).
+      - name: Whole-tree invariants of the skill suites, for every change (make skill-tree-test)
+        run: make skill-tree-test
       - name: Verify skill layout
         run: go test -count=1 -timeout 5m ./cmd/pilot/cmd -run '^TestAgentSkill'
       - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)

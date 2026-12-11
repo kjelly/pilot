@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -446,6 +448,292 @@ class SkillTestTriggerTests(unittest.TestCase):
         for path in MISSED_BY_THE_FIRST_LIST:
             self.assertIn(path, self.tracked)
             self.assertFalse(impact.needs_skill_tests([path]), path)
+
+
+# ---- whole-tree readers: what no changed-path list can name -------------------------------------------------------------
+#
+# A suite that reads the tracked tree through `git` (every symlink, every `go:embed`) is affected by a change to ANY file, so
+# `needs_skill_tests` cannot be made to cover it: it sees neither a file mode nor the lines of a Go file. The skills job runs
+# these suites for every change (`make skill-tree-test`, no `if:`), and every `git reads the state of` source the derivation
+# reports must be classified here, so a third reader cannot be added without a decision.
+TREE_STEP_RUN = "make skill-tree-test"
+SKILLS_DIR = ".agents/skills/"
+# Sources the unconditional step runs. The Makefile target is checked against exactly this set.
+COVERED_BY_THE_TREE_STEP = {
+    ".agents/skills/issue-to-pr/tests/test_repo_symlinks.py":
+        "every tracked symlink, against the manifest (the finding this step exists for: a link at a path no list names)",
+    ".agents/skills/issue-to-pr/tests/test_repo_manifest_declarations.py":
+        "every non-test Go file's go:embed, against the manifest's non_execution_paths",
+}
+# Sources judged not to need it, each with the reason (read the code again before changing one).
+JUDGED_TREE_READERS = {
+    ".agents/skills/_shared/tests/test_pr_loop.py":
+        "pointer_problems checks the links of README.md's pr-loop section against `git ls-files`; the section's only link is "
+        ".agents/skills/_shared/pr-loop.md, and README.md and everything under .agents/ are trigger paths",
+    ".agents/skills/_shared/tests/test_secret_scan.py":
+        "stale_entries reads the files .github/secret-scan.json's literal path_globs name (each a trigger path, "
+        "test_every_secret_scan_exemption_names_a_path_that_runs_the_suites) and SelfScan lists only .agents/skills",
+    ".agents/skills/_shared/tests/test_skill_suites.py":
+        "tracked_files() only classifies which files the suite's own recorded run read as tracked; what is read is decided "
+        "by the code under .agents/, a trigger path, not by the rest of the tree",
+}
+WIDE_GIT_READ = re.compile(r"^git reads the state of .+ at (?P<file>.+):\d+$")
+
+
+def tree_reader_sources(derived):
+    """The test files the derivation reports as reading the state of a tracked tree through git (without a line number)."""
+    found = {}
+    for suite, info in derived.items():
+        for entry in info.get("wide", []):
+            match = WIDE_GIT_READ.match(entry)
+            if match:
+                found.setdefault(match["file"], suite)
+    return found
+
+
+def tree_reader_problems(derived, covered, judged, step_modules):
+    """What is wrong with the classification of the whole-tree readers; [] when every source is in exactly one registry,
+    no registry entry is stale, and the Makefile target runs exactly the covered modules."""
+    sources = tree_reader_sources(derived)
+    problems = []
+    for source, suite in sorted(sources.items()):
+        if source not in covered and source not in judged:
+            problems.append(f"{source} ({suite}) reads the tracked tree through git: classify it, either run it in the "
+                            "unconditional skill-tree-test step (COVERED_BY_THE_TREE_STEP) or judge it with a reason "
+                            "(JUDGED_TREE_READERS)")
+    for registry, name in ((covered, "COVERED_BY_THE_TREE_STEP"), (judged, "JUDGED_TREE_READERS")):
+        problems += [f"{name} lists {source}, which the derivation no longer reports as a tree reader: remove it"
+                     for source in sorted(registry) if source not in sources]
+    problems += [f"{source} is in both registries" for source in sorted(set(covered) & set(judged))]
+    want = set()
+    for source in covered:
+        match = re.fullmatch(re.escape(SKILLS_DIR) + r"issue-to-pr/tests/(test_\w+)\.py", source)
+        if not match:
+            problems.append(f"{source}: the skill-tree-test target runs the issue-to-pr suite only")
+        else:
+            want.add("tests." + match[1])
+    if set(step_modules) != want:
+        problems.append(f"the skill-tree-test target runs {sorted(step_modules)}, but COVERED_BY_THE_TREE_STEP names {sorted(want)}")
+    return problems
+
+
+def make_target_modules(makefile, target):
+    """The `tests.<module>` arguments of the `python3 -m unittest` line in a Makefile target's recipe."""
+    block = re.search(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n)+)", makefile, re.M)
+    if not block:
+        raise AssertionError(f"no Makefile target {target}")
+    modules = re.findall(r"python3 -m unittest((?: tests\.\w+)+)\s*$", block[1], re.M)
+    if len(modules) != 1:
+        raise AssertionError(f"target {target} has no single `python3 -m unittest tests.<module> ...` line")
+    return modules[0].split()
+
+
+def unconditional_skills_step(ci_text, run):
+    """The `run` of the skills job's step whose run is `run`, only when neither the step nor the job has an `if:`.
+    Read by lines (the `changes` job has no PyYAML): jobs are two-space keys, steps start with `      - `."""
+    lines = ci_text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line == "  skills:"), None)
+    if start is None:
+        raise AssertionError("ci.yml has no skills job")
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
+    job = lines[start + 1:end]
+    if any(line.startswith("    if:") for line in job):
+        raise AssertionError("the skills job has an `if:`")
+    steps, current = [], None
+    for line in job:
+        if line.startswith("      - "):
+            current = [line]
+            steps.append(current)
+        elif current is not None:
+            current.append(line)
+    matching = [step for step in steps if any(line == f"        run: {run}" for line in step)]
+    if len(matching) != 1:
+        raise AssertionError(f"the skills job has {len(matching)} steps that run {run!r}")
+    if any(re.match(r"(      - |        )if:", line) for line in matching[0]):
+        raise AssertionError(f"the step that runs {run!r} has an `if:`")
+    if any(re.match(r"(      - |        )continue-on-error:", line) for line in matching[0]):
+        raise AssertionError(f"the step that runs {run!r} has `continue-on-error`")
+    return run
+
+
+class WholeTreeInvariantsTests(unittest.TestCase):
+    """The suites that read the whole tracked tree are not behind `run_skill_tests` (PR 574 review: a tracked symlink at a path
+    no trigger names got profile=full and run_skill_tests=false, and the symlink invariant never ran)."""
+
+    TREE_PATHS = (".agents", ".claude", ".codex", ".github", "Makefile", "scripts", "internal/factcache")
+    PROBE_LINK = "docs/review574-selector-probe.svg"
+    PROBE_GO = "internal/spec/review574_embed_probe.go"
+    PROBE_DATA = "internal/spec/testdata/review574-probe.txt"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.root = Path(cls.tmp.name)
+        cls.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                   "GIT_AUTHOR_NAME": "CI test", "GIT_COMMITTER_NAME": "CI test",
+                   "GIT_AUTHOR_EMAIL": "test@example.org", "GIT_COMMITTER_EMAIL": "test@example.org"}
+        listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", *cls.TREE_PATHS], capture_output=True,
+                                check=True, env=cls.env, timeout=60).stdout.split(b"\0")
+        for raw in listed:
+            if not raw:
+                continue
+            name = raw.decode()
+            src, dst = REPO / name, cls.root / name
+            if not (src.exists() or src.is_symlink()):
+                continue  # tracked but deleted in this working tree
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_symlink():
+                os.symlink(os.readlink(src), dst)
+            else:
+                shutil.copy2(src, dst)
+        cls.git("init", "-q")
+        cls.git("add", "-A")
+        cls.git("-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "scratch")
+        cls.base = cls.git("rev-parse", "HEAD").strip()
+
+    @classmethod
+    def git(cls, *args):
+        return subprocess.run(["git", *args], cwd=cls.root, env=cls.env, capture_output=True, text=True, check=True,
+                              timeout=60).stdout
+
+    def setUp(self):
+        self.git("reset", "-q", "--hard", self.base)  # a test commits its probe: back to the untouched tree
+        self.git("clean", "-fdq")
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "probe")
+
+    def step(self):
+        """The command CI runs for every change, taken from the scratch copy's own ci.yml."""
+        run = unconditional_skills_step((self.root / ".github/workflows/ci.yml").read_text(), TREE_STEP_RUN)
+        return run.split()
+
+    def run_step(self):
+        return subprocess.run(self.step(), cwd=self.root, env={**self.env, "PYTHONDONTWRITEBYTECODE": "1"},
+                              capture_output=True, text=True, timeout=300)
+
+    def test_the_unconditional_step_passes_on_the_untouched_tree(self):
+        done = self.run_step()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertIn("Ran ", done.stderr, "the step ran no test")
+
+    def test_a_tracked_symlink_no_trigger_names_skips_skill_test_and_fails_the_step(self):
+        link = self.root / self.PROBE_LINK
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink("../.agents/skills/issue-to-pr/SKILL.md", link)
+        self.commit()
+        self.assertEqual("120000", self.git("ls-tree", "HEAD", "--", self.PROBE_LINK).split()[0])
+        # the finding: the selection skips the suites although the tree has changed under them
+        self.assertEqual("full", impact.classify([self.PROBE_LINK]))
+        self.assertFalse(impact.needs_skill_tests([self.PROBE_LINK]))
+        done = self.run_step()
+        self.assertNotEqual(0, done.returncode, "a symlink nothing declares must fail the step that runs for every change")
+        self.assertIn(self.PROBE_LINK, done.stdout + done.stderr)
+
+    def test_a_go_embed_of_a_declared_non_execution_path_skips_skill_test_and_fails_the_step(self):
+        go = self.root / self.PROBE_GO
+        go.parent.mkdir(parents=True, exist_ok=True)
+        go.write_text('package spec\n\nimport _ "embed"\n\n//go:embed testdata/review574-probe.txt\nvar probe string\n')
+        data = self.root / self.PROBE_DATA
+        data.parent.mkdir(parents=True, exist_ok=True)
+        data.write_text("probe\n")
+        self.commit()
+        paths = [self.PROBE_GO, self.PROBE_DATA]
+        self.assertEqual("full", impact.classify(paths))
+        self.assertFalse(impact.needs_skill_tests(paths))
+        done = self.run_step()
+        self.assertNotEqual(0, done.returncode, "a build input declared non-execution must fail the step")
+        self.assertIn(self.PROBE_DATA, done.stdout + done.stderr)
+
+    def test_the_probes_are_what_the_selection_would_run_for_when_they_are_triggers(self):
+        # control: the same symlink under a trigger prefix is selected, so the probe above is skipped only for its path
+        self.assertTrue(impact.needs_skill_tests([".agents/skills/x/probe.svg"]))
+        self.assertFalse(impact.needs_skill_tests([self.PROBE_LINK]))
+
+    def test_the_step_finder_rejects_a_conditional_or_missing_step(self):
+        ci = (self.root / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(TREE_STEP_RUN, unconditional_skills_step(ci, TREE_STEP_RUN))
+        step = f"        run: {TREE_STEP_RUN}\n"
+        for name, text, want in (
+                ("a step if", ci.replace(step, "        if: needs.changes.outputs.run_skill_tests == 'true'\n" + step, 1), "has an `if:`"),
+                ("an if before the name", ci.replace("      - name: Whole-tree invariants", "      - if: false\n        name: Whole-tree invariants", 1), "has an `if:`"),
+                ("continue-on-error", ci.replace(step, step + "        continue-on-error: true\n", 1), "continue-on-error"),
+                ("the step removed", ci.replace(step, "        run: true\n", 1), "0 steps"),
+                ("a job if", ci.replace("  skills:\n    name:", "  skills:\n    if: false\n    name:", 1), "the skills job has an `if:`")):
+            with self.subTest(name):
+                with self.assertRaises(AssertionError) as raised:
+                    unconditional_skills_step(text, TREE_STEP_RUN)
+                self.assertIn(want, str(raised.exception))
+
+
+class TreeReaderClassificationTests(unittest.TestCase):
+    """Every source the derivation reports as reading the tracked tree through git is classified, and the Makefile target
+    runs what the classification says it runs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.derived = _SUITES.derive(str(REPO))
+        cls.makefile = (REPO / "Makefile").read_text()
+
+    def problems(self, derived=None, covered=None, judged=None, modules=None):
+        return tree_reader_problems(
+            self.derived if derived is None else derived,
+            COVERED_BY_THE_TREE_STEP if covered is None else covered,
+            JUDGED_TREE_READERS if judged is None else judged,
+            make_target_modules(self.makefile, "skill-tree-test") if modules is None else modules)
+
+    def test_every_tree_reader_is_classified(self):
+        self.assertEqual([], self.problems())
+
+    def test_the_derivation_reports_the_readers_this_classification_is_about(self):
+        # A derivation that reported none would pass the check above for the wrong reason.
+        self.assertEqual(set(COVERED_BY_THE_TREE_STEP) | set(JUDGED_TREE_READERS), set(tree_reader_sources(self.derived)))
+        for source in (*COVERED_BY_THE_TREE_STEP, *JUDGED_TREE_READERS):
+            self.assertTrue((REPO / source).is_file(), source)
+
+    def test_a_new_unclassified_reader_is_reported(self):
+        derived = copy.deepcopy(self.derived)
+        derived["new-skill"] = {"wide": ["git reads the state of . at .agents/skills/new-skill/tests/test_tree.py:12"]}
+        problems = self.problems(derived=derived)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn(".agents/skills/new-skill/tests/test_tree.py (new-skill)", problems[0])
+        self.assertIn("classify it", problems[0])
+        # a line number does not change the key, so moving the read around does not churn the registry
+        derived["new-skill"]["wide"] = ["git reads the state of . at .agents/skills/new-skill/tests/test_tree.py:99"]
+        self.assertEqual(1, len(self.problems(derived=derived)))
+
+    def test_a_stale_entry_is_reported_in_either_registry(self):
+        gone = ".agents/skills/gone/tests/test_gone.py"
+        stale_covered = self.problems(covered={**COVERED_BY_THE_TREE_STEP, gone: "x"})
+        self.assertTrue(any(f"COVERED_BY_THE_TREE_STEP lists {gone}" in p for p in stale_covered), stale_covered)
+        stale_judged = self.problems(judged={**JUDGED_TREE_READERS, gone: "x"})
+        self.assertEqual(1, len(stale_judged), stale_judged)
+        self.assertIn(f"JUDGED_TREE_READERS lists {gone}", stale_judged[0])
+
+    def test_a_reader_in_both_registries_is_reported(self):
+        both = ".agents/skills/_shared/tests/test_pr_loop.py"
+        problems = self.problems(covered={**COVERED_BY_THE_TREE_STEP, both: "x"})
+        self.assertTrue(any(p == f"{both} is in both registries" for p in problems), problems)
+
+    def test_the_makefile_target_runs_exactly_the_covered_modules(self):
+        self.assertEqual(["tests.test_repo_manifest_declarations", "tests.test_repo_symlinks"],
+                         sorted(make_target_modules(self.makefile, "skill-tree-test")))
+        mismatches = (["tests.test_repo_symlinks"],
+                      ["tests.test_repo_symlinks", "tests.test_repo_manifest_declarations", "tests.test_other"], [])
+        for modules in mismatches:
+            with self.subTest(modules=modules):
+                problems = self.problems(modules=modules)
+                self.assertEqual(1, len(problems), problems)
+                self.assertIn("the skill-tree-test target runs", problems[0])
+
+    def test_the_make_target_parser_rejects_what_it_cannot_read(self):
+        text = "a:\n\tpython3 -m unittest tests.x tests.y\nb:\n\ttrue\n"
+        self.assertEqual(["tests.x", "tests.y"], make_target_modules(text, "a"))
+        for target in ("b", "missing"):
+            with self.assertRaises(AssertionError):
+                make_target_modules(text, target)
 
 
 class ResultTests(unittest.TestCase):

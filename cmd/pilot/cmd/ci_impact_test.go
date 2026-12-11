@@ -67,7 +67,7 @@ func checkCIImpactWorkflow(body string) string {
 	if wf.Jobs["skills"].If != "" || !slices.Contains(ciNeedsList(wf.Jobs["skills"].Needs), "changes") {
 		return "skill contract job must run for every profile"
 	}
-	foundSkillTests, foundLayout, foundRepoLint := false, false, false
+	foundSkillTests, foundLayout, foundRepoLint, foundTree := false, false, false, false
 	for _, step := range wf.Jobs["skills"].Steps {
 		if step.Run == "make skill-test" {
 			foundSkillTests = step.If == "needs.changes.outputs.run_skill_tests == 'true'"
@@ -78,12 +78,20 @@ func checkCIImpactWorkflow(body string) string {
 		if step.Run == "make skill-repo-lint" {
 			foundRepoLint = step.If == ""
 		}
+		// The whole-tree readers (every tracked symlink, every go:embed) cannot be named by a changed-path list, so
+		// this step must not take the run_skill_tests selection.
+		if step.Run == "make skill-tree-test" {
+			foundTree = step.If == ""
+		}
 	}
 	if !foundSkillTests || !foundLayout {
 		return "narrow validation lost skill tests or the unconditional layout contract"
 	}
 	if !foundRepoLint {
 		return "narrow validation lost the unconditional repo-wide lints that read .agents and .claude (make skill-repo-lint)"
+	}
+	if !foundTree {
+		return "narrow validation lost the unconditional whole-tree invariants of the skill suites (make skill-tree-test)"
 	}
 	// The leading status function and the image result are what keep the receipt
 	// from being skipped with the pull-request-skipped 2.22 jobs above image,
@@ -111,6 +119,9 @@ func TestCIImpactWorkflowContractCatchesDrift(t *testing.T) {
 		{"    if: needs.changes.outputs.run_skill_tests == 'true'", "    if: false", "lost skill tests"},
 		{"        run: make skill-repo-lint\n", "        if: needs.changes.outputs.profile == 'full'\n        run: make skill-repo-lint\n", "lost the unconditional repo-wide lints"},
 		{"      - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)\n        run: make skill-repo-lint\n", "", "lost the unconditional repo-wide lints"},
+		{"        run: make skill-tree-test\n", "        if: needs.changes.outputs.run_skill_tests == 'true'\n        run: make skill-tree-test\n", "whole-tree invariants"},
+		{"        run: make skill-tree-test\n", "        if: needs.changes.outputs.profile == 'full'\n        run: make skill-tree-test\n", "whole-tree invariants"},
+		{"      - name: Whole-tree invariants of the skill suites, for every change (make skill-tree-test)\n        run: make skill-tree-test\n", "", "whole-tree invariants"},
 		{"      needs.changes.outputs.profile == 'full' &&\n      needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "      needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "only full validation"},
 		{"      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "      github.event_name == 'pull_request' &&", "only full validation"},
 		{"      !failure() && !cancelled() &&\n      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "only full validation"},
