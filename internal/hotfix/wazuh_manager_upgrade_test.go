@@ -220,7 +220,7 @@ func TestPlanManagerUpgradeDecidesFromTheObservedVersion(t *testing.T) {
 func TestRenderPlanStatesTheImpactWithoutClaimingWhatItCannotKnow(t *testing.T) {
 	var up bytes.Buffer
 	PlanManagerUpgrade("mgr-1", "4.14.1").RenderPlan(&up)
-	for _, want := range []string{"mgr-1", "4.14.1", "4.14.11", "停止 manager、indexer、dashboard", "冷備份", "9–11 GiB 是 4.14.9 測試資料集上的觀察值", "隨資料量成長", "4.14.11 尚未量測", "任何一步失敗就回復",
+	for _, want := range []string{"mgr-1", "4.14.1", "4.14.11", "停止 manager、indexer、dashboard", "冷備份", "9–11 GiB 是 4.14.9 測試資料集上的觀察值", "隨資料量成長", "4.14.11 尚未量測", "任何一步失敗就嘗試回復", "回復本身也可能失敗",
 		"已有主機 rsyslog reader", "重複事件", "從未有 reader", "不會動轉送設定", "不會遷移或變更轉送設定", "(null)"} {
 		if !strings.Contains(up.String(), want) {
 			t.Errorf("upgrade plan lacks %q:\n%s", want, up.String())

@@ -37,7 +37,7 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
 2. **預覽**：對 `playbooks/apply/wazuh-manager-apply.yml` 以 `--check --diff` 帶 pilot 固定的 `-e`（單次升級授權、目標版本
    `wazuh_docker_version=4.14.11`、rsyslog 重送確認、偵測到的來源版本 `wazuh_upgrade_only_from`）與 stage 跑一次，由 coordinator 做它在預覽階段的判斷（轉換表、登記表、
    reader 資格、容量、Compose 版本一致性），不改動任何東西；canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行，
-   仍可能失敗（失敗時 coordinator 會回復）。playbook 印出 `PILOT_WAZUH_CENTRAL outcome=… source=… target=…` 一行（只有版本），預覽必須回報
+   仍可能失敗（失敗時 coordinator 會嘗試回復）。playbook 印出 `PILOT_WAZUH_CENTRAL outcome=… source=… target=…` 一行（只有版本），預覽必須回報
    `planned-upgrade` 且來源等於偵測到的版本；回報 `already-target` 代表偵測之後別的執行已完成升級，這次什麼都不套用（已取消的紀錄，不是錯誤）。
    沒有這一行（即使結束碼是 0）整次拒絕。`--preview-only` 到此為止。
 3. **確認**（預設 No；`--force` 略過）後才套用：coordinator 在 host writer lock 之內**重新**比對 manager 的原生版本（見 §5.4），
