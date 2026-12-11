@@ -503,20 +503,68 @@ func TestHotfixMgrUpAPlaybookThatProcessedNoHostIsNotSuccess(t *testing.T) {
 	})
 }
 
+// kjelly/pilot#576: what the command says about the stack after a failed apply is only what the coordinator's refusal proves. The
+// three fixtures are the three things a refusal can say: it refused before changing anything (the real capture), it recovered
+// the old stack, or its recovery failed as well. Each text is asserted present for its case and absent for the others.
 func TestHotfixMgrUpApplyFailureIsAnErrorWithTheReasonAndTheBreakGlassPointer(t *testing.T) {
-	h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{applyOut: hotfixMgrUpFixture(t, "ansible-coordinator-refusal.txt"), applyExit: 2})
-	hotfixMgrUpForceFlag = true
-	out, err := h.run()
-	if err == nil {
-		t.Fatalf("a failed apply must be an error\n%s", out)
+	const (
+		claimsRecovered    = "舊的 image、資料與可用性已回復"
+		claimsFailed       = "自動回復也失敗"
+		claimsNeutral      = "沒有收到 coordinator 證明已回復的回報"
+		formerPromise      = "coordinator 會回復舊版本與舊資料"
+		pointsToBreakGlass = "break-glass"
+	)
+	for _, tc := range []struct {
+		name, fixture string
+		reason        string
+		must, mustNot []string
+	}{
+		{"refused before changing anything", "ansible-coordinator-refusal.txt", "central refused: only explicit central",
+			[]string{claimsNeutral, pointsToBreakGlass, "不要直接重跑"}, []string{claimsRecovered, claimsFailed, formerPromise}},
+		{"recovered", "ansible-coordinator-refusal-recovered.txt",
+			"central refused: central upgrade failed; previous images, data and availability recovered | caused by: required manager native daemons are not healthy",
+			[]string{claimsRecovered, "--preview-only"}, []string{claimsFailed, claimsNeutral, formerPromise, "不要直接重跑"}},
+		{"recovery failed", "ansible-coordinator-refusal-recovery-failed.txt",
+			"central refused: central upgrade failed AND recovery failed; persistent journal retained | caused by: central health wait timed out after 1200 seconds",
+			[]string{claimsFailed, "journal 與 host writer 保留", "runbook §5", "不要重跑本指令", "central health wait timed out after 1200 seconds",
+				"required manager native daemons are not healthy"},
+			[]string{claimsNeutral, formerPromise, "升級沒有完成"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHotfixMgrUpHarness(t, hotfixMgrUpConfig{applyOut: hotfixMgrUpFixture(t, tc.fixture), applyExit: 2})
+			hotfixMgrUpForceFlag = true
+			out, err := h.run()
+			if err == nil {
+				t.Fatalf("a failed apply must be an error\n%s", out)
+			}
+			for _, want := range append([]string{"套用的 ansible-playbook 結束碼 2", tc.reason}, tc.must...) {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error lacks %q: %v", want, err)
+				}
+			}
+			for _, unwanted := range tc.mustNot {
+				if strings.Contains(err.Error(), unwanted) {
+					t.Errorf("error must not say %q: %v", unwanted, err)
+				}
+			}
+			if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check", "playbook:apply"}) {
+				t.Fatalf("calls = %q, a failed apply is not followed by any success check", got)
+			}
+		})
 	}
-	for _, want := range []string{"套用的 ansible-playbook 結束碼 2", "central refused: only explicit central", "回復舊版本與舊資料", "break-glass", "不要直接重跑"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error lacks %q: %v", want, err)
+}
+
+func TestHotfixMgrUpHelpAndPlanDoNotPromiseARecovery(t *testing.T) {
+	long := hotfixWazuhManagerUpgradeCmd.Long
+	for _, want := range []string{"嘗試回復", "回復本身也可能失敗"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("the long help lacks %q", want)
 		}
 	}
-	if got := h.order(); !equalStrings(got, []string{"ansible", "playbook:check", "playbook:apply"}) {
-		t.Fatalf("calls = %q, a failed apply is not followed by any success check", got)
+	for _, unwanted := range []string{"失敗會回復舊版本與舊資料", "失敗時 coordinator 會回復）"} {
+		if strings.Contains(long, unwanted) {
+			t.Errorf("the long help still promises a recovery: %q", unwanted)
+		}
 	}
 }
 

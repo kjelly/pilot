@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,12 @@ class TypedErrorContractTests(unittest.TestCase):
             # identifier is the registry's own numeric id (regex [0-9]+), cut to nine digits: no name, IP or text.
             ('Central.check_agents', "'unknown retained agent version in manager registry (agent ID ' + identifier[:9] + ')'"),
             ('Central.check_agents', "'a registered agent is newer than the central release (agent ID ' + identifier[:9] + ')'"),
+            # kjelly/pilot#576: the same numeric id of a baseline agent, from the durable journal (written from that same regex).
+            ('Central.recovery_outcome', "'restored registry lacks an agent of the captured native version baseline (agent ID ' + identifier[:9] + ')'"),
+            ('Central.recovery_outcome', "'restored registry differs from the captured native version baseline (agent ID ' + identifier[:9] + ')'"),
+            # kjelly/pilot#576: the limit is an integer constant and the last probe's reason is itself a Refused message from this
+            # table (an exception that is not a Refused is never waited out, so none of its text can reach here).
+            ('Central.wait', "'central health wait timed out after ' + str(CENTRAL_HEALTH_WAIT_SECONDS) + ' seconds; last probe: ' + str(probe)"),
             # Fixed ValueError literals of pilot-wazuh-delivery (TypedErrorContractTests below).
             ('preview_tools', 'str(exc)'), ('preview_tool', 'str(exc)'), ('preview_argv', 'str(exc)'),
             # kjelly/pilot#326: names the process whose FD table did not settle. The text is the fixed prefix plus the caller's
@@ -4133,6 +4140,157 @@ class CommandLineTests(unittest.TestCase):
         status, value = self.invoke('agent-check', commands=Broken())
         self.assertEqual((status, value['error_kind']), (1, 'native'))
         self.assertNotIn('SECRET_SENTINEL', json.dumps(value))
+
+    # kjelly/pilot#576 (P2): a refusal raised because of another one printed only its own message
+    # (`central upgrade failed AND recovery failed; persistent journal retained`): no reason at all.
+
+    def failing_with(self, failure):
+        """What main() prints (and returns) when the action raises `failure`; the real entry point, only the action is replaced."""
+        def refuse(*args, **kwargs):
+            raise failure
+        with mock.patch.object(w, 'agent_plan', refuse):
+            return self.invoke('agent-check', '--family', 'Debian', '--manager', '4.14.9')
+
+    @staticmethod
+    def caused(outer, *causes):
+        """Refused(outer) raised `from` a chain of the given causes (a string is a Refused, anything else an exception)."""
+        node = None
+        for cause in reversed(causes):
+            made = w.Refused(cause) if isinstance(cause, str) else cause
+            made.__cause__ = node
+            node = made
+        failure = w.Refused(outer)
+        failure.__cause__ = node
+        return failure
+
+    def test_a_refusal_raised_because_of_another_prints_both_and_still_only_the_typed_pair(self):
+        status, value = self.failing_with(self.caused('central upgrade failed AND recovery failed; persistent journal retained',
+                                                      'central health wait timed out after 1200 seconds; last probe: indexer health failed'))
+        self.assertEqual((status, set(value), value['error_kind']), (1, {'error', 'error_kind'}, 'refused'))
+        self.assertEqual(value['error'], 'central upgrade failed AND recovery failed; persistent journal retained'
+                                         ' | caused by: central health wait timed out after 1200 seconds; last probe: indexer health failed')
+
+    def test_the_chain_follows_an_explicit_cause_then_an_implicit_context_and_stops_at_from_none(self):
+        # The real shape of Central.execute: the recovery error is raised while the failure is being handled (context) and the
+        # outer refusal is raised `from` it (cause), so the printed order is outer, recovery, original failure.
+        try:
+            try:
+                raise w.Refused('original failure')
+            except w.Refused:
+                try:
+                    raise w.Refused('recovery failure')
+                except w.Refused as recovery:
+                    raise w.Refused('outer text') from recovery
+        except w.Refused as chained:
+            status, value = self.failing_with(chained)
+        self.assertEqual(value['error'], 'outer text | caused by: recovery failure | caused by: original failure')
+        try:
+            try:
+                raise w.Refused('hidden by from-none')
+            except w.Refused:
+                raise w.Refused('outer text') from None
+        except w.Refused as silenced:
+            status, value = self.failing_with(silenced)
+        self.assertEqual(value['error'], 'outer text')
+
+    def test_only_a_refusal_ever_contributes_its_text_to_the_chain(self):
+        sentinel = secrets.token_hex(12)
+        paths = '/etc/pilot-' + sentinel
+        causes = (OSError(2, 'No such file ' + sentinel, paths), KeyError(sentinel), ValueError(sentinel),
+                  subprocess.CalledProcessError(1, ['docker', '--token=' + sentinel], output=sentinel, stderr=sentinel))
+        for cause in causes:
+            with self.subTest(cause=type(cause).__name__):
+                status, value = self.failing_with(self.caused('central upgrade failed AND recovery failed; persistent journal retained', cause))
+                self.assertEqual(value['error'], 'central upgrade failed AND recovery failed; persistent journal retained'
+                                                 ' | caused by: non-refusal error')
+                self.assertNotIn(sentinel, json.dumps(value))
+                # The walk stops at it: a refusal behind a foreign exception is not reached through it.
+                status, value = self.failing_with(self.caused('outer', cause, 'behind the foreign exception'))
+                self.assertEqual(value['error'], 'outer | caused by: non-refusal error')
+        # An exception that was merely being handled when the refusal was raised says nothing about why: nothing is added.
+        try:
+            try:
+                raise OSError(sentinel)
+            except OSError:
+                raise w.Refused('an unrelated refusal')
+        except w.Refused as implicit:
+            status, value = self.failing_with(implicit)
+        self.assertEqual(value['error'], 'an unrelated refusal')
+        self.assertNotIn(sentinel, json.dumps(value))
+
+    def test_a_long_chain_keeps_every_reason_visible_inside_the_typed_limit(self):
+        outer = 'central upgrade failed AND recovery failed; persistent journal retained' + ' outer' * 40
+        inner = 'central health wait timed out after 1200 seconds; last probe: ' + 'indexer health failed ' * 8
+        status, value = self.failing_with(self.caused(outer, inner, 'original ' + 'x' * 400))
+        self.assertLessEqual(len(value['error']), w.TYPED_ERROR_LIMIT)
+        parts = value['error'].split(w.CAUSE_SEPARATOR)
+        self.assertEqual(len(parts), 3, value['error'])
+        self.assertTrue(parts[0].startswith('central upgrade failed AND recovery failed'), 'the outer text leads')
+        self.assertTrue(parts[1].startswith('central health wait timed out after 1200 seconds'), 'the inner reason survives a long outer text')
+        self.assertTrue(parts[2].startswith('original xxx'))
+        self.assertTrue(all(part.endswith('...') for part in parts), parts)
+        # Short texts are never cut because a neighbour is long.
+        status, value = self.failing_with(self.caused('short outer', 'short inner', 'z' * 500))
+        self.assertTrue(value['error'].startswith('short outer | caused by: short inner | caused by: zzz'))
+        self.assertLessEqual(len(value['error']), w.TYPED_ERROR_LIMIT)
+
+    def test_the_chain_is_bounded_and_survives_a_cycle(self):
+        status, value = self.failing_with(self.caused('r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6'))
+        self.assertEqual(value['error'], 'r0 | caused by: r1 | caused by: r2 | caused by: r3')
+        first, second = w.Refused('first'), w.Refused('second')
+        first.__cause__, second.__cause__ = second, first
+        status, value = self.failing_with(first)
+        self.assertEqual(value['error'], 'first | caused by: second')
+
+    def test_a_link_the_previous_part_already_quotes_is_not_printed_again_and_the_walk_goes_on(self):
+        probe = w.Refused('indexer health failed: cluster status is red')
+        original = w.Refused('native Compose removed manager before target creation failed')
+        probe.__cause__ = original
+        timeout = w.Refused('central health wait timed out after 1200 seconds; last probe: ' + str(probe))
+        timeout.__cause__ = probe
+        outer = w.Refused('central upgrade failed AND recovery failed; persistent journal retained')
+        outer.__cause__ = timeout
+        status, value = self.failing_with(outer)
+        self.assertEqual(value['error'], 'central upgrade failed AND recovery failed; persistent journal retained'
+                                         ' | caused by: central health wait timed out after 1200 seconds; last probe: '
+                                         'indexer health failed: cluster status is red'
+                                         ' | caused by: native Compose removed manager before target creation failed')
+        # Two different reasons are both kept: only a text the previous part contains is dropped.
+        status, value = self.failing_with(self.caused('first', 'second', 'third'))
+        self.assertEqual(value['error'], 'first | caused by: second | caused by: third')
+
+    def test_the_fair_shares_never_cut_a_part_that_fits_and_never_exceed_the_budget(self):
+        for sizes, budget, expected in (([10, 20, 30], 100, [10, 20, 30]), ([200, 10, 200], 150, [70, 10, 70]),
+                                        ([500, 500, 500], 99, [33, 33, 33]), ([5, 500], 100, [5, 95])):
+            with self.subTest(sizes=sizes):
+                shares = w.fair_shares(sizes, budget)
+                self.assertEqual(shares, expected)
+                self.assertLessEqual(sum(shares), budget)
+                self.assertTrue(all(share <= size for share, size in zip(shares, sizes)))
+
+    def test_the_typed_limit_is_one_value_for_the_cut_the_playbook_pattern_and_the_chain(self):
+        self.assertEqual(w.TYPED_ERROR_LIMIT, 300)
+        self.assertEqual(len(w.typed_error('refused', 'x' * 1000)['error']), w.TYPED_ERROR_LIMIT)
+        playbook = (REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error": ")')}
+        self.assertIn('{1,%d}' % w.TYPED_ERROR_LIMIT, pattern, 'the playbook reads exactly what typed_error keeps')
+
+    def test_both_consumers_of_a_typed_refusal_read_the_whole_chain(self):
+        # The two readers of main()'s output, from their own source: the manager playbook's rescue (a Jinja regex_search over the
+        # coordinator's stdout) and internal/hotfix.CoordinatorRefusals (the Go pattern over the playbook's disclosure line).
+        playbook = (REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error": ")')}
+        go = (REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
+        disclosed = re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', go).group(1)
+        failure = self.caused('central upgrade failed AND recovery failed; persistent journal retained',
+                              'central health wait timed out after 1200 seconds; last probe: indexer health failed',
+                              'indexer health failed: cluster status is red')
+        status, value = self.failing_with(failure)
+        printed = json.dumps(value)  # what Ansible's task result holds in stdout
+        self.assertEqual(re.search(error_pattern, printed).group(0), value['error'])
+        self.assertEqual(value['error'].count(w.CAUSE_SEPARATOR), 2)
+        line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % value['error']
+        self.assertEqual(re.search(disclosed, line).group(1), 'central refused: ' + value['error'])
 
     def test_central_actions_run_execute_under_the_writer_and_the_c12_oracle(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -54,9 +54,11 @@ var hotfixWazuhManagerUpgradeCmd = &cobra.Command{
   1. 唯讀偵測：讀 manager 目前的原生版本；已是 4.14.11 就什麼都不做，不是 4.14.1 就整次拒絕。
   2. 預覽：對 wazuh-manager-apply.yml 以 --check --diff 跑一次，由 coordinator 做它在預覽階段的判斷
      （轉換表、登記表、reader 資格、容量、Compose 版本一致性），不改動任何東西；canary、image 下載與
-     provenance 檢查、停機之後的步驟要到套用時才執行，仍可能失敗（失敗時 coordinator 會回復）。
+     provenance 檢查、停機之後的步驟要到套用時才執行，仍可能失敗（失敗時 coordinator 會嘗試回復）。
   3. 確認（預設 No）後才套用 coordinator 的升級交易：停止三個容器、冷備份、只換 image、驗證；
-     失敗會回復舊版本與舊資料。
+     失敗時 coordinator 會嘗試回復舊版本與舊資料。回復本身也可能失敗（journal 與 host writer 保留，manager 可能停在
+     升級中途）：指令只在 coordinator 回報「已回復」時才這樣說；回報回復失敗時，輸出會逐項列出外層訊息與內層原因，
+     並指向 runbook §5，不要直接重跑。
   4. 驗收：套用後再讀一次 manager 的原生版本，必須是 4.14.11；再跑 docs/verification/wazuh-manager.md 的
      C1、C2、C3、C12，全部通過；最後以相同的參數再套用一次，必須 changed=0 且 coordinator 回報 already-target
      （這次重跑只走 version-only 路徑，不會移除舊版遺留的轉送設定區塊）。任何一項沒過都不算完成，也不會自動回復。
@@ -728,7 +730,8 @@ func hotfixManagerMaskedObservation(manager, what string) error {
 func hotfixManagerFailure(res *ansible.Result, phase string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s的 ansible-playbook 結束碼 %d", phase, res.ExitCode)
-	for _, reason := range hotfix.CoordinatorRefusals(res.Stdout + "\n" + res.Stderr) {
+	reasons := hotfix.CoordinatorRefusals(res.Stdout + "\n" + res.Stderr)
+	for _, reason := range reasons {
 		fmt.Fprintf(&b, "\n原因（coordinator 的 typed 拒絕）：%s", reason)
 	}
 	switch phase {
@@ -737,8 +740,21 @@ func hotfixManagerFailure(res *ansible.Result, phase string) error {
 	case "冪等重跑":
 		b.WriteString("\n升級已完成並通過驗收，但相同參數的重跑失敗，不當作成功（沒有自動回復）；先依 runbook 檢查 manager 的狀態。")
 	default:
-		b.WriteString("\n升級交易失敗時 coordinator 會回復舊版本與舊資料並回報（見上方輸出）；被中斷的升級（process 被殺、runner 被取消）" +
-			"請依 runbook 的 break-glass 程序處理，不要直接重跑。可用 --preview-only 重新讀取 manager 的版本。")
+		// What became of the stack is only what the coordinator's refusal says (hotfix.ClassifyApplyRecovery): a rollback can
+		// fail too, and then the manager may sit half-upgraded with its journal retained, so "recovered" is never assumed.
+		switch hotfix.ClassifyApplyRecovery(reasons) {
+		case hotfix.RecoveryProven:
+			b.WriteString("\ncoordinator 回報舊的 image、資料與可用性已回復（見上方原因），升級沒有完成。可用 --preview-only 重新讀取 manager 的版本；" +
+				"修正上方原因之後可以重跑本指令。")
+		case hotfix.RecoveryFailed:
+			b.WriteString("\n升級失敗，而且 coordinator 的自動回復也失敗：journal 與 host writer 保留，manager 可能停在升級中途" +
+				"（容器停止、版本或資料不確定）。不要重跑本指令，也不要手動改 journal；上方「原因」依序列出外層訊息與內層原因，" +
+				"請依 runbook §5 先確認 journal 的 phase 與各容器的實際狀態，再決定 break-glass 回復。")
+		default:
+			b.WriteString("\n套用失敗，但沒有收到 coordinator 證明已回復的回報：是否有東西被改動、是否已回復，以上方原因與 manager 主機上的實際狀態為準" +
+				"（`/var/backups/pilot/wazuh/central-active.json` 是否還在、各容器的版本）。被中斷的升級（process 被殺、runner 被取消）" +
+				"或 journal 保留的情形請依 runbook 的 break-glass 程序（§5）處理，不要直接重跑。可用 --preview-only 重新讀取 manager 的版本。")
+		}
 	}
 	return errors.New(b.String())
 }

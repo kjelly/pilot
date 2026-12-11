@@ -115,19 +115,89 @@ class ObserverRestartFailed(Refused):
     """
 
 
+# Central.wait gives a (re)started central stack this long to pass every health probe. A restarted indexer that has to
+# recover its shards before it answers can take many minutes: one on-site stack needed 414 s (kjelly/pilot#576) and the former
+# 420 s allowance judged it failed, then rolled back a healthy upgrade. 1200 s is about three times that observation. The same
+# limit bounds the wait after a rollback and after a pre-switch recovery, so one upgrade attempt can spend it twice (after the
+# switch, after the restore) on top of the cold backup, image load and restore; that stays far below the 2 h ceiling of one
+# ansible call under `pilot hotfix wazuh-manager-upgrade` (hotfixMgrUpDefaultTimeout). It is a constant, not an inventory
+# variable: a per-host value would be one more thing to keep equal to that ceiling.
+CENTRAL_HEALTH_WAIT_SECONDS = 1200
+CENTRAL_HEALTH_POLL_SECONDS = 5
+
+# typed_error() keeps this many characters and no more; the failure chain below is composed to fit it.
+TYPED_ERROR_LIMIT = 300
+CAUSE_SEPARATOR = ' | caused by: '
+CAUSE_DEPTH = 4  # the refusal itself and at most three causes
+NON_REFUSAL_CAUSE = 'non-refusal error'
+
+
 def typed_error(kind, text):
     """Bounded, secret-free failure field for Ansible output.
 
     A typed failure is what the operator sees when a coordinator task fails, so
     it must stay readable without no_log. kind is a closed set. text is only
-    ever a fixed Refused literal or the generic native message (a regression
-    test scans every Refused() call site for non-literal arguments); it is still
-    reduced to printable ASCII without quote, backslash or brace, so it needs no
-    JSON escaping, cannot carry Jinja markers into Ansible's templating, and can
-    be extracted by a strict pattern. Tool stdout/stderr/argv never reach it.
+    ever a fixed Refused literal (or refusal_text's chain of them) or the generic
+    native message (a regression test scans every Refused() call site for
+    non-literal arguments); it is still reduced to printable ASCII without
+    quote, backslash or brace, so it needs no JSON escaping, cannot carry Jinja
+    markers into Ansible's templating, and can be extracted by a strict pattern.
+    Tool stdout/stderr/argv never reach it.
     """
     assert kind in ('refused', 'native')
-    return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:300], 'error_kind': kind}
+    return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:TYPED_ERROR_LIMIT], 'error_kind': kind}
+
+
+def fair_shares(sizes, budget):
+    """Split budget between parts: a part that fits keeps all of it and only the longer parts are cut, to equal shares."""
+    shares = [0] * len(sizes)
+    remaining = budget
+    for position, index in enumerate(sorted(range(len(sizes)), key=lambda i: sizes[i])):
+        shares[index] = min(sizes[index], remaining // (len(sizes) - position))
+        remaining -= shares[index]
+    return shares
+
+
+def refusal_text(failure):
+    """What main() prints for a Refused: its own message, then what it was raised because of.
+
+    A failure that wraps another (`raise Refused(...) from cause`, or one raised while another was being handled) used to print
+    only the outer message, `central upgrade failed AND recovery failed; persistent journal retained`, with no reason at all
+    (kjelly/pilot#576). The chain is followed through __cause__ and __context__ (an explicit `from None` ends it) and rendered as
+    `outer | caused by: inner | caused by: ...`, at most CAUSE_DEPTH parts.
+
+    ONLY a Refused contributes its text: every Refused message is a fixed literal or a reviewed composition
+    (TypedErrorContractTests), so it is as safe to print as the outer one. Any other exception (OSError, a subprocess failure,
+    a KeyError over a parsed document) can carry a path, an argv or a value, so it never contributes its text and the walk stops
+    there. A deliberate `from <not a Refused>` is a cause worth saying exists: it contributes the fixed NON_REFUSAL_CAUSE. An
+    implicit __context__ that is not a Refused is only "being handled when this was raised", which also holds for an unrelated
+    exception (a contextmanager that yields inside its `except` hands it to every refusal raised in the `with` body): it adds
+    nothing. A link whose text the part before it already quotes (the wait's `last probe: ...`) is not printed again, and the
+    walk goes on through it. A refusal with no cause is printed exactly as before. When the parts do not fit TYPED_ERROR_LIMIT
+    each keeps an equal share of what is left, so a long outer message never cuts the inner reasons away (typed_error would
+    cut the end).
+    """
+    texts, seen, node, deliberate = [], set(), failure, True
+    while node is not None and id(node) not in seen and len(texts) < CAUSE_DEPTH:
+        seen.add(id(node))
+        if not isinstance(node, Refused):
+            if deliberate:
+                texts.append(NON_REFUSAL_CAUSE)
+            break
+        if not texts or str(node) not in texts[-1]:  # a link the previous part already quotes adds nothing
+            texts.append(str(node))
+        if node.__cause__ is not None:
+            node, deliberate = node.__cause__, True
+        elif not node.__suppress_context__:
+            node, deliberate = node.__context__, False
+        else:
+            node = None
+    if len(texts) == 1:
+        return texts[0]
+    shares = fair_shares([len(text) for text in texts], TYPED_ERROR_LIMIT - len(CAUSE_SEPARATOR) * (len(texts) - 1))
+    return CAUSE_SEPARATOR.join(
+        text if len(text) <= share else (text[:share - 3] + '...' if share > 3 else text[:share])
+        for text, share in zip(texts, shares))
 
 
 def version(value):
@@ -5716,8 +5786,14 @@ class Central(Transaction):
                 'version': release, 'paths': sorted(paths), 'volumes': sorted(volume_names),
                 'docker_root': str(docker_root), 'compose_sha256': digest(compose)}
 
-    def check_agents(self, target):
-        """Every registered agent must be at or below the manager release."""
+    def check_agents(self, target, baseline=None):
+        """Every registered agent must be at or below the manager release.
+
+        baseline is for recovery only: the registry captured at admission. An agent in it is judged exactly as always. An agent
+        that registered after the capture is only READ (the transaction does not own the registry: an agent can enroll while the
+        stack is down or being restored, kjelly/pilot#576): its release when it reports one this coordinator can compare, None
+        when it does not (never connected, pre-4.14), and it is never a refusal here; recovery_outcome judges what it reports.
+        """
         registry = {}
         listing = self.r.run(['docker', 'exec', 'single-node-wazuh.manager-1',
                               '/var/ossec/bin/agent_control', '-l'], timeout=30).stdout
@@ -5734,10 +5810,14 @@ class Central(Transaction):
             # Only the registry's own numeric id (bounded) names the offender: a registered agent
             # that never connected (Client version: (null)) or reports a pre-4.14 release blocks
             # until it is removed from the manager (manage_agents -r), by design (fail closed).
+            later = baseline is not None and identifier not in baseline
             if ids != [identifier] or len(releases) != 1:
+                if later:
+                    registry[identifier] = None
+                    continue
                 raise Refused('unknown retained agent version in manager registry (agent ID ' + identifier[:9] + ')')
             registry[identifier] = releases[0]
-            if version(releases[0]) > version(target):
+            if not later and version(releases[0]) > version(target):
                 raise Refused('a registered agent is newer than the central release (agent ID ' + identifier[:9] + ')')
         return registry
 
@@ -5947,7 +6027,15 @@ class Central(Transaction):
         return self.r.run(cmd + list(args), cwd=item['directory'], timeout=900)
 
     def wait(self, release, images):
-        until = time.monotonic() + 420
+        """Poll until every health probe passes; refuse once CENTRAL_HEALTH_WAIT_SECONDS have gone by.
+
+        Only a Refused is a failed probe worth waiting out; anything else (a native failure, a bug) surfaces at once. The
+        deadline is read after every failed probe and BEFORE the sleep, and the sleep is cut to what is left, so a poll never
+        sleeps past it: the last probe starts at the deadline, not after it. A probe that starts before the deadline may end
+        after it, by at most its own commands' timeouts (every Runner call is bounded), so the wait is bounded by the limit
+        plus one probe. The refusal names the limit and the last probe's reason: the reader of `AND recovery failed` needs it.
+        """
+        until = time.monotonic() + CENTRAL_HEALTH_WAIT_SECONDS
         while True:
             try:
                 # Container IDs change on recreation; inspect known names.
@@ -5962,10 +6050,14 @@ class Central(Transaction):
                     current[service] = dict(images[service], container=value['Id'])
                 self.health(release, current)
                 return
-            except Refused:
-                if time.monotonic() >= until:
-                    raise
-                time.sleep(5)
+            except Refused as probe:
+                left = until - time.monotonic()
+                if left <= 0:
+                    # No `from None`: the failure this wait was part of recovering from is behind the probe in the chain, and the
+                    # operator needs it (refusal_text does not print the probe's text twice).
+                    raise Refused('central health wait timed out after ' + str(CENTRAL_HEALTH_WAIT_SECONDS)
+                                  + ' seconds; last probe: ' + str(probe))
+                time.sleep(min(CENTRAL_HEALTH_POLL_SECONDS, left))
 
     def validate_project_scope(self, item):
         directory = self.project_directory(item['directory'])
@@ -6131,16 +6223,39 @@ class Central(Transaction):
         self.finish(item, 'recovered')
 
     def recovery_outcome(self, item):
+        """Judge the restored registry against the baseline captured at admission, then record the outcome.
+
+        Every agent of the baseline must still be there at the same release: a missing or changed one is a registry this
+        recovery did not restore, and it is refused (the oracle must stay able to fail). An agent that is NOT in the baseline
+        registered after the capture, while the stack was down or being restored; that is not the transaction's doing and not
+        a reason to leave the journal in `recovering`, where a rerun of recovery restores the cold backup all over again
+        (kjelly/pilot#576). It is recorded in `new_agents` (release, or `unknown` when it reports none this coordinator can
+        compare), is judged for compatibility when its release is known, and never blocks the recovery.
+        """
         if 'registry' not in item:  # Pre-reader journals keep their original proof boundary.
             return {}
-        current = self.check_agents(item['target_version'])
-        if current != item['registry']:
-            raise Refused('restored registry differs from the captured native version baseline')
-        compatible = all(version(value) <= version(item['version']) for value in current.values())
+        baseline = item['registry']
+        current = self.check_agents(item['target_version'], baseline)
+        for identifier, release in baseline.items():
+            if identifier not in current:
+                raise Refused('restored registry lacks an agent of the captured native version baseline (agent ID ' + identifier[:9] + ')')
+            if current[identifier] != release:
+                raise Refused('restored registry differs from the captured native version baseline (agent ID ' + identifier[:9] + ')')
+        later = {identifier: release or 'unknown' for identifier, release in current.items() if identifier not in baseline}
+        restored = version(item['version'])
+        baseline_compatible = all(version(value) <= restored for value in baseline.values())
+        compatible = baseline_compatible and all(version(value) <= restored for value in later.values() if value != 'unknown')
+        if compatible:
+            name = 'restored_baseline'
+        elif baseline_compatible:
+            name = 'restored_baseline_with_newer_agent'
+        else:
+            name = 'restored_preexisting_incompatible_baseline'
         item['outcome'] = {
-            'outcome': 'restored_baseline' if compatible else 'restored_preexisting_incompatible_baseline',
-            'restored_native_available': True, 'fleet_compatible': compatible,
+            'outcome': name, 'restored_native_available': True, 'fleet_compatible': compatible,
             'overall_success': compatible, 'c12_pass': compatible}
+        if later:
+            item['outcome']['new_agents'] = later
         self.write(item, item['phase'])
         return item['outcome']
 
@@ -7609,7 +7724,7 @@ def main():
         print(json.dumps(value, sort_keys=True))
         return 0 if value.get('overall_success', True) else 2
     except Refused as exc:
-        value=typed_error('refused',exc)
+        value=typed_error('refused',refusal_text(exc))
         if args.preview_tools_json and args.preview and args.action in ('central','reader-enable-admit') and not args.recover:
             value.update(preview_attestation(args,assets))
         print(json.dumps(value))
