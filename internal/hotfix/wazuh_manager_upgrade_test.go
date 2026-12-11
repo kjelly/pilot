@@ -226,6 +226,19 @@ func TestRenderPlanStatesTheImpactWithoutClaimingWhatItCannotKnow(t *testing.T) 
 			t.Errorf("upgrade plan lacks %q:\n%s", want, up.String())
 		}
 	}
+	// A same-host pilot-promtail (log-shipping) is stopped before the stack and restarted afterwards (kjelly/pilot#559): the plan
+	// states the consequence conditionally, because only the coordinator can know whether one is there, and it never claims
+	// that Loki receives everything (that is not verified).
+	for _, want := range []string{"log-shipping 的 pilot-promtail", "先停止它再停止 manager 的三個容器", "重新啟動同一個容器", "不讀取 Wazuh alerts", "尚未驗證", "不要對這台執行 log-shipping 的 pilot deploy"} {
+		if !strings.Contains(up.String(), want) {
+			t.Errorf("upgrade plan lacks the pilot-promtail line %q:\n%s", want, up.String())
+		}
+	}
+	for _, forbidden := range []string{"這台主機有 pilot-promtail", "沒有 pilot-promtail", "不會遺失", "完整送達 Loki", "已確認 Loki"} {
+		if strings.Contains(up.String(), forbidden) {
+			t.Errorf("upgrade plan claims what it cannot know or what is not verified: %q", forbidden)
+		}
+	}
 	// The backup size is an observation on another release's dataset: it must never read as a promise.
 	if strings.Contains(up.String(), "約 9–11 GiB；") {
 		t.Errorf("the backup size is stated without its qualification:\n%s", up.String())
@@ -238,12 +251,12 @@ func TestRenderPlanStatesTheImpactWithoutClaimingWhatItCannotKnow(t *testing.T) 
 	}
 	var same bytes.Buffer
 	PlanManagerUpgrade("mgr-1", "4.14.11").RenderPlan(&same)
-	if !strings.Contains(same.String(), "已是目標版本，沒有要做的事") || strings.Contains(same.String(), "冷備份") {
+	if !strings.Contains(same.String(), "已是目標版本，沒有要做的事") || strings.Contains(same.String(), "冷備份") || strings.Contains(same.String(), "pilot-promtail") {
 		t.Errorf("already-at-target plan is wrong:\n%s", same.String())
 	}
 	var refused bytes.Buffer
 	PlanManagerUpgrade("mgr-1", "4.14.9").RenderPlan(&refused)
-	if !strings.Contains(refused.String(), "拒絕") || !strings.Contains(refused.String(), "沒有變更任何東西") || strings.Contains(refused.String(), "冷備份") {
+	if !strings.Contains(refused.String(), "拒絕") || !strings.Contains(refused.String(), "沒有變更任何東西") || strings.Contains(refused.String(), "冷備份") || strings.Contains(refused.String(), "pilot-promtail") {
 		t.Errorf("refused plan is wrong:\n%s", refused.String())
 	}
 }

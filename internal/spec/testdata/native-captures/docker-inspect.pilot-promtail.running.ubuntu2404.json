@@ -1,0 +1,64 @@
+{
+ "Name": "/pilot-promtail",
+ "Id": "a3b40b220c4c52b0adcb1c9233afcec02b30051ee1ccafd23cec992b72131b52",
+ "Image": "sha256:45d54f0ebd7a19acbcd4693a3227d84d27d98abe1dc7ea3068d31d5d02dbe696",
+ "State": {
+  "Running": true,
+  "Pid": 8248,
+  "StartedAt": "2026-12-10T09:03:48.426831016Z",
+  "Status": "running"
+ },
+ "HostConfig": {
+  "Privileged": false,
+  "PidMode": "",
+  "Init": null,
+  "RestartPolicy": {
+   "Name": "unless-stopped",
+   "MaximumRetryCount": 0
+  },
+  "NetworkMode": "pilot-metrics"
+ },
+ "Config": {
+  "Image": "grafana/promtail:2.9.8",
+  "Cmd": [
+   "-config.file=/etc/promtail/config.yml"
+  ],
+  "Entrypoint": [
+   "/usr/bin/promtail"
+  ]
+ },
+ "Mounts": [
+  {
+   "Type": "bind",
+   "Source": "/etc/pilot/promtail/promtail-config.yml",
+   "Destination": "/etc/promtail/config.yml",
+   "Mode": "ro",
+   "RW": false,
+   "Propagation": "rprivate"
+  },
+  {
+   "Type": "bind",
+   "Source": "/var/log/siem",
+   "Destination": "/var/log/siem",
+   "Mode": "ro",
+   "RW": false,
+   "Propagation": "rprivate"
+  },
+  {
+   "Type": "bind",
+   "Source": "/var/lib/pilot/promtail",
+   "Destination": "/var/lib/promtail",
+   "Mode": "rw",
+   "RW": true,
+   "Propagation": "rprivate"
+  },
+  {
+   "Type": "bind",
+   "Source": "/var/lib/docker/volumes/single-node_wazuh_logs/_data",
+   "Destination": "/var/lib/docker/volumes/single-node_wazuh_logs/_data",
+   "Mode": "ro",
+   "RW": false,
+   "Propagation": "rslave"
+  }
+ ]
+}

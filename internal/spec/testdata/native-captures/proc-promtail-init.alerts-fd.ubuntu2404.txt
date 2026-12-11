@@ -1,0 +1,15 @@
+# /proc of the container init pid of pilot-promtail (grafana/promtail:2.9.8), 2026-12-10, Ubuntu 24.04 VM,
+# cgroup v2, Docker 29.1.3, Wazuh manager 4.14.1 alongside. Sections are `### name` lines.
+### exe
+/usr/bin/promtail
+### cgroup
+0::/system.slice/docker-a3b40b220c4c52b0adcb1c9233afcec02b30051ee1ccafd23cec992b72131b52.scope
+### fd-link
+lr-x------ 1 root root 64 Dec 10 09:04 10 -> /var/lib/docker/volumes/single-node_wazuh_logs/_data/alerts/alerts.json
+### fdinfo
+pos:	424390
+flags:	02100000
+mnt_id:	661
+ino:	1311372
+### mountinfo
+661 646 253:1 /var/lib/docker/volumes/single-node_wazuh_logs/_data /var/lib/docker/volumes/single-node_wazuh_logs/_data ro,relatime master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30

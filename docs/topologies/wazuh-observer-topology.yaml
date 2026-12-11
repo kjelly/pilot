@@ -1,0 +1,31 @@
+# Dedicated disposable Ubuntu topology for the Wazuh known-observer regression
+# (kjelly/pilot#559): log-shipping's pilot-promtail runs on the SAME host as the
+# Wazuh manager, so `pilot hotfix wazuh-manager-upgrade` must admit it as a
+# known read-only observer of the logs volume, stop it before the stack and
+# restart it afterwards. Chain: playbooks/test/wazuh-observer-chain.yml.
+# No Loki is deployed: promtail's loki target is 127.0.0.1 in the chain, so the
+# chain only proves that pilot-promtail starts and attaches to the Wazuh logs
+# volume; whether it reads alerts.json after a stop/start is observed by the
+# hotfix drills of the evidence record, and delivery to Loki is not proven.
+# No cache service dependency: upstream official Wazuh and Promtail images are used.
+nodes:
+  - name: i559-obs-mgr
+    base_image: ubuntu-24.04
+    memory: 9216
+    vcpus: 4
+    disk: 60
+    ssh_user: root
+    boot_timeout: 6m
+    ssh_timeout: 4m
+    groups: [sandbox, docker, wazuh-manager]
+    wire: ["i559-obs-rcv=siem-log-server"]
+  - name: i559-obs-rcv
+    base_image: ubuntu-24.04
+    memory: 2304
+    vcpus: 2
+    disk: 24
+    ssh_user: root
+    boot_timeout: 6m
+    ssh_timeout: 4m
+    groups: [sandbox, log-server, audit-log-forwarding]
+    wire: [i559-obs-mgr]
