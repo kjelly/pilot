@@ -119,7 +119,7 @@ class ObserverRestartFailed(Refused):
 # recover its shards before it answers can take many minutes: one on-site stack needed 414 s (kjelly/pilot#576) and the former
 # 420 s allowance judged it failed, then rolled back a healthy upgrade. 1200 s is about three times that observation. The same
 # limit bounds the wait after a rollback and after a pre-switch recovery, so one upgrade attempt can spend it twice (after the
-# switch, after the restore) on top of the cold backup, image load and restore; that stays far below the 2 h ceiling of one
+# switch, after the restore) on top of the cold backup, image load and restore; that is estimated at 60-70 minutes, under the 2 h ceiling of one
 # ansible call under `pilot hotfix wazuh-manager-upgrade` (hotfixMgrUpDefaultTimeout). It is a constant, not an inventory
 # variable: a per-host value would be one more thing to keep equal to that ceiling.
 CENTRAL_HEALTH_WAIT_SECONDS = 1200
