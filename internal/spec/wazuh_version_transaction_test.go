@@ -335,6 +335,12 @@ func TestWazuhReaderCustodyBehavior(t *testing.T) {
 	runWazuhHarness(t, "testdata/wazuh_reader_test.py", "Wazuh reader custody controls")
 }
 
+// kjelly/pilot#559: log-shipping's pilot-promtail is a registered read-only observer of the Wazuh logs volume; admission,
+// stop, restart in every terminal path, and the failures that keep the journal.
+func TestWazuhKnownObserverBehavior(t *testing.T) {
+	runWazuhHarness(t, "testdata/wazuh_known_observer_test.py", "Wazuh known source observer controls")
+}
+
 // Endpoint identity is exercised through the actual shared resolver and
 // ScriptModule, with only inventory/transport data supplied by the fixture.
 

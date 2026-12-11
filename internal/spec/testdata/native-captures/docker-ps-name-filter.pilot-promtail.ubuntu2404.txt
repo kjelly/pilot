@@ -1,0 +1,9 @@
+# docker ps -aq --no-trunc --filter <filter>   (Docker 29.1.3, Ubuntu 24.04 VM, 2026-12-10)
+# while a second container named pilot-promtail2 (a busybox decoy) also existed.
+filter name=^/?pilot-promtail$:
+a3b40b220c4c52b0adcb1c9233afcec02b30051ee1ccafd23cec992b72131b52
+filter name=^/pilot-promtail$:
+a3b40b220c4c52b0adcb1c9233afcec02b30051ee1ccafd23cec992b72131b52
+filter name=pilot-promtail:
+460a89ecb75a67b118ca7f3efa0c2ff6256a8a3570254afed0d156402b966719
+a3b40b220c4c52b0adcb1c9233afcec02b30051ee1ccafd23cec992b72131b52

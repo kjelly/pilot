@@ -1,0 +1,7 @@
+# docker ps -aq --no-trunc --filter <filter>   (Docker 29.1.3, Ubuntu 24.04 VM, 2026-12-10)
+# the Wazuh single-node stack (manager 4.14.1) and log-shipping's pilot-promtail both ran.
+# Only the Wazuh manager container mounts the named volume; promtail bind-mounts its _data path.
+filter volume=single-node_wazuh_logs:
+0d5db684cbd137afd86173d8b952101800256d40be31f312c17194df2b527766
+filter volume=/var/lib/docker/volumes/single-node_wazuh_logs/_data:
+a3b40b220c4c52b0adcb1c9233afcec02b30051ee1ccafd23cec992b72131b52

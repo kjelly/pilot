@@ -46,20 +46,29 @@ def proc_root(proc, source):
     return text
 
 
-def process(proc, source, pid, exe='/usr/sbin/rsyslogd', opened=True, cgroup='', maps=None, comm=None):
+def process(proc, source, pid, exe='/usr/sbin/rsyslogd', opened=True, cgroup='', maps=None, comm=None, flags='0100000', mount=None, root='/'):
     """One modeled rsyslogd process. maps is its /proc/<pid>/maps text; the default is the
     native capture of a rsyslogd that loaded no imfile (what a disabled or never-configured
     host runs), so an enabled reader must pass Rsyslog.maps(imfile=True) explicitly.
     comm is its /proc/<pid>/comm text (kernel shape: at most 15 bytes and a newline); the default is the
-    first 15 bytes of the executable's name, as the kernel derives it."""
+    first 15 bytes of the executable's name, as the kernel derives it.
+    flags is the octal text of the FD's fdinfo flags (the default is a plain O_RDONLY|O_LARGEFILE, as an rsyslogd imfile FD).
+    mount, when given, is {'id': <mnt_id>, 'options': <per-mount options>}: the source is then a bind mount of its own in
+    the process's mount namespace (kernel mountinfo shape, see native-captures/proc-promtail-init.alerts-fd.ubuntu2404.txt)
+    and the FD's fdinfo names that mount; without it the FD is on the root mount, read-write, as before.
+    root is where /proc/<pid>/root points (the host root by default; a test models a container that still sees an old tree
+    by pointing it at another directory)."""
     proc=Path(proc);text=proc_root(proc,source);folder=proc/str(pid)
     (folder/'fd').mkdir(parents=True,exist_ok=True);(folder/'fdinfo').mkdir(exist_ok=True)
     (folder/'ns').mkdir(exist_ok=True);(folder/'ns/mnt').touch()
     (folder/'stat').write_text(str(pid)+' (native-model) S '+'0 '*18+'123\n')
+    if mount:
+        dev=Path(source).stat().st_dev
+        text+=f"{mount['id']} 1 {os.major(dev)}:{os.minor(dev)} {source} {source} {mount['options']} master:1 - ext4 fixture rw\n"
     (folder/'mountinfo').write_text(text);(folder/'cgroup').write_text(cgroup)
     (folder/'comm').write_text((Path(exe).name[:15] if comm is None else comm)+'\n')
     (folder/'maps').write_text(wazuh_models.capture('rsyslog-maps.no-imfile.ubuntu2404.txt') if maps is None else maps)
-    for name,target in [('exe',exe),('root','/')]:
+    for name,target in [('exe',exe),('root',root)]:
         path=folder/name
         if path.is_symlink():path.unlink()
         path.symlink_to(target)
@@ -68,7 +77,8 @@ def process(proc, source, pid, exe='/usr/sbin/rsyslogd', opened=True, cgroup='',
     if opened:
         path=Path(source)/'alerts/alerts.json';info=path.stat()
         (folder/'fd/5').symlink_to(path)
-        (folder/'fdinfo/5').write_text(f'pos:\t{info.st_size}\nflags:\t0100000\nmnt_id:\t1\nino:\t{info.st_ino}\n')
+        identifier=mount['id'] if mount else '1'
+        (folder/'fdinfo/5').write_text(f'pos:\t{info.st_size}\nflags:\t{flags}\nmnt_id:\t{identifier}\nino:\t{info.st_ino}\n')
     return folder
 
 

@@ -181,7 +181,8 @@ class TypedErrorContractTests(unittest.TestCase):
         dynamic = set()
         literal = 0
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'Refused':
+            # ObserverRestartFailed is a Refused subclass (kjelly/pilot#559): its messages reach the screen the same way.
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('Refused', 'ObserverRestartFailed'):
                 self.assertEqual(len(node.args), 1, 'Refused takes exactly one message (line %d)' % node.lineno)
                 if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                     literal += 1
