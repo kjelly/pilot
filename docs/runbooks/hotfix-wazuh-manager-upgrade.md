@@ -286,7 +286,7 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 
 升級失敗之後，coordinator 的自動回復（還原冷備份、換回舊 image、等舊 stack 恢復健康、核對 agent 登記表）本身也可能失敗。這時指令以非 0 結束，
 **不說已回復**，輸出的「原因」依序列出外層訊息與內層原因，格式是 `central upgrade failed AND recovery failed; persistent journal retained | caused by: <回復失敗的原因> | caused by: <一開始升級失敗的原因>`
-（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落）。manager 可能停在升級中途（容器停止、版本或資料不確定）：
+（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。manager 可能停在升級中途（容器停止、版本或資料不確定）：
 `/var/backups/pilot/wazuh/central-active.json` 的 phase 通常是 `recovering`（以檔案內容為準），`writer-active.json` 保留，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
 
 **重跑回復之前先讀這一段**：回復指令（§5.1 的 `wazuh_recover=true`）對停在 `recovering` 的 journal 會**再做一次完整的冷備份還原**，
@@ -299,6 +299,7 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 | `restored registry differs from the captured native version baseline (agent ID <N>)` | 這個 agent 在還原之後回報的版本與升級前記錄的不同 | 用 `docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -i <N>` 看它現在的版本，確認是 agent 自己升級或降級了還是還原不完整，再決定 |
 | `restored registry lacks an agent of the captured native version baseline (agent ID <N>)` | 升級前就在登記表的這個 agent，還原之後不見了 | 還原的登記表（`client.keys`）不完整或被改過；不要重跑，先確認備份與目前的 `client.keys` |
 | `unknown retained agent version in manager registry (agent ID <N>)` | 升級前就登記的 agent 現在讀不到版本（`(null)`、沒連線過或 pre-4.14） | 同 §3 的前置條件：先處理那個 agent，再回復 |
+| 之後重跑 §5.1 的回復指令被 `central refused: new cursor generation changed before qualified activation` 拒絕（沒有改動任何東西，`changed=0`） | rsyslog reader 的 cursor 世代在第一次回復中途已經換過並寫入內容，reader custody 不接受再回復一次（實測：第一次回復在「還原之後等健康」逾時、reader 已經恢復的情況） | **本 runbook 沒有已驗證的出路**：不要手動改 journal 或 reader 的 cursor 目錄；保留現場（journal、`writer-active.json`、冷備份、`central-active.json`）並停止，交給能讀 `wazuh-transaction.py` reader custody 的人。這是另案（kjelly/pilot 的 follow-up，本 PR 未處理） |
 | 其他（回復的某一步失敗） | 內層是 coordinator 回報的那一步 | 以內層原因為準；看不到內層（`non-refusal error`）時，到 manager 上依 `central-active.json` 的 phase 與各容器狀態判斷，必要時停止並詢問，不要猜是哪一步 |
 
 舊版 coordinator（kjelly/pilot#576 修正之前）在第二列的狀況之外還有一個變形：**還原之後才註冊進來的 agent** 會讓回復被拒絕（`restored registry differs from the captured native version baseline`，沒有 agent ID），
