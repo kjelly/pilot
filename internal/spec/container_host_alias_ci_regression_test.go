@@ -63,22 +63,32 @@ func TestRegression_ContainerHostAliasHarnessRunsInCI(t *testing.T) {
 	}
 	var workflow struct {
 		Jobs map[string]struct {
-			Strategy struct{ Matrix yaml.Node }
+			Steps []struct {
+				Run, Uses string
+				Env       map[string]string
+			}
 		}
 	}
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
 	}
-	var matrix struct{ Target []string }
-	job := workflow.Jobs["playbook-integration"]
-	if err := job.Strategy.Matrix.Decode(&matrix); err != nil {
-		t.Fatal(err)
+	job := workflow.Jobs["test"]
+	ansible, requests, goSetup, testRun := -1, -1, -1, -1
+	for i, step := range job.Steps {
+		if strings.Contains(step.Run, "pip install") && strings.Contains(step.Run, "ansible-core") {
+			ansible = i
+			if strings.Contains(step.Run, "requests") {
+				requests = i
+			}
+		}
+		if strings.HasPrefix(step.Uses, "actions/setup-go@") {
+			goSetup = i
+		}
+		if strings.TrimSpace(step.Run) == "make test-race" && step.Env["PILOT_REQUIRE_CONTAINER_TESTS"] == "1" {
+			testRun = i
+		}
 	}
-	listed := false
-	for _, target := range matrix.Target {
-		listed = listed || target == "container-host-alias-test"
-	}
-	if !listed {
-		t.Fatal("ci.yml playbook-integration matrix omits container-host-alias-test")
+	if testRun < 0 || ansible < 0 || requests < 0 || goSetup < 0 || ansible >= testRun || goSetup >= testRun {
+		t.Fatalf("ci.yml test job must install ansible-core+requests and Go before running make test-race with PILOT_REQUIRE_CONTAINER_TESTS=1: ansible=%d requests=%d go=%d test=%d", ansible, requests, goSetup, testRun)
 	}
 }

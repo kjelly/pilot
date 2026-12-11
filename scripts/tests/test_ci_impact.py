@@ -61,8 +61,8 @@ class SelectionTests(unittest.TestCase):
         return {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_path),
                 "GITHUB_REPOSITORY": "acme/pilot", "GITHUB_SHA": merge}, event
 
-    def profile_of(self, change):
-        """The CLI's profile for `change` applied to the base commit, over a real merge."""
+    def outputs_of(self, change):
+        """The CLI's key=value outputs for `change` applied to the base commit, over a real merge."""
         self.git("checkout", "-q", "--detach", self.base)
         self.git("reset", "-q", "--hard")
         change()
@@ -70,8 +70,18 @@ class SelectionTests(unittest.TestCase):
         env, _ = self.context()
         result = self.cli(env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.startswith("profile="), result.stdout)
-        return result.stdout.removeprefix("profile=").strip()
+        outputs = {}
+        for line in result.stdout.splitlines():
+            key, sep, value = line.partition("=")
+            self.assertEqual(sep, "=", result.stdout)
+            outputs[key] = value
+        self.assertIn("profile", outputs, result.stdout)
+        self.assertIn("run_skill_tests", outputs, result.stdout)
+        return outputs
+
+    def profile_of(self, change):
+        """The CLI's profile for `change` applied to the base commit, over a real merge."""
+        return self.outputs_of(change)["profile"]
 
     def test_skill_change_and_design_document_select_skills(self):
         self.write(".agents/skills/a/script.py", "print('test')")
@@ -81,7 +91,7 @@ class SelectionTests(unittest.TestCase):
         summary = self.root / ".git/summary.md"
         result = self.cli(env={**env, "GITHUB_STEP_SUMMARY": str(summary)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "profile=skills\n")
+        self.assertEqual(result.stdout, "profile=skills\nrun_skill_tests=true\n")
         self.assertIn("**skills**", summary.read_text())
 
     def test_pr_loop_runner_alone_or_with_skill_or_design_document_selects_skills(self):
@@ -175,20 +185,39 @@ class SelectionTests(unittest.TestCase):
         self.write("docs/superpowers/plans/design.md", "updated")
         self.commit()
         env, _ = self.context()
-        self.assertEqual(self.cli(env=env).stdout, "profile=docs\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=docs\nrun_skill_tests=false\n")
+
+    def test_skill_test_trigger_selection(self):
+        for path, want_profile, want_skill in (
+            ("runtime.go", "full", "false"),
+            ("internal/spec/x_test.go", "full", "false"),
+            ("docs/evidence/x/y.md", "docs", "false"),
+            (".agents/skills/a/SKILL.md", "skills", "true"),
+            (".claude/skills/a/SKILL.md", "skills", "true"),
+            ("scripts/pr_loop.py", "skills", "true"),
+            ("Makefile", "full", "true"),
+            (".github/workflows/ci.yml", "full", "true"),
+            ("scripts/ci-impact.py", "full", "true"),
+            ("AGENTS.md", "full", "true"),
+            ("CLAUDE.md", "full", "true"),
+        ):
+            with self.subTest(path=path):
+                out = self.outputs_of(lambda p=path: self.write(p, "changed"))
+                self.assertEqual(out["profile"], want_profile)
+                self.assertEqual(out["run_skill_tests"], want_skill)
 
     def test_runtime_moved_into_allowlist_still_selects_full(self):
         self.git("mv", "runtime.go", ".agents/skills/a/runtime.go")
         self.commit()
         env, _ = self.context()
-        self.assertEqual(self.cli(env=env).stdout, "profile=full\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=full\nrun_skill_tests=true\n")
 
     def test_deleted_skill_is_classified_and_odd_filename_is_not_split(self):
         self.git("rm", ".agents/skills/a/SKILL.md")
         self.write(".agents/skills/a/space and\nnewline.md")
         self.commit()
         env, _ = self.context()
-        self.assertEqual(self.cli(env=env).stdout, "profile=skills\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=skills\nrun_skill_tests=true\n")
 
     def test_fork_non_pr_bad_event_missing_history_and_wrong_checkout_run_full(self):
         self.write(".agents/skills/a/script.py")
@@ -197,17 +226,17 @@ class SelectionTests(unittest.TestCase):
         for override in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
                          {"GITHUB_SHA": "0" * 40}, {"GITHUB_EVENT_PATH": "/does/not/exist"}):
             with self.subTest(override=override):
-                self.assertEqual(self.cli(env={**env, **override}).stdout, "profile=full\n")
+                self.assertEqual(self.cli(env={**env, **override}).stdout, "profile=full\nrun_skill_tests=true\n")
         event["pull_request"]["head"]["repo"]["full_name"] = "fork/pilot"
         Path(env["GITHUB_EVENT_PATH"]).write_text(json.dumps(event))
-        self.assertEqual(self.cli(env=env).stdout, "profile=full\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=full\nrun_skill_tests=true\n")
         Path(env["GITHUB_EVENT_PATH"]).write_text("not JSON")
-        self.assertEqual(self.cli(env=env).stdout, "profile=full\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=full\nrun_skill_tests=true\n")
 
     def test_empty_change_is_full(self):
         self.commit()
         env, _ = self.context()
-        self.assertEqual(self.cli(env=env).stdout, "profile=full\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=full\nrun_skill_tests=true\n")
 
     def test_mixed_shared_and_unknown_paths_are_full(self):
         paths = ["go.mod", "go.sum", "Makefile", ".github/workflows/ci.yml", "scripts/ci-impact.py",
@@ -238,59 +267,76 @@ class SelectionTests(unittest.TestCase):
         path.write_text(json.dumps(event))
         env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(path),
                "GITHUB_REPOSITORY": "acme/pilot", "GITHUB_SHA": merge}
-        self.assertEqual(self.cli(env=env).stdout, "profile=skills\n")
+        self.assertEqual(self.cli(env=env).stdout, "profile=skills\nrun_skill_tests=true\n")
 
 
 class ResultTests(unittest.TestCase):
-    def results(self, profile="full", evidence="false", receipt=True):
+    def results(self, profile="full", evidence="false", receipt=True, ansible_22=True):
         full = profile == "full" and evidence == "false"
-        return {name: {"result": "success" if (name in {"changes", "skills"} or
-                (full and (name != "ci-receipt" or receipt))) else "skipped"}
-                for name in impact.RESULT_JOBS}
+        out = {}
+        for name in impact.RESULT_JOBS:
+            if name in {"changes", "skills"}:
+                res = "success"
+            elif name in impact.ANSIBLE_22_JOBS:
+                res = "success" if full and ansible_22 else "skipped"
+            elif name == "ci-receipt":
+                res = "success" if full and receipt else "skipped"
+            else:
+                res = "success" if full else "skipped"
+            out[name] = {"result": res}
+        return out
 
     def test_full_narrow_and_reused_results(self):
         for profile in ("full", "skills", "docs"):
             for evidence in ("true", "false"):
                 for receipt in (True, False):
-                    impact.check_results(self.results(profile, evidence, receipt), profile, evidence, receipt)
+                    for ansible_22 in (True, False):
+                        impact.check_results(
+                            self.results(profile, evidence, receipt, ansible_22),
+                            profile, evidence, receipt, ansible_22,
+                        )
 
     def test_every_unexpected_failure_cancellation_or_skip_blocks(self):
         for profile in ("full", "skills", "docs"):
-            for name in impact.RESULT_JOBS:
-                good = self.results(profile)
-                expected = good[name]["result"]
-                for result in {"success", "failure", "cancelled", "skipped", "pending"} - {expected}:
-                    with self.subTest(profile=profile, name=name, result=result), self.assertRaises(ValueError):
-                        bad = copy.deepcopy(good)
-                        bad[name]["result"] = result
-                        impact.check_results(bad, profile, "false", True)
+            for ansible_22 in (True, False):
+                for name in impact.RESULT_JOBS:
+                    good = self.results(profile, ansible_22=ansible_22)
+                    expected = good[name]["result"]
+                    for result in {"success", "failure", "cancelled", "skipped", "pending"} - {expected}:
+                        with self.subTest(profile=profile, ansible_22=ansible_22, name=name, result=result), self.assertRaises(ValueError):
+                            bad = copy.deepcopy(good)
+                            bad[name]["result"] = result
+                            impact.check_results(bad, profile, "false", True, ansible_22)
 
     def test_missing_outputs_or_result_jobs_block(self):
         for profile, evidence in (("", "false"), ("typo", "false"), ("full", "")):
             with self.assertRaises(ValueError):
-                impact.check_results(self.results(), profile, evidence, True)
+                impact.check_results(self.results(), profile, evidence, True, True)
         for name in impact.RESULT_JOBS:
             bad = self.results()
             del bad[name]
             with self.assertRaises(ValueError):
-                impact.check_results(bad, "full", "false", True)
+                impact.check_results(bad, "full", "false", True, True)
         with self.assertRaises(ValueError):
-            impact.check_results({**self.results(), "unknown": {"result": "success"}}, "full", "false", True)
+            impact.check_results({**self.results(), "unknown": {"result": "success"}}, "full", "false", True, True)
 
     def test_cli_gate_rejects_failed_and_malformed_results(self):
-        env = {**os.environ, "CI_PROFILE": "skills", "EVIDENCE_ONLY": "false", "RECEIPT_REQUIRED": "true"}
-        for needs, rc in ((self.results("skills"), 0), (self.results(), 1), ({}, 1), (None, 1)):
+        env = {**os.environ, "CI_PROFILE": "skills", "EVIDENCE_ONLY": "false",
+               "RECEIPT_REQUIRED": "true", "ANSIBLE_22_REQUIRED": "false"}
+        for needs, rc in ((self.results("skills", ansible_22=False), 0), (self.results(), 1), ({}, 1), (None, 1)):
             run = subprocess.run([sys.executable, str(SCRIPT), "--check-results"],
                                  env={**env, "NEEDS_JSON": json.dumps(needs)}, capture_output=True, timeout=10)
             self.assertEqual(run.returncode, rc, run.stderr)
 
-    def test_cli_gate_rejects_missing_or_invalid_receipt_requirement(self):
-        for value in ("", "unknown"):
-            env = {**os.environ, "CI_PROFILE": "full", "EVIDENCE_ONLY": "false",
-                   "RECEIPT_REQUIRED": value, "NEEDS_JSON": json.dumps(self.results())}
-            result = subprocess.run([sys.executable, str(SCRIPT), "--check-results"],
-                                    env=env, capture_output=True, timeout=10)
-            self.assertEqual(result.returncode, 1)
+    def test_cli_gate_rejects_missing_or_invalid_receipt_and_ansible_22_requirement(self):
+        for key in ("RECEIPT_REQUIRED", "ANSIBLE_22_REQUIRED"):
+            for value in ("", "unknown"):
+                env = {**os.environ, "CI_PROFILE": "full", "EVIDENCE_ONLY": "false",
+                       "RECEIPT_REQUIRED": "true", "ANSIBLE_22_REQUIRED": "true",
+                       key: value, "NEEDS_JSON": json.dumps(self.results())}
+                result = subprocess.run([sys.executable, str(SCRIPT), "--check-results"],
+                                        env=env, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
 
 
 if __name__ == "__main__":

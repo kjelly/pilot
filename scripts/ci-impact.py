@@ -21,9 +21,10 @@ spec.loader.exec_module(reuse)
 
 HEAVY_JOBS = {
     "test", "go-test-results", "test-ansible-22", "go-test-results-ansible-22",
-    "playbook-lint", "playbook-integration",
+    "playbook-lint",
     "root-tests", "thanos-retention", "lint", "pilot-mcp-cross", "mcp-remote", "image",
 }
+ANSIBLE_22_JOBS = frozenset({"test-ansible-22", "go-test-results-ansible-22"})
 RESULT_JOBS = HEAVY_JOBS | {"changes", "skills", "ci-receipt"}
 
 # What path_kind gives a reduced profile; cmd/pilot/cmd/ci_impact_test.go reads
@@ -35,6 +36,23 @@ SKILL_PREFIXES = (".agents/skills/", ".claude/skills/", ".claude/agents/")
 SKILL_FILES = frozenset({"scripts/pr_loop.py"})
 # Only Markdown below these directories is a documentation change.
 DOC_PREFIXES = ("docs/superpowers/plans/", "docs/superpowers/specs/", "docs/evidence/")
+SKILL_TEST_TRIGGER_PREFIXES = (".agents/", ".claude/")
+SKILL_TEST_TRIGGER_FILES = frozenset({
+    "scripts/pr_loop.py", "Makefile", ".github/workflows/ci.yml",
+    "scripts/ci-impact.py", "AGENTS.md", "CLAUDE.md",
+})
+
+
+def needs_skill_tests(paths):
+    if not paths:
+        return True
+    for path in paths:
+        parts = PurePosixPath(path).parts
+        if (not path or path.startswith("/") or ".." in parts
+                or path.startswith(SKILL_TEST_TRIGGER_PREFIXES)
+                or path in SKILL_TEST_TRIGGER_FILES):
+            return True
+    return False
 
 
 def path_kind(path):
@@ -64,7 +82,7 @@ def select(event, env):
     return classify(paths), paths
 
 
-def check_results(needs, profile, evidence_only, receipt_required):
+def check_results(needs, profile, evidence_only, receipt_required, ansible_22_required=True):
     if profile not in {"full", "skills", "docs"} or evidence_only not in {"true", "false"}:
         raise ValueError("missing or invalid selection outputs")
     if not isinstance(needs, dict) or set(needs) != RESULT_JOBS:
@@ -72,7 +90,9 @@ def check_results(needs, profile, evidence_only, receipt_required):
     full = profile == "full" and evidence_only == "false"
     for name in sorted(RESULT_JOBS):
         expected = "success"
-        if name in HEAVY_JOBS:
+        if name in ANSIBLE_22_JOBS:
+            expected = "success" if full and ansible_22_required else "skipped"
+        elif name in HEAVY_JOBS:
             expected = "success" if full else "skipped"
         elif name == "ci-receipt":
             expected = "success" if full and receipt_required else "skipped"
@@ -90,8 +110,11 @@ def main():
             receipt = os.environ["RECEIPT_REQUIRED"]
             if receipt not in {"true", "false"}:
                 raise ValueError("missing or invalid receipt requirement")
+            ansible_22 = os.environ["ANSIBLE_22_REQUIRED"]
+            if ansible_22 not in {"true", "false"}:
+                raise ValueError("missing or invalid ansible-2.22 requirement")
             check_results(json.loads(os.environ["NEEDS_JSON"]), os.environ["CI_PROFILE"],
-                          os.environ["EVIDENCE_ONLY"], receipt == "true")
+                          os.environ["EVIDENCE_ONLY"], receipt == "true", ansible_22 == "true")
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             print(f"CI validation failed: {exc}", file=sys.stderr)
             return 1
@@ -100,10 +123,12 @@ def main():
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         profile, paths = select(event, os.environ)
+        run_skill_tests = needs_skill_tests(paths)
         reason = "all changed paths belong to the narrow allowlist" if profile != "full" else "runtime, shared, unknown or empty changes"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        profile, paths, reason = "full", [], "unavailable or untrusted PR context/history"
+        profile, paths, run_skill_tests, reason = "full", [], True, "unavailable or untrusted PR context/history"
     print(f"profile={profile}")
+    print(f"run_skill_tests={'true' if run_skill_tests else 'false'}")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as out:

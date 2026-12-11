@@ -2637,7 +2637,7 @@ func TestCIImpactHeavyJobGuardCatchesTheRealInputs(t *testing.T) {
 			"ci-go-runtime-test: ## Verify Go CI evidence against small real race binaries\n\t"+runnerLine+"\n"), dockerfile, paths, []string{"test|" + runner}},
 		{"a step of the lint job", edit(ci, "    name: golangci-lint\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n",
 			"    name: golangci-lint\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - run: "+runnerLine+"\n"), makefile, dockerfile, paths, []string{"lint|" + runner}},
-		{"a step of the matrix job that runs make", edit(ci, "        run: make \"$TARGET\"\n", "        run: make \"$TARGET\" && "+runnerLine+"\n"), makefile, dockerfile, paths, []string{"playbook-integration|" + runner}},
+		{"a step of the playbook-lint job", edit(ci, "        run: make playbook-lint\n", "        run: make playbook-lint && "+runnerLine+"\n"), makefile, dockerfile, paths, []string{"playbook-lint|" + runner}},
 		{"a COPY of the scripts directory into the image", ci, makefile, edit(dockerfile, "COPY monitoring/ monitoring/\n", "COPY monitoring/ monitoring/\nCOPY scripts/ scripts/\n"), paths, []string{"image|scripts"}},
 		{"the same line in the skills job", edit(ci, "      - name: Install PyYAML\n        run: python3 -m pip install pyyaml\n      # scripts/", "      - name: Install PyYAML\n        run: python3 -m pip install pyyaml\n      - run: "+runnerLine+"\n      # scripts/"), makefile, dockerfile, paths, nil},
 		{"the same line in the changes job's make target", ci, edit(makefile, "ci-workflow-test: ## Verify CI impact selection, candidate reuse and shard evidence controls\n",

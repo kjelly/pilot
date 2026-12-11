@@ -109,12 +109,29 @@ func checkCIImageNeeds(ciYAML string) string {
 		return unknown
 	}
 	const fullGuard = "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
-	if nw.Jobs[image].If != fullGuard {
-		return "image must run only after successful full validation"
+	const ansible22Guard = "github.event_name != 'pull_request' && " + fullGuard
+	wantImageIf := "!failure() && !cancelled() && " + fullGuard +
+		" && needs.changes.result == 'success'" +
+		" && needs.test.result == 'success'" +
+		" && needs.go-test-results.result == 'success'" +
+		" && needs.playbook-lint.result == 'success'" +
+		" && needs.root-tests.result == 'success'" +
+		" && needs.thanos-retention.result == 'success'" +
+		" && needs.lint.result == 'success'" +
+		" && needs.pilot-mcp-cross.result == 'success'" +
+		" && needs.mcp-remote.result == 'success'" +
+		" && needs.skills.result == 'success'" +
+		" && (github.event_name == 'pull_request' || (needs.test-ansible-22.result == 'success' && needs.go-test-results-ansible-22.result == 'success'))"
+	gotImageIf := strings.Join(strings.Fields(nw.Jobs[image].If), " ")
+	if gotImageIf != wantImageIf {
+		return fmt.Sprintf("image must run only after successful full validation (got %q, want %q)", gotImageIf, wantImageIf)
+	}
+	ansible22Jobs := map[string]bool{
+		"test-ansible-22": true, "go-test-results-ansible-22": true,
 	}
 	conditional := map[string]bool{
-		"test": true, "go-test-results": true, "test-ansible-22": true, "go-test-results-ansible-22": true, "playbook-lint": true,
-		"playbook-integration": true, "root-tests": true, "thanos-retention": true,
+		"test": true, "go-test-results": true, "playbook-lint": true,
+		"root-tests": true, "thanos-retention": true,
 		"lint": true, "pilot-mcp-cross": true, "mcp-remote": true,
 	}
 
@@ -131,9 +148,11 @@ func checkCIImageNeeds(ciYAML string) string {
 		switch {
 		case !imageDeps[name]:
 			return fmt.Sprintf("%s does not (transitively) need %s", image, name)
+		case ansible22Jobs[name] && job.If != ansible22Guard:
+			return fmt.Sprintf("validation job %s has if: %q, want the non-PR full validation guard", name, job.If)
 		case conditional[name] && job.If != fullGuard:
 			return fmt.Sprintf("validation job %s has if: %q, want the full validation guard", name, job.If)
-		case job.If != "" && (!conditional[name] || !slices.Contains(ciNeedsList(job.Needs), "changes")):
+		case job.If != "" && ((!conditional[name] && !ansible22Jobs[name]) || !slices.Contains(ciNeedsList(job.Needs), "changes")):
 			return fmt.Sprintf("validation job %s has if: %q; when it is skipped, the jobs that need it are skipped too, and when it is not run a failure does not stop %s", name, job.If, image)
 		case job.ContinueOnError != nil && fmt.Sprint(job.ContinueOnError) != "false":
 			return fmt.Sprintf("validation job %s has continue-on-error: %v, so %s runs when it fails", name, job.ContinueOnError, image)
@@ -162,26 +181,25 @@ func TestCIImageNeedsCheckCatchesDrift(t *testing.T) {
 		}
 		return strings.Replace(ci, old, new, 1)
 	}
-	const imageNeeds = "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"
+	const imageNeeds = "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"
 	cases := []struct{ name, ci, want string }{
 		{"current", ci, ""},
-		{"transitive path through another job", strings.Replace(edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "  lint:\n    needs: changes\n", "  lint:\n    needs: [changes, root-tests]\n", 1), ""},
-		{"image needs one job as a string", strings.Replace(edit(imageNeeds, "    needs: lint\n"), "  lint:\n    needs: changes\n", "  lint:\n    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, pilot-mcp-cross, mcp-remote, skills]\n", 1), ""},
+		{"transitive path through another job", strings.Replace(edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "  lint:\n    needs: changes\n", "  lint:\n    needs: [changes, root-tests]\n", 1), ""},
+		{"image needs one job as a string", strings.Replace(edit(imageNeeds, "    needs: lint\n"), "  lint:\n    needs: changes\n", "  lint:\n    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, pilot-mcp-cross, mcp-remote, skills]\n", 1), ""},
 		{"promote lists image", edit("    needs: image\n", "    needs: [image]\n"), ""},
 		// The state of main after PR #148 added root-tests.
-		{"root-tests missing", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, thanos-retention, lint, pilot-mcp-cross, mcp-remote]\n"), "image does not (transitively) need root-tests"},
-		{"test direct edge omitted but result gate still waits", edit(imageNeeds, "    needs: [changes, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), ""},
-		{"result gate missing", edit(imageNeeds, "    needs: [changes, test, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote]\n"), "image does not (transitively) need go-test-results"},
+		{"root-tests missing", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, thanos-retention, lint, pilot-mcp-cross, mcp-remote]\n"), "image does not (transitively) need root-tests"},
+		{"test direct edge omitted but result gate still waits", edit(imageNeeds, "    needs: [changes, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), ""},
+		{"result gate missing", edit(imageNeeds, "    needs: [changes, test, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote]\n"), "image does not (transitively) need go-test-results"},
 		// The 2.22 lane (kjelly/pilot#455): its shards and its result gate are validation jobs like the default series'.
-		{"lane result gate missing", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
-		{"lane direct edge omitted but its result gate still waits", edit(imageNeeds, "    needs: [changes, test, go-test-results, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), ""},
-		{"lane and its result gate omitted", edit(imageNeeds, "    needs: [changes, test, go-test-results, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
-		{"lane with a condition of its own", strings.Replace(ci, "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job test-ansible-22 has if:"},
-		{"integration missing", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote]\n"), "image does not (transitively) need playbook-integration"},
+		{"lane result gate missing", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
+		{"lane direct edge omitted but its result gate still waits", edit(imageNeeds, "    needs: [changes, test, go-test-results, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), ""},
+		{"lane and its result gate omitted", edit(imageNeeds, "    needs: [changes, test, go-test-results, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
+		{"lane with a condition of its own", strings.Replace(ci, "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job test-ansible-22 has if:"},
 		{"a new job omitted", ci + "\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs\n", "image does not (transitively) need docs"},
 		{"a new job after image is not a dependency", ci + "\n  notify:\n    needs: promote\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo notify\n", ""},
 		{"promote does not need image", edit("    needs: image\n", "    needs: test\n"), "want exactly 1"},
-		{"unknown needs name", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, playbook-integration, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, roots-tests]\n"), `unknown job "roots-tests"`},
+		{"unknown needs name", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, roots-tests]\n"), `unknown job "roots-tests"`},
 		{"validation job with if", strings.Replace(ci, "  root-tests:\n    needs: changes\n    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "  root-tests:\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job root-tests has if:"},
 		{"validation job continue-on-error", strings.Replace(ci, "  root-tests:\n", "  root-tests:\n    continue-on-error: true\n", 1), "validation job root-tests has continue-on-error"},
 		{"continue-on-error false", strings.Replace(ci, "  root-tests:\n", "  root-tests:\n    continue-on-error: false\n", 1), ""},

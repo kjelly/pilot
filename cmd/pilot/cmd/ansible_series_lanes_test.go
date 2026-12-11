@@ -112,8 +112,9 @@ func checkAnsibleSeriesLanes(ciYAML, artifactBase string, policy ansibleSeriesPo
 		if !ok {
 			return fmt.Errorf("ansibleSeriesLaneJobs declares %s the lane of series %s, but ci.yml has no such job", name, series)
 		}
-		if lane.If != base.If {
-			return fmt.Errorf("lane %s runs under `if: %s`, job %s under `if: %s`: a lane runs whenever the matrix does", name, lane.If, ansibleDefaultSeriesTestJob, base.If)
+		wantLaneIf := "github.event_name != 'pull_request' && " + base.If
+		if lane.If != wantLaneIf {
+			return fmt.Errorf("lane %s runs under `if: %s`, want `if: %s`: a lane runs on non-PR full validation", name, lane.If, wantLaneIf)
 		}
 		if lane.Strategy.Matrix.Kind != yaml.ScalarNode || !strings.Contains(lane.Strategy.Matrix.Value, "go_test_matrix") || lane.Strategy.Matrix.Value != base.Strategy.Matrix.Value {
 			return fmt.Errorf("lane %s does not run the generated Go test matrix job %s runs (strategy.matrix %q): every shard has to run on the series", name, ansibleDefaultSeriesTestJob, lane.Strategy.Matrix.Value)
@@ -304,7 +305,7 @@ func TestAnsibleSeriesPolicyGuardCatchesDrift(t *testing.T) {
 		// The lane runs the whole matrix.
 		{name: "the lane runs a matrix of its own", ci: replaceIn(lane, generatedMatrix, "matrix:\n        group: [spec]"), policy: real,
 			want: "lane test-ansible-22 does not run the generated Go test matrix"},
-		{name: "the lane runs under another condition", ci: replaceIn(lane, "    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "    if: github.event_name == 'push'\n"), policy: real,
+		{name: "the lane runs under another condition", ci: replaceIn(lane, "    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "    if: github.event_name == 'push'\n"), policy: real,
 			want: "lane test-ansible-22 runs under `if: github.event_name == 'push'`"},
 		{name: "the lane's go test step is not the shard run", ci: replaceIn(lane, "        run: make test-race\n", "        run: go test ./...\n"), policy: real,
 			want: `the "go test" step must run ` + "`make test-race`"},

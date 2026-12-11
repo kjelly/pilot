@@ -172,8 +172,8 @@ func ciAnsibleToolchains(ciYAML string) (map[string]ciAnsibleToolchain, error) {
 		return nil, fmt.Errorf("parse CI workflow: %w", err)
 	}
 	jobs := map[string]ciAnsibleToolchain{
-		"playbook-lint":        {},
-		"playbook-integration": {},
+		"playbook-lint": {},
+		"test":          {},
 	}
 	for name, job := range wf.Jobs {
 		var toolchain ciAnsibleToolchain
@@ -343,8 +343,8 @@ func TestAnsibleToolchainChecksCatchPerJobDrift(t *testing.T) {
 		return "  " + name + ":\n    steps:\n      - run: |\n          " + strings.ReplaceAll(run, "\n", "\n          ") + "\n"
 	}
 	lint := job("playbook-lint", install)
-	integration := job("playbook-integration", install)
-	workflow := "jobs:\n" + lint + integration
+	testJob := job("test", install)
+	workflow := "jobs:\n" + lint + testJob
 	for _, tc := range []struct {
 		name            string
 		ci              string
@@ -352,14 +352,14 @@ func TestAnsibleToolchainChecksCatchPerJobDrift(t *testing.T) {
 		wantCollections string
 	}{
 		{name: "two matching jobs", ci: workflow},
-		{name: "second job wrong pin", ci: "jobs:\n" + lint + job("playbook-integration", strings.ReplaceAll(install, "2.19.*", "2.21.*")), wantCore: "CI job playbook-integration: ansible-core pin \"==2.21.*\""},
-		{name: "second job unpinned", ci: "jobs:\n" + lint + job("playbook-integration", strings.ReplaceAll(install, "==2.19.*", "")), wantCore: "CI job playbook-integration: ansible-core pin \"\""},
-		{name: "second job missing collection", ci: "jobs:\n" + lint + job("playbook-integration", strings.ReplaceAll(install, " community.general", "")), wantCollections: "CI job playbook-integration: collections differ"},
-		{name: "second install removed", ci: "jobs:\n" + lint + job("playbook-integration", "make integration"), wantCore: "CI job playbook-integration: found 0", wantCollections: "CI job playbook-integration: collections differ"},
-		{name: "second job removed", ci: "jobs:\n" + lint, wantCore: "CI job playbook-integration: found 0", wantCollections: "CI job playbook-integration: collections differ"},
-		{name: "first install removed", ci: "jobs:\n" + job("playbook-lint", "make playbook-lint") + integration, wantCore: "CI job playbook-lint: found 0", wantCollections: "CI job playbook-lint: collections differ"},
-		{name: "first job removed", ci: "jobs:\n" + integration, wantCore: "CI job playbook-lint: found 0", wantCollections: "CI job playbook-lint: collections differ"},
-		{name: "second duplicate core install", ci: "jobs:\n" + lint + job("playbook-integration", install+"\npython3 -m pip install ansible-core==2.19.*"), wantCore: "CI job playbook-integration: found 2"},
+		{name: "second job wrong pin", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, "2.19.*", "2.21.*")), wantCore: "CI job test: ansible-core pin \"==2.21.*\""},
+		{name: "second job unpinned", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, "==2.19.*", "")), wantCore: "CI job test: ansible-core pin \"\""},
+		{name: "second job missing collection", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, " community.general", "")), wantCollections: "CI job test: collections differ"},
+		{name: "second install removed", ci: "jobs:\n" + lint + job("test", "make test-race"), wantCore: "CI job test: found 0", wantCollections: "CI job test: collections differ"},
+		{name: "second job removed", ci: "jobs:\n" + lint, wantCore: "CI job test: found 0", wantCollections: "CI job test: collections differ"},
+		{name: "first install removed", ci: "jobs:\n" + job("playbook-lint", "make playbook-lint") + testJob, wantCore: "CI job playbook-lint: found 0", wantCollections: "CI job playbook-lint: collections differ"},
+		{name: "first job removed", ci: "jobs:\n" + testJob, wantCore: "CI job playbook-lint: found 0", wantCollections: "CI job playbook-lint: collections differ"},
+		{name: "second duplicate core install", ci: "jobs:\n" + lint + job("test", install+"\npython3 -m pip install ansible-core==2.19.*"), wantCore: "CI job test: found 2"},
 		{name: "third matching installer", ci: workflow + job("third", install)},
 		{name: "third installer wrong pin", ci: workflow + job("third", strings.ReplaceAll(install, "2.19.*", "2.21.*")), wantCore: "CI job third: ansible-core pin \"==2.21.*\""},
 		{name: "third installer missing collection", ci: workflow + job("third", strings.ReplaceAll(install, " community.general", "")), wantCollections: "CI job third: collections differ"},
