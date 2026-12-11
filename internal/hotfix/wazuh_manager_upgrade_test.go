@@ -220,7 +220,7 @@ func TestPlanManagerUpgradeDecidesFromTheObservedVersion(t *testing.T) {
 func TestRenderPlanStatesTheImpactWithoutClaimingWhatItCannotKnow(t *testing.T) {
 	var up bytes.Buffer
 	PlanManagerUpgrade("mgr-1", "4.14.1").RenderPlan(&up)
-	for _, want := range []string{"mgr-1", "4.14.1", "4.14.11", "停止 manager、indexer、dashboard", "冷備份", "9–11 GiB 是 4.14.9 測試資料集上的觀察值", "隨資料量成長", "4.14.11 尚未量測", "任何一步失敗就回復",
+	for _, want := range []string{"mgr-1", "4.14.1", "4.14.11", "停止 manager、indexer、dashboard", "冷備份", "9–11 GiB 是 4.14.9 測試資料集上的觀察值", "隨資料量成長", "4.14.11 尚未量測", "任何一步失敗就嘗試回復", "回復本身也可能失敗",
 		"已有主機 rsyslog reader", "重複事件", "從未有 reader", "不會動轉送設定", "不會遷移或變更轉送設定", "(null)"} {
 		if !strings.Contains(up.String(), want) {
 			t.Errorf("upgrade plan lacks %q:\n%s", want, up.String())
@@ -295,5 +295,54 @@ func TestCoordinatorRefusalsReadTheRealPlaybookOutput(t *testing.T) {
 	// Repeats are reported once.
 	if got := CoordinatorRefusals(string(data) + string(data)); len(got) != 1 {
 		t.Errorf("a repeated refusal is reported %d times", len(got))
+	}
+}
+
+// kjelly/pilot#576: what a failed apply says about the stack is only what the coordinator's refusal proves.
+func TestClassifyApplyRecoveryReadsOnlyWhatTheRefusalProves(t *testing.T) {
+	read := func(name string) []string {
+		t.Helper()
+		data, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return CoordinatorRefusals(string(data))
+	}
+	recovered := read("ansible-coordinator-refusal-recovered.txt")
+	failed := read("ansible-coordinator-refusal-recovery-failed.txt")
+	if len(recovered) != 1 || !strings.Contains(recovered[0], " | caused by: required manager native daemons are not healthy") {
+		t.Fatalf("the recovered refusal is read whole, with its cause: %q", recovered)
+	}
+	if len(failed) != 1 || strings.Count(failed[0], " | caused by: ") != 2 || !strings.Contains(failed[0], "central health wait timed out after 1200 seconds") {
+		t.Fatalf("the recovery-failed refusal is read whole, with both causes: %q", failed)
+	}
+	for name, tc := range map[string]struct {
+		reasons []string
+		want    ApplyRecovery
+	}{
+		"recovered (composed capture)":       {recovered, RecoveryProven},
+		"recovery failed (composed capture)": {failed, RecoveryFailed},
+		"an early refusal changed nothing":   {read("ansible-coordinator-refusal.txt"), RecoveryUnproven},
+		"no refusal was read":                {nil, RecoveryUnproven},
+		// Failure wins: a chain that names both is a failed recovery, never a recovered stack.
+		"both texts, failure wins":             {[]string{"central refused: " + CoordinatorRecoveredText, "central refused: central upgrade failed " + CoordinatorRecoveryFailedText}, RecoveryFailed},
+		"recovered after an unrelated refusal": {[]string{"reader admission refused: x", "central refused: central upgrade failed; " + CoordinatorRecoveredText}, RecoveryProven},
+		"a partial wording proves nothing":     {[]string{"central refused: recovered", "central refused: recovery failed"}, RecoveryUnproven},
+	} {
+		if got := ClassifyApplyRecovery(tc.reasons); got != tc.want {
+			t.Errorf("%s: ClassifyApplyRecovery = %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
+func TestPlanScreenDoesNotPromiseARecovery(t *testing.T) {
+	var plan bytes.Buffer
+	PlanManagerUpgrade("mgr-1", "4.14.1").RenderPlan(&plan)
+	text := plan.String()
+	if !strings.Contains(text, "嘗試回復") || strings.Contains(text, "就回復舊版本與舊資料並回報") {
+		t.Errorf("the plan promises a recovery instead of an attempt:\n%s", text)
+	}
+	if !strings.Contains(text, "回復本身也可能失敗") {
+		t.Errorf("the plan does not say the recovery can fail:\n%s", text)
 	}
 }

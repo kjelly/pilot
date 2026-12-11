@@ -233,8 +233,8 @@ revision 與完整結果以 [current evidence](../evidence/wazuh-manager/LATEST.
   - **reader 沒有在運作**（inactive、failed，或 30 秒後仍在啟動／停止中）：recovery **不**替它啟動，也不採用任何東西；它先還原舊 stack
     與 producer，再以 `reader stopped outside the transaction before any reader effect; producers restored, start the reader and rerun recovery`
     拒絕，journal 與 writer 保留。自動的失敗路徑（升級指令本身）只會顯示外層的
-    `central upgrade failed AND recovery failed; persistent journal retained`（內層原因在 `__cause__`，kjelly/pilot#504 追蹤），
-    所以看到這句時先以 root 讀 `/var/backups/pilot/wazuh/central-active.json` 的 `reader.phase`（`admitted`、`producer-stop-intent`、`producers-stopped` 之一）與
+    `central upgrade failed AND recovery failed; persistent journal retained`，後面接著 ` | caused by: ` 與內層原因（回復失敗的原因，再接一開始升級失敗的原因；
+    內層若不是 coordinator 自己的 typed 拒絕，只顯示 `non-refusal error`），所以看到這句時先以 root 讀 `/var/backups/pilot/wazuh/central-active.json` 的 `reader.phase`（`admitted`、`producer-stop-intent`、`producers-stopped` 之一）與
     `systemctl is-active rsyslog.service syslog.socket`。處置：自己啟動 rsyslog（`systemctl start rsyslog.service`），確認 `rsyslog.service` 與
     `syslog.socket` 都是 active，再用同一個 owner 以明示 recovery 重跑（`-e wazuh_recover=true -e wazuh_writer_resume_owner=<owner>
     -e wazuh_confirm_previous_operation_stopped=true`）；這次 recovery 直接顯示內層訊息，成功後採用新的 invocation。

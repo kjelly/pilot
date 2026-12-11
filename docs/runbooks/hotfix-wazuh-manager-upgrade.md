@@ -37,12 +37,12 @@ Wazuh authd 在 4.14.1–4.14.8 並行註冊多個 agent 時，會把 wazuh-db �
 2. **預覽**：對 `playbooks/apply/wazuh-manager-apply.yml` 以 `--check --diff` 帶 pilot 固定的 `-e`（單次升級授權、目標版本
    `wazuh_docker_version=4.14.11`、rsyslog 重送確認、偵測到的來源版本 `wazuh_upgrade_only_from`）與 stage 跑一次，由 coordinator 做它在預覽階段的判斷（轉換表、登記表、
    reader 資格、容量、Compose 版本一致性），不改動任何東西；canary、image 下載與 provenance 檢查、停機之後的步驟要到套用時才執行，
-   仍可能失敗（失敗時 coordinator 會回復）。playbook 印出 `PILOT_WAZUH_CENTRAL outcome=… source=… target=…` 一行（只有版本），預覽必須回報
+   仍可能失敗（失敗時 coordinator 會嘗試回復）。playbook 印出 `PILOT_WAZUH_CENTRAL outcome=… source=… target=…` 一行（只有版本），預覽必須回報
    `planned-upgrade` 且來源等於偵測到的版本；回報 `already-target` 代表偵測之後別的執行已完成升級，這次什麼都不套用（已取消的紀錄，不是錯誤）。
    沒有這一行（即使結束碼是 0）整次拒絕。`--preview-only` 到此為止。
 3. **確認**（預設 No；`--force` 略過）後才套用：coordinator 在 host writer lock 之內**重新**比對 manager 的原生版本（見 §5.4），
    然後停止 manager、indexer、dashboard（同機有 log-shipping 的 `pilot-promtail` 時，先停止它、每個終態再重啟同一個容器，見下面「同機的 log-shipping」），冷備份全部 persistent volume，只把三個官方 image
-   換成 4.14.11，驗證原生版本與資料；任何一步失敗就回復舊版本與舊資料並回報。套用必須回報 `upgraded`（來源等於偵測到的版本）或 `already-target`
+   換成 4.14.11，驗證原生版本與資料；任何一步失敗就嘗試回復舊版本與舊資料並回報（回復本身也可能失敗，見 §5.3 與 §5.6）。套用必須回報 `upgraded`（來源等於偵測到的版本）或 `already-target`
    （確認之後別的執行已完成升級，這次沒有做升級，輸出不會說「已升級」）。
 4. **事後讀回與驗收**：再讀一次 manager 的原生版本，必須是 4.14.11；接著執行 [wazuh-manager.md](../verification/wazuh-manager.md) 的 **C1、C2、C3、C12**
    （三個容器 running；原生版本、沒有未完成交易、agent 版本不超過 manager、daemon 與 indexer API 健康），四列都要 pass：缺列、skip、not_applicable 不算通過。
@@ -107,6 +107,16 @@ log-shipping 與 Wazuh manager 在同一台主機時，`pilot-promtail` 容器�
 偵測與預覽只要幾秒。正式環境的資料量可能更大，備份時間隨資料量成長。逾時會讓 ansible-playbook 被殺，把 coordinator 留在交易中途，
 之後要依本文 §5 的 break-glass 程序回復，所以預設寧可寬鬆。資料量特別大時用 `--timeout` 再調高，不要調低。
 
+### 等待 stack 恢復健康（coordinator 的固定上限 20 分鐘）
+
+升級切換之後、以及回復還原之後，coordinator 各自等三個容器通過健康檢查（manager 原生 daemon、indexer 的 `_cluster/health`、版本與 canary），
+每次最多等 **1200 秒**（20 分鐘）；這是 coordinator 的常數（`CENTRAL_HEALTH_WAIT_SECONDS`），不是 `--timeout`，也不是 inventory 變數。
+indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢：現場一台 stack 的恢復花了約 414 秒，舊的 420 秒上限等於只剩 6 秒餘裕，
+把健康的升級判成失敗再回復（kjelly/pilot#576）；1200 秒約是它的三倍。切換後與回復後各等一次，加上冷備份與 image 載入，
+一次升級嘗試的總時間估計約 60–70 分鐘（單指令上限逐項加總可能超過 2h，這是上限不是估計），低於 `--timeout` 預設的 2h；資料量很大的主機請先加大 `--timeout`。逾時時的拒絕文字會寫明上限與最後一次檢查的原因：
+`central health wait timed out after 1200 seconds; last probe: <原因>`。資料量大到 20 分鐘仍不夠時，這個指令不會自己等更久：
+先確認 indexer 為什麼還沒恢復（`docker logs`、`curl` 它的 `_cluster/health`），不要重跑。
+
 ### 備份不會自動清除
 
 每次升級嘗試（含失敗後回復）在 `/var/backups/pilot/wazuh/central-<owner>` 留下一份完整冷備份：4.14.1 → 4.14.11 在上述測試資料集上量到約 9.1 GB
@@ -133,8 +143,8 @@ target 上實際跑過什麼，以 [docs/evidence/wazuh-manager/LATEST.md](../ev
 | 有不明的 process 持有 `alerts.json`：主機上的 `tail -F`，或 `docker exec` 進 `pilot-promtail` 起的 shell（同一個 cgroup、但不是容器的 init process，不被接納） | `central refused: unowned process retains a Wazuh producer source FD` | 沒有改動。結束那個 process（或等它結束）後重跑 `--preview-only` |
 | 登記的容器身分或形狀不符：image 倉庫不同、privileged、logs 掛載不是唯讀同路徑 bind 或有多個與 stack 重疊的 mount、init process 的 FD 可寫、不透明或在可寫 mount 上、admission 之後容器被改動、名稱查詢回傳多個容器 | `central refused: known source observer does not match its registered identity`、`central refused: known source observer holds a writable or opaque source FD or one on a writable mount`、`central refused: known source observer changed during source exclusion`、`central refused: known source observer name is ambiguous` | 沒有改動。用 `docker inspect pilot-promtail` 對照 §2 的條件；不符的容器先用 log-shipping 的一般部署重建成登記的形狀，或自行移除該容器（升級後再部署 log-shipping），再重跑 `--preview-only` |
 | 剛過 UTC 00:00 的 Wazuh alerts 輪替之後，持有檔案的 process（含 `pilot-promtail`）還握著已被輪替掉、沒有名字的舊檔案（短暫，預期會發生；持續多久沒有量測） | `central refused: orphan or unknown protected source FD` | 沒有改動。稍後重跑 `--preview-only`。orphan 的判斷刻意不為觀察者放寬，不要為此改 coordinator；任何其他 process 持有不明或已無名字的 alerts 檔也是這個訊息 |
-| 套用已經開始、`docker stop` 之前，觀察者被改動（`known source observer changed since it was admitted`：例如被改名、換 image、加 privileged、logs 掛載不見，或被重建成不符登記形狀的容器；admission 之後可能隔了數個 image 下載的時間。若被重建成符合登記形狀、正在執行且接在目前 `_data` 的容器，coordinator 會自行回復並接受它，是下一列的 FAILED 文字，不需要 break-glass） | `central refused: central upgrade failed and was recovered, but a known source observer it stopped did not restart; journal retained`（文字說它「停止過」，實際上這種情況它**沒有被停止也沒有被啟動**；內層原因不顯示，kjelly/pilot#504） | stack 沒有被動過（回到 4.14.1，沒有留下新容器），但 journal 與 host writer 保留，一般 apply 與 hotfix 都被拒絕，**需要 §5.5 的 break-glass**（`wazuh_recover=true`）：先用 `docker inspect pilot-promtail` 找出被改動的地方並修好或用 log-shipping 的一般部署重建，再跑回復指令 |
-| 套用已經開始、停止 stack 之前，`docker stop` 後觀察者仍在執行（`known source observer did not stop`），或停止後它的 process 仍持有 alerts 檔 | `central refused: central upgrade failed; previous images, data and availability recovered`；內層原因不顯示（kjelly/pilot#504） | coordinator 自己回復舊 stack；觀察者若已停止就重啟，若根本沒停就確認它仍在執行並接在目前的 `_data`（不需要 break-glass）。回復後重跑前，先檢查 `pilot-promtail` 為什麼停不下來。回復時重啟失敗則是 §5.5 的情形 |
+| 套用已經開始、`docker stop` 之前，觀察者被改動（`known source observer changed since it was admitted`：例如被改名、換 image、加 privileged、logs 掛載不見，或被重建成不符登記形狀的容器；admission 之後可能隔了數個 image 下載的時間。若被重建成符合登記形狀、正在執行且接在目前 `_data` 的容器，coordinator 會自行回復並接受它，是下一列的 FAILED 文字，不需要 break-glass） | `central refused: central upgrade failed and was recovered, but a known source observer it stopped did not restart; journal retained`（文字說它「停止過」，實際上這種情況它**沒有被停止也沒有被啟動**；內層原因接在後面的 ` \| caused by: ` 之後，內層若不是 coordinator 自己的 typed 拒絕〔例如 `docker` 指令失敗〕只顯示 `non-refusal error`，內容刻意不印，要自己看容器） | stack 沒有被動過（回到 4.14.1，沒有留下新容器），但 journal 與 host writer 保留，一般 apply 與 hotfix 都被拒絕，**需要 §5.5 的 break-glass**（`wazuh_recover=true`）：先用 `docker inspect pilot-promtail` 找出被改動的地方並修好或用 log-shipping 的一般部署重建，再跑回復指令 |
+| 套用已經開始、停止 stack 之前，`docker stop` 後觀察者仍在執行（`known source observer did not stop`），或停止後它的 process 仍持有 alerts 檔 | `central refused: central upgrade failed; previous images, data and availability recovered \| caused by: <失敗的原因>` | coordinator 自己回復舊 stack；觀察者若已停止就重啟，若根本沒停就確認它仍在執行並接在目前的 `_data`（不需要 break-glass）。回復後重跑前，先檢查 `pilot-promtail` 為什麼停不下來。回復時重啟失敗則是 §5.5 的情形 |
 
 另外：
 
@@ -185,11 +195,19 @@ spec 定義的 break-glass 參數直接執行 `ansible-playbook`；`pilot hotfix
 回復（在部署主機上；owner 是 `/var/backups/pilot/wazuh/central-active.json` 裡 `owner` 欄位的 32 位十六進位字串，在 manager 上以 root 讀取）：
 
 ```bash
-ansible-playbook -i <inventory> playbooks/apply/wazuh-manager-apply.yml -l <manager> -e stage=<stage> \
+# 一次性準備（部署主機）：<workspace> 是放 hosts.yml 的目錄；這一步由 hosts.yml 產生 <workspace>/inventory.yml 與 group_vars
+pilot inventory generate --dir <workspace>
+# ansible.cfg 的 ssh_args 指定 ControlPath=~/.ansible/cp/pilot-%C：這個目錄不存在時手動執行的 ssh 連線會失敗
+# （pilot 自己的 run 使用它另建的目錄，所以不會碰到；手動執行要自己建）
+mkdir -p ~/.ansible/cp
+
+ansible-playbook -i <workspace>/inventory.yml playbooks/apply/wazuh-manager-apply.yml -l <manager> -e stage=<stage> \
   -e wazuh_writer_resume_owner=<owner> -e wazuh_confirm_previous_operation_stopped=true -e wazuh_recover=true
 ```
 
-staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：退出碼 0（`ok=32 changed=1`），三個容器回到 4.14.1 並運作、compose 雜湊還原、journal 與 writer
+`<stage>` 是 `sandbox`、`staging` 或 `prod`，必須等於這台 manager 在 inventory 的環境 group（沒有被歸進 `staging`／`prod` 就是 `sandbox`）；
+`staging` 另外要加 `-e confirm_staging=true`，`prod` 要加 `-e confirm_prod=true`（`staging_attested_within_hours` 預設 168，不必另帶；與一般 apply 的 stage gate 相同，
+缺了或不一致會在任何變更之前被擋下）。這個指令沒有列出 vault 或其他 vars 檔：你平常部署 wazuh-manager 用的 `-e @<檔案>` 照樣加上。實測：退出碼 0（`ok=32 changed=1`），三個容器回到 4.14.1 並運作、compose 雜湊還原、journal 與 writer
 標記清空、manager 12/0/0 與 wazuh-fim 33/0/0；冷備份（約 9.1 GB）與提取到本機的 4.14.11 image 仍留著，rsyslog 行程因暫停而重新啟動。之後再用
 `pilot hotfix wazuh-manager-upgrade --preview-only` 確認狀態，需要時重跑一次本指令。
 
@@ -204,9 +222,13 @@ staging／prod 要帶與一般 apply 相同的 stage 與確認變數。實測：
 
 ### 5.3 切換中途失敗（不是被殺）
 
-這種情況 coordinator 自己回復，不需要 break-glass：實測在 indexer 切換到 4.14.11 時被停掉，hotfix 結束碼 1，原因 `central upgrade failed; previous images, data and availability recovered`，
+這種情況 coordinator **嘗試**自己回復，回復成功時不需要 break-glass：實測在 indexer 切換到 4.14.11 時被停掉，hotfix 結束碼 1，原因 `central upgrade failed; previous images, data and availability recovered | caused by: <失敗的原因>`，
 容器、image id 與 compose 雜湊回到升級前、沒有留下 journal，manager 12/0/0 與 wazuh-fim 33/0/0，冷備份保留；回復後重跑同一個指令成功（6 分 44 秒）。
 同機有 log-shipping 的 `pilot-promtail` 時，coordinator 自己的回復也會在資料還原之後重啟同一個容器（`docs/evidence/wazuh-manager/LATEST.md` 的手動演練 F5 在升級中途失敗後驗證了這一點：回復後重啟同一個容器並接上目前的 `_data`；上面 §5.3 的其餘回復案例那次實跑的拓樸沒有 `pilot-promtail`）；重啟失敗時見 §5.5。
+
+升級失敗、回復成功，但回復期間有 agent 註冊進來且版本讀不到（或比還原後的 manager 新）時，指令仍照上面的文字說「已回復」；
+`fleet_compatible=false` 的降級結果（`restored_baseline_with_unverified_agent` 或 `restored_baseline_with_newer_agent`）只記在 coordinator 的結果與 manifest 的 `new_agents`。
+下一次升級會在 admission 以 `unknown retained agent version in manager registry (agent ID <N>)` 拒絕，所以不會在沒有處理那個 agent 的情況下繼續（依 §3 處理後再升級）。
 
 ### 5.4 偵測之後 manager 的版本變了（確認之後的競態）
 
@@ -236,7 +258,7 @@ typed 拒絕時重新跑 `--preview-only` 讀取 manager 現在的版本，再�
 - stack 的結果成立：第一種是 4.14.11、第二種是 4.14.1（兩者的資料與容器都已完成各自的驗證）。指令不印「已升級」，執行紀錄是 `failed`。
 - `/var/backups/pilot/wazuh/central-active.json` 還在，phase 是 `committed`、`recovered` 或 `recovered-before-switch`，`writer-active.json` 也還在，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
   journal 的 `observers` 欄位記錄它停止的容器；`state` 是 `stop-intent` 或 `stopped` 就是還欠一次重啟。
-- `pilot-promtail` 通常是停止的（也可能是在執行、但接在已被換掉的舊 `_data` 上）。內層原因（容器不見了或被換掉、`docker start` 失敗、啟動後沒有 pid、接在舊的目錄上）不會顯示在 typed 文字裡，要自己看容器。
+- `pilot-promtail` 通常是停止的（也可能是在執行、但接在已被換掉的舊 `_data` 上）。內層原因（容器不見了或被換掉、`docker start` 失敗、啟動後沒有 pid、接在舊的目錄上）：coordinator 自己的 typed 拒絕會接在 ` | caused by: ` 之後印出；`docker` 指令這類非 typed 的失敗只顯示 `non-refusal error`，要自己看容器。
   第二種文字也會出現在「admission 之後、`docker stop` 之前觀察者被改動」的情況（§3 第二張表第一列）：那時容器其實沒有被停止過，stack 也沒有被動過，但 journal 與 writer 同樣保留，處置相同。
 
 先檢查（在 manager 主機上以 root）：
@@ -263,6 +285,32 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 ```
 
 限制：這一節的 break-glass 重試（改名還回去後的 `wazuh_recover=true`、容器被重建後的重試）已在 target 上實跑（evidence 的 D4／M-D4、D8、D6／M-D6）；尚未在 target 實跑的是重啟再失敗後的再次重試、coordinator 被 SIGKILL 後以 `stopped` 狀態回復，這兩項只有 coordinator 的原生測試（以真實擷取建出的 Docker 模型）覆蓋；`pilot-promtail` 停止期間的 alerts 在 Loki 端是否完整、追趕時 Loki 是否回 429，仍然沒有驗證。
+
+### 5.6 自動回復也失敗（`central upgrade failed AND recovery failed; persistent journal retained`）
+
+升級失敗之後，coordinator 的自動回復（還原冷備份、換回舊 image、等舊 stack 恢復健康、核對 agent 登記表）本身也可能失敗。這時指令以非 0 結束，
+**不說已回復**，輸出的「原因」依序列出外層訊息與內層原因，格式是 `central upgrade failed AND recovery failed; persistent journal retained | caused by: <回復失敗的原因> | caused by: <一開始升級失敗的原因>`
+（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。manager 可能停在升級中途（容器停止、版本或資料不確定）：
+`/var/backups/pilot/wazuh/central-active.json` 的 phase 通常是 `recovering`（以檔案內容為準），`writer-active.json` 保留，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
+
+**重跑回復之前先讀這一段**：回復指令（§5.1 的 `wazuh_recover=true`）對停在 `recovering` 的 journal 會**再做一次完整的冷備份還原**，
+也就是把資料目錄再蓋回升級前的備份。第一次還原之後才寫進去的東西（新的 alerts、剛註冊的 agent）會被這次還原清掉；
+目前沒有「只重新驗證、不再還原」的路徑（未處理，追蹤在 kjelly/pilot#577）。所以先判斷是哪一種原因，再決定要不要重跑：
+
+| 內層原因（`caused by:` 之後的文字） | 意思 | 怎麼做 |
+|----------------------------------|------|--------|
+| `central health wait timed out after 1200 seconds; last probe: <原因>` | 還原後的 stack 在 20 分鐘內沒有恢復健康；最後一次檢查失敗的原因接在後面 | 先在 manager 上看容器與 indexer（`docker ps -a`、`docker logs`、`_cluster/health`）。indexer 只是還在恢復 shard 時，等它變 green 之後再跑回復指令（會再還原一次，上面的警告；有 rsyslog reader 時重跑可能被最後第二列的 reader custody 拒絕擋下，見該列）；不是這個原因就先修好它 |
+| `restored registry differs from the captured native version baseline (agent ID <N>)` | 這個 agent 在還原之後回報的版本與升級前記錄的不同 | 用 `docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -i <N>` 看它現在的版本，確認是 agent 自己升級或降級了還是還原不完整，再決定 |
+| `restored registry lacks an agent of the captured native version baseline (agent ID <N>)` | 升級前就在登記表的這個 agent，還原之後不見了 | 還原的登記表（`client.keys`）不完整或被改過；不要重跑，先確認備份與目前的 `client.keys` |
+| `unknown retained agent version in manager registry (agent ID <N>)` | 升級前就登記的 agent 現在讀不到版本（`(null)`、沒連線過或 pre-4.14） | 同 §3 的前置條件：先處理那個 agent，再回復 |
+| 之後重跑 §5.1 的回復指令被 `central refused: new cursor generation changed before qualified activation` 拒絕（沒有改動任何東西，`changed=0`） | 實測的只有這個拒絕訊息，發生在第一次回復在「還原之後等健康」逾時、之後手動重跑回復的情境（有 rsyslog reader 啟用）；原因推測是 rsyslog reader 的 cursor 世代在第一次回復中途已經換過並寫入內容，reader custody 不接受再回復一次（讀 code 的推測，未證實，追蹤在 kjelly/pilot#577） | **本 runbook 沒有已驗證的出路**：不要手動改 journal 或 reader 的 cursor 目錄；保留現場（journal、`writer-active.json`、冷備份、`central-active.json`）並停止，交給能讀 `wazuh-transaction.py` reader custody 的人。這是另案（kjelly/pilot#577），本次修正未處理 |
+| 其他（回復的某一步失敗） | 內層是 coordinator 回報的那一步 | 以內層原因為準；看不到內層（`non-refusal error`）時，到 manager 上依 `central-active.json` 的 phase 與各容器狀態判斷，必要時停止並詢問，不要猜是哪一步 |
+
+舊版 coordinator（kjelly/pilot#576 修正之前）在第二列的狀況之外還有一個變形：**還原之後才註冊進來的 agent** 會讓回復被拒絕（`restored registry differs from the captured native version baseline`，沒有 agent ID），
+journal 永遠停在 `recovering`。現在升級前登記表裡的每個 agent 仍必須原樣在登記表裡（否則照上表拒絕），**升級前不存在、還原之後才出現的 agent** 則記錄在回復結果的 `new_agents`，
+不會擋住回復：版本讀得到且不比還原後的 manager 新就算相容；比還原後的 manager 新則回復完成但 `fleet_compatible` 為 false
+（結果名稱 `restored_baseline_with_newer_agent`）；讀不到（尚未連線、pre-4.14）記為 `unknown`，同樣不算相容（C12 的 `Central.verify()` 會拒絕這份登記表）：
+回復完成並釋放 owner，但結果是 `restored_baseline_with_unverified_agent`，`fleet_compatible`、`overall_success`、`c12_pass` 都是 false，指令以非 0 結束。這些 agent 的處理（尤其 `(null)` 版本、#476）仍依 §3 前置條件，不由回復處理。
 
 ## 6. 驗收結果
 

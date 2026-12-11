@@ -4,6 +4,7 @@ Only Docker/Compose/indexer and rsyslog account/software observations are native
 models. No rollback, source, boundary, artifact, namespace or outcome guard is
 replaced. This does not certify a VM, image payload, systemd or delivery.
 """
+import ast
 import copy
 from fractions import Fraction
 import hashlib
@@ -89,6 +90,13 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                 'ControlPID':'0','Job':''}
             self.socket={'ActiveState':'active','Job':'','Result':'success'}
             self.kernel=root/'unit-unix';self.kernel.write_text('Num RefCount Protocol Flags Type St Inode Path\n')
+            # kjelly/pilot#576. The manager's registry (agent id -> the `Client version:` it reports, '(null)' for an agent that never
+            # connected): agents may enroll while the stack is down, so a test changes it from a hook. `hooks` run when an event is
+            # recorded. The indexer is `red` for `slow_start=(seconds, releases)` simulated seconds after a `compose up` of one of
+            # those releases (an indexer recovering its shards); `probe_cost` seconds pass per cluster-health probe; `probes`
+            # lists (release, simulated start time) of every one of them.
+            self.agents={'001':'4.14.9'};self.hooks={}
+            self.clock=None;self.slow_start=None;self.probe_cost=0;self.up_at=-10**9;self.probes=[]
 
         def phase(self):
             item=central.active()
@@ -120,6 +128,16 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             self.proc_model()
         def event(self,kind,name):
             self.events.append((kind,name,self.phase()))
+            if (kind,name) in self.hooks:self.hooks[(kind,name)]()
+        def cluster_status(self):
+            """The indexer's `_cluster/health` status, judged at the time the probe STARTS (the probe then takes probe_cost)."""
+            begun=self.clock.now if self.clock is not None else 0
+            self.probes.append((self.release,begun))
+            if self.clock is not None:self.clock.now+=self.probe_cost
+            if self.slow_start and self.clock is not None:
+                seconds,releases=self.slow_start
+                if self.release in releases and begun-self.up_at<seconds:return 'red'
+            return 'green'
         def image(self,service,release):
             digit=str(library.SERVICES.index(service)+(1 if release=='4.14.1' else 4))
             identity='sha256:'+digit*64
@@ -193,6 +211,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                         if self.failure=='interrupt':raise Interrupted('controller lost after partial replacement')
                         raise library.Refused('native Compose removed manager before target creation failed')
                     self.release=release;self.present=set(library.SERVICES);self.running=set(library.SERVICES)
+                    self.up_at=self.clock.now if self.clock is not None else 0
             elif argv[1]=='stop':
                 self.event('effect','stop');self.running.clear()
             elif argv[1]=='rm':
@@ -204,9 +223,10 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                         ('modulesd','logcollector','remoted','analysisd','execd','db','authd','apid'))
                     text+='\nwazuh-clusterd not running...\n'
                     return subprocess.CompletedProcess(argv,1,text,'')
-                elif argv[-1]=='-l':text='   ID: 001, Name: retained-agent, IP: any, Active\n'
+                elif argv[-1]=='-l':text=''.join('   ID: '+identifier+', Name: retained-agent, IP: any, Active\n' for identifier in self.agents)
                 elif '-i' in argv and 'agent_control' in argv[-3]:
-                    text='Agent ID: 001\nClient version: Wazuh v4.14.9\n'
+                    reported=self.agents[argv[-1]]
+                    text='Agent ID: '+argv[-1]+'\nClient version: '+('Wazuh v'+reported if reported!='(null)' else '(null)')+'\n'
                 elif '-i' in argv and kwargs.get('input'):
                     if self.running!=set(library.SERVICES):raise AssertionError('canary before restored availability')
                     self.canary={'full_log':kwargs['input'],'rule':{'id':'5760'},'agent':{'id':'000'}}
@@ -236,7 +256,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                     'Labels':{'com.docker.compose.project':'single-node'},'Mountpoint':str(volume)}]
             if 'curl' in argv:
                 url=argv[-1]
-                if '_cluster' in url:return {'status':'green'}
+                if '_cluster' in url:return {'status':self.cluster_status()}
                 if 'size=1&sort=' in url:
                     return {'hits':{'hits':[{'_index':'alerts','_id':'old','_source':json.loads(document.read_text())}]}}
                 if '/_doc/' in url:return {'_source':json.loads(document.read_text())}
@@ -1410,6 +1430,325 @@ class RecoveryEntryTests(unittest.TestCase):
         self.assertEqual(free,set(w.NO_EFFECT_PHASES))
         self.assertNotIn('drained',free,'drained is entered again after a stop')
         self.assertTrue(w.NO_EFFECT_PHASES<=set(w.READER_PHASES))
+
+
+    # kjelly/pilot#576 (P1): how long a (re)started central stack may take to turn healthy, in an upgrade, a rollback and a
+    # pre-switch recovery. The clock is simulated and only the coordinator's own sleep (and a probe's declared cost) advances it.
+
+    def slow(self,central,seconds,releases,cost=0):
+        """An indexer that stays red for `seconds` simulated seconds after the stack starts on one of `releases`."""
+        clock=SimulatedTime()
+        central.r.clock=clock;central.r.slow_start=(seconds,releases);central.r.probe_cost=cost
+        return clock
+
+    def probes(self,central,release):
+        return [begun for probed,begun in central.r.probes if probed==release]
+
+    TIMEOUT='central health wait timed out after 1200 seconds; last probe: indexer health failed'
+    FAILED_RECOVERY='central upgrade failed AND recovery failed; persistent journal retained'
+
+    def test_the_health_wait_is_one_constant_of_twenty_minutes_that_every_wait_reads(self):
+        self.assertEqual(w.CENTRAL_HEALTH_WAIT_SECONDS,1200)
+        tree=ast.parse((existing.REPO/'playbooks/apply/files/wazuh-transaction.py').read_text())
+        central=next(node for node in ast.walk(tree) if isinstance(node,ast.ClassDef) and node.name=='Central')
+        wait=next(node for node in central.body if isinstance(node,ast.FunctionDef) and node.name=='wait')
+        names={node.id for node in ast.walk(wait) if isinstance(node,ast.Name)}
+        numbers={node.value for node in ast.walk(wait) if isinstance(node,ast.Constant) and type(node.value) in (int,float)}
+        self.assertLessEqual({'CENTRAL_HEALTH_WAIT_SECONDS','CENTRAL_HEALTH_POLL_SECONDS'},names)
+        self.assertNotIn(420,numbers,'the former allowance must not survive as a literal')
+        callers={node.name for node in ast.walk(central) if isinstance(node,ast.FunctionDef)
+                 and any(isinstance(call,ast.Call) and ast.unparse(call.func)=='self.wait' for call in ast.walk(node))}
+        self.assertEqual(callers,{'recover_pre_switch','rollback','execute'},'every wait of the central stack goes through Central.wait')
+
+    def test_an_indexer_that_needs_longer_than_the_former_allowance_to_turn_healthy_is_waited_for(self):
+        for seconds in (430,700,1100):
+            with self.subTest(seconds=seconds),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None)
+                clock=self.slow(central,seconds,{'4.14.9'})
+                with mock.patch.object(w,'time',clock):
+                    result=central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertTrue(result['changed'])
+                self.assertIsNone(central.active(),'the transaction committed and its journal is gone')
+                self.assertEqual(central.discover()['version'],'4.14.9')
+                self.assertTrue(seconds<=clock.now<seconds+w.CENTRAL_HEALTH_POLL_SECONDS,clock.now)
+                self.assertNotIn('image-load',self.effects(central),'nothing was rolled back')
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_stack_that_never_turns_healthy_is_refused_at_the_limit_naming_the_limit_and_the_last_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,10**9,{'4.14.9'})
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+            timeout=caught.exception.__cause__
+            self.assertIsInstance(timeout,w.Refused)
+            self.assertEqual(str(timeout),self.TIMEOUT)
+            self.assertIsInstance(timeout.__context__,w.Refused)
+            self.assertIn(str(timeout.__context__),str(timeout),'the last probe is quoted in the message')
+            target=self.probes(central,'4.14.9')
+            self.assertEqual((target[0],target[-1]),(0,1200),'it probes from the start until the limit, no longer and no shorter')
+            self.assertEqual(target[1]-target[0],w.CENTRAL_HEALTH_POLL_SECONDS)
+            self.assert_restored(central,document,compose,spool)
+
+    def test_the_wait_never_sleeps_past_its_limit_and_its_last_probe_starts_at_the_limit(self):
+        # A probe that takes 2 s and a poll of 5 s: 1200 is not a multiple of 7, so the last sleep has to be cut.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,10**9,{'4.14.9'},cost=2)
+            sleeps,real=[],clock.sleep
+            def sleep(seconds):
+                sleeps.append((clock.now,seconds));real(seconds)
+            clock.sleep=sleep
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused):
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            target=self.probes(central,'4.14.9')
+            limit=target[0]+w.CENTRAL_HEALTH_WAIT_SECONDS
+            self.assertTrue(all(begun<=limit for begun in target),target[-3:])
+            self.assertEqual(target[-1],limit,'the last probe starts at the limit, not after it')
+            self.assertTrue(all(begun+seconds<=limit for begun,seconds in sleeps),[entry for entry in sleeps if entry[0]+entry[1]>limit])
+            self.assertTrue(any(seconds<w.CENTRAL_HEALTH_POLL_SECONDS for _,seconds in sleeps),'the sleep before the limit was cut short')
+            last=max(index for index,(release,_) in enumerate(central.r.probes) if release=='4.14.9')
+            self.assertEqual(central.r.probes[last+1][1],limit+2,'it gave up when its last probe ended: the limit plus one probe')
+
+    def test_a_probe_that_fails_for_any_reason_but_a_refusal_is_never_waited_out(self):
+        # Only a Refused is a probe that may turn healthy; an OSError or a KeyError is a bug or a broken host and surfaces at once
+        # (waiting 20 minutes for it would only delay the operator, and the typed text would be one that was never reviewed).
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            images=central.discover()['images']
+            for failure in (OSError('boom'),KeyError('boom'),ValueError('boom')):
+                with self.subTest(failure=type(failure).__name__):
+                    clock=SimulatedTime()
+                    def health(release,current,failure=failure):
+                        raise failure
+                    with mock.patch.object(central,'health',health),mock.patch.object(w,'time',clock),self.assertRaises(type(failure)) as caught:
+                        central.wait('4.14.1',images)
+                    self.assertIs(caught.exception,failure)
+                    self.assertEqual(clock.now,0,'it did not sleep and try again')
+            # The control: a refusal IS waited out, up to the limit.
+            clock=SimulatedTime();calls=[]
+            def refusing(release,current):
+                calls.append(clock.now)
+                if clock.now<12:raise w.Refused('indexer health failed')
+            with mock.patch.object(central,'health',refusing),mock.patch.object(w,'time',clock):
+                central.wait('4.14.1',images)
+            self.assertEqual(calls,[0,5,10,15])
+
+    def test_the_wait_after_a_rollback_has_the_same_limit(self):
+        # An upgrade whose Compose start failed is rolled back; the restored stack's indexer is slow to start too.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),'partial')
+            clock=self.slow(central,700,{'4.14.1'})
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+            self.assertGreaterEqual(clock.now,700)
+            self.assert_restored(central,document,compose,spool)
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),'partial')
+            clock=self.slow(central,10**9,{'4.14.1'})
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception).startswith(self.FAILED_RECOVERY),str(caught.exception))
+            self.assertEqual(str(caught.exception.__cause__),self.TIMEOUT)
+            # What main() prints for this real chain: the rollback's own reason and then the failure that started it.
+            printed=w.refusal_text(caught.exception)
+            self.assertTrue(printed.startswith(self.FAILED_RECOVERY+w.CAUSE_SEPARATOR+self.TIMEOUT[:60]),printed)
+            self.assertIn('central health wait timed out after 1200 seconds; last probe: ',printed)
+            self.assertEqual(printed.count(w.CAUSE_SEPARATOR),2,'outer, the failed recovery, the failure it was recovering from')
+            self.assertEqual(printed.count('indexer health failed'),1,'the last probe is quoted once, not again as its own link')
+            self.assertTrue(printed.endswith(w.CAUSE_SEPARATOR+'native Compose removed manager before target creation failed'),printed)
+            self.assertLessEqual(len(printed),w.TYPED_ERROR_LIMIT)
+            restored=self.probes(central,'4.14.1')[1:]  # the first is the admission probe, before the upgrade
+            self.assertEqual((restored[0],restored[-1]),(0,1200))
+            self.assertEqual(central.active()['phase'],'recovering','the journal stays for the operator')
+
+    def test_the_wait_of_a_recovery_before_the_switch_has_the_same_limit(self):
+        for seconds in (700,10**9):
+            with self.subTest(seconds=seconds),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None);central.interrupt='stopping'
+                with self.assertRaises(Interrupted):
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertEqual(central.active()['phase'],'stopping')
+                clock=self.slow(central,seconds,{'4.14.1'})
+                with mock.patch.object(w,'time',clock):
+                    if seconds<10**9:
+                        self.assertTrue(self.recover(central)['recovered'])
+                        self.assertGreaterEqual(clock.now,seconds)
+                        self.assertIsNone(central.active())
+                    else:
+                        with self.assertRaises(w.Refused) as caught:
+                            self.recover(central)
+                        self.assertEqual(str(caught.exception),self.TIMEOUT)
+                        self.assertEqual(central.active()['phase'],'stopping')
+                        restarted=self.probes(central,'4.14.1')[1:]
+                        self.assertEqual((restarted[0],restarted[-1]),(0,1200))
+
+    # kjelly/pilot#576 (P3): an agent that registers while the stack is down or being restored is not a reason to leave recovery stuck.
+
+    def enroll(self,central,identifier,reported):
+        """`identifier` registers with the manager (reporting `reported`) in the middle of the cold restore."""
+        earlier=central.r.hooks.get(('effect','image-load'))
+        def register():
+            if earlier:earlier()
+            central.r.agents[identifier]=reported
+        central.r.hooks[('effect','image-load')]=register
+
+    def restored(self,central,failure='partial'):
+        with self.assertRaises(w.Refused) as caught:
+            central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+        return caught.exception
+
+    def test_agents_that_register_during_the_restore_are_recorded_and_do_not_block_the_recovery(self):
+        for name,later,outcome,compatible,recorded in (
+                ('known and not newer',{'002':'4.14.1'},'restored_baseline',True,{'002':'4.14.1'}),
+                ('never connected',{'002':'(null)'},'restored_baseline_with_unverified_agent',False,{'002':'unknown'}),
+                ('newer than the restored manager',{'002':'4.14.9'},'restored_baseline_with_newer_agent',False,{'002':'4.14.9'}),
+                ('several kinds',{'002':'4.14.1','003':'(null)','004':'4.14.9'},'restored_baseline_with_newer_agent',False,
+                 {'002':'4.14.1','003':'unknown','004':'4.14.9'}),
+                ('known and never connected',{'002':'4.14.1','003':'(null)'},'restored_baseline_with_unverified_agent',False,
+                 {'002':'4.14.1','003':'unknown'})):
+            with self.subTest(name),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),'partial')
+                central.r.agents={'001':'4.14.1'}  # a baseline that is itself compatible with the restored 4.14.1
+                for identifier,reported in later.items():self.enroll(central,identifier,reported)
+                failure=self.restored(central)
+                self.assertTrue(str(failure).startswith(self.RECOVERED),str(failure))
+                self.assertIsNone(central.active(),'recovery finished: no journal is left stuck in `recovering`')
+                manifest=self.committed(central)
+                self.assertEqual(manifest['phase'],'recovered')
+                self.assertEqual(manifest['outcome'],{'outcome':outcome,'restored_native_available':True,'fleet_compatible':compatible,
+                                                      'overall_success':compatible,'c12_pass':compatible,'new_agents':recorded})
+                self.assertEqual(manifest['registry'],{'001':'4.14.1'},'the baseline in the journal is never rewritten')
+                w.HostWriter(central.root).release(self.OWNER)
+                # The receipt must agree with the C12 oracle, which judges the actual registry on its own (kjelly/pilot#576 review).
+                try:
+                    central.verify()
+                    oracle=True
+                except w.Refused:
+                    oracle=False
+                self.assertEqual(manifest['outcome']['c12_pass'],oracle,'the recovery receipt claims what Central.verify() would say')
+
+    def test_a_baseline_that_is_already_incompatible_keeps_its_name_whatever_registers_later(self):
+        # Precedence: an incompatible baseline outranks a newer or an unverified late agent (kjelly/pilot#576 review).
+        for reported in ('(null)','4.14.9'):
+            with self.subTest(late=reported),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),'partial')
+                central.r.agents={'001':'4.14.9'}
+                self.enroll(central,'002',reported)
+                self.restored(central)
+                outcome=self.committed(central)['outcome']
+                self.assertEqual(outcome['outcome'],'restored_preexisting_incompatible_baseline')
+                self.assertEqual((outcome['fleet_compatible'],outcome['overall_success'],outcome['c12_pass']),(False,False,False))
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_an_explicit_recovery_with_an_unverified_late_agent_finishes_degraded_and_fails_the_command(self):
+        # The receipt `main()` turns into the exit code: finished and released, but not a success (rc 2), as for a preexisting skew.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.prepare(Path(temporary))
+            item=central.active();item['registry']={'001':'4.14.1'};central.r.agents={'001':'4.14.1'}  # a compatible baseline
+            central.write(item,'recovering')
+            self.enroll(central,'002','(null)')
+            w.HostWriter(central.root).resume(self.OWNER,'central','recover',confirmed=True)
+            result=central.execute('4.14.9',recover=True,owner=self.OWNER)
+            self.assertTrue(result['recovered'])
+            self.assertEqual(result['outcome'],'restored_baseline_with_unverified_agent')
+            self.assertEqual((result['fleet_compatible'],result['overall_success'],result['c12_pass']),(False,False,False))
+            self.assertEqual(result['new_agents'],{'002':'unknown'})
+            self.assertIsNone(central.active(),'the journal is finalized')
+            w.HostWriter(central.root).release(self.OWNER)
+
+    def test_without_a_new_agent_the_outcome_is_exactly_what_it_always_was(self):
+        for registry,outcome,compatible in (({'001':'4.14.1'},'restored_baseline',True),
+                                            ({'001':'4.14.9'},'restored_preexisting_incompatible_baseline',False)):
+            with self.subTest(registry=registry),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),'partial')
+                central.r.agents=dict(registry)
+                self.restored(central)
+                self.assertEqual(self.committed(central)['outcome'],{'outcome':outcome,'restored_native_available':True,
+                    'fleet_compatible':compatible,'overall_success':compatible,'c12_pass':compatible},'no new_agents key without a new agent')
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_baseline_agent_that_is_missing_or_changed_after_the_restore_is_still_refused_and_named(self):
+        for name,after,reason in (
+                ('gone, another agent remains',{'002':'4.14.1'},'restored registry lacks an agent of the captured native version baseline (agent ID 001)'),
+                ('gone, only the manager remains',{'000':'4.14.1'},'restored registry lacks an agent of the captured native version baseline (agent ID 001)'),
+                ('another release',{'001':'4.14.1'},'restored registry differs from the captured native version baseline (agent ID 001)'),
+                ('another release and a new agent',{'001':'4.14.1','002':'4.14.1'},'restored registry differs from the captured native version baseline (agent ID 001)'),
+                ('no longer reports a release',{'001':'(null)'},'unknown retained agent version in manager registry (agent ID 001)')):
+            with self.subTest(name),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),'partial')
+                central.r.hooks[('effect','image-load')]=lambda after=after:(central.r.agents.clear(),central.r.agents.update(after))
+                failure=self.restored(central)
+                self.assertTrue(str(failure).startswith(self.FAILED_RECOVERY),str(failure))
+                self.assertEqual(str(failure.__cause__),reason)
+                self.assertIn(w.CAUSE_SEPARATOR+reason,w.refusal_text(failure),'the operator reads which agent, not only that recovery failed')
+                self.assertEqual(central.active()['phase'],'recovering','the journal stays: nothing was proven')
+
+    def test_checking_agents_without_a_baseline_is_exactly_as_strict_as_before(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            central.r.agents={'001':'4.14.9','002':'(null)'}
+            with self.assertRaises(w.Refused) as unknown:
+                central.check_agents('4.14.9')
+            self.assertEqual(str(unknown.exception),'unknown retained agent version in manager registry (agent ID 002)')
+            central.r.agents={'001':'4.14.1','002':'4.14.9'}
+            with self.assertRaises(w.Refused) as newer:
+                central.check_agents('4.14.1')
+            self.assertEqual(str(newer.exception),'a registered agent is newer than the central release (agent ID 002)')
+            # With a baseline only an agent OUTSIDE it is read leniently; one inside it is judged as always.
+            self.assertEqual(central.check_agents('4.14.1',{'001':'4.14.1'}),{'001':'4.14.1','002':'4.14.9'})
+            with self.assertRaises(w.Refused) as inside:
+                central.check_agents('4.14.1',{'001':'4.14.1','002':'4.14.1'})
+            self.assertEqual(str(inside.exception),str(newer.exception))
+            central.r.agents={'001':'4.14.1','002':'(null)'}
+            self.assertEqual(central.check_agents('4.14.1',{'001':'4.14.1'}),{'001':'4.14.1','002':None})
+            with self.assertRaises(w.Refused):
+                central.check_agents('4.14.1',{'001':'4.14.1','002':'4.14.1'})
+
+    def test_an_agent_that_registers_during_the_upgrade_still_fails_the_commit_and_is_rolled_back(self):
+        # The forward path is unchanged: only the judgement of the RESTORED registry is lenient about a later agent.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            central.r.agents={'001':'4.14.1'}
+            central.r.hooks[('effect','compose-up-4.14.9')]=lambda:central.r.agents.update({'002':'(null)'})
+            failure=self.restored(central)
+            self.assertTrue(str(failure).startswith(self.RECOVERED),str(failure))
+            self.assertEqual(str(failure.__cause__),'unknown retained agent version in manager registry (agent ID 002)')
+            self.assertEqual(self.committed(central)['outcome']['new_agents'],{'002':'unknown'})
+            w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_journal_left_in_recovering_by_the_strict_judgement_is_completed_by_the_lenient_one(self):
+        # What the coordinator of #576's base did: it refused a registry with one more agent than the baseline and left the
+        # journal in `recovering` (it was written before the refusal). Reproduce exactly that with the strict judgement, then
+        # recover the very same journal with the real one: its format has not changed, so it must complete.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),'partial')
+            central.r.agents={'001':'4.14.1'}
+            self.enroll(central,'002','4.14.1')
+            def strict(self,item):
+                if 'registry' not in item:return {}
+                if self.check_agents(item['target_version'])!=item['registry']:
+                    raise w.Refused('restored registry differs from the captured native version baseline')
+                return {}
+            with mock.patch.object(w.Central,'recovery_outcome',strict):
+                failure=self.restored(central)
+            self.assertTrue(str(failure).startswith(self.FAILED_RECOVERY))
+            self.assertEqual(str(failure.__cause__),'restored registry differs from the captured native version baseline')
+            stuck=central.active()
+            self.assertEqual((stuck['phase'],stuck['registry']),('recovering',{'001':'4.14.1'}),'the baseline format: id -> release')
+            self.assertNotIn('outcome',stuck)
+            restores=len([event for event in central.r.events if event[1]=='restore'])
+            result=self.recover(central)
+            self.assertTrue(result['recovered'])
+            self.assertEqual(result['outcome'],'restored_baseline')
+            self.assertEqual(result['new_agents'],{'002':'4.14.1'})
+            self.assertIsNone(central.active())
+            self.assertEqual(self.committed(central)['phase'],'recovered')
+            # Known limit (kjelly/pilot#576, runbook §5.3): rerunning recovery from `recovering` restores the cold backup AGAIN
+            # (whatever was written since the first restore is gone); the fix is only that it no longer has to be rerun.
+            self.assertGreater(len([event for event in central.r.events if event[1]=='restore']),restores)
 
 
 if __name__=='__main__':unittest.main()

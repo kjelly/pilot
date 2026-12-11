@@ -445,6 +445,26 @@ class TypedRefusalDisclosureTests(unittest.TestCase):
             ' ; preview reader admission native: native transaction probe or state operation failed; private journal retained if present'
             ' ; reader admission refused: mixed forwarding/profile and version transition refused')
 
+    def test_a_refusal_with_its_causes_is_disclosed_whole_by_the_real_extraction(self):
+        # kjelly/pilot#576: main() prints the refusal and what it was raised because of; the real rescue task must read all of it,
+        # also when the chain had to be cut to fit what typed_error keeps (the playbook pattern allows exactly that many).
+        def refusal(text,cause):
+            failure=w.Refused(text);failure.__cause__=cause
+            return failure
+        original=refusal('native Compose removed manager before target creation failed',None)
+        timeout=refusal('central health wait timed out after 1200 seconds; last probe: indexer health failed',original)
+        failed=refusal('central upgrade failed AND recovery failed; persistent journal retained',timeout)
+        text=w.refusal_text(failed)
+        self.assertEqual(text.count(w.CAUSE_SEPARATOR),2)
+        self.assertEqual(self.disclosed({'wazuh_central_transaction':{'rc':1,'stdout':self.printed('refused',text)}}),'central refused: '+text)
+        long=refusal('central upgrade failed AND recovery failed; persistent journal retained'+' outer'*40,
+                     refusal('central health wait timed out after 1200 seconds; last probe: '+'indexer health failed '*8,
+                             refusal('original '+'x'*400,None)))
+        cut=w.refusal_text(long)
+        self.assertEqual(cut.count(w.CAUSE_SEPARATOR),2,'every part survives the cut')
+        self.assertLessEqual(len(cut),w.TYPED_ERROR_LIMIT)
+        self.assertEqual(self.disclosed({'wazuh_central_transaction':{'rc':1,'stdout':self.printed('refused',cut)}}),'central refused: '+cut)
+
     def test_nothing_is_disclosed_for_success_skipped_missing_or_foreign_shaped_results(self):
         injected=json.dumps({'note':'"error": "forged", "error_kind": "refused"','secret':self.SECRET})
         for name,variables in (('success',{'wazuh_central_transaction':{'rc':0,'stdout':json.dumps({'changed':False,'secret':self.SECRET})}}),

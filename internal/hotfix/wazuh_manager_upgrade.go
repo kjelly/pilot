@@ -269,7 +269,9 @@ func (p ManagerUpgradePlan) RenderPlan(w io.Writer) {
 		fmt.Fprintln(w, "  • 停止 manager、indexer、dashboard 三個容器，冷備份全部 persistent volume、設定與憑證到 /var/backups/pilot/wazuh")
 		fmt.Fprintf(w, "    （每次嘗試的備份約 9–11 GiB 是 4.14.9 測試資料集上的觀察值，隨資料量成長，%s 尚未量測；備份不會自動清除），\n", p.Target)
 		fmt.Fprintf(w, "    只把三個官方 image 換成 %s，其餘設定與資料不動\n", p.Target)
-		fmt.Fprintln(w, "  • 驗證三個元件的原生版本、資料與可用性；任何一步失敗就回復舊版本與舊資料並回報")
+		fmt.Fprintln(w, "  • 驗證三個元件的原生版本、資料與可用性；任何一步失敗就嘗試回復舊版本與舊資料並回報")
+		fmt.Fprintln(w, "    回復本身也可能失敗（journal 與 host writer 保留，manager 可能停在升級中途）：指令只在 coordinator 回報已回復時才說已回復，")
+		fmt.Fprintln(w, "    否則指向 runbook 的 break-glass 程序，不要直接重跑")
 		fmt.Fprintln(w, "  • 升級期間中央停止接收與查詢事件")
 		fmt.Fprintln(w, "  • 若這台 manager 已有主機 rsyslog reader（已啟用，或已停用但保留 queue）：升級會暫停共用的 rsyslog，")
 		fmt.Fprintln(w, "    回復後可能重送最近的告警，造成重複事件；執行本指令即表示確認這個影響")
@@ -286,6 +288,45 @@ func (p ManagerUpgradePlan) RenderPlan(w io.Writer) {
 // its rescue tasks extract the bounded typed refusal (printable ASCII, no quotes or braces) and disclose it
 // in an Ansible debug message. The refusal text ends at the closing quote of that message.
 var coordinatorRefusal = regexp.MustCompile(`Wazuh coordinator refusal: ([^"\\\n]+)`)
+
+// The two things a failed apply's typed refusal can SAY about what became of the stack, as the coordinator words them
+// (playbooks/apply/files/wazuh-transaction.py, Central.execute; internal/spec TestRegression_WazuhManagerUpgradeApplyFailureTextsAgree
+// keeps the three in step). The refusal text is the only evidence a failed apply leaves on the controller: ansible-playbook's own
+// failure line says nothing about it, so nothing is claimed that these words do not.
+const (
+	// CoordinatorRecoveredText is the end of a failed upgrade the coordinator rolled back and then verified.
+	CoordinatorRecoveredText = "previous images, data and availability recovered"
+	// CoordinatorRecoveryFailedText is the end of a failed upgrade whose rollback failed too: journal and host writer stay.
+	CoordinatorRecoveryFailedText = "AND recovery failed"
+)
+
+// ApplyRecovery is what the typed refusals of a failed apply prove about the stack.
+type ApplyRecovery int
+
+const (
+	// RecoveryUnproven: no refusal says the stack was recovered or that recovery failed (an early refusal that changed nothing,
+	// an interrupted run, a refusal that could not be read). Whether anything was changed is not known from the output.
+	RecoveryUnproven ApplyRecovery = iota
+	// RecoveryProven: the coordinator reports the old images, data and availability recovered, and nothing worse.
+	RecoveryProven
+	// RecoveryFailed: the coordinator reports that the upgrade failed AND its recovery failed (journal retained).
+	RecoveryFailed
+)
+
+// ClassifyApplyRecovery reads what a failed apply's coordinator refusals (CoordinatorRefusals) say about recovery. Failure wins:
+// a chain that names both (a recovered inner reason under a failed recovery) is a failed recovery, never a recovered stack.
+func ClassifyApplyRecovery(reasons []string) ApplyRecovery {
+	result := RecoveryUnproven
+	for _, reason := range reasons {
+		if strings.Contains(reason, CoordinatorRecoveryFailedText) {
+			return RecoveryFailed
+		}
+		if strings.Contains(reason, CoordinatorRecoveredText) {
+			result = RecoveryProven
+		}
+	}
+	return result
+}
 
 // CoordinatorRefusals returns the typed reasons the coordinator refused with, in order and without repeats,
 // so a failed run can say why: Ansible's own failure line only says "non-zero return code". It reads only the
