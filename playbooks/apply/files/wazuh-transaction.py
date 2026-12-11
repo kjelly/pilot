@@ -6230,7 +6230,10 @@ class Central(Transaction):
         registered after the capture, while the stack was down or being restored; that is not the transaction's doing and not
         a reason to leave the journal in `recovering`, where a rerun of recovery restores the cold backup all over again
         (kjelly/pilot#576). It is recorded in `new_agents` (release, or `unknown` when it reports none this coordinator can
-        compare), is judged for compatibility when its release is known, and never blocks the recovery.
+        compare) and never blocks the recovery. It does count against the fleet: a late agent newer than the restored manager,
+        or one whose release is unknown (never connected, pre-4.14), is a registry `verify()` (the C12 oracle) rejects, so the
+        outcome is degraded (`fleet_compatible`, `overall_success` and `c12_pass` false) instead of claiming compatibility
+        nothing proved.
         """
         if 'registry' not in item:  # Pre-reader journals keep their original proof boundary.
             return {}
@@ -6244,13 +6247,17 @@ class Central(Transaction):
         later = {identifier: release or 'unknown' for identifier, release in current.items() if identifier not in baseline}
         restored = version(item['version'])
         baseline_compatible = all(version(value) <= restored for value in baseline.values())
-        compatible = baseline_compatible and all(version(value) <= restored for value in later.values() if value != 'unknown')
+        newer = any(version(value) > restored for value in later.values() if value != 'unknown')
+        unverified = any(value == 'unknown' for value in later.values())
+        compatible = baseline_compatible and not newer and not unverified
         if compatible:
             name = 'restored_baseline'
-        elif baseline_compatible:
+        elif not baseline_compatible:
+            name = 'restored_preexisting_incompatible_baseline'
+        elif newer:
             name = 'restored_baseline_with_newer_agent'
         else:
-            name = 'restored_preexisting_incompatible_baseline'
+            name = 'restored_baseline_with_unverified_agent'
         item['outcome'] = {
             'outcome': name, 'restored_native_available': True, 'fleet_compatible': compatible,
             'overall_success': compatible, 'c12_pass': compatible}

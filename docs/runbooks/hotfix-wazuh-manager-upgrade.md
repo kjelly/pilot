@@ -304,8 +304,9 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 
 舊版 coordinator（kjelly/pilot#576 修正之前）在第二列的狀況之外還有一個變形：**還原之後才註冊進來的 agent** 會讓回復被拒絕（`restored registry differs from the captured native version baseline`，沒有 agent ID），
 journal 永遠停在 `recovering`。現在升級前登記表裡的每個 agent 仍必須原樣在登記表裡（否則照上表拒絕），**升級前不存在、還原之後才出現的 agent** 則記錄在回復結果的 `new_agents`，
-不會擋住回復：版本讀得到且不比還原後的 manager 新就算相容；讀不到（尚未連線、pre-4.14）記為 `unknown`，不影響判斷；比還原後的 manager 新則回復完成但 `fleet_compatible` 為 false
-（結果名稱 `restored_baseline_with_newer_agent`）。這些 agent 的處理（尤其 `(null)` 版本、#476）仍依 §3 前置條件，不由回復處理。
+不會擋住回復：版本讀得到且不比還原後的 manager 新就算相容；比還原後的 manager 新則回復完成但 `fleet_compatible` 為 false
+（結果名稱 `restored_baseline_with_newer_agent`）；讀不到（尚未連線、pre-4.14）記為 `unknown`，同樣不算相容（C12 的 `Central.verify()` 會拒絕這份登記表）：
+回復完成並釋放 owner，但結果是 `restored_baseline_with_unverified_agent`，`fleet_compatible`、`overall_success`、`c12_pass` 都是 false，指令以非 0 結束。這些 agent 的處理（尤其 `(null)` 版本、#476）仍依 §3 前置條件，不由回復處理。
 
 ## 6. 驗收結果
 

@@ -1603,10 +1603,12 @@ class RecoveryEntryTests(unittest.TestCase):
     def test_agents_that_register_during_the_restore_are_recorded_and_do_not_block_the_recovery(self):
         for name,later,outcome,compatible,recorded in (
                 ('known and not newer',{'002':'4.14.1'},'restored_baseline',True,{'002':'4.14.1'}),
-                ('never connected',{'002':'(null)'},'restored_baseline',True,{'002':'unknown'}),
+                ('never connected',{'002':'(null)'},'restored_baseline_with_unverified_agent',False,{'002':'unknown'}),
                 ('newer than the restored manager',{'002':'4.14.9'},'restored_baseline_with_newer_agent',False,{'002':'4.14.9'}),
                 ('several kinds',{'002':'4.14.1','003':'(null)','004':'4.14.9'},'restored_baseline_with_newer_agent',False,
-                 {'002':'4.14.1','003':'unknown','004':'4.14.9'})):
+                 {'002':'4.14.1','003':'unknown','004':'4.14.9'}),
+                ('known and never connected',{'002':'4.14.1','003':'(null)'},'restored_baseline_with_unverified_agent',False,
+                 {'002':'4.14.1','003':'unknown'})):
             with self.subTest(name),tempfile.TemporaryDirectory() as temporary:
                 central,document,compose,spool=self.create(Path(temporary),'partial')
                 central.r.agents={'001':'4.14.1'}  # a baseline that is itself compatible with the restored 4.14.1
@@ -1620,6 +1622,13 @@ class RecoveryEntryTests(unittest.TestCase):
                                                       'overall_success':compatible,'c12_pass':compatible,'new_agents':recorded})
                 self.assertEqual(manifest['registry'],{'001':'4.14.1'},'the baseline in the journal is never rewritten')
                 w.HostWriter(central.root).release(self.OWNER)
+                # The receipt must agree with the C12 oracle, which judges the actual registry on its own (kjelly/pilot#576 review).
+                try:
+                    central.verify()
+                    oracle=True
+                except w.Refused:
+                    oracle=False
+                self.assertEqual(manifest['outcome']['c12_pass'],oracle,'the recovery receipt claims what Central.verify() would say')
 
     def test_without_a_new_agent_the_outcome_is_exactly_what_it_always_was(self):
         for registry,outcome,compatible in (({'001':'4.14.1'},'restored_baseline',True),

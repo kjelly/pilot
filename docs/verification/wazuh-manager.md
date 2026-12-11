@@ -346,7 +346,9 @@ admission 時任何一項不成立，一律在停機或 mutation 之前以固定
 永久留鎖。還原後的 registry 以交易開始時記錄的 baseline 為準：baseline 內的每個 agent 必須仍在且版本相同
 （不見或不同即拒絕並指名 agent ID，journal 保留）；baseline 之外、還原期間才註冊的 agent 不阻擋回復，
 記錄在結果的 `new_agents`（讀得到的版本，或 `unknown`），版本讀得到且高於還原後 manager 的以
-`restored_baseline_with_newer_agent`、`fleet_compatible=false` 回報。
+`restored_baseline_with_newer_agent`、`fleet_compatible=false` 回報；版本讀不到（`unknown`：尚未連線、pre-4.14）的同樣不能算相容
+（C12 的 `Central.verify()` 會拒絕這份登記表），以 `restored_baseline_with_unverified_agent`、`fleet_compatible=false`、
+`overall_success=false`、`c12_pass=false` 回報，回復仍完成並釋放 exact owner。
 真正 restore／reader／identity 失敗或未知 registry 仍留存 journal。明示 recovery
 須回報 degraded 非零結果，完成後另以新 owner 明示重試 upgrade；recover 不自動升級中央
 或降級 agents。C12 永遠驗目前實際版本相容性，不因回復完成而變成 PASS。
