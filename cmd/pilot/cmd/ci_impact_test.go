@@ -85,8 +85,11 @@ func checkCIImpactWorkflow(body string) string {
 	if !foundRepoLint {
 		return "narrow validation lost the unconditional repo-wide lints that read .agents and .claude (make skill-repo-lint)"
 	}
-	const receiptGuard = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
-	if wf.Jobs["ci-receipt"].If != receiptGuard {
+	// The leading status function and the image result are what keep the receipt
+	// from being skipped with the pull-request-skipped 2.22 jobs above image,
+	// and fail-closed when image did not succeed (TestCISkippedAncestorsDoNotSkipLaterJobs).
+	const receiptGuard = "!failure() && !cancelled() && needs.image.result == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
+	if strings.Join(strings.Fields(wf.Jobs["ci-receipt"].If), " ") != receiptGuard {
 		return "only full validation may issue a reusable receipt"
 	}
 	return ""
@@ -108,7 +111,9 @@ func TestCIImpactWorkflowContractCatchesDrift(t *testing.T) {
 		{"    if: needs.changes.outputs.run_skill_tests == 'true'", "    if: false", "lost skill tests"},
 		{"        run: make skill-repo-lint\n", "        if: needs.changes.outputs.profile == 'full'\n        run: make skill-repo-lint\n", "lost the unconditional repo-wide lints"},
 		{"      - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)\n        run: make skill-repo-lint\n", "", "lost the unconditional repo-wide lints"},
-		{"needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "only full validation"},
+		{"      needs.changes.outputs.profile == 'full' &&\n      needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "      needs.changes.outputs.evidence_only != 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:", "only full validation"},
+		{"      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "      github.event_name == 'pull_request' &&", "only full validation"},
+		{"      !failure() && !cancelled() &&\n      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "      needs.image.result == 'success' &&\n      github.event_name == 'pull_request' &&", "only full validation"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			if !strings.Contains(body, tc.old) {

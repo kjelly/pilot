@@ -687,7 +687,21 @@ jobs:
   ci-receipt:
     name: Record full candidate validation
     needs: [changes, image]
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    # A job whose `if` has no status function gets an implicit success(), and a
+    # skipped job anywhere in its needs chain skips it: on a pull request
+    # test-ansible-22 and go-test-results-ansible-22 are skipped by design, image
+    # survives that through its own `!failure()`, but this job, further down the
+    # same chain, did not, and ci-results then failed on "ci-receipt: expected
+    # success, got skipped". So it opts out of the implicit check and requires
+    # image to have succeeded itself, which keeps it fail-closed: no successful
+    # image, no receipt (TestCISkippedAncestorsDoNotSkipLaterJobs).
+    if: >-
+      !failure() && !cancelled() &&
+      needs.image.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.changes.outputs.profile == 'full' &&
+      needs.changes.outputs.evidence_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
