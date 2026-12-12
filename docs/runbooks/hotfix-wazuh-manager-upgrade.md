@@ -299,7 +299,7 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 - **還原已完成**（還原之後才失敗：等健康逾時、agent 登記表的判斷拒絕、`compose up` 失敗；對應下表前四列，`compose up` 失敗歸在最後的「其他」列）：回復**不再**停止 stack、移除容器、載入 image 或還原冷備份，
   只啟動還原後的 stack（容器已在執行就不動它），並重做與第一次相同的驗證（compose 雜湊與 persisted graph、image tag、等健康、資料、canary、layout、reader 與 agent 登記表），
   全部通過才完成並放掉 owner。第一次還原之後才寫進去的東西（新的 alerts、剛註冊的 agent）因此保留，新的 agent 記錄在結果的 `new_agents`。
-  某一項驗證失敗時，指令以 typed 拒絕結束，沒有任何破壞性動作（只有 `compose up` 與 image tag 這兩個冪等的動作可能已經做過）：journal 與 `writer-active.json` 保留，journal 只會前進到第一次嘗試本來就會寫的 phase（reader 從 `reader-active` 到 `producers-start-intent`、從 `active` 到 `final`），不會倒退，
+  某一項驗證失敗時，指令以 typed 拒絕結束，沒有任何破壞性動作（只有 `compose up` 與 image tag 這兩個冪等的動作可能已經做過）：journal 與 `writer-active.json` 保留（`writer-active.json` 的 `mode` 會由 `apply` 變成 `recover`：回復接手了 writer，仍然持有），journal 只會前進到第一次嘗試本來就會寫的 phase（reader 從 `reader-active` 到 `producers-start-intent`、從 `active` 到 `final`），不會倒退，
   先修好原因再重跑同一個指令。有 rsyslog reader 時，reader 的狀態依 journal 的 `reader.phase` 接續：已經對外啟動（`reader-active`、`producers-start-intent`、`active`、`final`）的 reader 不會再被停止或重啟，
   只重新驗證它仍在運作；還沒啟動的（`cursor-*`、`queue-sealed`）依原本的程序（retire cursor、resume）接續，reader 只啟動一次。
 - **還原未完成**（還原做到一半被打斷、journal 沒有 `reader` 欄位的舊 journal）：與以前相同，會再做一次完整的冷備份還原，把資料目錄再蓋回升級前的備份；
@@ -325,8 +325,8 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 - 重跑之間 volume 上多了這個 stack 以外的 container（`recovery volume has a foreign consumer`）、備份封存被改動（`recovery archive checksum mismatch`）、或 host writer 標記不見／屬於別的 owner／不是回復用的 mode（`operation requires the exact host-wide Wazuh writer owner`、`cold recovery journal and host writer authority differ`）時，重跑在任何動作之前（連 `compose up` 都不做）拒絕，journal 與 manifest 不變；排除原因後重跑同一個指令。
 - 升級前登記表裡的 agent 在還原之後不見，仍然拒絕（上表第三列），這是刻意的（#576）；回復期間 agent 登記的行為見下一段。
 - agent 交易的 `restore_state`（`AGENT_RECOVERY` 的 `recovering`）重跑時也會再還原一次，是同一個 class、另一個交易，這個修正不處理，追蹤在 kjelly/pilot#581。
-- 不要對同一份 journal 混用修正前與修正後的 coordinator：修正前的 coordinator 對還原已完成的 journal 重跑，會開始第二次實體還原；若 controller 在還原中途被殺，之後再用修正後的 coordinator 重跑，在 reader 為 `never` 的模式下 journal 仍留著第一次還原的「已完成」證明（`data_epoch` 等於 `restore_plan.epoch`），修正後的重跑可能在被打斷、只還原一半的資料目錄上啟動 stack（`disabled` 與 `enabled` 模式不會，它們的證明會失效，改為再還原一次）。這個前提是已經違反上面「不要用修正前的 coordinator 重跑」的指示，只在 coordinator 的原生模型推演過，沒有測試也沒有 target 實跑。
-- target 實跑範圍只有 [evidence](../evidence/wazuh-manager/LATEST.md) 記錄的那些：還原已完成之後失敗（`docker pause` 注入的 indexer）、重跑時 `compose up` 因容器被暫停而失敗（拒絕、什麼都沒破壞），以及 unpause 之後重跑（啟動並重新驗證、沒有第二次還原、marker 與晚到的 agent 保留、journal 與 writer 釋放）；其餘分支（自然變慢的 indexer、`compose up` 成功之後才失敗的驗證、還原做到一半被打斷、舊 journal、`exposure-intent`、rsyslog 在兩次嘗試之間死掉、reader 在 `producers-start-intent` 以外的 phase）只有 coordinator 的原生測試（以真實擷取建出的模型）覆蓋，沒有記錄就是沒有實跑。
+- 不要對同一份 journal 混用修正前與修正後的 coordinator：修正前的 coordinator 對還原已完成的 journal 重跑，會開始第二次實體還原；若 controller 在還原中途被殺，之後再用修正後的 coordinator 重跑，在 reader 為 `never` 的模式下 journal 仍留著第一次還原的「已完成」證明（`data_epoch` 等於 `restore_plan.epoch`），修正後的重跑可能在被打斷、只還原一半的資料目錄上啟動 stack（`disabled` 與 `enabled` 模式不會，它們的證明會失效，改為再還原一次）。這個前提是已經違反本條開頭的指示（不要混用修正前與修正後的 coordinator），只在 coordinator 的原生模型推演過，沒有測試也沒有 target 實跑。
+- target 實跑範圍只有 [evidence](../evidence/wazuh-manager/LATEST.md) 記錄的那些：還原已完成之後失敗（`docker pause` 注入的 indexer）、重跑時 `compose up` 因容器被暫停而失敗（拒絕、什麼都沒破壞），以及 unpause 之後重跑（啟動並重新驗證、沒有第二次還原、marker 與晚到的 agent 保留、journal 與 writer 釋放）；只跑了啟用 rsyslog reader 的 mode（`disabled` 與 `never` 只有原生測試），首次自動回復的 `start_restored` 尾段只演練到失敗的等健康、跑到完成只透過重跑；其餘分支（自然變慢的 indexer、`compose up` 成功之後才失敗的驗證、還原做到一半被打斷、舊 journal、`exposure-intent`、rsyslog 在兩次嘗試之間死掉、reader 在 `producers-start-intent` 以外的 phase）只有 coordinator 的原生測試（以真實擷取建出的模型）覆蓋，沒有記錄就是沒有實跑。
 
 舊版 coordinator（kjelly/pilot#576 修正之前）在第二列的狀況之外還有一個變形：**還原之後才註冊進來的 agent** 會讓回復被拒絕（`restored registry differs from the captured native version baseline`，沒有 agent ID），
 journal 永遠停在 `recovering`。現在升級前登記表裡的每個 agent 仍必須原樣在登記表裡（否則照上表拒絕），**升級前不存在、還原之後才出現的 agent** 則記錄在回復結果的 `new_agents`，
