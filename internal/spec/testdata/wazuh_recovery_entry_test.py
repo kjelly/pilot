@@ -2110,6 +2110,133 @@ class RecoveryEntryTests(unittest.TestCase):
                 outcome=self.rerun(central)
                 self.assert_completed_without_restoring(central,spool,marker,outcome)
 
+    def refused_rerun(self,central,reason):
+        """One rerun that must be refused with `reason` and must have done nothing at all: no effect (not even the idempotent
+        `compose up`), no reader unit call, the journal and the manifest byte for byte as they were."""
+        journal=self.journal_bytes(central)
+        result,effects,calls,starts=self.rerun(central)
+        self.assertIsInstance(result,w.Refused,result)
+        self.assertEqual(str(result),reason)
+        self.assertEqual((effects,calls,starts),([],[],[]),'the refusal precedes every effect')
+        self.assertEqual(self.journal_bytes(central),journal,'the journal is exactly as it was')
+
+    def test_a_rerun_after_a_completed_restore_still_refuses_a_foreign_consumer_of_the_volumes(self):
+        # The dispatch to the no-restore path sits AFTER the ownership checks every recovery has to pass: no consumer outside this
+        # stack may have appeared on its volumes since the first attempt. A rerun that skipped the check would start a stack on
+        # volumes it has not re-validated. The refusal is before every effect and the same command completes once the cause is gone.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                marker=self.write_after_restore(central)
+                central.r.foreign_consumer=True  # somebody else started a container on the logs volume
+                self.refused_rerun(central,'recovery volume has a foreign consumer')
+                central.r.foreign_consumer=False
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+
+    def test_a_rerun_after_a_completed_restore_still_refuses_a_retained_archive_that_changed(self):
+        # The same position, the scope half: the retained archives are still the recorded ones (they are what a restore would use,
+        # and what the journal's scope is validated against), checked before the dispatch.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                marker=self.write_after_restore(central)
+                archive=Path(central.active()['archives'][0]['archive'])
+                original=archive.read_bytes()
+                archive.write_bytes(original+b'tampered')
+                self.refused_rerun(central,'recovery archive checksum mismatch')
+                archive.write_bytes(original)
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+
+    def test_a_rerun_after_a_completed_restore_needs_the_exact_host_writer_before_anything_else(self):
+        # The writer and its owner are checked before the journal is even asked whether the restore completed. Three ways the authority
+        # can differ between the attempts: the marker is gone, it belongs to another owner, or it is not a recovery or apply writer
+        # (a canary marker passes the generic owner guard and is refused only by rollback's own check, which the dispatch must follow).
+        for mode in ('enabled','disabled'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                marker=self.write_after_restore(central)
+                writer=w.HostWriter(central.root)
+                # 1. the marker is gone
+                original=writer.path.read_bytes()
+                writer.path.unlink()
+                self.refused_rerun_without_resume(central,'operation requires the exact host-wide Wazuh writer owner')
+                writer.path.write_bytes(original);writer.path.chmod(0o600)
+                # 2. another owner holds the host
+                writer.path.write_text(json.dumps({'owner':'2'*32,'component':'central','mode':'recover'}))
+                self.refused_rerun_without_resume(central,'operation requires the exact host-wide Wazuh writer owner')
+                # 3. the right owner and component but a writer mode that is not a recovery's
+                writer.path.write_text(json.dumps({'owner':self.OWNER,'component':'central','mode':'canary'}))
+                self.refused_rerun_without_resume(central,'cold recovery journal and host writer authority differ')
+                writer.path.write_bytes(original)
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+
+    def refused_rerun_without_resume(self,central,reason):
+        """refused_rerun for a writer marker the test set up itself (self.rerun's recover() would replace it)."""
+        journal=self.journal_bytes(central)
+        mark,calls,starts=len(central.r.events),len(central.r.unit_calls),len(central.r.unit_starts)
+        with self.assertRaises(w.Refused) as caught:
+            central.execute('4.14.9',recover=True,owner=self.OWNER)
+        self.assertEqual(str(caught.exception),reason)
+        self.assertEqual([event for event in central.r.events[mark:] if event[0]=='effect'],[],'the refusal precedes every effect')
+        self.assertEqual((central.r.unit_calls[calls:],central.r.unit_starts[starts:]),([],[]))
+        self.assertEqual(self.journal_bytes(central),journal,'the journal is exactly as it was')
+
+    def test_the_rerun_proves_the_exposed_reader_with_the_boundary_of_its_mode_before_compose_up(self):
+        # `reader_before_producers` re-proves the reader with `boundary(running=<the reader is enabled>)`: an enabled reader is
+        # observed loaded (the runtime check of the running rsyslogd), a disabled or never-configured one cold (no rsyslogd
+        # expectation). The first observation of a rerun is that proof and precedes `compose up`; a wrong `running` argument changes
+        # which observation is made, so it is read from the recorded observations.
+        for mode,observation in (('enabled','reader-loaded'),('disabled','reader-cold'),('never','reader-cold')):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                marker=self.write_after_restore(central)
+                mark=len(central.r.events)
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+                names=[event[1] for event in central.r.events[mark:] if event[0] in ('observe','effect')]
+                before=names[:names.index('compose-up-4.14.1')]
+                self.assertEqual(before,[observation],'the reader is proven once, in its own mode, before the producers start')
+
+    def test_a_rerun_with_the_enabled_reader_down_is_refused_without_a_destructive_step_and_completes_once_it_is_back(self):
+        # rsyslog died between the attempts while the journal holds an exposed reader phase. The reader is not restarted by the rerun
+        # (it is the exposed reader's custody, not this coordinator's to start), the stack is brought up (idempotent, no data lost)
+        # and the native proof of the running reader (local C11) refuses; the journal is as it was. Restart rsyslog and the same
+        # command completes. In the coordinator's model the refusal comes after `compose up`; the real helper may refuse at the
+        # boundary before it, which only makes it earlier (the runbook says so).
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool,failure=self.stuck(Path(temporary),'enabled','registry')
+            self.assertIn(central.active()['reader']['phase'],w.READER_RESUMED_PHASES)
+            marker=self.write_after_restore(central)
+            before=self.snapshot(spool)
+            central.r.external_stop()
+            journal=self.journal_bytes(central)
+            result,effects,calls,starts=self.rerun(central)
+            self.assertIsInstance(result,w.Refused,result)
+            self.assertEqual(str(result),'modeled native local C11 unavailable')
+            self.assertEqual(effects,['compose-up-4.14.1'],'no destructive step: only the idempotent `compose up`')
+            self.assertEqual((calls,starts),([],[]),'the exposed reader is not stopped or started by the rerun')
+            self.assertEqual(central.r.service['ActiveState'],'inactive')
+            self.assertEqual(self.journal_bytes(central),journal)
+            self.assertEqual(marker.read_text(),self.MARKER)
+            self.assertEqual(self.snapshot(spool),before)
+            central.r.external_restart()  # the operator starts rsyslog again
+            outcome=self.rerun(central)
+            self.assert_completed_without_restoring(central,spool,marker,outcome)
+
+    def test_a_rerun_with_the_disabled_or_never_reader_does_not_need_rsyslog_running(self):
+        # The converse: with no reader to protect the boundary is cold and nothing expects rsyslogd to be up.
+        for mode in ('disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                marker=self.write_after_restore(central)
+                central.r.external_stop()
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+                self.assertEqual(central.r.service['ActiveState'],'inactive','rsyslog was not started by the rerun')
+
     def test_a_rollback_that_restores_replays_the_reader_in_every_mode_and_a_rerun_after_it_does_not(self):
         # The skip is for the rerun only. A rollback that restored itself keeps retiring the cursor and resuming the reader in every
         # mode, including the never mode, whose journal still holds the reader phase the failed upgrade left (producers-start-intent,

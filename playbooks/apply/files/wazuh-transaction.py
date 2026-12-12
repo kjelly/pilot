@@ -6202,8 +6202,9 @@ class Central(Transaction):
             # The cold restore of this very recovery is durably complete (kjelly/pilot#577): what remains is to start the
             # restored stack and run the proofs, which the first attempt did not get to finish. Restoring again would stop
             # the stack and discard everything written to the restored data since, and the reader custody would then refuse
-            # the second restore anyway, after it had already happened. Nothing is stopped, removed, loaded or restored here,
-            # and a proof that fails refuses with the journal exactly as it was, so the operator can fix it and rerun.
+            # the second restore anyway, after it had already happened. No destructive step is taken here (nothing is stopped,
+            # removed, loaded or restored); the idempotent `compose up --pull never`, the image tags and the forward-only reader
+            # journal write may precede a refusal. A proof that fails refuses with the state intact, so the operator can fix it and rerun.
             item.clear()
             item.update(active)
             self.start_restored(item, rerun=True)
@@ -6276,8 +6277,9 @@ class Central(Transaction):
         Every agent of the baseline must still be there at the same release: a missing or changed one is a registry this
         recovery did not restore, and it is refused (the oracle must stay able to fail). An agent that is NOT in the baseline
         registered after the capture, while the stack was down or being restored; that is not the transaction's doing and not
-        a reason to leave the journal in `recovering`, where a rerun of recovery restores the cold backup all over again
-        (kjelly/pilot#576). It is recorded in `new_agents` (release, or `unknown` when it reports none this coordinator can
+        a reason to leave the journal in `recovering` (kjelly/pilot#576). Such a journal is rerun without a second restore when it
+        proves the cold restore completed (Reader.restore_completed, kjelly/pilot#577): the rerun only starts the stack and
+        re-proves it, this judgement included; a restore that did not complete is still restored again. It is recorded in `new_agents` (release, or `unknown` when it reports none this coordinator can
         compare) and never blocks the recovery. It does count against the fleet: a late agent newer than the restored manager,
         or one whose release is unknown (never connected, pre-4.14), is a registry `verify()` (the C12 oracle) rejects, so the
         outcome is degraded (`fleet_compatible`, `overall_success` and `c12_pass` false) instead of claiming compatibility

@@ -321,7 +321,10 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 - 只有 journal 證明還原已完成時才不再還原；還原做到一半被打斷（`reader.data_epoch` 還不是 `restore_plan.epoch`）仍是舊行為（再還原一次），沒有 `reader` 欄位的舊 journal 也是。
 - 啟用 reader、journal 的 `reader.phase` 是 `exposure-intent`、而 reader 的 unit 已經被啟動（控制端在啟動 reader 與寫入 `reader-active` 之間被打斷）時，回復以 `reader cold authority requires the original stopped invocation` 拒絕，
   在任何變更之前（journal、容器、rsyslog 都不動）；這種狀態沒有自動接續的路徑，保留現場並交給能讀 `wazuh-transaction.py` 的人。
+- 啟用 reader、journal 的 `reader.phase` 已是對外啟動之後的 phase（`reader-active`、`producers-start-intent`、`active`、`final`），但 rsyslog 在兩次嘗試之間死掉或被停止時：重跑**不會**替你啟動 reader，`compose up`（冪等）之後由 native C11／boundary 證明拒絕（在 coordinator 的原生測試模型中發生在 `compose up` 之後，真實的 reader boundary 也可能更早拒絕），stack 已經在執行、沒有任何破壞性動作、沒有資料遺失，journal 保留；先啟動 rsyslog（`systemctl start rsyslog.service`，確認它與 `syslog.socket` 都是 active），再重跑同一個指令。停用或從未設定的 reader 沒有這個條件，rsyslog 沒在運作也照常完成。
+- 重跑之間 volume 上多了這個 stack 以外的 container（`recovery volume has a foreign consumer`）、備份封存被改動（`recovery archive checksum mismatch`）、或 host writer 標記不見／屬於別的 owner／不是回復用的 mode（`operation requires the exact host-wide Wazuh writer owner`、`cold recovery journal and host writer authority differ`）時，重跑在任何動作之前（連 `compose up` 都不做）拒絕，journal 與 manifest 不變；排除原因後重跑同一個指令。
 - 升級前登記表裡的 agent 在還原之後不見，仍然拒絕（上表第三列），這是刻意的（#576）；回復期間 agent 登記的行為見下一段。
+- agent 交易的 `restore_state`（`AGENT_RECOVERY` 的 `recovering`）重跑時也會再還原一次，是同一個 class、另一個交易，這個修正不處理，追蹤在 kjelly/pilot#581。
 - 這個行為目前只有 coordinator 的原生測試（以真實擷取建出的模型）覆蓋，尚未在 target 實跑；target 結果只以 [evidence](../evidence/wazuh-manager/LATEST.md) 為準，沒有記錄就是沒有實跑。
 
 舊版 coordinator（kjelly/pilot#576 修正之前）在第二列的狀況之外還有一個變形：**還原之後才註冊進來的 agent** 會讓回復被拒絕（`restored registry differs from the captured native version baseline`，沒有 agent ID），
