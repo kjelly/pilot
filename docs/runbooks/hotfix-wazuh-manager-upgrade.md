@@ -293,24 +293,47 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 （兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。manager 可能停在升級中途（容器停止、版本或資料不確定）：
 `/var/backups/pilot/wazuh/central-active.json` 的 phase 通常是 `recovering`（以檔案內容為準），`writer-active.json` 保留，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
 
-**重跑回復之前先讀這一段**：回復指令（§5.1 的 `wazuh_recover=true`）對停在 `recovering` 的 journal 會**再做一次完整的冷備份還原**，
-也就是把資料目錄再蓋回升級前的備份。第一次還原之後才寫進去的東西（新的 alerts、剛註冊的 agent）會被這次還原清掉；
-目前沒有「只重新驗證、不再還原」的路徑（未處理，追蹤在 kjelly/pilot#577）。所以先判斷是哪一種原因，再決定要不要重跑：
+**重跑回復之前先讀這一段**：回復指令（§5.1 的 `wazuh_recover=true`）對停在 `recovering` 的 journal 怎麼做，取決於 journal 是否**證明冷備份還原已經完成**
+（`central-active.json` 的 `reader` 欄位：`data_epoch` 等於 `restore_plan.epoch`，啟用 reader 時另外要求 `restore_intent.state` 是 `restored`；兩者由還原本身在同一次寫入記下，只有還原做完才會成立）：
+
+- **還原已完成**（還原之後才失敗：等健康逾時、agent 登記表的判斷拒絕、`compose up` 失敗；對應下表前四列，`compose up` 失敗歸在最後的「其他」列）：回復**不再**停止 stack、移除容器、載入 image 或還原冷備份，
+  只啟動還原後的 stack（容器已在執行就不動它），並重做與第一次相同的驗證（compose 雜湊與 persisted graph、image tag、等健康、資料、canary、layout、reader 與 agent 登記表），
+  全部通過才完成並放掉 owner。第一次還原之後才寫進去的東西（新的 alerts、剛註冊的 agent）因此保留，新的 agent 記錄在結果的 `new_agents`。
+  某一項驗證失敗時，指令以 typed 拒絕結束，沒有任何破壞性動作（只有 `compose up` 與 image tag 這兩個冪等的動作可能已經做過）：journal 與 `writer-active.json` 保留（`writer-active.json` 的 `mode` 會由 `apply` 變成 `recover`：回復接手了 writer，仍然持有），journal 只會前進到第一次嘗試本來就會寫的 phase（reader 從 `reader-active` 到 `producers-start-intent`、從 `active` 到 `final`），不會倒退，
+  先修好原因再重跑同一個指令。有 rsyslog reader 時，reader 的狀態依 journal 的 `reader.phase` 接續：已經對外啟動（`reader-active`、`producers-start-intent`、`active`、`final`）的 reader 不會再被停止或重啟，
+  只重新驗證它仍在運作；還沒啟動的（`cursor-*`、`queue-sealed`）依原本的程序（retire cursor、resume）接續，reader 只啟動一次。
+- **還原未完成**（還原做到一半被打斷、journal 沒有 `reader` 欄位的舊 journal）：與以前相同，會再做一次完整的冷備份還原，把資料目錄再蓋回升級前的備份；
+  第一次還原之後才寫進去的東西會被清掉。
+
+先判斷是哪一種原因，再決定要不要重跑：
 
 | 內層原因（`caused by:` 之後的文字） | 意思 | 怎麼做 |
 |----------------------------------|------|--------|
-| `central health wait timed out after 1200 seconds; last probe: <原因>` | 還原後的 stack 在 20 分鐘內沒有恢復健康；最後一次檢查失敗的原因接在後面 | 先在 manager 上看容器與 indexer（`docker ps -a`、`docker logs`、`_cluster/health`）。indexer 只是還在恢復 shard 時，等它變 green 之後再跑回復指令（會再還原一次，上面的警告；有 rsyslog reader 時重跑可能被最後第二列的 reader custody 拒絕擋下，見該列）；不是這個原因就先修好它 |
+| `central health wait timed out after 1200 seconds; last probe: <原因>` | 還原後的 stack 在 20 分鐘內沒有恢復健康；最後一次檢查失敗的原因接在後面 | 先在 manager 上看容器與 indexer（`docker ps -a`、`docker logs`、`_cluster/health`）。indexer 只是還在恢復 shard 時，等它變 green 之後再跑回復指令（還原已完成，所以只會啟動並重新驗證，不會再還原；indexer 還沒恢復時重跑會拒絕、什麼都不破壞，等它恢復再重跑；拒絕的文字取決於哪一步先失敗：容器起不來時是 `operation failed: docker rc=1`（`compose up` 失敗，例如容器被 `docker pause` 而無法啟動，vm-target 實測），容器起來但一直不健康時才是上面的逾時訊息（只有原生測試涵蓋）；兩者都沒有破壞性動作）；不是這個原因就先修好它 |
 | `restored registry differs from the captured native version baseline (agent ID <N>)` | 這個 agent 在還原之後回報的版本與升級前記錄的不同 | 用 `docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -i <N>` 看它現在的版本，確認是 agent 自己升級或降級了還是還原不完整，再決定 |
-| `restored registry lacks an agent of the captured native version baseline (agent ID <N>)` | 升級前就在登記表的這個 agent，還原之後不見了 | 還原的登記表（`client.keys`）不完整或被改過；不要重跑，先確認備份與目前的 `client.keys` |
+| `restored registry lacks an agent of the captured native version baseline (agent ID <N>)` | 升級前就在登記表的這個 agent，還原之後不見了 | 還原的登記表（`client.keys`）不完整或被改過；這個判斷刻意保持嚴格，重跑會以同一個原因拒絕（不會破壞資料），所以先確認備份與目前的 `client.keys`，補回那個 agent 之後才重跑 |
 | `unknown retained agent version in manager registry (agent ID <N>)` | 升級前就登記的 agent 現在讀不到版本（`(null)`、沒連線過或 pre-4.14） | 同 §3 的前置條件：先處理那個 agent，再回復 |
-| 之後重跑 §5.1 的回復指令被 `central refused: new cursor generation changed before qualified activation` 拒絕（沒有改動任何東西，`changed=0`） | 實測的只有這個拒絕訊息，發生在第一次回復在「還原之後等健康」逾時、之後手動重跑回復的情境（有 rsyslog reader 啟用）；原因推測是 rsyslog reader 的 cursor 世代在第一次回復中途已經換過並寫入內容，reader custody 不接受再回復一次（讀 code 的推測，未證實，追蹤在 kjelly/pilot#577） | **本 runbook 沒有已驗證的出路**：不要手動改 journal 或 reader 的 cursor 目錄；保留現場（journal、`writer-active.json`、冷備份、`central-active.json`）並停止，交給能讀 `wazuh-transaction.py` reader custody 的人。這是另案（kjelly/pilot#577），本次修正未處理 |
+| 重跑 §5.1 的回復指令被 `central refused: new cursor generation changed before qualified activation` 拒絕，而且 journal 的 `reader.restore_intent.state` 是 `prepared`、`reader.phase` 是 `queue-sealed`、`data_epoch` 不等於 `restore_plan.epoch`（rsyslog reader 啟用） | **只發生在這個修正之前的 coordinator 已經跑過那一次被拒絕的重跑**：它在還原已完成的 journal 上又做了一次完整還原（停止 stack、移除容器、停止 rsyslog、再還原冷備份），才被 reader custody 拒絕（在 coordinator 的原生測試重現，並在 vm-target 的修正前對照組實測：三個容器被移除、rsyslog 停止、第二次還原之後才寫入的檔案與晚到的 agent 都消失，見 evidence），所以那次「被拒絕的重跑」並不是沒有改動：stack 與 rsyslog 此時是停止的，第二次還原後寫入的東西已經不在。現在的 coordinator 對還原已完成的 journal 不會再走到這裡（上面的第一種） | **本 runbook 沒有已驗證的出路**：這個修正不放寬 reader custody，也不替已經被舊版拒絕過一次的 journal 補救。不要手動改 journal 或 reader 的 cursor 目錄，也不要手動刪除 `writer-active.json`；保留現場（journal、`writer-active.json`、冷備份、`central-active.json`）並停止，交給能讀 `wazuh-transaction.py` reader custody 的人（kjelly/pilot#577 的限制） |
 | 其他（回復的某一步失敗） | 內層是 coordinator 回報的那一步 | 以內層原因為準；看不到內層（`non-refusal error`）時，到 manager 上依 `central-active.json` 的 phase 與各容器狀態判斷，必要時停止並詢問，不要猜是哪一步 |
+
+限制（kjelly/pilot#577）：
+
+- 只有 journal 證明還原已完成時才不再還原；還原做到一半被打斷（`reader.data_epoch` 還不是 `restore_plan.epoch`）仍是舊行為（再還原一次），沒有 `reader` 欄位的舊 journal 也是。
+- 啟用 reader、journal 的 `reader.phase` 是 `exposure-intent`、而 reader 的 unit 已經被啟動（控制端在啟動 reader 與寫入 `reader-active` 之間被打斷）時，回復以 `reader cold authority requires the original stopped invocation` 拒絕，
+  在任何變更之前（journal、容器、rsyslog 都不動）；這種狀態沒有自動接續的路徑，保留現場並交給能讀 `wazuh-transaction.py` 的人。
+- 啟用 reader、journal 的 `reader.phase` 已是對外啟動之後的 phase（`reader-active`、`producers-start-intent`、`active`、`final`），但 rsyslog 在兩次嘗試之間死掉或被停止時：重跑**不會**替你啟動 reader，`compose up`（冪等）之後由 native C11／boundary 證明拒絕（在 coordinator 的原生測試模型中發生在 `compose up` 之後，真實的 reader boundary 也可能更早拒絕），stack 可能已在執行也可能沒有（以 `docker ps` 為準）、沒有任何破壞性動作、沒有資料遺失，journal 保留；先啟動 rsyslog（`systemctl start rsyslog.service`，確認它與 `syslog.socket` 都是 active），再重跑同一個指令。停用或從未設定的 reader 沒有這個條件，rsyslog 沒在運作也照常完成。
+- 重跑之間 volume 上多了這個 stack 以外的 container（`recovery volume has a foreign consumer`）、備份封存被改動（`recovery archive checksum mismatch`）、或 host writer 標記不見／屬於別的 owner／不是回復用的 mode（`operation requires the exact host-wide Wazuh writer owner`、`cold recovery journal and host writer authority differ`）時，重跑在任何動作之前（連 `compose up` 都不做）拒絕，journal 與 manifest 不變；排除原因後重跑同一個指令。
+- 升級前登記表裡的 agent 在還原之後不見，仍然拒絕（上表第三列），這是刻意的（#576）；回復期間 agent 登記的行為見下一段。
+- agent 交易的 `restore_state`（`AGENT_RECOVERY` 的 `recovering`）重跑時也會再還原一次，是同一個 class、另一個交易，這個修正不處理，追蹤在 kjelly/pilot#581。
+- 不要對同一份 journal 混用修正前與修正後的 coordinator：修正前的 coordinator 對還原已完成的 journal 重跑，會開始第二次實體還原；若 controller 在還原中途被殺，之後再用修正後的 coordinator 重跑，在 reader 為 `never` 的模式下 journal 仍留著第一次還原的「已完成」證明（`data_epoch` 等於 `restore_plan.epoch`），修正後的重跑可能在被打斷、只還原一半的資料目錄上啟動 stack（`disabled` 與 `enabled` 模式不會，它們的證明會失效，改為再還原一次）。這個前提是已經違反本條開頭的指示（不要混用修正前與修正後的 coordinator），只在 coordinator 的原生模型推演過，沒有測試也沒有 target 實跑。
+- target 實跑範圍只有 [evidence](../evidence/wazuh-manager/LATEST.md) 記錄的那些：還原已完成之後失敗（`docker pause` 注入的 indexer）、重跑時 `compose up` 因容器被暫停而失敗（拒絕、什麼都沒破壞），以及 unpause 之後重跑（啟動並重新驗證、沒有第二次還原、marker 與晚到的 agent 保留、journal 與 writer 釋放）；只跑了啟用 rsyslog reader 的 mode（`disabled` 與 `never` 只有原生測試），首次自動回復的 `start_restored` 尾段只演練到失敗的等健康、跑到完成只透過重跑；其餘分支（自然變慢的 indexer、`compose up` 成功之後才失敗的驗證、還原做到一半被打斷、舊 journal、`exposure-intent`、rsyslog 在兩次嘗試之間死掉、reader 在 `producers-start-intent` 以外的 phase）只有 coordinator 的原生測試（以真實擷取建出的模型）覆蓋，沒有記錄就是沒有實跑。
 
 舊版 coordinator（kjelly/pilot#576 修正之前）在第二列的狀況之外還有一個變形：**還原之後才註冊進來的 agent** 會讓回復被拒絕（`restored registry differs from the captured native version baseline`，沒有 agent ID），
 journal 永遠停在 `recovering`。現在升級前登記表裡的每個 agent 仍必須原樣在登記表裡（否則照上表拒絕），**升級前不存在、還原之後才出現的 agent** 則記錄在回復結果的 `new_agents`，
 不會擋住回復：版本讀得到且不比還原後的 manager 新就算相容；比還原後的 manager 新則回復完成但 `fleet_compatible` 為 false
 （結果名稱 `restored_baseline_with_newer_agent`）；讀不到（尚未連線、pre-4.14）記為 `unknown`，同樣不算相容（C12 的 `Central.verify()` 會拒絕這份登記表）：
-回復完成並釋放 owner，但結果是 `restored_baseline_with_unverified_agent`，`fleet_compatible`、`overall_success`、`c12_pass` 都是 false，指令以非 0 結束。這些 agent 的處理（尤其 `(null)` 版本、#476）仍依 §3 前置條件，不由回復處理。
+回復完成並釋放 owner，但結果是 `restored_baseline_with_unverified_agent`，`fleet_compatible`、`overall_success`、`c12_pass` 都是 false，指令以非 0 結束
+（vm-target 實測：重跑回復的 ansible 結束碼 2，容器與還原之後寫入的資料都保留，journal 與 writer 已釋放，C12 因該 agent 失敗；之後的 `--preview-only` 會以 `unknown retained agent version in manager registry` 拒絕，先處理那個 agent）。這些 agent 的處理（尤其 `(null)` 版本、#476）仍依 §3 前置條件，不由回復處理。
 
 ## 6. 驗收結果
 
@@ -329,6 +352,7 @@ journal 永遠停在 `recovering`。現在升級前登記表裡的每個 agent �
 | 未帶授權、表外版本、轉送啟用但沒有重送確認、登記表有 `(null)` agent | 全部被 typed 拒絕，oracle 與基線相同（前三項在 `fcb206b7` 重跑，`(null)` agent 沿用 `fc14f1bd`）；`(null)` agent 的案例只差測試用的那一筆登記 |
 | stage 與環境 group（沿用 `fc14f1bd`） | manager 在 `staging` group：預設 stage 被拒絕、`--stage staging` 通過 |
 | 切換中途失敗、被中斷後 break-glass | §5.3（`fcb206b7` 重跑：升級中途停掉 indexer，結束碼 1、版本回復 4.14.1、manager 12/0/0；與基線的 oracle 差異只有拉下來的 4.14.11 image 與冷備份目錄）、§5.1（沿用 `fc14f1bd`） |
+| 自動回復失敗後的 break-glass 重跑（#577；`aa0e6752`，兩個 indexer 都被 `docker pause`，journal 停在 `recovering`） | 還原已完成的 journal：重跑**不再**停止或移除容器、不再還原；indexer 仍被暫停時以 `central refused: operation failed: docker rc=1` 拒絕（`compose up` 失敗），容器 ID 與建立時間、marker 檔、晚到的 agent、journal 都不變（docker events 只有 image tag）；`docker unpause` 之後重跑啟動並重新驗證，沒有第二次還原，marker 與晚到 agent 保留，journal 與 writer 釋放，rsyslog 與 `pilot-promtail` 正常，晚到的假 agent 是 `unknown`，所以結果是 `restored_baseline_with_unverified_agent`、結束碼 2、C12 失敗（移除該 agent 後 C1–C3、C12 通過）。同樣的步驟在修正前的 binary（`cf4c1451`）得到 Issue 的拒絕，而且之前三個容器被移除、rsyslog 停止、marker 與 agent 消失 |
 | 偵測階段失敗形態（coordinator 未安裝、連不上、`--limit` 選不中）、升級後降級保護、已是目標版本時重跑 | 沿用較早 candidate 的紀錄（這些路徑不經過新增的 `--upgrade-only-from` 分支） |
 | 升級後的告警轉送、並行註冊（#476 的根因） | 沿用較早 candidate 的紀錄；並行註冊：4.14.11 175 次缺 0，4.14.1（負向對照）缺 62 |
 

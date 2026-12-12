@@ -4206,6 +4206,13 @@ READER_TRANSITIONS = {
 # it is entered again from the phases after a stop, and the preliminary proof is written before it. Single
 # definition, read by Reader.untouched; recovery may adopt a reader invocation that changed only in these phases.
 NO_EFFECT_PHASES = frozenset({'admitted', 'producer-stop-intent', 'producers-stopped'})
+# The reader phases in which a recovery rerun that finds the cold restore already complete (Reader.restore_completed, kjelly/pilot#577)
+# must not retire the cursor or resume the reader again: the reader is already exposed, or past exposure. They are exactly the phases
+# reachable from 'reader-active' without passing a phase that stops the reader or seals its queue again; a test derives that set from
+# READER_TRANSITIONS and compares it with this one, so a phase added to or rewired in the graph cannot silently join or leave it.
+# Single definition, read by Central.reader_before_producers. Every other phase of a completed restore (the cursor-* phases,
+# 'exposure-intent', 'queue-sealed') replays the recorded arrangement exactly as the restore itself did.
+READER_RESUMED_PHASES = frozenset({'reader-active', 'producers-start-intent', 'active', 'final'})
 
 
 
@@ -4931,6 +4938,31 @@ class Reader:
             value['source_epoch'] = value['restore_intent']['restore_epoch']
         value['data_epoch'] = value['restore_plan']['epoch']
         self.t.write(item, item['phase'])
+
+    @staticmethod
+    def restore_completed(item):
+        """Does the durable journal prove that the cold restore of this recovery already completed? (kjelly/pilot#577)
+
+        `restored` is the one writer of the proof: when the physical restore is done it makes the data epoch the epoch of the
+        restore plan, and in the enabled mode it marks the restore intent `restored`, in a single journal write. A restore
+        that was interrupted, or that has not started, leaves the data epoch at the epoch of the data the transaction began
+        with. The decision reads only those facts: never the reader phase, which a completed restore can be in any of, and
+        never a restore plan that is merely present (a plan is written before the restore). A journal without a reader
+        (written before the reader custody existed) proves nothing and is restored again, as it always was.
+        This is the one definition: the recovery dispatch of Central.rollback is the only reader. A rerun that finds it true
+        must not stop, remove or restore anything again, because what was written to the restored data since would be lost.
+        """
+        value = item.get('reader')
+        if not isinstance(value, dict):
+            return False
+        plan = value.get('restore_plan')
+        epoch = plan.get('epoch') if isinstance(plan, dict) else None
+        if not isinstance(epoch, str) or not epoch or value.get('data_epoch') != epoch:
+            return False
+        if value.get('mode') == 'enabled':
+            intent = value.get('restore_intent')
+            return isinstance(intent, dict) and intent.get('state') == 'restored'
+        return True
 
     def readmit_units(self, item, value):
         """Fresh native proof of the running reader, bound to the static policy admitted for this transaction.
@@ -6166,6 +6198,17 @@ class Central(Transaction):
             raise Refused('cold recovery journal and host writer authority differ')
         self.validate_restore_scope(active)
         self.quiesce_for_restore(active, inspect_only=True)
+        if self.reader.restore_completed(active):
+            # The cold restore of this very recovery is durably complete (kjelly/pilot#577): what remains is to start the
+            # restored stack and run the proofs, which the first attempt did not get to finish. Restoring again would stop
+            # the stack and discard everything written to the restored data since, and the reader custody would then refuse
+            # the second restore anyway, after it had already happened. No destructive step is taken here (nothing is stopped,
+            # removed, loaded or restored); the idempotent `compose up --pull never`, the image tags and the forward-only reader
+            # journal write may precede a refusal. A proof that fails refuses with the state intact, so the operator can fix it and rerun.
+            item.clear()
+            item.update(active)
+            self.start_restored(item, rerun=True)
+            return
         # The fully validated intent must precede every consumer of absent-
         # manager source authority. A failed boundary leaves this retryable.
         self.write(active, 'recovering')
@@ -6204,6 +6247,12 @@ class Central(Transaction):
         ClosedCapture.relink(item['capture'], self.root)
         if 'reader' in item:
             self.reader.restored(item)
+        self.start_restored(item)
+
+    def start_restored(self, item, rerun=False):
+        """The second half of a rollback: the old data is back (this attempt's restore, or a restore an earlier attempt
+        completed and journalled, see Reader.restore_completed), so start the restored stack and prove it. The proofs are the
+        same on both paths. `rerun` is only the second: the reader arrangement the earlier attempt reached is not redone."""
         if digest(item['compose']) != item['compose_sha256']:
             raise Refused('restored Compose selectors differ from the old durable configuration')
         self.validate_persisted_graph(item)
@@ -6213,7 +6262,7 @@ class Central(Transaction):
         for service, image in item['images'].items():
             self.r.run(['docker', 'image', 'tag', image['id'],
                         'wazuh/' + service.replace('.', '-') + ':' + item['version']], timeout=30)
-        self.reader_before_producers(item, restored=True)
+        self.reader_before_producers(item, restored=True, rerun=rerun)
         self.compose_run(item, 'up', '-d', '--pull', 'never')
         self.wait(item['version'], item['images'])
         self.check_data(item['data'])
@@ -6228,8 +6277,9 @@ class Central(Transaction):
         Every agent of the baseline must still be there at the same release: a missing or changed one is a registry this
         recovery did not restore, and it is refused (the oracle must stay able to fail). An agent that is NOT in the baseline
         registered after the capture, while the stack was down or being restored; that is not the transaction's doing and not
-        a reason to leave the journal in `recovering`, where a rerun of recovery restores the cold backup all over again
-        (kjelly/pilot#576). It is recorded in `new_agents` (release, or `unknown` when it reports none this coordinator can
+        a reason to leave the journal in `recovering` (kjelly/pilot#576). Such a journal is rerun without a second restore when it
+        proves the cold restore completed (Reader.restore_completed, kjelly/pilot#577): the rerun only starts the stack and
+        re-proves it, this judgement included; a restore that did not complete is still restored again. It is recorded in `new_agents` (release, or `unknown` when it reports none this coordinator can
         compare) and never blocks the recovery. It does count against the fleet: a late agent newer than the restored manager,
         or one whose release is unknown (never connected, pre-4.14), is a registry `verify()` (the C12 oracle) rejects, so the
         outcome is degraded (`fleet_compatible`, `overall_success` and `c12_pass` false) instead of claiming compatibility
@@ -6266,8 +6316,17 @@ class Central(Transaction):
         self.write(item, item['phase'])
         return item['outcome']
 
-    def reader_before_producers(self, item, restored=False):
+    def reader_before_producers(self, item, restored=False, rerun=False):
         if 'reader' in item:
+            value = self.reader.use(item)
+            if rerun and value['phase'] in READER_RESUMED_PHASES:
+                # A recovery rerun after a completed restore (kjelly/pilot#577): the reader was already put back before the
+                # producers, so it is neither retired nor resumed again. Prove it is still the one that was, with the boundary
+                # final() starts with, and only complete the intent an interrupted attempt did not get to write.
+                self.reader.boundary(item, running=value['mode'] == 'enabled')
+                if value['phase'] == 'reader-active':
+                    self.reader.write(item, 'producers-start-intent')
+                return
             if restored:
                 self.reader.retire_cursor(item)
             self.reader.resume(item)
