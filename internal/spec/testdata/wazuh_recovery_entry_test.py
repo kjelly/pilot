@@ -391,6 +391,16 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
     return central,document,compose,spool
 
 
+def strict_outcome(self,item):
+    """The judgement of the coordinator before kjelly/pilot#576: the restored registry must equal the baseline exactly.
+
+    Installed in place of Central.recovery_outcome to leave a journal stuck in `recovering` exactly as that coordinator did."""
+    if 'registry' not in item:return {}
+    if self.check_agents(item['target_version'])!=item['registry']:
+        raise w.Refused('restored registry differs from the captured native version baseline')
+    return {}
+
+
 class RecoveryEntryTests(unittest.TestCase):
     OWNER='1'*32
     def create(self,root,failure='partial',mode='disabled',retained=True):
@@ -1458,7 +1468,9 @@ class RecoveryEntryTests(unittest.TestCase):
         self.assertNotIn(420,numbers,'the former allowance must not survive as a literal')
         callers={node.name for node in ast.walk(central) if isinstance(node,ast.FunctionDef)
                  and any(isinstance(call,ast.Call) and ast.unparse(call.func)=='self.wait' for call in ast.walk(node))}
-        self.assertEqual(callers,{'recover_pre_switch','rollback','execute'},'every wait of the central stack goes through Central.wait')
+        # `start_restored` is the second half of `rollback` (kjelly/pilot#577): the restored stack is started and waited for there,
+        # by an attempt that restored and by a rerun that found the restore complete.
+        self.assertEqual(callers,{'recover_pre_switch','start_restored','execute'},'every wait of the central stack goes through Central.wait')
 
     def test_an_indexer_that_needs_longer_than_the_former_allowance_to_turn_healthy_is_waited_for(self):
         for seconds in (430,700,1100):
@@ -1727,12 +1739,7 @@ class RecoveryEntryTests(unittest.TestCase):
             central,document,compose,spool=self.create(Path(temporary),'partial')
             central.r.agents={'001':'4.14.1'}
             self.enroll(central,'002','4.14.1')
-            def strict(self,item):
-                if 'registry' not in item:return {}
-                if self.check_agents(item['target_version'])!=item['registry']:
-                    raise w.Refused('restored registry differs from the captured native version baseline')
-                return {}
-            with mock.patch.object(w.Central,'recovery_outcome',strict):
+            with mock.patch.object(w.Central,'recovery_outcome',strict_outcome):
                 failure=self.restored(central)
             self.assertTrue(str(failure).startswith(self.FAILED_RECOVERY))
             self.assertEqual(str(failure.__cause__),'restored registry differs from the captured native version baseline')
@@ -1740,15 +1747,461 @@ class RecoveryEntryTests(unittest.TestCase):
             self.assertEqual((stuck['phase'],stuck['registry']),('recovering',{'001':'4.14.1'}),'the baseline format: id -> release')
             self.assertNotIn('outcome',stuck)
             restores=len([event for event in central.r.events if event[1]=='restore'])
-            result=self.recover(central)
+            marker=self.write_after_restore(central)
+            result,effects,*_=self.rerun(central)
             self.assertTrue(result['recovered'])
             self.assertEqual(result['outcome'],'restored_baseline')
             self.assertEqual(result['new_agents'],{'002':'4.14.1'})
             self.assertIsNone(central.active())
             self.assertEqual(self.committed(central)['phase'],'recovered')
-            # Known limit (kjelly/pilot#576, runbook §5.3): rerunning recovery from `recovering` restores the cold backup AGAIN
-            # (whatever was written since the first restore is gone); the fix is only that it no longer has to be rerun.
-            self.assertGreater(len([event for event in central.r.events if event[1]=='restore']),restores)
+            # kjelly/pilot#577: the journal proves the cold restore completed, so the rerun does NOT restore the cold backup
+            # again (it used to, and whatever was written since the first restore was gone): it only starts the stack and proves it.
+            self.assertEqual(len([event for event in central.r.events if event[1]=='restore']),restores)
+            self.assertEqual(effects,['compose-up-4.14.1'])
+            self.assertEqual(marker.read_text(),'written after the first restore')
+
+
+    # kjelly/pilot#577: a recovery rerun after the cold restore completed must not restore again.
+    #
+    # An automatic rollback that restores the cold backup and then fails in a LATER step (the restored indexer never turns healthy,
+    # the registry proof refuses, `compose up` fails) leaves the journal in `recovering`. The break-glass recovery used to treat that
+    # journal like one that never restored: it stopped the stack, removed the containers, restored the cold backup a second time
+    # (discarding everything written since) and only then, with an rsyslog reader, was refused by the reader custody
+    # (`new cursor generation changed before qualified activation`), leaving the host stuck for good. The journal proves a completed
+    # restore (Reader.restore_completed); then the rerun only starts the restored stack and runs the unchanged proofs.
+
+    DESTRUCTIVE=('compose-stop','stop','remove','restore','image-load')
+    MARKER='written after the first restore'
+
+    def stuck(self,root,mode,kind):
+        """An automatic rollback that completed the cold restore and then failed in `kind`: (central, document, compose, spool, failure)."""
+        central,document,compose,spool=self.create(root,'partial',mode)
+        central.r.agents={'001':'4.14.1'}
+        if kind=='unhealthy':
+            clock=self.slow(central,10**9,{'4.14.1'})
+            with mock.patch.object(w,'time',clock):
+                failure=self.restored(central)
+            central.r.slow_start=None  # the indexer recovers while the operator looks
+        elif kind=='registry':
+            self.enroll(central,'002','4.14.1')
+            with mock.patch.object(w.Central,'recovery_outcome',strict_outcome):
+                failure=self.restored(central)
+        elif kind=='compose-up':
+            failing=[1]
+            def fail():
+                if failing:
+                    failing.pop();raise w.Refused('modeled Compose failure after the restore')
+            central.r.hooks[('effect','compose-up-4.14.1')]=fail
+            failure=self.restored(central)
+        elif kind=='reader-active':
+            real,armed=w.Reader.start_reader,[]
+            central.r.hooks[('effect','image-load')]=lambda:armed.append(1)  # the rollback has begun: only ITS reader start fails
+            def start_reader(reader,item):
+                real(reader,item)
+                if armed==[1]:
+                    armed.append(2);raise w.Refused('modeled failure after the reader was exposed')
+            with mock.patch.object(w.Reader,'start_reader',start_reader):
+                failure=self.restored(central)
+        else:
+            raise AssertionError(kind)
+        stuck=central.active()
+        self.assertEqual(stuck['phase'],'recovering','the journal stays for the operator')
+        self.assertTrue(w.Reader.restore_completed(stuck),'the premise: this journal proves the cold restore completed')
+        return central,document,compose,spool,failure
+
+    def volume(self,central):
+        return next(Path(path) for path in central.active()['paths'] if path.endswith('_data'))
+
+    def write_after_restore(self,central):
+        """What the restored stack wrote after the first restore: a recovery that restored again would lose it."""
+        marker=self.volume(central)/'written-after-the-first-restore'
+        marker.write_text(self.MARKER)
+        return marker
+
+    def rerun(self,central):
+        """The break-glass recovery once: what it returned (or the refusal it raised), every effect it had, the reader
+        stops and starts it asked for."""
+        mark,calls,starts=len(central.r.events),len(central.r.unit_calls),len(central.r.unit_starts)
+        try:
+            result=self.recover(central)
+        except w.Refused as refusal:
+            result=refusal
+        effects=[event[1] for event in central.r.events[mark:] if event[0]=='effect']
+        return result,effects,central.r.unit_calls[calls:],central.r.unit_starts[starts:]
+
+    def journal_bytes(self,central):
+        item=central.active()
+        return central.path.read_bytes(),(Path(item['backup'])/'manifest.json').read_bytes()
+
+    def assert_completed_without_restoring(self,central,spool,marker,outcome,reader_untouched=True):
+        """The rerun finished: only the idempotent `compose up` was done, nothing was stopped, removed, loaded or restored."""
+        result,effects,calls,starts=outcome
+        self.assertIsInstance(result,dict,result)
+        self.assertTrue(result['recovered'],result)
+        self.assertEqual(effects,['compose-up-4.14.1'],'nothing was stopped, removed, loaded or restored again')
+        self.assertNotIn(('systemctl-stop',True),calls,'the reader units were never stopped')
+        if reader_untouched:
+            self.assertEqual(calls,[],'the reader was exposed by the first attempt: not even its stop proof is asked for again')
+            self.assertEqual(starts,[],'the reader was exposed by the first attempt: it is not started again')
+        self.assertIsNone(central.active(),'the journal is finalized')
+        manifest=self.committed(central)
+        self.assertEqual(manifest['phase'],'recovered')
+        self.assertEqual(marker.read_text(),self.MARKER,'what was written after the first restore is still there')
+        self.assertEqual(central.discover()['version'],'4.14.1')
+        self.assertEqual(central.r.running,set(w.SERVICES))
+        w.HostWriter(central.root).release(self.OWNER)  # refused while a journal is unfinished
+        return manifest
+
+    def test_a_rerun_after_a_restored_stack_that_never_turned_healthy_starts_it_and_restores_nothing(self):
+        # The A3 drill of kjelly/pilot#577: the restored indexer never became healthy, the automatic rollback gave up.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'unhealthy')
+                self.assertTrue(str(failure).startswith(self.FAILED_RECOVERY),str(failure))
+                self.assertEqual(str(failure.__cause__),self.TIMEOUT)
+                marker=self.write_after_restore(central)
+                before=self.snapshot(spool) if spool.exists() else {}
+                identity=os.stat(spool/'state').st_ino if mode=='enabled' else None
+                generation=(central.active()['reader'].get('generation') or {}).get('id')
+                outcome=self.rerun(central)
+                manifest=self.assert_completed_without_restoring(central,spool,marker,outcome)
+                self.assertEqual(manifest['outcome']['outcome'],'restored_baseline')
+                if mode=='enabled':
+                    self.assertEqual(central.r.service['ActiveState'],'active','rsyslog kept running')
+                    self.assertEqual(os.stat(spool/'state').st_ino,identity,'the cursor generation is the one the first attempt published')
+                    self.assertEqual(self.snapshot(spool),before,'its files are untouched')
+                    self.assertEqual(manifest['reader']['generation']['id'],generation)
+                    self.assertEqual(manifest['reader']['phase'],'final')
+
+    def test_a_rerun_after_the_registry_proof_refused_the_restored_stack_records_the_late_agent_and_restores_nothing(self):
+        # The staging report of kjelly/pilot#577: the first recovery restored everything and was then refused by the strict
+        # registry proof (an agent enrolled while the stack was down); the reader was already `final`.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                self.assertEqual(str(failure.__cause__),'restored registry differs from the captured native version baseline')
+                self.assertEqual(central.active()['reader']['phase'],'final')
+                marker=self.write_after_restore(central)
+                before=self.snapshot(spool) if spool.exists() else {}
+                outcome=self.rerun(central)
+                manifest=self.assert_completed_without_restoring(central,spool,marker,outcome)
+                self.assertEqual(outcome[0]['outcome'],'restored_baseline')
+                self.assertEqual(outcome[0]['new_agents'],{'002':'4.14.1'})
+                self.assertEqual(manifest['outcome']['new_agents'],{'002':'4.14.1'})
+                if mode=='enabled':
+                    self.assertEqual(self.snapshot(spool),before)
+
+    def test_a_rerun_after_compose_up_failed_creates_the_stack_from_the_restored_data(self):
+        # The containers were removed before the restore and `compose up` failed: a rerun that only re-verified would be refused for good.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'compose-up')
+                self.assertEqual(str(failure.__cause__),'modeled Compose failure after the restore')
+                self.assertEqual(central.r.present,set(),'no container exists')
+                marker=self.write_after_restore(central)
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+                self.assertEqual(central.r.present,set(w.SERVICES))
+
+    def test_a_rerun_after_a_failure_with_the_reader_exposed_but_the_producers_not_started_completes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool,failure=self.stuck(Path(temporary),'enabled','reader-active')
+            self.assertEqual(str(failure.__cause__),'modeled failure after the reader was exposed')
+            self.assertEqual(central.active()['reader']['phase'],'reader-active')
+            self.assertEqual(central.r.service['ActiveState'],'active')
+            marker=self.write_after_restore(central)
+            before=self.snapshot(spool)
+            mark=len(central.r.events)
+            outcome=self.rerun(central)
+            self.assert_completed_without_restoring(central,spool,marker,outcome)
+            self.assertEqual(self.snapshot(spool),before)
+            events=central.r.events[mark:]
+            intent=events.index(('reader-state','producers-start-intent','recovering'))
+            self.assertLess(intent,events.index(('effect','compose-up-4.14.1','recovering')),
+                            'the intent to start the producers is durable before they are started, as in the first attempt')
+
+    def test_a_proof_that_still_fails_on_the_rerun_refuses_with_the_journal_unchanged_and_the_next_rerun_completes(self):
+        # The indexer is still red on the rerun: a typed refusal, nothing destroyed, the journal byte for byte as it was.
+        for mode in ('enabled','disabled'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'unhealthy')
+                marker=self.write_after_restore(central)
+                journal=self.journal_bytes(central)
+                before=self.snapshot(spool) if spool.exists() else {}
+                clock=self.slow(central,10**9,{'4.14.1'})
+                with mock.patch.object(w,'time',clock):
+                    result,effects,calls,starts=self.rerun(central)
+                self.assertIsInstance(result,w.Refused)
+                self.assertEqual(str(result),self.TIMEOUT)
+                self.assertEqual(effects,['compose-up-4.14.1'],'only the idempotent `compose up`; nothing destroyed')
+                self.assertEqual((calls,starts),([],[]),'the reader was not touched')
+                self.assertEqual(self.journal_bytes(central),journal,'the journal is exactly as it was')
+                self.assertEqual(central.active()['phase'],'recovering')
+                self.assertEqual(marker.read_text(),self.MARKER)
+                if spool.exists():
+                    self.assertEqual(self.snapshot(spool),before)
+                # The operator fixes the cause; the same command now completes.
+                central.r.slow_start=None
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+
+    def test_a_baseline_agent_that_is_missing_on_the_rerun_is_still_refused_and_nothing_is_destroyed(self):
+        # The strictness of #576 is deliberate: the recovery proof must stay able to fail. It now fails without costing anything.
+        for mode in ('enabled','disabled'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                reason='restored registry lacks an agent of the captured native version baseline (agent ID 001)'
+                central.r.agents.pop('001')  # the baseline agent is gone from the registry
+                marker=self.write_after_restore(central)
+                journal=self.journal_bytes(central)
+                result,effects,calls,starts=self.rerun(central)
+                self.assertIsInstance(result,w.Refused)
+                self.assertEqual(str(result),reason)
+                self.assertEqual(effects,['compose-up-4.14.1'])
+                self.assertEqual((calls,starts),([],[]))
+                self.assertEqual(self.journal_bytes(central),journal,'the journal is exactly as it was')
+                self.assertEqual(marker.read_text(),self.MARKER)
+                central.r.agents['001']='4.14.1'  # it registers again
+                outcome=self.rerun(central)
+                manifest=self.assert_completed_without_restoring(central,spool,marker,outcome)
+                self.assertEqual(manifest['outcome']['new_agents'],{'002':'4.14.1'})
+
+    def interrupted_restore(self,root,mode):
+        """The first rollback is lost after the PHYSICAL restore, before it was journalled as complete."""
+        central,document,compose,spool=self.create(root,'partial',mode)
+        def lost(reader,item):
+            raise Interrupted('controller lost after the physical restore, before it was journalled')
+        with mock.patch.object(w.Reader,'restored',lost),self.assertRaises(Interrupted):
+            central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+        return central,document,compose,spool
+
+    def test_a_restore_that_was_interrupted_before_it_was_journalled_is_restored_again(self):
+        # The control: only the journal can prove a completed restore. Without that proof the rerun restores, as it always did.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.interrupted_restore(Path(temporary),mode)
+                stuck=central.active()
+                self.assertEqual(stuck['phase'],'recovering')
+                self.assertIn('restore_plan',stuck['reader'],'a plan is written BEFORE the restore: it alone proves nothing')
+                self.assertFalse(w.Reader.restore_completed(stuck))
+                result,effects,calls,starts=self.rerun(central)
+                self.assertIsInstance(result,dict,result)
+                self.assertTrue(result['recovered'])
+                self.assertIn('restore',effects)
+                self.assertIn('image-load',effects)
+                self.assertIsNone(central.active())
+                self.assertEqual(json.loads(document.read_text()),{'baseline':'old'})
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_journal_without_a_reader_proves_no_completed_restore(self):
+        # A journal written before the reader custody existed has no `reader`: nothing in it proves a restore, so its recovery keeps the
+        # behaviour it always had (restore again). Only the predicate is exercised: no harness fixture produces such a journal.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool,failure=self.stuck(Path(temporary),'disabled','unhealthy')
+            journal=central.active()
+            journal.pop('reader')
+            self.assertFalse(w.Reader.restore_completed(journal))
+
+    def test_what_a_completed_restore_means_is_read_from_the_durable_restore_facts_only(self):
+        # The one predicate, on real journals, one fact at a time. It never depends on the reader phase (a completed restore can be
+        # in any of them) and never on a plan that is merely present.
+        for mode in ('enabled','disabled'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'unhealthy')
+                real=central.active()
+                def with_change(change):
+                    journal=copy.deepcopy(real);change(journal['reader']);return journal
+                def wipe(key):
+                    return lambda reader:reader.pop(key,None)
+                def intent(state):
+                    return lambda reader:reader['restore_intent'].update(state=state)
+                refused_once=lambda reader:reader.update(restore_plan=dict(reader['restore_plan'],epoch='e'*32))
+                cases=[('the journal as the first attempt left it',lambda reader:None,True),
+                       ('the data epoch is still the original one',lambda reader:reader.update(data_epoch='o'*32),False),
+                       ('no data epoch',wipe('data_epoch'),False),
+                       ('no restore plan',wipe('restore_plan'),False),
+                       ('a later plan than the data epoch (a rerun was already refused after planning)',refused_once,False),
+                       ('an empty plan epoch equal to an empty data epoch',lambda reader:reader.update(restore_plan={'epoch':''},data_epoch=''),False),
+                       ('the plan is not a mapping',lambda reader:reader.update(restore_plan='x'),False)]
+                if mode=='enabled':
+                    cases+=[('the restore intent is only prepared',intent('prepared'),False),
+                            ('no restore intent',wipe('restore_intent'),False),
+                            ('the restore intent is not a mapping',lambda reader:reader.update(restore_intent='restored'),False)]
+                else:
+                    self.assertNotIn('restore_intent',real['reader'],'a disabled reader has no restore intent to ask for')
+                for name,change,expected in cases:
+                    for phase in sorted(w.READER_PHASES):
+                        with self.subTest(case=name,phase=phase):
+                            journal=with_change(change);journal['reader']['phase']=phase
+                            self.assertIs(w.Reader.restore_completed(journal),expected)
+                self.assertIs(w.Reader.restore_completed({}),False)
+                self.assertIs(w.Reader.restore_completed({'reader':None}),False)
+
+    def post_restore_phases(self,mode):
+        """The reader phases the journal holds from the moment `restored` journalled the completed restore until the rollback
+        ends, read from a whole successful rollback of the production code (never written down here)."""
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),'partial',mode)
+            central.r.agents={'001':'4.14.1'}
+            self.restored(central)
+            events=central.r.events
+            begun=max(index for index,event in enumerate(events) if event[:2]==('effect','restore'))
+            seen=[]
+            for event in events[begun:]:
+                if event[0]=='reader-state' and event[1] not in seen:seen.append(event[1])
+            self.assertIsNone(central.active())
+            return seen
+
+    def test_a_rerun_completes_from_every_reader_phase_a_completed_restore_can_be_interrupted_in(self):
+        # kjelly/pilot#577: the matrix. The phases are the ones the production rollback itself journals after the restore
+        # (post_restore_phases), so a phase added to that path is covered the day it is added. The controller is lost right after the
+        # journal holds each of them, once the restore itself was journalled as complete; the rerun must complete without destroying
+        # anything. A phase the reader was already in BEFORE the restore (producers-start-intent in the never mode, left by the failed
+        # upgrade) is only interesting after it, which is why the interruption is armed by the restore, not by the start of recovery.
+        for mode in ('enabled','disabled','never'):
+            phases=self.post_restore_phases(mode)
+            self.assertTrue(set(phases)<=set(w.READER_PHASES),phases)
+            self.assertIn('final',phases)
+            for phase in phases:
+                with self.subTest(mode=mode,phase=phase),tempfile.TemporaryDirectory() as temporary:
+                    central,document,compose,spool=self.create(Path(temporary),'partial',mode)
+                    central.r.agents={'001':'4.14.1'}
+                    real=w.Reader.restored
+                    def restored(reader,item,phase=phase,central=central,real=real):
+                        real(reader,item)
+                        if item['reader']['phase']==phase:
+                            raise Interrupted('controller lost right after the restore was journalled')
+                        central.stop_at=phase
+                    with mock.patch.object(w.Reader,'restored',restored),self.assertRaises(Interrupted):
+                        central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                    stuck=central.active()
+                    self.assertEqual(stuck['reader']['phase'],phase)
+                    self.assertEqual(stuck['phase'],'recovering')
+                    self.assertTrue(w.Reader.restore_completed(stuck))
+                    marker=self.write_after_restore(central)
+                    before=self.snapshot(spool) if spool.exists() else {}
+                    outcome=self.rerun(central)
+                    resumed=phase in w.READER_RESUMED_PHASES
+                    self.assert_completed_without_restoring(central,spool,marker,outcome,reader_untouched=resumed)
+                    if mode=='enabled':
+                        if resumed:
+                            self.assertEqual(self.snapshot(spool),before,'an exposed reader and its cursor generation are left alone')
+                        else:
+                            self.assertEqual(len(outcome[3]),1,'a reader that was not yet exposed is exposed exactly once')
+                    self.assertEqual(self.committed(central)['reader']['phase'],'final')
+
+    def test_a_rerun_proves_the_exposed_reader_before_it_starts_the_producers(self):
+        # The first attempt proved the reader at the boundary before it started the producers; the rerun that skips the reader's
+        # retire and resume must still prove it, at the same place: a reader that cannot be proven is refused before `compose up`
+        # (so before anything at all is done), with the journal untouched, and the rerun after the cause is gone completes.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool,failure=self.stuck(Path(temporary),mode,'registry')
+                self.assertEqual(central.active()['reader']['phase'],'final')
+                marker=self.write_after_restore(central)
+                journal=self.journal_bytes(central)
+                central.r.boundary_fail=True
+                result,effects,calls,starts=self.rerun(central)
+                self.assertIsInstance(result,w.Refused)
+                self.assertEqual(str(result),'native reader observation unavailable')
+                self.assertEqual((effects,calls,starts),([],[],[]),'nothing at all was done, not even `compose up`')
+                self.assertEqual(self.journal_bytes(central),journal)
+                central.r.boundary_fail=False
+                outcome=self.rerun(central)
+                self.assert_completed_without_restoring(central,spool,marker,outcome)
+
+    def test_a_rollback_that_restores_replays_the_reader_in_every_mode_and_a_rerun_after_it_does_not(self):
+        # The skip is for the rerun only. A rollback that restored itself keeps retiring the cursor and resuming the reader in every
+        # mode, including the never mode, whose journal still holds the reader phase the failed upgrade left (producers-start-intent,
+        # one of the phases a rerun skips). A rerun from a reader that is already exposed does neither.
+        for mode in ('enabled','disabled','never'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),'partial',mode)
+                central.r.agents={'001':'4.14.1'}
+                calls=[]
+                retire,resume=w.Reader.retire_cursor,w.Reader.resume
+                def spy(name,real):
+                    def call(reader,item):
+                        calls.append(name);return real(reader,item)
+                    return call
+                central.r.hooks[('effect','image-load')]=lambda:calls.clear()  # only what the rollback does is counted, not the upgrade
+                with mock.patch.object(w.Reader,'retire_cursor',spy('retire',retire)),mock.patch.object(w.Reader,'resume',spy('resume',resume)):
+                    self.restored(central)
+                    self.assertEqual(calls,['retire','resume'],'the rollback that restored replays the reader once')
+                    del calls[:]
+                    (Path(temporary)/'again').mkdir()
+                    central2,document2,compose2,spool2,failure=self.stuck(Path(temporary)/'again',mode,'registry')
+                    del calls[:]
+                    result=self.rerun(central2)
+                    self.assertIsInstance(result[0],dict,result[0])
+                    self.assertEqual(calls,[],'a rerun from an exposed reader neither retires the cursor nor resumes the reader')
+
+    def test_a_journal_that_the_old_coordinator_already_refused_once_stays_refused_and_is_not_made_worse(self):
+        # The documented limit (runbook §5.6): the coordinator before kjelly/pilot#577 restored a SECOND time on the rerun and was
+        # then refused by the reader custody, leaving the journal at `queue-sealed` with a `prepared` restore intent and a data epoch that
+        # is not the plan's. That journal proves no completed restore, so the reader custody is not relaxed for it (nothing here loosens
+        # `cursor_custody`): the rerun is refused again with the same typed text and, because the stack is already gone, does nothing
+        # destructive. The state is reached by running the old behaviour (the predicate answering no) once.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool,failure=self.stuck(Path(temporary),'enabled','unhealthy')
+            refusal='new cursor generation changed before qualified activation'
+            with mock.patch.object(w.Reader,'restore_completed',staticmethod(lambda item:False)):
+                result,effects,calls,starts=self.rerun(central)
+            self.assertEqual(str(result),refusal)
+            self.assertIn('restore',effects,'the old behaviour restored a second time before it was refused')
+            stuck=central.active()
+            self.assertEqual((stuck['reader']['phase'],stuck['reader']['restore_intent']['state']),('queue-sealed','prepared'))
+            self.assertFalse(w.Reader.restore_completed(stuck),'no completed restore is proven by this journal')
+            journal=self.journal_bytes(central)
+            result,effects,calls,starts=self.rerun(central)
+            self.assertIsInstance(result,w.Refused)
+            self.assertEqual(str(result),refusal)
+            self.assertFalse({'stop','remove','restore','compose-stop'}&set(effects),effects)
+            self.assertEqual(self.journal_bytes(central),journal)
+
+    def test_a_reader_started_by_an_interrupted_exposure_is_refused_before_anything_is_changed(self):
+        # `exposure-intent` is written before the reader units are started. If they were started and the controller was lost before
+        # `reader-active` was journalled, the arrangement cannot be resumed from the journal: the existing cold proof refuses it.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),'partial','enabled')
+            central.r.agents={'001':'4.14.1'}
+            central.r.hooks[('effect','image-load')]=lambda:setattr(central,'stop_at','exposure-intent')
+            with self.assertRaises(Interrupted):
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            central.r.hooks.pop(('effect','image-load'))  # the interruption was for the first attempt only
+            central.r.external_restart()  # the reader units were started
+            stuck=central.active()
+            self.assertEqual(stuck['reader']['phase'],'exposure-intent')
+            self.assertTrue(w.Reader.restore_completed(stuck))
+            marker=self.write_after_restore(central)
+            journal=self.journal_bytes(central)
+            result,effects,calls,starts=self.rerun(central)
+            self.assertIsInstance(result,w.Refused)
+            self.assertEqual(str(result),'reader cold authority requires the original stopped invocation')
+            self.assertEqual((effects,calls,starts),([],[],[]),'nothing at all was done')
+            self.assertEqual(self.journal_bytes(central),journal)
+            self.assertEqual(marker.read_text(),self.MARKER)
+
+    def test_the_reader_phases_a_rerun_does_not_replay_are_derived_from_the_reader_state_machine(self):
+        # The recovery that skips the reader's retire and resume is only sound where the reader is already exposed. Derive that set from
+        # READER_TRANSITIONS and compare it with the one definition the recovery reads, so a phase added to or rewired in the graph
+        # cannot silently join or leave it: everything reachable from 'reader-active' without passing a phase that stops the
+        # reader or seals its queue again.
+        graph=w.READER_TRANSITIONS
+        self.assertEqual(set(graph),set(w.READER_PHASES))
+        stops={'drained','reader-stopped','queue-sealed'}
+        resumed,pending={'reader-active'},['reader-active']
+        while pending:
+            for target in graph[pending.pop()]:
+                if target not in stops and target not in resumed:
+                    resumed.add(target);pending.append(target)
+        self.assertEqual(resumed,set(w.READER_RESUMED_PHASES))
+        for phase in stops:
+            self.assertNotIn(phase,w.READER_RESUMED_PHASES)
+        # The phases a rollback leaves the reader in after the restore are each either replayed or skipped: none is unclassified.
+        for mode in ('enabled','disabled','never'):
+            for phase in self.post_restore_phases(mode):
+                self.assertIn(phase,set(w.READER_PHASES))
 
 
 if __name__=='__main__':unittest.main()
