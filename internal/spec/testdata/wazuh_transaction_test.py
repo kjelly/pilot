@@ -3404,6 +3404,140 @@ class LiveLayoutChurnTests(LayoutHarness):
             with self.assertRaisesRegex(w.Refused, 'uncaptured external hardlink alias'):
                 w.ClosedCapture.take(tree.specs, tree.backup)
 
+    def test_a_directory_that_vanishes_after_its_parent_was_read_is_tolerated_but_a_vanished_root_is_refused(self):
+        # The parent listed `sub` and read it as a directory; before `sub` itself was read it was gone. That is a directory that
+        # went away a moment later: it is not recorded, nobody waits and the tree is not walked again.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            (tree.cold / 'sub').mkdir()
+            (tree.cold / 'sub' / 'x').write_text('x')
+            gone = []
+            def hook(path):
+                if path == tree.cold / 'sub' and not gone:
+                    gone.append(path)
+                    (tree.cold / 'sub' / 'x').unlink(); (tree.cold / 'sub').rmdir()
+            with self.driven(hook) as run:
+                layout = tree.inspect()
+            self.assertEqual(len(gone), 1)
+            self.assertNotIn(str(tree.cold / 'sub'), layout['nodes'])
+            self.assertNotIn(str(tree.cold / 'sub' / 'x'), layout['nodes'])
+            self.assertEqual((run.walks, run.sleeps), (['agent-capture'], []))
+        # Control: the same disappearance of a ROOT is not "a moment later": the source of the whole layout is gone.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            gone = []
+            def vanish_root(path):
+                if path == tree.source and not gone:
+                    gone.append(path); shutil.rmtree(tree.source)
+            with self.driven(vanish_root) as run:
+                with self.assertRaises(w.Refused) as caught:
+                    tree.inspect()
+            self.assertEqual(str(caught.exception), self.UNREADABLE)
+            self.assertEqual((len(gone), run.sleeps), (1, []), 'refused at once, nobody waited')
+            self.assertLessEqual(len(run.walks), 1)
+
+    def test_a_directory_deleted_after_it_was_read_is_read_in_a_second_walk_and_never_left_in_the_layout(self):
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            (tree.hot / 'sub').mkdir(); (tree.hot / 'sub' / 'x').write_text('x')
+            fired = []
+            def hook(path):
+                if path.parent == tree.late and not fired:
+                    fired.append(path)
+                    (tree.hot / 'sub' / 'x').unlink(); (tree.hot / 'sub').rmdir()
+            with self.driven(hook) as run:
+                layout = tree.inspect()
+            self.assertEqual(len(fired), 1)
+            self.assertEqual(run.walks, ['agent-capture'] * 2, 'the recorded directory was gone: one more walk, which is the quiet one')
+            self.assertEqual(run.sleeps, [])
+            self.assertNotIn(str(tree.hot / 'sub'), layout['nodes'], 'no stale node for a directory that is not there')
+            self.assertNotIn(str(tree.hot / 'sub' / 'x'), layout['nodes'])
+            self.assertEqual(layout['nodes'][str(tree.hot)]['children'], sorted(os.listdir(tree.hot)))
+        # A different recorded directory is deleted during every walk: refused with the namespace text and the walks it took.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            for number in (1, 2, 3): (tree.hot / ('s%d' % number)).mkdir()
+            walk = 0
+            def hook(path):
+                nonlocal walk
+                if path == tree.late:
+                    walk += 1; (tree.hot / ('s%d' % walk)).rmdir()
+            with self.driven(hook) as run:
+                with self.assertRaises(w.Refused) as caught:
+                    tree.inspect('central-post-switch')
+            self.assertEqual(str(caught.exception), '%s [central-post-switch] compose-dir:/a-hot/s3 rounds=3' % self.NAMESPACE)
+            self.assertEqual(run.walks, ['central-post-switch'] * w.ScopeLayout.WALK_ATTEMPTS)
+
+    def test_a_file_or_subtree_moved_into_a_directory_already_read_is_left_to_the_next_check_and_the_cold_capture(self):
+        # Same class as the outside alias above: a move from a directory not read yet into one that was read is not in the layout
+        # of this walk (the old walk refused it through the directory's changed listing). Nothing consumes the layout as a
+        # snapshot (admission_capture has no reader; ReaderSource proves its inodes again when it uses them; agent managed
+        # files are re-verified with their strict identity), and the next live inspection (one precedes the stop) and the cold
+        # capture of the stopped stack see it.
+        for what in ('file', 'subtree'):
+            def build(base):
+                tree = LiveTree(base)
+                (tree.late / 'sub').mkdir(); (tree.late / 'sub' / 'x').write_text('x')
+                done = []
+                def mover(path):
+                    if path == tree.late and not done:
+                        done.append(path)
+                        if what == 'file': os.rename(tree.late / 'f0', tree.hot / 'moved')
+                        else: os.rename(tree.late / 'sub', tree.hot / 'sub')
+                return tree, done, mover
+            moved = {'file': [('a-hot', 'moved')], 'subtree': [('a-hot', 'sub'), ('a-hot', 'sub/x')]}[what]
+            gone = {'file': [('zz-late', 'f0')], 'subtree': [('zz-late', 'sub'), ('zz-late', 'sub/x')]}[what]
+            with self.subTest(what=what), tempfile.TemporaryDirectory() as base:
+                tree, done, mover = build(base)
+                with self.driven(mover) as run:
+                    layout = tree.inspect()
+                self.assertEqual((len(done), run.walks, run.sleeps), (1, ['agent-capture'], []), 'not refused, not walked again')
+                for folder, name in moved + gone:
+                    self.assertNotIn(str(tree.source / folder / name), layout['nodes'], 'the layout of this walk has neither place')
+                for folder, name in moved:
+                    self.assertTrue(os.path.lexists(tree.source / folder / name), 'and it exists now')
+                # The next live inspection sees it where it is.
+                again = tree.inspect()
+                for folder, name in moved:
+                    self.assertIn(str(tree.source / folder / name), again['nodes'])
+            with self.subTest(what=what, capture='cold'), tempfile.TemporaryDirectory() as base:
+                tree, done, mover = build(base)
+                with self.driven(mover) as run:
+                    with self.assertRaisesRegex(w.Refused, 'capture metadata changed'):
+                        w.ClosedCapture.take(tree.specs, tree.backup)
+                self.assertEqual((len(done), run.sleeps), (1, []), 'the same move is refused at once by the strict capture')
+
+    def test_a_file_replaced_by_a_new_inode_after_its_scan_is_left_to_the_next_check_and_the_cold_capture(self):
+        # The layout keeps the identity the file had when it was read; the old walk compared it again at the end and refused.
+        # A reader that uses an inode proves it again with its own strict identity, so the stale record grants nothing.
+        def build(base):
+            tree = LiveTree(base)
+            done = []
+            def replace(path):
+                if path == tree.late and not done:
+                    done.append(path)
+                    spare = Path(base) / 'spare'; spare.write_text('another inode under the same name')
+                    os.replace(spare, tree.hot / 'f0')
+            return tree, done, replace
+        with tempfile.TemporaryDirectory() as base:
+            tree, done, replace = build(base)
+            before = os.lstat(tree.hot / 'f0').st_ino
+            with self.driven(replace) as run:
+                layout = tree.inspect()
+            now = os.lstat(tree.hot / 'f0')
+            self.assertEqual((len(done), run.walks, run.sleeps), (1, ['agent-capture'], []), 'not refused, not walked again')
+            self.assertEqual(layout['nodes'][str(tree.hot / 'f0')]['scope_identity'][:2], [now.st_dev, before], 'the identity it had when it was read')
+            self.assertNotEqual(before, now.st_ino)
+            # The next live inspection records the file that is there.
+            again = tree.inspect()
+            self.assertEqual(again['nodes'][str(tree.hot / 'f0')]['scope_identity'][:2], [now.st_dev, now.st_ino])
+        with tempfile.TemporaryDirectory() as base:
+            tree, done, replace = build(base)
+            with self.driven(replace) as run:
+                with self.assertRaisesRegex(w.Refused, 'capture metadata changed'):
+                    w.ClosedCapture.take(tree.specs, tree.backup)
+            self.assertEqual((len(done), run.sleeps), (1, []))
+
     def test_the_layout_of_a_quiet_tree_is_exactly_what_it_was(self):
         with tempfile.TemporaryDirectory() as base:
             base = os.path.realpath(base)

@@ -695,7 +695,9 @@ class ScopeLayout:
     # the same question about a process's FD table; a test pins them so the bound is not enlarged quietly. A walk that finds its
     # directories moved, or its cross-directory closure inconsistent, is repeated at most WALK_ATTEMPTS times in all (no wait:
     # a walk takes far longer than any churn it is waiting out). The worst case is therefore
-    # WALK_ATTEMPTS * (the directories' reads + 1.55 s for every directory that never settles); an ordinary walk waits for none.
+    # WALK_ATTEMPTS * (the directories' reads + 1.55 s for every directory that settles late). A directory that never settles
+    # aborts the whole inspection with its refusal, so 1.55 s is the most any one directory can make a walk wait; an ordinary
+    # walk waits for none.
     DIR_ROUNDS = 6
     DIR_WAIT_FIRST = 0.05
     WALK_ATTEMPTS = 3
