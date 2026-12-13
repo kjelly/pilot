@@ -23,8 +23,11 @@ import runpy
 import secrets
 import subprocess
 import sys
+import shutil
+import stat
 import tempfile
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest import mock
@@ -212,6 +215,14 @@ class TypedErrorContractTests(unittest.TestCase):
             # cut), the round count and the changed descriptor NUMBERS (digits), at most 280 characters in all; cmdline, environ,
             # cwd and FD link targets are never read (FdTableSettlingTests.test_the_refusal_never_carries_what_it_must_not_read).
             ('ReaderSource.fds', 'self.unsettled(pid, moved)'),
+            # kjelly/pilot#578: a directory of the live layout that never settled (or a walk that kept finding a directory
+            # replaced). One of three fixed prefixes, then `[<purpose>] <root>:<directory> rounds=<n>`: the purpose is a member of
+            # the closed ScopeLayout.PURPOSES (every call passes a literal, LiveLayoutPurposeTests), the root is a Docker volume
+            # name or `compose-dir` or the last component of a coordinator path, the directory is relative to the root, and both
+            # are reduced to ReaderSource.label's alphabet and cut; the names of the ENTRIES are never printed and the whole text
+            # is at most 300 characters (LiveLayoutChurnTests.test_the_refusal_is_typed_clean_bounded_and_never_names_an_entry).
+            ('ScopeLayout.inspect', 'cls.unsettled(cls.NAMESPACE, purpose, roots, moved, attempt)'),
+            ('ScopeLayout.walk.visit', 'cls.unsettled(cause, purpose, roots, path, cls.DIR_ROUNDS)'),
         }, 'a new non-literal Refused message can carry tool output or secrets onto the screen')
 
     def test_every_delivery_value_error_is_a_fixed_literal(self):
@@ -2685,11 +2696,11 @@ class CaptureClosureTests(unittest.TestCase):
                 if mutation == 'closed-pair':
                     state = central.discover()
                     self.assertEqual(state['version'], '4.14.1')
-                    w.ScopeLayout.inspect({name: 'directory' for name in state['paths']}, central.root)
+                    w.ScopeLayout.inspect({name: 'directory' for name in state['paths']}, central.root, purpose='central-admission')
                 else:
                     state = central.discover()
                     with self.assertRaisesRegex(w.Refused, 'uncaptured external hardlink|symlink escapes|dangling symlink'):
-                        w.ScopeLayout.inspect({name: 'directory' for name in state['paths']}, central.root)
+                        w.ScopeLayout.inspect({name: 'directory' for name in state['paths']}, central.root, purpose='central-admission')
                 self.assertFalse(any(call[1] in ('stop', 'rm', 'compose') for call in native.calls))
 
     def test_content_seal_and_symlink_component_resolution_are_discriminating(self):
@@ -2740,7 +2751,7 @@ class LiveLayoutTests(unittest.TestCase):
                 specs = {str(source): 'directory'}; backup = root / 'backups'
                 with self.append_on(trigger, log) as writes:
                     if reader == 'layout':
-                        layout = w.ScopeLayout.inspect(specs, backup)
+                        layout = w.ScopeLayout.inspect(specs, backup, purpose='agent-capture')
                         self.assertFalse(layout['sealed']);self.assertEqual(layout['purpose'], 'live-layout-only')
                         with self.assertRaisesRegex(w.Refused, 'not content-sealed'):
                             w.ClosedCapture.verify(layout, backup)
@@ -2751,12 +2762,16 @@ class LiveLayoutTests(unittest.TestCase):
                             w.ClosedCapture.take(specs, backup, sealed=reader == 'strict-sealed')
                 self.assertTrue(writes, 'the real file must change during the walk')
 
-    def test_namespace_rotation_membership_and_missing_nodes_remain_inconclusive(self):
-        for mutation in ('rotation', 'added-child', 'removed-node', 'new-link-alias', 'unreadable'):
+    # kjelly/pilot#578: the test that stood here (`..._remain_inconclusive`) asked a live layout to be refused when ANY directory
+    # changed between its read and the end of the walk, which a running stack does constantly. It is now three: a change that
+    # settles is accepted, a directory that keeps changing is refused naming where, and what is not churn is refused at once.
+    def test_namespace_rotation_membership_and_missing_nodes_settle(self):
+        for mutation in ('rotation', 'added-child', 'removed-node', 'unreadable-later-entry'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary); source = root / 'source'; source.mkdir()
                 log = source / '00-live.log'; log.write_text('old log')
                 trigger = source / '99-trigger'; trigger.write_text('stable')
+                later = source / '99-zz-later'; later.write_text('read after the trigger')
                 original = w.ClosedCapture.attrs; changed = False
                 def attrs(filename):
                     nonlocal changed
@@ -2766,13 +2781,63 @@ class LiveLayoutTests(unittest.TestCase):
                             log.rename(source / 'old.log');log.write_text('new log inode')
                         elif mutation == 'added-child': (source / 'unseen').write_text('new')
                         elif mutation == 'removed-node': log.unlink()
-                        elif mutation == 'new-link-alias': w.os.link(log, root / 'outside-alias')
-                        else: raise OSError('bounded unreadable metadata')
+                        else: later.unlink()  # listed a moment ago, gone when it is read
                     return original(filename)
-                with mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs):
-                    with self.assertRaisesRegex(w.Refused, 'layout.*changed|layout.*unreadable'):
-                        w.ScopeLayout.inspect({str(source): 'directory'}, root / 'private')
+                sleeps = []
+                with mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs), mock.patch.object(w.time, 'sleep', side_effect=sleeps.append):
+                    layout = w.ScopeLayout.inspect({str(source): 'directory'}, root / 'private', purpose='agent-capture')
                 self.assertTrue(changed)
+                # The directory was read again: what was recorded is what is there now, and one short wait separated the rounds.
+                self.assertEqual(layout['nodes'][str(source)]['children'], sorted(os.listdir(source)))
+                self.assertEqual(sleeps, [w.ScopeLayout.DIR_WAIT_FIRST])
+
+    def test_a_directory_that_keeps_changing_is_refused_naming_its_purpose_and_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source = root / 'source'; source.mkdir()
+            (source / '00-live.log').write_text('old log')
+            trigger = source / '99-trigger'; trigger.write_text('stable')
+            original = w.ClosedCapture.attrs; serial = 0
+            def attrs(filename):
+                nonlocal serial
+                if str(filename) == str(trigger):
+                    serial += 1; (source / ('unseen-%d' % serial)).write_text('new')
+                return original(filename)
+            sleeps = []
+            with mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs), mock.patch.object(w.time, 'sleep', side_effect=sleeps.append):
+                with self.assertRaises(w.Refused) as caught:
+                    w.ScopeLayout.inspect({str(source): 'directory'}, root / 'private', purpose='agent-capture')
+            self.assertEqual(str(caught.exception),
+                             'live layout directory membership changed during inspection [agent-capture] source:/ rounds=6')
+            self.assertEqual(serial, w.ScopeLayout.DIR_ROUNDS)
+            self.assertEqual(len(sleeps), w.ScopeLayout.DIR_ROUNDS - 1)
+
+    def test_an_outside_alias_and_an_unreadable_entry_are_refused_at_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source = root / 'source'; source.mkdir()
+            log = source / '00-live.log'; log.write_text('old log')
+            (source / '99-trigger').write_text('stable')
+            w.os.link(log, root / 'outside-alias')  # an alias outside the walked root that exists from the start: not churn
+            sleeps = []
+            with mock.patch.object(w.time, 'sleep', side_effect=sleeps.append):
+                with self.assertRaisesRegex(w.Refused, 'uncaptured external hardlink alias'):
+                    w.ScopeLayout.inspect({str(source): 'directory'}, root / 'private', purpose='agent-capture')
+            self.assertEqual(sleeps, [], 'a persistent violation is not waited out')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source = root / 'source'; source.mkdir()
+            (source / '00-live.log').write_text('old log')
+            trigger = source / '99-trigger'; trigger.write_text('stable')
+            original = w.ClosedCapture.attrs; reads = []
+            def attrs(filename):
+                if str(filename) == str(trigger):
+                    reads.append(filename)
+                    raise OSError(errno.EACCES, 'bounded unreadable metadata')
+                return original(filename)
+            sleeps = []
+            with mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs), mock.patch.object(w.time, 'sleep', side_effect=sleeps.append):
+                with self.assertRaises(w.Refused) as caught:
+                    w.ScopeLayout.inspect({str(source): 'directory'}, root / 'private', purpose='agent-capture')
+            self.assertEqual(str(caught.exception), 'complete live layout namespace is unreadable or changed')
+            self.assertEqual((len(reads), sleeps), (1, []), 'an error that is not a vanished entry is neither retried nor waited out')
 
     def test_readonly_central_health_never_recursively_inspects_live_data(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2923,6 +2988,752 @@ class LiveLayoutTests(unittest.TestCase):
                     agent.reserve('d' * 32, w.agent_plan('4.14.1-1', '4.14.9', '4.14.9', True))
                 self.assertIsNone(agent.active());self.assertTrue(native.active)
                 self.assertFalse(any(call[:2] == ['systemctl','stop'] for call in native.calls))
+
+
+class LayoutChurn:
+    """Real changes to one directory of a running tree, one per call (kjelly/pilot#578).
+
+    What a running stack does to its data directories: entries appear, disappear, are renamed, are rotated (renamed away and
+    created again under the same name, with another inode), gain subdirectories, lose the last entry of a listing that was just
+    taken, or the whole directory is replaced by another inode with the same entries. Every change is a real filesystem
+    operation on a real directory; nothing is simulated in a stat result.
+    """
+    KINDS = ('create', 'delete', 'rename', 'subdir', 'rotate')
+    ALL_KINDS = KINDS + ('vanish', 'replace')
+
+    def __init__(self, folder, kinds=KINDS):
+        self.folder, self.kinds, self.count = Path(folder), tuple(kinds), 0
+
+    def step(self):
+        kind = self.kinds[self.count % len(self.kinds)]
+        self.count += 1
+        number = self.count
+        files = sorted(entry for entry in self.folder.iterdir() if entry.is_file())
+        if kind == 'delete' and files: files[0].unlink()
+        elif kind == 'rename' and files: files[0].rename(self.folder / ('r%d' % number))
+        elif kind == 'subdir': (self.folder / ('d%d' % number)).mkdir()
+        elif kind == 'rotate' and files:
+            files[0].rename(self.folder / (files[0].name + '.old%d' % number))
+            files[0].write_text('rotated: another inode under the same name')
+        elif kind == 'vanish' and files:
+            files[-1].unlink()
+            (self.folder / ('g%d' % number)).write_text('a newer entry')
+        elif kind == 'replace': self.swap(self.folder, number)
+        else: (self.folder / ('n%d' % number)).write_text('a new entry')
+        return kind
+
+    @staticmethod
+    def swap(folder, serial):
+        """The directory becomes another inode with the same entries (it was renamed away and made again, as a rotation does)."""
+        old = folder.with_name(folder.name + '.old%d' % serial)
+        folder.rename(old)
+        folder.mkdir()
+        for entry in old.iterdir():
+            if entry.is_file(): shutil.copy2(entry, folder / entry.name)
+
+
+class LiveTree:
+    """A tree whose directories are read in this order: a-hot (the one that churns), m-cold, zz-late."""
+    def __init__(self, base, entries=5):
+        self.base = Path(base)
+        self.source = self.base / 'source'
+        self.hot, self.cold, self.late = (self.source / name for name in ('a-hot', 'm-cold', 'zz-late'))
+        for folder in (self.hot, self.cold, self.late):
+            folder.mkdir(parents=True)
+            for number in range(entries):
+                (folder / ('f%d' % number)).write_text('entry %d' % number)
+        self.specs, self.backup = {str(self.source): 'directory'}, self.base / 'private'
+
+    def inspect(self, purpose='agent-capture', **kwargs):
+        return w.ScopeLayout.inspect(self.specs, self.backup, purpose=purpose, **kwargs)
+
+
+class LayoutHarness(unittest.TestCase):
+    """What a layout walk does, observable: every entry it reads, every walk it starts, every wait. The clock is stopped."""
+    SCHEDULE = [0.05, 0.1, 0.2, 0.4, 0.8]  # 0.05 doubled between the six rounds of one directory: 1.55 s in all
+    ROUNDS = 6                              # the bound, spelled here so a behavior failure is not an AttributeError
+    MEMBERSHIP = 'live layout directory membership changed during inspection'
+    NAMESPACE = 'live layout namespace changed during inspection'
+    UNREADABLE = 'complete live layout namespace is unreadable or changed'
+
+    @contextlib.contextmanager
+    def driven(self, on_read=None, sleeping=False):
+        sleeps, walks, reads = [], [], []
+        original = w.ClosedCapture.attrs
+        def attrs(filename):
+            reads.append(Path(filename))
+            if on_read: on_read(Path(filename))
+            return original(filename)
+        patches = [mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs)]
+        if hasattr(w.ScopeLayout, 'walk'):
+            real_walk = w.ScopeLayout.walk
+            def walk(roots, purpose):
+                walks.append(purpose)
+                return real_walk(roots, purpose)
+            patches.append(mock.patch.object(w.ScopeLayout, 'walk', walk))
+        if not sleeping: patches.append(mock.patch.object(w.time, 'sleep', side_effect=sleeps.append))
+        with contextlib.ExitStack() as stack:
+            for patch in patches: stack.enter_context(patch)
+            yield types.SimpleNamespace(sleeps=sleeps, walks=walks, reads=reads)
+
+    def assertSleeps(self, run, expected):
+        self.assertEqual([round(value, 6) for value in run.sleeps], expected)
+
+    @staticmethod
+    def when_read(folder, action):
+        """A hook for driven(): action(n) runs when the n-th entry of `folder` (counted over the whole run) is read."""
+        count = 0
+        def hook(path):
+            nonlocal count
+            if path.parent == folder:
+                count += 1
+                action(count)
+        return hook
+
+
+class LiveLayoutChurnTests(LayoutHarness):
+    """kjelly/pilot#578: a running stack never holds still, so a live layout is consistent per directory, not per tree.
+
+    The tests change real directories from inside the walk (deterministically) and from a real thread, and read what the walk
+    returned or refused. Persistent violations (the other half of every control) are refused as before.
+    """
+
+    def test_the_bounds_are_pinned(self):
+        self.assertEqual(w.ScopeLayout.DIR_ROUNDS, self.ROUNDS)
+        self.assertEqual(len(self.SCHEDULE), self.ROUNDS - 1)
+        self.assertEqual(w.ScopeLayout.DIR_WAIT_FIRST, 0.05)
+        self.assertEqual(w.ScopeLayout.WALK_ATTEMPTS, 3)
+        longest = sum(w.ScopeLayout.DIR_WAIT_FIRST * 2 ** step for step in range(w.ScopeLayout.DIR_ROUNDS - 1))
+        self.assertAlmostEqual(longest, 1.55)
+        self.assertLessEqual(longest, 2.0, 'one directory waits at most this long; do not enlarge it quietly')
+        # The same bound the FD table of a process gets: one definition of "how long a live thing may keep changing".
+        self.assertEqual((w.ScopeLayout.DIR_ROUNDS, w.ScopeLayout.DIR_WAIT_FIRST), (w.ReaderSource.FD_ROUNDS, w.ReaderSource.FD_WAIT_FIRST))
+
+    def test_churn_in_a_directory_that_was_read_earlier_never_refuses_any_purpose(self):
+        for purpose in w.ScopeLayout.PURPOSES:
+            with self.subTest(purpose=purpose), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                churn = LayoutChurn(tree.hot)
+                before = sorted(os.listdir(tree.hot))
+                with self.driven(self.when_read(tree.late, lambda n: churn.step())) as run:
+                    layout = tree.inspect(purpose)
+                self.assertEqual(churn.count, 5, 'every kind of change happened while the walk was in the other directories')
+                self.assertNotEqual(sorted(os.listdir(tree.hot)), before, 'the hot directory really changed')
+                # hot was consistent when it was read: what is recorded is what it held then, and nobody had to wait for it.
+                self.assertEqual(layout['nodes'][str(tree.hot)]['children'], before)
+                self.assertEqual(sorted(path for path in layout['nodes'] if Path(path).parent == tree.late),
+                                 sorted(str(tree.late / name) for name in os.listdir(tree.late)))
+                self.assertEqual((run.walks, run.sleeps), ([purpose], []))
+                self.assertEqual((layout['sealed'], layout['purpose']), (False, 'live-layout-only'))
+
+    def test_each_kind_of_change_in_a_directory_read_earlier_is_tolerated(self):
+        for kind in LayoutChurn.KINDS:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                churn = LayoutChurn(tree.hot, (kind,))
+                with self.driven(self.when_read(tree.late, lambda n: churn.step())) as run:
+                    tree.inspect()
+                self.assertEqual((churn.count, run.walks, run.sleeps), (5, ['agent-capture'], []))
+
+    def test_a_directory_that_changes_while_it_is_read_is_read_again(self):
+        # Each kind is one of the old refusals: an entry added, renamed, removed or rotated while the directory was read
+        # (membership), a listed entry that was gone when it was read (unreadable), the directory itself replaced by another
+        # inode with the same entries (namespace).
+        for kind in LayoutChurn.ALL_KINDS:
+            for changed in range(self.ROUNDS):
+                with self.subTest(kind=kind, rounds_that_change=changed), tempfile.TemporaryDirectory() as base:
+                    tree = LiveTree(base)
+                    churn = LayoutChurn(tree.hot, (kind,))
+                    rounds, fired = 0, set()
+                    def hook(path):
+                        nonlocal rounds
+                        if path == tree.hot: rounds += 1
+                        elif path.parent == tree.hot and rounds <= changed and rounds not in fired:
+                            fired.add(rounds); churn.step()
+                    with self.driven(hook) as run:
+                        layout = tree.inspect()
+                    self.assertEqual(rounds, changed + 1, 'one more round, which was quiet')
+                    self.assertSleeps(run, self.SCHEDULE[:changed])
+                    self.assertEqual(run.walks, ['agent-capture'], 'no second walk of the tree was needed')
+                    final = os.lstat(tree.hot)
+                    node = layout['nodes'][str(tree.hot)]
+                    self.assertEqual(node['children'], sorted(os.listdir(tree.hot)), 'the quiet round is what is recorded')
+                    self.assertEqual(node['scope_identity'][:2], [final.st_dev, final.st_ino], 'and it is the directory that is there now')
+                    for name in node['children']:
+                        self.assertIn(str(tree.hot / name), layout['nodes'])
+
+    def test_a_directory_that_never_settles_is_refused_with_each_of_the_three_texts(self):
+        for text, kind in ((self.MEMBERSHIP, 'create'), (self.UNREADABLE, 'vanish'), (self.NAMESPACE, 'replace')):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                churn = LayoutChurn(tree.hot, (kind,))
+                rounds = 0
+                def hook(path):
+                    nonlocal rounds
+                    if path == tree.hot: rounds += 1
+                    elif path == tree.hot / 'f0': churn.step()
+                with self.driven(hook) as run:
+                    with self.assertRaises(w.Refused) as caught:
+                        tree.inspect('central-pre-stop')
+                self.assertEqual(str(caught.exception), '%s [central-pre-stop] compose-dir:/a-hot rounds=6' % text)
+                self.assertEqual(rounds, self.ROUNDS, 'six reads of the directory and no more')
+                self.assertSleeps(run, self.SCHEDULE)
+                self.assertAlmostEqual(sum(run.sleeps), 1.55)
+                self.assertEqual(run.walks, ['central-pre-stop'], 'a directory that does not settle does not buy a second walk')
+                self.assertEqual(w.typed_error('refused', str(caught.exception))['error'], str(caught.exception))
+
+    def test_the_refusal_names_the_purpose_the_volume_or_the_compose_directory_and_the_directory(self):
+        for purpose in w.ScopeLayout.PURPOSES:
+            with self.subTest(purpose=purpose), tempfile.TemporaryDirectory() as base:
+                volume = Path(base) / 'docker-data/volumes/single-node_wazuh_logs/_data'
+                compose = Path(base) / 'managed/wazuh-docker-4.14.1/single-node'
+                (volume / 'alerts/2026').mkdir(parents=True); compose.mkdir(parents=True)
+                (volume / 'alerts/2026/a.json').write_text('x'); (compose / 'docker-compose.yml').write_text('x')
+                specs = {str(compose): 'directory', str(volume): 'directory'}
+                for folder, where in ((volume / 'alerts/2026', 'single-node_wazuh_logs:/alerts/2026'),
+                                      (compose, ('compose-dir' if purpose.startswith('central-') else 'single-node') + ':/')):
+                    count = 0
+                    def hook(path):
+                        nonlocal count
+                        if path.parent == folder: count += 1; (folder / ('n%d' % count)).write_text('new')
+                    with self.driven(hook):
+                        with self.assertRaises(w.Refused) as caught:
+                            w.ScopeLayout.inspect(specs, Path(base) / 'private', purpose=purpose)
+                    self.assertEqual(str(caught.exception), '%s [%s] %s rounds=6' % (self.MEMBERSHIP, purpose, where))
+
+    def test_the_refusal_is_typed_clean_bounded_and_never_names_an_entry(self):
+        sentinel = 'secret-entry-' + secrets.token_hex(8)
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            deep = tree.hot / ('x' * 70) / ('y"{}\\é\n' * 12)
+            deep.mkdir(parents=True)
+            (deep / sentinel).write_text('x'); (deep / 'other').write_text('x')
+            count = 0
+            def hook(path):
+                nonlocal count
+                if path.parent == deep: count += 1; (deep / ('n%d' % count)).write_text('new')
+            with self.driven(hook):
+                with self.assertRaises(w.Refused) as caught:
+                    tree.inspect('agent-managed')
+            text = str(caught.exception)
+            self.assertRegex(text, r'^[ !#-\[\]-z|~]*$', 'the typed refusal needs no escaping')
+            self.assertEqual(w.typed_error('refused', text)['error'], text)
+            self.assertLessEqual(len(text), w.TYPED_ERROR_LIMIT)
+            self.assertTrue(text.startswith(self.MEMBERSHIP + ' [agent-managed] source:...'), text)
+            self.assertTrue(text.endswith(' rounds=6'))
+            self.assertNotIn(sentinel, text)
+            self.assertNotIn('other', text)
+            self.assertNotIn(str(base), text, 'no absolute path of the host')
+
+    def test_a_persistent_closure_violation_is_refused_with_its_original_text_after_the_bounded_walks(self):
+        # Aliases and links relate entries that were read at different moments, so the walk is repeated (WALK_ATTEMPTS in all)
+        # before such an inconsistency is believed; a violation that is really there fails every attempt, with the closure's own
+        # text and nothing appended, and is not waited for.
+        for case, expected in (('escape', 'capture symlink escapes or has an unrecorded target'),
+                               ('dangling', 'capture contains a dangling symlink'),
+                               ('external-hardlink', 'capture has an uncaptured external hardlink alias')):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                outside = Path(base) / 'outside'; outside.mkdir()
+                if case == 'escape': (tree.cold / 'out').symlink_to(outside, target_is_directory=True)
+                elif case == 'dangling': (tree.cold / 'up').symlink_to('../..')
+                else: os.link(tree.cold / 'f0', Path(base) / 'outside-alias')
+                churn = LayoutChurn(tree.hot, ('create', 'delete', 'rename', 'subdir'))
+                with self.driven(self.when_read(tree.late, lambda n: churn.step())) as run:
+                    with self.assertRaises(w.Refused) as caught:
+                        tree.inspect()
+                self.assertEqual(str(caught.exception), expected, 'the original text, nothing appended')
+                self.assertEqual(run.walks, ['agent-capture'] * w.ScopeLayout.WALK_ATTEMPTS)
+                self.assertEqual(run.sleeps, [], 'a repeated walk is not preceded by a wait')
+
+    def test_special_files_mounts_absent_sources_and_unreadable_entries_are_refused_without_a_second_walk(self):
+        saved = MOUNT_NAMESPACE['text']
+        try:
+            for case, expected in (('fifo', '^layout contains an unsupported special file$'),
+                                   ('mount', 'unsupported mount or nested mount'),
+                                   ('mount-appears-during-the-walk', 'unsupported mount or nested mount'),
+                                   ('absent-source-appears', '^live layout absent source appeared during inspection$'),
+                                   ('unreadable', '^complete live layout namespace is unreadable or changed$')):
+                with self.subTest(case=case), tempfile.TemporaryDirectory() as base:
+                    tree = LiveTree(base)
+                    specs, missing = dict(tree.specs), ()
+                    absent = Path(base) / 'absent-source'  # a root that is not there when the walk starts, listed before the source
+                    mount_row = '2 1 8:1 / %s rw - ext4 /dev/synthetic rw\n' % tree.cold
+                    def hook(path):
+                        if path.parent != tree.late: return
+                        if case == 'mount-appears-during-the-walk': MOUNT_NAMESPACE['text'] = saved + mount_row
+                        if case == 'absent-source-appears': absent.mkdir(exist_ok=True)
+                    def fail_one(path):
+                        if case == 'unreadable' and path == tree.cold / 'f1': raise PermissionError(errno.EACCES, 'denied')
+                        hook(path)
+                    if case == 'fifo': os.mkfifo(tree.cold / 'pipe')
+                    if case == 'mount': MOUNT_NAMESPACE['text'] = saved + mount_row
+                    if case == 'absent-source-appears': specs, missing = {str(absent): 'directory', **specs}, (str(absent),)
+                    with self.driven(fail_one) as run:
+                        with self.assertRaisesRegex(w.Refused, expected):
+                            w.ScopeLayout.inspect(specs, tree.backup, missing=missing, purpose='agent-capture')
+                    self.assertEqual(run.sleeps, [])
+                    self.assertLessEqual(len(run.walks), 1, 'refused at once: at most the one walk that met it')
+                    MOUNT_NAMESPACE['text'] = saved
+        finally:
+            MOUNT_NAMESPACE['text'] = saved
+
+    def test_a_directory_swapped_for_a_link_to_outside_is_never_followed_or_returned(self):
+        # Replaced before its own read: the parent listed a directory, the link is what is read, and it is not descended into.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            outside = Path(base) / 'outside'; (outside / 'secret-dir').mkdir(parents=True)
+            (outside / 'f0').write_text('outside data')
+            swapped = False
+            def swap(path):
+                nonlocal swapped
+                if path == tree.hot / 'f4' and not swapped:  # the last read before m-cold
+                    swapped = True
+                    tree.cold.rename(tree.source / 'm-cold.real'); tree.cold.symlink_to(outside, target_is_directory=True)
+            scanned, real_scandir = [], os.scandir
+            def scandir(path):
+                scanned.append(str(path)); return real_scandir(path)
+            with self.driven(swap) as run, mock.patch.object(w.os, 'scandir', scandir):
+                with self.assertRaisesRegex(w.Refused, 'capture symlink escapes or has an unrecorded target'):
+                    tree.inspect()
+            self.assertTrue(swapped)
+            self.assertFalse([name for name in scanned if str(outside) in name], 'the directory outside was never listed')
+            self.assertFalse([path for path in run.reads if str(outside) in str(path)], 'and none of its entries was read')
+        # Replaced after its own read, while the walk was below it: what was read through the link is never returned.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            (tree.late / 'sub').mkdir()
+            outside = Path(base) / 'outside'; (outside / 'sub').mkdir(parents=True)
+            swapped = False
+            def swap_late(path):
+                nonlocal swapped
+                if path == tree.late / 'sub' and not swapped:
+                    swapped = True
+                    tree.late.rename(Path(base) / 'real-late'); tree.late.symlink_to(outside, target_is_directory=True)
+            with self.driven(swap_late) as run:
+                with self.assertRaisesRegex(w.Refused, 'capture symlink escapes or has an unrecorded target'):
+                    tree.inspect()
+            self.assertTrue(swapped)
+            self.assertEqual(run.walks, ['agent-capture'] * w.ScopeLayout.WALK_ATTEMPTS)
+
+    def test_relations_between_directories_read_at_different_moments_settle_in_a_second_walk(self):
+        # (walks, waits) of each case. The walk is repeated for what relates two directories; a directory whose own entry
+        # vanished is read again after one short wait.
+        for case, expected in (('link-target-created', (2, [])), ('hardlink-removed', (2, [0.05])),
+                               ('hardlink-added', (2, [0.05])), ('symlink-retargeted', (1, []))):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                fired = []
+                def once(action):
+                    def hook(path):
+                        if path.parent == tree.late and not fired: fired.append(path); action()
+                    return hook
+                if case == 'link-target-created':
+                    # a-hot was read, then a link to a file that did not exist yet is read, then the file appears there.
+                    (tree.late / 'cur').symlink_to('../a-hot/newest')
+                    hook = once(lambda: (tree.hot / 'newest').write_text('appeared after a-hot was read'))
+                elif case == 'hardlink-removed':
+                    os.link(tree.hot / 'f0', tree.late / 'alias-of-f0')
+                    hook = once(lambda: (tree.late / 'alias-of-f0').unlink())
+                elif case == 'hardlink-added':
+                    hook = once(lambda: os.link(tree.hot / 'f0', tree.late / 'alias-of-f0'))
+                else:
+                    # The 4th refusal of the old walk ("symlink target changed"): a link retargeted after it was read.
+                    (tree.cold / 'current').symlink_to('../a-hot/f0')
+                    hook = once(lambda: ((tree.cold / 'current').unlink(), (tree.cold / 'current').symlink_to('../a-hot/f1')))
+                with self.driven(hook) as run:
+                    layout = tree.inspect()
+                self.assertEqual(len(fired), 1)
+                self.assertEqual((len(run.walks), [round(value, 6) for value in run.sleeps]), expected)
+                self.assertEqual(layout['nodes'][str(tree.source)]['type'], 'directory')
+
+    def test_a_directory_replaced_after_its_read_is_read_in_a_second_walk(self):
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            serial = 0
+            def swap(n):
+                nonlocal serial
+                if n == 1: serial += 1; LayoutChurn.swap(tree.hot, serial)
+            with self.driven(self.when_read(tree.late, swap)) as run:
+                layout = tree.inspect()
+            self.assertEqual(run.walks, ['agent-capture'] * 2)
+            final = os.lstat(tree.hot)
+            self.assertEqual(layout['nodes'][str(tree.hot)]['scope_identity'][:2], [final.st_dev, final.st_ino])
+        # Replaced during every walk, it is refused with the text of a moved namespace and the number of walks it took.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            serial = 0
+            def keep_swapping(path):
+                nonlocal serial
+                if path == tree.late / 'f0': serial += 1; LayoutChurn.swap(tree.hot, serial)
+            with self.driven(keep_swapping) as run:
+                with self.assertRaises(w.Refused) as caught:
+                    tree.inspect('central-post-switch')
+            self.assertEqual(str(caught.exception), '%s [central-post-switch] compose-dir:/a-hot rounds=3' % self.NAMESPACE)
+            self.assertEqual(run.walks, ['central-post-switch'] * w.ScopeLayout.WALK_ATTEMPTS)
+
+    def test_the_cold_capture_is_as_strict_as_before_under_the_same_change(self):
+        for sealed in (False, True):
+            with self.subTest(sealed=sealed), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                churn = LayoutChurn(tree.hot, ('subdir',))
+                with self.driven(self.when_read(tree.late, lambda n: churn.step() if n == 1 else None)) as run:
+                    with self.assertRaisesRegex(w.Refused, 'capture metadata changed'):
+                        w.ClosedCapture.take(tree.specs, tree.backup, sealed=sealed)
+                self.assertEqual((churn.count, run.sleeps, run.walks), (1, [], []), 'refused at once, no wait, not walked again')
+        # The very same change, once, is accepted by the live layout.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            churn = LayoutChurn(tree.hot, ('subdir',))
+            with self.driven(self.when_read(tree.late, lambda n: churn.step() if n == 1 else None)):
+                self.assertEqual(tree.inspect()['purpose'], 'live-layout-only')
+            self.assertEqual(churn.count, 1)
+
+    def test_an_outside_alias_made_after_its_file_was_read_is_left_to_the_next_check_and_the_cold_capture(self):
+        # The one thing the per-directory read no longer sees: the old walk compared every link count again at the end, so an
+        # alias created outside the tree DURING the walk was caught by that walk. It is persistent, so the next live inspection
+        # (the stop is preceded by one) and the strict capture of the stopped stack refuse it; nothing about the data changes.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            alias = Path(base) / 'outside-alias'
+            with self.driven(self.when_read(tree.late, lambda n: os.link(tree.hot / 'f0', alias) if n == 1 else None)):
+                tree.inspect()
+            self.assertTrue(alias.exists())
+            with self.assertRaisesRegex(w.Refused, 'uncaptured external hardlink alias'):
+                tree.inspect()
+            with self.assertRaisesRegex(w.Refused, 'uncaptured external hardlink alias'):
+                w.ClosedCapture.take(tree.specs, tree.backup)
+
+    def test_the_layout_of_a_quiet_tree_is_exactly_what_it_was(self):
+        with tempfile.TemporaryDirectory() as base:
+            base = os.path.realpath(base)
+            source = Path(base) / 'source'
+            (source / 'alerts/2026/Dec').mkdir(parents=True); (source / 'empty').mkdir(); (source / 'api').mkdir()
+            (source / 'alerts/2026/Dec/ossec-alerts-13.json').write_text('{"a":1}')
+            os.link(source / 'alerts/2026/Dec/ossec-alerts-13.json', source / 'alerts/alerts.json')
+            (source / 'alerts/current').symlink_to('2026/Dec/ossec-alerts-13.json')
+            (source / 'api/api.log').write_text('log')
+            try: os.setxattr(source / 'api/api.log', 'user.pilot-test', b'value')
+            except OSError: pass  # this filesystem has no user xattrs: the comparison below is of whatever attrs() reads
+            layout = w.ScopeLayout.inspect({str(source): 'directory'}, Path(base) / 'private', purpose='reader-source')
+            expected = []
+            def walk(path):
+                expected.append(str(path))
+                if path.is_dir() and not path.is_symlink():
+                    for name in sorted(os.listdir(path)): walk(path / name)
+            walk(source)
+            self.assertEqual(list(layout['nodes']), expected, 'the same nodes in the same (pre-order) sequence')
+            groups = {}
+            for name, node in layout['nodes'].items():
+                info = os.lstat(name)
+                kind = {stat.S_IFDIR: 'directory', stat.S_IFREG: 'file', stat.S_IFLNK: 'symlink'}[stat.S_IFMT(info.st_mode)]
+                keys = {'type', 'scope_identity', 'identity', 'xattrs'} | {'directory': {'children'}, 'symlink': {'target', 'resolved'}}.get(kind, set())
+                self.assertEqual(set(node), keys, name)
+                self.assertEqual(node['type'], kind)
+                self.assertEqual(node['scope_identity'], [info.st_dev, info.st_ino, info.st_nlink, stat.S_IFMT(info.st_mode)])
+                self.assertEqual(node['identity'], w.ClosedCapture.identity(info))
+                self.assertEqual(node['xattrs'], w.ClosedCapture.attrs(name))
+                if kind == 'directory': self.assertEqual(node['children'], sorted(os.listdir(name)))
+                if kind == 'symlink': self.assertEqual(node['target'], os.readlink(name))
+                if kind == 'file': groups.setdefault((info.st_dev, info.st_ino), []).append(name)
+            self.assertEqual(layout['hardlinks'], [sorted(aliases) for aliases in groups.values() if len(aliases) > 1])
+            self.assertEqual(layout['nodes'][str(source / 'alerts/current')]['resolved'], str(source / 'alerts/2026/Dec/ossec-alerts-13.json'))
+            self.assertEqual((layout['roots'], layout['absent'], layout['sealed'], layout['purpose']),
+                             ({str(source): 'directory'}, [], False, 'live-layout-only'))
+            # What the readers make of it.
+            proc = Path(base) / 'proc'; (proc / 'self').mkdir(parents=True)
+            (proc / 'self/mountinfo').write_text(MOUNT_NAMESPACE['text'])
+            capability = w.ReaderSource(source, Path(base) / 'private', proc)
+            self.assertEqual(capability.groups, groups)
+            info = os.lstat(source / 'alerts/2026/Dec/ossec-alerts-13.json')
+            self.assertEqual(capability.current, (info.st_dev, info.st_ino))
+            namespace = w.ReaderNamespace(source, Path(base) / 'spool', layout, w.MountTable(MOUNT_NAMESPACE['text']))
+            self.assertEqual(namespace.inodes, set(groups))
+
+    def test_a_walk_that_a_background_writer_keeps_changing_is_accepted(self):
+        # A real thread that keeps adding, removing, renaming, rotating and creating subdirectories in the hot directory for the
+        # whole walk. Started once the hot directory has been read (the old walk refused this every time) and, in the second
+        # case, from the very start (the directory is read again until it settles). The other directories take much longer
+        # to walk than the period of the changes.
+        for from_the_start in (False, True):
+            with self.subTest(from_the_start=from_the_start), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base, entries=12)
+                for number in range(120):
+                    folder = tree.cold / ('dir%03d' % number); folder.mkdir()
+                    for index in range(3): (folder / ('f%d' % index)).write_text('x')
+                churn = LayoutChurn(tree.hot)
+                stop, started, failures = threading.Event(), threading.Event(), []
+                def writer():
+                    started.wait(5)
+                    try:
+                        while not stop.is_set():
+                            churn.step()
+                            stop.wait(0.02 if from_the_start else 0.003)
+                    except BaseException as exc: failures.append(exc)
+                thread = threading.Thread(target=writer); thread.start()
+                if from_the_start: started.set()
+                pause = threading.Event()
+                def hook(path):
+                    if path.parent.parent == tree.cold:
+                        started.set()
+                        pause.wait(0.0003)
+                try:
+                    with self.driven(hook, sleeping=True) as run:
+                        layout = tree.inspect()
+                finally:
+                    stop.set(); thread.join(10)
+                self.assertFalse(thread.is_alive()); self.assertEqual(failures, [])
+                self.assertGreaterEqual(churn.count, 3, 'the writer kept changing the hot directory during the walk')
+                self.assertEqual(len(layout['nodes'][str(tree.cold)]['children']), 120 + 12)
+                self.assertEqual(run.walks, ['agent-capture'])
+
+
+class LiveLayoutPurposeTests(LayoutHarness):
+    """Every call of the layout inspection says why, from a closed set (kjelly/pilot#578)."""
+    SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
+
+    @staticmethod
+    def purposes_called(tree):
+        """(enclosing class, the purpose keyword or None) of every ScopeLayout.inspect(...) call in a parsed module."""
+        found = []
+        def visit(node, owner):
+            for child in ast.iter_child_nodes(node):
+                scope = child.name if isinstance(child, ast.ClassDef) else owner
+                if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == 'inspect'
+                        and isinstance(child.func.value, ast.Name) and child.func.value.id == 'ScopeLayout'):
+                    keyword = next((kw.value for kw in child.keywords if kw.arg == 'purpose'), None)
+                    found.append((scope, keyword.value if isinstance(keyword, ast.Constant) else (None if keyword is None else ast.unparse(keyword))))
+                visit(child, scope)
+        visit(tree, '')
+        return found
+
+    @staticmethod
+    def declared(tree):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == 'ScopeLayout':
+                for item in node.body:
+                    if isinstance(item, ast.Assign) and [target.id for target in item.targets] == ['PURPOSES']:
+                        return tuple(ast.literal_eval(item.value))
+        raise AssertionError('ScopeLayout.PURPOSES is not a literal tuple')
+
+    def problems(self, tree):
+        names, calls = self.declared(tree), self.purposes_called(tree)
+        problems = ['%s calls ScopeLayout.inspect with %r' % (scope or 'module', value) for scope, value in calls if value not in names]
+        problems += ['%r is declared and never passed' % name for name in names if name not in [value for _, value in calls]]
+        problems += ['%s passes a Central purpose' % scope for scope, value in calls if scope != 'Central' and str(value).startswith('central-')]
+        problems += ['Central passes %r' % value for scope, value in calls if scope == 'Central' and not str(value).startswith('central-')]
+        return problems
+
+    def test_every_inspection_names_a_declared_purpose_as_a_literal(self):
+        tree = ast.parse(self.SOURCE.read_text())
+        self.assertEqual(self.problems(tree), [])
+        self.assertGreaterEqual(len(self.purposes_called(tree)), 15, 'the scan must actually see the call sites')
+        self.assertEqual(self.declared(tree), w.ScopeLayout.PURPOSES)
+        self.assertEqual(len(set(w.ScopeLayout.PURPOSES)), len(w.ScopeLayout.PURPOSES))
+        for name in w.ScopeLayout.PURPOSES:  # a name goes into a typed refusal: it must be clean and short
+            self.assertRegex(name, r'^[a-z]+(-[a-z]+)*$')
+            self.assertLessEqual(len(name), 24)
+
+    def test_the_purpose_guard_fires_on_what_it_must_catch(self):
+        header = "class ScopeLayout:\n    PURPOSES = ('central-admission', 'agent-capture')\n"
+        good = (header + "class Central:\n    def f(self): ScopeLayout.inspect({}, 1, purpose='central-admission')\n"
+                "class Agent:\n    def g(self): ScopeLayout.inspect({}, 1, missing=(), purpose='agent-capture')\n")
+        self.assertEqual(self.problems(ast.parse(good)), [])
+        for name, source in {
+            'no purpose': good + "class Agent2:\n    def h(self): ScopeLayout.inspect({}, 1)\n",
+            'a name that is not declared': good.replace("purpose='agent-capture'", "purpose='nonsense'"),
+            'a computed purpose': good.replace("purpose='agent-capture'", "purpose='agent-' + 'capture'"),
+            'a variable purpose': good.replace("purpose='agent-capture'", "purpose=name"),
+            'a declared name nobody passes': good.replace("'agent-capture')\n", "'agent-capture', 'unused')\n", 1),
+            'a Central name outside Central': good.replace("purpose='agent-capture'", "purpose='central-admission'"),
+            'Central with a non-central name': good.replace("purpose='central-admission'", "purpose='agent-capture'"),
+        }.items():
+            with self.subTest(case=name):
+                self.assertTrue(self.problems(ast.parse(source)), name)
+
+    def test_an_unknown_or_missing_purpose_is_a_programming_error_not_a_refusal(self):
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            with self.assertRaises(ValueError):
+                tree.inspect('not-a-purpose')
+            with self.assertRaises(TypeError):
+                w.ScopeLayout.inspect(tree.specs, tree.backup)
+
+    def test_the_prefixes_are_the_texts_the_coordinator_has_always_printed(self):
+        source = self.SOURCE.read_text()
+        self.assertEqual(w.ScopeLayout.UNREADABLE, self.UNREADABLE)
+        self.assertEqual((w.ScopeLayout.MEMBERSHIP, w.ScopeLayout.NAMESPACE), (self.MEMBERSHIP, self.NAMESPACE))
+        # The unreadable text is also the whole refusal for an error that is not churn, spelled once as a fixed literal.
+        self.assertIn("raise Refused('%s')" % self.UNREADABLE, source)
+
+    def test_the_root_label_is_a_volume_the_compose_directory_or_a_clean_short_name(self):
+        label = w.ScopeLayout.root_label
+        self.assertEqual(label('/var/lib/docker/volumes/single-node_wazuh_logs/_data', 'central-admission'), 'single-node_wazuh_logs')
+        self.assertEqual(label('/var/lib/docker/volumes/single-node_wazuh_logs/_data', 'reader-source'), 'single-node_wazuh_logs')
+        self.assertEqual(label('/opt/pilot/wazuh-docker-4.14.1/single-node', 'central-restored'), 'compose-dir')
+        self.assertEqual(label('/var/spool/rsyslog/pilot-wazuh', 'reader-spool'), 'pilot-wazuh')
+        self.assertEqual(label('/var/ossec', 'agent-capture'), 'ossec')
+        self.assertEqual(label('/srv/a"b{c}', 'agent-capture'), 'a?b?c?')
+        self.assertEqual(label('/srv/' + 'n' * 80, 'preview-tools'), '...' + 'n' * 21)
+        # A directory that only looks like a volume is not one.
+        self.assertEqual(label('/var/lib/docker/volumes/not-a-stack-volume/_data', 'reader-source'), '_data')
+
+
+class LayoutCommands(Commands):
+    """The two Docker questions the production recovery-scope check asks, answered from a real data-root layout."""
+    def __init__(self, docker_root):
+        super().__init__()
+        self.docker_root = docker_root
+
+    def run(self, argv, **kwargs):
+        argv = [str(value) for value in argv]
+        if argv[:2] == ['docker', 'info']:
+            self.calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, str(self.docker_root) + '\n', '')
+        if argv[:2] == ['docker', 'ps'] and argv[-1].startswith('volume='):
+            self.calls.append(argv)  # the stack's own containers are the only consumers of its volume
+            return subprocess.CompletedProcess(argv, 0, '\n'.join(w.SERVICES) + '\n', '')
+        return super().run(argv, **kwargs)
+
+    def json(self, argv, **kwargs):
+        argv = [str(value) for value in argv]
+        if argv[:3] == ['docker', 'volume', 'inspect']:
+            self.calls.append(argv)
+            return [{'Driver': 'local', 'Options': None, 'Labels': {'com.docker.compose.project': 'single-node'},
+                     'Mountpoint': str(self.docker_root / 'volumes' / argv[3] / '_data')}]
+        return super().json(argv, **kwargs)
+
+
+class LayoutCentral(FakeCentral):
+    """FakeCentral over a real pilot-owned layout and Docker data root, so the production recovery scope check really runs."""
+    VOLUME = 'single-node_volume_0'
+
+    def __init__(self, workspace, **kwargs):
+        super().__init__(workspace, **kwargs)
+        self.managed_root = workspace / 'managed'
+        self.docker_root = workspace / 'docker-data'
+        project = self.managed_root / 'wazuh-docker-4.14.1/single-node'
+        volume = self.docker_root / 'volumes' / self.VOLUME / '_data'
+        project.mkdir(parents=True); volume.mkdir(parents=True)
+        for old, new in ((self.project, project), (self.volume, volume)):
+            for child in old.iterdir(): child.rename(new / child.name)
+            old.rmdir()
+        self.project, self.volume, self.compose = project, volume, project / 'docker-compose.yml'
+        runner = LayoutCommands(self.docker_root)
+        runner.agent_release = '4.14.1'
+        self.r = self.command = runner
+        self.stop_fails = False
+
+    def discover(self):
+        found = super().discover()
+        found.update({'docker_root': str(w.canonical(self.docker_root)), 'volumes': [self.VOLUME],
+                      'paths': [str(w.canonical(self.project)), str(w.canonical(self.volume))]})
+        return found
+
+    validate_project_scope = w.Central.validate_project_scope  # the production scope check, which inspects the live layout
+
+    def validate_restore_scope(self, item):
+        self.validate_project_scope(item)
+        super().validate_restore_scope(item)
+
+    def compose_run(self, item, *args, **kwargs):
+        if args[0] == 'stop' and self.stop_fails:
+            raise w.Refused('injected failure while stopping')
+        super().compose_run(item, *args, **kwargs)
+
+
+class CentralLayoutChurnTests(unittest.TestCase):
+    """kjelly/pilot#578 on the real call sites: the transaction's live layout inspections while the stack keeps changing."""
+
+    @contextlib.contextmanager
+    def churning(self, central):
+        """While a LIVE layout inspection runs, the root read before the one being read gets a new entry (real writes).
+
+        Only the live inspection is disturbed: the cold capture of the stopped stack is strict and is not touched, as on a host
+        where nothing writes to a stopped stack. `seen` holds the purpose of every live inspection, `made` every change made.
+        """
+        state = types.SimpleNamespace(seen=[], made=[], entered=None)
+        real_inspect, real_attrs = w.ScopeLayout.inspect, w.ClosedCapture.attrs
+        roots = (central.project, central.volume)
+        def inspect(specs, backup, missing=(), **kwargs):
+            state.seen.append(kwargs.get('purpose')); state.entered = []
+            try: return real_inspect(specs, backup, missing, **kwargs)
+            finally: state.entered = None
+        def attrs(filename):
+            if state.entered is not None:
+                path = Path(filename)
+                root = next((value for value in roots if path == value or value in path.parents), None)
+                if root is not None and root not in state.entered:
+                    for earlier in state.entered:
+                        name = 'churn-%d' % (len(state.made) + 1)
+                        if len(state.made) % 2: (earlier / name).mkdir()
+                        else: (earlier / name).write_text('a log that grew a sibling')
+                        state.made.append(earlier / name)
+                    state.entered.append(root)
+            return real_attrs(filename)
+        with mock.patch.object(w.ScopeLayout, 'inspect', inspect), mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs):
+            yield state
+
+    def test_a_committed_upgrade_is_not_refused_by_a_stack_that_keeps_changing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central = LayoutCentral(Path(temporary), migrate=False)
+            with self.churning(central) as live:
+                result = central.execute('4.14.9', upgrade=True)
+            self.assertTrue(result['changed'])
+            self.assertFalse(central.path.exists(), 'a committed transaction leaves no active journal')
+            manifest = json.loads(next(central.root.glob('central-*/manifest.json')).read_text())
+            self.assertEqual(manifest['phase'], 'committed')
+            self.assertFalse(any(phase == 'recovering' for phase, _ in central.calls), 'no rollback was started')
+            # The coordinator's own inspections, in order (reader-source is the reader's view of the producer volume alone).
+            self.assertEqual([name for name in live.seen if name.startswith('central-')],
+                             ['central-admission', 'central-admission', 'central-pre-stop', 'central-recovery-scope', 'central-post-switch'])
+            self.assertEqual(len(live.made), 5, 'every inspection of the two roots was disturbed after its first root was read')
+
+    def test_a_failed_upgrade_is_recovered_while_the_stack_keeps_changing(self):
+        # After the switch: rollback validates the recovery scope (production code over a real layout) and starts the restored stack.
+        with tempfile.TemporaryDirectory() as temporary:
+            central = LayoutCentral(Path(temporary), fail=True)
+            before = central.compose.read_bytes()
+            with self.churning(central) as live:
+                with self.assertRaisesRegex(w.Refused, 'previous images, data and availability recovered'):
+                    central.execute('4.14.9', upgrade=True)
+            self.assertEqual([name for name in live.seen if name.startswith('central-')][-2:], ['central-recovery-scope', 'central-restored'])
+            self.assertEqual(len(live.made), len([name for name in live.seen if name.startswith('central-')]))
+            self.assertEqual((central.volume / 'document').read_text(), 'original indexed data')
+            self.assertEqual(central.compose.read_bytes(), before)
+            self.assertFalse(central.path.exists())
+            manifest = json.loads(next(central.root.glob('central-*/manifest.json')).read_text())
+            self.assertEqual(manifest['phase'], 'recovered')
+        # Before the stack was stopped: the stack is started again without a restore.
+        with tempfile.TemporaryDirectory() as temporary:
+            central = LayoutCentral(Path(temporary), migrate=False)
+            central.stop_fails = True
+            with self.churning(central) as live:
+                with self.assertRaisesRegex(w.Refused, 'previous images, data and availability recovered'):
+                    central.execute('4.14.9', upgrade=True)
+            self.assertEqual([name for name in live.seen if name.startswith('central-')][-2:], ['central-recovery-scope', 'central-pre-switch'])
+            self.assertEqual(len(live.made), len([name for name in live.seen if name.startswith('central-')]))
+            manifest = json.loads(next(central.root.glob('central-*/manifest.json')).read_text())
+            self.assertEqual(manifest['phase'], 'recovered-before-switch')
+
+    def test_a_stack_that_changes_during_every_read_is_refused_naming_where_and_never_recovered_as_healthy(self):
+        # The control for the two tests above: a directory that really never settles is refused (and the refusal says which
+        # inspection it was and which directory), here the admission one, before anything was changed.
+        with tempfile.TemporaryDirectory() as temporary:
+            central = LayoutCentral(Path(temporary), migrate=False)
+            count = 0
+            real_attrs = w.ClosedCapture.attrs
+            def attrs(filename):
+                nonlocal count
+                if Path(filename) == central.compose:
+                    count += 1; (central.project / ('n%d' % count)).write_text('new')
+                return real_attrs(filename)
+            with mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs), mock.patch.object(w.time, 'sleep'):
+                with self.assertRaises(w.Refused) as caught:
+                    central.execute('4.14.9', upgrade=True)
+            self.assertEqual(str(caught.exception), '%s [central-admission] compose-dir:/ rounds=6' % LayoutHarness.MEMBERSHIP)
+            self.assertIsNone(central.active(), 'nothing was begun: no stop, no journal')
+            self.assertFalse(any(args[0] == 'stop' for _, args in central.calls))
 
 
 class AuditNativeObservationTests(unittest.TestCase):
@@ -4291,6 +5102,37 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(value['error'].count(w.CAUSE_SEPARATOR), 2)
         line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % value['error']
         self.assertEqual(re.search(disclosed, line).group(1), 'central refused: ' + value['error'])
+
+    def test_a_live_layout_refusal_keeps_its_purpose_through_the_chain_and_both_consumers_read_it_whole(self):
+        # kjelly/pilot#578: the refusal of a directory that never settled is `<prefix> [<purpose>] <root>:<directory> rounds=<n>`.
+        # It is the last part of the chain Central.execute prints when the recovery that follows a failure hits it, so it is cut
+        # to its share, from the end: the purpose comes before the directory for that reason. Both readers of the printed text
+        # (the playbook rescue's regex over stdout, internal/hotfix.CoordinatorRefusals over the disclosure line) read it whole.
+        walk = w.ScopeLayout.unsettled(w.ScopeLayout.MEMBERSHIP, 'central-recovery-scope',
+                                       {'/var/lib/docker/volumes/single-node_wazuh-indexer-data/_data': 'directory'},
+                                       '/var/lib/docker/volumes/single-node_wazuh-indexer-data/_data/nodes/0/indices', 6)
+        self.assertEqual(walk, 'live layout directory membership changed during inspection [central-recovery-scope] '
+                               'single-node_wazuh-indexer-data:/nodes/0/indices rounds=6')
+        outer = 'central upgrade failed AND recovery failed; persistent journal retained'
+        status, two = self.failing_with(self.caused(outer, walk))
+        self.assertEqual((status, two['error']), (1, outer + w.CAUSE_SEPARATOR + walk), 'two parts fit: nothing is cut')
+        status, three = self.failing_with(self.caused(outer, 'central health wait timed out after 1200 seconds; last probe: '
+                                                      + 'indexer health failed' * 5, walk))
+        self.assertLessEqual(len(three['error']), w.TYPED_ERROR_LIMIT)
+        self.assertEqual(three['error'].count(w.CAUSE_SEPARATOR), 2)
+        self.assertIn('live layout directory membership changed during inspection [central-recovery-scope] ', three['error'],
+                      'the cut never takes the purpose away')
+        playbook = (REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error": ")')}
+        go = (REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
+        disclosed = re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', go).group(1)
+        for value in (two, three):
+            self.assertEqual(re.search(error_pattern, json.dumps(value)).group(0), value['error'])
+            line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % value['error']
+            self.assertEqual(re.search(disclosed, line).group(1), 'central refused: ' + value['error'])
+        # The Go test reads the very same text from a fixture shaped like the playbook's output (internal/hotfix/testdata).
+        fixture = (REPO / 'internal/hotfix/testdata/ansible-coordinator-refusal-layout.txt').read_text()
+        self.assertIn('Wazuh coordinator refusal: central refused: ' + two['error'], fixture)
 
     def test_central_actions_run_execute_under_the_writer_and_the_c12_oracle(self):
         with tempfile.TemporaryDirectory() as temporary:

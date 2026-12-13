@@ -678,7 +678,7 @@ class ReaderPhysicalNamespaceTests(unittest.TestCase):
             root=Path(temporary);source=root/'producer';source.mkdir()
             (source/'alerts').mkdir();(source/'alerts/current.json').write_text('data')
             spool=root/'spool';outside=root/'outside';outside.mkdir()
-            layout=w.ScopeLayout.inspect({str(source):'directory'},root/'private')
+            layout=w.ScopeLayout.inspect({str(source):'directory'},root/'private',purpose='reader-source')
             # Explicit mount models, not real bind mounts. Full-filesystem bind
             # root=/ projects a different spelling into a protected descendant.
             text=('1 0 8:1 / / rw - ext4 /dev/model rw\n'

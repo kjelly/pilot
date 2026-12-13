@@ -117,6 +117,32 @@ indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢�
 `central health wait timed out after 1200 seconds; last probe: <原因>`。資料量大到 20 分鐘仍不夠時，這個指令不會自己等更久：
 先確認 indexer 為什麼還沒恢復（`docker logs`、`curl` 它的 `_cluster/health`），不要重跑。
 
+### 資料目錄一直在變動（coordinator 的 live layout 檢查，kjelly/pilot#578）
+
+升級開始前、`docker stop` 之前、切換之後、以及回復時，coordinator 會檢查 stack 的 Compose 目錄與資料 volume 的目錄結構（live layout：只看有哪些檔案與目錄，
+不鎖住也不複製正在寫入的 log）。stack 還在執行時，alerts、archives、indexer 的目錄隨時有新檔案、輪替與刪除，所以這個檢查**以每個目錄為單位**判斷一致：
+一個目錄先列出內容、讀取每個直接的子項、再列一次內容並確認這個目錄本身還是同一個 inode，兩次列出的結果不同、或剛列出的項目已經不在，就只重讀這個目錄
+（最多 6 輪，輪與輪之間等 0.05、0.1、0.2、0.4、0.8 秒，一個目錄最多多等 1.55 秒；與 `ReaderSource` 對 process 的 FD 表用同一組常數）。
+目錄之間的關係（hardlink 別名、symlink 指向的檔案）與「讀過的目錄被換成另一個 inode」則在整棵樹走完之後檢查，不一致時整棵樹最多重走 3 次。
+**停機後的冷備份（`ClosedCapture.take`）一個 byte 也沒有放寬**：stack 停止後只要有任何 metadata 變動，仍然以 `capture metadata changed` 拒絕。
+
+這不是 §3 那種「前置條件不成立」：它只在目錄真的一直在變動時才拒絕。拒絕文字是固定的三種開頭之一，後面接檢查的目的、根目錄與目錄、輪數：
+
+`<開頭> [<目的>] <根目錄>:<目錄> rounds=<輪數>`
+
+- 開頭：`live layout directory membership changed during inspection`（兩次列出不同）、`live layout namespace changed during inspection`（目錄本身被換成另一個 inode；`rounds=3` 是整棵樹重走 3 次仍然如此）、
+  `complete live layout namespace is unreadable or changed`（列出的項目讀取時已不存在）。後面沒有 `[...]` 的同一句話是另一種拒絕（讀取權限等錯誤，不是變動，不會重試）。
+- 目的：`central-admission`（預覽與升級前的接納）、`central-pre-stop`（停止之前）、`central-post-switch`（切換之後）、`central-recovery-scope`、`central-pre-switch`、`central-restored`、`central-finalized`（回復與收尾）、
+  `reader-source`、`reader-spool`、`preview-tools`（reader 與預覽）、`agent-capture`、`agent-managed`（agent 交易）。出現在回復的失敗原因裡時，用它判斷是升級的哪一步、還是回復的哪一步被拒絕。
+- 根目錄：Docker volume 名稱（`single-node_<名稱>`）、`compose-dir`（Compose 目錄）或路徑的最後一段；目錄是相對於根目錄的路徑（太長時保留尾端）。**只印目錄，不印裡面的檔案名稱。**
+
+怎麼處置：先確認是哪個目錄在變（通常是 alerts 的當日目錄或 indexer 的資料目錄，持續被寫入）。這個拒絕發生在停機前（`central-admission`、`central-pre-stop`）時沒有改動任何東西，
+稍後重跑 `--preview-only` 再升級即可，不要為此改 coordinator。發生在回復階段（`central-recovery-scope`、`central-pre-switch`、`central-restored`）時，
+指令會說回復也失敗，journal 與 host writer 保留，依 §5.6 處理；重跑回復時若 journal 證明還原已完成，只會啟動並重新驗證，不會再還原一次。
+**限制**：整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；真實主機上走完一棵樹要多久、alerts 目錄的變動有多快都沒有量測，
+這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
+[docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
+
 ### 備份不會自動清除
 
 每次升級嘗試（含失敗後回復）在 `/var/backups/pilot/wazuh/central-<owner>` 留下一份完整冷備份：4.14.1 → 4.14.11 在上述測試資料集上量到約 9.1 GB

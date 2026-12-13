@@ -298,6 +298,30 @@ func TestCoordinatorRefusalsReadTheRealPlaybookOutput(t *testing.T) {
 	}
 }
 
+// kjelly/pilot#578: the refusal of a live layout directory that never settled carries `[purpose] root:directory rounds=n`; the
+// reader takes it whole (brackets, colon, equals sign), and a recovery that failed on it is a failed recovery, never a proven one.
+func TestCoordinatorRefusalsReadALiveLayoutRefusalWhole(t *testing.T) {
+	data, err := os.ReadFile("testdata/ansible-coordinator-refusal-layout.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"central refused: central upgrade failed AND recovery failed; persistent journal retained | caused by: " +
+		"live layout directory membership changed during inspection [central-recovery-scope] single-node_wazuh-indexer-data:/nodes/0/indices rounds=6"}
+	got := CoordinatorRefusals(string(data))
+	if !slices.Equal(got, want) {
+		t.Fatalf("CoordinatorRefusals(layout refusal) = %q, want %q", got, want)
+	}
+	if ClassifyApplyRecovery(got) != RecoveryFailed {
+		t.Errorf("a recovery that failed on a layout refusal must be classified as failed, got %d", ClassifyApplyRecovery(got))
+	}
+	// Control: the same layout text under a recovery that succeeded is a proven recovery (the text itself decides nothing).
+	recovered := []string{"central refused: central upgrade failed; " + CoordinatorRecoveredText + " | caused by: " +
+		"live layout directory membership changed during inspection [central-pre-stop] compose-dir:/ rounds=6"}
+	if ClassifyApplyRecovery(recovered) != RecoveryProven {
+		t.Errorf("a recovered stack whose first failure was a layout refusal is a proven recovery, got %d", ClassifyApplyRecovery(recovered))
+	}
+}
+
 // kjelly/pilot#576: what a failed apply says about the stack is only what the coordinator's refusal proves.
 func TestClassifyApplyRecoveryReadsOnlyWhatTheRefusalProves(t *testing.T) {
 	read := func(name string) []string {

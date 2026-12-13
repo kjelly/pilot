@@ -660,24 +660,100 @@ class ScopeLayout:
     """Non-freezing admission only; never a recoverable content snapshot.
 
     Ordinary file appends may change size/timestamps. Every observed namespace
-    entry, directory membership, alias and mount must still be accounted for.
-    The strict identity retained on each node is used only to hash selected
-    managed key/config files separately, not to freeze a running data tree.
+    entry, alias and mount must still be accounted for. The strict identity
+    retained on each node is used only to hash selected managed key/config
+    files separately, not to freeze a running data tree.
+
+    What is consistent is each DIRECTORY at the moment it is read (kjelly/pilot#578), not the whole tree at one instant. A
+    running stack never holds still: Lucene segments, translogs, registries and log rotation add, remove and rename entries all
+    the time, so asking every directory to be unchanged from its first read until the end of the walk refused a healthy
+    upgrade (and rolled it back) with a probability that grows with the size of the tree. Nothing reads the layout as one
+    snapshot: a reader takes the file inodes it needs and proves each of them again with its own strict identity, the managed
+    key/config files are hashed against the identity read here, and the cold backup and restore authority is the strict
+    ClosedCapture.take of the STOPPED stack, which this class never replaces. A directory is therefore listed, its entries
+    read (lstat, xattrs, link target), listed again, and its own inode checked again; any difference reads that directory
+    again, in DIR_ROUNDS rounds with a doubling wait, and only a directory that never settles is refused. Whatever is not a
+    matter of churn is refused at once as before: an unsupported special file, an unreadable entry (an error other than a
+    vanished one), a mount, a physical alias, an absent source that appeared.
+
+    The relations BETWEEN directories (hardlink groups, symlink targets, the final inode of every directory) are checked once
+    the walk is complete. They were read at different moments, so a rename across directories can make them disagree for
+    one walk; the whole walk is repeated up to WALK_ATTEMPTS times before the original closure refusal stands.
     """
+    # Why the layout is being inspected. It is named in a refusal so an operator can tell which of the call sites of one
+    # attempt (admission, before the stop, after the switch, each recovery step) gave up. A closed set: every call passes one
+    # of these as a literal (a lint over this file checks that and that each name is used), and a name is part of the
+    # refusal text a playbook and `pilot hotfix` print. `central-` names are the Central transaction, whose only root that
+    # is not a Docker volume is the Compose directory.
+    PURPOSES = ('central-admission', 'central-pre-stop', 'central-post-switch', 'central-recovery-scope',
+                'central-pre-switch', 'central-restored', 'central-finalized',
+                'reader-source', 'reader-spool', 'preview-tools', 'agent-capture', 'agent-managed')
+    # kjelly/pilot#578: a directory is read in at most DIR_ROUNDS rounds. A round that saw it change is followed by a wait that
+    # doubles from DIR_WAIT_FIRST and none follows the last round, so one directory adds at most
+    # DIR_WAIT_FIRST * (2 ** (DIR_ROUNDS - 1) - 1) = 0.05 * 31 = 1.55 s of waiting (plus its DIR_ROUNDS reads) and then, never
+    # settling, is refused with its purpose and path. The numbers are the ones ReaderSource.FD_ROUNDS and FD_WAIT_FIRST use for
+    # the same question about a process's FD table; a test pins them so the bound is not enlarged quietly. A walk that finds its
+    # directories moved, or its cross-directory closure inconsistent, is repeated at most WALK_ATTEMPTS times in all (no wait:
+    # a walk takes far longer than any churn it is waiting out). The worst case is therefore
+    # WALK_ATTEMPTS * (the directories' reads + 1.55 s for every directory that never settles); an ordinary walk waits for none.
+    DIR_ROUNDS = 6
+    DIR_WAIT_FIRST = 0.05
+    WALK_ATTEMPTS = 3
+    # The refusal prefixes of a directory that never settled (a fixed text; the purpose, the root and the directory follow it).
+    # `UNREADABLE` is also the whole text of an error other than a vanished entry: tests keep both spellings equal.
+    MEMBERSHIP = 'live layout directory membership changed during inspection'
+    NAMESPACE = 'live layout namespace changed during inspection'
+    UNREADABLE = 'complete live layout namespace is unreadable or changed'
+    # How much of a root and of a directory a refusal shows (the typed refusal keeps 300 characters in all).
+    ROOT_SHOWN = 40
+    DIRECTORY_SHOWN = 60
+
     @staticmethod
     def identity(info):
         return [info.st_dev, info.st_ino, info.st_nlink, stat.S_IFMT(info.st_mode)]
 
+    @staticmethod
+    def stable(identity):
+        """What a directory must keep while it is being read: the same inode, still a directory.
+
+        Its link count and its entries are the churn that is tolerated; replacing it by another inode (or a symlink) is not,
+        because every path below it would then be read through something else.
+        """
+        return [identity[0], identity[1], identity[3]]
+
+    @staticmethod
+    def root_label(root, purpose):
+        """A short, typed_error-clean name for a root: its Docker volume, `compose-dir`, or the last component of its path."""
+        root = Path(root)
+        if root.name == '_data' and re.fullmatch(r'single-node_[A-Za-z0-9_.-]+', root.parent.name):
+            return ReaderSource.label(root.parent.name, ScopeLayout.ROOT_SHOWN)
+        if purpose.startswith('central-'):
+            return 'compose-dir'
+        return ReaderSource.label(root.name, 24) or '?'
+
     @classmethod
-    def inspect(cls, specs, backup, missing=()):
-        restore_sources(specs, backup, missing=missing)
-        roots = {str(path_shape(name, kind, missing=name in missing)): kind for name, kind in specs.items()}
+    def unsettled(cls, prefix, purpose, roots, path, rounds):
+        """The refusal for a directory that never settled: its fixed prefix, then which inspection, which root and directory.
+
+        The path is controlled by whoever writes into the data tree, so it is reduced to ReaderSource.label's alphabet and cut
+        (its tail is kept: that is where the churning directory is), and the NAMES of the entries are never printed, only the
+        directory. The purpose comes first: a chain of refusals is cut from its end to fit the typed limit.
+        """
+        path = Path(path)
+        root = next((Path(name) for name in sorted(roots, key=len, reverse=True)
+                     if path == Path(name) or Path(name) in path.parents), path)
+        relative = '/' if path == root else '/' + str(path.relative_to(root))
+        return '%s [%s] %s:%s rounds=%d' % (prefix, purpose, cls.root_label(root, purpose),
+                                            ReaderSource.label(relative, cls.DIRECTORY_SHOWN), rounds)
+
+    @classmethod
+    def walk(cls, roots, purpose):
+        """One walk of every root: (nodes, hardlink groups, absent roots). A directory that never settles is refused here."""
         nodes, groups, absent = {}, {}, []
         def children(path):
             with os.scandir(path) as entries:
                 return sorted(entry.name for entry in entries)
-        def walk(path):
-            info = path.lstat()
+        def build(path, info):
             if stat.S_ISDIR(info.st_mode): kind = 'directory'
             elif stat.S_ISREG(info.st_mode): kind = 'file'
             elif stat.S_ISLNK(info.st_mode): kind = 'symlink'
@@ -685,41 +761,113 @@ class ScopeLayout:
             else: raise Refused('layout contains an unsupported special file')
             node = {'type': kind, 'scope_identity': cls.identity(info),
                     'identity': ClosedCapture.identity(info), 'xattrs': ClosedCapture.attrs(path)}
-            if kind == 'file':
-                groups.setdefault((info.st_dev, info.st_ino), []).append(str(path))
-            elif kind == 'symlink':
+            if kind == 'symlink':
                 node['target'] = os.readlink(path)
-            elif kind == 'directory':
-                node['children'] = children(path)
+            return node, info
+        def entry(path):
+            return build(path, path.lstat())
+        def scan(path):
+            # What a directory's parent reads of it is only that it is one: the directory is read, whole, when it is visited.
+            info = path.lstat()
+            return None if stat.S_ISDIR(info.st_mode) else build(path, info)
+        def record(path, node, info):
+            if node['type'] == 'file':
+                groups.setdefault((info.st_dev, info.st_ino), []).append(str(path))
             nodes[str(path)] = node
-            if kind == 'directory':
-                for name in node['children']:
-                    walk(path / name)
-            check(path, node)
-        def check(path, node):
-            if cls.identity(path.lstat()) != node['scope_identity']:
-                raise Refused('live layout namespace changed during inspection')
-            if node['type'] == 'symlink' and os.readlink(path) != node['target']:
-                raise Refused('live layout symlink target changed during inspection')
-            if node['type'] == 'directory' and children(path) != node['children']:
-                raise Refused('live layout directory membership changed during inspection')
-        try:
-            for name in roots:
-                path = Path(name)
-                if os.path.lexists(path): walk(path)
-                else: absent.append(name)
-            for name, node in nodes.items():
-                check(Path(name), node)
-            if any(os.path.lexists(name) for name in absent):
-                raise Refused('live layout absent source appeared during inspection')
-            # Refresh root/ancestor/mount/physical-disjoint checks after the
-            # complete namespace walk too. No mutable file data is frozen.
-            restore_sources(specs, backup, missing=missing)
-            hardlinks = ClosedCapture.close_links(nodes, groups, roots)
-        except OSError as exc:
-            raise Refused('complete live layout namespace is unreadable or changed') from exc
-        return {'roots': roots, 'nodes': nodes, 'absent': sorted(absent),
-                'hardlinks': hardlinks, 'sealed': False, 'purpose': 'live-layout-only'}
+        def visit(path):
+            wait, cause = cls.DIR_WAIT_FIRST, None
+            for attempt in range(1, cls.DIR_ROUNDS + 1):
+                # A directory that is gone raises FileNotFoundError here: its parent (or inspect, for a root) decides what that
+                # means. The directory itself is read again every round, so one replaced by a file or a link is read as that.
+                node, info = entry(path)
+                if node['type'] != 'directory':
+                    record(path, node, info)
+                    return
+                try:
+                    names = children(path)
+                    found = {name: scan(path / name) for name in names}
+                    if children(path) != names:
+                        cause = cls.MEMBERSHIP
+                    elif cls.stable(cls.identity(path.lstat())) != cls.stable(node['scope_identity']):
+                        cause = cls.NAMESPACE
+                    else:
+                        cause = None
+                except FileNotFoundError:
+                    # An entry listed a moment ago was gone when it was read: the listing was already stale.
+                    cause = cls.UNREADABLE
+                if cause is None:
+                    break
+                if attempt < cls.DIR_ROUNDS:
+                    time.sleep(wait)
+                    wait *= 2
+            else:
+                raise Refused(cls.unsettled(cause, purpose, roots, path, cls.DIR_ROUNDS))
+            node['children'] = names
+            record(path, node, info)
+            for name in names:
+                if found[name] is not None:
+                    record(path / name, *found[name])
+                    continue
+                try:
+                    visit(path / name)
+                except FileNotFoundError:
+                    pass  # a directory that went away after its parent was read: not recorded, as if it had gone a moment later
+        for name in roots:
+            path = Path(name)
+            if os.path.lexists(path): visit(path)
+            else: absent.append(name)
+        return nodes, groups, absent
+
+    @classmethod
+    def moved_directory(cls, nodes):
+        """The first recorded directory that is no longer the inode (and kind) it was read as, else None.
+
+        The per-directory read follows paths; a directory swapped for a link after its own read would let every path below it
+        be read through something else. This is the check of that, and only of that: entries, link counts and everything
+        beneath a directory are churn.
+        """
+        for name, node in nodes.items():
+            if node['type'] != 'directory':
+                continue
+            try:
+                if cls.stable(cls.identity(os.lstat(name))) != cls.stable(node['scope_identity']):
+                    return name
+            except FileNotFoundError:
+                return name
+        return None
+
+    @classmethod
+    def inspect(cls, specs, backup, missing=(), *, purpose):
+        if purpose not in cls.PURPOSES:
+            raise ValueError('unknown live layout purpose')
+        restore_sources(specs, backup, missing=missing)
+        roots = {str(path_shape(name, kind, missing=name in missing)): kind for name, kind in specs.items()}
+        for attempt in range(1, cls.WALK_ATTEMPTS + 1):
+            try:
+                nodes, groups, absent = cls.walk(roots, purpose)
+                moved = cls.moved_directory(nodes)
+                if moved is not None:
+                    if attempt < cls.WALK_ATTEMPTS:
+                        continue
+                    raise Refused(cls.unsettled(cls.NAMESPACE, purpose, roots, moved, attempt))
+                if any(os.path.lexists(name) for name in absent):
+                    raise Refused('live layout absent source appeared during inspection')
+                # Refresh root/ancestor/mount/physical-disjoint checks after the
+                # complete namespace walk too. No mutable file data is frozen.
+                restore_sources(specs, backup, missing=missing)
+                try:
+                    hardlinks = ClosedCapture.close_links(nodes, groups, roots)
+                except Refused:
+                    # Aliases and link targets relate entries read at different moments; the walk is repeated before the
+                    # inconsistency is believed. A persistent one (an outside alias, an escaping link) fails every attempt
+                    # with the same closure text.
+                    if attempt < cls.WALK_ATTEMPTS:
+                        continue
+                    raise
+            except OSError as exc:
+                raise Refused('complete live layout namespace is unreadable or changed') from exc
+            return {'roots': roots, 'nodes': nodes, 'absent': sorted(absent),
+                    'hardlinks': hardlinks, 'sealed': False, 'purpose': 'live-layout-only'}
 
 
 def agent_socket_gate(capture, stopped=False, preserved=None):
@@ -2362,7 +2510,7 @@ class ReaderSource:
 
     def __init__(self, source, backup, proc=Path('/proc'), missing=()):
         self.source, self.backup, self.proc = canonical(source), backup, Path(proc)
-        self.layout = ScopeLayout.inspect({str(self.source): 'directory'}, backup, missing=missing)
+        self.layout = ScopeLayout.inspect({str(self.source): 'directory'}, backup, missing=missing, purpose='reader-source')
         # Explicit host/process mount namespaces: pure projection, not restore
         # policy or an assumption that container paths use host spelling.
         self.mounts = MountTable((self.proc / 'self/mountinfo').read_text())
@@ -4245,7 +4393,7 @@ def preview_tools(value, owner, operation, checker, tools):
     marker=HostWriter().active()
     if marker!={'owner':owner,'component':'central','mode':'apply'}:
         raise Refused('preview assets lack the genuine central writer')
-    ScopeLayout.inspect({str(path):'directory'},ROOT)
+    ScopeLayout.inspect({str(path):'directory'},ROOT,purpose='preview-tools')
     if set(os.listdir(path))!=names:raise Refused('preview source member set differs')
     # Bind all three members before importing any desired source bytes.
     for name in sorted(names):
@@ -4376,7 +4524,7 @@ class Reader:
         state = state if state is not None else self.t.discover()
         source = self.source(state)
         missing = (source,) if not Path(source).exists() and state.get('phase') == 'recovering' else ()
-        layout = ScopeLayout.inspect({source: 'directory'}, self.t.root, missing=missing)
+        layout = ScopeLayout.inspect({source: 'directory'}, self.t.root, missing=missing, purpose='reader-source')
         mounts = MountTable()
         observed = self.observe(loaded=loaded)
         result = ReaderNamespace(source, self.SPOOL, layout, mounts, self.CONFIG).resources(observed)
@@ -4623,7 +4771,7 @@ class Reader:
             raise Refused('owned reader profile source differs from the actual volume')
         if self.SPOOL.exists():
             restore_sources(dict({path: 'directory' for path in state['paths']}, **{str(self.SPOOL): 'directory'}), self.t.root)
-            ScopeLayout.inspect({str(self.SPOOL): 'directory'}, self.t.root)
+            ScopeLayout.inspect({str(self.SPOOL): 'directory'}, self.t.root, purpose='reader-spool')
             data = ReaderData(self.SPOOL)
             try:
                 # Live admission is namespace-only. File data may still change.
@@ -4781,7 +4929,7 @@ class Reader:
         value = self.use(item)
         if not value.get('spool_identity'):
             return {'cursor_identity':None, 'cursor':{}, 'checkpoint':None}
-        ScopeLayout.inspect({str(self.SPOOL): 'directory'}, self.t.root)
+        ScopeLayout.inspect({str(self.SPOOL): 'directory'}, self.t.root, purpose='reader-spool')
         data = ReaderData(self.SPOOL)
         try:
             if data.stamp != value['spool_identity']:
@@ -6116,7 +6264,7 @@ class Central(Transaction):
         if set(item['paths']) != expected_paths:
             raise Refused('recovery source paths escaped the recorded owned project')
         restore_sources({path: 'directory' for path in item['paths']}, self.root, missing=item['paths'])
-        ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root, missing=item['paths'])
+        ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root, missing=item['paths'], purpose='central-recovery-scope')
 
     def validate_restore_scope(self, item):
         self.validate_project_scope(item)
@@ -6157,7 +6305,7 @@ class Central(Transaction):
         self.wait(item['version'], item['images'])
         self.check_data(item['data'])
         self.canary()
-        ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+        ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root, purpose='central-pre-switch')
         if left_stopped:
             # The stack is back, so producers are available again; the journal and writer stay until the reader
             # runs and a rerun of recovery adopts it (the reader proofs below need a running reader).
@@ -6176,7 +6324,7 @@ class Central(Transaction):
         if digest(item['compose']) != expected_hash:
             raise Refused('finalized Compose configuration no longer matches its durable version selectors')
         self.validate_persisted_graph(item, target=item['phase'] == 'committed')
-        ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+        ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root, purpose='central-finalized')
         self.check_data(item['data'])
         if 'reader' in item:
             self.reader.final(item)
@@ -6267,7 +6415,7 @@ class Central(Transaction):
         self.wait(item['version'], item['images'])
         self.check_data(item['data'])
         self.canary()
-        ScopeLayout.inspect(item['capture']['roots'], self.root)
+        ScopeLayout.inspect(item['capture']['roots'], self.root, purpose='central-restored')
         self.final_reader(item, restored=True)
         self.finish(item, 'recovered')
 
@@ -6421,7 +6569,7 @@ class Central(Transaction):
             state['reader'] = self.reader.admit(state, preview)
             observers.recheck(known)
             state['previous_reader_receipt'] = ReplayReceipt(self).inspect()
-            state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root)
+            state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root, purpose='central-admission')
             image_bytes = sum(image['size'] for image in state['images'].values())
             if state['reader']['mode'] != 'never':
                 image_bytes += 768 * 1024 ** 2  # bounded queue evidence + memory-save/cursor allowance
@@ -6457,11 +6605,11 @@ class Central(Transaction):
             self.capacity(state['paths'], extra_bytes=image_bytes)
             state['target_version'] = target
             state['target_images'] = target_images
-            state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root)
+            state['admission_capture'] = ScopeLayout.inspect({path: 'directory' for path in state['paths']}, self.root, purpose='central-admission')
             item = self.begin(owner, state)
             try:
                 self.retain_images(item)
-                ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+                ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root, purpose='central-pre-stop')
                 for entry in item.get('observers', ()):
                     if entry['state'] == 'admitted':
                         entry['state'] = 'stop-intent'  # durable in the same write as `stopping`, before any stop
@@ -6503,7 +6651,7 @@ class Central(Transaction):
                 self.wait(target, target_images)
                 self.check_data(item['data'])
                 item['canary'] = self.canary()
-                ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root)
+                ScopeLayout.inspect({path: 'directory' for path in item['paths']}, self.root, purpose='central-post-switch')
                 self.final_reader(item)
                 self.finish(item, 'committed')
                 result = {'changed': True, 'version': target, 'directory': item['directory'], 'backup': item['backup']}
@@ -7111,7 +7259,7 @@ class Agent(Transaction):
         path_shape(Path('/etc/audit/plugins.d/af_wazuh.conf').parent, 'directory')
         missing = tuple(specs) if recovery else tuple(name for name in specs if name != '/var/ossec')
         capture = (ClosedCapture.take(specs, self.root, missing=missing, sealed=True) if sealed
-                   else ScopeLayout.inspect(specs, self.root, missing=missing))
+                   else ScopeLayout.inspect(specs, self.root, missing=missing, purpose='agent-capture'))
         capture['managed_files'] = self.managed_files(capture, missing=recovery)
         plugin = str(Path('/etc/audit/plugins.d/af_wazuh.conf'))
         if plugin in capture['nodes'] and not recovery:
@@ -7131,7 +7279,8 @@ class Agent(Transaction):
         # preserving only an alias would omit their effective old contents.
         if capture is None:
             capture = ScopeLayout.inspect(self.source_specs(), self.root, missing=tuple(self.source_specs()) if missing else
-                                         tuple(name for name in self.source_specs() if name != '/var/ossec'))
+                                         tuple(name for name in self.source_specs() if name != '/var/ossec'),
+                                         purpose='agent-managed')
         managed = {}
         for filename in ('/var/ossec/etc/client.keys', '/var/ossec/etc/ossec.conf'):
             try:
