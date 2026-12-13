@@ -139,7 +139,7 @@ indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢�
 怎麼處置：先確認是哪個目錄在變（通常是 alerts 的當日目錄或 indexer 的資料目錄，持續被寫入）。這個拒絕發生在停機前（`central-admission`、`central-pre-stop`）時沒有改動任何東西，
 稍後重跑 `--preview-only` 再升級即可，不要為此改 coordinator。發生在回復階段（`central-recovery-scope`、`central-pre-switch`、`central-restored`）時，
 指令會說回復也失敗，journal 與 host writer 保留，依 §5.6 處理；重跑回復時若 journal 證明還原已完成，只會啟動並重新驗證，不會再還原一次。
-**限制**：走訪期間在樹外新建、指向樹內檔案的 hardlink 別名，從尚未讀的目錄 rename 進已讀過的目錄的檔案或子樹，以及被掃描之後換成新 inode 的檔案，不會被「那一次」走訪發現（舊的檢查會拒絕它們，這是放寬的代價）：由下一次 live inspection（停機前一定有一次）與停機後的冷備份兜底；這份 layout 沒有讀取者把它當整棵樹的快照（reader 使用 inode 時以嚴格 identity 重新證明，agent 的受管檔案以嚴格 identity 重驗），所以不會因此錯放。整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；真實主機上走完一棵樹要多久、alerts 目錄的變動有多快都沒有量測，
+**限制**：走訪期間在樹外新建、指向樹內檔案的 hardlink 別名，從尚未讀的目錄 rename 進已讀過的目錄的檔案或子樹，以及被掃描之後換成新 inode 的檔案，不會被「那一次」走訪發現（舊的檢查會拒絕它們，這是放寬的代價）：由下一次 live inspection（停機前一定有一次）與停機後的冷備份兜底；檢查過的讀取者中，`admission_capture` 沒有讀取者，agent 的受管檔案以嚴格 identity 重驗，reader 的 FD 分類在使用時以 inode 重新證明；但 reader 的來源檔案集合（`ReaderSource.groups`、`ReaderNamespace` 的 inode 集合）與 agent 的 socket 閘門會把 layout 當成「哪些檔案或 socket 存在」的集合使用：被漏掉的檔案在來源內的路徑上仍然 fail-closed，只有「來源外的 hardlink 別名」與「走訪期間在已讀目錄新建的 socket」會在那一次走訪被略過，同樣由下一次 live inspection 與停機後的冷備份兜底（這是從程式讀出的結論，沒有端到端重現）。整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；真實主機上走完一棵樹要多久、alerts 目錄的變動有多快都沒有量測，
 這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
 

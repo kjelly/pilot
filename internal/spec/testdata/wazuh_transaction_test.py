@@ -3470,10 +3470,12 @@ class LiveLayoutChurnTests(LayoutHarness):
 
     def test_a_file_or_subtree_moved_into_a_directory_already_read_is_left_to_the_next_check_and_the_cold_capture(self):
         # Same class as the outside alias above: a move from a directory not read yet into one that was read is not in the layout
-        # of this walk (the old walk refused it through the directory's changed listing). Nothing consumes the layout as a
-        # snapshot (admission_capture has no reader; ReaderSource proves its inodes again when it uses them; agent managed
-        # files are re-verified with their strict identity), and the next live inspection (one precedes the stop) and the cold
-        # capture of the stopped stack see it.
+        # of this walk (the old walk refused it through the directory's changed listing). The consumers that were checked
+        # do not treat the layout as a snapshot (admission_capture has no reader; ReaderSource classifies a descriptor by its
+        # inode when it uses it; agent managed files are re-verified with their strict identity), but ReaderSource.groups,
+        # ReaderNamespace's inode set and agent_socket_gate read it as a set of what exists, so a file this walk missed is only
+        # tolerated off the source paths (an outside alias, a socket created after its directory was read). The next live
+        # inspection (one precedes the stop) and the cold capture of the stopped stack see it.
         for what in ('file', 'subtree'):
             def build(base):
                 tree = LiveTree(base)
