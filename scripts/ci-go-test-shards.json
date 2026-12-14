@@ -2,7 +2,7 @@
   "schema_version": 1,
   "groups": {
     "spec": {"package": "github.com/kjelly/pilot/internal/spec", "shards": 4},
-    "cmd": {"package": "github.com/kjelly/pilot/cmd/pilot/cmd", "shards": 2},
+    "cmd": {"package": "github.com/kjelly/pilot/cmd/pilot/cmd", "shards": 3},
     "rest": {"package": null, "shards": 1}
   }
 }

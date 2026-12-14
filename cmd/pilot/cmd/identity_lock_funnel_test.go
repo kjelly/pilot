@@ -1507,6 +1507,10 @@ func TestIdentityLockLintFailsOnMutationsOfTheRealFunnels(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			// Each mutation lints its own copy of the sources (mutate copies the map; real is only read), and the
+			// lint keeps no state between calls, so the about 40 mutations run in parallel: run one after another
+			// they took 464 s of the cmd shard (main run 49222216276), most of the slowest shard's critical path.
+			t.Parallel()
 			p := allIdentityLockProblems(t, mutate(t, tc.file, tc.old, tc.repl))
 			if len(p) == 0 {
 				t.Fatal("the lint reported nothing for the mutated source")
