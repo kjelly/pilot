@@ -176,7 +176,7 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
 舊版對**每個** process 一律在 FD 超過 4096 時拒絕，所以健康的 Indexer 也讓升級在 preview 就被拒絕（只有 `source FD count exceeds bound` 一句，看不出是誰）。現在：
 
 - **歸類的上限**：一個 process 每一輪「通過便宜的前置篩選、需要再讀 fdinfo 與 mount 資料」的 FD 超過 **16384** 個就拒絕（`FD_EXPENSIVE_BOUND`）。
-  目錄、socket、不同檔案系統的一般檔案這類一看就與 source 無關的 FD 不計入，所以大部分的 FD 不佔這個額度；Indexer 的 shard 檔案與 source 在同一個檔案系統，會計入。
+  目錄、socket、不同檔案系統的一般檔案這類一看就與 source 無關的 FD 不計入，所以大部分的 FD 不佔這個額度；Indexer 的 shard 檔案在 Docker volume 與 source 同一個檔案系統時會計入。
   這個上限的時間估算只適用於**每個 process、每一輪、與 source 無關的 FD**：本機量測每個約 0.07–0.1 ms，16,384 個一輪約 1.2–1.7 秒。
   與 source 相關的 FD（alerts 檔的別名）走另一條較貴的路徑，本機量測每個約 0.9 ms（舊版約 1.6 ms），不同 process 的成本會加總，**沒有總量上限，這個上限也不涵蓋它**；
   握著大量相關 FD 的 process 反正會在分類之後被 `unowned process…` 或 `orphan…` 拒絕，所以這個成本只會花在本來就要被拒絕的 stack 上。
@@ -196,12 +196,12 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
   先確認那個 process 是不是 Indexer、它為什麼開了這麼多檔案（shard 數、保留政策）；**不需要為了舊的 4096 而改 Indexer 的保留設定**，計入歸類額度的 FD 在 16384 個以內就不會被這個上限拒絕。
   **確實超過 16384 時，唯一的出路是讓那個 process 開著的 shard 變少**（原則：減少 Indexer 同時開啟的 shard，例如關閉或依保留策略刪除舊的 index；這是 Indexer 的維運，pilot 不替你做，本文也沒有演練過任何一種做法），之後重跑 `--preview-only`。
   這個上限是固定常數，沒有旗標或變數可以調整：更大的 stack 仍然會被拒絕並指名 process，請把拒絕文字回報（kjelly/pilot#589）。
-  在 admission 與預覽（還沒停機）時被拒絕，沒有改動任何東西。同一個掃描在 pause、cold_ready 與 resume 時也會執行，那時是套用階段、Indexer 已經停止；
+  在 admission 與預覽（還沒停機）時被拒絕，沒有改動任何東西（**例外**：FD 超過 8192 的 process 會讓預覽清理 helper 也拒絕並留下 host writer 與預覽 scope，見下面的限制 (1)）。同一個掃描在 pause、cold_ready 與 resume 時也會執行，那時是套用階段、Indexer 已經停止；
   admission 通過之後才有某個 process 長到超過上限的情況沒有演練過，那種拒絕發生在停機之後，依 §5.6 處理。
 - 同一個 process 的 FD 在掃描期間一直新增或關閉、整輪都沒穩定時，拒絕的是另一句 `source FD set changed during bounded classification`（#326，文字與以前相同），不是這一句。
 
 **限制**（記的是現狀）：(1) 預覽用的 helper（`playbooks/files/pilot-wazuh-delivery` 的預覽清理，位元組被 #502 釘住）有自己另一組固定的上限（8192 個 process、一個 process 8192 個 FD、一個 cmdline 65536 位元組），
-這一次沒有改；一台 FD 數超過 8192 的 process 仍可能讓那個 helper 的預覽清理拒絕，而且那個拒絕可能讓 host writer 留在主機上（追蹤：kjelly/pilot#593）。
+這一次沒有改；一台 FD 數超過 8192 的 process 仍可能讓那個 helper 的預覽清理拒絕，而且那個拒絕可能讓 host writer 留在主機上（追蹤：kjelly/pilot#593）。這一點已在 target 上用一個 17,000 個 FD 的 process 觀察到（修正前與修正後的結果相同）：預覽拒絕之後主機留著 `writer-active.json` 與一個預覽 scope，之後的 hotfix 在唯讀偵測就被 `active Wazuh writer prevents a stable external read` 拒絕；CLI 仍印「沒有變更任何東西」，那一句在這種情況不成立。復原這個狀態沒有演練過。
 (2) 已被輪替刪除的 alerts 檔仍被 `wazuh-csyslogd` 握著時，由 `orphan or unknown protected source FD` 拒絕，這是刻意不放寬的規則，不在這次範圍（追蹤：kjelly/pilot#592）。
 Issue #589 的回報者在這個上限之外還遇到這第二個拒絕：被輪替刪除的 alerts 檔被落後的 producer（例如 `wazuh-csyslogd`）持有時，admission 拒絕；
 回報者的主機是重啟 manager container，讓 csyslogd 改持有現行檔案之後通過。這是 pilot **沒有驗證過**的人工處置，而且重啟可能讓 csyslogd 對舊檔尚未轉送的尾段遺失，所以本文不把它當成建議做法。
