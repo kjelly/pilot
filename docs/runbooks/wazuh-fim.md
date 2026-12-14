@@ -401,6 +401,37 @@ spec 的 Command/Expected 欄位是跨主機共用的固定字串，沒辦法知
 「站台特定的設定值是什麼」——只要一個變數變成「允許逐站台/逐主機不同」，
 所有依賴該變數具體值的 checklist row 都要重新檢視是不是綁死了字面值。
 
+### 5.5 agent 受控升級的回復重跑（Issue #581）
+
+受控升級失敗後，回復在同一次 run 的 rescue 裡做：重新安裝留存的舊套件、還原冷備份的封存檔，然後證明 pin、hook、audit、
+服務與 enrollment identity 都回到原狀。這些證明之一失敗時，run 失敗，交易 journal
+（`/var/backups/pilot/wazuh/agent-active.json`）保留在 `recovering`，由操作者以同一個 owner 重跑回復
+（owner、writer 與 `wazuh_recovery_owner` 的要求見 spec 的 ownership 契約）。
+
+**重跑做什麼**取決於 journal 有沒有 `restored_archives`（還原的最後一步完成之後、其後的證明之前，由 coordinator 寫入一次，
+內容是這次交易各封存檔的 SHA-256）：
+
+- **有**：還原已經完成，重跑**不再重新安裝**留存的舊套件、**不再還原**封存檔，所以還原之後 agent 或操作者寫進
+  `/var/ossec` 的東西保留。它只做：確認已安裝的套件仍是留存的那一個（不是就在停止 agent 之前拒絕，
+  `old exact package has not been reinstalled`）、**停止 agent**（只影響可用性，證明要在停止狀態下做）、
+  重做 pin、hook、audit、服務與 identity 的證明。證明失敗就拒絕，保留 journal 與資料，修好原因後再重跑。
+- **沒有**（還原做到一半被打斷、失敗發生在還原的任何一步〔解開封存檔、移除舊版不存在的來源、保護、重建 hardlink〕、
+  或這份 journal 是修正前的 coordinator 留下的）：與以前相同，重新安裝留存的舊套件並完整還原，還原之後才寫入的東西會被清掉。
+- 不要對同一份 journal 混用修正前與修正後的 coordinator：修正前的 coordinator 不認得這筆紀錄（多出的欄位會被忽略），
+  會再重新安裝並再還原一次。
+
+**identity 證明失敗**（`agent enrollment identity changed`）：還原完成之後 `client.keys` 的 SHA-256 不等於交易開始時
+journal 記錄的 `keys`（例如還原後的 agent 啟動又重新註冊，或有人改了它）。重跑不會自動把它還原回去（再還原一次會把還原之後
+寫入的其他東西也清掉），而是每次都以同一個原因拒絕，資料保留，直到 `client.keys` 回到原本的內容。處理方式（依 coordinator 的
+程式與原生測試寫成，**本變更沒有在 target 實跑這些步驟**）：
+
+1. 先在 manager 上確認原本的 agent ID 與名稱仍在登記表裡（`agent_control -l`）。原本的登記已被取代、不存在時，放回舊的
+   `client.keys` 只會得到一個 manager 不認得的 identity：保留現場，不要放回，先詢問。
+2. 停止 `wazuh-agent`。從這次交易的冷備份取回原本的 `client.keys`：journal 的 `archives` 裡 `path` 為 `/var/ossec` 的那一筆
+   （檔名 `agent-state-<序號>.tar`，在 `/var/backups/pilot/wazuh/agent-<owner>/`），只取出 `ossec/etc/client.keys`，
+   保留擁有者與權限，確認它的 SHA-256 等於 journal 的 `keys`。
+3. 以同一個 owner 重跑回復：它停止 agent、重做證明（不重新安裝、不再還原）、再啟動並完成。
+
 ---
 
 ## 6. 常見問題
