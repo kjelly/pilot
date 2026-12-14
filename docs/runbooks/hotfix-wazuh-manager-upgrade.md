@@ -169,6 +169,36 @@ reader 的 FD link count 比對不是這個情況的獨立兜底（它比的是�
 這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
 
+### process 的 FD 表太大（coordinator 的 source FD 上限，kjelly/pilot#589）
+
+coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 process 打開的檔案（`/proc/<pid>/fd`），確認沒有不明的 process 握著 Wazuh 的 alerts 檔（§3 的「不明 process」）。
+資料量大的 stack 裡，Indexer 一個 process 就開了數千個 FD（每個開啟的 shard 約 9.5 個，一台量過的 production stack 約 4,550 個，index 與 shard 越多越多），
+舊版對**每個** process 一律在 FD 超過 4096 時拒絕，所以健康的 Indexer 也讓升級在 preview 就被拒絕（只有 `source FD count exceeds bound` 一句，看不出是誰）。現在：
+
+- **歸類的上限**：一個 process 每一輪「通過便宜的前置篩選、需要再讀 fdinfo 與 mount 資料」的 FD 超過 **16384** 個就拒絕（`FD_EXPENSIVE_BOUND`）。
+  目錄、socket、不同檔案系統的一般檔案這類一看就與 source 無關的 FD 不計入，所以大部分的 FD 不佔這個額度；Indexer 的 shard 檔案與 source 在同一個檔案系統，會計入。
+- **表的上限**：`/proc/<pid>/fd` 本身超過 **262144** 個項目就拒絕（`FD_TABLE_BOUND`），讀到超過就停，不會把整張表讀完。
+- 兩個都是 coordinator 的常數，不是 `--timeout`，也不是 inventory 變數，沒有任何旗標可以調整。超過時**一律拒絕，不會略過那個 process**：沒有分類的 FD 無法證明與 source 無關。
+- 與 source 相關的 FD（握著現行 alerts 檔的主機 process、已被刪除而沒有名字的檔案、producer 持有的非 alert 的已刪除 log）不論在表中的哪個位置，分類都與以前相同，
+  拒絕的文字也相同（`unowned process retains a Wazuh producer source FD`、`orphan or unknown protected source FD`）。
+
+超過上限時的拒絕文字：
+
+`central refused: source FD count exceeds bound: pid=<pid> comm=[<名稱>] exe=[<路徑>] count=<N> bound=<B> kind=classified|table`
+
+- `pid`、`comm`、`exe` 是被拒絕的那個 process（comm 與 exe 經過字元縮減，讀不到時是 `?`）。`kind=classified` 是歸類的上限（`bound=16384`），`kind=table` 是表的上限（`bound=262144`）。
+- `count` 是掃描**停下來**的值，一律是上限加一，**不是**那個 process 真正的 FD 數：coordinator 一超過上限就停，不再數下去。
+- 常見原因是 Indexer 的開啟 shard 數遠超過預期（歸類的 16384 約等於 1,700 個 shard 的量；留有餘裕的估算，推導在 `ReaderSource.FD_EXPENSIVE_BOUND` 的註解）。
+  這時 pilot 不會替你調整任何東西：先確認那個 process 是不是 Indexer、它為什麼開了這麼多檔案（shard 數、保留政策），再重跑 `--preview-only`；不需要為了舊的 4096 而改 Indexer 的保留設定。
+  拒絕發生在停機前，沒有改動任何東西。
+- 同一個 process 的 FD 在掃描期間一直新增或關閉、整輪都沒穩定時，拒絕的是另一句 `source FD set changed during bounded classification`（#326，文字與以前相同），不是這一句。
+
+**限制**（記的是現狀）：(1) 預覽用的 helper（`playbooks/files/pilot-wazuh-delivery` 的預覽清理，位元組被 #502 釘住）有自己另一組固定的上限（8192 個 process、一個 process 8192 個 FD、一個 cmdline 65536 位元組），
+這一次沒有改；一台 FD 數超過 8192 的 process 仍可能讓那個 helper 的預覽清理拒絕，而且那個拒絕可能讓 host writer 留在主機上（追蹤：kjelly/pilot#593）。
+(2) 已被輪替刪除的 alerts 檔仍被 `wazuh-csyslogd` 握著時，由 `orphan or unknown protected source FD` 拒絕，這是刻意不放寬的規則，不在這次範圍（追蹤：kjelly/pilot#592）。
+(3) 這一段的文字與行為由本機的 Python harness（合成的 /proc 與真實 /proc 上的 child process）與 Go 的 fixture 測試鎖住，這個拒絕文字**沒有在真實主機上被觸發過**；
+production 主機上 FD 的實際變動速度沒有量測，target 上的結果以 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
+
 ### 備份不會自動清除
 
 每次升級嘗試（含失敗後回復）在 `/var/backups/pilot/wazuh/central-<owner>` 留下一份完整冷備份：4.14.1 → 4.14.11 在上述測試資料集上量到約 9.1 GB

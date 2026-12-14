@@ -215,6 +215,12 @@ class TypedErrorContractTests(unittest.TestCase):
             # cut), the round count and the changed descriptor NUMBERS (digits), at most 280 characters in all; cmdline, environ,
             # cwd and FD link targets are never read (FdTableSettlingTests.test_the_refusal_never_carries_what_it_must_not_read).
             ('ReaderSource.fds', 'self.unsettled(pid, moved)'),
+            # kjelly/pilot#589: a process whose FD table is too big to classify. The fixed prefix, then ReaderSource.who (pid, comm and
+            # exe, each reduced to typed_error's alphabet and cut), `count=`, `bound=` and `kind=` with two integers and one of the two
+            # words table or classified: at most 220 characters (FdBoundTests). The two call sites are the listing of the table
+            # against FD_TABLE_BOUND and the expensive stage of one descriptor against FD_EXPENSIVE_BOUND.
+            ('ReaderSource.listing', "self.exceeds(pid, len(names), self.FD_TABLE_BOUND, 'table')"),
+            ('ReaderSource.descriptor', "self.exceeds(pid, cycle.expensive, self.FD_EXPENSIVE_BOUND, 'classified')"),
             # kjelly/pilot#578: a refusal of the live layout. Always one of the five fixed texts of ScopeLayout (MEMBERSHIP,
             # NAMESPACE, UNREADABLE, SPECIAL, ABSENT; or, for a Refused that came from restore_sources or the closure, that
             # Refused's own fixed text), then `[<purpose>]`, then where it is known `<root>:<directory>` and `rounds=<n>`: the
@@ -285,6 +291,8 @@ class TypedErrorContractTests(unittest.TestCase):
 class ProcFdTableScanTests(unittest.TestCase):
     """kjelly/pilot#326: every walk over a process's descriptor directory goes through ReaderSource.fds, where it is bounded, backed
     off and refused with the process named. A second, unreviewed scan would bring back the immediate retry and the anonymous refusal.
+    The listing itself is one method of that class, ReaderSource.listing (kjelly/pilot#589), which refuses a table over
+    FD_TABLE_BOUND without reading the rest of it; fds() reads the directory only through it.
 
     The guard reads the coordinator's syntax tree for calls that iterate a directory (iterdir, listdir, scandir, glob, rglob, iglob,
     walk) whose path mentions an ``fd`` or ``fdinfo`` component, directly or through a name assigned from such a path in the same
@@ -296,7 +304,7 @@ class ProcFdTableScanTests(unittest.TestCase):
     locked by FdTableSettlingTests and LiveFdTableTests. What this adds is that a NEW scan cannot appear unreviewed.
     """
     SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
-    SCAN = 'ReaderSource.fds'
+    SCAN = 'ReaderSource.listing'
     ITERATING = {'iterdir', 'listdir', 'scandir', 'glob', 'rglob', 'iglob', 'walk'}
     COMPONENTS = {'fd', 'fdinfo'}
     # Reviewed scans outside ReaderSource.fds; each says why it is not the closed-set classification of #326.
@@ -363,8 +371,8 @@ class ProcFdTableScanTests(unittest.TestCase):
         owners = {scope for scope, _ in scans}
         self.assertIn(self.SCAN, owners, 'the guard must see the classification scan it protects')
         self.assertEqual(self.unreviewed(source), [],
-                         'a new walk over /proc/<pid>/fd must go through ReaderSource.fds (bounded, backed off, names the '
-                         'process), or be listed in ALLOWED with the reason it is not the same scan')
+                         'a new walk over /proc/<pid>/fd must go through ReaderSource.fds and so ReaderSource.listing (bounded, '
+                         'backed off, names the process), or be listed in ALLOWED with the reason it is not the same scan')
         self.assertEqual(sorted(set(self.ALLOWED) - owners), [], 'an ALLOWED entry whose scan is gone must be deleted')
         for scope, reason in self.ALLOWED.items():
             self.assertRegex(reason, r'#[0-9]+', scope + ': the reason names the issue that reviewed it')
@@ -373,6 +381,17 @@ class ProcFdTableScanTests(unittest.TestCase):
         source = self.SOURCE.read_text()
         extra = "\n\ndef extra(pid):\n    return sorted(path.name for path in (Path('/proc') / str(pid) / 'fd').iterdir())\n"
         self.assertEqual(self.unreviewed(source + extra), ['extra'])
+
+    def test_the_classification_reads_the_table_only_through_the_bounded_listing(self):
+        # The round lists the table before it classifies and again after: both are ReaderSource.listing, and fds() names no
+        # directory of its own.
+        tree = ast.parse(self.SOURCE.read_text())
+        klass = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == 'ReaderSource')
+        fds = next(node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == 'fds')
+        listed = [node for node in ast.walk(fds) if isinstance(node, ast.Call) and ast.unparse(node.func) == 'self.listing']
+        self.assertEqual(len(listed), 2, 'the listing before the round and the one after it')
+        self.assertFalse([node for node in ast.walk(fds) if isinstance(node, ast.Attribute) and node.attr in self.ITERATING],
+                         'fds() must not iterate a directory itself')
 
     def test_the_guard_fires_on_what_it_must_catch_and_passes_what_it_must_not(self):
         fires = {
@@ -412,10 +431,200 @@ class ProcFdTableScanTests(unittest.TestCase):
         for name, source in passes.items():
             with self.subTest(passes=name):
                 self.assertEqual(self.scans(source), [])
-        # The reviewed exception is exactly the function it names, and the bounded scan is the one allowed owner.
+        # The reviewed exception is exactly the function it names, and the bounded listing is the one allowed owner. A scan inside
+        # fds() itself is no longer the bounded one: it would read the whole table before any bound applied.
         self.assertEqual(self.unreviewed("def agent_socket_gate(p):\n    return list((p / 'fd').iterdir())\n"), [])
-        self.assertEqual(self.unreviewed("class ReaderSource:\n    def fds(self, p):\n        return list((p / 'fd').iterdir())\n"), [])
+        self.assertEqual(self.unreviewed("class ReaderSource:\n    def listing(self, p):\n        return list((p / 'fd').iterdir())\n"), [])
+        self.assertEqual(self.unreviewed("class ReaderSource:\n    def fds(self, p):\n        return list((p / 'fd').iterdir())\n"),
+                         ['ReaderSource.fds'])
         self.assertEqual(self.unreviewed("def elsewhere(p):\n    return list((p / 'fd').iterdir())\n"), ['elsewhere'])
+
+
+class ProcLengthBoundGuardTests(unittest.TestCase):
+    """kjelly/pilot#589 (class fixed-bound-below-the-normal-state-it-inspects): no helper under playbooks/ refuses a /proc scan for
+    the SIZE of what it listed, against a number written into the comparison.
+
+    The 4096 of ReaderSource.fds refused every process with more entries in its FD directory, before one entry was classified, and a
+    healthy Indexer of a production stack holds about 4,550 (one per open shard file; the count only grows with the number of indices).
+    A bound on a /proc listing is a named class constant with its derivation, and it refuses what could not be classified
+    (ReaderSource.FD_EXPENSIVE_BOUND, FD_TABLE_BOUND): never a bare number in a comparison.
+
+    The guard reads every Python helper under playbooks/ (a ``.py`` file, or a file without a suffix whose first line is a python
+    shebang). In each function or method (the outermost one, nested functions included) that iterates a directory of /proc (iterdir,
+    listdir, scandir, glob, rglob, iglob or walk on a path that names /proc, an ``fd`` or ``fdinfo`` component, or a PROC attribute,
+    directly or through a name assigned from one) it flags every comparison of a ``len(...)`` with an integer literal of 1024 or more.
+    It reads text: it cannot see a path built at run time, a bound kept in a variable, or a bound applied by a helper that is
+    called from the scanning function; those need review. A lexical rule over the function, not over one value, is deliberate: it
+    also flags a length taken from something the scan produced, such as the cmdline read of a process.
+    """
+    ROOT = REPO / 'playbooks'
+    LIMIT = 1024
+    ITERATING = ProcFdTableScanTests.ITERATING
+    COMPONENTS = {'fd', 'fdinfo'}
+    # Reviewed sites, each a ratchet: the entry names the file and function and how many comparisons it holds, so a new one in the
+    # same function fails too, and an entry that no longer matches anything must be deleted.
+    ALLOWED = {
+        'playbooks/files/pilot-wazuh-delivery::PreviewTools.remove': (
+            3, '#593: the preview cleanup of the pinned helper (its bytes are pinned by #502) has its own fixed census of 8192 '
+               'processes, 8192 descriptors of one process and 65536 bytes of one cmdline, refused for their size. A separate '
+               'defect from the coordinator scan (a different program, and a refusal that leaves the host writer behind), tracked '
+               'in #593 and not fixed here.'),
+    }
+
+    @classmethod
+    def names_proc(cls, node, tainted):
+        for part in ast.walk(node):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if '/proc' in part.value or cls.COMPONENTS & set(part.value.split('/')): return True
+            if isinstance(part, ast.Attribute) and part.attr.lower() == 'proc': return True
+            if isinstance(part, ast.Name) and (part.id in tainted or part.id.lower() == 'proc'): return True
+        return False
+
+    @classmethod
+    def taint(cls, function):
+        tainted = set()
+        for _ in range(4):
+            for node in ast.walk(function):
+                if isinstance(node, ast.Assign) and cls.names_proc(node.value, tainted):
+                    for target in node.targets:
+                        tainted.update(name.id for name in ast.walk(target) if isinstance(name, ast.Name))
+        return tainted
+
+    @classmethod
+    def scans_proc(cls, function):
+        tainted = cls.taint(function)
+        for call in (node for node in ast.walk(function) if isinstance(node, ast.Call)):
+            func = call.func
+            if isinstance(func, ast.Attribute) and func.attr in cls.ITERATING:
+                if cls.names_proc(func.value, tainted) or any(cls.names_proc(arg, tainted) for arg in call.args): return True
+            if isinstance(func, ast.Name) and func.id in cls.ITERATING and any(cls.names_proc(arg, tainted) for arg in call.args):
+                return True
+        return False
+
+    @classmethod
+    def sized(cls, compare):
+        sides = [compare.left] + compare.comparators
+        length = any(isinstance(side, ast.Call) and isinstance(side.func, ast.Name) and side.func.id == 'len' for side in sides)
+        literal = any(isinstance(side, ast.Constant) and type(side.value) is int and side.value >= cls.LIMIT for side in sides)
+        return length and literal
+
+    @classmethod
+    def found(cls, source):
+        """[(outermost function, line)] of every length compared with a big literal inside a function that scans /proc."""
+        result = []
+        def visit(node, scope):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    name = (scope + '.' if scope else '') + child.name
+                    if cls.scans_proc(child):
+                        result.extend((name, compare.lineno) for compare in ast.walk(child)
+                                      if isinstance(compare, ast.Compare) and cls.sized(compare))
+                elif isinstance(child, ast.ClassDef):
+                    visit(child, (scope + '.' if scope else '') + child.name)
+                else:
+                    visit(child, scope)
+        visit(ast.parse(source), '')
+        return result
+
+    @classmethod
+    def helpers(cls):
+        for path in sorted(cls.ROOT.rglob('*')):
+            if not path.is_file() or path.is_symlink(): continue
+            if path.suffix == '.py':
+                yield path
+            elif path.suffix == '':
+                with path.open('rb') as stream: first = stream.readline(200)
+                if first.startswith(b'#!') and b'python' in first: yield path
+
+    @classmethod
+    def problems(cls, flagged, allowed):
+        """What is wrong with ``flagged`` ({file::function: [lines]}) against the reviewed ``allowed``."""
+        wrong = []
+        for key, lines in sorted(flagged.items()):
+            if key not in allowed:
+                wrong.append('%s compares the length of a /proc listing with a literal of %d or more (line %s): name the bound and '
+                             'derive it, or review it into ALLOWED' % (key, cls.LIMIT, ', '.join(map(str, lines))))
+            elif len(lines) != allowed[key][0]:
+                wrong.append('%s holds %d such comparisons, ALLOWED says %d' % (key, len(lines), allowed[key][0]))
+        for key in sorted(set(allowed) - set(flagged)):
+            wrong.append('%s is in ALLOWED and no longer matches anything: delete the entry' % key)
+        for key, (_, reason) in allowed.items():
+            if not re.search(r'#[0-9]+', reason): wrong.append(key + ': the reason names no issue')
+        return wrong
+
+    @classmethod
+    def tree(cls):
+        flagged = {}
+        for path in cls.helpers():
+            for scope, line in cls.found(path.read_text()):
+                flagged.setdefault(path.relative_to(REPO).as_posix() + '::' + scope, []).append(line)
+        return flagged
+
+    def test_no_helper_refuses_a_proc_scan_for_its_size_against_a_literal(self):
+        files = {path.relative_to(REPO).as_posix() for path in self.helpers()}
+        self.assertIn('playbooks/apply/files/wazuh-transaction.py', files, 'the guard must read the coordinator it protects')
+        self.assertIn('playbooks/files/pilot-wazuh-delivery', files, 'a helper without a suffix is read too')
+        self.assertEqual(self.problems(self.tree(), self.ALLOWED), [])
+
+    def test_the_guard_sees_the_scans_of_the_real_helpers(self):
+        # The coordinator's bounded listing is a /proc scan with no literal bound (what the guard must pass); the delivery helper's
+        # three comparisons are what it must flag.
+        listing = ast.parse((REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text())
+        klass = next(node for node in ast.walk(listing) if isinstance(node, ast.ClassDef) and node.name == 'ReaderSource')
+        function = next(node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == 'listing')
+        self.assertTrue(self.scans_proc(function))
+        self.assertEqual([self.sized(node) for node in ast.walk(function) if isinstance(node, ast.Compare)], [False])
+        self.assertEqual(sorted(self.tree()), ['playbooks/files/pilot-wazuh-delivery::PreviewTools.remove'])
+
+    def test_the_old_bound_of_the_coordinator_is_what_the_guard_fires_on(self):
+        old = ("class ReaderSource:\n    def fds(self, pid):\n        folder = self.proc / str(pid) / 'fd'\n"
+               "        for attempt in range(6):\n            names = sorted(path.name for path in folder.iterdir())\n"
+               "            if len(names) > 4096: raise Refused('source FD count exceeds bound')\n")
+        self.assertEqual([scope for scope, _ in self.found(old)], ['ReaderSource.fds'])
+
+    def test_the_guard_fires_on_what_it_must_catch_and_passes_what_it_must_not(self):
+        fires = {
+            'the old bound': ("class K:\n    def fds(self, pid):\n        names = list((self.proc / str(pid) / 'fd').iterdir())\n"
+                              "        if len(names) > 4096: raise ValueError()\n", 'K.fds'),
+            'the length on the right': ("def a(pid):\n    names = os.listdir('/proc/%d/fd' % pid)\n    return 4096 < len(names)\n", 'a'),
+            'at least': ("def a(pid):\n    names = os.listdir('/proc/%d/fd' % pid)\n    return len(names) >= 8192\n", 'a'),
+            'a process census': ("class K:\n    def a(self):\n        processes = list(self.PROC.iterdir())\n"
+                                 "        if len(processes) > 8192: raise ValueError()\n", 'K.a'),
+            'a length taken from what the scan read': ("def a(pid):\n    for entry in Path('/proc').iterdir():\n"
+                                                       "        raw = (entry / 'cmdline').read_bytes()\n"
+                                                       "        if len(raw) > 65536: raise ValueError()\n", 'a'),
+            'a nested function': ("def a(pid):\n    names = os.listdir('/proc/%d/fd' % pid)\n    def inner():\n"
+                                  "        return len(names) > 4096\n    return inner()\n", 'a'),
+            'exactly the limit': ("def a(pid):\n    return len(os.listdir('/proc/%d/fd' % pid)) == 1024\n", 'a'),
+            'a name assigned from a /proc path': ("def a(pid):\n    base = Path('/proc') / str(pid)\n    folder = base / 'fdinfo'\n"
+                                                  "    names = list(folder.iterdir())\n    return len(names) > 5000\n", 'a'),
+            'glob': ("def a():\n    names = glob.glob('/proc/*/fd/*')\n    return len(names) > 100000\n", 'a'),
+        }
+        for name, (source, scope) in fires.items():
+            with self.subTest(fires=name):
+                self.assertEqual([found for found, _ in self.found(source)], [scope])
+        passes = {
+            'a named constant': "class K:\n    def a(self, pid):\n        names = list((self.proc / str(pid) / 'fd').iterdir())\n"
+                                "        return len(names) > self.FD_TABLE_BOUND\n",
+            'a small literal': "def a(pid):\n    names = os.listdir('/proc/%d/fd' % pid)\n    return len(names) > 8\n",
+            'just under the limit': "def a(pid):\n    return len(os.listdir('/proc/%d/fd' % pid)) > 1023\n",
+            'a directory that is not /proc': "def a(directory):\n    names = sorted(os.listdir(directory))\n    return len(names) > 2048\n",
+            'a variable that is merely called fd': "def a(fd):\n    names = os.listdir(fd)\n    return len(names) > 4096\n",
+            'a literal that is not compared with a length': "def a(pid):\n    names = os.listdir('/proc/%d/fd' % pid)\n    return 4096 + len(names)\n",
+            'a length of a function that scans nothing': "def a(text):\n    return len(text) > 65536\n",
+            'a float': "def a(pid):\n    return len(os.listdir('/proc/%d/fd' % pid)) > 4096.5\n",
+        }
+        for name, source in passes.items():
+            with self.subTest(passes=name):
+                self.assertEqual(self.found(source), [])
+
+    def test_the_ratchet_fails_for_a_new_a_changed_a_stale_and_an_unexplained_entry(self):
+        key = 'playbooks/files/x::K.a'
+        self.assertEqual(self.problems({key: [3, 7]}, {key: (2, 'tracked in #1')}), [])
+        self.assertEqual(len(self.problems({key: [3]}, {})), 1, 'a site nobody reviewed')
+        self.assertEqual(len(self.problems({key: [3, 7, 9]}, {key: (2, 'tracked in #1')})), 1, 'a third comparison in a reviewed function')
+        self.assertEqual(len(self.problems({}, {key: (2, 'tracked in #1')})), 1, 'an entry that matches nothing is stale')
+        self.assertEqual(len(self.problems({key: [3, 7]}, {key: (2, 'no issue here')})), 1, 'an entry names the issue that reviewed it')
 
 
 class PolicyTests(unittest.TestCase):

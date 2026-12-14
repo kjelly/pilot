@@ -221,7 +221,7 @@ class PhysicalDescriptorTests(unittest.TestCase):
                 if failure=='reuse':
                     foreign=root/'foreign';foreign.write_bytes(b'outside')
                     original=cap.descriptor
-                    def changed(pid,fd,reader,producer=False):
+                    def changed(pid,fd,reader,producer=False,**extra):
                         original_stat=w.os.readlink;seen=[]
                         def link(path,*args,**kwargs):
                             result=original_stat(path,*args,**kwargs)
@@ -229,7 +229,7 @@ class PhysicalDescriptorTests(unittest.TestCase):
                                 seen.append(True);child.stdin.write('reuse '+str(foreign)+'\n');child.stdin.flush()
                                 self.assertEqual(child.stdout.readline().strip(),number)
                             return result
-                        with mock.patch.object(w.os,'readlink',side_effect=link):return original(pid,fd,reader,producer)
+                        with mock.patch.object(w.os,'readlink',side_effect=link):return original(pid,fd,reader,producer,**extra)
                     with mock.patch.object(cap,'descriptor',side_effect=changed),self.assertRaises(w.Refused):cap.fds(child.pid)
                 else:
                     actual=cap.process;calls=[]
@@ -384,15 +384,9 @@ class ProducerOrphanTests(unittest.TestCase):
                     cap.fds(4242, reader=True, producer=True)
 
 
-class LiveFdTableTests(unittest.TestCase):
-    """kjelly/pilot#326 on the real /proc: a real child process changes its own descriptor table while ReaderSource.fds() scans it.
-
-    The child opens and closes descriptors when it is asked to (one line on its stdin, one answer on its stdout), so every step is
-    ordered and nothing depends on timing. The hooks run once per classification round: ``after`` between a round's classification
-    and its second listing (the child changes the table, so the two listings differ) and ``before`` just before one descriptor is
-    classified (the child closes it, so the kernel answers ENOENT for a slot the listing named: a vanished descriptor of a process
-    that is still alive). The clock is stopped. comm and exe are what the kernel reports for the child, read here independently.
-    """
+class LiveFdHarness(unittest.TestCase):
+    """A real child process on the real /proc whose descriptor table the test drives (LiveFdTableTests, kjelly/pilot#326;
+    LiveFdBoundTests, kjelly/pilot#589): the child answers one line of its stdin with one line of its stdout."""
     PROGRAM = ('import os,sys\nprint(os.open(sys.argv[1],os.O_RDONLY),flush=True)\n'
                'for line in sys.stdin:\n'
                ' word=line.split()\n'
@@ -403,11 +397,11 @@ class LiveFdTableTests(unittest.TestCase):
     ROUNDS = 6                                  # the bound (ReaderSource.FD_ROUNDS, pinned in FdTableSettlingTests)
     SCHEDULE = [0.05, 0.1, 0.2, 0.4, 0.8]
 
-    def live(self, root):
+    def live(self, root, first=None):
         source = root / 'source'
         (source / 'alerts').mkdir(parents=True)
         (source / 'alerts/alerts.json').write_bytes(b'live\n')
-        child = subprocess.Popen([sys.executable, '-u', '-c', self.PROGRAM, str(source / 'alerts/alerts.json')],
+        child = subprocess.Popen([sys.executable, '-u', '-c', self.PROGRAM, str(first or source / 'alerts/alerts.json')],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.stop, child)
         child.stdout.readline()                      # the child holds the source's current input in one descriptor
@@ -455,6 +449,16 @@ class LiveFdTableTests(unittest.TestCase):
         listed = ','.join(map(str, sorted(map(int, numbers))[:6])) + (',...' if len(numbers) > 6 else '')
         return comm, exe, ' fds=%s total=%d' % (listed, len(numbers))
 
+
+class LiveFdTableTests(LiveFdHarness):
+    """kjelly/pilot#326 on the real /proc: a real child process changes its own descriptor table while ReaderSource.fds() scans it.
+
+    The child opens and closes descriptors when it is asked to (one line on its stdin, one answer on its stdout), so every step is
+    ordered and nothing depends on timing. The hooks run once per classification round: ``after`` between a round's classification
+    and its second listing (the child changes the table, so the two listings differ) and ``before`` just before one descriptor is
+    classified (the child closes it, so the kernel answers ENOENT for a slot the listing named: a vanished descriptor of a process
+    that is still alive). The clock is stopped. comm and exe are what the kernel reports for the child, read here independently.
+    """
     def test_a_real_table_that_changes_for_three_rounds_and_then_settles_is_accepted(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); source, child = self.live(root)
@@ -556,6 +560,132 @@ class LiveFdTableTests(unittest.TestCase):
             self.assertEqual(run.rounds(), 3, 'sixty regular files in each of three rounds')
             self.assertEqual(len(records), 1, 'only the descriptor on the source is a record')
             self.assertEqual(len(asked), 1)
+
+
+class LiveFdBoundTests(LiveFdHarness):
+    """kjelly/pilot#589 on the real /proc: a real child process holds thousands of real descriptors while ReaderSource.fds() scans it.
+
+    The child raises its own RLIMIT_NOFILE soft limit to the hard limit. A host whose hard limit is below what a case needs FAILS the
+    case (it never skips: a bound that cannot be exercised is not shown to hold). Every number is a literal, so a regression is a
+    behavior failure. comm and exe are what the kernel reports for the child, read here independently.
+    """
+    PROGRAM = ('import os,resource,socket,sys\n'
+               'soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)\n'
+               'resource.setrlimit(resource.RLIMIT_NOFILE,(hard,hard))\n'
+               'keep=[]\n'
+               'print(os.open(sys.argv[1],os.O_RDONLY),flush=True)\n'
+               'for line in sys.stdin:\n'
+               ' word=line.split()\n'
+               ' if word[0]=="limit":print(resource.getrlimit(resource.RLIMIT_NOFILE)[0],flush=True)\n'
+               ' elif word[0]=="open":print(os.open(word[1],os.O_RDONLY),flush=True)\n'
+               ' elif word[0]=="many":\n'
+               '  last=[os.open(word[2],os.O_RDONLY) for _ in range(int(word[1]))][-1]\n'
+               '  print(last,flush=True)\n'
+               ' elif word[0]=="sockets":\n'
+               '  keep.extend(socket.socketpair() for _ in range(int(word[1])//2))\n'
+               '  print(len(keep),flush=True)\n'
+               ' elif word[0]=="quit":break\n')
+    COUNT = 'source FD count exceeds bound'
+
+    def holder(self, root, need, first=None):
+        source, child = self.live(root, first)
+        limit = int(self.ask(child, 'limit'))
+        self.assertGreaterEqual(limit, need, 'this host lets a process hold %d descriptors; the case needs %d: raise the hard '
+                                'RLIMIT_NOFILE of the test runner (the case fails and does not skip)' % (limit, need))
+        return source, child
+
+    @staticmethod
+    def same_filesystem(root):
+        path = root / 'unrelated'
+        path.write_bytes(b'not the source\n')
+        return path
+
+    def test_a_real_process_with_thousands_of_unrelated_descriptors_is_not_refused_and_reads_its_mounts_twice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.holder(root, 6000)
+            unrelated = self.same_filesystem(root)
+            self.ask(child, 'many 5000 %s' % unrelated)
+            capability = w.ReaderSource(source, root / 'private')
+            real, reads = w.Path.read_text, []
+            def counted(path, *args, **kwargs):
+                if path == Path('/proc') / str(child.pid) / 'mountinfo': reads.append(1)
+                return real(path, *args, **kwargs)
+            with mock.patch.object(w.Path, 'read_text', counted):
+                records = capability.fds(child.pid)
+            self.assertEqual(len(records), 1, '5,001 descriptors on the source filesystem, one of them the source')
+            self.assertEqual(len(reads), 2, 'the mount table once for the round and once to check it at the end, not once per descriptor')
+
+    def test_a_real_current_input_and_a_real_orphan_beyond_the_old_bound_are_classified_as_before(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.holder(root, 6000, first=self.same_filesystem(root))
+            self.ask(child, 'many 5000 %s' % (root / 'unrelated'))
+            number = self.ask(child, 'open %s' % (source / 'alerts/alerts.json'))
+            self.assertGreater(int(number), 4096, 'the source descriptor sits behind the first 4,096 entries of the table')
+            records = w.ReaderSource(source, root / 'private').fds(child.pid)
+            self.assertEqual([record['fd'] for record in records], [number])
+            self.assertEqual(records[0]['aliases'], [str(source / 'alerts/alerts.json')])
+        for position in ('first', 'behind 5,000'):
+            with self.subTest(orphan=position), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); source, child = self.holder(root, 6000, first=self.same_filesystem(root))
+                orphan = source / 'alerts/orphan.json'
+                orphan.write_bytes(b'an alerts file that will be unlinked while it is held\n')
+                if position != 'first': self.ask(child, 'many 5000 %s' % (root / 'unrelated'))
+                self.ask(child, 'open %s' % orphan)
+                orphan.unlink()
+                capability = w.ReaderSource(source, root / 'private')    # built after the unlink: no closed group holds it
+                with self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+                    capability.fds(child.pid, reader=False, producer=False)
+
+    def test_a_real_process_over_the_expensive_bound_is_refused_with_the_process_named(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.holder(root, 17000)
+            unrelated = self.same_filesystem(root)
+            self.ask(child, 'many 16383 %s' % unrelated)                 # with the source descriptor: 16,384 on the source's filesystem
+            capability = w.ReaderSource(source, root / 'private')
+            self.assertEqual(len(capability.fds(child.pid)), 1, '16,384 are exactly the bound')
+            self.ask(child, 'open %s' % unrelated)                       # 16,385
+            with self.assertRaises(w.Refused) as caught:
+                capability.fds(child.pid)
+            comm = (Path('/proc') / str(child.pid) / 'comm').read_text().strip()
+            exe = os.readlink(Path('/proc') / str(child.pid) / 'exe')
+            message = str(caught.exception)
+            self.assertTrue(message.startswith('%s: pid=%d comm=[%s] exe=[' % (self.COUNT, child.pid, comm)), message)
+            self.assertIn(os.path.basename(exe), message)
+            self.assertTrue(message.endswith(' count=16385 bound=16384 kind=classified'), message)
+            self.assertEqual(w.typed_error('refused', message)['error'], message)
+
+    def test_descriptors_that_are_cheap_to_reject_do_not_count_toward_the_expensive_bound(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.holder(root, 40000)
+            self.assertNotEqual(Path('/proc/version').stat().st_dev, source.stat().st_dev, 'a regular file of another filesystem')
+            self.ask(child, 'many 17000 /proc/version')
+            self.ask(child, 'sockets 17000')
+            records = w.ReaderSource(source, root / 'private').fds(child.pid)
+            self.assertEqual(len(records), 1, 'over 34,000 descriptors, 16,384 is the bound and only one of them needed fdinfo')
+
+    def test_a_real_big_table_that_never_settles_is_refused_with_the_settling_text_and_one_that_settles_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.holder(root, 6000)
+            self.ask(child, 'many 5000 %s' % self.same_filesystem(root))
+            capability = w.ReaderSource(source, root / 'private')
+            quiet = capability.fds(child.pid)
+            self.assertEqual(len(quiet), 1)
+            def settles(round):
+                if round <= 2: self.ask(child, 'open /dev/null')
+            with self.driven(capability, after=settles) as run:
+                self.assertEqual(capability.fds(child.pid), quiet)
+            self.assertEqual(run.rounds(), 3)
+            self.assertSleeps(run, self.SCHEDULE[:2])
+            opened = []
+            def never(round): opened.append(self.ask(child, 'open /dev/null'))
+            with self.driven(capability, after=never) as run, self.assertRaises(w.Refused) as caught:
+                capability.fds(child.pid)
+            self.assertEqual(run.rounds(), self.ROUNDS)
+            self.assertSleeps(run, self.SCHEDULE)
+            comm, exe, fds = self.expected_message(child, opened)
+            message = str(caught.exception)
+            self.assertTrue(message.startswith('%s: pid=%d comm=[%s] exe=[' % (self.PREFIX, child.pid, comm)), message)
+            self.assertTrue(message.endswith(fds), message)
 
 
 class HandoffCallerTests(recovery.RecoveryEntryTests):

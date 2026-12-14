@@ -322,6 +322,26 @@ func TestCoordinatorRefusalsReadALiveLayoutRefusalWhole(t *testing.T) {
 	}
 }
 
+// kjelly/pilot#589: the refusal of a process whose FD table is too big to classify names the process, the bound and which bound
+// (`pid=… comm=[…] exe=[…] count=N bound=B kind=…`). The reader takes it whole (brackets, equals signs, slashes), the fixed prefix
+// `source FD count exceeds bound` is the one it always had, and nothing about it says the stack was changed: it is a refusal in
+// the preview, before any change.
+func TestCoordinatorRefusalsReadAnFDBoundRefusalWhole(t *testing.T) {
+	data, err := os.ReadFile("testdata/ansible-coordinator-refusal-fd-bound.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"central refused: source FD count exceeds bound: pid=3812 comm=[java] " +
+		"exe=[/usr/share/wazuh-indexer/jdk/bin/java] count=16385 bound=16384 kind=classified"}
+	got := CoordinatorRefusals(string(data))
+	if !slices.Equal(got, want) {
+		t.Fatalf("CoordinatorRefusals(FD bound refusal) = %q, want %q", got, want)
+	}
+	if ClassifyApplyRecovery(got) != RecoveryUnproven {
+		t.Errorf("a refusal that proves nothing about recovery must stay unproven, got %d", ClassifyApplyRecovery(got))
+	}
+}
+
 // kjelly/pilot#576: what a failed apply says about the stack is only what the coordinator's refusal proves.
 func TestClassifyApplyRecoveryReadsOnlyWhatTheRefusalProves(t *testing.T) {
 	read := func(name string) []string {

@@ -1109,17 +1109,9 @@ class SourceProcessClosureTests(unittest.TestCase):
                 reader.source_users(state,source,101,producers=False)
             self.assertEqual(data.read_text(),'old data')
 
-class FdTableSettlingTests(unittest.TestCase):
-    """kjelly/pilot#326: a live process's FD table is classified in bounded, backed-off rounds; a table that does not settle is
-    refused with the process named, and a descriptor that vanishes from a live process is a changed round, not an absence.
-
-    The table is driven from outside, one step per classification round. ReaderSource.fds() takes the process identity once and
-    then once per round (after that round's classification, before its second listing): the n-th call after the first is that
-    moment of round n. `descriptor` classifies one FD, so a slot removed just before it raises the FileNotFoundError the kernel
-    raises for a closed one. Extra descriptors are directories: like the sockets and pipes of a real process they change the
-    table without being a source FD. The clock is stopped (time.sleep records its argument). This is a synthetic /proc, so it
-    proves the classification and refusal logic; the real /proc is exercised in wazuh_reader_logical_test.py.
-    """
+class FdProcHarness(unittest.TestCase):
+    """A synthetic /proc whose FD table is driven from outside, shared by FdTableSettlingTests (kjelly/pilot#326) and
+    FdBoundTests (kjelly/pilot#589): the helpers below are the ones the first of them documents."""
     PREFIX = 'source FD set changed during bounded classification'
     ROUNDS = 6                                  # the bound, spelled here so a behavior failure is not an AttributeError
     SCHEDULE = [0.05, 0.1, 0.2, 0.4, 0.8]       # 0.05 doubled between the six rounds: 1.55 s in all
@@ -1194,6 +1186,18 @@ class FdTableSettlingTests(unittest.TestCase):
         return ('%s: pid=%s comm=[%s] exe=[%s] rounds=%d fds=%s total=%d'
                 % (self.PREFIX, pid, comm, exe, self.ROUNDS, fds, total))
 
+
+class FdTableSettlingTests(FdProcHarness):
+    """kjelly/pilot#326: a live process's FD table is classified in bounded, backed-off rounds; a table that does not settle is
+    refused with the process named, and a descriptor that vanishes from a live process is a changed round, not an absence.
+
+    The table is driven from outside, one step per classification round. ReaderSource.fds() takes the process identity once and
+    then once per round (after that round's classification, before its second listing): the n-th call after the first is that
+    moment of round n. `descriptor` classifies one FD, so a slot removed just before it raises the FileNotFoundError the kernel
+    raises for a closed one. Extra descriptors are directories: like the sockets and pipes of a real process they change the
+    table without being a source FD. The clock is stopped (time.sleep records its argument). This is a synthetic /proc, so it
+    proves the classification and refusal logic; the real /proc is exercised in wazuh_reader_logical_test.py.
+    """
     # AC1: settling
 
     def test_a_quiet_table_is_classified_in_one_round_without_waiting(self):
@@ -1539,9 +1543,13 @@ class FdTableSettlingTests(unittest.TestCase):
             capability.fds(202)
         self.assertSleeps(run, [])
         (folder / 'fd/abc').rmdir()
+        # kjelly/pilot#589: the fixed 4096-entry refusal of the whole table is gone. A table of 4,196 entries of which one is a
+        # source descriptor is classified in one round, and what it holds is the one record (FdBoundTests: the bounds that remain).
         self.appear(folder, *range(100, 100 + 4096))
-        with self.driven() as run, self.assertRaisesRegex(w.Refused, 'source FD count exceeds bound'):
-            capability.fds(202)
+        with self.driven() as run:
+            records = capability.fds(202)
+        self.assertEqual([record['fd'] for record in records], ['5'])
+        self.assertEqual(run.rounds(202), 1)
         self.assertSleeps(run, [])
         for number in range(100, 100 + 4096): (folder / 'fd' / str(number)).rmdir()
         (folder / 'stat').write_text('202 (native-model) Z ' + '0 ' * 18 + '123\n')
@@ -1559,6 +1567,433 @@ class FdTableSettlingTests(unittest.TestCase):
         longest = sum(w.ReaderSource.FD_WAIT_FIRST * 2 ** step for step in range(w.ReaderSource.FD_ROUNDS - 1))
         self.assertAlmostEqual(longest, 1.55)
         self.assertLessEqual(longest, 2.0, 'source_users() scans every process of the host; do not enlarge this quietly')
+
+
+class FdBoundTests(FdProcHarness):
+    """kjelly/pilot#589: a healthy process with a big FD table is not refused for its size, a descriptor related to the source is
+    classified exactly as before wherever it sits in the table, and what stays bounded is refused with the process named.
+
+    Before: ReaderSource.fds() refused ANY process with more than 4096 FD entries before it classified one (a production Indexer
+    holds about 4,550: one per open shard file, on the same filesystem as the logs volume), and every one of its descriptors that
+    could be related to the source parsed the process's whole mountinfo. Now two named bounds apply (FD_EXPENSIVE_BOUND: the
+    descriptors that need fdinfo and a mount row; FD_TABLE_BOUND: the entries of the listing), and the mount table is read once per
+    round and read again at its end (FdRound). This is a synthetic /proc, so it proves the classification and refusal logic; the
+    real /proc, with a real process holding thousands of descriptors, is LiveFdBoundTests in wazuh_reader_logical_test.py.
+    Every number a case depends on is written here as a literal, so a regression is a behavior failure and not an AttributeError.
+    """
+    COUNT = 'source FD count exceeds bound'
+
+    @staticmethod
+    def quiet(world, pid, exe='/usr/bin/tail'):
+        """A modeled process that holds NO source descriptor (the harness's host() gives it the source in fd 5)."""
+        return native_model.process(world.proc, world.source, pid, exe, opened=False)
+
+    @staticmethod
+    def table(world, *rows):
+        """The text of a process's mountinfo: one ``(id, root, point)`` row each, all on the device of the source."""
+        device = world.source.stat().st_dev
+        return ''.join('%s 0 %d:%d %s %s rw - ext4 fixture rw\n' % (mount, os.major(device), os.minor(device), root, point)
+                       for mount, root, point in rows)
+
+    @staticmethod
+    def links(folder, target, numbers, mount='1', flags='0100000'):
+        """Descriptors ``numbers`` of the modeled process, each open on ``target`` (fdinfo says what the kernel would)."""
+        inode = Path(target).stat().st_ino
+        for number in numbers:
+            (folder / 'fd' / str(number)).symlink_to(target)
+            (folder / 'fdinfo' / str(number)).write_text('pos:\t0\nflags:\t%s\nmnt_id:\t%s\nino:\t%d\n' % (flags, mount, inode))
+
+    @staticmethod
+    def unrelated(world):
+        path = world.root / 'unrelated'
+        path.write_text('not the source')
+        return path
+
+    def source_file(self, world, name='alerts/alerts.json'):
+        return world.source / name
+
+    @contextlib.contextmanager
+    def reading(self, pid):
+        """The reads of /proc/<pid>/mountinfo made while the block runs (not the capability's own /proc/self/mountinfo)."""
+        reads, real = [], w.Path.read_text
+        def counted(path, *args, **kwargs):
+            if path.name == 'mountinfo' and path.parent.name == str(pid): reads.append(1)
+            return real(path, *args, **kwargs)
+        with mock.patch.object(w.Path, 'read_text', counted):
+            yield reads
+
+    def consumers(self):
+        """The two patterns that take a typed coordinator refusal off the controller's output, from their own source."""
+        playbook = (existing.REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error"')}
+        hotfix = (existing.REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
+        return error_pattern, re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', hotfix).group(1)
+
+    def named(self, pid, comm, exe, count, bound, kind):
+        return '%s: pid=%s comm=[%s] exe=[%s] count=%d bound=%d kind=%s' % (self.COUNT, pid, comm, exe, count, bound, kind)
+
+    # AC1: size alone is not a reason to refuse
+
+    def test_a_table_the_old_bound_refused_is_not_refused_for_its_size_when_nothing_in_it_is_related(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), range(10, 5010))
+        self.links(folder, world.source / 'alerts/alerts.json', [5])
+        with self.driven() as run:
+            records = self.capability(world).fds(202)
+        self.assertEqual([record['fd'] for record in records], ['5'], '5,001 same-filesystem descriptors, one of them the source')
+        self.assertEqual(run.rounds(202), 1)
+        self.assertSleeps(run, [])
+
+    def test_the_host_scan_passes_a_big_process_that_holds_nothing_related(self):
+        world = self.world()
+        self.host(world, 101, '/usr/sbin/rsyslogd')
+        self.links(self.quiet(world, 102), self.unrelated(world), range(10, 5010))
+        self.reader(world).source_users(self.STATE, world.source, 101)
+        # The same process, as soon as one of its descriptors is the source, is refused for what it holds.
+        self.links(world.proc / '102', world.source / 'alerts/alerts.json', [6000])
+        with self.assertRaisesRegex(w.Refused, 'unowned process retains a Wazuh producer source FD'):
+            self.reader(world).source_users(self.STATE, world.source, 101)
+
+    # AC2: a related descriptor is classified as before, wherever it is
+
+    def test_a_related_descriptor_beyond_the_old_bound_is_classified_exactly_as_before(self):
+        for position in (10, 4097, 6000):
+            with self.subTest(position=position):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                capability = self.capability(world)
+                self.links(folder, self.unrelated(world), [number for number in range(100, 5100) if number != position])
+                self.links(folder, world.source / 'alerts/alerts.json', [position])
+                records = capability.fds(202)
+                self.assertEqual([record['fd'] for record in records], [str(position)])
+                self.assertEqual(records[0]['aliases'], [str(world.source / 'alerts/alerts.json')])
+
+    def test_an_orphan_beyond_the_old_bound_is_refused_with_the_same_text(self):
+        for position in (10, 6000):
+            for producer in (False, True):
+                with self.subTest(position=position, producer=producer):
+                    world = self.world()
+                    folder = self.quiet(world, 202)
+                    capability = self.capability(world)                   # the source as it is now: the next file is not in it
+                    orphan = world.source / 'alerts/orphan.json'
+                    orphan.write_text('an alerts file that is in no closed group')
+                    self.links(folder, self.unrelated(world), range(100, 5100))
+                    self.links(folder, orphan, [position])
+                    with self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+                        capability.fds(202, reader=False, producer=producer)
+
+    def test_a_producers_non_alert_log_beyond_the_old_bound_is_still_tolerated(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        capability = self.capability(world)
+        rotated = world.source / 'api.log.2026-12-14'
+        rotated.write_text('rotated at 00:00 UTC, still held by the API daemon')
+        self.links(folder, self.unrelated(world), range(100, 5100))
+        self.links(folder, rotated, [6000])
+        self.assertEqual(capability.fds(202, reader=False, producer=True), [])
+        with self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+            capability.fds(202, reader=False, producer=False)       # a host process holding it is refused, as before
+
+    def test_a_host_process_holding_the_current_input_beyond_the_old_bound_is_refused_by_the_scan(self):
+        world = self.world()
+        self.host(world, 101, '/usr/sbin/rsyslogd')
+        holder = self.quiet(world, 102)
+        self.links(holder, self.unrelated(world), range(100, 5100))
+        self.links(holder, world.source / 'alerts/alerts.json', [7000])
+        with self.assertRaisesRegex(w.Refused, 'unowned process retains a Wazuh producer source FD'):
+            self.reader(world).source_users(self.STATE, world.source, 101)
+
+    # AC3: what stays bounded is refused, never skipped, and names the process
+
+    def test_the_bound_on_descriptors_that_need_fdinfo_counts_only_those_and_refuses_the_next_one(self):
+        with mock.patch.object(w.ReaderSource, 'FD_EXPENSIVE_BOUND', 50):
+            world = self.world()
+            folder = self.host(world, 202)                                # fd 5: the source, one of the 50
+            self.links(folder, self.unrelated(world), range(100, 149))   # 49 more on the source's filesystem: 50 in all
+            for number in range(200, 320): (folder / 'fd' / str(number)).mkdir()                      # not regular files
+            self.links(folder, Path('/proc/version'), range(400, 520), mount='99')                    # regular, another device
+            self.assertNotEqual(Path('/proc/version').stat().st_dev, world.source.stat().st_dev)
+            capability = self.capability(world)
+            with self.driven() as run:
+                self.assertEqual([record['fd'] for record in capability.fds(202)], ['5'], '50 are exactly the bound')
+            self.assertEqual(run.rounds(202), 1)
+            self.links(folder, self.unrelated(world), [149])
+            with self.driven() as run, self.assertRaises(w.Refused) as caught:
+                capability.fds(202)
+            self.assertEqual(str(caught.exception), self.named(202, 'tail', '/usr/bin/tail', 51, 50, 'classified'))
+            self.assertEqual(run.rounds(202), 0, 'refused inside the first round: no round finished, none was waited for')
+            self.assertSleeps(run, [])
+
+    def test_the_host_scan_refuses_a_process_over_the_bound_and_does_not_skip_it(self):
+        with mock.patch.object(w.ReaderSource, 'FD_EXPENSIVE_BOUND', 50):
+            world = self.world()
+            self.host(world, 101, '/usr/sbin/rsyslogd')
+            self.links(self.quiet(world, 102), self.unrelated(world), range(100, 151))
+            with self.assertRaises(w.Refused) as caught:
+                self.reader(world).source_users(self.STATE, world.source, 101)
+            self.assertEqual(str(caught.exception), self.named(102, 'tail', '/usr/bin/tail', 51, 50, 'classified'))
+
+    def test_the_bound_on_the_table_refuses_the_listing_and_names_the_table(self):
+        with mock.patch.object(w.ReaderSource, 'FD_TABLE_BOUND', 300):
+            world = self.world()
+            folder = self.host(world, 202)                                # one entry
+            self.appear(folder, *range(100, 399))                         # 300 entries: exactly the bound
+            capability = self.capability(world)
+            with self.driven() as run:
+                self.assertEqual(len(capability.fds(202)), 1)
+            self.appear(folder, 500)                                      # 301
+            with self.driven() as run, self.assertRaises(w.Refused) as caught:
+                capability.fds(202)
+            self.assertEqual(str(caught.exception), self.named(202, 'tail', '/usr/bin/tail', 301, 300, 'table'))
+            self.assertSleeps(run, [])
+            with self.assertRaises(w.Refused) as scan:                    # and the host scan does not skip it
+                self.reader(world).source_users(self.STATE, world.source, 202)
+            self.assertEqual(str(scan.exception), str(caught.exception))
+
+    def test_a_table_that_grows_past_the_bound_while_it_is_classified_is_refused(self):
+        with mock.patch.object(w.ReaderSource, 'FD_TABLE_BOUND', 300):
+            world = self.world()
+            folder = self.host(world, 202)
+            self.appear(folder, *range(100, 399))                         # 300 entries
+            def grow(pid, round): self.appear(folder, 500 + round)
+            with self.driven(after_classification=grow) as run, self.assertRaises(w.Refused) as caught:
+                self.capability(world).fds(202)
+            self.assertEqual(str(caught.exception), self.named(202, 'tail', '/usr/bin/tail', 301, 300, 'table'))
+            self.assertEqual(run.rounds(202), 1, 'the first round finished, its second listing was the one over the bound')
+            self.assertSleeps(run, [])
+
+    def test_the_listing_stops_reading_a_huge_table_at_the_bound(self):
+        class Endless:
+            """A process's proc folder whose FD directory has far more entries than any process: how many were read is counted."""
+            read = 0
+            def __truediv__(self, part): return self
+            def __fspath__(self): return '/nonexistent/pilot-589'
+            def read_bytes(self): raise FileNotFoundError(2, 'no comm')
+            def iterdir(self):
+                for number in range(10 ** 7):
+                    Endless.read += 1
+                    yield types.SimpleNamespace(name=str(number))
+        world = self.world()
+        self.quiet(world, 202)
+        capability = self.capability(world)
+        capability.proc = Endless()
+        with self.assertRaises(w.Refused) as caught:
+            capability.listing(4242)
+        self.assertEqual(str(caught.exception), self.named(4242, '?', '?', 262145, 262144, 'table'))
+        self.assertEqual(Endless.read, 262145, 'the listing is read until it is over the bound and not one entry further')
+
+    # AC4: the mount table is read once per round, and a row is never trusted past the round
+
+    def test_the_mount_table_is_read_a_constant_number_of_times_per_round(self):
+        for count in (10, 300):
+            with self.subTest(descriptors=count):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.links(folder, self.unrelated(world), range(10, 10 + count))
+                with self.reading(202) as reads:
+                    self.capability(world).fds(202)
+                self.assertEqual(len(reads), 2, 'one read for the round and one to check it again at its end')
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), range(10, 40))
+        capability = self.capability(world)
+        def churn(pid, round):
+            if round <= 2: self.appear(folder, 100 + round)
+        with self.reading(202) as reads, self.driven(after_classification=churn) as run:
+            capability.fds(202)
+        self.assertEqual((run.rounds(202), len(reads)), (3, 6), 'two reads in each of three rounds')
+
+    def test_a_process_with_nothing_that_needs_a_mount_row_never_reads_its_mount_table(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        for number in range(10, 100): (folder / 'fd' / str(number)).mkdir()
+        self.links(folder, Path('/proc/version'), range(200, 300), mount='99')     # regular files of another filesystem
+        with self.reading(202) as reads:
+            self.assertEqual(self.capability(world).fds(202), [])
+        self.assertEqual(reads, [])
+
+    def test_a_row_that_changed_by_the_end_of_the_round_is_never_accepted_stale(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), [10])
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/')))
+        capability = self.capability(world)
+        # Mount 1 as it becomes during round 1: rooted in the source and mounted where `unrelated` is, so the descriptor that was
+        # classified as unrelated is a file inside the source that no closed group holds.
+        moved = self.table(world, ('1', world.source, world.root))
+        def move(pid, round):
+            if round == 1: (folder / 'mountinfo').write_text(moved)
+        with self.driven(after_classification=move) as run, self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+            capability.fds(202)
+        self.assertEqual(run.rounds(202), 1, 'round 1 finished, then was waited for and classified again; it was not accepted')
+        self.assertSleeps(run, [0.05])
+
+    def test_a_row_that_never_stops_changing_refuses_with_the_descriptors_that_relied_on_it(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), [10, 11])
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/')))
+        alternating = [self.table(world, ('1', '/', '/')), self.table(world, ('1', '/elsewhere', '/'))]
+        def toggle(pid, round): (folder / 'mountinfo').write_text(alternating[round % 2])
+        with self.driven(after_classification=toggle) as run, self.assertRaises(w.Refused) as caught:
+            self.capability(world).fds(202)
+        self.assertEqual(run.rounds(202), self.ROUNDS)
+        self.assertSleeps(run, self.SCHEDULE)
+        self.assertEqual(str(caught.exception), self.expected(202, 'tail', '/usr/bin/tail', '10,11', 2))
+
+    def test_a_mount_change_no_classification_relied_on_is_not_a_changed_round(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), [10])
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('7', '/var', '/mnt/old')))
+        def unrelated_churn(pid, round):
+            (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('7', '/srv', '/mnt/other'), ('8', '/x', '/mnt/new')))
+        with self.driven(after_classification=unrelated_churn) as run:
+            self.assertEqual(self.capability(world).fds(202), [])
+        self.assertEqual(run.rounds(202), 1)
+        self.assertSleeps(run, [])
+
+    def test_a_row_that_disappears_by_the_end_of_the_round_ends_as_an_unknown_mount(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), [10])
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/', '/mnt')))
+        def unmount(pid, round): (folder / 'mountinfo').write_text(self.table(world, ('2', '/', '/mnt')))
+        with self.driven(after_classification=unmount) as run, self.assertRaisesRegex(w.Refused, '^source FD mount identity is unknown$'):
+            self.capability(world).fds(202)
+        self.assertEqual(run.rounds(202), 1, 'round 1 finished as a changed round; round 2 is where the mount is unknown')
+        self.assertSleeps(run, [0.05])
+
+    def test_a_mount_id_the_table_lacks_is_read_fresh_and_only_a_second_miss_is_unknown(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        source = world.source / 'alerts/alerts.json'
+        self.links(folder, source, [10], mount='1')
+        self.links(folder, source, [20], mount='99')
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/')))
+        def mounted(pid, round, number):
+            if number == '20': (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('99', '/', '/')))
+        with self.reading(202) as reads, self.driven(before_descriptor=mounted) as run:
+            records = self.capability(world).fds(202)
+        self.assertEqual([(record['fd'], record['mount']) for record in records], [('10', 1), ('20', 99)])
+        self.assertEqual((run.rounds(202), len(reads)), (1, 3), 'the round read, the miss read again, the end checked it')
+        # A mount that is in no read is unknown, at once and as before: no retry, one more read than a round that found it.
+        other = self.world()
+        holder = self.quiet(other, 202)
+        self.links(holder, other.source / 'alerts/alerts.json', [10], mount='98')
+        with self.reading(202) as reads, self.driven() as run, self.assertRaisesRegex(w.Refused, '^source FD mount identity is unknown$'):
+            self.capability(other).fds(202)
+        self.assertEqual((run.rounds(202), len(reads)), (0, 2), 'refused inside the first round after one miss read')
+        self.assertSleeps(run, [])
+
+    def test_a_mount_row_that_cannot_identify_a_filesystem_is_unknown_as_before(self):
+        for case, text in (('the id twice', None), ('a kernel object mount', '5 0 0:4 net:[4026531840] /run/netns/x rw - nsfs nsfs rw\n')):
+            with self.subTest(case=case):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.links(folder, world.source / 'alerts/alerts.json', [10], mount='1' if text is None else '5')
+                body = self.table(world, ('1', '/', '/'))
+                (folder / 'mountinfo').write_text(body + body if text is None else body + text)
+                with self.assertRaisesRegex(w.Refused, '^source FD mount identity is unknown$'):
+                    self.capability(world).fds(202)
+
+    def test_the_other_classification_refusals_are_unchanged_for_a_descriptor_in_a_big_table(self):
+        # The descriptor that is judged is the same one with the same refusal text whether it is alone or behind 5,000 others.
+        for case, change, text in (
+                ('metadata', lambda folder, n: (folder / 'fdinfo' / n).write_text('pos:\tx\nflags:\t0100000\nmnt_id:\t1\nino:\t1\n'),
+                 'unknown source FD metadata'),
+                ('flags', lambda folder, n: (folder / 'fdinfo' / n).write_text(
+                    'pos:\t0\nflags:\t9\nmnt_id:\t1\nino:\t%d\n' % (folder / 'fd' / n).stat().st_ino), 'unknown source FD flags'),
+                ('inode', lambda folder, n: (folder / 'fdinfo' / n).write_text('pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t1\n'),
+                 'source FD inode/offset metadata differs')):
+            for crowd in (0, 5000):
+                with self.subTest(case=case, crowd=crowd):
+                    world = self.world()
+                    folder = self.quiet(world, 202)
+                    if crowd: self.links(folder, self.unrelated(world), range(100, 100 + crowd))
+                    self.links(folder, world.source / 'alerts/alerts.json', [10])
+                    change(folder, '10')
+                    with self.assertRaisesRegex(w.Refused, '^' + re.escape(text) + '$'):
+                        self.capability(world).fds(202)
+
+    # AC5: the refusal is safe to print and both consumers take it whole
+
+    def test_the_refusal_is_typed_clean_bounded_and_read_whole_by_both_consumers(self):
+        error_pattern, disclosed_pattern = self.consumers()
+        for kind in ('classified', 'table'):
+            with self.subTest(kind=kind), mock.patch.object(w.ReaderSource, 'FD_EXPENSIVE_BOUND', 3), \
+                    mock.patch.object(w.ReaderSource, 'FD_TABLE_BOUND', 3 if kind == 'table' else 300):
+                world = self.world()
+                pid = 1234567
+                folder = self.quiet(world, pid, '/' + 'e' * 499)
+                (folder / 'comm').write_bytes('a"{}\\\u00e9\u4e2dz'.encode('utf-8') + b'\n')
+                self.links(folder, self.unrelated(world), range(10, 14))
+                with self.assertRaises(w.Refused) as caught:
+                    self.capability(world).fds(pid)
+                message = str(caught.exception)
+                bound, count = (3, 4)
+                self.assertEqual(message, self.named(pid, 'a??????z', '...' + 'e' * 77, count, bound, kind))
+                self.assertLessEqual(len(message), 300)
+                self.assertEqual(w.typed_error('refused', message)['error'], message)
+                self.assertTrue(message.isascii())
+                self.assertFalse(set(message) & set('"{}\\'))
+                printed = json.dumps(w.typed_error('refused', message))
+                self.assertEqual(re.search(error_pattern, printed).group(0), message)
+                line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % message
+                self.assertEqual(re.search(disclosed_pattern, line).group(1), 'central refused: ' + message)
+        widest = self.capability(world).exceeds(9999999999, 10 ** 10, 10 ** 10, 'classified')
+        self.assertLessEqual(len(widest), 220)
+        self.assertEqual(w.typed_error('refused', widest)['error'], widest)
+
+    def test_the_refusal_never_carries_what_it_must_not_read(self):
+        with mock.patch.object(w.ReaderSource, 'FD_EXPENSIVE_BOUND', 3):
+            world = self.world()
+            folder = self.quiet(world, 202)
+            sentinel = secrets.token_hex(12)
+            (folder / 'cmdline').write_bytes(('tail\0--sentinel=' + sentinel + '\0').encode())
+            (folder / 'environ').write_bytes(('SECRET=' + sentinel + '\0').encode())
+            target = world.root / ('unrelated-' + sentinel)
+            target.write_text('x')
+            self.links(folder, target, range(10, 14))
+            with self.assertRaises(w.Refused) as caught:
+                self.capability(world).fds(202)
+            self.assertNotIn(sentinel, str(caught.exception), 'the target of a descriptor is not part of the refusal')
+
+    # AC6: the bounds are named, derived, pinned and not tunable
+
+    def test_the_two_bounds_are_named_pinned_derived_and_not_tunable(self):
+        self.assertEqual(w.ReaderSource.FD_EXPENSIVE_BOUND, 16384)
+        self.assertEqual(w.ReaderSource.FD_TABLE_BOUND, 262144)
+        self.assertEqual(w.ReaderSource.FD_TABLE_BOUND, 16 * w.ReaderSource.FD_EXPENSIVE_BOUND)
+        # The inputs of the derivation in the comment above them: OpenSearch's default shard limit of one node (an upstream default,
+        # not verified on any one host) and the descriptors per open shard measured on a production Indexer (4,550 / 477 shards).
+        shards, per_shard = 1000, 9.5
+        self.assertLessEqual(shards * per_shard, 9500)
+        self.assertGreaterEqual(w.ReaderSource.FD_EXPENSIVE_BOUND, 1.5 * shards * per_shard, 'headroom over a node at the default')
+        # One mount table read per round makes a descriptor cost about 0.1 ms: a full round is no longer than what the old
+        # per-descriptor parse (about 0.73 ms) already spent at the old bound of 4,096.
+        self.assertLessEqual(w.ReaderSource.FD_EXPENSIVE_BOUND * 0.0001, 4096 * 0.00073)
+        # The rounds and their wait are the ones #326 pinned: this change does not spend more of the host scan's time on a churn.
+        self.assertEqual((w.ReaderSource.FD_ROUNDS, w.ReaderSource.FD_WAIT_FIRST), (6, 0.05))
+        names = ('fd_expensive_bound', 'fd_table_bound')
+        for folder in ('contracts', 'group_vars'):
+            for path in sorted((existing.REPO / folder).glob('*')):
+                if path.is_file():
+                    self.assertFalse([name for name in names if name in path.read_text().lower()], str(path) + ' offers a bound as an input')
+
+    def test_no_function_of_the_class_compares_a_length_with_a_literal_bound(self):
+        tree = ast.parse((existing.REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text())
+        klass = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == 'ReaderSource')
+        found = []
+        for function in (node for node in ast.walk(klass) if isinstance(node, ast.FunctionDef)):
+            for node in ast.walk(function):
+                if isinstance(node, ast.Compare):
+                    sides = [node.left] + node.comparators
+                    sized = any(isinstance(side, ast.Call) and getattr(side.func, 'id', '') == 'len' for side in sides)
+                    literals = [side.value for side in sides if isinstance(side, ast.Constant) and isinstance(side.value, int)]
+                    if sized and any(value >= 1024 for value in literals): found.append((function.name, node.lineno))
+        self.assertEqual(found, [], 'a bound on a length is a named class constant with its derivation')
 
 
 class RunnerEnvironmentTests(unittest.TestCase):
