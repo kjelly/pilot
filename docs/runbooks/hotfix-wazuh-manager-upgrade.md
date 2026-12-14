@@ -148,14 +148,14 @@ indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢�
   `reader-source`、`reader-spool`、`preview-tools`（reader 與預覽）、`agent-capture`、`agent-managed`（agent 交易）。出現在回復的失敗原因裡時，用它判斷是升級的哪一步、還是回復的哪一步被拒絕。
 - 根目錄：Docker volume 名稱（`single-node_<名稱>`）、`compose-dir`（Compose 目錄）或路徑的最後一段；目錄是相對於根目錄的路徑（太長時保留尾端）。**只印目錄，不印裡面的檔案名稱**；會出現的是目錄名稱（不是項目名稱），字元限於 `ReaderSource.label` 的字元集並截成 60 字元（保留尾端）。
 
-怎麼處置：有 `rounds=` 的先確認是哪個目錄在變（通常是 alerts 的當日目錄或 indexer 的資料目錄，持續被寫入）；上表的立即拒絕不是變動、等也不會自己好，
+怎麼處置：有 `rounds=` 的先確認是哪個目錄在變（哪個目錄在變目前沒有證據，staging 主機上被拒絕的目錄尚未確認，以拒絕文字 `[<目的>] <根目錄>:<目錄>` 指名的目錄為準）；上表的立即拒絕不是變動、等也不會自己好，
 依文字指名的檢查（`[<目的>]`）與目錄找出原因（權限、特殊檔案、mount、別名）修正後再重跑。這個拒絕發生在停機前（`central-admission`、`central-pre-stop`）時沒有改動任何東西，
 稍後重跑 `--preview-only` 再升級即可，不要為此改 coordinator。發生在回復階段（`central-recovery-scope`、`central-pre-switch`、`central-restored`）時，
 指令會說回復也失敗，journal 與 host writer 保留，依 §5.6 處理；重跑回復時若 journal 證明還原已完成，只會啟動並重新驗證，不會再還原一次。
 
 升級失敗、回復也失敗，而且兩個原因都是 live layout 拒絕時，失敗鏈（外層、回復的原因、升級的原因，格式見 §5.6）三段共用 300 字元，每個 layout 原因約 100 字元：
 每一段的 `[<目的>]` 一定保留（它排在目錄之前），但目錄與 `rounds=` 可能被縮成 `...`，所以**完整的目錄不在這串文字裡**，journal 也只記 phase、不記拒絕文字。
-要知道是哪個目錄：先用兩個 `[<目的>]` 判斷升級與回復各是哪一步放棄，再到主機上看該 volume 的 `_data` 下近期持續被寫入的目錄（通常是 alerts 的當日目錄或 indexer 的資料目錄）；
+要知道是哪個目錄：先用兩個 `[<目的>]` 判斷升級與回復各是哪一步放棄，再到主機上看該 volume 的 `_data` 下近期有變動的目錄（哪個目錄在變目前沒有證據，staging 主機上被拒絕的目錄尚未確認；變動也可能是 apply 自己造成的，不是只有一般的資料寫入）；
 依 §5.6 判斷可以重跑回復時，同一個檢查再度拒絕的那一次沒有外層文字，目錄是完整的。
 
 **限制**：走訪期間在樹外新建、指向樹內檔案的 hardlink 別名，從尚未讀的目錄 rename 進已讀過的目錄的檔案或子樹，以及被掃描之後換成新 inode 的檔案，不會被「那一次」走訪發現（舊的檢查會拒絕它們，這是放寬的代價）：由下一次 live inspection（停機前一定有一次）與停機後的冷備份兜底；檢查過的讀取者中，`admission_capture` 沒有讀取者，agent 的受管檔案以嚴格 identity 重驗，reader 的 FD 分類在使用時以 inode 重新證明；但 reader 的來源檔案集合（`ReaderSource.groups`、`ReaderNamespace` 的 inode 集合）與 agent 的 socket 閘門會把 layout 當成「哪些檔案或 socket 存在」的集合使用：被漏掉的檔案在來源內的路徑上仍然 fail-closed，只有「來源外的 hardlink 別名」與「走訪期間在已讀目錄新建的 socket」會在那一次走訪被略過，同樣由下一次 live inspection 與停機後的冷備份兜底（這是從程式讀出的結論，沒有端到端重現）。
