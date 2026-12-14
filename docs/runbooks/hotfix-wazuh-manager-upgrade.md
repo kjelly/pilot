@@ -117,10 +117,62 @@ indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢�
 `central health wait timed out after 1200 seconds; last probe: <原因>`。資料量大到 20 分鐘仍不夠時，這個指令不會自己等更久：
 先確認 indexer 為什麼還沒恢復（`docker logs`、`curl` 它的 `_cluster/health`），不要重跑。
 
+### 資料目錄一直在變動（coordinator 的 live layout 檢查，kjelly/pilot#578）
+
+升級開始前、`docker stop` 之前、切換之後、以及回復時，coordinator 會檢查 stack 的 Compose 目錄與資料 volume 的目錄結構（live layout：只看有哪些檔案與目錄，
+不鎖住也不複製正在寫入的 log）。stack 還在執行時，alerts、archives、indexer 的目錄隨時有新檔案、輪替與刪除，所以這個檢查**以每個目錄為單位**判斷一致：
+一個目錄先列出內容、讀取每個直接的子項、再列一次內容並確認這個目錄本身還是同一個 inode，兩次列出的結果不同、剛列出的項目已經不在，或列出之後被換成別種東西
+（目錄被換成檔案、symlink 被換成一般檔案），就只重讀這個目錄（最多 6 輪，輪與輪之間等 0.05、0.1、0.2、0.4、0.8 秒，一個目錄最多多等 1.55 秒；與 `ReaderSource` 對 process 的 FD 表用同一組常數）。
+這幾種「東西被換掉或移走」是變動；說「這個項目讀不了」的錯誤（權限不足、I/O 錯誤等）不是變動，不重讀、立即拒絕。
+目錄之間的關係（hardlink 別名、symlink 指向的檔案）與「讀過的目錄被換成另一個 inode」則在整棵樹走完之後檢查，不一致時整棵樹最多重走 3 次。
+**停機後的冷備份（`ClosedCapture.take`）一個 byte 也沒有放寬**：stack 停止後只要有任何 metadata 變動，仍然以 `capture metadata changed` 拒絕。
+
+這不是 §3 那種「前置條件不成立」：目錄只在真的一直在變動時才被當成變動拒絕。coordinator 檢查拒絕的每一種文字都是固定的一句話，後面一律接 `[<目的>]`（哪一個檢查放棄了），
+知道是哪個目錄時再接根目錄與目錄，一直沒穩定的目錄最後接輪數：
+
+`<固定文字> [<目的>] <根目錄>:<目錄> rounds=<輪數>`（沒有 `根目錄:目錄` 或沒有 `rounds=` 的種類見下表）
+
+- 目錄一直沒穩定（已重讀到上限才拒絕；有 `rounds=`）：`live layout directory membership changed during inspection`（兩次列出不同）、`live layout namespace changed during inspection`（目錄本身被換成另一個 inode）、
+  `complete live layout namespace is unreadable or changed`（列出的項目讀取時已不存在，或被換成別種東西）。`rounds=` 的單位：`membership changed` 與 `unreadable or changed` 一律是該目錄重讀的輪數（至多 6）；`namespace changed` 有兩種單位：目錄內重讀時是該目錄的輪數（至多 6），整棵樹走完後發現已讀過的目錄被換掉時是整棵樹重走的次數（至多 3，所以 `rounds=3` 是整棵樹重走 3 次仍然如此）。
+- 立即拒絕（不是變動，不重讀、不等待；沒有 `rounds=`）：
+
+  | 文字 | 後面接 | 意思 |
+  |------|--------|------|
+  | `complete live layout namespace is unreadable or changed` | `[<目的>] <根目錄>:<目錄>` | 這個目錄或它的某個項目讀不了（權限不足、I/O 錯誤等），或根目錄本身已消失。與上面有 `rounds=` 的同一句話不同：那一種重讀過、這一種沒有 |
+  | `complete live layout namespace is unreadable or changed` | 只有 `[<目的>]` | 沒有辦法歸屬到某個目錄的 OS 錯誤 |
+  | `layout contains an unsupported special file` | `[<目的>] <根目錄>:<目錄>` | 目錄內有 FIFO、裝置檔之類不支援的特殊檔案（只印它所在的目錄） |
+  | `live layout absent source appeared during inspection` | `[<目的>] <根目錄>:/` | 走訪開始時不存在的來源，走訪期間出現了 |
+  | `transaction source contains an unsupported mount or nested mount`、`transaction source or backup has a physical filesystem alias`、`required transaction source is absent` 等 mount／實體別名／來源檢查 | 只有 `[<目的>]` | 沒有目錄可指 |
+  | `capture has an uncaptured external hardlink alias`、`capture symlink escapes or has an unrecorded target`、`capture contains a dangling symlink` 等 closure 檢查 | 只有 `[<目的>]` | 整棵樹重走 3 次仍然如此才拒絕（不等待）；項目名稱不印 |
+- 目的：`central-admission`（預覽與升級前的接納）、`central-pre-stop`（停止之前）、`central-post-switch`（切換之後）、`central-recovery-scope`、`central-pre-switch`、`central-restored`、`central-finalized`（回復與收尾）、
+  `reader-source`、`reader-spool`、`preview-tools`（reader 與預覽）、`agent-capture`、`agent-managed`（agent 交易）。出現在回復的失敗原因裡時，用它判斷是升級的哪一步、還是回復的哪一步被拒絕。
+- 根目錄：Docker volume 名稱（`single-node_<名稱>`）、`compose-dir`（Compose 目錄）或路徑的最後一段；目錄是相對於根目錄的路徑（太長時保留尾端）。**只印目錄，不印裡面的檔案名稱**；會出現的是目錄名稱（不是項目名稱），字元限於 `ReaderSource.label` 的字元集並截成 60 字元（保留尾端）。
+
+怎麼處置：有 `rounds=` 的先確認是哪個目錄在變（哪個目錄在變目前沒有證據，staging 主機上被拒絕的目錄尚未確認，以拒絕文字 `[<目的>] <根目錄>:<目錄>` 指名的目錄為準）；上表的立即拒絕不是變動、等也不會自己好，
+依文字指名的檢查（`[<目的>]`）與目錄找出原因（權限、特殊檔案、mount、別名）修正後再重跑。這個拒絕發生在停機前（`central-admission`、`central-pre-stop`）時沒有改動任何東西，
+稍後重跑 `--preview-only` 再升級即可，不要為此改 coordinator。發生在回復階段（`central-recovery-scope`、`central-pre-switch`、`central-restored`）時，
+指令會說回復也失敗，journal 與 host writer 保留，依 §5.6 處理；重跑回復時若 journal 證明還原已完成，只會啟動並重新驗證，不會再還原一次。
+
+升級失敗、回復也失敗，而且兩個原因都是 live layout 拒絕時，失敗鏈（外層、回復的原因、升級的原因，格式見 §5.6）三段共用 300 字元，每個 layout 原因約 100 字元：
+每一段的 `[<目的>]` 一定保留（它排在目錄之前），但目錄與 `rounds=` 可能被縮成 `...`，所以**完整的目錄不在這串文字裡**，journal 也只記 phase、不記拒絕文字。
+要知道是哪個目錄：先用兩個 `[<目的>]` 判斷升級與回復各是哪一步放棄，再到主機上看該 volume 的 `_data` 下近期有變動的目錄（哪個目錄在變目前沒有證據，staging 主機上被拒絕的目錄尚未確認；變動也可能是 apply 自己造成的，不是只有一般的資料寫入）；
+依 §5.6 判斷可以重跑回復時，同一個檢查再度拒絕的那一次沒有外層文字，目錄是完整的。
+
+**限制**：走訪期間在樹外新建、指向樹內檔案的 hardlink 別名，從尚未讀的目錄 rename 進已讀過的目錄的檔案或子樹，以及被掃描之後換成新 inode 的檔案，不會被「那一次」走訪發現（舊的檢查會拒絕它們，這是放寬的代價）：由下一次 live inspection（停機前一定有一次）與停機後的冷備份兜底；檢查過的讀取者中，`admission_capture` 沒有讀取者，agent 的受管檔案以嚴格 identity 重驗，reader 的 FD 分類在使用時以 inode 重新證明；但 reader 的來源檔案集合（`ReaderSource.groups`、`ReaderNamespace` 的 inode 集合）與 agent 的 socket 閘門會把 layout 當成「哪些檔案或 socket 存在」的集合使用：被漏掉的檔案在來源內的路徑上仍然 fail-closed，只有「來源外的 hardlink 別名」與「走訪期間在已讀目錄新建的 socket」會在那一次走訪被略過，同樣由下一次 live inspection 與停機後的冷備份兜底（這是從程式讀出的結論，沒有端到端重現）。
+另一個已知的限制，記的是現狀、不是宣稱它安全：樹內檔案有一個**持續存在**的外部 hardlink 別名（link count 2），而這個檔案在 `central-admission` 那次走訪中剛好被跨目錄 rename（從已讀過的目錄到還沒讀的目錄），
+走訪會把同一個 inode 記成兩個名字，成員數等於 link count，別名因此不被那一次走訪看到，admission 接受（舊的檢查會因為目錄列表變動而拒絕）。
+`central-pre-stop` 在 `docker stop` 之前再走一次，面對靜止的樹時以 `capture has an uncaptured external hardlink alias [central-pre-stop]` 拒絕，那時什麼都還沒動；
+兩次走訪都碰到同樣的 rename 才會到停機後：冷備份（嚴格）以 `capture has an uncaptured external hardlink alias` 拒絕，但回復的 scope 檢查（`central-recovery-scope`）對同一個別名同樣拒絕，
+結果是 `central upgrade failed AND recovery failed; persistent journal retained`、stack 停止、journal 與 host writer 保留，依 §5.6 處理，不會自動重啟舊 stack（由程式推得，走到停機後的整條路徑沒有端到端重現；各層的拒絕由本機的 Python harness 鎖住）。
+reader 的 FD link count 比對不是這個情況的獨立兜底（它比的是同一份 layout 的成員數，過期的名字也算在內）。
+整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；apply 進行中的走訪時間與目錄變動速度沒有量測（Issue 作者只在 staging 主機閒置穩態量過約 0.1 秒、沒有變動），
+這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
+[docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
+
 ### 備份不會自動清除
 
 每次升級嘗試（含失敗後回復）在 `/var/backups/pilot/wazuh/central-<owner>` 留下一份完整冷備份：4.14.1 → 4.14.11 在上述測試資料集上量到約 9.1 GB
-（4.14.1 → 4.14.9 的觀察值是 8.9–10.6 GiB）；隨資料量成長。重複嘗試會累積，最終讓停機前的容量檢查拒絕下一次升級；清理規則見 spec §2 的已知限制。
+（4.14.1 → 4.14.9 的觀察值是 8.9–10.6 GiB）；隨資料量成長。重複嘗試會累積，最終讓停機前的容量檢查拒絕下一次升級；清理規則見 spec §2 的已知限制。追蹤：kjelly/pilot#583。
 
 ## 3. 前置條件與拒絕
 
