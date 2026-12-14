@@ -192,8 +192,8 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
 
 - `pid`、`comm`、`exe` 是被拒絕的那個 process（comm 與 exe 經過字元縮減，讀不到時是 `?`）。`kind=classified` 是歸類的上限（`bound=16384`），`kind=table` 是表的上限（`bound=262144`）。
 - `count` 是掃描**停下來**的值，一律是上限加一，**不是**那個 process 真正的 FD 數：coordinator 一超過上限就停，不再數下去。
-- 常見原因是 Indexer 的開啟 shard 數遠超過預期（歸類的 16384 約等於 1,700 個 shard 的量；留有餘裕的估算，推導在 `ReaderSource.FD_EXPENSIVE_BOUND` 的註解）。
-  先確認那個 process 是不是 Indexer、它為什麼開了這麼多檔案（shard 數、保留政策）；**不需要為了舊的 4096 而改 Indexer 的保留設定**，計入歸類額度的 FD 在 16384 個以內就不會被這個上限拒絕。
+- 常見原因是 Indexer 的開啟 shard 數遠超過預期（歸類的 16384 約等於 1,700 個 shard 的量；留有餘裕的估算，推導在 `ReaderSource.FD_EXPENSIVE_BOUND` 的註解）。**在 #593 解決之前，端到端的實際上限是單一 process 8192 個 FD（約 860 個 shard，以每個 shard 約 9.5 個 FD 估）**：CLI 一律先跑預覽，預覽清理 helper 在 8192 之上拒絕（見下面的限制 (1)）；8193 到 16384 這一段沒有在 target 上演練過。
+  先確認那個 process 是不是 Indexer、它為什麼開了這麼多檔案（shard 數、保留政策）；**不需要為了舊的 4096 而改 Indexer 的保留設定**，計入歸類額度的 FD 在 16384 個以內就不會被這個上限拒絕（預覽清理 helper 的 8192 另計，見上）。
   **確實超過 16384 時，唯一的出路是讓那個 process 開著的 shard 變少**（原則：減少 Indexer 同時開啟的 shard，例如關閉或依保留策略刪除舊的 index；這是 Indexer 的維運，pilot 不替你做，本文也沒有演練過任何一種做法），之後重跑 `--preview-only`。
   這個上限是固定常數，沒有旗標或變數可以調整：更大的 stack 仍然會被拒絕並指名 process，請把拒絕文字回報（kjelly/pilot#589）。
   在 admission 與預覽（還沒停機）時被拒絕，沒有改動任何東西（**例外**：FD 超過 8192 的 process 會讓預覽清理 helper 也拒絕並留下 host writer 與預覽 scope，見下面的限制 (1)）。同一個掃描在 pause、cold_ready 與 resume 時也會執行，那時是套用階段、Indexer 已經停止；
@@ -205,7 +205,7 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
 (2) 已被輪替刪除的 alerts 檔仍被 `wazuh-csyslogd` 握著時，由 `orphan or unknown protected source FD` 拒絕，這是刻意不放寬的規則，不在這次範圍（追蹤：kjelly/pilot#592）。
 Issue #589 的回報者在這個上限之外還遇到這第二個拒絕：被輪替刪除的 alerts 檔被落後的 producer（例如 `wazuh-csyslogd`）持有時，admission 拒絕；
 回報者的主機是重啟 manager container，讓 csyslogd 改持有現行檔案之後通過。這是 pilot **沒有驗證過**的人工處置，而且重啟可能讓 csyslogd 對舊檔尚未轉送的尾段遺失，所以本文不把它當成建議做法。
-(3) 這一段的文字與行為由本機的 Python harness（合成的 /proc 與真實 /proc 上的 child process）與 Go 的 fixture 測試鎖住，這個拒絕文字**沒有在真實主機上被觸發過**；
+(3) 這一段的文字與行為由本機的 Python harness（合成的 /proc 與真實 /proc 上的 child process）與 Go 的 fixture 測試鎖住，這個拒絕文字**沒有在 production 主機上被觸發過**；它在 vm-target 上以一個 17,000 個 FD 的 process 觸發過一次（見 LATEST.md 指向的紀錄）；
 production 主機上 FD 的實際變動速度沒有量測，target 上的結果以 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
 
 ### 備份不會自動清除
