@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import configparser
 import copy
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -112,6 +113,14 @@ class ObserverRestartFailed(Refused):
 
     The journal and the host writer are retained (a rerun with wazuh_recover=true retries only the restart), and the
     failure handler of Central.execute must not run another recovery over an already finished transaction.
+    """
+
+
+class LayoutRefused(Refused):
+    """A refusal of ScopeLayout.inspect whose text already says which inspection gave it up, and where it knows, the directory.
+
+    ScopeLayout.inspect adds the inspection (`[<purpose>]`) to every other refusal that leaves it; this is how it tells the two
+    apart so that nothing is named twice (kjelly/pilot#578).
     """
 
 
@@ -672,9 +681,16 @@ class ScopeLayout:
     key/config files are hashed against the identity read here, and the cold backup and restore authority is the strict
     ClosedCapture.take of the STOPPED stack, which this class never replaces. A directory is therefore listed, its entries
     read (lstat, xattrs, link target), listed again, and its own inode checked again; any difference reads that directory
-    again, in DIR_ROUNDS rounds with a doubling wait, and only a directory that never settles is refused. Whatever is not a
-    matter of churn is refused at once as before: an unsupported special file, an unreadable entry (an error other than a
-    vanished one), a mount, a physical alias, an absent source that appeared.
+    again, in DIR_ROUNDS rounds with a doubling wait, and only a directory that never settles is refused. What counts as
+    churn is CHURN: an entry or a directory that is no longer there (FileNotFoundError), something on the way to it that is no
+    longer a directory (NotADirectoryError: a directory replaced by a file between the listing and the read), and a symlink that
+    was replaced by something that is not one between its lstat and its readlink (EINVAL). Whatever is not a matter of churn is
+    refused at once, without a second read: an unsupported special file, an error that says the entry cannot be read
+    (PermissionError, EIO, ...), a mount, a physical alias, an absent source that appeared.
+
+    Every refusal that leaves inspect() says which inspection gave it up, `<text> [<purpose>]`, and where the walk knows it,
+    the directory too (`<root>:<directory>`, then `rounds=<n>` for a directory that never settled); an entry's own name is never
+    printed. The text before `[` is the one the coordinator has always printed for that refusal.
 
     The relations BETWEEN directories (hardlink groups, symlink targets, the final inode of every directory) are checked once
     the walk is complete. They were read at different moments, so a rename across directories can make them disagree for
@@ -701,11 +717,20 @@ class ScopeLayout:
     DIR_ROUNDS = 6
     DIR_WAIT_FIRST = 0.05
     WALK_ATTEMPTS = 3
-    # The refusal prefixes of a directory that never settled (a fixed text; the purpose, the root and the directory follow it).
-    # `UNREADABLE` is also the whole text of an error other than a vanished entry: tests keep both spellings equal.
+    # The refusal texts of the live layout (fixed; the purpose, and where it is known the root and the directory, follow them).
+    # A directory that never settles is MEMBERSHIP, NAMESPACE (the directory itself became another inode) or UNREADABLE (a listed
+    # entry was gone when it was read). UNREADABLE is also the text of an error that is not churn, of a root that is gone and of
+    # an OSError the walk cannot place in a directory; SPECIAL and ABSENT are refused at once.
     MEMBERSHIP = 'live layout directory membership changed during inspection'
     NAMESPACE = 'live layout namespace changed during inspection'
     UNREADABLE = 'complete live layout namespace is unreadable or changed'
+    SPECIAL = 'layout contains an unsupported special file'
+    ABSENT = 'live layout absent source appeared during inspection'
+    # Not a failure to read but the walk meeting something that moved: the thing it was about to read is not there any more as what
+    # it was listed as. FileNotFoundError: gone. NotADirectoryError: something on the way to it is no longer a directory (a
+    # directory replaced by a file after its parent was listed). A symlink replaced by something that is not one raises EINVAL
+    # from readlink; build() turns that into FileNotFoundError, so it is in this tuple too.
+    CHURN = (FileNotFoundError, NotADirectoryError)
     # How much of a root and of a directory a refusal shows (the typed refusal keeps 300 characters in all).
     ROOT_SHOWN = 40
     DIRECTORY_SHOWN = 60
@@ -734,19 +759,31 @@ class ScopeLayout:
         return ReaderSource.label(root.name, 24) or '?'
 
     @classmethod
-    def unsettled(cls, prefix, purpose, roots, path, rounds):
-        """The refusal for a directory that never settled: its fixed prefix, then which inspection, which root and directory.
+    def named(cls, text, purpose, roots=(), path=None, rounds=None):
+        """A refusal text that says which inspection gave it up: `<text> [<purpose>]`, then where and for how long when known.
+
+        `path` is a DIRECTORY (a root, or one the walk was reading), never an entry in one: the text goes on with
+        `<root>:<directory>`, the root as a short label and the directory relative to it. `rounds` adds ` rounds=<n>`.
 
         The path is controlled by whoever writes into the data tree, so it is reduced to ReaderSource.label's alphabet and cut
         (its tail is kept: that is where the churning directory is), and the NAMES of the entries are never printed, only the
-        directory. The purpose comes first: a chain of refusals is cut from its end to fit the typed limit.
+        directory. The purpose comes before the directory: a chain of refusals is cut from its end to fit the typed limit.
         """
-        path = Path(path)
-        root = next((Path(name) for name in sorted(roots, key=len, reverse=True)
-                     if path == Path(name) or Path(name) in path.parents), path)
-        relative = '/' if path == root else '/' + str(path.relative_to(root))
-        return '%s [%s] %s:%s rounds=%d' % (prefix, purpose, cls.root_label(root, purpose),
-                                            ReaderSource.label(relative, cls.DIRECTORY_SHOWN), rounds)
+        named = '%s [%s]' % (text, purpose)
+        if path is not None:
+            path = Path(path)
+            root = next((Path(name) for name in sorted(roots, key=len, reverse=True)
+                         if path == Path(name) or Path(name) in path.parents), path)
+            relative = '/' if path == root else '/' + str(path.relative_to(root))
+            named += ' %s:%s' % (cls.root_label(root, purpose), ReaderSource.label(relative, cls.DIRECTORY_SHOWN))
+        if rounds is not None:
+            named += ' rounds=%d' % rounds
+        return named
+
+    @classmethod
+    def unsettled(cls, prefix, purpose, roots, path, rounds):
+        """The refusal for a directory that never settled: its fixed prefix, then which inspection, which root and directory."""
+        return cls.named(prefix, purpose, roots, path, rounds)
 
     @classmethod
     def walk(cls, roots, purpose):
@@ -760,11 +797,18 @@ class ScopeLayout:
             elif stat.S_ISREG(info.st_mode): kind = 'file'
             elif stat.S_ISLNK(info.st_mode): kind = 'symlink'
             elif stat.S_ISSOCK(info.st_mode): kind = 'socket'
-            else: raise Refused('layout contains an unsupported special file')
+            else: raise LayoutRefused(cls.named(cls.SPECIAL, purpose, roots, path if str(path) in roots else path.parent))
             node = {'type': kind, 'scope_identity': cls.identity(info),
                     'identity': ClosedCapture.identity(info), 'xattrs': ClosedCapture.attrs(path)}
             if kind == 'symlink':
-                node['target'] = os.readlink(path)
+                try:
+                    node['target'] = os.readlink(path)
+                except OSError as exc:
+                    if exc.errno != errno.EINVAL:
+                        raise
+                    # lstat said symlink and readlink says it is not one: it was replaced in between, which is the entry being
+                    # gone as what it was (CHURN), not something that cannot be read.
+                    raise FileNotFoundError(errno.ENOENT, 'a symlink was replaced while it was read') from exc
             return node, info
         def entry(path):
             return build(path, path.lstat())
@@ -779,9 +823,14 @@ class ScopeLayout:
         def visit(path):
             wait, cause = cls.DIR_WAIT_FIRST, None
             for attempt in range(1, cls.DIR_ROUNDS + 1):
-                # A directory that is gone raises FileNotFoundError here: its parent (or inspect, for a root) decides what that
-                # means. The directory itself is read again every round, so one replaced by a file or a link is read as that.
-                node, info = entry(path)
+                # A directory that is gone (CHURN) is raised here: its parent (or the walk, for a root) decides what that means.
+                # The directory itself is read again every round, so one replaced by a file or a link is read as that.
+                try:
+                    node, info = entry(path)
+                except cls.CHURN:
+                    raise
+                except OSError as exc:
+                    raise LayoutRefused(cls.named(cls.UNREADABLE, purpose, roots, path)) from exc
                 if node['type'] != 'directory':
                     record(path, node, info)
                     return
@@ -794,16 +843,20 @@ class ScopeLayout:
                         cause = cls.NAMESPACE
                     else:
                         cause = None
-                except FileNotFoundError:
-                    # An entry listed a moment ago was gone when it was read: the listing was already stale.
+                except cls.CHURN:
+                    # An entry listed a moment ago was gone when it was read, or the directory itself became a file: the listing
+                    # was already stale.
                     cause = cls.UNREADABLE
+                except OSError as exc:
+                    # Not churn: this directory cannot be read. Refused at once, naming it.
+                    raise LayoutRefused(cls.named(cls.UNREADABLE, purpose, roots, path)) from exc
                 if cause is None:
                     break
                 if attempt < cls.DIR_ROUNDS:
                     time.sleep(wait)
                     wait *= 2
             else:
-                raise Refused(cls.unsettled(cause, purpose, roots, path, cls.DIR_ROUNDS))
+                raise LayoutRefused(cls.unsettled(cause, purpose, roots, path, cls.DIR_ROUNDS))
             node['children'] = names
             record(path, node, info)
             for name in names:
@@ -812,11 +865,16 @@ class ScopeLayout:
                     continue
                 try:
                     visit(path / name)
-                except FileNotFoundError:
+                except cls.CHURN:
                     pass  # a directory that went away after its parent was read: not recorded, as if it had gone a moment later
         for name in roots:
             path = Path(name)
-            if os.path.lexists(path): visit(path)
+            if os.path.lexists(path):
+                try:
+                    visit(path)
+                except cls.CHURN as exc:
+                    # The source of the whole layout is gone (or no longer reachable as a directory): not "a moment later".
+                    raise LayoutRefused(cls.named(cls.UNREADABLE, purpose, roots, path)) from exc
             else: absent.append(name)
         return nodes, groups, absent
 
@@ -834,40 +892,56 @@ class ScopeLayout:
             try:
                 if cls.stable(cls.identity(os.lstat(name))) != cls.stable(node['scope_identity']):
                     return name
-            except FileNotFoundError:
+            except cls.CHURN:
                 return name
         return None
 
     @classmethod
     def inspect(cls, specs, backup, missing=(), *, purpose):
+        """The layout of the live roots, or a refusal that says which inspection (`purpose`) gave it up.
+
+        The one place a refusal gets its purpose: whatever read() lets out is named here, so a new check cannot refuse
+        anonymously. A LayoutRefused already says it (with the directory, where the walk knew it); any other Refused (a mount,
+        a physical alias, a closure violation, an absent source) gets `[<purpose>]` after its own text; an OSError nobody
+        placed in a directory is UNREADABLE with the purpose.
+        """
         if purpose not in cls.PURPOSES:
             raise ValueError('unknown live layout purpose')
+        try:
+            return cls.read(specs, backup, missing, purpose)
+        except LayoutRefused:
+            raise
+        except Refused as exc:
+            raise Refused(cls.named(str(exc), purpose)) from exc
+        except OSError as exc:
+            raise Refused(cls.named(cls.UNREADABLE, purpose)) from exc
+
+    @classmethod
+    def read(cls, specs, backup, missing, purpose):
         restore_sources(specs, backup, missing=missing)
         roots = {str(path_shape(name, kind, missing=name in missing)): kind for name, kind in specs.items()}
         for attempt in range(1, cls.WALK_ATTEMPTS + 1):
+            nodes, groups, absent = cls.walk(roots, purpose)
+            moved = cls.moved_directory(nodes)
+            if moved is not None:
+                if attempt < cls.WALK_ATTEMPTS:
+                    continue
+                raise LayoutRefused(cls.unsettled(cls.NAMESPACE, purpose, roots, moved, attempt))
+            appeared = next((name for name in absent if os.path.lexists(name)), None)
+            if appeared is not None:
+                raise LayoutRefused(cls.named(cls.ABSENT, purpose, roots, appeared))
+            # Refresh root/ancestor/mount/physical-disjoint checks after the
+            # complete namespace walk too. No mutable file data is frozen.
+            restore_sources(specs, backup, missing=missing)
             try:
-                nodes, groups, absent = cls.walk(roots, purpose)
-                moved = cls.moved_directory(nodes)
-                if moved is not None:
-                    if attempt < cls.WALK_ATTEMPTS:
-                        continue
-                    raise Refused(cls.unsettled(cls.NAMESPACE, purpose, roots, moved, attempt))
-                if any(os.path.lexists(name) for name in absent):
-                    raise Refused('live layout absent source appeared during inspection')
-                # Refresh root/ancestor/mount/physical-disjoint checks after the
-                # complete namespace walk too. No mutable file data is frozen.
-                restore_sources(specs, backup, missing=missing)
-                try:
-                    hardlinks = ClosedCapture.close_links(nodes, groups, roots)
-                except Refused:
-                    # Aliases and link targets relate entries read at different moments; the walk is repeated before the
-                    # inconsistency is believed. A persistent one (an outside alias, an escaping link) fails every attempt
-                    # with the same closure text.
-                    if attempt < cls.WALK_ATTEMPTS:
-                        continue
-                    raise
-            except OSError as exc:
-                raise Refused('complete live layout namespace is unreadable or changed') from exc
+                hardlinks = ClosedCapture.close_links(nodes, groups, roots)
+            except Refused:
+                # Aliases and link targets relate entries read at different moments; the walk is repeated before the
+                # inconsistency is believed. A persistent one (an outside alias, an escaping link) fails every attempt
+                # with the same closure text, which inspect() then names.
+                if attempt < cls.WALK_ATTEMPTS:
+                    continue
+                raise
             return {'roots': roots, 'nodes': nodes, 'absent': sorted(absent),
                     'hardlinks': hardlinks, 'sealed': False, 'purpose': 'live-layout-only'}
 

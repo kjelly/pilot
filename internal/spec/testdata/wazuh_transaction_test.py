@@ -186,7 +186,7 @@ class TypedErrorContractTests(unittest.TestCase):
         literal = 0
         for node in ast.walk(tree):
             # ObserverRestartFailed is a Refused subclass (kjelly/pilot#559): its messages reach the screen the same way.
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('Refused', 'ObserverRestartFailed'):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('Refused', 'ObserverRestartFailed', 'LayoutRefused'):
                 self.assertEqual(len(node.args), 1, 'Refused takes exactly one message (line %d)' % node.lineno)
                 if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                     literal += 1
@@ -215,13 +215,22 @@ class TypedErrorContractTests(unittest.TestCase):
             # cut), the round count and the changed descriptor NUMBERS (digits), at most 280 characters in all; cmdline, environ,
             # cwd and FD link targets are never read (FdTableSettlingTests.test_the_refusal_never_carries_what_it_must_not_read).
             ('ReaderSource.fds', 'self.unsettled(pid, moved)'),
-            # kjelly/pilot#578: a directory of the live layout that never settled (or a walk that kept finding a directory
-            # replaced). One of three fixed prefixes, then `[<purpose>] <root>:<directory> rounds=<n>`: the purpose is a member of
-            # the closed ScopeLayout.PURPOSES (every call passes a literal, LiveLayoutPurposeTests), the root is a Docker volume
-            # name or `compose-dir` or the last component of a coordinator path, the directory is relative to the root, and both
-            # are reduced to ReaderSource.label's alphabet and cut; the names of the ENTRIES are never printed and the whole text
-            # is at most 300 characters (LiveLayoutChurnTests.test_the_refusal_is_typed_clean_bounded_and_never_names_an_entry).
-            ('ScopeLayout.inspect', 'cls.unsettled(cls.NAMESPACE, purpose, roots, moved, attempt)'),
+            # kjelly/pilot#578: a refusal of the live layout. Always one of the five fixed texts of ScopeLayout (MEMBERSHIP,
+            # NAMESPACE, UNREADABLE, SPECIAL, ABSENT; or, for a Refused that came from restore_sources or the closure, that
+            # Refused's own fixed text), then `[<purpose>]`, then where it is known `<root>:<directory>` and `rounds=<n>`: the
+            # purpose is a member of the closed ScopeLayout.PURPOSES (every call passes a literal, LiveLayoutPurposeTests), the
+            # root is a Docker volume name or `compose-dir` or the last component of a coordinator path, the directory is
+            # relative to the root, and both are reduced to ReaderSource.label's alphabet and cut; the names of the ENTRIES are
+            # never printed and the whole text is at most 300 characters (LiveLayoutRefusalTests, LiveLayoutChurnTests.
+            # test_the_refusal_is_typed_clean_bounded_and_never_names_an_entry). LayoutRefused takes only these compositions
+            # (LiveLayoutPurposeTests.test_only_named_text_is_raised_as_a_layout_refusal).
+            ('ScopeLayout.read', 'cls.unsettled(cls.NAMESPACE, purpose, roots, moved, attempt)'),
+            ('ScopeLayout.read', 'cls.named(cls.ABSENT, purpose, roots, appeared)'),
+            ('ScopeLayout.inspect', 'cls.named(str(exc), purpose)'),
+            ('ScopeLayout.inspect', 'cls.named(cls.UNREADABLE, purpose)'),
+            ('ScopeLayout.walk', 'cls.named(cls.UNREADABLE, purpose, roots, path)'),
+            ('ScopeLayout.walk.build', 'cls.named(cls.SPECIAL, purpose, roots, path if str(path) in roots else path.parent)'),
+            ('ScopeLayout.walk.visit', 'cls.named(cls.UNREADABLE, purpose, roots, path)'),
             ('ScopeLayout.walk.visit', 'cls.unsettled(cause, purpose, roots, path, cls.DIR_ROUNDS)'),
         }, 'a new non-literal Refused message can carry tool output or secrets onto the screen')
 
@@ -2836,7 +2845,7 @@ class LiveLayoutTests(unittest.TestCase):
             with mock.patch.object(w.ClosedCapture, 'attrs', side_effect=attrs), mock.patch.object(w.time, 'sleep', side_effect=sleeps.append):
                 with self.assertRaises(w.Refused) as caught:
                     w.ScopeLayout.inspect({str(source): 'directory'}, root / 'private', purpose='agent-capture')
-            self.assertEqual(str(caught.exception), 'complete live layout namespace is unreadable or changed')
+            self.assertEqual(str(caught.exception), 'complete live layout namespace is unreadable or changed [agent-capture] source:/')
             self.assertEqual((len(reads), sleeps), (1, []), 'an error that is not a vanished entry is neither retried nor waited out')
 
     def test_readonly_central_health_never_recursively_inspects_live_data(self):
@@ -3055,10 +3064,15 @@ class LayoutHarness(unittest.TestCase):
     MEMBERSHIP = 'live layout directory membership changed during inspection'
     NAMESPACE = 'live layout namespace changed during inspection'
     UNREADABLE = 'complete live layout namespace is unreadable or changed'
+    SPECIAL = 'layout contains an unsupported special file'
+    ABSENT = 'live layout absent source appeared during inspection'
 
     @contextlib.contextmanager
-    def driven(self, on_read=None, sleeping=False):
+    def driven(self, on_read=None, sleeping=False, on_sleep=None):
         sleeps, walks, reads = [], [], []
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if on_sleep: on_sleep()
         original = w.ClosedCapture.attrs
         def attrs(filename):
             reads.append(Path(filename))
@@ -3071,7 +3085,7 @@ class LayoutHarness(unittest.TestCase):
                 walks.append(purpose)
                 return real_walk(roots, purpose)
             patches.append(mock.patch.object(w.ScopeLayout, 'walk', walk))
-        if not sleeping: patches.append(mock.patch.object(w.time, 'sleep', side_effect=sleeps.append))
+        if not sleeping: patches.append(mock.patch.object(w.time, 'sleep', side_effect=sleep))
         with contextlib.ExitStack() as stack:
             for patch in patches: stack.enter_context(patch)
             yield types.SimpleNamespace(sleeps=sleeps, walks=walks, reads=reads)
@@ -3242,18 +3256,18 @@ class LiveLayoutChurnTests(LayoutHarness):
                 with self.driven(self.when_read(tree.late, lambda n: churn.step())) as run:
                     with self.assertRaises(w.Refused) as caught:
                         tree.inspect()
-                self.assertEqual(str(caught.exception), expected, 'the original text, nothing appended')
+                self.assertEqual(str(caught.exception), expected + ' [agent-capture]', 'the original text, then only the inspection')
                 self.assertEqual(run.walks, ['agent-capture'] * w.ScopeLayout.WALK_ATTEMPTS)
                 self.assertEqual(run.sleeps, [], 'a repeated walk is not preceded by a wait')
 
     def test_special_files_mounts_absent_sources_and_unreadable_entries_are_refused_without_a_second_walk(self):
         saved = MOUNT_NAMESPACE['text']
         try:
-            for case, expected in (('fifo', '^layout contains an unsupported special file$'),
-                                   ('mount', 'unsupported mount or nested mount'),
-                                   ('mount-appears-during-the-walk', 'unsupported mount or nested mount'),
-                                   ('absent-source-appears', '^live layout absent source appeared during inspection$'),
-                                   ('unreadable', '^complete live layout namespace is unreadable or changed$')):
+            for case, expected in (('fifo', r'^layout contains an unsupported special file \[agent-capture\] source:/m-cold$'),
+                                   ('mount', r'unsupported mount or nested mount \[agent-capture\]$'),
+                                   ('mount-appears-during-the-walk', r'unsupported mount or nested mount \[agent-capture\]$'),
+                                   ('absent-source-appears', r'^live layout absent source appeared during inspection \[agent-capture\] absent-source:/$'),
+                                   ('unreadable', r'^complete live layout namespace is unreadable or changed \[agent-capture\] source:/m-cold$')):
                 with self.subTest(case=case), tempfile.TemporaryDirectory() as base:
                     tree = LiveTree(base)
                     specs, missing = dict(tree.specs), ()
@@ -3432,7 +3446,7 @@ class LiveLayoutChurnTests(LayoutHarness):
             with self.driven(vanish_root) as run:
                 with self.assertRaises(w.Refused) as caught:
                     tree.inspect()
-            self.assertEqual(str(caught.exception), self.UNREADABLE)
+            self.assertEqual(str(caught.exception), self.UNREADABLE + ' [agent-capture] source:/')
             self.assertEqual((len(gone), run.sleeps), (1, []), 'refused at once, nobody waited')
             self.assertLessEqual(len(run.walks), 1)
 
@@ -3586,6 +3600,147 @@ class LiveLayoutChurnTests(LayoutHarness):
             namespace = w.ReaderNamespace(source, Path(base) / 'spool', layout, w.MountTable(MOUNT_NAMESPACE['text']))
             self.assertEqual(namespace.inodes, set(groups))
 
+    # kjelly/pilot#578 (review): two more ways a directory or a link is replaced while it is read, which a running stack does as
+    # often as it removes an entry: a directory becomes a FILE between its listing and its read (NotADirectoryError), and a
+    # symlink becomes a regular file between its lstat and its readlink (EINVAL). Both are churn like a vanished entry (CHURN):
+    # the directory is read again, and only one that never settles is refused. An error that says the entry CANNOT be read
+    # (PermissionError, EIO, EINVAL from anywhere but readlink) is still refused at once, at the same points.
+
+    def test_a_directory_replaced_by_a_file_while_it_is_read_is_read_again(self):
+        for where in ('before-its-listing', 'while-its-entries-are-read'):
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                done = []
+                def hook(path):
+                    if not done and path == (tree.hot if where == 'before-its-listing' else tree.hot / 'f1'):
+                        done.append(path)
+                        shutil.rmtree(tree.hot); tree.hot.write_text('now a file')
+                with self.driven(hook) as run:
+                    layout = tree.inspect()
+                self.assertEqual(len(done), 1)
+                self.assertEqual(layout['nodes'][str(tree.hot)]['type'], 'file', 'read again: what is there now is what is recorded')
+                self.assertEqual([name for name in layout['nodes'] if Path(name).parent == tree.hot], [], 'and none of what it held')
+                self.assertSleeps(run, self.SCHEDULE[:1])
+                self.assertEqual(run.walks, ['agent-capture'], 'one walk: the directory was read again, not the tree')
+
+    def test_a_directory_that_keeps_being_replaced_by_a_file_is_refused_naming_it(self):
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            def to_file(path):
+                if path == tree.hot: shutil.rmtree(tree.hot); tree.hot.write_text('a file')
+            def to_directory():
+                tree.hot.unlink(); tree.hot.mkdir(); (tree.hot / 'f0').write_text('a directory again')
+            with self.driven(to_file, on_sleep=to_directory) as run:
+                with self.assertRaises(w.Refused) as caught:
+                    tree.inspect('central-pre-stop')
+            self.assertEqual(str(caught.exception), '%s [central-pre-stop] compose-dir:/a-hot rounds=6' % self.UNREADABLE)
+            self.assertSleeps(run, self.SCHEDULE)
+            self.assertEqual(run.walks, ['central-pre-stop'], 'a directory that does not settle does not buy a second walk')
+
+    def test_a_symlink_replaced_by_a_file_before_it_is_read_is_read_again(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as base:
+                tree = LiveTree(base)
+                link = tree.cold / 'current'
+                link.symlink_to('../a-hot/f0')
+                done = []
+                def hook(path):  # after the lstat that said "symlink", before the readlink
+                    if path == link and (persistent or not done):
+                        done.append(path); link.unlink(); link.write_text('a regular file now')
+                def relink():
+                    if not link.is_symlink(): link.unlink(); link.symlink_to('../a-hot/f0')
+                with self.driven(hook, on_sleep=relink if persistent else None) as run:
+                    if persistent:
+                        with self.assertRaises(w.Refused) as caught:
+                            tree.inspect()
+                    else:
+                        layout = tree.inspect()
+                if persistent:
+                    self.assertEqual(str(caught.exception), '%s [agent-capture] source:/m-cold rounds=6' % self.UNREADABLE)
+                    self.assertSleeps(run, self.SCHEDULE)
+                else:
+                    self.assertEqual(len(done), 1)
+                    self.assertEqual(layout['nodes'][str(link)]['type'], 'file', 'read again, as what it is now')
+                    self.assertNotIn('target', layout['nodes'][str(link)])
+                    self.assertSleeps(run, self.SCHEDULE[:1])
+                self.assertEqual(run.walks, ['agent-capture'])
+
+    def test_an_error_that_is_not_churn_is_refused_at_once_where_churn_is_read_again(self):
+        # The same one-shot failure at the three points where the walk reads something; only what the error says differs. ENOENT
+        # and ENOTDIR are what a replaced entry raises. EINVAL is that too, but only from readlink (the path stopped being a
+        # symlink); from anywhere else, like the errors that say the entry cannot be read, no second read is expected to help.
+        # (`churn` is what is read again, `refused` what is refused at once; at the directory itself a vanished directory is
+        # let go by its parent, as one removed a moment later.)
+        everything = (errno.ENOENT, errno.ENOTDIR, errno.EINVAL, errno.EACCES, errno.EPERM, errno.EIO)
+        points = {'an entry': (errno.ENOENT, errno.ENOTDIR), 'the directory itself': (errno.ENOENT, errno.ENOTDIR),
+                  'a symlink target': (errno.ENOENT, errno.ENOTDIR, errno.EINVAL)}
+        for point, churn in points.items():
+            for code in everything:
+                with self.subTest(point=point, error=errno.errorcode[code]), tempfile.TemporaryDirectory() as base:
+                    tree = LiveTree(base)
+                    link = tree.hot / 'current'
+                    link.symlink_to('f0')
+                    fired, real_readlink = [], os.readlink
+                    def fail_once(path):
+                        if point != 'a symlink target' and not fired and path == (tree.hot / 'f1' if point == 'an entry' else tree.hot):
+                            fired.append(path)
+                            raise OSError(code, 'injected')
+                    def readlink(path, *args, **kwargs):
+                        if point == 'a symlink target' and not fired and Path(path) == link:
+                            fired.append(path)
+                            raise OSError(code, 'injected')
+                        return real_readlink(path, *args, **kwargs)
+                    with self.driven(fail_once) as run, mock.patch.object(w.os, 'readlink', readlink):
+                        if code not in churn:
+                            with self.assertRaises(w.Refused) as caught:
+                                tree.inspect()
+                            self.assertEqual(str(caught.exception), '%s [agent-capture] source:/a-hot' % self.UNREADABLE)
+                            self.assertEqual(run.sleeps, [], 'neither retried nor waited for')
+                            self.assertLessEqual(len(run.walks), 1)
+                        elif point == 'the directory itself':  # gone: its parent lets it go
+                            layout = tree.inspect()
+                            self.assertNotIn(str(tree.hot), layout['nodes'])
+                            self.assertEqual(run.sleeps, [])
+                        else:
+                            layout = tree.inspect()
+                            self.assertEqual(sorted(layout['nodes'][str(tree.hot)]['children']), sorted(os.listdir(tree.hot)))
+                            self.assertEqual(layout['nodes'][str(link)]['type'], 'symlink', 'read again, and read')
+                            self.assertSleeps(run, self.SCHEDULE[:1])
+                    self.assertEqual(len(fired), 1)
+
+    def test_a_subdirectory_below_a_directory_that_became_a_file_is_let_go_and_the_walk_repeated(self):
+        # a-hot has two subdirectories; while the first is read, a-hot itself is replaced by a file. The subdirectories are
+        # gone (ENOTDIR: something on the way is no longer a directory), their parent lets them go, and the check that every
+        # recorded directory is still the inode it was read as finds a-hot changed: the walk is repeated, and reads a file.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            for name in ('s1', 's2'): (tree.hot / name).mkdir()
+            done = []
+            def hook(path):
+                if path == tree.hot / 's1' and not done:
+                    done.append(path); shutil.rmtree(tree.hot); tree.hot.write_text('now a file')
+            with self.driven(hook) as run:
+                layout = tree.inspect()
+            self.assertEqual(len(done), 1)
+            self.assertEqual(layout['nodes'][str(tree.hot)]['type'], 'file')
+            self.assertEqual([name for name in layout['nodes'] if Path(name).parent == tree.hot], [])
+            self.assertEqual(run.walks, ['agent-capture'] * 2, 'the second walk is the quiet one')
+
+    def test_a_recorded_directory_under_something_that_became_a_file_counts_as_moved(self):
+        # moved_directory() is the post-walk check that every recorded directory is still the inode it was read as. A recorded
+        # directory whose own parent became a file raises ENOTDIR from lstat: it moved (the walk is repeated), it did not fail.
+        with tempfile.TemporaryDirectory() as base:
+            under = Path(base) / 'became-a-file'; under.write_text('x')
+            real = Path(base) / 'real'; real.mkdir()
+            info = os.lstat(real)
+            node = {'type': 'directory', 'scope_identity': w.ScopeLayout.identity(info)}
+            self.assertIsNone(w.ScopeLayout.moved_directory({str(real): node}), 'control: a directory that did not move')
+            self.assertEqual(w.ScopeLayout.moved_directory({str(real): node, str(under / 'sub'): node}), str(under / 'sub'))
+            self.assertEqual(w.ScopeLayout.moved_directory({str(Path(base) / 'gone'): node}), str(Path(base) / 'gone'))
+            with mock.patch.object(w.os, 'lstat', side_effect=PermissionError(errno.EACCES, 'denied')):
+                with self.assertRaises(PermissionError):
+                    w.ScopeLayout.moved_directory({str(real): node})
+
     def test_a_walk_that_a_background_writer_keeps_changing_is_accepted(self):
         # A real thread that keeps adding, removing, renaming, rotating and creating subdirectories in the hot directory for the
         # whole walk. Started once the hot directory has been read (the old walk refused this every time) and, in the second
@@ -3622,6 +3777,136 @@ class LiveLayoutChurnTests(LayoutHarness):
                 self.assertGreaterEqual(churn.count, 3, 'the writer kept changing the hot directory during the walk')
                 self.assertEqual(len(layout['nodes'][str(tree.cold)]['children']), 120 + 12)
                 self.assertEqual(run.walks, ['agent-capture'])
+
+
+class LiveLayoutRefusalTests(LayoutHarness):
+    """kjelly/pilot#578 (ask 1): every refusal that leaves ScopeLayout.inspect says which inspection gave it up.
+
+    The report said `live layout directory membership changed during inspection` and nothing about which of the fifteen
+    inspections (admission, before the stop, after the switch, each recovery step) or which directory. The three churn texts
+    name both; this is the rest: an unsupported special file, an entry or a directory that cannot be read, a source that is gone
+    or appeared, a closure violation, a mount, an alias. Each case is caused for real, on a tree of real directories (a FIFO, a
+    mount row, an alias made outside the root, a root removed during the walk), for every purpose, and read back as the text
+    main() prints and both consumers of it read. Only an error no filesystem here can be made to raise (EIO) is injected.
+    """
+    ENTRY = 'secret-entry-' + secrets.token_hex(8)  # the name of the entry a refusal is about: a refusal never prints it
+    OUTER = 'central upgrade failed AND recovery failed; persistent journal retained'
+
+    # case -> (the text before `[`, where the refusal says it happened: 'cold', 'hot', 'root', 'absent' or None, rounds waited)
+    CASES = {
+        'special-file': (LayoutHarness.SPECIAL, 'cold'),
+        'unreadable-entry': (LayoutHarness.UNREADABLE, 'cold'),
+        'io-error-on-an-entry': (LayoutHarness.UNREADABLE, 'cold'),
+        'unreadable-directory': (LayoutHarness.UNREADABLE, 'hot'),
+        'vanished-root': (LayoutHarness.UNREADABLE, 'root'),
+        'absent-source-appears': (LayoutHarness.ABSENT, 'absent'),
+        'closure-escape': ('capture symlink escapes or has an unrecorded target', None),
+        'closure-dangling': ('capture contains a dangling symlink', None),
+        'closure-hardlink': ('capture has an uncaptured external hardlink alias', None),
+        'mount': ('transaction source contains an unsupported mount or nested mount', None),
+        'source-absent': ('required transaction source is absent', None),
+        'an-oserror-no-directory-is-known-for': (LayoutHarness.UNREADABLE, None),
+    }
+
+    @staticmethod
+    def label(purpose, name):
+        return 'compose-dir' if purpose.startswith('central-') else name
+
+    def refuse(self, case, purpose, base):
+        """(the refusal inspect() raised, the text it must have, what the walk did). The tree is real; see the class docstring."""
+        tree = LiveTree(base)
+        entry, outside = tree.cold / self.ENTRY, Path(base) / 'outside'
+        entry.write_text('x'); outside.mkdir()
+        specs, missing, hook, patches = dict(tree.specs), (), None, []
+        absent = Path(base) / 'absent-source'
+        saved, gone = MOUNT_NAMESPACE['text'], []
+        text, where = self.CASES[case]
+        def raising(code, target):
+            def hook(path):
+                if path == target: raise OSError(code, 'refused on purpose')
+            return hook
+        if case == 'special-file': entry.unlink(); os.mkfifo(entry)
+        elif case == 'unreadable-entry': hook = raising(errno.EACCES, entry)
+        elif case == 'io-error-on-an-entry': hook = raising(errno.EIO, entry)
+        elif case == 'unreadable-directory': hook = raising(errno.EACCES, tree.hot)
+        elif case == 'vanished-root':
+            def hook(path):
+                if path == tree.source and not gone: gone.append(path); shutil.rmtree(tree.source)
+        elif case == 'absent-source-appears':
+            specs, missing = {str(absent): 'directory', **specs}, (str(absent),)
+            def hook(path):
+                if path.parent == tree.late: absent.mkdir(exist_ok=True)
+        elif case == 'closure-escape': (tree.cold / 'out').symlink_to(outside, target_is_directory=True)
+        elif case == 'closure-dangling': (tree.cold / 'up').symlink_to('../..')
+        elif case == 'closure-hardlink': os.link(entry, Path(base) / 'outside-alias')
+        elif case == 'mount': MOUNT_NAMESPACE['text'] += '2 1 8:1 / %s rw - ext4 /dev/synthetic rw\n' % tree.cold
+        elif case == 'source-absent': specs = {str(Path(base) / 'nothing-here'): 'directory'}
+        elif case == 'an-oserror-no-directory-is-known-for':
+            patches.append(mock.patch.object(w.ScopeLayout, 'moved_directory', side_effect=OSError(errno.EIO, 'injected')))
+        place = {'cold': '%s:/m-cold' % self.label(purpose, 'source'), 'hot': '%s:/a-hot' % self.label(purpose, 'source'),
+                 'root': '%s:/' % self.label(purpose, 'source'), 'absent': '%s:/' % self.label(purpose, 'absent-source'),
+                 None: ''}[where]
+        expected = '%s [%s]%s' % (text, purpose, ' ' + place if place else '')
+        try:
+            with contextlib.ExitStack() as stack:
+                for patch in patches: stack.enter_context(patch)
+                with self.driven(hook) as run:
+                    with self.assertRaises(w.Refused) as caught:
+                        w.ScopeLayout.inspect(specs, tree.backup, missing=missing, purpose=purpose)
+        finally:
+            MOUNT_NAMESPACE['text'] = saved
+        return caught.exception, expected, run
+
+    def test_every_refusal_names_its_inspection_and_where_it_knows_the_directory(self):
+        for purpose in w.ScopeLayout.PURPOSES:
+            for case in self.CASES:
+                with self.subTest(purpose=purpose, case=case), tempfile.TemporaryDirectory() as base:
+                    exc, expected, run = self.refuse(case, purpose, base)
+                    text = str(exc)
+                    self.assertEqual(text, expected)
+                    self.assertRegex(text, r'^[ !#-\[\]-z|~]*$', 'typed_error needs no escaping')
+                    self.assertEqual(w.typed_error('refused', text)['error'], text)
+                    self.assertLessEqual(len(text), w.TYPED_ERROR_LIMIT)
+                    self.assertNotIn(self.ENTRY, text, 'the name of an entry is never printed')
+                    self.assertNotIn(str(base), text, 'nor an absolute path of the host')
+                    self.assertEqual(run.sleeps, [], 'not churn: nobody waited')
+                    if case.startswith('closure-'):  # a relation between directories is believed only after the walk is repeated
+                        self.assertEqual(run.walks, [purpose] * w.ScopeLayout.WALK_ATTEMPTS)
+                    else:
+                        self.assertLessEqual(len(run.walks), 1, 'and nothing was read a second time')
+
+    def test_the_refusal_reaches_main_and_both_consumers_whole(self):
+        # What a real failure prints: Central.execute raises its own refusal from the one inspect() raised, and main() types the
+        # chain. The playbook rescue (a regex over the coordinator's stdout) and internal/hotfix (a pattern over the playbook's
+        # disclosure line) read it back; the layout refusal, with its inspection, is in what they read.
+        cli = CommandLineTests('failing_with')
+        playbook = (REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error": ")')}
+        go = (REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
+        disclosed = re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', go).group(1)
+        for case in self.CASES:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as base:
+                exc, expected, _ = self.refuse(case, 'central-pre-stop', base)
+                outer = w.Refused(self.OUTER)
+                outer.__cause__ = exc
+                status, value = cli.failing_with(outer)
+                self.assertEqual((status, value['error_kind']), (1, 'refused'))
+                self.assertTrue(value['error'].startswith(self.OUTER + w.CAUSE_SEPARATOR + expected), value['error'])
+                self.assertLessEqual(len(value['error']), w.TYPED_ERROR_LIMIT)
+                self.assertEqual(re.search(error_pattern, json.dumps(value)).group(0), value['error'])
+                line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % value['error']
+                self.assertEqual(re.search(disclosed, line).group(1), 'central refused: ' + value['error'])
+
+    def test_a_refusal_that_is_churn_is_still_retried_not_named_and_given_up(self):
+        # The control of the matrix above: the same tree, a directory whose listing changes once, is not refused at all.
+        with tempfile.TemporaryDirectory() as base:
+            tree = LiveTree(base)
+            fired = []
+            def hook(path):
+                if path == tree.hot / 'f1' and not fired: fired.append(path); (tree.hot / 'late-entry').write_text('x')
+            with self.driven(hook) as run:
+                self.assertEqual(tree.inspect()['purpose'], 'live-layout-only')
+            self.assertSleeps(run, self.SCHEDULE[:1])
 
 
 class LiveLayoutPurposeTests(LayoutHarness):
@@ -3687,6 +3972,39 @@ class LiveLayoutPurposeTests(LayoutHarness):
             with self.subTest(case=name):
                 self.assertTrue(self.problems(ast.parse(source)), name)
 
+    @staticmethod
+    def layout_refusals(tree):
+        """The arguments of every LayoutRefused(...) call in a parsed module, unparsed (None for a call without exactly one)."""
+        return [ast.unparse(node.args[0]) if len(node.args) == 1 and not node.keywords else None
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'LayoutRefused']
+
+    @classmethod
+    def unnamed_layout_refusals(cls, tree):
+        return [text for text in cls.layout_refusals(tree) if text is None or not re.match(r'^cls\.(named|unsettled)\(', text)]
+
+    def test_only_named_text_is_raised_as_a_layout_refusal(self):
+        # A LayoutRefused is the one refusal inspect() lets out as it is. If it could carry anything but a text built by
+        # ScopeLayout.named, a refusal could leave without its inspection.
+        tree = ast.parse(self.SOURCE.read_text())
+        self.assertEqual(self.unnamed_layout_refusals(tree), [])
+        self.assertGreaterEqual(len(self.layout_refusals(tree)), 7, 'the scan must actually see the raise sites')
+
+    def test_the_layout_refusal_guard_fires_on_what_it_must_catch(self):
+        good = "def f(cls):\n    raise LayoutRefused(cls.named(cls.SPECIAL, purpose, roots, path))\n    raise LayoutRefused(cls.unsettled(a, b, c, d, 6))\n"
+        self.assertEqual(self.unnamed_layout_refusals(ast.parse(good)), [])
+        for name, bad in {
+            'a literal': "raise LayoutRefused('layout contains an unsupported special file')",
+            'the text of another refusal': "raise LayoutRefused(str(exc))",
+            'an exception': "raise LayoutRefused(exc)",
+            'a formatted text': "raise LayoutRefused('%s [x]' % text)",
+            'no message': "raise LayoutRefused()",
+            'two messages': "raise LayoutRefused(cls.named(a, b), 'more')",
+            'a keyword': "raise LayoutRefused(text=cls.named(a, b))",
+        }.items():
+            with self.subTest(case=name):
+                self.assertTrue(self.unnamed_layout_refusals(ast.parse(good + bad + '\n')), name)
+
     def test_an_unknown_or_missing_purpose_is_a_programming_error_not_a_refusal(self):
         with tempfile.TemporaryDirectory() as base:
             tree = LiveTree(base)
@@ -3699,8 +4017,11 @@ class LiveLayoutPurposeTests(LayoutHarness):
         source = self.SOURCE.read_text()
         self.assertEqual(w.ScopeLayout.UNREADABLE, self.UNREADABLE)
         self.assertEqual((w.ScopeLayout.MEMBERSHIP, w.ScopeLayout.NAMESPACE), (self.MEMBERSHIP, self.NAMESPACE))
-        # The unreadable text is also the whole refusal for an error that is not churn, spelled once as a fixed literal.
-        self.assertIn("raise Refused('%s')" % self.UNREADABLE, source)
+        self.assertEqual((w.ScopeLayout.SPECIAL, w.ScopeLayout.ABSENT), (self.SPECIAL, self.ABSENT))
+        # Each text is spelled once, as the fixed literal of its class constant: every refusal is built from the constant, with
+        # `[<purpose>]` (and where it is known the directory) after it, so the part before `[` is the text it has always been.
+        for text in (self.MEMBERSHIP, self.NAMESPACE, self.UNREADABLE, self.SPECIAL, self.ABSENT):
+            self.assertEqual(source.count("'%s'" % text), 1, text)
 
     def test_the_root_label_is_a_volume_the_compose_directory_or_a_clean_short_name(self):
         label = w.ScopeLayout.root_label
