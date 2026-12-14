@@ -401,37 +401,6 @@ spec 的 Command/Expected 欄位是跨主機共用的固定字串，沒辦法知
 「站台特定的設定值是什麼」——只要一個變數變成「允許逐站台/逐主機不同」，
 所有依賴該變數具體值的 checklist row 都要重新檢視是不是綁死了字面值。
 
-### 5.5 agent 受控升級的回復重跑（Issue #581）
-
-受控升級失敗後，回復在同一次 run 的 rescue 裡做：重新安裝留存的舊套件、還原冷備份的封存檔，然後證明 pin、hook、audit、
-服務與 enrollment identity 都回到原狀。這些證明之一失敗時，run 失敗，交易 journal
-（`/var/backups/pilot/wazuh/agent-active.json`）保留在 `recovering`，由操作者以同一個 owner 重跑回復
-（owner、writer 與 `wazuh_recovery_owner` 的要求見 spec 的 ownership 契約）。
-
-**重跑做什麼**取決於 journal 有沒有 `restored_archives`（還原的最後一步完成之後、其後的證明之前，由 coordinator 寫入一次，
-內容是這次交易各封存檔的 SHA-256）：
-
-- **有**：還原已經完成，重跑**不再重新安裝**留存的舊套件、**不再還原**封存檔，所以還原之後 agent 或操作者寫進
-  `/var/ossec` 的東西保留。它只做：確認已安裝的套件仍是留存的那一個（不是就在停止 agent 之前拒絕，
-  `old exact package has not been reinstalled`）、**停止 agent**（只影響可用性，證明要在停止狀態下做）、
-  重做 pin、hook、audit、服務與 identity 的證明。證明失敗就拒絕，保留 journal 與資料，修好原因後再重跑。
-- **沒有**（還原做到一半被打斷、失敗發生在還原的任何一步〔解開封存檔、移除舊版不存在的來源、保護、重建 hardlink〕、
-  或這份 journal 是修正前的 coordinator 留下的）：與以前相同，重新安裝留存的舊套件並完整還原，還原之後才寫入的東西會被清掉。
-- 不要對同一份 journal 混用修正前與修正後的 coordinator：修正前的 coordinator 不認得這筆紀錄（多出的欄位會被忽略），
-  會再重新安裝並再還原一次。
-
-**identity 證明失敗**（`agent enrollment identity changed`）：還原完成之後 `client.keys` 的 SHA-256 不等於交易開始時
-journal 記錄的 `keys`（例如還原後的 agent 啟動又重新註冊，或有人改了它）。重跑不會自動把它還原回去（再還原一次會把還原之後
-寫入的其他東西也清掉），而是每次都以同一個原因拒絕，資料保留，直到 `client.keys` 回到原本的內容。處理方式（依 coordinator 的
-程式與原生測試寫成，**本變更沒有在 target 實跑這些步驟**）：
-
-1. 先在 manager 上確認原本的 agent ID 與名稱仍在登記表裡（`agent_control -l`）。原本的登記已被取代、不存在時，放回舊的
-   `client.keys` 只會得到一個 manager 不認得的 identity：保留現場，不要放回，先詢問。
-2. 停止 `wazuh-agent`。從這次交易的冷備份取回原本的 `client.keys`：journal 的 `archives` 裡 `path` 為 `/var/ossec` 的那一筆
-   （檔名 `agent-state-<序號>.tar`，在 `/var/backups/pilot/wazuh/agent-<owner>/`），只取出 `ossec/etc/client.keys`，
-   保留擁有者與權限，確認它的 SHA-256 等於 journal 的 `keys`。
-3. 以同一個 owner 重跑回復：它停止 agent、重做證明（不重新安裝、不再還原）、再啟動並完成。
-
 ---
 
 ## 6. 常見問題
@@ -457,3 +426,58 @@ journal 記錄的 `keys`（例如還原後的 agent 啟動又重新註冊，或�
   `host_vars/<hostname>.yml`，設定 `wazuh_fim_directories`（見
   `group_vars/wazuh-fim.example.yml`），不需要複製新 spec 或改這份的
   預設值（v1.1 起 C5 是通用檢查，不綁死特定路徑）。
+
+---
+
+## 7. agent 受控升級的回復重跑（Issue #581）
+
+> 本節是依 coordinator 的程式與原生測試模型寫成的操作說明，**不是 vm-target 實測發現的踩雷**（§5 才是）。
+> 下面標明「未驗證」的操作步驟沒有在 target 上跑過，會在 target 演練時實際執行，之後再以實際結果更新措辭；
+> 在那之前不要把它們當成已驗證的 SOP。
+
+受控升級失敗後，回復在同一次 run 的 rescue 裡做：重新安裝留存的舊套件、還原冷備份的封存檔，然後證明 pin、hook、audit、
+服務與 enrollment identity 都回到原狀。這些證明之一失敗時，run 失敗，交易 journal
+（`/var/backups/pilot/wazuh/agent-active.json`）保留在 `recovering`，由操作者以同一個 owner 重跑回復
+（owner、writer 與 `wazuh_recovery_owner` 的要求見 spec 的 ownership 契約）。
+
+**重跑做什麼**取決於 journal 有沒有 `restored_archives`（還原的最後一步完成之後、其後的證明之前，由 coordinator 寫入一次，
+內容是這次交易各封存檔的 SHA-256）：
+
+- **有**：還原已經完成，重跑**不再重新安裝**留存的舊套件、**不再還原**封存檔，所以還原之後 agent 或操作者寫進
+  `/var/ossec` 的東西保留。它只做：確認已安裝的套件仍是留存的那一個（不是就在停止 agent 之前拒絕，
+  `old exact package has not been reinstalled`）、**停止 agent**（只影響可用性，證明要在停止狀態下做）、
+  重做 pin、hook、audit、服務與 identity 的證明（並再次設定舊套件的原生保護）。證明失敗就拒絕，保留 journal 與資料，
+  修好原因後再重跑。
+- **沒有**（還原做到一半被打斷、失敗發生在還原的任何一步〔解開封存檔、移除舊版不存在的來源、保護、重建 hardlink〕、
+  或這份 journal 是修正前的 coordinator 留下的）：與以前相同，重新安裝留存的舊套件並完整還原，還原之後才寫入的東西會被清掉。
+
+**不要對同一份 journal 混用修正前與修正後的 coordinator。** 兩個方向的後果不同：
+
+- 修正前的 coordinator 對沒有紀錄的 journal 運作：不受影響（本來就沒有紀錄）。修正後的 coordinator 寫入紀錄之後，
+  修正前的 coordinator 只是忽略這個多出的欄位（journal 照常讀得進來），會再重新安裝並再還原一次。
+- **不安全的方向**：journal 已經帶著修正後的 coordinator 寫的 `restored_archives`，之後由修正前的 coordinator 跑回復
+  （它忽略這個欄位、重新安裝舊套件、再還原一次；若它的還原被打斷、資料樹只還原一半，欄位仍留在 journal 裡），
+  再由修正後的 coordinator 重跑：`restore_completed` 仍然為真，那棵只還原一半的資料樹會被當成已還原，不會再還原。
+  journal 沒有任何欄位可以分辨這個欄位是不是被舊版 coordinator 碰過（`AgentRecoveryRerunTests` 的
+  `test_documented_limit_a_record_outlives_an_old_coordinators_interrupted_restore` 記錄這個限制，不是要保留的行為）。
+  所以：舊版 coordinator 若碰過一份帶有 `restored_archives` 的 journal，就把那筆紀錄視為**未經證明**：保留現場
+  （journal、冷備份、`writer-active.json`），不要直接重跑，從這次交易的冷備份手動還原，或先詢問能讀
+  `wazuh-transaction.py` 的人。
+
+**套件在兩次嘗試之間被換掉**：重跑在停止 agent 之前以 `old exact package has not been reinstalled` 拒絕，沒有任何動作，
+journal 不變。要讓重跑繼續，先**只**重新安裝 journal 裡留存的那一個舊套件（`packages` 之中 key 是 `installed` 的那一筆，
+用它的 `path` 指到的留存套件檔，檔案的 SHA-256 應等於同一筆的 `sha256`），不要安裝別的版本，然後再重跑回復。
+（**未驗證**：這個操作沒有在 target 上跑過，會在 target 演練時確認。）
+
+**identity 證明失敗**（`agent enrollment identity changed`）：還原完成之後 `client.keys` 的 SHA-256 不等於交易開始時
+journal 記錄的 `keys`。例如，若還原後的 agent 啟動時又重新註冊，或有人改了這個檔案，就會發生。重跑不會自動把它還原回去
+（再還原一次會把還原之後寫入的其他東西也清掉），而是每次都以同一個原因拒絕，資料保留，直到 `client.keys` 回到原本的內容。
+手動處理的步驟（**未驗證**：依 coordinator 的程式與原生測試寫成，沒有在 target 上跑過，會在 target 演練時實際執行，
+之後再以實際結果更新措辭）：
+
+1. 先在 manager 上確認原本的 agent ID 與名稱仍在登記表裡（`agent_control -l`）。原本的登記已被取代、不存在時，放回舊的
+   `client.keys` 只會得到一個 manager 不認得的 identity：保留現場，不要放回，先詢問。
+2. 停止 `wazuh-agent`。從這次交易的冷備份取回原本的 `client.keys`：journal 的 `archives` 裡 `path` 為 `/var/ossec` 的那一筆
+   （檔名 `agent-state-<序號>.tar`，在 `/var/backups/pilot/wazuh/agent-<owner>/`），只取出 `ossec/etc/client.keys`，
+   保留擁有者與權限，確認它的 SHA-256 等於 journal 的 `keys`。
+3. 以同一個 owner 重跑回復：它停止 agent、重做證明（不重新安裝、不再還原）、再啟動並完成。

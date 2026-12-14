@@ -4687,8 +4687,10 @@ class AgentRecoveryDispatchTests(unittest.TestCase):
                             if argv[0] == 'systemctl' and argv[1] == 'stop':
                                 return subprocess.CompletedProcess(argv, 0, '', '')
                             return super().run(argv, **kwargs)
+                    class Guard(PackagePolicyHarness):
+                        def protect(self, *args, **kwargs): calls.append('protect')
                     class Agent(w.Agent):
-                        def guard(self): return PackagePolicyHarness(self.r)
+                        def guard(self): return Guard(self.r)
                         def authorize_rpm(self, owner, recovery=False):
                             calls.append('authorize-rpm')
                             return {'dnf_action': 'reinstall'}
@@ -4718,6 +4720,7 @@ class AgentRecoveryDispatchTests(unittest.TestCase):
                     self.assertGreater(calls.index('strict-cold-sources'), calls.index('systemctl:stop'))
                     self.assertEqual(result['reinstall'], not record)
                     self.assertEqual('authorize-rpm' in calls, family == 'RedHat' and not record)
+                    self.assertEqual(calls.count('protect'), 1, 'the old package stays protected whether or not it is reinstalled')
                     self.assertFalse(result['restored'], 'the restore-state step of the playbook still runs, and proves the tail')
                     self.assertTrue(result['need_commit'])
                     self.assertEqual(agent.active()['phase'], 'recovering')
@@ -4779,6 +4782,18 @@ class AgentRecoveryRerunTests(unittest.TestCase):
                     return real(*args, **kwargs)
                 return call
             setattr(agent, name, spy(name, getattr(agent, name)))
+        # The native protection (hold / versionlock) is set through the guard: trace its protect() as well, so a rerun that
+        # skipped it (the old package would be left unprotected while the proofs run) is seen, not only one that skipped a proof.
+        real_guard = agent.guard
+        def guard():
+            held = real_guard()
+            real_protect = held.protect
+            def protect(*args, **kwargs):
+                native.calls.append(['TRACE', 'protect', str(native.active)])
+                return real_protect(*args, **kwargs)
+            held.protect = protect
+            return held
+        agent.guard = guard
 
     @staticmethod
     def timeline(calls):
@@ -4855,8 +4870,9 @@ class AgentRecoveryRerunTests(unittest.TestCase):
 
     # What a rerun does after a completed restore, in order: prove the old package is still there, quiesce, check the stopped
     # state (prepare_recovery); then, with no restore, run every proof that follows it (restore_state).
-    PREPARE = ['audit_check', 'hook_verify', 'systemctl-stop', 'audit_check:stopped']
-    PROOFS = ['hook_verify', 'audit_check:stopped', 'verify_pin', 'hook_verify', 'audit_check:stopped', 'restore_service',
+    # Native protection of the old package (`protect`) is set again in both steps: it is not part of the restore that is skipped.
+    PREPARE = ['audit_check', 'hook_verify', 'systemctl-stop', 'audit_check:stopped', 'protect']
+    PROOFS = ['hook_verify', 'audit_check:stopped', 'protect', 'verify_pin', 'hook_verify', 'audit_check:stopped', 'restore_service',
               'systemctl-start', 'audit_check:ready', 'check_identity']
 
     def assert_rerun_prepares_without_reinstalling(self, agent, native, path, family):
@@ -5070,6 +5086,25 @@ class AgentRecoveryRerunTests(unittest.TestCase):
                     self.assertIn(self.RECORD, agent.active(), 'a journal without the record is brought up to date by the restore')
                     agent.finish_recovery(self.OWNER)
                     self.assertFalse(agent.path.exists())
+
+    def test_documented_limit_a_record_outlives_an_old_coordinators_interrupted_restore(self):
+        # DOCUMENTED LIMIT, not a behaviour to keep (docs/runbooks/wazuh-fim.md section 7, AGENTS.md v1.108): the record is an added
+        # key, so a coordinator from before it ignores it and writes it back with the rest of the journal. If that old coordinator
+        # runs the recovery of a journal that already holds the record (reinstalls, and its restore is interrupted midway), the
+        # record is still there when the NEW coordinator reruns, and the half-restored tree is accepted as restored. The two
+        # coordinators must not be mixed on one journal. If this limit is ever removed, this test is the one to change.
+        for family, absent_pin in self.FAMILIES[::2]:
+            with self.subTest(family=family), self.recovering(family, absent_pin) as (agent, native, path, root):
+                self.first_attempt(agent, native, path, 'restore_service')
+                agent.write(agent.active(), 'recovering')  # what the old coordinator's prepare_recovery does: every key written back
+                self.assertIn(self.RECORD, agent.active())
+                path('/etc/hosts').write_text('what the target left')  # and its restore, interrupted midway, leaves the tree half restored
+                self.assertTrue(w.Agent.restore_completed(agent.active()),
+                                'the limit: nothing in the journal says the record is not the old coordinator\'s to trust')
+                marker = self.leave_a_trace(path)
+                self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                self.assert_rerun_proves_without_restoring(agent, native, marker)
+                self.assertEqual(path('/etc/hosts').read_text(), 'what the target left', 'the half-restored tree was accepted as restored')
 
     def test_a_package_that_changed_between_the_attempts_is_refused_before_the_agent_is_touched(self):
         # The old package is not reinstalled by the rerun, so it must still be exactly the old one. This is checked before the
