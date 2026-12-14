@@ -152,7 +152,20 @@ indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢�
 依文字指名的檢查（`[<目的>]`）與目錄找出原因（權限、特殊檔案、mount、別名）修正後再重跑。這個拒絕發生在停機前（`central-admission`、`central-pre-stop`）時沒有改動任何東西，
 稍後重跑 `--preview-only` 再升級即可，不要為此改 coordinator。發生在回復階段（`central-recovery-scope`、`central-pre-switch`、`central-restored`）時，
 指令會說回復也失敗，journal 與 host writer 保留，依 §5.6 處理；重跑回復時若 journal 證明還原已完成，只會啟動並重新驗證，不會再還原一次。
-**限制**：走訪期間在樹外新建、指向樹內檔案的 hardlink 別名，從尚未讀的目錄 rename 進已讀過的目錄的檔案或子樹，以及被掃描之後換成新 inode 的檔案，不會被「那一次」走訪發現（舊的檢查會拒絕它們，這是放寬的代價）：由下一次 live inspection（停機前一定有一次）與停機後的冷備份兜底；檢查過的讀取者中，`admission_capture` 沒有讀取者，agent 的受管檔案以嚴格 identity 重驗，reader 的 FD 分類在使用時以 inode 重新證明；但 reader 的來源檔案集合（`ReaderSource.groups`、`ReaderNamespace` 的 inode 集合）與 agent 的 socket 閘門會把 layout 當成「哪些檔案或 socket 存在」的集合使用：被漏掉的檔案在來源內的路徑上仍然 fail-closed，只有「來源外的 hardlink 別名」與「走訪期間在已讀目錄新建的 socket」會在那一次走訪被略過，同樣由下一次 live inspection 與停機後的冷備份兜底（這是從程式讀出的結論，沒有端到端重現）。整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；真實主機上走完一棵樹要多久、alerts 目錄的變動有多快都沒有量測，
+
+升級失敗、回復也失敗，而且兩個原因都是 live layout 拒絕時，失敗鏈（外層、回復的原因、升級的原因，格式見 §5.6）三段共用 300 字元，每個 layout 原因約 100 字元：
+每一段的 `[<目的>]` 一定保留（它排在目錄之前），但目錄與 `rounds=` 可能被縮成 `...`，所以**完整的目錄不在這串文字裡**，journal 也只記 phase、不記拒絕文字。
+要知道是哪個目錄：先用兩個 `[<目的>]` 判斷升級與回復各是哪一步放棄，再到主機上看該 volume 的 `_data` 下近期持續被寫入的目錄（通常是 alerts 的當日目錄或 indexer 的資料目錄）；
+依 §5.6 判斷可以重跑回復時，同一個檢查再度拒絕的那一次沒有外層文字，目錄是完整的。
+
+**限制**：走訪期間在樹外新建、指向樹內檔案的 hardlink 別名，從尚未讀的目錄 rename 進已讀過的目錄的檔案或子樹，以及被掃描之後換成新 inode 的檔案，不會被「那一次」走訪發現（舊的檢查會拒絕它們，這是放寬的代價）：由下一次 live inspection（停機前一定有一次）與停機後的冷備份兜底；檢查過的讀取者中，`admission_capture` 沒有讀取者，agent 的受管檔案以嚴格 identity 重驗，reader 的 FD 分類在使用時以 inode 重新證明；但 reader 的來源檔案集合（`ReaderSource.groups`、`ReaderNamespace` 的 inode 集合）與 agent 的 socket 閘門會把 layout 當成「哪些檔案或 socket 存在」的集合使用：被漏掉的檔案在來源內的路徑上仍然 fail-closed，只有「來源外的 hardlink 別名」與「走訪期間在已讀目錄新建的 socket」會在那一次走訪被略過，同樣由下一次 live inspection 與停機後的冷備份兜底（這是從程式讀出的結論，沒有端到端重現）。
+另一個已知的限制，記的是現狀、不是宣稱它安全：樹內檔案有一個**持續存在**的外部 hardlink 別名（link count 2），而這個檔案在 `central-admission` 那次走訪中剛好被跨目錄 rename（從已讀過的目錄到還沒讀的目錄），
+走訪會把同一個 inode 記成兩個名字，成員數等於 link count，別名因此不被那一次走訪看到，admission 接受（舊的檢查會因為目錄列表變動而拒絕）。
+`central-pre-stop` 在 `docker stop` 之前再走一次，面對靜止的樹時以 `capture has an uncaptured external hardlink alias [central-pre-stop]` 拒絕，那時什麼都還沒動；
+兩次走訪都碰到同樣的 rename 才會到停機後：冷備份（嚴格）以 `capture has an uncaptured external hardlink alias` 拒絕，但回復的 scope 檢查（`central-recovery-scope`）對同一個別名同樣拒絕，
+結果是 `central upgrade failed AND recovery failed; persistent journal retained`、stack 停止、journal 與 host writer 保留，依 §5.6 處理，不會自動重啟舊 stack（由程式推得，走到停機後的整條路徑沒有端到端重現；各層的拒絕由本機的 Python harness 鎖住）。
+reader 的 FD link count 比對不是這個情況的獨立兜底（它比的是同一份 layout 的成員數，過期的名字也算在內）。
+整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；真實主機上走完一棵樹要多久、alerts 目錄的變動有多快都沒有量測，
 這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
 

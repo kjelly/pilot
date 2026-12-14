@@ -3418,6 +3418,77 @@ class LiveLayoutChurnTests(LayoutHarness):
             with self.assertRaisesRegex(w.Refused, 'uncaptured external hardlink alias'):
                 w.ClosedCapture.take(tree.specs, tree.backup)
 
+    def test_a_persistent_outside_alias_hidden_by_a_cross_directory_rename_is_accepted_live_and_refused_by_every_later_check(self):
+        # kjelly/pilot#578, a limit the independent review found. This test records the CURRENT behavior; it does not claim it is
+        # safe. A file with a persistent hardlink outside the tree (link count 2) is renamed from a directory that was already read
+        # (A) into one that is not read yet (B). The walk records the same inode twice, as A/f (as it was read) and B/f (as it was
+        # found): that is a hardlink group of two for a link count of two, so the closure sees no outside alias and the live
+        # inspection accepts. The old whole-tree walk refused the same tree because A's listing had changed.
+        # What still sees the alias: the next live inspection (central-pre-stop runs right before `docker stop`, and a still tree
+        # has no rename to hide behind), the strict capture of the stopped stack and the recovery's own scope check (the same
+        # closure). The last one matters: if the alias got past both live inspections, the stack is stopped when the cold
+        # capture refuses, and recovery refuses it again, so that path ends in `AND recovery failed`, not in a restart.
+        def build(base):
+            source, outside = Path(base) / 'source', Path(base) / 'outside'
+            for folder in (source / 'A', source / 'B', outside): folder.mkdir(parents=True)
+            (source / 'A' / 'f').write_text('data')
+            os.link(source / 'A' / 'f', outside / 'alias')
+            return source, outside / 'alias', {str(source): 'directory'}, Path(base) / 'private'
+        ALIAS = 'capture has an uncaptured external hardlink alias'
+        with tempfile.TemporaryDirectory() as base:
+            source, alias, specs, backup = build(base)
+            done = []
+            def rename(path):
+                if path == source / 'B' and not done:
+                    done.append(path); os.rename(source / 'A' / 'f', source / 'B' / 'f')
+            with self.driven(rename) as run:
+                layout = w.ScopeLayout.inspect(specs, backup, purpose='central-admission')
+            moved = source / 'B' / 'f'
+            self.assertEqual((len(done), run.walks, run.sleeps), (1, ['central-admission'], []), 'accepted at once: not refused, not walked again, nobody waited')
+            self.assertFalse(os.path.lexists(source / 'A' / 'f'))
+            self.assertEqual(os.lstat(moved).st_nlink, 2)
+            self.assertTrue(os.path.samefile(moved, alias), 'the outside alias is there, and it is the same inode')
+            # Why it was accepted: the file is recorded at BOTH names, so the group is as large as the link count.
+            self.assertIn(str(source / 'A' / 'f'), layout['nodes'], 'the stale record of the name it had when it was read')
+            self.assertIn(str(moved), layout['nodes'])
+            self.assertEqual(layout['hardlinks'], [sorted([str(source / 'A' / 'f'), str(moved)])])
+            # The state that is left is a still tree with an outside alias, and every later check refuses it.
+            for purpose in ('central-pre-stop', 'central-post-switch'):
+                with self.subTest(next_live_inspection=purpose), self.driven() as again:
+                    with self.assertRaises(w.Refused) as caught:
+                        w.ScopeLayout.inspect(specs, backup, purpose=purpose)
+                self.assertEqual(str(caught.exception), '%s [%s]' % (ALIAS, purpose))
+                self.assertEqual(again.walks, [purpose] * w.ScopeLayout.WALK_ATTEMPTS)
+            for purpose in ('central-recovery-scope', 'central-pre-switch'):
+                with self.subTest(recovery_check=purpose):
+                    with self.assertRaises(w.Refused) as caught:
+                        w.ScopeLayout.inspect(specs, backup, missing=tuple(specs), purpose=purpose)
+                    self.assertEqual(str(caught.exception), '%s [%s]' % (ALIAS, purpose))
+            for sealed in (False, True):
+                with self.subTest(cold_capture_sealed=sealed):
+                    with self.assertRaises(w.Refused) as caught:
+                        w.ClosedCapture.take(specs, backup, sealed=sealed)
+                    self.assertEqual(str(caught.exception), ALIAS)
+        # Control: the same tree without the rename is refused by the very first live inspection, after the closure walked it again.
+        with tempfile.TemporaryDirectory() as base:
+            source, alias, specs, backup = build(base)
+            with self.driven() as run:
+                with self.assertRaises(w.Refused) as caught:
+                    w.ScopeLayout.inspect(specs, backup, purpose='central-admission')
+            self.assertEqual(str(caught.exception), ALIAS + ' [central-admission]')
+            self.assertEqual((run.walks, run.sleeps), (['central-admission'] * w.ScopeLayout.WALK_ATTEMPTS, []))
+        # The strict capture is not a way around it either: the same rename while the stopped stack is captured is a changed tree.
+        with tempfile.TemporaryDirectory() as base:
+            source, alias, specs, backup = build(base)
+            done = []
+            def rename_cold(path):
+                if path == source / 'B' and not done:
+                    done.append(path); os.rename(source / 'A' / 'f', source / 'B' / 'f')
+            with self.driven(rename_cold):
+                with self.assertRaisesRegex(w.Refused, 'capture metadata changed'):
+                    w.ClosedCapture.take(specs, backup)
+            self.assertEqual(len(done), 1)
+
     def test_a_directory_that_vanishes_after_its_parent_was_read_is_tolerated_but_a_vanished_root_is_refused(self):
         # The parent listed `sub` and read it as a directory; before `sub` itself was read it was gone. That is a directory that
         # went away a moment later: it is not recorded, nobody waits and the tree is not walked again.
@@ -5590,6 +5661,52 @@ class CommandLineTests(unittest.TestCase):
         # The Go test reads the very same text from a fixture shaped like the playbook's output (internal/hotfix/testdata).
         fixture = (REPO / 'internal/hotfix/testdata/ansible-coordinator-refusal-layout.txt').read_text()
         self.assertIn('Wazuh coordinator refusal: central refused: ' + two['error'], fixture)
+
+    def test_two_layout_causes_in_one_chain_keep_each_purpose_and_cut_only_the_directories(self):
+        # kjelly/pilot#578 (review P3-2). The upgrade fails on a live layout refusal and so does the recovery that follows it:
+        # the chain is the outer text and two layout refusals, which share the 300 characters. Each keeps its `[<purpose>]`
+        # (it comes before the directory), but the directory and `rounds=` can be cut to `...`, so the whole directory is not in
+        # the chain. This records that limit; it is the documented behavior, not a claim that the text is complete.
+        root = '/var/lib/docker/volumes/single-node_wazuh-indexer-data/_data'
+        deep = Path(root) / 'nodes/0/indices/AbCdEfGhIjKlMnOpQrStUv/0/index'
+        walk = lambda purpose: w.LayoutRefused(w.ScopeLayout.unsettled(w.ScopeLayout.MEMBERSHIP, purpose, {root: 'directory'}, deep, 6))
+        upgrade, recovery = walk('central-post-switch'), walk('central-restored')
+        outer = 'central upgrade failed AND recovery failed; persistent journal retained'
+        whole = str(upgrade)
+        self.assertEqual(whole, 'live layout directory membership changed during inspection [central-post-switch] '
+                                'single-node_wazuh-indexer-data:/nodes/0/indices/AbCdEfGhIjKlMnOpQrStUv/0/index rounds=6')
+        # The shape Central.execute raises: the recovery is raised while the upgrade failure is being handled (context), and the
+        # outer refusal is raised `from` the recovery (cause).
+        try:
+            try:
+                raise upgrade
+            except w.Refused:
+                try:
+                    raise recovery
+                except w.Refused as caught:
+                    raise w.Refused(outer) from caught
+        except w.Refused as chained:
+            status, value = self.failing_with(chained)
+        text = value['error']
+        self.assertEqual((status, value['error_kind']), (1, 'refused'))
+        self.assertLessEqual(len(text), w.TYPED_ERROR_LIMIT)
+        parts = text.split(w.CAUSE_SEPARATOR)
+        self.assertEqual(len(parts), 3, text)
+        self.assertEqual(parts[0], outer)
+        for part, purpose in ((parts[1], 'central-restored'), (parts[2], 'central-post-switch')):
+            self.assertTrue(part.startswith('live layout directory membership changed during inspection [%s] ' % purpose),
+                            'the purpose survives the cut: ' + part)
+        # The limit: the directory is cut, and with it `rounds=`; the whole text is not anywhere in the chain.
+        self.assertTrue(parts[1].endswith('...') and parts[2].endswith('...'), parts)
+        self.assertNotIn('rounds=', text)
+        self.assertNotIn(whole, text)
+        self.assertNotIn('/nodes/0/indices/AbCdEfGhIjKlMnOpQrStUv/0/index', text)
+        # Control: a single layout refusal, or one behind the short outer text of a recovered upgrade, is not cut.
+        status, single = self.failing_with(upgrade)
+        self.assertEqual(single['error'], whole)
+        status, recovered = self.failing_with(self.caused('central upgrade failed; previous images, data and availability recovered', upgrade))
+        self.assertEqual(recovered['error'], 'central upgrade failed; previous images, data and availability recovered'
+                                             + w.CAUSE_SEPARATOR + whole)
 
     def test_central_actions_run_execute_under_the_writer_and_the_c12_oracle(self):
         with tempfile.TemporaryDirectory() as temporary:
