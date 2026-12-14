@@ -87,7 +87,7 @@ func checkCIImageLatest(ciYAML string) string {
 	}
 	name, _, _ := strings.Cut(writers[0], "/")
 	job := wf.Jobs[name]
-	if job.If != "github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'" {
+	if job.If != ciPromoteGuard {
 		return "job " + name + " moves :latest but runs for " + strconv.Quote(job.If) + ", want only main of kjelly/pilot"
 	}
 	if needs := fmt.Sprint(job.Needs); needs != "image" && needs != "[image]" {
@@ -150,8 +150,9 @@ func TestCIImageLatestCheckCatchesDrift(t *testing.T) {
 		{"lock per commit", edit("      group: ghcr-pilot-cli-latest\n", "      group: ghcr-pilot-cli-latest-${{ github.sha }}\n"), "not one lock shared"},
 		{"queued promote can be cancelled", edit("      queue: max\n", ""), "queue must be max"},
 		{"main read before the lock", edit(`head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)`, `head=$MAIN_AT_BUILD`), "must read main's head"},
-		{"promotion on any ref", edit("    if: github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", ""), "want only main of kjelly/pilot"},
-		{"promotion in forks", edit("    if: github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", "    if: github.ref == 'refs/heads/main'\n"), "want only main of kjelly/pilot"},
+		{"promotion on any ref", edit("    if: >-\n      !failure() && !cancelled() && needs.image.result == 'success' &&\n      github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", ""), "want only main of kjelly/pilot"},
+		{"promotion in forks", edit("    if: >-\n      !failure() && !cancelled() && needs.image.result == 'success' &&\n      github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", "    if: \"!failure() && !cancelled() && needs.image.result == 'success' && github.ref == 'refs/heads/main'\"\n"), "want only main of kjelly/pilot"},
+		{"promotion without a successful image", edit("    if: >-\n      !failure() && !cancelled() && needs.image.result == 'success' &&\n      github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", "    if: \"!failure() && !cancelled() && github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\"\n"), "want only main of kjelly/pilot"},
 		{"promotion without the image job", edit("    needs: image\n", "    needs: test\n"), "want the image job"},
 		{"promotion dropped", edit(`--tag "$IMAGE:latest"`, `--tag "$IMAGE:edge"`), "want exactly 1"},
 	}

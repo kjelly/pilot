@@ -222,7 +222,7 @@ class ReuseTests(unittest.TestCase):
         self.event["pull_request"]["head"]["sha"] = self.head
         result, out, err = self.cli()
         self.assertEqual(0, result, err)
-        self.assertIn("evidence_only=true\nreused_run_id=11", out)
+        self.assertIn("evidence_only=true\ntests_reused=false\nreused_run_id=11", out)
 
     def test_wrong_checkout_or_missing_merge_prevents_producer_and_reuse(self):
         for sha in [self.current_merge, "f" * 40]:
@@ -389,6 +389,197 @@ class ReuseTests(unittest.TestCase):
                                 env={"PATH": os.environ["PATH"]})
         self.assertEqual(0, result.returncode)
         self.assertIn("evidence_only=false", result.stdout)
+
+
+class PushReuseTests(unittest.TestCase):
+    """A push to main, a release tag and the nightly run, over real Git history."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old = Path.cwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, self.old)
+        self.env = patch.dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
+                              GIT_AUTHOR_EMAIL="test@example.org", GIT_COMMITTER_EMAIL="test@example.org")
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.git("init", "-q")
+        self.base = self.commit("README.md")
+        self.head = self.commit("runtime.go")
+        # The synthetic merge the PR run tested, and the merge commit main received: two
+        # commits (different parents, author time and message) of the same tree.
+        self.git("checkout", "-q", "--detach", self.base)
+        self.commit("other.go")
+        self.main_base = self.git("rev-parse", "HEAD")
+        self.tested_merge = self.merge(self.main_base, self.head, "tested merge")
+        tree = self.git("rev-parse", f"{self.tested_merge}^{{tree}}")
+        self.pushed = self.git("commit-tree", tree, "-p", self.main_base, "-p", self.head, "-m", "Merge pull request #7")
+        self.git("checkout", "-q", "--detach", self.pushed)
+        now = datetime.now(timezone.utc)
+        self.pr_run = {"id": 11, "run_attempt": 1, "workflow_id": 22, "status": "completed", "conclusion": "success",
+                       "event": "pull_request", "head_sha": self.head, "head_branch": "issue/7",
+                       "head_repository": {"full_name": "acme/repo"},
+                       "created_at": (now - timedelta(minutes=30)).isoformat()}
+        self.main_run = {**self.pr_run, "id": 12, "event": "push", "head_sha": self.pushed, "head_branch": "main",
+                         "created_at": (now - timedelta(days=2)).isoformat()}
+        self.night_run = {**self.main_run, "id": 13, "event": "schedule"}
+        self.current = {"id": 100, "run_attempt": 1, "workflow_id": 22, "status": "in_progress", "head_sha": self.pushed,
+                        "head_repository": {"full_name": "acme/repo"}}
+        self.receipt = {"schema_version": 2, "repository": "acme/repo", "pr_number": 7, "validation": "full",
+                        **reuse.tested_inputs(self.tested_merge, self.head), "run_id": 11, "run_attempt": 1,
+                        "workflow_id": 22}
+        self.runs = [self.pr_run, self.main_run, self.night_run]
+        self.calls = []
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL).decode().strip()
+
+    def commit(self, path, content="record"):
+        Path(path).write_text(content)
+        self.git("add", ".")
+        self.git("commit", "-qm", "change")
+        return self.git("rev-parse", "HEAD")
+
+    def merge(self, base, head, message):
+        self.git("checkout", "-q", "--detach", base)
+        self.git("merge", "--no-ff", "-qm", message, head)
+        return self.git("rev-parse", "HEAD")
+
+    def api(self, path, binary=False):
+        self.calls.append(path)
+        if path.endswith("/runs/100"):
+            return self.current
+        if "/workflows/22/runs?" in path:
+            event = path.split("event=", 1)[1].split("&", 1)[0]
+            return {"workflow_runs": [r for r in self.runs if r["event"] == event]}
+        for run in self.runs:
+            if path.endswith(f"/runs/{run['id']}"):
+                return run
+        if path.endswith("/runs/11/artifacts?per_page=100"):
+            return {"artifacts": [{"name": "ci-validation-1", "expired": False, "id": 99, "size_in_bytes": 1000}]}
+        if path.endswith("/artifacts/99/zip"):
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.writestr("ci-validation.json", json.dumps(self.receipt))
+            return raw.getvalue()
+        raise AssertionError(path)
+
+    def cli(self, event="push", ref="refs/heads/main"):
+        env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_REPOSITORY": "acme/repo",
+               "GITHUB_SHA": self.pushed, "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_EVENT_PATH": "/nonexistent"}
+        with patch.dict(os.environ, env), patch.object(sys, "argv", [str(SCRIPT)]), \
+                patch.object(reuse, "api", self.api), \
+                patch("sys.stdout", new_callable=io.StringIO) as out, \
+                patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(0, reuse.main())
+            return dict(line.split("=", 1) for line in out.getvalue().splitlines())
+
+    def assertFull(self, out):
+        self.assertEqual(out, {"evidence_only": "false", "tests_reused": "false", "reused_run_id": ""})
+
+    def test_main_reuses_the_pr_run_of_the_identical_tree(self):
+        self.assertNotEqual(self.pushed, self.tested_merge)
+        self.assertEqual(self.cli(), {"evidence_only": "false", "tests_reused": "true", "reused_run_id": "11"})
+
+    def test_main_with_a_different_tree_runs_full(self):
+        self.git("checkout", "-q", "--detach", self.pushed)
+        self.pushed = self.commit("late.go")
+        self.current["head_sha"] = self.pushed
+        self.assertFull(self.cli())
+
+    def test_main_never_reuses_a_main_or_nightly_run(self):
+        self.runs = [self.main_run, self.night_run]
+        self.assertFull(self.cli())
+
+    def test_main_rejects_a_pr_run_that_is_not_a_successful_full_validation(self):
+        for key, value in [("status", "in_progress"), ("conclusion", "failure"), ("conclusion", "cancelled"),
+                           ("workflow_id", 23), ("head_repository", {"full_name": "fork/repo"}),
+                           ("created_at", (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat())]:
+            with self.subTest(key=key, value=value):
+                saved = copy.deepcopy(self.pr_run)
+                self.pr_run.update({key: value})
+                self.assertFull(self.cli())
+                self.pr_run.clear()
+                self.pr_run.update(saved)
+
+    def test_main_rejects_a_receipt_that_does_not_verify(self):
+        for key, value in [("validation", "evidence"), ("run_id", 99), ("run_attempt", 2), ("workflow_id", 23),
+                           ("pr_number", 0), ("pr_number", "7"), ("schema_version", 1), ("tested_merge_tree", "0" * 40),
+                           ("base_sha", "0" * 40), ("repository", "other/repo")]:
+            with self.subTest(key=key, value=value):
+                saved = copy.deepcopy(self.receipt)
+                self.receipt[key] = value
+                self.assertFull(self.cli())
+                self.receipt = saved
+
+    def test_main_rejects_a_receipt_for_another_head(self):
+        self.pr_run["head_sha"] = self.base
+        self.assertFull(self.cli())
+
+    def test_main_rejects_a_run_rerun_or_failed_after_it_was_listed(self):
+        listed = copy.deepcopy(self.pr_run)
+        original = self.api
+        def api(path, binary=False):
+            if path.endswith("/runs/11") and self.calls.count(path) >= 1:
+                self.calls.append(path)
+                return {**listed, "run_attempt": 2, "status": "in_progress"}
+            return original(path, binary)
+        with patch.object(self, "api", api):
+            self.assertFull(self.cli())
+
+    def test_tag_reuses_main_of_the_same_commit_first(self):
+        self.assertEqual(self.cli(ref="refs/tags/v1.2.3")["reused_run_id"], "12")
+        self.assertEqual(self.cli(ref="refs/tags/v1.2.3")["tests_reused"], "true")
+
+    def test_tag_falls_back_to_the_pr_run_of_the_identical_tree(self):
+        self.runs = [self.pr_run, self.night_run]
+        self.assertEqual(self.cli(ref="refs/tags/v1.2.3"), {"evidence_only": "false", "tests_reused": "true", "reused_run_id": "11"})
+
+    def test_tag_rejects_a_main_run_of_another_commit_failed_or_too_old(self):
+        self.runs = [self.main_run]
+        for key, value in [("head_sha", self.base), ("conclusion", "failure"), ("head_branch", "release"),
+                           ("created_at", (datetime.now(timezone.utc) - timedelta(days=8)).isoformat())]:
+            with self.subTest(key=key):
+                saved = copy.deepcopy(self.main_run)
+                self.main_run.update({key: value})
+                self.assertFull(self.cli(ref="refs/tags/v1.2.3"))
+                self.main_run.clear()
+                self.main_run.update(saved)
+
+    def test_tag_and_schedule_reject_a_same_commit_run_rerun_after_it_was_listed(self):
+        for event, ref, rid in (("push", "refs/tags/v1.2.3", 12), ("schedule", "refs/heads/main", 13)):
+            with self.subTest(event=event):
+                self.runs = [self.main_run, self.night_run]
+                self.calls = []
+                original = self.api
+                def api(path, binary=False, rid=rid, original=original):
+                    if path.endswith(f"/runs/{rid}") and path in self.calls:
+                        self.calls.append(path)
+                        return {**original(path), "run_attempt": 2, "status": "queued"}
+                    return original(path, binary)
+                with patch.object(self, "api", api):
+                    self.assertFull(self.cli(event, ref))
+
+    def test_schedule_reuses_only_an_earlier_nightly_run_and_skips_everything(self):
+        self.assertEqual(self.cli("schedule"), {"evidence_only": "true", "tests_reused": "false", "reused_run_id": "13"})
+        self.runs = [self.pr_run, self.main_run]
+        self.assertFull(self.cli("schedule"))
+
+    def test_other_refs_and_dispatch_never_reuse(self):
+        for event, ref in [("push", "refs/heads/feature"), ("push", "refs/tags/vm-snapshot"), ("push", "refs/tags/x1"),
+                           ("workflow_dispatch", "refs/heads/main"), ("schedule", "refs/heads/feature")]:
+            with self.subTest(event=event, ref=ref):
+                self.assertFull(self.cli(event, ref))
+
+    def test_a_checkout_other_than_the_pushed_commit_never_reuses(self):
+        self.git("checkout", "-q", "--detach", self.tested_merge)
+        self.assertFull(self.cli())
+
+    def test_api_failure_runs_full(self):
+        with patch.object(self, "api", side_effect=subprocess.TimeoutExpired("gh", 45)):
+            self.assertFull(self.cli())
 
 
 if __name__ == "__main__":

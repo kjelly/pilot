@@ -111,20 +111,38 @@ def select(event, env):
     return classify(paths), paths
 
 
-def check_results(needs, profile, evidence_only, receipt_required, ansible_22_required=True):
-    if profile not in {"full", "skills", "docs"} or evidence_only not in {"true", "false"}:
+REUSABLE_JOBS = (HEAVY_JOBS - ANSIBLE_22_JOBS - {"image"}) | {"skills"}
+
+
+def check_results(needs, profile, evidence_only, receipt_required, ansible_22_required=True,
+                  tests_reused="false", image_required=True):
+    """Check every job's result against the plan the changes job selected.
+
+    evidence_only: a full validation of the same inputs was reused; nothing heavy runs.
+    tests_reused: a push reuses the run of the identical tree; the repository validation
+    jobs (REUSABLE_JOBS) are skipped, the image and a required 2.22 lane still run.
+    """
+    if (profile not in {"full", "skills", "docs"} or evidence_only not in {"true", "false"}
+            or tests_reused not in {"true", "false"}):
         raise ValueError("missing or invalid selection outputs")
+    if tests_reused == "true" and (profile != "full" or evidence_only == "true" or receipt_required):
+        raise ValueError("only a full push validation can reuse the tests of an identical tree")
     if not isinstance(needs, dict) or set(needs) != RESULT_JOBS:
         raise ValueError("result job set differs from the validation contract")
     full = profile == "full" and evidence_only == "false"
+    tests_ran = full and tests_reused == "false"
     for name in sorted(RESULT_JOBS):
         expected = "success"
         if name in ANSIBLE_22_JOBS:
             expected = "success" if full and ansible_22_required else "skipped"
+        elif name == "image":
+            expected = "success" if full and image_required else "skipped"
+        elif name == "skills":
+            expected = "skipped" if tests_reused == "true" else "success"
         elif name in HEAVY_JOBS:
-            expected = "success" if full else "skipped"
+            expected = "success" if tests_ran else "skipped"
         elif name == "ci-receipt":
-            expected = "success" if full and receipt_required else "skipped"
+            expected = "success" if tests_ran and receipt_required else "skipped"
         if needs[name].get("result") != expected:
             raise ValueError(f"{name}: expected {expected}, got {needs[name].get('result')}")
 
@@ -142,8 +160,13 @@ def main():
             ansible_22 = os.environ["ANSIBLE_22_REQUIRED"]
             if ansible_22 not in {"true", "false"}:
                 raise ValueError("missing or invalid ansible-2.22 requirement")
+            image = os.environ["IMAGE_REQUIRED"]
+            if image not in {"true", "false"}:
+                raise ValueError("missing or invalid image requirement")
+            # A run whose changes job did not finish sets no tests_reused output.
             check_results(json.loads(os.environ["NEEDS_JSON"]), os.environ["CI_PROFILE"],
-                          os.environ["EVIDENCE_ONLY"], receipt == "true", ansible_22 == "true")
+                          os.environ["EVIDENCE_ONLY"], receipt == "true", ansible_22 == "true",
+                          os.environ["TESTS_REUSED"] or "false", image == "true")
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             print(f"CI validation failed: {exc}", file=sys.stderr)
             return 1
@@ -164,7 +187,8 @@ def main():
             # Do not interpolate filenames (untrusted Markdown) into the summary.
             out.write(f"CI impact selection: **{profile}** ({len(paths)} changed paths; {reason}).\n")
             out.write("Full: all runtime tests and image. Skills: skill tests, layout and YAML checks. "
-                      "Docs: layout and YAML checks. Pushes, dispatches, forks and unknown paths run full CI.\n")
+                      "Docs: layout and YAML checks. Pushes, dispatches, schedules, forks and unknown paths run full CI "
+                      "unless the run of the identical inputs is reused.\n")
             if profile != "full":
                 out.write("Skipped because the changed inputs are outside runtime/build dependencies: "
                           + ", ".join(sorted(HEAVY_JOBS | {"ci-receipt"})) + ".\n")

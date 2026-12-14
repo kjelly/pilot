@@ -528,6 +528,9 @@ def make_target_modules(makefile, target):
     return modules[0].split()
 
 
+SKILLS_JOB_IF = "    if: needs.changes.outputs.tests_reused != 'true'"
+
+
 def unconditional_skills_step(ci_text, run):
     """The `run` of the skills job's step whose run is `run`, only when neither the step nor the job has an `if:`.
     Read by lines (the `changes` job has no PyYAML): jobs are two-space keys, steps start with `      - `."""
@@ -537,7 +540,9 @@ def unconditional_skills_step(ci_text, run):
         raise AssertionError("ci.yml has no skills job")
     end = next((i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
     job = lines[start + 1:end]
-    if any(line.startswith("    if:") for line in job):
+    # The one job condition allowed: a push that reuses the run of the identical tree, which ran this step on
+    # exactly these files (scripts/ci-validation-reuse.py). Any other condition can skip a changed tree.
+    if any(line.startswith("    if:") and line != SKILLS_JOB_IF for line in job):
         raise AssertionError("the skills job has an `if:`")
     steps, current = [], None
     for line in job:
@@ -736,31 +741,80 @@ class TreeReaderClassificationTests(unittest.TestCase):
                 make_target_modules(text, target)
 
 
+# The repository validation jobs a push skips when it reuses the run of the identical tree.
+REUSED_BY_A_PUSH = {"test", "go-test-results", "playbook-lint", "root-tests", "thanos-retention",
+                    "lint", "pilot-mcp-cross", "mcp-remote", "skills"}
+
+
 class ResultTests(unittest.TestCase):
-    def results(self, profile="full", evidence="false", receipt=True, ansible_22=True):
+    def results(self, profile="full", evidence="false", receipt=True, ansible_22=True,
+                reused="false", image=True):
         full = profile == "full" and evidence == "false"
         out = {}
         for name in impact.RESULT_JOBS:
-            if name in {"changes", "skills"}:
+            if name == "changes":
+                res = "success"
+            elif reused == "true" and name in REUSED_BY_A_PUSH:
+                res = "skipped"
+            elif name == "skills":
                 res = "success"
             elif name in impact.ANSIBLE_22_JOBS:
                 res = "success" if full and ansible_22 else "skipped"
+            elif name == "image":
+                res = "success" if full and image else "skipped"
             elif name == "ci-receipt":
-                res = "success" if full and receipt else "skipped"
+                res = "success" if full and receipt and reused == "false" else "skipped"
             else:
                 res = "success" if full else "skipped"
             out[name] = {"result": res}
         return out
+
+    def test_reusable_jobs_are_the_repository_validation_jobs(self):
+        self.assertEqual(impact.REUSABLE_JOBS, REUSED_BY_A_PUSH)
 
     def test_full_narrow_and_reused_results(self):
         for profile in ("full", "skills", "docs"):
             for evidence in ("true", "false"):
                 for receipt in (True, False):
                     for ansible_22 in (True, False):
-                        impact.check_results(
-                            self.results(profile, evidence, receipt, ansible_22),
-                            profile, evidence, receipt, ansible_22,
-                        )
+                        for image in (True, False):
+                            impact.check_results(
+                                self.results(profile, evidence, receipt, ansible_22, image=image),
+                                profile, evidence, receipt, ansible_22, "false", image,
+                            )
+
+    def test_the_push_plans(self):
+        # (event, ansible_22, image): a push to main, a release tag, a nightly run.
+        for name, ansible_22, image in (("main", False, True), ("tag", True, True), ("schedule", True, False)):
+            for reused in ("true", "false"):
+                if name == "schedule" and reused == "true":
+                    continue
+                with self.subTest(event=name, reused=reused):
+                    good = self.results(receipt=False, ansible_22=ansible_22, reused=reused, image=image)
+                    impact.check_results(good, "full", "false", False, ansible_22, reused, image)
+                    for job in impact.RESULT_JOBS:
+                        for result in {"success", "failure", "cancelled", "skipped"} - {good[job]["result"]}:
+                            bad = copy.deepcopy(good)
+                            bad[job]["result"] = result
+                            with self.assertRaises(ValueError):
+                                impact.check_results(bad, "full", "false", False, ansible_22, reused, image)
+
+    def test_a_reused_push_still_requires_the_image_and_the_release_lane(self):
+        good = self.results(receipt=False, ansible_22=True, reused="true")
+        self.assertEqual(good["image"]["result"], "success")
+        self.assertEqual(good["test-ansible-22"]["result"], "success")
+        self.assertEqual(good["test"]["result"], "skipped")
+        for job in ("image", "test-ansible-22", "go-test-results-ansible-22"):
+            bad = copy.deepcopy(good)
+            bad[job]["result"] = "skipped"
+            with self.assertRaises(ValueError):
+                impact.check_results(bad, "full", "false", False, True, "true", True)
+
+    def test_only_a_full_push_validation_can_reuse_the_tests(self):
+        for profile, evidence, receipt in (("skills", "false", False), ("full", "true", False), ("full", "false", True)):
+            with self.subTest(profile=profile, evidence=evidence, receipt=receipt), self.assertRaises(ValueError):
+                impact.check_results(self.results(profile, evidence, receipt, reused="true"),
+                                     profile, evidence, receipt, True, "true", True)
 
     def test_every_unexpected_failure_cancellation_or_skip_blocks(self):
         for profile in ("full", "skills", "docs"):
@@ -775,9 +829,10 @@ class ResultTests(unittest.TestCase):
                             impact.check_results(bad, profile, "false", True, ansible_22)
 
     def test_missing_outputs_or_result_jobs_block(self):
-        for profile, evidence in (("", "false"), ("typo", "false"), ("full", "")):
+        for profile, evidence, reused in (("", "false", "false"), ("typo", "false", "false"), ("full", "", "false"),
+                                          ("full", "false", ""), ("full", "false", "yes")):
             with self.assertRaises(ValueError):
-                impact.check_results(self.results(), profile, evidence, True, True)
+                impact.check_results(self.results(), profile, evidence, True, True, reused)
         for name in impact.RESULT_JOBS:
             bad = self.results()
             del bad[name]
@@ -786,23 +841,42 @@ class ResultTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             impact.check_results({**self.results(), "unknown": {"result": "success"}}, "full", "false", True, True)
 
+    def gate_env(self, **overrides):
+        return {**os.environ, "CI_PROFILE": "full", "EVIDENCE_ONLY": "false", "TESTS_REUSED": "false",
+                "RECEIPT_REQUIRED": "true", "ANSIBLE_22_REQUIRED": "true", "IMAGE_REQUIRED": "true", **overrides}
+
     def test_cli_gate_rejects_failed_and_malformed_results(self):
-        env = {**os.environ, "CI_PROFILE": "skills", "EVIDENCE_ONLY": "false",
-               "RECEIPT_REQUIRED": "true", "ANSIBLE_22_REQUIRED": "false"}
+        env = self.gate_env(CI_PROFILE="skills", ANSIBLE_22_REQUIRED="false")
         for needs, rc in ((self.results("skills", ansible_22=False), 0), (self.results(), 1), ({}, 1), (None, 1)):
             run = subprocess.run([sys.executable, str(SCRIPT), "--check-results"],
                                  env={**env, "NEEDS_JSON": json.dumps(needs)}, capture_output=True, timeout=10)
             self.assertEqual(run.returncode, rc, run.stderr)
 
-    def test_cli_gate_rejects_missing_or_invalid_receipt_and_ansible_22_requirement(self):
-        for key in ("RECEIPT_REQUIRED", "ANSIBLE_22_REQUIRED"):
+    def test_cli_gate_reads_a_reused_push(self):
+        needs = self.results(receipt=False, ansible_22=False, reused="true")
+        for reused, rc in (("true", 0), ("false", 1)):
+            env = self.gate_env(TESTS_REUSED=reused, RECEIPT_REQUIRED="false", ANSIBLE_22_REQUIRED="false",
+                                NEEDS_JSON=json.dumps(needs))
+            run = subprocess.run([sys.executable, str(SCRIPT), "--check-results"], env=env, capture_output=True, timeout=10)
+            self.assertEqual(run.returncode, rc, run.stderr)
+
+    def test_cli_gate_reads_an_unset_tests_reused_as_false(self):
+        # A changes job that failed sets no outputs; the gate must still fail on the results, not on the input.
+        env = self.gate_env(TESTS_REUSED="", NEEDS_JSON=json.dumps(self.results()))
+        run = subprocess.run([sys.executable, str(SCRIPT), "--check-results"], env=env, capture_output=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_cli_gate_rejects_missing_or_invalid_requirements(self):
+        for key in ("RECEIPT_REQUIRED", "ANSIBLE_22_REQUIRED", "IMAGE_REQUIRED"):
             for value in ("", "unknown"):
-                env = {**os.environ, "CI_PROFILE": "full", "EVIDENCE_ONLY": "false",
-                       "RECEIPT_REQUIRED": "true", "ANSIBLE_22_REQUIRED": "true",
-                       key: value, "NEEDS_JSON": json.dumps(self.results())}
+                env = self.gate_env(**{key: value, "NEEDS_JSON": json.dumps(self.results())})
                 result = subprocess.run([sys.executable, str(SCRIPT), "--check-results"],
                                         env=env, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 1)
+        env = self.gate_env(NEEDS_JSON=json.dumps(self.results()))
+        del env["TESTS_REUSED"]
+        self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), "--check-results"], env=env,
+                                        capture_output=True, timeout=10).returncode, 1)
 
 
 if __name__ == "__main__":
