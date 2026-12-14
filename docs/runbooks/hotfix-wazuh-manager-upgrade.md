@@ -165,7 +165,7 @@ indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢�
 兩次走訪都碰到同樣的 rename 才會到停機後：冷備份（嚴格）以 `capture has an uncaptured external hardlink alias` 拒絕，但回復的 scope 檢查（`central-recovery-scope`）對同一個別名同樣拒絕，
 結果是 `central upgrade failed AND recovery failed; persistent journal retained`、stack 停止、journal 與 host writer 保留，依 §5.6 處理，不會自動重啟舊 stack（由程式推得，走到停機後的整條路徑沒有端到端重現；各層的拒絕由本機的 Python harness 鎖住）。
 reader 的 FD link count 比對不是這個情況的獨立兜底（它比的是同一份 layout 的成員數，過期的名字也算在內）。
-整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；真實主機上走完一棵樹要多久、alerts 目錄的變動有多快都沒有量測，
+整棵樹的總等待時間沒有固定上限（每個目錄至多 1.55 秒，乘以真的一直在變的目錄數與最多 3 次重走）；apply 進行中的走訪時間與目錄變動速度沒有量測（Issue 作者只在 staging 主機閒置穩態量過約 0.1 秒、沒有變動），
 這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
 
