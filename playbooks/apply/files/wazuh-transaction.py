@@ -2639,17 +2639,24 @@ class ReaderSource:
     FD_WAIT_FIRST = 0.05
     # kjelly/pilot#589: two bounds on ONE process's FD table, each an always-refusal (never a skip: a descriptor that was not
     # classified cannot be proved unrelated to the source). Neither is an inventory variable or a tunable (AGENTS.md 4.6).
-    # FD_EXPENSIVE_BOUND: the descriptors of one process, per round, that pass the cheap pre-filters of descriptor() (a regular file
+    # FD_EXPENSIVE_BOUND: the descriptors of ONE process, per round, that pass the cheap pre-filters of descriptor() (a regular file
     # on the source's filesystem, or one in the source's inode groups or under its path) and so need fdinfo and a mount row. A
     # healthy single-node OpenSearch Indexer has many: its data volume is on the same filesystem as the logs volume. Its default
     # cluster.max_shards_per_node is 1000 (an upstream default, not verified on any one host) and one production Indexer measured
     # about 9.5 descriptors per open shard (477 shards, about 4,550 descriptors), so a node at that default holds about 9,500;
-    # 16,384 leaves the headroom of merges, translogs and a few thousand more. With one mount table read per round (FdRound) a
-    # descriptor costs about 0.1 ms, so a full round is about 1.7 s: no more than the 4,096 x about 0.73 ms (about 3 s) that the old
-    # per-descriptor mount parse accepted at its old bound.
+    # 16,384 leaves the headroom of merges, translogs and a few thousand more. The time envelope below is for exactly that kind of
+    # descriptor, one on the source's filesystem that is NOT related to the source: with one mount table read per round (FdRound)
+    # it costs about 0.07 to 0.1 ms (a local measurement: 16,001 of them in about 1.2 s), so a full round is about 1.2 to 1.7 s, no
+    # more than the 4,096 x about 0.73 ms (about 3 s) that the old per-descriptor mount parse accepted at its old bound. A descriptor
+    # that IS related to the source (an alias of an alerts file) takes the visible loop of descriptor(), which scans the host's whole
+    # mount table and stats through the process's root (about 0.9 ms, a local measurement; about 1.6 ms before this change): this
+    # bound does not make that envelope, and nothing bounds the sum over several processes. A process holding thousands of related
+    # descriptors is refused by the owner rules (unowned or orphan) after it is classified, so that cost is spent only on a stack
+    # that is already going to be refused.
     # FD_TABLE_BOUND: the entries of the listing of /proc/<pid>/fd. A descriptor that fails the pre-filters costs only a stat and a
-    # readlink (about 0.011 ms), so 262,144 entries are about 3 s a round; the bound protects the time and memory of the listing
-    # (it is read until it is seen to be over the bound, never in full). 16 x FD_EXPENSIVE_BOUND.
+    # readlink (about 0.011 ms), so 262,144 entries are about 3 s a round. The listing (ReaderSource.listing, through os.scandir)
+    # stops asking for entries once it has seen one more than the bound; the kernel batch already read when it stops is at most
+    # about 1,365 entries more of /proc/<pid>/fd (one 32 KiB getdents), not the whole table. 16 x FD_EXPENSIVE_BOUND.
     FD_EXPENSIVE_BOUND = 16384
     FD_TABLE_BOUND = 262144
     # How many changed descriptor numbers a refusal names (the rest are only counted): the message must stay inside typed_error's 300.
@@ -2854,14 +2861,19 @@ class ReaderSource:
     def listing(self, pid):
         """The sorted entry names of a process's FD directory: the one place this class reads it.
 
-        A table with more than FD_TABLE_BOUND entries is refused as soon as it is seen to be (the listing never holds more than
-        FD_TABLE_BOUND + 1 names, so a process with a huge table costs bounded time and memory), whatever the descriptors are.
+        A table with more than FD_TABLE_BOUND entries is refused as soon as it is seen to be, whatever the descriptors are: the
+        directory is read through os.scandir, entry by entry, so the loop never holds more than FD_TABLE_BOUND + 1 names and stops
+        asking for more at that point. (Path.iterdir() would not do: CPython 3.11 to 3.14 read the whole directory with os.listdir
+        before it yields the first entry.) What scandir cannot avoid is the batch that is already read: the kernel returns the
+        entries a getdents call fills its 32 KiB buffer with, about 1,365 of /proc/<pid>/fd, and only the entries the loop pulls
+        become Python objects. A refused table therefore costs at most one batch more than the bound, never the whole table.
         """
         names = []
-        for entry in (self.proc / str(pid) / 'fd').iterdir():
-            names.append(entry.name)
-            if len(names) > self.FD_TABLE_BOUND:
-                raise Refused(self.exceeds(pid, len(names), self.FD_TABLE_BOUND, 'table'))
+        with os.scandir(self.proc / str(pid) / 'fd') as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > self.FD_TABLE_BOUND:
+                    raise Refused(self.exceeds(pid, len(names), self.FD_TABLE_BOUND, 'table'))
         return sorted(names)
 
     @staticmethod

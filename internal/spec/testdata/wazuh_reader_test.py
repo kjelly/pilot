@@ -15,6 +15,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -1763,25 +1764,68 @@ class FdBoundTests(FdProcHarness):
             self.assertEqual(run.rounds(202), 1, 'the first round finished, its second listing was the one over the bound')
             self.assertSleeps(run, [])
 
-    def test_the_listing_stops_reading_a_huge_table_at_the_bound(self):
-        class Endless:
-            """A process's proc folder whose FD directory has far more entries than any process: how many were read is counted."""
-            read = 0
-            def __truediv__(self, part): return self
-            def __fspath__(self): return '/nonexistent/pilot-589'
-            def read_bytes(self): raise FileNotFoundError(2, 'no comm')
-            def iterdir(self):
-                for number in range(10 ** 7):
-                    Endless.read += 1
-                    yield types.SimpleNamespace(name=str(number))
+    def huge_table(self, entries):
+        """A real FD directory with ``entries`` real entries (symlinks, so the directory is the kind /proc has), for a process whose
+        comm and exe the model sets; the table bound is lowered to 100 so the table is over it by a wide margin."""
         world = self.world()
-        self.quiet(world, 202)
+        folder = self.quiet(world, 202)
+        for number in range(10, 10 + entries):
+            (folder / 'fd' / str(number)).symlink_to('/dev/null')
+        return world
+
+    def test_the_listing_stops_asking_a_real_directory_for_entries_at_the_bound(self):
+        # The oracle is the REAL os.scandir on a real directory of 20,000 entries: a wrapper counts how many entries the listing
+        # pulls out of that real iterator and whether it was closed. Path.iterdir() cannot pass: CPython 3.11 to 3.14 read the
+        # whole directory with os.listdir before iterdir yields the first entry, so it never asks the scandir wrapper at all.
+        world = self.huge_table(20000)
         capability = self.capability(world)
-        capability.proc = Endless()
-        with self.assertRaises(w.Refused) as caught:
-            capability.listing(4242)
-        self.assertEqual(str(caught.exception), self.named(4242, '?', '?', 262145, 262144, 'table'))
-        self.assertEqual(Endless.read, 262145, 'the listing is read until it is over the bound and not one entry further')
+        folder = str(world.proc / '202' / 'fd')
+        real, opened = w.os.scandir, []
+        class Counting:
+            def __init__(self, inner): self.inner, self.pulled, self.closed = inner, 0, False
+            def __enter__(self): self.inner.__enter__(); return self
+            def __exit__(self, *error): self.closed = True; return self.inner.__exit__(*error)
+            def __iter__(self): return self
+            def __next__(self):
+                entry = next(self.inner); self.pulled += 1; return entry
+        def spy(path=None):
+            if os.fspath(path) != folder: return real(path)
+            opened.append(Counting(real(path))); return opened[-1]
+        with mock.patch.object(w.ReaderSource, 'FD_TABLE_BOUND', 100), mock.patch.object(w.os, 'scandir', spy):
+            with self.assertRaises(w.Refused) as caught:
+                capability.listing(202)
+        self.assertEqual(str(caught.exception), self.named(202, 'tail', '/usr/bin/tail', 101, 100, 'table'))
+        self.assertEqual(len(opened), 1, 'the directory is read through os.scandir, once')
+        self.assertEqual(opened[0].pulled, 101, 'the listing pulled the bound plus one entries from a directory of 20,000 and no more')
+        self.assertTrue(opened[0].closed, 'the scandir iterator is closed when the refusal leaves the loop')
+
+    def test_a_table_over_the_bound_costs_bounded_memory_whatever_its_size(self):
+        # A second oracle that does not name the API: the memory the listing allocates while it refuses a real directory of 50,000
+        # entries. Reading it whole (os.listdir, Path.iterdir, a scandir loop that lists first) holds 50,000 names, about 3 MB;
+        # stopping at the bound holds 101 names (a few KB measured). The limit is a literal 500,000 bytes, far from both.
+        world = self.huge_table(50000)
+        capability = self.capability(world)
+        tracemalloc.start()
+        try:
+            with mock.patch.object(w.ReaderSource, 'FD_TABLE_BOUND', 100):
+                with self.assertRaises(w.Refused):
+                    capability.listing(202)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 500000, 'refusing a table of 50,000 entries allocated %d bytes: it was read whole' % peak)
+
+    def test_the_listing_of_a_table_at_or_under_the_bound_is_the_whole_sorted_table_and_a_missing_directory_is_still_absence(self):
+        world = self.huge_table(100)
+        capability = self.capability(world)
+        with mock.patch.object(w.ReaderSource, 'FD_TABLE_BOUND', 100):
+            listed = capability.listing(202)
+        self.assertEqual(listed, sorted(str(number) for number in range(10, 110)), 'the whole table, in the order fds() compares')
+        with self.assertRaises(FileNotFoundError):
+            capability.listing(99999)                    # a process that is gone
+        shutil.rmtree(world.proc / '202' / 'fd')
+        with self.assertRaises(FileNotFoundError):
+            capability.listing(202)
 
     # AC4: the mount table is read once per round, and a row is never trusted past the round
 
@@ -1962,6 +2006,34 @@ class FdBoundTests(FdProcHarness):
 
     # AC6: the bounds are named, derived, pinned and not tunable
 
+    def test_every_place_that_states_the_two_bounds_states_the_classes_values(self):
+        # The same two numbers are written in the runbook, in AGENTS.md section 8, in the hotfix fixture and its README row, and in
+        # the Go test that reads the fixture (AGENTS.md 5.7: a fact written in two places needs a test that holds them together).
+        # The runbook and AGENTS.md are read by their own anchors, so a rewording that drops a number fails here too.
+        repo = existing.REPO
+        bound = {'classified': w.ReaderSource.FD_EXPENSIVE_BOUND, 'table': w.ReaderSource.FD_TABLE_BOUND}
+        named = {'FD_EXPENSIVE_BOUND': bound['classified'], 'FD_TABLE_BOUND': bound['table']}
+        runbook = (repo / 'docs/runbooks/hotfix-wazuh-manager-upgrade.md').read_text()
+        self.assertEqual(runbook.count('\n### process 的 FD 表太大'), 1, 'the runbook section that states the bounds')
+        section = runbook.split('\n### process 的 FD 表太大', 1)[1].split('\n### ', 1)[0]
+        for name, value in named.items():
+            self.assertEqual(re.findall(r'\*\*(\d+)\*\*[^\n]*?`%s`' % name, section), [str(value)], 'runbook: %s' % name)
+        self.assertEqual(sorted(re.findall(r'`kind=(classified|table)`[^\n]*?`bound=(\d+)`', section)),
+                         sorted((kind, str(value)) for kind, value in bound.items()), 'runbook: bound= beside kind=')
+        agents = (repo / 'AGENTS.md').read_text()
+        self.assertEqual(sorted(re.findall(r'`(FD_EXPENSIVE_BOUND|FD_TABLE_BOUND) = (\d+)`', agents)),
+                         sorted((name, str(value)) for name, value in named.items()), 'AGENTS.md section 8 states each bound once')
+        examples = {
+            'hotfix fixture': (repo / 'internal/hotfix/testdata/ansible-coordinator-refusal-fd-bound.txt').read_text(),
+            'fixture README': (repo / 'internal/hotfix/testdata/README.md').read_text(),
+            'Go test': (repo / 'internal/hotfix/wazuh_manager_upgrade_test.go').read_text(),
+        }
+        for where, text in examples.items():
+            found = re.findall(r'count=(\d+) bound=(\d+) kind=(classified|table)', text)
+            self.assertTrue(found, '%s shows no refusal with count, bound and kind' % where)
+            for count, limit, kind in found:
+                self.assertEqual((int(count), int(limit)), (bound[kind] + 1, bound[kind]), '%s: kind=%s' % (where, kind))
+
     def test_the_two_bounds_are_named_pinned_derived_and_not_tunable(self):
         self.assertEqual(w.ReaderSource.FD_EXPENSIVE_BOUND, 16384)
         self.assertEqual(w.ReaderSource.FD_TABLE_BOUND, 262144)
@@ -1971,8 +2043,9 @@ class FdBoundTests(FdProcHarness):
         shards, per_shard = 1000, 9.5
         self.assertLessEqual(shards * per_shard, 9500)
         self.assertGreaterEqual(w.ReaderSource.FD_EXPENSIVE_BOUND, 1.5 * shards * per_shard, 'headroom over a node at the default')
-        # One mount table read per round makes a descriptor cost about 0.1 ms: a full round is no longer than what the old
-        # per-descriptor parse (about 0.73 ms) already spent at the old bound of 4,096.
+        # One mount table read per round makes a descriptor that is on the source's filesystem but not related to it cost about 0.1
+        # ms: a full round of those is no longer than what the old per-descriptor parse (about 0.73 ms) already spent at the old
+        # bound of 4,096. A RELATED descriptor (about 0.9 ms) and the sum over several processes are not covered by this bound.
         self.assertLessEqual(w.ReaderSource.FD_EXPENSIVE_BOUND * 0.0001, 4096 * 0.00073)
         # The rounds and their wait are the ones #326 pinned: this change does not spend more of the host scan's time on a churn.
         self.assertEqual((w.ReaderSource.FD_ROUNDS, w.ReaderSource.FD_WAIT_FIRST), (6, 0.05))

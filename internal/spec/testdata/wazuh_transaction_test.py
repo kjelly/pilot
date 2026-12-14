@@ -382,6 +382,14 @@ class ProcFdTableScanTests(unittest.TestCase):
         extra = "\n\ndef extra(pid):\n    return sorted(path.name for path in (Path('/proc') / str(pid) / 'fd').iterdir())\n"
         self.assertEqual(self.unreviewed(source + extra), ['extra'])
 
+    def test_the_bounded_listing_reads_the_directory_through_scandir_and_nothing_else(self):
+        # Path.iterdir() reads the whole directory before it yields the first entry (CPython 3.11 to 3.14), so a loop over it cannot
+        # stop at the bound; os.scandir hands the entries out as getdents returns them. The behavior is FdBoundTests'; this is the
+        # structure that keeps a refactor from putting an eager call back where the bound is read.
+        found = [call for scope, call in self.scans(self.SOURCE.read_text()) if scope == self.SCAN]
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith('os.scandir('), found[0])
+
     def test_the_classification_reads_the_table_only_through_the_bounded_listing(self):
         # The round lists the table before it classifies and again after: both are ReaderSource.listing, and fds() names no
         # directory of its own.
@@ -599,11 +607,19 @@ class ProcLengthBoundGuardTests(unittest.TestCase):
             'a name assigned from a /proc path': ("def a(pid):\n    base = Path('/proc') / str(pid)\n    folder = base / 'fdinfo'\n"
                                                   "    names = list(folder.iterdir())\n    return len(names) > 5000\n", 'a'),
             'glob': ("def a():\n    names = glob.glob('/proc/*/fd/*')\n    return len(names) > 100000\n", 'a'),
+            'the bounded listing written with scandir and a bare literal': (
+                "class K:\n    def listing(self, pid):\n        names = []\n        with os.scandir(self.proc / str(pid) / 'fd') as entries:\n"
+                "            for entry in entries:\n                names.append(entry.name)\n"
+                "                if len(names) > 262144: raise ValueError()\n        return sorted(names)\n", 'K.listing'),
         }
         for name, (source, scope) in fires.items():
             with self.subTest(fires=name):
                 self.assertEqual([found for found, _ in self.found(source)], [scope])
         passes = {
+            'the bounded listing with a named constant': "class K:\n    def listing(self, pid):\n        names = []\n"
+                "        with os.scandir(self.proc / str(pid) / 'fd') as entries:\n            for entry in entries:\n"
+                "                names.append(entry.name)\n                if len(names) > self.FD_TABLE_BOUND: raise ValueError()\n"
+                "        return sorted(names)\n",
             'a named constant': "class K:\n    def a(self, pid):\n        names = list((self.proc / str(pid) / 'fd').iterdir())\n"
                                 "        return len(names) > self.FD_TABLE_BOUND\n",
             'a small literal': "def a(pid):\n    names = os.listdir('/proc/%d/fd' % pid)\n    return len(names) > 8\n",
