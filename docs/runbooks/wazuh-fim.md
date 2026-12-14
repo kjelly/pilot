@@ -431,9 +431,9 @@ spec 的 Command/Expected 欄位是跨主機共用的固定字串，沒辦法知
 
 ## 7. agent 受控升級的回復重跑（Issue #581）
 
-> 本節是依 coordinator 的程式與原生測試模型寫成的操作說明，**不是 vm-target 實測發現的踩雷**（§5 才是）。
-> 下面標明「未驗證」的操作步驟沒有在 target 上跑過，會在 target 演練時實際執行，之後再以實際結果更新措辭；
-> 在那之前不要把它們當成已驗證的 SOP。
+> 本節是 Issue #581 修正後的操作說明，**不是 vm-target 實測發現的踩雷**（§5 才是）。下面的操作步驟各在 vm-target 的
+> Ubuntu 24.04 或 AlmaLinux 9 上實際執行過一次（涵蓋範圍與未涵蓋項目見
+> [wazuh-fim 的 actual-run 紀錄](../evidence/wazuh-fim/LATEST.md)）；標明「未驗證」的才沒有跑過。
 
 受控升級失敗後，回復在同一次 run 的 rescue 裡做：重新安裝留存的舊套件、還原冷備份的封存檔，然後證明 pin、hook、audit、
 服務與 enrollment identity 都回到原狀。這些證明之一失敗時，run 失敗，交易 journal
@@ -450,6 +450,9 @@ spec 的 Command/Expected 欄位是跨主機共用的固定字串，沒辦法知
   修好原因後再重跑。
 - **沒有**（還原做到一半被打斷、失敗發生在還原的任何一步〔解開封存檔、移除舊版不存在的來源、保護、重建 hardlink〕、
   或這份 journal 是修正前的 coordinator 留下的）：與以前相同，重新安裝留存的舊套件並完整還原，還原之後才寫入的東西會被清掉。
+  例外（修正前也一樣，不是這個修正造成的；Debian 實測）：中斷發生在 `/var/ossec` 封存檔解開途中、`/var/ossec/bin` 已不存在時，
+  重新安裝留存的舊套件會以 preinst `exit status 127` 失敗（套件的安裝腳本要用 `/var/ossec/bin` 底下的程式），回復無法自行完成，
+  要先從這次交易的冷備份手動還原 `/var/ossec`（這個手動步驟未驗證）。
 
 **不要對同一份 journal 混用修正前與修正後的 coordinator。** 兩個方向的後果不同：
 
@@ -466,18 +469,27 @@ spec 的 Command/Expected 欄位是跨主機共用的固定字串，沒辦法知
 
 **套件在兩次嘗試之間被換掉**：重跑在停止 agent 之前以 `old exact package has not been reinstalled` 拒絕，沒有任何動作，
 journal 不變。要讓重跑繼續，先**只**重新安裝 journal 裡留存的那一個舊套件（`packages` 之中 key 是 `installed` 的那一筆，
-用它的 `path` 指到的留存套件檔，檔案的 SHA-256 應等於同一筆的 `sha256`），不要安裝別的版本，然後再重跑回復。
-（**未驗證**：這個操作沒有在 target 上跑過，會在 target 演練時確認。）
+用它的 `path` 指到的留存套件檔，檔案的 SHA-256 應等於同一筆的 `sha256`），不要安裝別的版本，然後再重跑回復：
+
+- Debian：`DEBIAN_FRONTEND=noninteractive dpkg -i --force-confdef --force-confold <path>`。不加非互動選項時，
+  `/etc/systemd/system/wazuh-agent.service` 的 conffile 提示會卡在 stdin；`dpkg -i` 會讓套件失去 APT hold，之後的重跑會重新設定。
+- AlmaLinux 9：`rpm -Uvh --oldpackage --nodeps <path>`。
+
+（2026-12-14 在 vm-target 的 Ubuntu 24.04 與 AlmaLinux 9 各實測一次：先把已安裝的套件換成留存的 4.14.9-1，重跑被拒絕且 agent
+沒有被停止；照上面重新安裝留存的 4.14.1-1 後重跑完成，不再重新安裝或還原。）
 
 **identity 證明失敗**（`agent enrollment identity changed`）：還原完成之後 `client.keys` 的 SHA-256 不等於交易開始時
 journal 記錄的 `keys`。例如，若還原後的 agent 啟動時又重新註冊，或有人改了這個檔案，就會發生。重跑不會自動把它還原回去
 （再還原一次會把還原之後寫入的其他東西也清掉），而是每次都以同一個原因拒絕，資料保留，直到 `client.keys` 回到原本的內容。
-手動處理的步驟（**未驗證**：依 coordinator 的程式與原生測試寫成，沒有在 target 上跑過，會在 target 演練時實際執行，
-之後再以實際結果更新措辭）：
+手動處理的步驟（2026-12-14 在 vm-target 的 Ubuntu 24.04 實測一次：以編輯 `client.keys` 模擬身分改變，重跑兩次都以同一個原因拒絕、
+資料保留，照下面做完後重跑完成；AlmaLinux 9 沒有跑這個步驟）：
 
-1. 先在 manager 上確認原本的 agent ID 與名稱仍在登記表裡（`agent_control -l`）。原本的登記已被取代、不存在時，放回舊的
+1. 先在 manager 上確認原本的 agent ID 與名稱仍在登記表裡。manager 是 Docker 部署時用
+   `docker exec <manager 容器> /var/ossec/bin/agent_control -l`。原本的登記已被取代、不存在時，放回舊的
    `client.keys` 只會得到一個 manager 不認得的 identity：保留現場，不要放回，先詢問。
 2. 停止 `wazuh-agent`。從這次交易的冷備份取回原本的 `client.keys`：journal 的 `archives` 裡 `path` 為 `/var/ossec` 的那一筆
    （檔名 `agent-state-<序號>.tar`，在 `/var/backups/pilot/wazuh/agent-<owner>/`），只取出 `ossec/etc/client.keys`，
-   保留擁有者與權限，確認它的 SHA-256 等於 journal 的 `keys`。
+   保留擁有者與權限：
+   `tar --acls --xattrs --numeric-owner --same-owner --same-permissions -xpf <archive> -C /var ossec/etc/client.keys`，
+   再確認它的 SHA-256 等於 journal 的 `keys`（只比對，不要印出內容）。
 3. 以同一個 owner 重跑回復：它停止 agent、重做證明（不重新安裝、不再還原）、再啟動並完成。
