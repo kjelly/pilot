@@ -49,11 +49,12 @@ func CodeOf(err error) string {
 // ServeOptions is what the injected Serve callback needs to start the
 // pilot MCP server (cmd/pilot/cmd's serveMCP) for one session.
 type ServeOptions struct {
-	Dir               string
-	AuditDir          string
-	DiagnoseInventory string
-	AllowWrite        bool
-	Transport         mcp.Transport
+	Environment, ConfigRevision string
+	Dir                         string
+	AuditDir                    string
+	DiagnoseInventory           string
+	AllowWrite                  bool
+	Transport                   mcp.Transport
 }
 
 // Config is one `pilot mcp remote` invocation. cmd/pilot/cmd fills the

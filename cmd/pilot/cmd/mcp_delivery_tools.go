@@ -56,12 +56,14 @@ type deliveryRunGetInput struct {
 	RunID string `json:"run_id"`
 }
 type deliveryRunGetOutput struct {
+	Provenance        *actionOrigin       `json:"provenance,omitempty"`
 	Run               store.DeliveryRun   `json:"run"`
 	Evidence          []store.RunEvidence `json:"evidence"`
 	EvidenceTruncated bool                `json:"evidence_truncated,omitempty"`
 }
 
 func registerDeliveryTools(server *mcp.Server, opts diagnoseMCPToolsOptions) {
+	registerDeliveryInsights(server, opts)
 	addRecoveredTool(server, &mcp.Tool{Name: "pilot_diagnose_delivery", Description: "read-only delivery selection and history diagnosis for one exact host/component; selection is derived from the canonical dependency planner and durable run records"}, diagnoseDeliveryHandler(opts))
 	addRecoveredTool(server, &mcp.Tool{Name: "pilot_delivery_run_get", Description: "read-only full drill-down for a run_id returned by pilot_diagnose_recent_changes"}, deliveryRunGetHandler())
 	addRecoveredTool(server, &mcp.Tool{Name: "pilot_diagnose_monitoring_pipeline", Description: "read-only root-cause chain from monitoring registry through SNMP assets, delivery selection, rendered configuration and observable scrape/series evidence"}, diagnoseMonitoringPipelineHandler(opts))
@@ -170,7 +172,7 @@ func deliveryRunGetHandler() mcp.ToolHandlerFor[deliveryRunGetInput, deliveryRun
 		if truncated {
 			evidence = evidence[:maxEvidence]
 		}
-		return nil, deliveryRunGetOutput{Run: run, Evidence: evidence, EvidenceTruncated: truncated}, nil
+		return nil, deliveryRunGetOutput{Run: run, Evidence: evidence, EvidenceTruncated: truncated, Provenance: storedOrigin(run)}, nil
 	}
 }
 

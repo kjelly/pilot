@@ -1,0 +1,130 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kjelly/pilot/internal/networkcheck"
+	"github.com/kjelly/pilot/internal/store"
+)
+
+func TestMCPInventoryOverviewAndFleet(t *testing.T) {
+	inv := networkcheck.ResolvedInventory{HostVars: map[string]map[string]any{"a": {}, "b": {}, "c": {}}, GroupHosts: map[string][]string{"web": {"b", "a"}, "other": {"b", "c"}}}
+	out, err := inventoryOverview(inv, diagnoseMCPToolsOptions{Environment: "prod"}, "web")
+	if err != nil || out.Total != 2 || out.UnknownHealth != 2 || out.GroupCounts["other"] != 1 || !slices.Equal(out.Hosts, []string{"a", "b"}) {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if _, err := inventoryOverview(inv, diagnoseMCPToolsOptions{}, "*"); err == nil {
+		t.Fatal("wildcard group accepted")
+	}
+	var calls int
+	probe := func(_ context.Context, h string) (diagnoseHostHealthOutput, error) {
+		calls++
+		if h == "b" {
+			return diagnoseHostHealthOutput{}, errors.New("unavailable")
+		}
+		return diagnoseHostHealthOutput{Verdict: "healthy", diagnoseAuditStatus: diagnoseAuditStatus{EvidenceID: "proof"}}, nil
+	}
+	for _, bad := range [][]string{nil, {"a", "*"}, {"a", "a"}, make([]string, 9)} {
+		if _, err := fleetCheck(t.Context(), inv, bad, probe); err == nil || calls != 0 {
+			t.Fatal("invalid batch reached host runner")
+		}
+	}
+	result, err := fleetCheck(t.Context(), inv, []string{"a", "b", "c"}, probe)
+	if err != nil || calls != 3 || result.Counts["healthy"] != 2 || result.Counts["unknown"] != 1 || result.Results[2].EvidenceID != "proof" {
+		t.Fatalf("%+v %v", result, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result, err = fleetCheck(ctx, inv, out.Hosts, probe)
+	if err != nil || calls != 3 || result.Counts["unknown"] != 2 {
+		t.Fatal("cancelled probe executed")
+	}
+}
+
+func TestMCPActionsOriginAndDrift(t *testing.T) {
+	env := map[string]string{"GITHUB_REPOSITORY": "example/config", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": strings.Repeat("a", 40), "PILOT_IMAGE_ID": "sha256:" + strings.Repeat("b", 64), "DEPLOY_MODE": "apply"}
+	get := func(k string) string { return env[k] }
+	a := actionsOrigin(get)
+	if a == nil {
+		t.Fatal("valid action rejected")
+	}
+	env["GITHUB_RUN_ID"] = "unexpected text"
+	if actionsOrigin(get) != nil {
+		t.Fatal("malformed origin accepted")
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "runs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	w, err := store.StartRun(ctx, db, store.RunStarted{
+		RunID: "receipt", Stage: "prod", Hosts: []string{"a"}, Components: []string{"docker"}, Component: "docker",
+		Metadata: map[string]any{"github_actions": a, "component_targets": map[string][]string{"docker": {"a"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const spec = "docs/verification/docker.md"
+	if err := w.AppendEvidence(ctx, []store.VerifyEvidence{{SpecPath: spec, Host: "a", Attempt: 1, OperationID: "obs", RowID: "C1", Command: "true", Expected: "ok", ProbeStatus: "ok", Verdict: "pass"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Finish(ctx, store.RunFinished{Outcome: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	r, rows, err := db.GetRun("receipt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := projectOrigin(r, rows); !p.Known || *p.Actions != *a || p.EvidenceRows != 1 {
+		t.Fatalf("lost origin %+v", p)
+	}
+	opts := diagnoseMCPToolsOptions{Environment: "prod", ConfigRevision: a.Revision}
+	in := diagnoseComponentInput{Host: "a", Component: "docker"}
+	live := diagnoseComponentOutput{Verdict: "healthy", RuntimeConfigured: true, RuntimeRunning: true, VerifySpec: spec}
+	check := func(want string) {
+		t.Helper()
+		if got := runtimeDrift(opts, in, live, r, rows); got.Verdict != want {
+			t.Fatalf("want %s got %+v", want, got)
+		}
+	}
+	check("IN_SYNC")
+	rows[0].SpecPath = "/pilot/" + spec
+	check("IN_SYNC")
+	rows[0].SpecPath = "/pilot/other/docker.md"
+	check("UNKNOWN")
+	rows[0].SpecPath = spec
+	targets := r.Metadata["component_targets"]
+	delete(r.Metadata, "component_targets")
+	check("UNKNOWN")
+	r.Metadata["component_targets"] = targets
+	live.RuntimeRunning = false
+	live.Verdict = "degraded"
+	check("DRIFTED")
+	live.Verdict = "insufficient_evidence"
+	check("UNKNOWN")
+	live.Verdict = "healthy"
+	live.RuntimeRunning = true
+	opts.Environment = "staging"
+	check("UNKNOWN")
+	opts.Environment = "prod"
+	opts.ConfigRevision = strings.Repeat("c", 40)
+	check("UNKNOWN")
+	opts.ConfigRevision = a.Revision
+	r.Outcome = "failed"
+	check("DEPLOY_FAILED")
+	r.Outcome = "success"
+	rows[0].Host = "other"
+	check("UNKNOWN")
+	rows[0].Host = "a"
+	a.Mode = "preview"
+	r.Metadata["github_actions"] = a
+	check("UNKNOWN")
+	r.Metadata = nil
+	check("UNKNOWN")
+}

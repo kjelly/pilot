@@ -2265,6 +2265,16 @@ func executeRecordedDeploymentCore(ctx context.Context, runner *ansible.Runner, 
 		return fmt.Errorf("open deployment evidence store: %w", err)
 	}
 	metadata := deploymentMetadata(root, playbook, components, extraVars, vault, tags, execScope.Deferred)
+	if origin := actionsOrigin(os.Getenv); origin != nil {
+		metadata["github_actions"] = origin
+		// The run-wide host list can include dependencies and deferred hosts.
+		// Record the eligible host set separately for each component.
+		targets := make(map[string][]string, len(applied))
+		for _, component := range applied {
+			targets[component.ID] = deploymentAppliedHosts([]contract.Contract{component}, scope, execScope.Included)
+		}
+		metadata["component_targets"] = targets
+	}
 	addSiteRolesNotRunMetadata(ctx, playbook, metadata)
 	if mixed != nil {
 		mixed.addMetadata(metadata)
