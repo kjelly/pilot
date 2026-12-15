@@ -206,8 +206,9 @@ B 停不下來、journal 損毀、journal 缺一個容器的 policy（`resume-so
 - manager 沒有 shard 可看（`agent_control -l` 回得來就算就緒），所以它的等待只受 1200 秒的無進展上限限制。
 - 失敗的拒絕文字例如 `indexer readiness wait timed out after 1200 seconds (stalled); shards red 75.0% init=0 reloc=0 unassigned=3; last probe: the indexer is not at least yellow`，
   `resume-source` 失敗時 journal 與冷備份照舊保留（這是上面 §5.3 的手動收尾的起點）。
-- 預設 `--timeout` 3h 涵蓋最壞的失敗路徑：`start-target` 最多 3600 秒、接著 rescue 的 indexer 等待最多 3600 秒、manager 等待最多 1200 秒，合計 8400 秒，剩下約 40 分鐘給冷備份、傳輸與還原以外的工作；
-  這個預設沒有改，`internal/spec` 的 `TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts` 鎖住 8400 秒加上 30 分鐘餘裕不超過它。
+- 預設 `--timeout` 3h 是同一次 ansible 呼叫的上限，冷備份、傳輸與還原也在這一次呼叫之內：最壞的失敗路徑上，`start-target` 最多等 3600 秒、接著 rescue 的 indexer 等待最多 3600 秒、manager 等待最多 1200 秒，合計 8400 秒。
+  所以兩個等待都撞到上限時，只剩約 40 分鐘給冷備份、傳輸與還原（以及這條路徑上的其他步驟）；資料量大的主機可能不夠，要先加大 `--timeout`。
+  這個預設沒有改，`internal/spec` 的 `TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts` 只鎖住「8400 秒加上 30 分鐘不超過它」。
   冷備份、傳輸與還原本身的時間隨資料量成長，沒有在這裡量過，仍然是操作者要自己評估的部分。
 - **限制**：沒有用真正在恢復中的 indexer 驗證；測試用模擬時鐘與 OpenSearch 文件形狀的 `_cluster/health`。red cluster 實際回的 HTTP 狀態碼沒有擷取，若不是 200，樣本讀不到、不算進展，
   等待以沒有進展結束（fail closed）。

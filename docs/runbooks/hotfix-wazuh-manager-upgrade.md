@@ -403,7 +403,9 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 
 升級失敗之後，coordinator 的自動回復（還原冷備份、換回舊 image、等舊 stack 恢復健康、核對 agent 登記表）本身也可能失敗。這時指令以非 0 結束，
 **不說已回復**，輸出的「原因」依序列出外層訊息與內層原因，格式是 `central upgrade failed AND recovery failed; persistent journal retained | caused by: <回復失敗的原因> | caused by: <一開始升級失敗的原因>`
-（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。manager 可能停在升級中途（容器停止、版本或資料不確定）：
+（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。三段都很長時，扣掉分隔文字後的字元數由各段依長度公平分配，超過的段從結尾切掉，每段約剩 90 到 100 字元：
+只有 `last probe:` 的原因很長時，被切掉的是那個原因，shard 狀態完整；`last probe:` 的原因與最內層的原因都很長時，等待那一段只剩約 100 字元，shard 狀態的最後幾個欄位可能被切掉（例如 `unass...`）。
+這個文字只印這一次，被切掉的部分沒有在別處留存；要知道真正的原因就到 manager 上看 `docker logs` 與 indexer 的 `_cluster/health`。manager 可能停在升級中途（容器停止、版本或資料不確定）：
 `/var/backups/pilot/wazuh/central-active.json` 的 phase 通常是 `recovering`（以檔案內容為準），`writer-active.json` 保留，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
 
 **重跑回復之前先讀這一段**：回復指令（§5.1 的 `wazuh_recover=true`）對停在 `recovering` 的 journal 怎麼做，取決於 journal 是否**證明冷備份還原已經完成**

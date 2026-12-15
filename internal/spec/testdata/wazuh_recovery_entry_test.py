@@ -116,7 +116,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             # is None (a red cluster of the documented shape that never moves) or a function of the simulated time the GET starts at
             # returning (HTTP status, body) or raising the Refused a failed curl raises; `sample_cost` seconds pass per GET; `samples`
             # lists (release, simulated start time, argv) of every one of them. A health body is the DOCUMENTED SHAPE, not a target capture.
-            self.shards=None;self.sample_cost=0;self.samples=[]
+            self.shards=None;self.sample_cost=0;self.samples=[];self.sample_kwargs=[]
 
         def phase(self):
             item=central.active()
@@ -158,10 +158,10 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                 seconds,releases=self.slow_start
                 if self.release in releases and begun-self.up_at<seconds:return 'red'
             return 'green'
-        def sample_answer(self,argv):
+        def sample_answer(self,argv,kwargs):
             """What `curl -w '\\n%{http_code}' .../_cluster/health` prints; a failed curl raises like Runner.run does."""
             begun=self.clock.now if self.clock is not None else 0
-            self.samples.append((self.release,begun,argv))
+            self.samples.append((self.release,begun,argv));self.sample_kwargs.append(dict(kwargs))
             if self.clock is not None:self.clock.now+=self.sample_cost
             code,body=self.shards(begun) if self.shards is not None else (200,health_body('red',29.4,0,0,24))
             return body+'\n'+str(code)
@@ -244,7 +244,7 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             elif argv[1]=='rm':
                 self.event('effect','remove');self.present.clear()
             elif argv[1]=='exec':
-                if 'curl' in argv and argv[-1].endswith('/_cluster/health'):text=self.sample_answer(argv)
+                if 'curl' in argv and argv[-1].endswith('/_cluster/health'):text=self.sample_answer(argv,kwargs)
                 elif argv[-1]=='info':text='WAZUH_VERSION="v'+self.release+'"\n'
                 elif argv[-1]=='status':
                     text='\n'.join('wazuh-'+name+' is running...' for name in
@@ -1732,6 +1732,12 @@ class RecoveryEntryTests(unittest.TestCase):
             self.assertNotIn('--fail',argv,'a 503 or a 408 must come back as a status to read, not as a failed command with no body')
             self.assertIn('-w',argv)
             self.assertEqual(argv[argv.index('-w')+1],'\n%{http_code}')
+            # Both bounds, each on its own: curl ends the request, the Runner's timeout ends the command when curl itself hangs.
+            self.assertIn('--max-time',argv,'the request is bounded by curl')
+            self.assertEqual(argv[argv.index('--max-time')+1],'30')
+            self.assertEqual(central.r.sample_kwargs[-1].get('timeout'),40,'the command is bounded by the Runner')
+            self.assertGreater(central.r.sample_kwargs[-1]['timeout'],int(argv[argv.index('--max-time')+1]),
+                               'the Runner outlives curl, so curl is what normally ends a slow request')
             with mock.patch.object(central.r,'json',wraps=central.r.json) as spy:
                 central.indexer(['/_cluster/health?wait_for_status=yellow&timeout=20s'])
             probe=spy.call_args[0][0]
@@ -1743,7 +1749,10 @@ class RecoveryEntryTests(unittest.TestCase):
     def test_a_sample_that_cannot_be_read_is_none_and_never_raises(self):
         def refused(now):
             raise w.Refused('operation failed: indexer shard progress sample rc=7')
-        for what,answer in {'a failed command':refused,'a 503':lambda now:(503,health_body('red')),'a 408':lambda now:(408,health_body('red')),
+        def undecodable(now):
+            # what subprocess.run(text=True) raises inside Runner.run for output that is not UTF-8: a ValueError, not a Refused
+            raise UnicodeDecodeError('utf-8',b'\xff',0,1,'invalid start byte')
+        for what,answer in {'a failed command':refused,'output that is not UTF-8':undecodable,'a 503':lambda now:(503,health_body('red')),'a 408':lambda now:(408,health_body('red')),
                             'not JSON':lambda now:(200,'<html>'),'a bool count':lambda now:(200,health_body(unassigned=True)),
                             'a negative count':lambda now:(200,health_body(initializing=-1)),'a status outside the three':lambda now:(200,health_body('purple')),
                             'a missing field':lambda now:(200,'{"status": "red"}'),'an array':lambda now:(200,'[1, 2]')}.items():
@@ -1755,19 +1764,29 @@ class RecoveryEntryTests(unittest.TestCase):
             central,document,compose,spool=self.create(Path(temporary),None)
             central.r.shards=lambda now:(200,health_body('yellow',90.0,1,2,3))
             self.assertEqual(central.shard_sample(),('yellow',90.0,1,2,3))
+        with tempfile.TemporaryDirectory() as temporary:  # and the catch is narrow: a bug in the sampler is not a stalled cluster
+            central,document,compose,spool=self.create(Path(temporary),None)
+            def broken(now):
+                raise KeyError('a bug is not a failed sample')
+            central.r.shards=broken
+            with self.assertRaises(KeyError):
+                central.shard_sample()
 
     def test_a_wait_whose_samples_are_never_readable_still_ends_at_the_stall_window_and_says_the_shards_are_unknown(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            central,document,compose,spool=self.create(Path(temporary),None)
-            clock=self.slow(central,10**9,{'4.14.9'})
-            def refused(now):
-                raise w.Refused('operation failed: indexer shard progress sample rc=7')
-            central.r.shards=refused
-            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
-                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
-            self.assertEqual(str(caught.exception.__cause__),
-                             'central health wait timed out after 1200 seconds (stalled); shards unknown; last probe: indexer health failed')
-            self.assertEqual(self.probes(central,'4.14.9')[-1],1200)
+        def refused(now):
+            raise w.Refused('operation failed: indexer shard progress sample rc=7')
+        def undecodable(now):
+            raise UnicodeDecodeError('utf-8',b'\xff',0,1,'invalid start byte')
+        for what,answer in (('a failed command',refused),('output that is not UTF-8',undecodable)):
+            with self.subTest(what),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None)
+                clock=self.slow(central,10**9,{'4.14.9'})
+                central.r.shards=answer
+                with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertEqual(str(caught.exception.__cause__),
+                                 'central health wait timed out after 1200 seconds (stalled); shards unknown; last probe: indexer health failed')
+                self.assertEqual(self.probes(central,'4.14.9')[-1],1200)
 
     def test_nothing_the_indexer_says_beyond_the_five_fields_reaches_the_refusal(self):
         # The sample's cluster name is text the indexer chose; only the status word and the integers of the five fields are printed.

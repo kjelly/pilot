@@ -6489,18 +6489,18 @@ class Central(Transaction):
         Deliberately not `indexer()`: that is `curl --fail` on `?wait_for_status=yellow&timeout=20s`, which answers HTTP 408 when
         the cluster is not yet yellow (documented behavior, not captured) and 503 while the security plugin is not initialised,
         and then no body comes back at all. This asks without waiting and reads the HTTP status itself (the `-w` form the
-        migration helper's indexer_get uses). It never raises: a command that fails, a status other than 200, a body that is not
-        the documented shape are all None, which the wait counts as no progress.
+        migration helper's indexer_get uses). Whatever the indexer or the command can do wrong is None, which the wait counts as no
+        progress: a command that fails or times out (Refused), output that is not UTF-8 (UnicodeDecodeError, a ValueError, raised by
+        the decoding inside Runner.run and not a Refused), a status line that is not a number, a status other than 200, a body that
+        is not the documented shape. Only a bug in this code raises. Both bounds are needed: curl's --max-time 30 ends the
+        request, the Runner's timeout=40 ends the command if curl itself hangs (wazuh_recovery_entry_test.py pins both).
         """
         cmd = self.indexer_argv('/_cluster/health', ['--silent', '--max-time', '30', '-w', '\n%{http_code}'])
         try:
             out = self.r.run(cmd, timeout=40, operation='indexer shard progress sample').stdout
-        except Refused:
-            return None
-        body, _, code = out.rpartition('\n')
-        try:
+            body, _, code = out.rpartition('\n')
             return shard_state(int(code), body)
-        except ValueError:
+        except (Refused, ValueError):
             return None
 
     def data(self):

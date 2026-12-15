@@ -569,7 +569,7 @@ def python_files():
 YAML_FIXED_HEALTH_WAITS = {
     'wazuh-manager-apply.yml::Step 11b: Wait for the Indexer cluster to reach at least yellow (spec C13)':
         'a fixed 60 x 10 s retry for yellow after the Indexer is recreated: the same class as #576 and #579, in a playbook task; '
-        'separate defect, follow-up Issue to be filed (not fixed by #579)',
+        'separate defect, not fixed by #579; no tracking Issue yet',
 }
 
 
@@ -711,7 +711,7 @@ def settle(host):
                         'the block is excluded because it polls, not because it cannot')
 
     def test_the_canary_is_not_a_health_wait_and_keeps_its_own_120_second_bound(self):
-        # Owner decision (kjelly/pilot#579): Central.canary waits for ONE indexed document, not for shards, and stays at 120 s.
+        # Not a shard wait (kjelly/pilot#579): Central.canary waits for ONE indexed document, not for shards, and stays at 120 s.
         tree = ast.parse(COORDINATOR.read_text())
         canary = next(node for name, node in functions(tree) if name == 'Central.canary')
         self.assertFalse(reads_health(canary))
