@@ -1562,6 +1562,12 @@ class SelectRunsTests(unittest.TestCase):
         self.assertEqual(self.select([cancelled], only={47088937739}), [], "a cancelled run stays out even when asked for")
         self.assertEqual(self.select(REAL_RUNS, only=set()), [])
 
+    def test_the_nightly_run_on_main_is_selected_like_a_push(self):
+        # Only main's own workflow can schedule a run, so a nightly run is no more an outsider's run than a push.
+        nightly = {**REAL_RUNS[1], "event": "schedule"}
+        self.assertEqual([r["id"] for r in self.select([nightly])], [nightly["id"]])
+        self.assertEqual(self.select([{**nightly, "head_branch": "issue/x"}]), [])
+
     def test_a_run_an_outsider_can_cause_or_one_that_is_not_over_is_never_selected(self):
         good = REAL_RUNS[1]
         self.assertEqual([r["id"] for r in self.select([good])], [good["id"]], "the control: this entry is selected as it is")
@@ -1569,7 +1575,6 @@ class SelectRunsTests(unittest.TestCase):
             "a pull request": {"event": "pull_request"},
             "a merge group": {"event": "merge_group"},
             "a manual run": {"event": "workflow_dispatch"},
-            "a schedule": {"event": "schedule"},
             "another branch": {"head_branch": "issue/453-spec-shard-weights-and-count"},
             "a branch named like main": {"head_branch": "main-x"},
             "a cancellation": {"conclusion": "cancelled"},
@@ -1798,7 +1803,7 @@ class RefreshWeightsTests(unittest.TestCase):
         self.add_runs(3)
         self.refresh(runs=3, minimum=3)
         calls = self.gh.calls()
-        self.assertEqual(calls[0], ["api", "repos/kjelly/pilot/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=100"])
+        self.assertEqual(calls[0], ["api", "repos/kjelly/pilot/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"])
         for call in calls[1:]:
             self.assertIn(call[:3] if call[0] == "api" else call[:2], (["api", "--paginate", "--slurp"], ["run", "download"]), call)
         names = sorted({call[call.index("-n") + 1] for call in self.downloads()})

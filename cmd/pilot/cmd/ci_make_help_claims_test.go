@@ -100,7 +100,9 @@ func checkMakeHelpCIClaims(makefile, ciYAML string) []string {
 					continue
 				}
 				switch {
-				case job.If.Kind != 0:
+				// A push that reuses the run of the identical tree skips the job: that run ran this step on
+				// exactly these files, so the tree was still validated by it (scripts/ci-validation-reuse.py).
+				case job.If.Kind != 0 && job.If.Value != ciSkillsGuard:
 					conditions = append(conditions, fmt.Sprintf("job %q has `if: %s`", jobName, job.If.Value))
 				case step.If.Kind != 0:
 					conditions = append(conditions, fmt.Sprintf("step %q of job %q has `if: %s`", step.Name, jobName, step.If.Value))
