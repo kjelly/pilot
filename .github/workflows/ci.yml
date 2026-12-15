@@ -11,6 +11,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # The nightly run is where the ansible-core 2.22 lane
+  # runs for main, and where main's Go shard weights are measured now that a push to
+  # main reuses the pull request's validation of the identical tree. It reuses an
+  # earlier nightly run of the same commit (scripts/ci-validation-reuse.py).
+  # GitHub cron is always UTC: 18:00 UTC Sunday-Thursday is 02:00 Asia/Taipei
+  # Monday-Friday (TestCINightlyScheduleIsLocked).
+  schedule:
+    - cron: '0 18 * * 0-4'
 
 permissions:
   contents: read
@@ -33,6 +41,7 @@ jobs:
     outputs:
       evidence_only: ${{ steps.diff.outputs.evidence_only }}
       reused_run_id: ${{ steps.diff.outputs.reused_run_id }}
+      tests_reused: ${{ steps.diff.outputs.tests_reused }}
       go_test_matrix: ${{ steps.go_matrix.outputs.matrix }}
       go_test_max_parallel: ${{ steps.go_matrix.outputs.max_parallel }}
       profile: ${{ steps.impact.outputs.profile }}
@@ -59,7 +68,7 @@ jobs:
   test:
     name: Go test (${{ matrix.shard }})
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.changes.outputs.go_test_max_parallel) }}
@@ -206,7 +215,7 @@ jobs:
   go-test-results:
     name: Verify Go shard execution
     needs: [changes, test]
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -265,7 +274,7 @@ jobs:
       # it cannot change what the verification decided; it is the last step so the
       # summary artifact is uploaded either way.
       - name: Enforce fresh Go shard weights (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         run: python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json
 
   # The Go test matrix again on the second supported ansible-core series (2.22,
@@ -279,10 +288,14 @@ jobs:
   # artifact name (go-shard-ansible-22-<attempt>-<shard>, which the weights refresh and
   # the rerun diagnosis of `test` ignore as noise). The vet, build, live-driver and
   # callback steps of `test` do not depend on the Ansible series and are not repeated.
+  # It runs on the nightly run, a manual run and a release tag, never on a pull request
+  # or a push to main: a 2.22 regression shows up in the next nightly run at the latest,
+  # and a release tag's image always waits for the lane. It does not read tests_reused:
+  # a tag that reuses main's run of its commit still runs it.
   test-ansible-22:
     name: Go test, ansible-core 2.22 (${{ matrix.shard }})
     needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')) && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.changes.outputs.go_test_max_parallel) }}
@@ -363,7 +376,7 @@ jobs:
   go-test-results-ansible-22:
     name: Verify Go shard execution (ansible-core 2.22)
     needs: [changes, test-ansible-22]
-    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')) && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -396,7 +409,7 @@ jobs:
     # delivery image.
     name: Playbook lint
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     runs-on: ubuntu-latest
     # Runtime suites run independently below; syntax/lint remains a quick job.
     timeout-minutes: 15
@@ -418,7 +431,7 @@ jobs:
 
   root-tests:
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     # The roster ownership tests need root: pilot-cli runs pilot as root
     # under `docker run`, and only root can give a file to another user.
     # They skip as the runner user in the Go test job; `make root-test`
@@ -440,7 +453,7 @@ jobs:
 
   thanos-retention:
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     # Runs the Thanos Compactor (the image version the playbooks deploy)
     # with thanos-query-apply.yml's retention defaults against synthetic
     # blocks: a short-lived site and the last blocks of a stopped or
@@ -457,7 +470,7 @@ jobs:
 
   lint:
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     name: golangci-lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -478,7 +491,7 @@ jobs:
 
   pilot-mcp-cross:
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     # pilot-mcp is the client users install on Linux or macOS laptops;
     # cmd/pilot itself does not build for darwin, so this keeps pilot-mcp
     # (internal/mcpclient, internal/mcpwire) free of Linux-only imports.
@@ -499,7 +512,7 @@ jobs:
 
   mcp-remote:
     needs: changes
-    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     # pilot-mcp end to end against a real sshd; the deploy node's docker is
     # a stand-in that execs the real `pilot mcp remote`.
     name: pilot-mcp integration (sshd)
@@ -550,6 +563,8 @@ jobs:
   skills:
     name: Skill and repository contracts
     needs: changes
+    # Every profile runs it, except a push that reuses the run of the identical tree.
+    if: needs.changes.outputs.tests_reused != 'true'
     runs-on: ubuntu-latest
     # Slowest observed run: 909 s (run 45750335818, 2026-11-26, cancelled at the old 15m, so a lower
     # bound; 109 runs of 2026-11-17..26 took 292..909 s). The slowest observed run stays within 70% of
@@ -593,6 +608,7 @@ jobs:
     # included: TestCIImageWaitsForEveryValidationJob), and pushes it to
     # ghcr.io/kjelly/pilot-cli:
     #   push or workflow_dispatch on a branch -> :sha-<short>
+    #   the nightly (schedule) run -> no image (it publishes nothing)
     #   tag v1.2.3      -> :1.2.3, :1.2 only, so a tag on main's commit does
     #                      not overwrite that commit's :sha- image with a
     #                      different version stamp
@@ -604,8 +620,9 @@ jobs:
       !failure() && !cancelled() &&
       needs.changes.outputs.profile == 'full' &&
       needs.changes.outputs.evidence_only != 'true' &&
+      github.event_name != 'schedule' &&
       needs.changes.result == 'success' &&
-      needs.test.result == 'success' &&
+      (needs.changes.outputs.tests_reused == 'true' || (needs.test.result == 'success' &&
       needs.go-test-results.result == 'success' &&
       needs.playbook-lint.result == 'success' &&
       needs.root-tests.result == 'success' &&
@@ -613,8 +630,8 @@ jobs:
       needs.lint.result == 'success' &&
       needs.pilot-mcp-cross.result == 'success' &&
       needs.mcp-remote.result == 'success' &&
-      needs.skills.result == 'success' &&
-      (github.event_name == 'pull_request' || (needs.test-ansible-22.result == 'success' && needs.go-test-results-ansible-22.result == 'success'))
+      needs.skills.result == 'success')) &&
+      (!(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')) || (needs.test-ansible-22.result == 'success' && needs.go-test-results-ansible-22.result == 'success'))
     runs-on: ubuntu-latest
     # A cold-cache build took 3 min on 2026-10-27.
     timeout-minutes: 20
@@ -738,7 +755,9 @@ jobs:
           CI_PROFILE: ${{ needs.changes.outputs.profile }}
           EVIDENCE_ONLY: ${{ needs.changes.outputs.evidence_only }}
           RECEIPT_REQUIRED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-          ANSIBLE_22_REQUIRED: ${{ github.event_name != 'pull_request' }}
+          TESTS_REUSED: ${{ needs.changes.outputs.tests_reused }}
+          ANSIBLE_22_REQUIRED: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')) }}
+          IMAGE_REQUIRED: ${{ github.event_name != 'schedule' }}
         run: python3 scripts/ci-impact.py --check-results
 
   promote:
@@ -755,7 +774,13 @@ jobs:
     # `queue` yet; GitHub documents it for github.com (2026-05).
     name: promote pilot-cli:latest
     needs: image
-    if: github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'
+    # The status functions keep promote from being skipped with the 2.22 lane, which a push
+    # to main does not run (image survives that through its own `!failure()`); requiring
+    # image's success keeps it fail-closed, and skips it on the nightly run, which builds no
+    # image (TestCISkippedAncestorsDoNotSkipLaterJobs).
+    if: >-
+      !failure() && !cancelled() && needs.image.result == 'success' &&
+      github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:

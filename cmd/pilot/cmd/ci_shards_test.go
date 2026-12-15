@@ -166,7 +166,7 @@ func TestCIGoShardsCoverAllPackagesExactlyOnce(t *testing.T) {
 	if len(counts) != 3 || counts["spec"] == 0 || counts["cmd"] == 0 || counts["rest"] != 1 {
 		t.Fatalf("matrix lost a required group: %v", counts)
 	}
-	if wf.Jobs["test"].If != "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'" {
+	if wf.Jobs["test"].If != ciTestsRunGuard {
 		t.Fatal("Go suite skip must depend only on evidence diff")
 	}
 }
@@ -188,7 +188,7 @@ func TestCIGoTestEnforcesContainerAndObserverTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := wf.Jobs["test"]
-	if job.If != "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'" || !slices.Contains(ciNeedsList(job.Needs), "changes") {
+	if job.If != ciTestsRunGuard || !slices.Contains(ciNeedsList(job.Needs), "changes") {
 		t.Fatal("test job reuse must depend on candidate validation")
 	}
 	installedRequests, enforcedContainer, ranObserver := false, false, false
@@ -249,10 +249,10 @@ const (
 	goShardExplainStepName = "Explain a rejected Go shard set (diagnosis only)"
 	goShardEnforceStepName = "Enforce fresh Go shard weights (main only)"
 	// The stale-weights check (TESTING.md section 1.1): it only reads the summary verify-run wrote, fails the job when
-	// a group ran with a fifth or more of its measured time unweighted, and runs on main only (a pull request that
+	// a group ran with a fifth or more of its measured time unweighted, and runs on main only, on a push that ran the tests and on the nightly run (a pull request that
 	// does not touch the Go tests cannot be asked to refresh weights).
 	goShardEnforceRun    = `python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json`
-	goShardEnforceIf     = `github.event_name == 'push' && github.ref == 'refs/heads/main'`
+	goShardEnforceIf     = `(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'`
 	goShardSummaryUpload = `go-shards-summary-${{ github.run_attempt }}`
 	// What the diagnostic step may run: it lists this run's artifacts into the runner
 	// temp dir and prints a diagnosis. It never touches the downloaded evidence.
@@ -323,7 +323,7 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 		return fmt.Errorf("Go shard evidence contract: test=%v upload=%v runtime=%v (the upload name is %q + run_attempt + shard)", foundTest, foundUpload, foundRuntime, artifactBase)
 	}
 	gate := wf.Jobs["go-test-results"]
-	if gate.If != "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'" || !slices.Contains(ciNeedsList(gate.Needs), "test") || !slices.Contains(ciNeedsList(gate.Needs), "changes") {
+	if gate.If != ciTestsRunGuard || !slices.Contains(ciNeedsList(gate.Needs), "test") || !slices.Contains(ciNeedsList(gate.Needs), "changes") {
 		return fmt.Errorf("shard result gate must depend on the entire test matrix and changes for full validation")
 	}
 	if gate.ContinueOnError != nil && fmt.Sprint(gate.ContinueOnError) != "false" {
@@ -344,7 +344,7 @@ func checkCIGoShardEvidence(ci, artifactBase string) error {
 				return fmt.Errorf("the enforce step must run exactly %q (it reads the summary and nothing else)", goShardEnforceRun)
 			}
 			if step.If != goShardEnforceIf {
-				return fmt.Errorf("the enforce step must run only on pushes to main: if: %q, got %q", goShardEnforceIf, step.If)
+				return fmt.Errorf("the enforce step must run only on main (push or nightly run): if: %q, got %q", goShardEnforceIf, step.If)
 			}
 			if step.ContinueOnError != nil && fmt.Sprint(step.ContinueOnError) != "false" {
 				return fmt.Errorf("the enforce step must not set continue-on-error: a stale weights file must fail the main push")
@@ -519,17 +519,20 @@ func TestCIGoShardEvidenceCatchesDrift(t *testing.T) {
 			return ci[:start] + ci[end:]
 		}, "enforce-freshness step is missing"},
 		{"enforce runs on pull requests too", inStep(goShardEnforceStepName, func(b string) string {
-			return strings.Replace(b, "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", "", 1)
-		}), "only on pushes to main"},
+			return strings.Replace(b, "        if: "+goShardEnforceIf+"\n", "", 1)
+		}), "only on main (push or nightly run)"},
 		{"enforce runs on every ref of a push", inStep(goShardEnforceStepName, func(b string) string {
 			return strings.Replace(b, " && github.ref == 'refs/heads/main'", "", 1)
-		}), "only on pushes to main"},
+		}), "only on main (push or nightly run)"},
 		{"enforce runs on any event of main", inStep(goShardEnforceStepName, func(b string) string {
-			return strings.Replace(b, "github.event_name == 'push' && ", "", 1)
-		}), "only on pushes to main"},
+			return strings.Replace(b, "(github.event_name == 'push' || github.event_name == 'schedule') && ", "", 1)
+		}), "only on main (push or nightly run)"},
+		{"enforce no longer runs on the nightly run", inStep(goShardEnforceStepName, func(b string) string {
+			return strings.Replace(b, "(github.event_name == 'push' || github.event_name == 'schedule')", "github.event_name == 'push'", 1)
+		}), "only on main (push or nightly run)"},
 		{"enforce runs even after a failure", inStep(goShardEnforceStepName, func(b string) string {
-			return strings.Replace(b, "if: github.event_name == 'push'", "if: always() && github.event_name == 'push'", 1)
-		}), "only on pushes to main"},
+			return strings.Replace(b, "if: (github.event_name == 'push'", "if: always() && (github.event_name == 'push'", 1)
+		}), "only on main (push or nightly run)"},
 		{"enforce may fail softly", inStep(goShardEnforceStepName, func(b string) string {
 			return strings.Replace(b, "        run: ", "        continue-on-error: true\n        run: ", 1)
 		}), "must not set continue-on-error"},

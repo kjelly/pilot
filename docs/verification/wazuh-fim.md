@@ -120,7 +120,13 @@ candidate evidence 明列，不能把程式相容性當作已完成實機驗證�
 設定與服務狀態；備份未驗證不得替換套件。失敗需恢復原套件、資料與服務，
 確認原 identity；恢復失敗不可報成功。未完成的持久交易阻止一般套用。
 舊套件 metadata 仍顯示相同版本時，回復也必須真正重新安裝留存的舊套件，
-不能讓 package module 的 already-present 成為省略回復的理由。Debian 的
+不能讓 package module 的 already-present 成為省略回復的理由；這是對**一次
+回復**而言（kjelly/pilot#581）：冷備份還原完成之後，journal 會記錄這次交易各
+封存檔的 SHA-256（`restored_archives`），之後的證明（pin、hook、audit、服務、
+identity）失敗時重跑回復，只確認舊套件仍是原本那個、停止 agent 後重做那些證明，
+不再重新安裝舊套件、也不再還原封存檔（否則還原完成之後 agent 或操作者寫入的
+東西會被清掉）。沒有這筆紀錄的 journal（還原未完成、舊版 coordinator 留下的）
+維持完整重裝與完整還原。Debian 的
 no-download reinstall 使用該留存檔的 native cache basename 與同一個 private
 cache directory，原生計畫不得順便設定其他 package；EL 同版本使用 reinstall，
 新版退回舊版使用 downgrade，兩者都沿用已驗證的 private policy／artifact。
@@ -309,7 +315,10 @@ controller 被中斷時 writer marker 保留，即使是沒有升級 journal 的
 按 PID 猜測、等待 TTL 或強制刪掉未知 marker。沒有未完成 journal 時，一般失敗
 可在所有 mutator/rescue 結束後釋放 owner，之後依原 retry 契約重跑。
 回復舊版不存在的 pin 時，刪除及 parent directory fsync 必須先於 restored phase；
-重播與完成回復還須驗證 pin 的存在/不存在及內容。
+重播與完成回復還須驗證 pin 的存在/不存在及內容。上述 `restored_archives` 紀錄只
+在還原的最後一步（所有封存檔解開並 sync、舊版不存在的來源已移除並 sync parent、
+hardlink 已重建並驗證）完成之後、其後的證明之前寫入一次；它之前的任何失敗（還原
+中途、移除、保護、重建 hardlink）都不留紀錄，重跑完整還原。
 
 此 ownership 契約只協調本版 Wazuh entrypoints；其他角色的重疊維護、舊版
 controller 與外部 root 編輯仍需由操作者維持獨占資源時段，不能宣稱已自動隔離。
@@ -564,3 +573,4 @@ go run ./cmd/pilot vm-target run --name wazuh-fim \
 | 2026-11-12 | Issue #323 | EL 的一般套用建立 who-data endpoint，否則套用失敗：RedHat family 的 Step 4 安裝 `audispd-plugins`（C2 的 EL 檢查收緊為 `rpm -q audit audispd-plugins`）；新增 Step 11a（tag C11，只在 RedHat family 的一般套用）以 coordinator `agent-whodata-ensure` 在 agent 最後一次服務變更之後確保 endpoint：已存在且 syscheckd 已連線則不變更；listener 在但未連線則重啟一次 agent；endpoint 不存在且 plugin 啟用則一次 SIGHUP、等待、一次 agent 重啟並證明連線與至少一條 watch；其餘情形 typed refusal。新增 C11（EL；endpoint 為 socket 且 `wazuh-syscheckd` 已連線；不看 listener 程序、不要求 watch，原因見 §2 與 #324；Debian family 不涵蓋）。row 數 10 → 11；C1–C10 的 ID 與 Expected 不變，C2 的 EL 檢查收緊，沒有放寬任何 Expected。受控升級的 admission gate 不變；舊的 EL 主機須先完成一次一般套用才能升級。原生驗收以各 candidate 的 target evidence 為準（`docs/evidence/wazuh-fim/`）。 | pilot |
 | 2026-11-16 | Issue #330 | 文件更新（無 Expected 變更，不新增、不收緊、不放寬任何 row；C11 的文字不變；版本不變）：§2 Step 11a 補記重啟 `wazuh-agent` 前後的條件。agent 自己的 `restart.sh agent reload` 與 pilot 的 `systemctl restart` 重疊時，重啟被併入進行中的 job，舊 syscheckd 倖存；coordinator 現在先記下 endpoint 第一次被觀察到有 listener 的開機時鐘時間點，有上限（`SETTLE_WAIT`＝120 秒，fail-closed）地等 `wazuh-agent.service` 沒有進行中的 reload/restart，再看一次 syscheckd：恰好一個且不早於該時間點（reload 在 endpoint 之後啟動的）就不重啟、不殺，給它 `READY_WAIT` 就緒；時限內沒就緒才再確認一次 settle（不 settle 就以同一個 typed refusal 拒絕、不重啟），再最多重啟一次；沒有、多於一個、或比時間點早的 syscheckd 則在第一次 settle 之後直接最多重啟一次。重啟後要求恰好一個起始時間不早於該時間點的 syscheckd，並把原本單一的「stream 或 watch 沒有出現」拒絕拆成各自固定訊息的 typed refusal。第一版（只等 reload 結束再重啟）在 vm-target 實跑中，重啟殺掉了 reload 啟動、已啟動 who-data engine 而未就緒的 syscheckd，下一個 syscheckd 的 audit health check 失敗而沒有 watch；這是相關性，機制未證明，本列只據此記載行為，不宣稱機制。`changed` 只在本次送出 SIGHUP 或重啟時為 true；no-op 路徑除了一次唯讀的 `/proc/uptime` 讀取（讀不到則 fail closed）外沒有新動作（不探測 agent 服務、不送訊號、不重啟、不讀 `auditctl`），Debian 不變。既有 rescue 未改：同一次套用若也改了 `ossec.conf` 或 `/etc/hosts`，它還原檔案後仍會重啟 agent。實跑的 sanitized record 見 `docs/evidence/wazuh-fim/LATEST.md` 列出此變更時所指的那份。 | pilot |
 | 2026-12-08 | Issue #475 | 新增 C12（row 數 11 → 12；C1–C11 的 ID 與 Expected 不變，沒有放寬任何 Expected）並新增 §2「agent 啟動預算」：上游 `wazuh-agent.service` 的 `TimeoutSec=45`（start 與 stop 共用）讓啟動較慢的 agent 以 `Result=timeout` 結束，套用失敗、rescue 又把服務停用。套用在任何可能啟動或重啟 agent 的步驟之前，由 coordinator 的 `agent-start-budget-ensure`（writer／component lock 之下）寫入一個固定 drop-in `/etc/systemd/system/wazuh-agent.service.d/10-pilot-start-timeout.conf`（只有 `TimeoutStartSec=300`，常數不是 inventory 變數，drop-in 不設 `TimeoutStopSec` 所以它不變，排在 `override.conf` 之前所以 operator 的 override 勝出）並 `daemon-reload`；寫入成功但 reload 失敗由 `NeedDaemonReload` 在下一次重試。drop-in 不隨 rollback、hotfix 或 decommission 移除。pilot 等待 agent 的時限同步：start 等待 90 → 330 秒、restart 等待 90／120 → 375 秒、Step 11a 的 `SETTLE_WAIT` 120 → 465 秒（皆由預算推導，常數只有 coordinator 一份）。C12 以 `systemctl show wazuh-agent -p TimeoutStartUSec` 整行比對 `TimeoutStartUSec=5min`，讀 systemd 的有效值，單一整數 rc；`5min` 的顯示文字與兩種啟動失敗形狀已在 Ubuntu 24.04（systemd 255）與 AlmaLinux 9（systemd 252）原生確認（2026-12-08）；operator override 蓋掉它的行為只在 Ubuntu 24.04（systemd 255）確認；reload 受 `TimeoutStartSec` 限制只在 AlmaLinux 9 確認，Ubuntu 的探測沒有結論。未涵蓋：超過 300 秒才啟動完的 agent 仍在預算到期時失敗並 rollback；hotfix 的 stop 逾時殘留與 manager 重新註冊；`--check` 的擬真度。 | pilot |
+| 2026-12-14 | Issue #581 | 文件更新（無 Expected 變更，不新增、不收緊、不放寬任何 row；C1–C12 的 Command 與 Expected 都不變；版本不變）：§1 與 §2 補記 agent 交易的回復重跑。冷備份還原完成之後，journal 記錄這次交易各封存檔的 SHA-256（`restored_archives`，只在還原的最後一步之後、其後的證明之前寫入一次），`prepare_recovery` 與 `restore_state` 以唯一的判斷（`Agent.restore_completed`）讀它；為真時重跑不再重新安裝舊套件、也不再還原封存檔（原本 pin、hook、audit、服務或 identity 的證明失敗後重跑，會再重裝一次並再還原一次，把還原之後寫入的東西清掉），只確認舊套件仍是原本那個、停止 agent 並重做那些證明。「舊套件必須真正重新安裝」改述為對一次回復而言。沒有紀錄的 journal（還原未完成、舊版 coordinator 留下的）維持完整重裝與完整還原；identity 證明在還原完成後失敗時，重跑再次拒絕並保留資料，操作者處理步驟見 `docs/runbooks/wazuh-fim.md`。這份 spec 沒有為這個變更新增 row；目標環境實跑結果見 `docs/evidence/wazuh-fim/LATEST.md`（本列不宣稱已實跑）。 | pilot |

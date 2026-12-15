@@ -1,9 +1,24 @@
 #!/usr/bin/env python3
-"""Reuse a completed full PR validation only across an evidence-only delta.
+"""Reuse a completed full validation of the same inputs instead of repeating it.
+
+Pull request: a full PR validation is reused across an evidence-only delta
+(evidence_only=true: every heavy job and the image are skipped).
+
+Push to main: the PR run that tested the identical merged tree is reused
+(tests_reused=true: the repository validation jobs are skipped, the image is
+still built and published). The tested tree includes .github/workflows, so the
+reused run ran this very workflow on these very files.
+
+Release tag: a successful main push run of the same commit, or a PR run that
+tested the identical tree, is reused (tests_reused=true); the ansible-core
+2.22 lane and the image still run.
+
+Schedule: a successful earlier scheduled run of the same commit is reused
+(evidence_only=true): nothing changed since the last nightly run.
 
 Artifacts bind the frozen tested merge, its tree and actual base/head parents,
 plus the run attempt. Missing history, expired artifacts, API failures and
-unknown input always select a full run.
+unknown input always select a full run. workflow_dispatch never reuses.
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -17,6 +32,11 @@ import sys
 import zipfile
 
 SHA = re.compile(r"[0-9a-f]{40}")
+RELEASE_TAG = re.compile(r"refs/tags/v[0-9][A-Za-z0-9._-]*")
+# A PR receipt is reused within this window (the same bound the PR-to-PR reuse
+# has); a same-commit main or scheduled run within SAME_COMMIT_WINDOW.
+RECEIPT_WINDOW = timedelta(hours=24)
+SAME_COMMIT_WINDOW = timedelta(days=7)
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -142,7 +162,7 @@ def find_candidate(ctx, current_id):
                 or run["event"] != "pull_request" or run["workflow_id"] != workflow
                 or run["head_repository"]["full_name"] != repo
                 or run["head_sha"] != listed["head_sha"]
-                or age < timedelta(0) or age > timedelta(hours=24)):
+                or age < timedelta(0) or age > RECEIPT_WINDOW):
             continue
         receipt = read_receipt(repo, run)
         if not isinstance(receipt, dict) or receipt.get("schema_version") != 2:
@@ -172,11 +192,142 @@ def find_candidate(ctx, current_id):
     return None
 
 
+def push_context(env):
+    """The identity of a push or scheduled run: its exact commit, tree and kind.
+
+    Only main, release tags and the scheduled run on main can reuse; any other
+    event or ref (workflow_dispatch, another branch) raises, which selects full.
+    """
+    repo, sha, ref = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"], env.get("GITHUB_REF", "")
+    event = env.get("GITHUB_EVENT_NAME")
+    if not REPO.fullmatch(repo) or not SHA.fullmatch(sha):
+        raise ValueError("invalid repository or commit identity")
+    if event == "push" and ref == "refs/heads/main":
+        kind = "main"
+    elif event == "push" and RELEASE_TAG.fullmatch(ref):
+        kind = "tag"
+    elif event == "schedule" and ref == "refs/heads/main":
+        kind = "schedule"
+    else:
+        raise ValueError("this event never reuses validation")
+    if git("rev-parse", "HEAD").decode().strip() != sha:
+        raise ValueError("checkout must be the exact GITHUB_SHA")
+    tree = git("rev-parse", f"{sha}^{{tree}}").decode().strip()
+    if not SHA.fullmatch(tree):
+        raise ValueError("invalid tree")
+    return {"repository": repo, "sha": sha, "tree": tree, "kind": kind}
+
+
+def current_workflow(ctx, current_id):
+    current = api(f"repos/{ctx['repository']}/actions/runs/{current_id}")
+    if (current["id"] != current_id or current["head_sha"] != ctx["sha"]
+            or current["head_repository"]["full_name"] != ctx["repository"]
+            or type(current["workflow_id"]) is not int or current["workflow_id"] <= 0):
+        raise ValueError("run metadata does not match the pushed commit")
+    return int(current["workflow_id"])
+
+
+def still_successful(repo, run):
+    """Bind the decision to the latest attempt, even after a rerun was requested."""
+    latest = api(f"repos/{repo}/actions/runs/{int(run['id'])}")
+    return (latest["run_attempt"] == run["run_attempt"] and latest["status"] == "completed"
+            and latest["conclusion"] == "success")
+
+
+def completed_success(run, ctx, workflow, event, window):
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+    return (run["status"] == "completed" and run["conclusion"] == "success"
+            and run["event"] == event and run["workflow_id"] == workflow
+            and run["head_repository"]["full_name"] == ctx["repository"]
+            and timedelta(0) <= age <= window)
+
+
+def same_commit_run(ctx, current_id, workflow, event):
+    """A successful run of this workflow for exactly this commit on main."""
+    repo = ctx["repository"]
+    runs = api(f"repos/{repo}/actions/workflows/{workflow}/runs?event={event}&branch=main&head_sha={ctx['sha']}&per_page=100")
+    for listed in runs["workflow_runs"]:
+        if listed["id"] == current_id or listed["head_sha"] != ctx["sha"]:
+            continue
+        run = api(f"repos/{repo}/actions/runs/{int(listed['id'])}")
+        if (run["head_sha"] == ctx["sha"] and run["head_branch"] == "main"
+                and completed_success(run, ctx, workflow, event, SAME_COMMIT_WINDOW)
+                and still_successful(repo, run)):
+            return run
+    return None
+
+
+def pr_run_of_tree(ctx, current_id, workflow):
+    """A full PR validation whose verified tested merge tree is this commit's tree."""
+    repo = ctx["repository"]
+    runs = api(f"repos/{repo}/actions/workflows/{workflow}/runs?event=pull_request&per_page=100")
+    for listed in runs["workflow_runs"]:
+        if listed["id"] == current_id:
+            continue
+        run = api(f"repos/{repo}/actions/runs/{int(listed['id'])}")
+        if not completed_success(run, ctx, workflow, "pull_request", RECEIPT_WINDOW):
+            continue
+        receipt = read_receipt(repo, run)
+        if not isinstance(receipt, dict) or receipt.get("schema_version") != 2:
+            continue
+        try:
+            prior = tested_inputs(receipt.get("tested_merge_sha"), run["head_sha"], fetch=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        number = receipt.get("pr_number")
+        if type(number) is not int or number <= 0:
+            continue
+        expected = {"schema_version": 2, "repository": repo, "pr_number": number, **prior,
+                    "validation": "full", "run_id": run["id"], "run_attempt": run["run_attempt"],
+                    "workflow_id": workflow}
+        if receipt != expected or prior["tested_merge_tree"] != ctx["tree"]:
+            continue
+        if still_successful(repo, run):
+            return run
+    return None
+
+
+def find_push_candidate(ctx, current_id):
+    """Return (output, run): the output the reuse sets, and the run it reuses."""
+    workflow = current_workflow(ctx, current_id)
+    if ctx["kind"] == "schedule":
+        run = same_commit_run(ctx, current_id, workflow, "schedule")
+        return ("evidence_only", run) if run else (None, None)
+    run = None
+    if ctx["kind"] == "tag":
+        run = same_commit_run(ctx, current_id, workflow, "push")
+    run = run or pr_run_of_tree(ctx, current_id, workflow)
+    return ("tests_reused", run) if run else (None, None)
+
+
+def print_outputs(output, run):
+    print(f"evidence_only={'true' if output == 'evidence_only' else 'false'}")
+    print(f"tests_reused={'true' if output == 'tests_reused' else 'false'}")
+    print(f"reused_run_id={run['id'] if run else ''}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as out:
+            if output == "evidence_only":
+                out.write(f"CI validation reuse: reuse full run {run['id']}: every validation job is skipped\n")
+            elif output == "tests_reused":
+                out.write(f"CI validation reuse: reuse run {run['id']} of the identical tree: the repository "
+                          "validation jobs are skipped; the image (and on a release tag the ansible-core 2.22 lane) still run\n")
+            else:
+                out.write("CI validation reuse: no reusable full run; use the selected CI profile\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", type=Path, help="write a receipt after every full CI job succeeded")
     args = parser.parse_args()
     try:
+        if not args.record and os.environ.get("GITHUB_EVENT_NAME") in {"push", "schedule"}:
+            rid = int(os.environ["GITHUB_RUN_ID"])
+            if rid <= 0:
+                raise ValueError("invalid run identity")
+            output, run = find_push_candidate(push_context(os.environ), rid)
+            print_outputs(output, run)
+            return 0
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         ctx = context(event, os.environ)
         rid = int(os.environ["GITHUB_RUN_ID"])
@@ -192,19 +343,14 @@ def main():
             args.record.write_text(json.dumps(receipt, sort_keys=True) + "\n")
             return 0
         run = find_candidate(ctx, rid)
-        print(f"evidence_only={'true' if run else 'false'}")
-        print(f"reused_run_id={run['id'] if run else ''}")
-        summary = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary:
-            with open(summary, "a") as out:
-                out.write(f"CI validation reuse: {'reuse full run ' + str(run['id']) if run else 'no reusable full run; use the selected CI profile'}\n")
+        print_outputs("evidence_only" if run else None, run)
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,
             subprocess.SubprocessError) as exc:
         if args.record:
             print(f"cannot record validation: {type(exc).__name__}", file=sys.stderr)
             return 1
         print(f"Full validation reuse unavailable: {type(exc).__name__}", file=sys.stderr)
-        print("evidence_only=false\nreused_run_id=")
+        print("evidence_only=false\ntests_reused=false\nreused_run_id=")
     return 0
 
 

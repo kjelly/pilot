@@ -19,6 +19,26 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// The job conditions of ci.yml, written once for every test that reads them.
+const (
+	// ciFullGuard: the full profile, and no reuse of a validation of the same inputs (evidence_only).
+	ciFullGuard = "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
+	// ciTestsRunGuard: the repository validation jobs, which a push that reuses the pull request run of
+	// the identical tree also skips (scripts/ci-validation-reuse.py, tests_reused).
+	ciTestsRunGuard = ciFullGuard + " && needs.changes.outputs.tests_reused != 'true'"
+	// ciSkillsGuard: the skills job runs for every profile, except such a push.
+	ciSkillsGuard = "needs.changes.outputs.tests_reused != 'true'"
+	// ciAnsible22Events: the runs on which the ansible-core 2.22 lane runs: the nightly run, a manual run
+	// and a release tag, never a pull request or a push to main.
+	ciAnsible22Events = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag'))"
+	// ciAnsible22Guard: the lane's condition. It does not read tests_reused: a release tag that reuses main's
+	// run of its commit still runs the lane.
+	ciAnsible22Guard = ciAnsible22Events + " && " + ciFullGuard
+	// ciPromoteGuard: promote moves :latest only on main of kjelly/pilot after this run's image succeeded. The
+	// status functions keep it from being skipped with the 2.22 lane, which a push to main does not run.
+	ciPromoteGuard = "!failure() && !cancelled() && needs.image.result == 'success' && github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'"
+)
+
 type ciNeedsWorkflow struct {
 	Jobs map[string]struct {
 		Needs           any
@@ -108,11 +128,10 @@ func checkCIImageNeeds(ciYAML string) string {
 	if unknown != "" {
 		return unknown
 	}
-	const fullGuard = "needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'"
-	const ansible22Guard = "github.event_name != 'pull_request' && " + fullGuard
-	wantImageIf := "!failure() && !cancelled() && " + fullGuard +
+	wantImageIf := "!failure() && !cancelled() && " + ciFullGuard +
+		" && github.event_name != 'schedule'" +
 		" && needs.changes.result == 'success'" +
-		" && needs.test.result == 'success'" +
+		" && (needs.changes.outputs.tests_reused == 'true' || (needs.test.result == 'success'" +
 		" && needs.go-test-results.result == 'success'" +
 		" && needs.playbook-lint.result == 'success'" +
 		" && needs.root-tests.result == 'success'" +
@@ -120,8 +139,8 @@ func checkCIImageNeeds(ciYAML string) string {
 		" && needs.lint.result == 'success'" +
 		" && needs.pilot-mcp-cross.result == 'success'" +
 		" && needs.mcp-remote.result == 'success'" +
-		" && needs.skills.result == 'success'" +
-		" && (github.event_name == 'pull_request' || (needs.test-ansible-22.result == 'success' && needs.go-test-results-ansible-22.result == 'success'))"
+		" && needs.skills.result == 'success'))" +
+		" && (!" + ciAnsible22Events + " || (needs.test-ansible-22.result == 'success' && needs.go-test-results-ansible-22.result == 'success'))"
 	gotImageIf := strings.Join(strings.Fields(nw.Jobs[image].If), " ")
 	if gotImageIf != wantImageIf {
 		return fmt.Sprintf("image must run only after successful full validation (got %q, want %q)", gotImageIf, wantImageIf)
@@ -148,11 +167,13 @@ func checkCIImageNeeds(ciYAML string) string {
 		switch {
 		case !imageDeps[name]:
 			return fmt.Sprintf("%s does not (transitively) need %s", image, name)
-		case ansible22Jobs[name] && job.If != ansible22Guard:
-			return fmt.Sprintf("validation job %s has if: %q, want the non-PR full validation guard", name, job.If)
-		case conditional[name] && job.If != fullGuard:
+		case ansible22Jobs[name] && job.If != ciAnsible22Guard:
+			return fmt.Sprintf("validation job %s has if: %q, want the ansible-core 2.22 lane guard %q", name, job.If, ciAnsible22Guard)
+		case conditional[name] && job.If != ciTestsRunGuard:
 			return fmt.Sprintf("validation job %s has if: %q, want the full validation guard", name, job.If)
-		case job.If != "" && ((!conditional[name] && !ansible22Jobs[name]) || !slices.Contains(ciNeedsList(job.Needs), "changes")):
+		case name == "skills" && job.If != ciSkillsGuard:
+			return fmt.Sprintf("validation job %s has if: %q, want %q: it runs for every profile except a push that reuses the identical tree", name, job.If, ciSkillsGuard)
+		case job.If != "" && ((!conditional[name] && !ansible22Jobs[name] && name != "skills") || !slices.Contains(ciNeedsList(job.Needs), "changes")):
 			return fmt.Sprintf("validation job %s has if: %q; when it is skipped, the jobs that need it are skipped too, and when it is not run a failure does not stop %s", name, job.If, image)
 		case job.ContinueOnError != nil && fmt.Sprint(job.ContinueOnError) != "false":
 			return fmt.Sprintf("validation job %s has continue-on-error: %v, so %s runs when it fails", name, job.ContinueOnError, image)
@@ -195,12 +216,19 @@ func TestCIImageNeedsCheckCatchesDrift(t *testing.T) {
 		{"lane result gate missing", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
 		{"lane direct edge omitted but its result gate still waits", edit(imageNeeds, "    needs: [changes, test, go-test-results, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), ""},
 		{"lane and its result gate omitted", edit(imageNeeds, "    needs: [changes, test, go-test-results, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
-		{"lane with a condition of its own", strings.Replace(ci, "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name != 'pull_request' && needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job test-ansible-22 has if:"},
+		{"lane with a condition of its own", strings.Replace(ci, "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: "+ciAnsible22Guard+"\n", "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job test-ansible-22 has if:"},
 		{"a new job omitted", ci + "\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs\n", "image does not (transitively) need docs"},
 		{"a new job after image is not a dependency", ci + "\n  notify:\n    needs: promote\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo notify\n", ""},
 		{"promote does not need image", edit("    needs: image\n", "    needs: test\n"), "want exactly 1"},
 		{"unknown needs name", edit(imageNeeds, "    needs: [changes, test, go-test-results, test-ansible-22, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, roots-tests]\n"), `unknown job "roots-tests"`},
-		{"validation job with if", strings.Replace(ci, "  root-tests:\n    needs: changes\n    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true'\n", "  root-tests:\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job root-tests has if:"},
+		{"validation job with if", strings.Replace(ci, "  root-tests:\n    needs: changes\n    if: "+ciTestsRunGuard+"\n", "  root-tests:\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job root-tests has if:"},
+		{"validation job that keeps running on a reused push", strings.Replace(ci, "  root-tests:\n    needs: changes\n    if: "+ciTestsRunGuard+"\n", "  root-tests:\n    needs: changes\n    if: "+ciFullGuard+"\n", 1), "validation job root-tests has if:"},
+		{"lane skipped when a tag reuses main", strings.Replace(ci, "    if: "+ciAnsible22Guard+"\n", "    if: "+ciAnsible22Guard+" && needs.changes.outputs.tests_reused != 'true'\n", 1), "validation job test-ansible-22 has if:"},
+		{"lane back on every push to main", strings.Replace(ci, "    if: "+ciAnsible22Guard+"\n", "    if: github.event_name != 'pull_request' && "+ciFullGuard+"\n", 1), "validation job test-ansible-22 has if:"},
+		{"skills job with another condition", edit("    if: "+ciSkillsGuard+"\n", "    if: needs.changes.outputs.profile == 'full'\n"), "validation job skills has if:"},
+		{"image built on the nightly run", edit("      github.event_name != 'schedule' &&\n", ""), "image must run only after successful full validation"},
+		{"image built on a failed validation of an unreused push", edit("(needs.changes.outputs.tests_reused == 'true' || (needs.test.result", "(needs.changes.outputs.tests_reused != 'false' || (needs.test.result"), "image must run only after successful full validation"},
+		{"image on a release tag without the lane", edit("|| github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')) || (needs.test-ansible-22", "|| github.event_name == 'workflow_dispatch') || (needs.test-ansible-22"), "image must run only after successful full validation"},
 		{"validation job continue-on-error", strings.Replace(ci, "  root-tests:\n", "  root-tests:\n    continue-on-error: true\n", 1), "validation job root-tests has continue-on-error"},
 		{"continue-on-error false", strings.Replace(ci, "  root-tests:\n", "  root-tests:\n    continue-on-error: false\n", 1), ""},
 	}

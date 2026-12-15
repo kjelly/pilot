@@ -75,6 +75,10 @@ REFRESH_RUNS = 5
 REFRESH_MIN_RUNS = 3
 REFRESH_SCAN_RUNS = 30
 LISTED_RUNS = 100
+# The runs on main whose shard evidence measures the weights: a push that ran the Go tests, and the
+# nightly run. A push that reuses its pull request's validation (scripts/ci-validation-reuse.py) has
+# no shard artifacts and is skipped as such, like an expired run.
+REFRESH_EVENTS = frozenset({"push", "schedule"})
 # Every gh call is bounded (AGENTS.md 5.8); a hung or failed call is an explicit failure.
 GH_TIMEOUT_SECONDS = 120
 REFRESH_DIRECTORY = ROOT / ".verification/go-weights"
@@ -1015,7 +1019,7 @@ def select_runs(listing, repository=REPOSITORY, only=None):
 
     `listing` is the JSON of `gh api repos/<repository>/actions/workflows/<file>/runs`. The
     query's own filters are not trusted: a run qualifies only when its own fields say it is a
-    completed push of this workflow on main of `repository`, built from a commit of that
+    completed push or scheduled run of this workflow on main of `repository`, built from a commit of that
     repository, and its conclusion is success or failure. Pull requests, forks, other
     branches or workflows, cancellations, timeouts, skips, startup failures, neutral and
     action-required runs and runs still going are dropped: the weights decide how every later
@@ -1038,7 +1042,7 @@ def select_runs(listing, repository=REPOSITORY, only=None):
             raise ValueError("invalid run listing entry")
         head, base = run.get("head_repository"), run.get("repository")
         if (type(run.get("id")) is not int or run["id"] < 1 or type(run.get("run_attempt")) is not int or run["run_attempt"] < 1
-                or run.get("event") != "push" or run.get("head_branch") != "main" or run.get("status") != "completed"
+                or run.get("event") not in REFRESH_EVENTS or run.get("head_branch") != "main" or run.get("status") != "completed"
                 or run.get("conclusion") not in REFRESH_CONCLUSIONS or run.get("path") != CI_WORKFLOW_PATH
                 or not isinstance(head, dict) or head.get("full_name") != repository
                 or not isinstance(base, dict) or base.get("full_name") != repository
@@ -1118,7 +1122,7 @@ def fetch_run(run, directory, gh, repository, seconds):
 
 def refresh_weights(directory, output, runs=REFRESH_RUNS, minimum=REFRESH_MIN_RUNS, scan=REFRESH_SCAN_RUNS, only=None,
                     gh="gh", repository=REPOSITORY, seconds=GH_TIMEOUT_SECONDS, log=print):
-    """Rewrite the weights file from the newest completed main push runs whose evidence verifies.
+    """Rewrite the weights file from the newest completed main push or nightly runs whose evidence verifies.
 
     The newest `scan` eligible runs are tried newest first until `runs` of them are usable; a run
     whose evidence is expired or does not verify is skipped and said so. Fewer than `minimum`
@@ -1127,7 +1131,7 @@ def refresh_weights(directory, output, runs=REFRESH_RUNS, minimum=REFRESH_MIN_RU
     """
     if not 1 <= minimum <= runs or scan < runs:
         raise ValueError("invalid refresh limits: need 1 <= min-runs <= runs <= scan")
-    listing = strict_json(gh_call(["api", f"repos/{repository}/actions/workflows/{CI_WORKFLOW}/runs?branch=main&event=push&status=completed&per_page={LISTED_RUNS}"], gh, seconds))
+    listing = strict_json(gh_call(["api", f"repos/{repository}/actions/workflows/{CI_WORKFLOW}/runs?branch=main&status=completed&per_page={LISTED_RUNS}"], gh, seconds))
     candidates = select_runs(listing, repository, only)
     if only is None:
         candidates = candidates[:scan]
