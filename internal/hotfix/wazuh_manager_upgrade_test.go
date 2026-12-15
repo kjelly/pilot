@@ -322,6 +322,44 @@ func TestCoordinatorRefusalsReadALiveLayoutRefusalWhole(t *testing.T) {
 	}
 }
 
+// kjelly/pilot#579: the coordinator's health wait refuses with `<label> timed out after N seconds (stalled|ceiling); shards <status>
+// <percent>% init=<n> reloc=<n> unassigned=<n>; last probe: <reason>` (or `shards unknown`). The reader takes it whole (parentheses,
+// percent sign, equals signs, semicolons), the fixed prefix `central health wait timed out after ` is the one it always had, and a
+// recovery that failed after it is a failed recovery. Both forms are the composed fixture with the one segment replaced.
+func TestCoordinatorRefusalsReadAHealthWaitRefusalWhole(t *testing.T) {
+	data, err := os.ReadFile("testdata/ansible-coordinator-refusal-recovery-failed.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const stalled = "central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; last probe: indexer health failed"
+	if !strings.Contains(string(data), stalled) {
+		t.Fatalf("the composed fixture no longer carries the stalled wait text, so this test would prove nothing:\n%s", data)
+	}
+	for name, replacement := range map[string]string{
+		"stalled":                       stalled,
+		"the ceiling":                   "central health wait timed out after 3600 seconds (ceiling); shards red 50.0% init=3 reloc=12 unassigned=1000; last probe: indexer health failed",
+		"shards that could not be read": "central health wait timed out after 1200 seconds (stalled); shards unknown; last probe: indexer health failed",
+		"a healthy-looking cluster":     "central health wait timed out after 1200 seconds (stalled); shards green 100.0% init=0 reloc=0 unassigned=0; last probe: central stack is not healthy",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := CoordinatorRefusals(strings.Replace(string(data), stalled, replacement, 1))
+			want := "central refused: central upgrade failed AND recovery failed; persistent journal retained | caused by: " + replacement +
+				" | caused by: required manager native daemons are not healthy"
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("CoordinatorRefusals = %q, want [%q]", got, want)
+			}
+			if ClassifyApplyRecovery(got) != RecoveryFailed {
+				t.Errorf("a recovery that failed after a health wait must be classified as failed, got %d", ClassifyApplyRecovery(got))
+			}
+		})
+	}
+	// A truncated text (a cut `typed_error`) is read as far as it goes, never extended, and proves nothing about recovery.
+	if got := CoordinatorRefusals(strings.Replace(string(data), stalled, "central health wait timed out after 1200 seconds (stal...", 1)); len(got) != 1 ||
+		!strings.Contains(got[0], "(stal...") || ClassifyApplyRecovery(got) != RecoveryFailed {
+		t.Errorf("a cut wait text must be read as written, got %q", got)
+	}
+}
+
 // kjelly/pilot#589: the refusal of a process whose FD table is too big to classify names the process, the bound and which bound
 // (`pid=… comm=[…] exe=[…] count=N bound=B kind=…`). The reader takes it whole (brackets, equals signs, slashes), the fixed prefix
 // `source FD count exceeds bound` is the one it always had, and nothing about it says the stack was changed: it is a refusal in
@@ -357,7 +395,7 @@ func TestClassifyApplyRecoveryReadsOnlyWhatTheRefusalProves(t *testing.T) {
 	if len(recovered) != 1 || !strings.Contains(recovered[0], " | caused by: required manager native daemons are not healthy") {
 		t.Fatalf("the recovered refusal is read whole, with its cause: %q", recovered)
 	}
-	if len(failed) != 1 || strings.Count(failed[0], " | caused by: ") != 2 || !strings.Contains(failed[0], "central health wait timed out after 1200 seconds") {
+	if len(failed) != 1 || strings.Count(failed[0], " | caused by: ") != 2 || !strings.Contains(failed[0], "central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; last probe: indexer health failed") {
 		t.Fatalf("the recovery-failed refusal is read whole, with both causes: %q", failed)
 	}
 	for name, tc := range map[string]struct {

@@ -1,7 +1,7 @@
 
 TASK [Disclose the typed coordinator refusal that no_log hid from its failed task] ***
 ok: [mgr-1] => {
-    "msg": "Wazuh coordinator refusal: central refused: central upgrade failed AND recovery failed; persistent journal retained | caused by: central health wait timed out after 1200 seconds; last probe: indexer health failed | caused by: required manager native daemons are not healthy"
+    "msg": "Wazuh coordinator refusal: central refused: central upgrade failed AND recovery failed; persistent journal retained | caused by: central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; last probe: indexer health failed | caused by: required manager native daemons are not healthy"
 }
 
 TASK [Surface the original Wazuh failure after its recorded task diagnostics] ***
