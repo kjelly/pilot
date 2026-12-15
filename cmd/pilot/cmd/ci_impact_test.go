@@ -51,11 +51,15 @@ func checkCIImpactWorkflow(body string) string {
 	}
 	env := gate.Steps[1].Env
 	for key, value := range map[string]string{
-		"NEEDS_JSON":          "${{ toJSON(needs) }}",
-		"CI_PROFILE":          "${{ needs.changes.outputs.profile }}",
-		"EVIDENCE_ONLY":       "${{ needs.changes.outputs.evidence_only }}",
-		"RECEIPT_REQUIRED":    "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}",
-		"ANSIBLE_22_REQUIRED": "${{ github.event_name != 'pull_request' }}",
+		"NEEDS_JSON":       "${{ toJSON(needs) }}",
+		"CI_PROFILE":       "${{ needs.changes.outputs.profile }}",
+		"EVIDENCE_ONLY":    "${{ needs.changes.outputs.evidence_only }}",
+		"RECEIPT_REQUIRED": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}",
+		"TESTS_REUSED":     "${{ needs.changes.outputs.tests_reused }}",
+		// The gate expects the 2.22 lane exactly where the lane's own condition runs it.
+		"ANSIBLE_22_REQUIRED": "${{ " + ciAnsible22Events + " }}",
+		// The nightly run builds no image: it publishes nothing and moves no tag.
+		"IMAGE_REQUIRED": "${{ github.event_name != 'schedule' }}",
 	} {
 		if env[key] != value {
 			return "result checker input drift: " + key
@@ -64,7 +68,11 @@ func checkCIImpactWorkflow(body string) string {
 	if wf.Jobs["changes"].Outputs["run_skill_tests"] != "${{ steps.impact.outputs.run_skill_tests }}" {
 		return "changes job must expose run_skill_tests output"
 	}
-	if wf.Jobs["skills"].If != "" || !slices.Contains(ciNeedsList(wf.Jobs["skills"].Needs), "changes") {
+	if wf.Jobs["changes"].Outputs["tests_reused"] != "${{ steps.diff.outputs.tests_reused }}" {
+		return "changes job must expose the tests_reused output of the reuse step"
+	}
+	// Every profile; only a push that reuses the run of the identical tree, which ran this job on these files, skips it.
+	if wf.Jobs["skills"].If != ciSkillsGuard || !slices.Contains(ciNeedsList(wf.Jobs["skills"].Needs), "changes") {
 		return "skill contract job must run for every profile"
 	}
 	foundSkillTests, foundLayout, foundRepoLint, foundTree := false, false, false, false
@@ -116,6 +124,11 @@ func TestCIImpactWorkflowContractCatchesDrift(t *testing.T) {
 		{"mcp-remote, skills, image, ci-receipt]", "mcp-remote, skills, image]", "result gate dependencies"},
 		{"python3 scripts/ci-impact.py --check-results", "echo success", "execute the result checker"},
 		{"NEEDS_JSON: ${{ toJSON(needs) }}", "NEEDS_JSON: '{}'", "input drift"},
+		{"TESTS_REUSED: ${{ needs.changes.outputs.tests_reused }}", "TESTS_REUSED: 'false'", "input drift"},
+		{"IMAGE_REQUIRED: ${{ github.event_name != 'schedule' }}", "IMAGE_REQUIRED: ${{ github.event_name == 'push' }}", "input drift"},
+		{"          ANSIBLE_22_REQUIRED: ${{ (github.event_name == 'schedule' ||", "          ANSIBLE_22_REQUIRED: ${{ (github.event_name == 'push' ||", "input drift"},
+		{"      tests_reused: ${{ steps.diff.outputs.tests_reused }}\n", "", "tests_reused output"},
+		{"    if: needs.changes.outputs.tests_reused != 'true'\n    runs-on", "    if: needs.changes.outputs.profile == 'full'\n    runs-on", "must run for every profile"},
 		{"    if: needs.changes.outputs.run_skill_tests == 'true'", "    if: false", "lost skill tests"},
 		{"        run: make skill-repo-lint\n", "        if: needs.changes.outputs.profile == 'full'\n        run: make skill-repo-lint\n", "lost the unconditional repo-wide lints"},
 		{"      - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)\n        run: make skill-repo-lint\n", "", "lost the unconditional repo-wide lints"},

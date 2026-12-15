@@ -24,6 +24,7 @@ package cmd
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -44,14 +45,20 @@ type ciSkipScenario struct {
 }
 
 func ciSkipScenarios() []ciSkipScenario {
-	mk := func(name, event, ref, headRepo string) ciSkipScenario {
+	mk := func(name, event, ref, headRepo, testsReused string) ciSkipScenario {
+		refType := "branch"
+		if strings.HasPrefix(ref, "refs/tags/") {
+			refType = "tag"
+		}
 		return ciSkipScenario{name: name, ctx: map[string]string{
 			"github.event_name": event,
 			"github.ref":        ref,
+			"github.ref_type":   refType,
 			"github.repository": "kjelly/pilot",
 			"github.event.pull_request.head.repo.full_name": headRepo,
 			"needs.changes.outputs.profile":                 "full",
 			"needs.changes.outputs.evidence_only":           "false",
+			"needs.changes.outputs.tests_reused":            testsReused,
 			"needs.changes.outputs.run_skill_tests":         "true",
 			"needs.changes.outputs.reused_run_id":           "",
 			"needs.changes.outputs.go_test_matrix":          "[]",
@@ -59,12 +66,15 @@ func ciSkipScenarios() []ciSkipScenario {
 		}}
 	}
 	return []ciSkipScenario{
-		mk("pull_request from this repository", "pull_request", "refs/pull/1/merge", "kjelly/pilot"),
-		mk("pull_request from a fork", "pull_request", "refs/pull/1/merge", "someone/pilot"),
-		mk("push to main", "push", "refs/heads/main", ""),
-		mk("push to another branch", "push", "refs/heads/feature", ""),
-		mk("push of a release tag", "push", "refs/tags/v1.2.3", ""),
-		mk("workflow_dispatch", "workflow_dispatch", "refs/heads/feature", ""),
+		mk("pull_request from this repository", "pull_request", "refs/pull/1/merge", "kjelly/pilot", "false"),
+		mk("pull_request from a fork", "pull_request", "refs/pull/1/merge", "someone/pilot", "false"),
+		mk("push to main", "push", "refs/heads/main", "", "false"),
+		mk("push to main that reuses its pull request's run", "push", "refs/heads/main", "", "true"),
+		mk("push to another branch", "push", "refs/heads/feature", "", "false"),
+		mk("push of a release tag", "push", "refs/tags/v1.2.3", "", "false"),
+		mk("push of a release tag that reuses main's run", "push", "refs/tags/v1.2.3", "", "true"),
+		mk("nightly run on main", "schedule", "refs/heads/main", "", "false"),
+		mk("workflow_dispatch", "workflow_dispatch", "refs/heads/feature", "", "false"),
 	}
 }
 
@@ -229,11 +239,11 @@ func (e *ciExprEval) primary() (any, error) {
 		}
 		return nil, fmt.Errorf("function %s() is not modelled", t)
 	}
-	if ciNeedsResultPath.MatchString(t) {
-		return ciNeedsResult{}, nil
-	}
 	if v, ok := e.ctx[t]; ok {
 		return v, nil
+	}
+	if ciNeedsResultPath.MatchString(t) {
+		return ciNeedsResult{}, nil
 	}
 	return nil, fmt.Errorf("context %q is not modelled; add it to ciSkipScenarios", t)
 }
@@ -251,8 +261,9 @@ type ciSkipOutcome struct {
 
 // ciSimulateSkips runs the needs graph of ciYAML for one scenario: a job runs
 // when its `if` holds and either it has a status function in its `if` (then
-// skipped ancestors do not matter and its needs.<job>.result terms are assumed
-// to hold) or no job in its needs chain was skipped (GitHub's implicit
+// skipped ancestors do not matter, and its needs.<job>.result terms read the
+// simulated outcome of each direct need: success when it ran, skipped when it
+// did not) or no job in its needs chain was skipped (GitHub's implicit
 // success(), which looks at the whole chain: runs 48695354350 and 48701574470).
 func ciSimulateSkips(ciYAML string, sc ciSkipScenario) (map[string]ciSkipOutcome, error) {
 	var nw ciNeedsWorkflow
@@ -303,7 +314,14 @@ func ciSimulateSkips(ciYAML string, sc ciSkipScenario) (map[string]ciSkipOutcome
 		job := nw.Jobs[name]
 		o := ciSkipOutcome{Enabled: true}
 		if strings.TrimSpace(job.If) != "" {
-			en, err := ciEvalIf(job.If, sc.ctx)
+			// needs.<job>.result of a direct need is what the simulation decided for it: success when it
+			// ran (a healthy run), skipped when it did not. A job that is skipped on an event (image on the
+			// nightly run) therefore keeps a job that requires its success (promote) from running.
+			ctx := maps.Clone(sc.ctx)
+			for _, n := range ciNeedsList(job.Needs) {
+				ctx["needs."+n+".result"] = map[bool]string{true: "success", false: "skipped"}[out[n].Ran]
+			}
+			en, err := ciEvalIf(job.If, ctx)
 			if err != nil {
 				return fmt.Errorf("job %s: %w", name, err)
 			}
@@ -390,9 +408,16 @@ func TestCISkipSimulationMatchesTheKnownRuns(t *testing.T) {
 	cases := map[string]want{
 		"pull_request from this repository": {"test": true, "test-ansible-22": false, "go-test-results-ansible-22": false, "image": true, "ci-receipt": true, "promote": false, "ci-results": true},
 		"pull_request from a fork":          {"test": true, "test-ansible-22": false, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
-		"push to main":                      {"test": true, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": true, "ci-receipt": false, "promote": true, "ci-results": true},
-		"push of a release tag":             {"test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
-		"workflow_dispatch":                 {"test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
+		"push to main":                      {"test": true, "skills": true, "test-ansible-22": false, "go-test-results-ansible-22": false, "image": true, "ci-receipt": false, "promote": true, "ci-results": true},
+		// The repository validation is the pull request run's; the image is still built and :latest moved.
+		"push to main that reuses its pull request's run": {"test": false, "go-test-results": false, "skills": false, "lint": false, "test-ansible-22": false, "image": true, "ci-receipt": false, "promote": true, "ci-results": true},
+		"push of a release tag":                           {"test": true, "test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
+		// A release still waits for the 2.22 lane, not for a second run of the default series.
+		"push of a release tag that reuses main's run": {"test": false, "skills": false, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
+		// The nightly run validates and runs the lane; it publishes nothing.
+		// promote requires image's success; the simulation reads image as skipped here, not as a success.
+		"nightly run on main": {"test": true, "go-test-results": true, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": false, "ci-receipt": false, "promote": false, "ci-results": true},
+		"workflow_dispatch":   {"test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
 	}
 	for _, sc := range ciSkipScenarios() {
 		w, ok := cases[sc.name]
@@ -438,6 +463,8 @@ func TestCISkippedAncestorsCheckCatchesDrift(t *testing.T) {
 	cases := []struct{ name, ci, want string }{
 		{"current ci.yml", ci, ""},
 		{"ci-receipt without a status function", strings.Replace(ci, fixed, broken, 1), "on pull_request from this repository, job ci-receipt is enabled but would be skipped because go-test-results-ansible-22, test-ansible-22 are skipped"},
+		// promote as it was before the 2.22 lane left the push to main: GitHub would skip it with the lane.
+		{"promote without a status function", strings.Replace(ci, "    if: >-\n      !failure() && !cancelled() && needs.image.result == 'success' &&\n      github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", "    if: github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", 1), "on push to main, job promote is enabled but would be skipped because go-test-results-ansible-22, test-ansible-22 are skipped"},
 		{"a job below a healed job that has no status function", synth(healed + "  tail:\n    needs: mid\n    runs-on: ubuntu-latest\n"), "on pull_request from this repository, job tail is enabled but would be skipped because lane is skipped"},
 		{"the same job on events that run the lane is fine", synth(healed + "  tail:\n    needs: mid\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n"), ""},
 		{"a job below a healed job with its own status function", synth(healed + "  tail:\n    needs: mid\n    if: '!failure() && !cancelled() && needs.mid.result == ''success'''\n    runs-on: ubuntu-latest\n"), ""},

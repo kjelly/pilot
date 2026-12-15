@@ -146,8 +146,9 @@ ci-workflow-test: ## Verify CI impact selection, candidate reuse and shard evide
 ci-go-runtime-test: ## Verify Go CI evidence against small real race binaries
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_ci_go_test_shards_runtime.py'
 
-# Re-measure scripts/ci-go-test-weights.json from the shard artifacts of the newest completed ci.yml push runs of
-# kjelly/pilot's main. A run counts when its spec and cmd shards all passed and the set is whole, whether the run ended
+# Re-measure scripts/ci-go-test-weights.json from the shard artifacts of the newest completed ci.yml push and nightly
+# (schedule) runs of kjelly/pilot's main; a push that reused its pull request's validation has no shard artifacts and is
+# skipped. A run counts when its spec and cmd shards all passed and the set is whole, whether the run ended
 # success or failure (a cancelled, timed out or skipped run never counts): a run that went red only because
 # enforce-freshness failed is exactly the run to refresh from, and a run with a failed or missing shard is skipped and
 # said so. Artifacts expire after 7 days, so run this while they exist. Needs an authenticated gh. Run it whenever the
@@ -156,7 +157,7 @@ ci-go-runtime-test: ## Verify Go CI evidence against small real race binaries
 GO_WEIGHTS_RUNS ?= 5
 GO_WEIGHTS_MIN_RUNS ?= 3
 .PHONY: ci-go-weights-refresh
-ci-go-weights-refresh: ## Rewrite scripts/ci-go-test-weights.json from the last GO_WEIGHTS_RUNS (5) completed main CI runs whose shard artifacts verify; fails when fewer than GO_WEIGHTS_MIN_RUNS (3) are usable
+ci-go-weights-refresh: ## Rewrite scripts/ci-go-test-weights.json from the last GO_WEIGHTS_RUNS (5) completed main push or nightly CI runs whose shard artifacts verify; fails when fewer than GO_WEIGHTS_MIN_RUNS (3) are usable
 	python3 scripts/ci-go-test-shards.py refresh-weights --runs $(GO_WEIGHTS_RUNS) --min-runs $(GO_WEIGHTS_MIN_RUNS)
 
 .PHONY: skill-test

@@ -118,7 +118,7 @@ package 清單，新增 package 自動進入 rest。callback、skill、duplicate
 
 [ci-go-test-weights.json](scripts/ci-go-test-weights.json) 保存 top-level 測試的
 毫秒權重（每個測試取所有來源 run 的中位數）及每個來源 run 的 candidate、run、
-toolchain。來源是 main 上 push 觸發、已完成的 `ci.yml` run 的 shard artifacts（一次
+toolchain。來源是 main 上 push 或每晚排程觸發、已完成的 `ci.yml` run 的 shard artifacts（一次
 採用的 run 數與規則見下節），或乾淨的完整 baseline 報告。LPT 依耗時降序分派，
 相同耗時按測試名稱、相同累積耗時按 shard index 決定；沒有權重的測試使用 1,000 ms
 預設權重並列在報告，不需要手動補測試名稱。預設權重只是暫時的估計：新增很多或很
@@ -148,10 +148,29 @@ selector 與 `CI_SHARD_INDEX` 或報告目錄會拒絕。
 每支持一個非預設的 ansible-core series（目前是 2.22，清單只在
 `internal/ansible.SupportedSeries`），CI 多一條同矩陣、同 `make test-race` 的 lane
 （`test-ansible-22`，artifact 前綴 `go-shard-ansible-22-<attempt>-<shard>`），並有自己的
-核對 job `go-test-results-ansible-22`；`image` 與 `ci-results` 都 needs 它們。該 lane 不重複
+核對 job `go-test-results-ansible-22`；`image` 與 `ci-results` 都 needs 它們。這條 lane 只在
+每晚的排程 run（cron 為 UTC 週日至週四 18:00，即台北時間週一至週五 02:00）、手動觸發（workflow_dispatch）與 release tag 上跑，
+不在 PR 也不在 push 到 main 時跑，所以 2.22 的回歸最晚在隔天的排程 run 被發現，release
+tag 的 image 一定等它通過。該 lane 不重複
 `test` job 與 Ansible 版本無關的 vet、build、live-driver 步驟，權重只在 `test` 量測與強制。
 2.22 lane 讓讀 Ansible 輸出的程式碼在被遮蔽（`$REDACTED$`）的輸出下受測，「秘密不外洩」類
 測試以 2.19 lane 為權威（2.22 上 Ansible 自己遮蔽，這類測試可能空洞通過）。
+
+#### 沿用同一份輸入的驗證
+
+`changes` job 的 `scripts/ci-validation-reuse.py` 在下列情況沿用先前已完成的驗證，不重跑：
+
+| 觸發 | 沿用的對象 | 跳過 | 仍然執行 |
+|---|---|---|---|
+| PR | 同一個 PR 先前的完整 run，兩者之間只差 `docs/evidence/**`（`evidence_only`） | 所有重的 job 與 image | `skills` |
+| push 到 main | 24 小時內、測過**完全相同 tree** 的 PR run（`tests_reused`） | Go 測試、lint、playbook lint、root、MCP、`skills` 等驗證 job | image 與 promote |
+| release tag | 同一個 commit 7 天內成功的 main push run，或測過相同 tree 的 PR run（`tests_reused`） | 同上 | image 與 2.22 lane |
+| 每晚排程 | 同一個 commit 7 天內成功的排程 run（`evidence_only`） | 全部 | 無 |
+
+tree 相同代表 `.github/workflows/ci.yml` 也相同，所以被沿用的 run 跑的就是同一份 workflow、
+同一份檔案。找不到可沿用的 run、API 失敗或資料核對不過，一律跑完整驗證；
+workflow_dispatch 永遠不沿用。push 到 main 沿用時不產生 shard artifacts，權重改由排程 run
+（以及沒有沿用的 main push）量測。
 
 任何一個分片失敗（包括只是 runner 環境問題，例如安裝套件、網路或下載失敗），
 重跑要用 GitHub 的「Re-run all jobs」（CLI：`gh run rerun <run-id>`，**不要**加
@@ -181,7 +200,7 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
 | 位置 | 條件 | 結果 |
 |---|---|---|
 | `Verify actual Go execution`（所有 push 與 PR） | U 達 10%，或任一沒有權重的測試跑了 120 秒以上 | 印 `::warning title=Go shard weights are stale::`，列出最重的幾個沒有權重的測試；**不改變驗證結果**，exit code 照舊 |
-| `Enforce fresh Go shard weights (main only)`（只在 main 的 push，排在 summary 上傳之後） | 任一 group 的 U 達 20% | 該步驟失敗並指名 group 與 U；summary 仍已上傳 |
+| `Enforce fresh Go shard weights (main only)`（只在 main 上跑了 Go 測試的 push 與每晚排程 run，排在 summary 上傳之後） | 任一 group 的 U 達 20% | 該步驟失敗並指名 group 與 U；summary 仍已上傳 |
 
 PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
 是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的
@@ -192,17 +211,18 @@ PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重�
 或 main 上的失敗時：
 
 ```bash
-make ci-go-weights-refresh                                   # 最近 5 次已完成、shard artifacts 通過核對的 main push CI run；可用的不到 3 次就失敗
+make ci-go-weights-refresh                                   # 最近 5 次已完成、shard artifacts 通過核對的 main push 或排程 CI run；可用的不到 3 次就失敗
 make ci-go-weights-refresh GO_WEIGHTS_RUNS=7 GO_WEIGHTS_MIN_RUNS=4
 python3 scripts/ci-go-test-shards.py refresh-weights --run <run-id> --run <run-id> --run <run-id>   # 指定 run，可重現
 ```
 
 它需要已登入的 `gh`，每個 `gh` 呼叫都有時間上限；下載失敗、下載不完整或可用的 run
 少於下限都是明確的失敗，權重檔保持原樣。只採用 `kjelly/pilot` 的 `ci.yml` 在
-`main` 上 push 觸發、已完成（結論是 success 或 failure；取消、逾時、略過等其他結論
+`main` 上 push 或排程觸發、已完成（結論是 success 或 failure；取消、逾時、略過等其他結論
 一律不採用）的 run（不信任 API 的篩選：event、branch、status、conclusion、
 workflow 路徑、head repository 與 sha 都再檢查一次），每個 run 的 shard artifacts 要
-通過與 `verify-run` 相同、不依賴目前 checkout 的核對（每份 report 都是成功的、同
+通過與 `verify-run` 相同、不依賴目前 checkout 的核對（沿用 PR 驗證的 main push 沒有 shard
+artifacts，會被當成不可用的 run 略過並列出）（每份 report 都是成功的、同
 run/attempt/identity、每個 group 的 shards 齊全且互不重複、重新讀 raw events、
 partition 符合自己的 manifest）。
 
