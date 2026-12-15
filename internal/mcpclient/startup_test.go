@@ -115,7 +115,7 @@ func TestStartupNativeGitRetryClassification(t *testing.T) {
 				t.Errorf("classification = %v, want %s", classified, tc.code)
 			}
 			e, ok := errors.AsType[*Error](classified)
-			if !ok || e.Msg != "git ls-remote: "+firstLine(tc.diagnostic) {
+			if !ok || e.Msg != "git ls-remote: "+strings.Split(tc.diagnostic, "\n")[0] {
 				t.Errorf("diagnostic must remain the first line only: %v", classified)
 			}
 			repo, err := openGitCache(ctx, t.TempDir(), url, 3*time.Second)
