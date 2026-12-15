@@ -35,6 +35,14 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 
+# What Central.wait's refusal says up to its last probe's reason (kjelly/pilot#579): the shared wait's text. These tests only need a
+# realistic text to feed refusal_text and the two readers of it; the exact composition is locked by wazuh_health_wait_test.py.
+WAIT_TIMEOUT = ('central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; '
+                'last probe: ')
+# The same refusal when the shards could not be read: short enough that a three-part chain fits typed_error's 300 characters whole,
+# for the tests that are about which links are printed and not about the cut.
+UNREADABLE_WAIT_TIMEOUT = 'central health wait timed out after 1200 seconds (stalled); shards unknown; last probe: '
+
 
 def load(name, filename):
     spec = importlib.util.spec_from_file_location(name, REPO / filename)
@@ -205,9 +213,14 @@ class TypedErrorContractTests(unittest.TestCase):
             # kjelly/pilot#576: the same numeric id of a baseline agent, from the durable journal (written from that same regex).
             ('Central.recovery_outcome', "'restored registry lacks an agent of the captured native version baseline (agent ID ' + identifier[:9] + ')'"),
             ('Central.recovery_outcome', "'restored registry differs from the captured native version baseline (agent ID ' + identifier[:9] + ')'"),
-            # kjelly/pilot#576: the limit is an integer constant and the last probe's reason is itself a Refused message from this
-            # table (an exception that is not a Refused is never waited out, so none of its text can reach here).
-            ('Central.wait', "'central health wait timed out after ' + str(CENTRAL_HEALTH_WAIT_SECONDS) + ' seconds; last probe: ' + str(probe)"),
+            # kjelly/pilot#576, #579: the shared wait (the same text sits in wazuh-manager-migrate.py). `label` is a fixed literal of
+            # every caller (HealthWaitGuardTests.test_every_wait_passes_a_fixed_label); the duration is an int of seconds; `cause` is
+            # one of the two words ceiling and stalled; HealthProgress.describe is `shards unknown` or the status word of
+            # HEALTH_STATUSES with three integers and a percent formatted with %.1f (shard_state admits nothing else, and no other field
+            # of the indexer's answer is ever read, HealthWaitTests.test_nothing_but_the_five_fields_can_reach_a_message); the last
+            # probe's reason is itself a Refused message from this table (an exception that is not a Refused is never waited out, so
+            # none of its text can reach here).
+            ('wait_with_progress', "label + ' timed out after ' + str(int(now - started)) + ' seconds (' + cause + '); ' + progress.describe() + '; last probe: ' + str(failed)"),
             # Fixed ValueError literals of pilot-wazuh-delivery (TypedErrorContractTests below).
             ('preview_tools', 'str(exc)'), ('preview_tool', 'str(exc)'), ('preview_argv', 'str(exc)'),
             # kjelly/pilot#326: names the process whose FD table did not settle. The text is the fixed prefix plus the caller's
@@ -6364,10 +6377,10 @@ class CommandLineTests(unittest.TestCase):
 
     def test_a_refusal_raised_because_of_another_prints_both_and_still_only_the_typed_pair(self):
         status, value = self.failing_with(self.caused('central upgrade failed AND recovery failed; persistent journal retained',
-                                                      'central health wait timed out after 1200 seconds; last probe: indexer health failed'))
+                                                      WAIT_TIMEOUT + 'indexer health failed'))
         self.assertEqual((status, set(value), value['error_kind']), (1, {'error', 'error_kind'}, 'refused'))
         self.assertEqual(value['error'], 'central upgrade failed AND recovery failed; persistent journal retained'
-                                         ' | caused by: central health wait timed out after 1200 seconds; last probe: indexer health failed')
+                                         ' | caused by: ' + WAIT_TIMEOUT + 'indexer health failed')
 
     def test_the_chain_follows_an_explicit_cause_then_an_implicit_context_and_stops_at_from_none(self):
         # The real shape of Central.execute: the recovery error is raised while the failure is being handled (context) and the
@@ -6419,7 +6432,7 @@ class CommandLineTests(unittest.TestCase):
 
     def test_a_long_chain_keeps_every_reason_visible_inside_the_typed_limit(self):
         outer = 'central upgrade failed AND recovery failed; persistent journal retained' + ' outer' * 40
-        inner = 'central health wait timed out after 1200 seconds; last probe: ' + 'indexer health failed ' * 8
+        inner = WAIT_TIMEOUT + 'indexer health failed ' * 8
         status, value = self.failing_with(self.caused(outer, inner, 'original ' + 'x' * 400))
         self.assertLessEqual(len(value['error']), w.TYPED_ERROR_LIMIT)
         parts = value['error'].split(w.CAUSE_SEPARATOR)
@@ -6445,13 +6458,13 @@ class CommandLineTests(unittest.TestCase):
         probe = w.Refused('indexer health failed: cluster status is red')
         original = w.Refused('native Compose removed manager before target creation failed')
         probe.__cause__ = original
-        timeout = w.Refused('central health wait timed out after 1200 seconds; last probe: ' + str(probe))
+        timeout = w.Refused(UNREADABLE_WAIT_TIMEOUT + str(probe))
         timeout.__cause__ = probe
         outer = w.Refused('central upgrade failed AND recovery failed; persistent journal retained')
         outer.__cause__ = timeout
         status, value = self.failing_with(outer)
         self.assertEqual(value['error'], 'central upgrade failed AND recovery failed; persistent journal retained'
-                                         ' | caused by: central health wait timed out after 1200 seconds; last probe: '
+                                         ' | caused by: ' + UNREADABLE_WAIT_TIMEOUT +
                                          'indexer health failed: cluster status is red'
                                          ' | caused by: native Compose removed manager before target creation failed')
         # Two different reasons are both kept: only a text the previous part contains is dropped.
@@ -6482,7 +6495,7 @@ class CommandLineTests(unittest.TestCase):
         go = (REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
         disclosed = re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', go).group(1)
         failure = self.caused('central upgrade failed AND recovery failed; persistent journal retained',
-                              'central health wait timed out after 1200 seconds; last probe: indexer health failed',
+                              WAIT_TIMEOUT + 'indexer health failed',
                               'indexer health failed: cluster status is red')
         status, value = self.failing_with(failure)
         printed = json.dumps(value)  # what Ansible's task result holds in stdout
@@ -6504,7 +6517,7 @@ class CommandLineTests(unittest.TestCase):
         outer = 'central upgrade failed AND recovery failed; persistent journal retained'
         status, two = self.failing_with(self.caused(outer, walk))
         self.assertEqual((status, two['error']), (1, outer + w.CAUSE_SEPARATOR + walk), 'two parts fit: nothing is cut')
-        status, three = self.failing_with(self.caused(outer, 'central health wait timed out after 1200 seconds; last probe: '
+        status, three = self.failing_with(self.caused(outer, WAIT_TIMEOUT
                                                       + 'indexer health failed' * 5, walk))
         self.assertLessEqual(len(three['error']), w.TYPED_ERROR_LIMIT)
         self.assertEqual(three['error'].count(w.CAUSE_SEPARATOR), 2)

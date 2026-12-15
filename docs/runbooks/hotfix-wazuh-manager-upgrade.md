@@ -100,22 +100,44 @@ log-shipping 與 Wazuh manager 在同一台主機時，`pilot-promtail` 容器�
 
 驗收契約見 [wazuh-manager.md](../verification/wazuh-manager.md) 的「已知唯讀觀察者」段與 [log-shipping.md](../verification/log-shipping.md) §1.5。
 
-### 逾時（`--timeout`，預設 2h）
+### 逾時（`--timeout`，預設 3h）
 
 `--timeout` 是每次 ansible 呼叫（唯讀偵測、預覽、套用、事後讀回各自計時）的**上限**，不是預期時間。vm-target 上實測（manager 約 8.7 GiB 的 docker volume，console 觀察見 [issue-488-console-observations.md](../evidence/wazuh-manager/issue-488-console-observations.md)；
 冷備份與換 image 在內）：主鏈的升級步驟 6 分 53 秒；真實 CLI 的升級 6 分 44 秒到 7 分 38 秒；切換中途失敗並回復的一次嘗試共 16 分 34 秒。
 偵測與預覽只要幾秒。正式環境的資料量可能更大，備份時間隨資料量成長。逾時會讓 ansible-playbook 被殺，把 coordinator 留在交易中途，
 之後要依本文 §5 的 break-glass 程序回復，所以預設寧可寬鬆。資料量特別大時用 `--timeout` 再調高，不要調低。
 
-### 等待 stack 恢復健康（coordinator 的固定上限 20 分鐘）
+預設 3h 是推導出來的，不是挑的數字（kjelly/pilot#579）：一次套用呼叫最多會等 stack 恢復健康兩次（切換之後、以及切換失敗後的回復之後），
+每次的硬上限是 `HEALTH_CEILING_SECONDS` = 3600 秒（見下一節），所以 2 × 3600 秒，再加上其餘工作約 490 秒（#576 演練的小資料量：兩次完整的 1200 秒等待共花 2890 秒），
+合計 7690 秒，已經超過先前的 2h（7200 秒）；3h（10800 秒）在這之上留 3110 秒（約 52 分鐘）給正式環境更大的冷備份、image 載入與還原。
+這個關係由 `internal/spec` 的 `TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts` 對 coordinator 的常數鎖住：改高上限而不調高預設會讓測試失敗。
+這 490 秒與 3110 秒是小資料量上的一個量測點加上推導，不是正式環境的保證。
 
-升級切換之後、以及回復還原之後，coordinator 各自等三個容器通過健康檢查（manager 原生 daemon、indexer 的 `_cluster/health`、版本與 canary），
-每次最多等 **1200 秒**（20 分鐘）；這是 coordinator 的常數（`CENTRAL_HEALTH_WAIT_SECONDS`），不是 `--timeout`，也不是 inventory 變數。
-indexer 重啟後要先恢復 shard 才會回應，資料量大的主機會慢：現場一台 stack 的恢復花了約 414 秒，舊的 420 秒上限等於只剩 6 秒餘裕，
-把健康的升級判成失敗再回復（kjelly/pilot#576）；1200 秒約是它的三倍。切換後與回復後各等一次，加上冷備份與 image 載入，
-一次升級嘗試的總時間估計約 60–70 分鐘（單指令上限逐項加總可能超過 2h，這是上限不是估計），低於 `--timeout` 預設的 2h；資料量很大的主機請先加大 `--timeout`。逾時時的拒絕文字會寫明上限與最後一次檢查的原因：
-`central health wait timed out after 1200 seconds; last probe: <原因>`。資料量大到 20 分鐘仍不夠時，這個指令不會自己等更久：
-先確認 indexer 為什麼還沒恢復（`docker logs`、`curl` 它的 `_cluster/health`），不要重跑。
+### 等待 stack 恢復健康（依 shard 進展延長，kjelly/pilot#579）
+
+升級切換之後、以及回復還原之後，coordinator 各自等三個容器通過健康檢查（manager 原生 daemon、indexer 的 `_cluster/health`、版本與 canary）。
+indexer 重啟後要先恢復 shard 才會回應，shard 數量多的主機會慢：現場一台 stack 的恢復花了約 414 秒，舊的 420 秒固定上限只剩 6 秒餘裕，
+把健康的升級判成失敗再回復（#576，修成固定 1200 秒）；shard 更多的主機 1200 秒仍可能不夠，所以等待改成**跟著 shard 進展走**：
+
+- 每一輪檢查沒有通過時，coordinator 另外對 indexer 讀一次 `GET /_cluster/health`（不帶 `wait_for_status`、不加 `--fail`，所以 503 與 408 也讀得到狀態碼）。
+  `initializing_shards`、`relocating_shards`、`unassigned_shards` 任何一個比「到目前為止最少的值」更少，或 `active_shards_percent_as_number` 比「到目前為止最高的值」更高，就是**進展**，
+  截止時間順延成「這次進展的時間 + 1200 秒」。第一次讀到的值只當基準，不算進展；數字來回（5、6、5、6）不算進展，因為比的是到目前為止的最佳值，不是上一次的值。
+- 讀不到、不是 HTTP 200、不是 JSON 物件、欄位缺少、型別不對（bool、負數、不在 0–100 的百分比、status 不是 `green`/`yellow`/`red`）的結果**不算進展**，也不改基準；
+  indexer 回的其他欄位（例如 `cluster_name`）一律不讀、不進訊息。
+- **沒有進展**滿 `HEALTH_STALL_SECONDS` = 1200 秒就放棄：這正是 #576 之後的固定時間，所以一個 shard 完全沒有動的等待，和以前一樣在 20 分鐘結束，不會比以前早。
+- **不論有沒有進展**，整個等待最多 `HEALTH_CEILING_SECONDS` = 3600 秒；每 `HEALTH_POLL_SECONDS` = 5 秒檢查一次。
+- 這三個是 coordinator 的常數（`playbooks/apply/files/wazuh-transaction.py`），不是 `--timeout`，也不是 inventory 變數；`wazuh-manager-migrate.py` 用同一段程式（兩份逐字相同，由 `internal/spec` 的測試鎖住）。
+  健康時（第一次檢查就通過）不讀 shard。`Central.canary`（等一筆 alert 被索引）不是 shard 的等待，仍是固定的 120 秒。
+
+逾時時的拒絕文字寫明等了多久、為什麼停（`stalled` 是沒有進展、`ceiling` 是一直有進展但到了上限）、最後一次讀到的 shard 狀態與最後一次檢查失敗的原因：
+`central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; last probe: <原因>`
+（讀不到 shard 時是 `shards unknown`；`red`/`yellow`/`green` 後面依序是 `active_shards_percent_as_number`、初始化中、搬移中與未配置的 shard 數）。
+切換後與回復後各等一次，所以一次套用呼叫最壞情況會等兩個上限，這就是上一節 `--timeout` 預設 3h 的來源。
+等滿上限仍沒有恢復時，這個指令不會自己等更久：先確認 indexer 為什麼還沒恢復（`docker logs`、`curl` 它的 `_cluster/health`），不要重跑。
+
+這個規則的**限制**：`_cluster/health` 的欄位形狀取自 OpenSearch 文件，測試用的是模擬時鐘與文件形狀的回應，**沒有用真正在恢復中的 indexer 驗證過**；
+RED cluster 的 `_cluster/health` 實際回的 HTTP 狀態碼沒有擷取（若不是 200，讀不到的樣本不算進展，等待就以沒有進展結束，是 fail closed）；
+重啟時間與資料量的關係只有 #576 的一個量測點（414 秒）。`Central.wait` 也被不是 hotfix 的升級路徑（`wazuh-manager-apply.yml`）共用。
 
 ### 資料目錄一直在變動（coordinator 的 live layout 檢查，kjelly/pilot#578）
 
@@ -381,7 +403,9 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 
 升級失敗之後，coordinator 的自動回復（還原冷備份、換回舊 image、等舊 stack 恢復健康、核對 agent 登記表）本身也可能失敗。這時指令以非 0 結束，
 **不說已回復**，輸出的「原因」依序列出外層訊息與內層原因，格式是 `central upgrade failed AND recovery failed; persistent journal retained | caused by: <回復失敗的原因> | caused by: <一開始升級失敗的原因>`
-（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。manager 可能停在升級中途（容器停止、版本或資料不確定）：
+（兩個 ` | caused by: ` 各是一個 typed 拒絕；超過 300 字元時每一段等比例縮短並以 `...` 結尾，先看前面的段落；內層文字與前一段已引用的文字相同時不重複印，所以回復與原本的升級因為同一個原因失敗時只會看到兩段，實測見下）。三段都很長時，扣掉分隔文字後的字元數由各段依長度公平分配，超過的段從結尾切掉，每段約剩 90 到 100 字元：
+只有 `last probe:` 的原因很長時，被切掉的是那個原因，shard 狀態完整；`last probe:` 的原因與最內層的原因都很長時，等待那一段只剩約 100 字元，shard 狀態的最後幾個欄位可能被切掉（例如 `unass...`）。
+這個文字只印這一次，被切掉的部分沒有在別處留存；要知道真正的原因就到 manager 上看 `docker logs` 與 indexer 的 `_cluster/health`。manager 可能停在升級中途（容器停止、版本或資料不確定）：
 `/var/backups/pilot/wazuh/central-active.json` 的 phase 通常是 `recovering`（以檔案內容為準），`writer-active.json` 保留，所以一般 apply 與 hotfix 都被拒絕（同 §5.2）。
 
 **重跑回復之前先讀這一段**：回復指令（§5.1 的 `wazuh_recover=true`）對停在 `recovering` 的 journal 怎麼做，取決於 journal 是否**證明冷備份還原已經完成**
@@ -400,7 +424,7 @@ stat -c '%d:%i' "/proc/$pid/root$d" "$d"   # 兩個輸出必須相同
 
 | 內層原因（`caused by:` 之後的文字） | 意思 | 怎麼做 |
 |----------------------------------|------|--------|
-| `central health wait timed out after 1200 seconds; last probe: <原因>` | 還原後的 stack 在 20 分鐘內沒有恢復健康；最後一次檢查失敗的原因接在後面 | 先在 manager 上看容器與 indexer（`docker ps -a`、`docker logs`、`_cluster/health`）。indexer 只是還在恢復 shard 時，等它變 green 之後再跑回復指令（還原已完成，所以只會啟動並重新驗證，不會再還原；indexer 還沒恢復時重跑會拒絕、什麼都不破壞，等它恢復再重跑；拒絕的文字取決於哪一步先失敗：容器起不來時是 `operation failed: docker rc=1`（`compose up` 失敗，例如容器被 `docker pause` 而無法啟動，vm-target 實測），容器起來但一直不健康時才是上面的逾時訊息（只有原生測試涵蓋）；兩者都沒有破壞性動作）；不是這個原因就先修好它 |
+| `central health wait timed out after <秒> seconds (stalled\|ceiling); shards <狀態> <百分比>% init=<n> reloc=<n> unassigned=<n>; last probe: <原因>` | 還原後的 stack 沒有恢復健康：`stalled` 是 20 分鐘內 shard 沒有任何進展，`ceiling` 是一直有進展但 1 小時的上限到了（見上面「等待 stack 恢復健康」）；中間是最後一次讀到的 shard 狀態（讀不到時是 `shards unknown`），最後一次檢查失敗的原因接在後面 | 先在 manager 上看容器與 indexer（`docker ps -a`、`docker logs`、`_cluster/health`）。indexer 只是還在恢復 shard 時，等它變 green 之後再跑回復指令（還原已完成，所以只會啟動並重新驗證，不會再還原；indexer 還沒恢復時重跑會拒絕、什麼都不破壞，等它恢復再重跑；拒絕的文字取決於哪一步先失敗：容器起不來時是 `operation failed: docker rc=1`（`compose up` 失敗，例如容器被 `docker pause` 而無法啟動，vm-target 實測），容器起來但一直不健康時才是上面的逾時訊息（只有原生測試涵蓋）；兩者都沒有破壞性動作）；不是這個原因就先修好它 |
 | `restored registry differs from the captured native version baseline (agent ID <N>)` | 這個 agent 在還原之後回報的版本與升級前記錄的不同 | 用 `docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -i <N>` 看它現在的版本，確認是 agent 自己升級或降級了還是還原不完整，再決定 |
 | `restored registry lacks an agent of the captured native version baseline (agent ID <N>)` | 升級前就在登記表的這個 agent，還原之後不見了 | 還原的登記表（`client.keys`）不完整或被改過；這個判斷刻意保持嚴格，重跑會以同一個原因拒絕（不會破壞資料），所以先確認備份與目前的 `client.keys`，補回那個 agent 之後才重跑 |
 | `unknown retained agent version in manager registry (agent ID <N>)` | 升級前就登記的 agent 現在讀不到版本（`(null)`、沒連線過或 pre-4.14） | 同 §3 的前置條件：先處理那個 agent，再回復 |

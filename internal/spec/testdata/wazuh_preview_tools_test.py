@@ -452,13 +452,14 @@ class TypedRefusalDisclosureTests(unittest.TestCase):
             failure=w.Refused(text);failure.__cause__=cause
             return failure
         original=refusal('native Compose removed manager before target creation failed',None)
-        timeout=refusal('central health wait timed out after 1200 seconds; last probe: indexer health failed',original)
+        timeout=refusal('central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; '
+                        'last probe: indexer health failed',original)
         failed=refusal('central upgrade failed AND recovery failed; persistent journal retained',timeout)
         text=w.refusal_text(failed)
         self.assertEqual(text.count(w.CAUSE_SEPARATOR),2)
         self.assertEqual(self.disclosed({'wazuh_central_transaction':{'rc':1,'stdout':self.printed('refused',text)}}),'central refused: '+text)
         long=refusal('central upgrade failed AND recovery failed; persistent journal retained'+' outer'*40,
-                     refusal('central health wait timed out after 1200 seconds; last probe: '+'indexer health failed '*8,
+                     refusal('central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; last probe: '+'indexer health failed '*8,
                              refusal('original '+'x'*400,None)))
         cut=w.refusal_text(long)
         self.assertEqual(cut.count(w.CAUSE_SEPARATOR),2,'every part survives the cut')

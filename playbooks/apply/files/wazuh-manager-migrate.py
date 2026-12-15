@@ -116,6 +116,149 @@ def typed_error(kind, text):
     return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:300], 'error_kind': kind}
 
 
+# --- BEGIN shared health wait (kjelly/pilot#579) -------------------------------------------------------------------------
+# This block is byte-identical in wazuh-transaction.py and wazuh-manager-migrate.py. Each helper is delivered to the host on
+# its own, so there is no module to share; internal/spec/testdata/wazuh_health_wait_test.py compares the two copies (text and
+# syntax tree). Change both or neither.
+#
+# How long a stack that is coming back up may take to answer. A restarted indexer recovers its shards before it answers, how
+# long that takes grows with the data, and no single number is right for every site: one on-site stack needed 414 s
+# (kjelly/pilot#576), the 420 s it was given judged a healthy upgrade failed, and the 1200 s that replaced it is still a guess
+# (kjelly/pilot#579). So a wait is not a fixed time. Its deadline moves forward while the indexer's own `_cluster/health` shows
+# shard progress, and it fails when no progress was seen for HEALTH_STALL_SECONDS, or when HEALTH_CEILING_SECONDS have gone by
+# in all, whichever comes first.
+#
+# HEALTH_STALL_SECONDS is 1200, the former fixed budget, on purpose: a probe can fail for a reason that never shows shard
+# progress (the manager's daemons still starting, a version probe), and a smaller stall would fail a stack that the single
+# 1200 s budget passed, which is #576 again. With it the deadline of a wait is never earlier than the old one. The ceiling
+# bounds one wait whatever the indexer reports. One upgrade attempt can spend a wait after the switch and another after the
+# rollback, so the --timeout of `pilot hotfix wazuh-manager-upgrade` (hotfixMgrUpDefaultTimeout) is derived from it: twice the
+# ceiling, plus the ~490 s the rest of an attempt took on the small data set of the #576 drills, plus headroom for a larger
+# one (internal/spec TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts). They are constants, not inventory variables: a
+# per-host value would be one more number to keep equal to that timeout.
+HEALTH_CEILING_SECONDS = 3600
+HEALTH_STALL_SECONDS = 1200
+HEALTH_POLL_SECONDS = 5
+HEALTH_STATUSES = ('green', 'yellow', 'red')
+# "Ready" means at least yellow: a single node keeps its replica shards unassigned, so yellow is its healthy state. An HTTP
+# 200 alone is not readiness; the body says which status the cluster is in.
+HEALTH_READY_STATUSES = ('yellow', 'green')
+HEALTH_COUNTS = ('initializing_shards', 'relocating_shards', 'unassigned_shards')
+
+
+def shard_state(code, body):
+    """What a plain `GET /_cluster/health` says about the shards, or None when it says nothing usable.
+
+    The result is (status, active shards percent, initializing, relocating, unassigned). Only an HTTP 200 whose body is a JSON
+    object with the documented fields counts: the three counts are whole numbers >= 0 (a bool is not one), the percent is a
+    number within 0..100 (NaN and infinity are not) and the status is one of HEALTH_STATUSES. Anything else (another code, a body
+    that is not JSON, a field missing, mistyped or out of range) is None, never an exception, and no other field of the body is
+    read: a cluster name or any other text can never reach a refusal. The shapes are those of the OpenSearch cluster health
+    documentation, not a capture from a target.
+    """
+    if code != 200:
+        return None
+    try:
+        value = json.loads(body)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    counts = []
+    for name in HEALTH_COUNTS:
+        count = value.get(name)
+        if type(count) is not int or count < 0:
+            return None
+        counts.append(count)
+    percent = value.get('active_shards_percent_as_number')
+    if type(percent) not in (int, float) or not 0 <= percent <= 100:
+        return None
+    status = value.get('status')
+    if type(status) is not str or status not in HEALTH_STATUSES:
+        return None
+    return (status, percent, counts[0], counts[1], counts[2])
+
+
+class HealthProgress:
+    """What one health wait has seen of the shards, and when it last got better.
+
+    A sample is progress when one of the three counts is below the lowest value this wait has seen so far, or the percent is
+    above the highest: judged against the best so far, not against the previous sample, so a count that goes 5, 6, 5, 6 is
+    never progress. The first usable sample is only the baseline. A sample that is None (not readable) is nothing at all: not
+    progress, and it does not move the baseline either.
+    """
+
+    def __init__(self, now):
+        self.started = now
+        self.progressed = now
+        self.best = None
+        self.last = None
+
+    def observe(self, state, now):
+        if state is None:
+            return False
+        self.last = state
+        measure = (state[1], state[2], state[3], state[4])
+        if self.best is None:
+            self.best = measure
+            return False
+        better = measure[0] > self.best[0] or any(new < old for new, old in zip(measure[1:], self.best[1:]))
+        self.best = (max(measure[0], self.best[0]),) + tuple(min(new, old) for new, old in zip(measure[1:], self.best[1:]))
+        if better:
+            self.progressed = now
+        return better
+
+    def deadline(self):
+        """(monotonic time, 'ceiling' or 'stalled') this wait ends at, unless it makes more progress first."""
+        stall = self.progressed + HEALTH_STALL_SECONDS
+        ceiling = self.started + HEALTH_CEILING_SECONDS
+        if ceiling <= stall:
+            return ceiling, 'ceiling'
+        return stall, 'stalled'
+
+    def describe(self):
+        """The last usable shard state as words and integers only (the status is one of HEALTH_STATUSES)."""
+        if self.last is None:
+            return 'shards unknown'
+        status, percent, initializing, relocating, unassigned = self.last
+        return 'shards %s %.1f%% init=%d reloc=%d unassigned=%d' % (status, percent, initializing, relocating, unassigned)
+
+
+def wait_with_progress(label, probe, sample):
+    """Call probe() until it returns. The one wait for a stack that is coming back up (see the constants above).
+
+    Only a Refused is a failed probe worth waiting out; anything else (a native failure, a bug) surfaces at once. After a failed
+    probe sample() is asked for the shard state (shard_state's result, or None; a Refused from it is None) and the deadline is
+    moved forward if it shows progress. A probe that passes makes no sample. The clock is read after the sample and BEFORE the
+    sleep, and the sleep is cut to what is left, so a poll never sleeps past the deadline: the last probe starts at the
+    deadline, not after it. A probe or a sample that starts before the deadline may end after it, by at most its own commands'
+    timeouts, so a wait is bounded by its deadline plus one probe and one sample. The refusal names the wait (a fixed label),
+    how long it ran, whether it stalled or hit the ceiling, the last shard state seen (integers and closed words only) and the
+    last probe's reason. It does not hide the probe from the failure chain (no `from None`): the failure this wait was part of
+    recovering from is behind it.
+    """
+    started = time.monotonic()
+    progress = HealthProgress(started)
+    while True:
+        try:
+            probe()
+            return
+        except Refused as failed:
+            try:
+                state = sample()
+            except Refused:
+                state = None
+            now = time.monotonic()
+            progress.observe(state, now)
+            limit, cause = progress.deadline()
+            left = limit - now
+            if left <= 0:
+                raise Refused(label + ' timed out after ' + str(int(now - started)) + ' seconds (' + cause + '); '
+                              + progress.describe() + '; last probe: ' + str(failed))
+            time.sleep(min(HEALTH_POLL_SECONDS, left))
+# --- END shared health wait ----------------------------------------------------------------------------------------------
+
+
 def recorded_policies(mark, owner):
     """The restart policies this run's source journal recorded: exactly one per container in SERVICES, each a usable
     `docker update --restart=` argument; None when the journal is absent or another run's (not this run's to restore).
@@ -700,9 +843,6 @@ class Host:
         self.journal(owner, 'source', 'stopped')
         return state
 
-    # How long a restarted source may take to answer (seconds); tests set it to 0.
-    RESUME_WAIT = 600
-
     def resume_source(self, owner):
         """Undo stop-source while this host's data is still the only copy, and prove the stack is back.
 
@@ -729,19 +869,17 @@ class Host:
             if not found[service]['State']['Running']:
                 self.r.run(['docker', 'start', CONTAINERS[service]], timeout=300)
             if service == 'indexer':
-                self.wait_indexer(self.RESUME_WAIT)
+                self.wait_indexer('indexer readiness wait')
         for service, wanted in sorted(policies.items()):
             self.r.run(['docker', 'update', '--restart=' + wanted, CONTAINERS[service]], timeout=60)
-        self.wait_manager(self.RESUME_WAIT)
+        self.wait_manager()
         restored = self.containers()
         for service in SERVICES:
             if service not in restored or not restored[service]['State']['Running']:
                 raise Refused('the ' + service + ' container is not running after the restart')
             if service in policies and self.policy_arg(restored[service]) != policies[service]:
                 raise Refused('the restart policy of the ' + service + ' container was not restored')
-        code, _ = self.indexer_get('/_cluster/health')
-        if code != 200:
-            raise Refused('the indexer is not healthy after the restart')
+        self.indexer_ready()
         # Verified: the cold backup is a derived copy and the journal says nothing that a rerun needs (a stale
         # journal would make the next inspection refuse).
         out = ROOT / (OUT_PREFIX + owner)
@@ -751,30 +889,47 @@ class Host:
             JOURNAL.unlink()
         return {'verified': True, 'policies': {s: self.policy_name(restored[s]) for s in SERVICES}}
 
-    def wait_indexer(self, seconds=600):
-        deadline = time.time() + seconds
-        while True:
-            try:
-                code, _ = self.indexer_get('/_cluster/health')
-                if code == 200:
-                    return
-            except Refused:
-                pass
-            if time.time() >= deadline:
-                raise Refused('the indexer did not become ready')
-            time.sleep(5)
+    def indexer_state(self):
+        """The shard state one plain GET /_cluster/health gives (shard_state: None unless it is a 200 of the documented shape).
 
-    def wait_manager(self, seconds=300):
-        deadline = time.time() + seconds
-        while True:
-            try:
-                self.agent_rows()
-                return
-            except Refused:
-                pass
-            if time.time() >= deadline:
-                raise Refused('the manager did not answer after the restart')
-            time.sleep(5)
+        A curl that fails at all raises Refused (indexer_get). The documented shape, not a capture from a target (kjelly/pilot#579).
+        """
+        code, body = self.indexer_get('/_cluster/health')
+        return shard_state(code, body)
+
+    def indexer_ready(self, seen=None):
+        """Require the indexer to be at least yellow, and return its shard state. The one readiness predicate of this helper.
+
+        A bare HTTP 200 is not enough (kjelly/pilot#579): the body's status must be in HEALTH_READY_STATUSES, so a red cluster
+        or an answer that is not the documented shape is not ready. `seen`, when given, is emptied and then receives the state
+        this call read (None when unreadable), so a wait can judge progress from the very GET its probe made instead of asking again.
+        """
+        if seen is not None:
+            del seen[:]
+        state = self.indexer_state()
+        if seen is not None:
+            seen.append(state)
+        if state is None or state[0] not in HEALTH_READY_STATUSES:
+            raise Refused('the indexer is not at least yellow')
+        return state
+
+    def wait_indexer(self, label, also=None):
+        """Wait until the indexer is at least yellow (and `also()`, when given, does not refuse): the shared wait_with_progress.
+
+        The deadline is judged by the shard state of the probe's own GET: it moves forward while shards initialize, relocate or get
+        assigned (kjelly/pilot#579), stalls out after HEALTH_STALL_SECONDS without progress and ends at HEALTH_CEILING_SECONDS.
+        """
+        seen = []
+
+        def probe():
+            self.indexer_ready(seen)
+            if also is not None:
+                also()
+        wait_with_progress(label, probe, lambda: seen[0] if seen else None)
+
+    def wait_manager(self):
+        """Wait until the manager answers `agent_control -l`. It has no shard state to show progress with, so its bound is the stall window."""
+        wait_with_progress('manager answer wait', self.agent_rows, lambda: None)
 
     def backup(self, owner, facts):
         self.check_owner(owner)
@@ -917,19 +1072,18 @@ class Host:
         for path in config_files:
             argv += ['-f', path]
         self.r.run(argv + ['up', '-d', '--pull', 'never'], timeout=1800)
-        deadline = time.time() + 900
-        while time.time() < deadline:
+
+        def stack_up():
             found = self.containers()
-            if sorted(found) == sorted(SERVICES) and all(r['State']['Running'] for r in found.values()):
-                try:
-                    code, _ = self.indexer_get('/_cluster/health')
-                    if code == 200 and self.agent_rows() >= 1:
-                        self.journal(owner, 'target', 'started')
-                        return {'changed': True}
-                except Refused:
-                    pass
-            time.sleep(10)
-        raise Refused('the restored stack did not start')
+            if sorted(found) != sorted(SERVICES) or not all(r['State']['Running'] for r in found.values()):
+                raise Refused('the stack containers are not all running')
+            if self.agent_rows() < 1:
+                raise Refused('the manager lists no agent row yet')
+        # The restored indexer recovers its shards before it answers: the same wait as the coordinator's (kjelly/pilot#579), not
+        # the fixed 900 s it was before.
+        self.wait_indexer('restored stack start wait', stack_up)
+        self.journal(owner, 'target', 'started')
+        return {'changed': True}
 
     def observe_target(self, wait_agents, agent_ids):
         keys = self.r.run(['docker', 'exec', CONTAINERS['manager'], 'sha256sum', '/var/ossec/etc/client.keys'],
