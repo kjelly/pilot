@@ -46,6 +46,62 @@ func TestMCPInventoryOverviewAndFleet(t *testing.T) {
 	}
 }
 
+func TestMCPInventoryOverviewAndFleetWithoutHostVars(t *testing.T) {
+	// Synthetic no-vars listing shaped like the native inline-host output.
+	inv, err := networkcheck.ParseInventoryList([]byte(`{
+		"_meta": {"hostvars": {}},
+		"all": {"children": ["ungrouped"]},
+		"ungrouped": {"hosts": ["plain-host"]}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("overview", func(t *testing.T) {
+		for _, group := range []string{"", "all", "ungrouped"} {
+			out, err := inventoryOverview(inv, diagnoseMCPToolsOptions{}, group)
+			if err != nil || !slices.Equal(out.Hosts, []string{"plain-host"}) || out.Total != 1 || out.UnknownHealth != 1 || out.GroupCounts["all"] != 1 || out.GroupCounts["ungrouped"] != 1 {
+				t.Fatalf("group %q: overview=%+v err=%v", group, out, err)
+			}
+		}
+	})
+	t.Run("fleet", func(t *testing.T) {
+		var probed []string
+		probe := func(_ context.Context, host string) (diagnoseHostHealthOutput, error) {
+			probed = append(probed, host)
+			return diagnoseHostHealthOutput{Verdict: "healthy", diagnoseAuditStatus: diagnoseAuditStatus{EvidenceID: "plain-proof"}}, nil
+		}
+		for _, host := range []string{"all", "ungrouped", "*", "plain-*", "plain-host,other", "plain-host:other", "missing"} {
+			if _, err := fleetCheck(t.Context(), inv, []string{host}, probe); err == nil || len(probed) != 0 {
+				t.Fatalf("invalid selector %q reached probe: %v, %v", host, probed, err)
+			}
+		}
+		out, err := fleetCheck(t.Context(), inv, []string{"plain-host"}, probe)
+		if err != nil || !slices.Equal(probed, []string{"plain-host"}) || out.Counts["healthy"] != 1 || len(out.Results) != 1 || out.Results[0].EvidenceID != "plain-proof" {
+			t.Fatalf("fleet=%+v probed=%v err=%v", out, probed, err)
+		}
+	})
+}
+
+func TestMCPFleetRejectsAmbiguousInventoryNames(t *testing.T) {
+	inv := networkcheck.ResolvedInventory{GroupHosts: map[string][]string{
+		"all": {"all", "web", "other", "plain-*", "2001:db8::1"},
+		"web": {"web", "other"},
+	}}
+	var probed []string
+	probe := func(_ context.Context, host string) (diagnoseHostHealthOutput, error) {
+		probed = append(probed, host)
+		return diagnoseHostHealthOutput{Verdict: "healthy"}, nil
+	}
+	for _, host := range []string{"all", "web", "plain-*"} {
+		if _, err := fleetCheck(t.Context(), inv, []string{host}, probe); err == nil || len(probed) != 0 {
+			t.Fatalf("ambiguous inventory name %q reached probe: %v, %v", host, probed, err)
+		}
+	}
+	if _, err := fleetCheck(t.Context(), inv, []string{"2001:db8::1"}, probe); err != nil || !slices.Equal(probed, []string{"2001:db8::1"}) {
+		t.Fatalf("exact IPv6 host rejected: probed=%v err=%v", probed, err)
+	}
+}
+
 func TestMCPActionsOriginAndDrift(t *testing.T) {
 	env := map[string]string{"GITHUB_REPOSITORY": "example/config", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": strings.Repeat("a", 40), "PILOT_IMAGE_ID": "sha256:" + strings.Repeat("b", 64), "DEPLOY_MODE": "apply"}
 	get := func(k string) string { return env[k] }
@@ -97,6 +153,12 @@ func TestMCPActionsOriginAndDrift(t *testing.T) {
 	rows[0].SpecPath = "/pilot/" + spec
 	check("IN_SYNC")
 	rows[0].SpecPath = "/pilot/other/docker.md"
+	check("UNKNOWN")
+	rows[0].SpecPath = "other/" + spec
+	check("UNKNOWN")
+	rows[0].SpecPath = "/pilot/prefix-" + spec
+	check("UNKNOWN")
+	rows[0].SpecPath = "/pilot/docs/verification/docker.md.bak"
 	check("UNKNOWN")
 	rows[0].SpecPath = spec
 	targets := r.Metadata["component_targets"]

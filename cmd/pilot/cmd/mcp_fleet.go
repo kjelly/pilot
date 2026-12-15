@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -26,7 +25,7 @@ type overviewOutput struct {
 }
 
 func inventoryOverview(inv networkcheck.ResolvedInventory, opts diagnoseMCPToolsOptions, group string) (overviewOutput, error) {
-	hosts := slices.Sorted(maps.Keys(inv.HostVars))
+	hosts := inv.Hosts()
 	if group != "" {
 		members, ok := inv.GroupHosts[group]
 		if !ok {

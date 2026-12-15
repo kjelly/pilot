@@ -24,6 +24,41 @@ func TestValidateHost_UnknownHostFails(t *testing.T) {
 	}
 }
 
+func TestValidateHost_WithoutHostVars(t *testing.T) {
+	resolved, err := networkcheck.ParseInventoryList([]byte(`{
+		"_meta": {"hostvars": {}},
+		"all": {"children": ["ungrouped"]},
+		"ungrouped": {"hosts": ["plain-host", "2001:db8::1", "fe80::1%eth0"]}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"plain-host", "2001:db8::1", "fe80::1%eth0"} {
+		if err := ValidateHost(resolved, host); err != nil {
+			t.Errorf("exact host %q rejected: %v", host, err)
+		}
+	}
+	for _, host := range []string{"all", "ungrouped", "*", "plain-*", "plain-host,other", "plain-host:other", "missing"} {
+		if err := ValidateHost(resolved, host); err == nil {
+			t.Errorf("selector %q accepted", host)
+		}
+	}
+}
+
+func TestValidateHost_RejectsAmbiguousInventoryNames(t *testing.T) {
+	resolved := networkcheck.ResolvedInventory{
+		GroupHosts: map[string][]string{"web": {"web", "other"}, "all": {"web", "other", "all"}},
+		HostVars:   map[string]map[string]any{},
+	}
+	for _, host := range []string{"all", "ungrouped", "web", "*", "web?", "web[0]", "web,other", "web:other", "!web", "&web", "~web", "web other"} {
+		// Even a literal matching hostvars key must not bypass the guard.
+		resolved.HostVars[host] = map[string]any{}
+		if err := ValidateHost(resolved, host); err == nil {
+			t.Errorf("ambiguous inventory name %q accepted", host)
+		}
+	}
+}
+
 // TestValidateHost_PatternsAreRejected guards the specific vulnerability
 // this check exists to close: an MCP caller's host string must never be
 // treated as an ansible pattern/group name, or "all"/"*" would silently

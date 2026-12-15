@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +31,14 @@ func TestExecuteRecordedDeploymentPersistsTransactionAfterAuthorization(t *testi
 	dataDir = txnDataDir
 	t.Cleanup(func() { dataDir = "" })
 	t.Setenv("PILOT_DATA_DIR", txnDataDir)
+	origin := actionOrigin{Repository: "example/config", RunID: "123", Attempt: "2", Revision: strings.Repeat("a", 40), ImageID: "sha256:" + strings.Repeat("b", 64), Mode: "apply"}
+	for key, value := range map[string]string{
+		"GITHUB_REPOSITORY": origin.Repository, "GITHUB_RUN_ID": origin.RunID,
+		"GITHUB_RUN_ATTEMPT": origin.Attempt, "GITHUB_SHA": origin.Revision,
+		"PILOT_IMAGE_ID": origin.ImageID, "DEPLOY_MODE": origin.Mode,
+	} {
+		t.Setenv(key, value)
+	}
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "ansible-inventory"), []byte("#!/bin/sh\nprintf '%s\\n' '{\"_meta\": {\"hostvars\": {\"host-a\": {}}}, \"docker\": {\"hosts\": [\"host-a\"]}}'\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -89,6 +99,26 @@ printf '{"plays":[{"tasks":[{"hosts":{"host-a":{"stdout":"%s","rc":0}}}]}]}\n' "
 	}
 	if runs[0].Metadata["source_revision"] == "" || runs[0].Metadata["artifact_sha256"] == nil {
 		t.Fatalf("supply-chain metadata missing: %s", encoded)
+	}
+	run, rows, err := s.GetRun(runs[0].RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection := projectOrigin(run, rows)
+	if !projection.Known || projection.Actions == nil || *projection.Actions != origin || !reflect.DeepEqual(projection.ComponentTargets, map[string][]string{"docker": {"host-a"}}) {
+		t.Fatalf("deployment provenance did not roundtrip: %+v", projection)
+	}
+	if len(rows) == 0 || projection.EvidenceRows != len(rows) {
+		t.Fatalf("deployment verification evidence missing: %+v", projection)
+	}
+	drift := runtimeDrift(
+		diagnoseMCPToolsOptions{Environment: "sandbox", ConfigRevision: origin.Revision},
+		diagnoseComponentInput{Host: "host-a", Component: "docker"},
+		diagnoseComponentOutput{Verdict: "healthy", RuntimeConfigured: true, RuntimeRunning: true, VerifySpec: "docs/verification/docker.md"},
+		run, rows,
+	)
+	if drift.Verdict != "IN_SYNC" {
+		t.Fatalf("actual deployment verification rows did not support runtime comparison: %+v", drift)
 	}
 }
 

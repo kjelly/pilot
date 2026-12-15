@@ -2,11 +2,15 @@ package diagnose
 
 import (
 	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
 
 	"github.com/kjelly/pilot/internal/networkcheck"
 )
 
-// ValidateHost requires host to be an *exact* key in resolved.HostVars.
+// ValidateHost requires host to be an exact inventory host name, including
+// group members without an entry in HostVars.
 // Diagnose deliberately never treats an MCP caller's host string as an
 // ansible *pattern* — unlike internal/tools/per_host_verify.go's
 // listAnsibleHosts, which by design expands patterns/groups for
@@ -14,7 +18,14 @@ import (
 // "all", "*", or a group name would otherwise silently "resolve" to the
 // entire fleet instead of failing closed on an unknown single host.
 func ValidateHost(resolved networkcheck.ResolvedInventory, host string) error {
-	if _, ok := resolved.HostVars[host]; !ok {
+	// An exact inventory name can still be an Ansible selector: a host/group
+	// collision expands to the group's hosts, and pattern syntax can fan out.
+	_, group := resolved.GroupHosts[host]
+	_, ipErr := netip.ParseAddr(host)
+	if host == "" || host == "all" || host == "ungrouped" || group || strings.ContainsAny(host, "*?[]!,&~ \t\r\n") || (strings.Contains(host, ":") && ipErr != nil) {
+		return fmt.Errorf("host %q is not an unambiguous inventory host", host)
+	}
+	if !slices.Contains(resolved.Hosts(), host) {
 		return fmt.Errorf("host %q is not a known inventory host", host)
 	}
 	return nil

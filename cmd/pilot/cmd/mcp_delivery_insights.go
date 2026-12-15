@@ -117,7 +117,7 @@ func runtimeDrift(opts diagnoseMCPToolsOptions, in diagnoseComponentInput, live 
 		// Auto-verify stores the path relative to the deployment checkout or
 		// prefixed with its absolute root. Match the complete contract path.
 		spec := filepath.Clean(row.SpecPath)
-		if row.Host != in.Host || (spec != live.VerifySpec && !(filepath.IsAbs(spec) && strings.HasSuffix(spec, "/"+live.VerifySpec))) {
+		if row.Host != in.Host || (spec != live.VerifySpec && (!filepath.IsAbs(spec) || !strings.HasSuffix(spec, "/"+live.VerifySpec))) {
 			continue
 		}
 		if row.Verdict != "pass" || row.ProbeStatus != "ok" {

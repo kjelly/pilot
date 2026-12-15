@@ -1,9 +1,54 @@
 package networkcheck
 
 import (
+	"bytes"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
+
+func TestResolvedInventoryHosts(t *testing.T) {
+	inv, err := ParseInventoryList([]byte(`{
+		"_meta": {"hostvars": {"vars-only": {}, "shared": {"ansible_host": "192.0.2.1"}}},
+		"all": {"children": ["ungrouped", "web"]},
+		"ungrouped": {"hosts": ["plain-host"]},
+		"web": {"hosts": ["shared", "plain-host"]}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inv.Hosts(); !slices.Equal(got, []string{"plain-host", "shared", "vars-only"}) {
+		t.Fatalf("Hosts()=%v, want unique group members and hostvars-only hosts", got)
+	}
+	if got := (ResolvedInventory{}).Hosts(); len(got) != 0 {
+		t.Fatalf("empty inventory hosts=%v", got)
+	}
+}
+
+func TestParseInventoryListNativeWithoutHostVars(t *testing.T) {
+	bin, err := exec.LookPath("ansible-inventory")
+	if err != nil {
+		t.Skip("ansible-inventory unavailable")
+	}
+	t.Setenv("ANSIBLE_LOCAL_TEMP", t.TempDir())
+	cmd := exec.CommandContext(t.Context(), bin, ansible.InventoryArgs("-i", "plain-host,", "--list")...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ansible-inventory: %v: %s", err, stderr.String())
+	}
+	inv, err := ParseInventoryList(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inv.Hosts(); !slices.Equal(got, []string{"plain-host"}) {
+		t.Fatalf("native no-vars inventory hosts=%v; stdout=%s; stderr=%s", got, raw, stderr.String())
+	}
+}
 
 func TestParseInventoryList_ExpandsChildGroupsAndHostVars(t *testing.T) {
 	raw := []byte(`{
