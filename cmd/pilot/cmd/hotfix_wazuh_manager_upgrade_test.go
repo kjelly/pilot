@@ -527,6 +527,7 @@ func TestHotfixMgrUpApplyFailureIsAnErrorWithTheReasonAndTheBreakGlassPointer(t 
 		{"recovery failed", "ansible-coordinator-refusal-recovery-failed.txt",
 			"central refused: central upgrade failed AND recovery failed; persistent journal retained | caused by: central health wait timed out after 1200 seconds",
 			[]string{claimsFailed, "journal 與 host writer 保留", "runbook §5", "不要重跑本指令", "central health wait timed out after 1200 seconds",
+				"(stalled); shards red 29.4% init=0 reloc=0 unassigned=24; last probe: indexer health failed",
 				"required manager native daemons are not healthy"},
 			[]string{claimsNeutral, formerPromise, "升級沒有完成"}},
 	} {
@@ -968,11 +969,11 @@ func TestHotfixMgrUpDecliningTheConfirmationChangesNothing(t *testing.T) {
 // coordinator's transaction, so the default errs on the side of too long.
 func TestHotfixMgrUpDefaultTimeoutIsAGenerousCeiling(t *testing.T) {
 	flag := hotfixWazuhManagerUpgradeCmd.Flags().Lookup("timeout")
-	if flag == nil || flag.DefValue != "2h" {
-		t.Fatalf("--timeout default = %v, want 2h", flag)
+	if flag == nil || flag.DefValue != "3h" {
+		t.Fatalf("--timeout default = %v, want 3h", flag)
 	}
 	got, err := parseDeployTimeout(flag.DefValue)
-	if err != nil || got != 2*time.Hour {
+	if err != nil || got != 3*time.Hour {
 		t.Fatalf("the default parses to %v, %v", got, err)
 	}
 	for _, want := range []string{"上限", "不是預期時間", "約 7 分鐘", "break-glass"} {
@@ -980,7 +981,7 @@ func TestHotfixMgrUpDefaultTimeoutIsAGenerousCeiling(t *testing.T) {
 			t.Errorf("the --timeout help lacks %q: %s", want, flag.Usage)
 		}
 	}
-	for _, want := range []string{"--timeout（預設 2h）", "上限，不是預期時間", "約 7 分鐘", "break-glass", "寧可上限寬鬆"} {
+	for _, want := range []string{"--timeout（預設 3h）", "上限，不是預期時間", "約 7 分鐘", "最多等兩次", "沒有進展", "break-glass", "寧可上限寬鬆"} {
 		if !strings.Contains(hotfixWazuhManagerUpgradeCmd.Long, want) {
 			t.Errorf("the command's long help lacks %q", want)
 		}

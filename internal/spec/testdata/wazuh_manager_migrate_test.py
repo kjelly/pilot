@@ -6,6 +6,7 @@ boundary is a scripted fake (the shapes it returns are the ones the helper's own
 `docker inspect` JSON, `agent_control -l` lines, the indexer's `_count` JSON).
 """
 import contextlib
+from fractions import Fraction
 import importlib.util
 import io
 import json
@@ -14,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -75,11 +77,43 @@ def container(running=True, restart='always', name='x', labels=None, mounts=None
                         'Mounts': mounts or [], 'HostConfig': {'RestartPolicy': {'Name': restart}}}])
 
 
+RUNAWAY_SECONDS = 100000  # a wait still going after this many simulated seconds never ends: fail it, do not hang the harness
+
+
+class SimClock:
+    """What the helper sees as its `time`: a clock only the helper's own sleep advances (kjelly/pilot#579).
+
+    Installed on the helper module alone (patch.object(mig, 'time', clock)), never on the shared time module. Exact arithmetic
+    (Fraction), so a wait of HEALTH_STALL_SECONDS measures exactly that. `time()` follows the same clock (a deadline
+    read with time.time() moves with a sleep too); everything else is the real time module's.
+    """
+    def __init__(self):
+        self.now = Fraction(0)
+        self.base = time.time()
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.base + float(self.now)
+
+    def sleep(self, seconds):
+        self.sleeps.append((self.now, seconds))
+        self.now += Fraction(seconds)
+        if self.now > RUNAWAY_SECONDS:
+            raise AssertionError('the wait was still going after %d simulated seconds: it has no end' % RUNAWAY_SECONDS)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class Sandbox:
     """Redirect every absolute path the helper owns into a temp directory, and make root-only checks pass."""
     def __init__(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='migrate-test-'))
         self.patches = []
+        self.clock = SimClock()
 
     def __enter__(self):
         t = self.tmp
@@ -97,7 +131,7 @@ class Sandbox:
         patcher = unittest.mock.patch.object(mig, 'private_dir', lambda p: (Path(p).mkdir(parents=True, exist_ok=True), Path(p))[1])
         patcher.start()
         self.patches.append(patcher)
-        patcher = unittest.mock.patch.object(mig.time, 'sleep', lambda s: None)
+        patcher = unittest.mock.patch.object(mig, 'time', self.clock)
         patcher.start()
         self.patches.append(patcher)
         return self
@@ -438,12 +472,31 @@ class TargetInspectionControls(unittest.TestCase):
                     self.inspect()
 
 
+def health_body(status='yellow', percent=75.0, initializing=0, relocating=0, unassigned=3, **extra):
+    """`GET /_cluster/health` as the OpenSearch cluster health documentation shows it: DOCUMENTED SHAPE, NOT A TARGET CAPTURE.
+
+    Every field of the documented response is here (cluster_name and the like included, so a test can plant text in one that must
+    never reach a refusal); only the five the helper reads matter.
+    """
+    body = {'cluster_name': 'wazuh-cluster', 'status': status, 'timed_out': False, 'number_of_nodes': 1,
+            'number_of_data_nodes': 1, 'discovered_master': True, 'active_primary_shards': 11, 'active_shards': 11,
+            'relocating_shards': relocating, 'initializing_shards': initializing, 'unassigned_shards': unassigned,
+            'delayed_unassigned_shards': 0, 'number_of_pending_tasks': 0, 'number_of_in_flight_fetch': 0,
+            'task_max_waiting_in_queue_millis': 0, 'active_shards_percent_as_number': percent}
+    body.update(extra)
+    return json.dumps(body)
+
+
 class StackFake:
     """A stateful docker boundary for the source stack: containers run, stop and start, and a container's restart
     policy is state that `docker update` really changes and `docker inspect` reads back. Knobs inject the faults."""
 
     def __init__(self, running=True, policies=None, agents=AGENTS, counts=(7,), fail_update=(), fail_stop=(),
-                 start_effect=True, health=200, manager_answers=True, missing=(), images=None, info=None, info_rc=0):
+                 start_effect=True, health=200, manager_answers=True, missing=(), images=None, info=None, info_rc=0,
+                 health_status='yellow', health_script=None):
+        # `health` is the HTTP status of GET _cluster/health (a body of the documented shape comes with a 200, with `health_status`);
+        # `health_script(n)` replaces it with a (code, body) of the n-th such GET (1-based), `health_gets` counts them.
+        self.health_status, self.health_script, self.health_gets = health_status, health_script, 0
         self.images = dict(IMAGES, **(images or {}))
         self.info, self.info_rc = INFO_CAPTURE if info is None else info, info_rc
         self.state = {s: {'running': running, 'policy': (policies or {}).get(s, 'always')} for s in mig.SERVICES}
@@ -503,7 +556,14 @@ class StackFake:
             if '_cat/indices' in url:
                 return Result(stdout='[{"index":"wazuh-alerts-4.x-2026.12.07","health":"green","docs.count":"7"}]\n200')
             if url.endswith('/_cluster/health'):
-                return Result(stdout='{}\n' + str(self.health))
+                self.health_gets += 1
+                if self.health_script:
+                    code, body = self.health_script(self.health_gets)
+                elif self.health == 200:
+                    code, body = 200, health_body(self.health_status)
+                else:
+                    code, body = self.health, 'OpenSearch Security not initialized.'  # a stand-in for a non-200 body, not a capture
+                return Result(stdout=body + '\n' + str(code))
             return Result(stdout='200')
         return self.base(argv)
 
@@ -535,10 +595,6 @@ def source_host_room():
 
 
 class StopSourceControls(unittest.TestCase):
-    def setUp(self):
-        self.addCleanup(unittest.mock.patch.stopall)
-        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
-
     def test_the_manager_and_dashboard_stop_before_the_indexer_and_the_count_is_taken_between(self):
         with Sandbox(), source_host_room():
             claim()
@@ -651,10 +707,6 @@ class StopSourceRereadsWhatWasConfirmedControls(unittest.TestCase):
     showed; stop-source runs later, under the writer claim, and must compare the source with the confirmed state before
     the first call that changes it. Every refusal here has the passing twin below it (the same fake stack, the confirmed
     state equal to what it runs), and every one proves the source was left exactly as it was."""
-
-    def setUp(self):
-        self.addCleanup(unittest.mock.patch.stopall)
-        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
 
     def assert_untouched(self, fake, why):
         # Nothing that changes the source ran: no policy update, no stop, no start, and no journal or backup directory.
@@ -826,10 +878,6 @@ class StopSourceRereadsWhatWasConfirmedControls(unittest.TestCase):
 
 
 class ResumeSourceControls(unittest.TestCase):
-    def setUp(self):
-        self.addCleanup(unittest.mock.patch.stopall)
-        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
-
     def stopped(self, **kwargs):
         """A stack that stop-source took down: a journal with the recorded policies, a cold backup directory."""
         claim()
@@ -889,7 +937,7 @@ class ResumeSourceControls(unittest.TestCase):
             fake, out = self.stopped(manager_answers=False)
             with self.assertRaises(mig.Refused) as raised:
                 fake.host().resume_source(OWNER)
-            self.assertIn('did not answer', str(raised.exception))
+            self.assertIn('manager answer wait timed out after 1200 seconds (stalled)', str(raised.exception))
             self.assertTrue(mig.JOURNAL.exists() and out.exists())
 
     def test_an_indexer_that_is_not_healthy_is_not_a_resume(self):
@@ -959,10 +1007,6 @@ class SourceJournalPoliciesControls(unittest.TestCase):
     them forward: an incomplete journal of this run cannot come from the helper, and read as "nothing to restore" it
     used to start the stack, delete the journal and the cold backup and report verified while a container stayed at
     restart=no. Every refusal here happens before the first docker call and leaves the journal and the backup as they were."""
-
-    def setUp(self):
-        self.addCleanup(unittest.mock.patch.stopall)
-        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
 
     PHRASE = 'one usable restart policy'
     FULL = {'manager': 'always', 'indexer': 'unless-stopped', 'dashboard': 'on-failure:3'}
@@ -1219,8 +1263,7 @@ class RetireSourceControls(unittest.TestCase):
                     fake.host().finish_source(OWNER, 'b', '4.14.1')
             self.assertFalse(mig.AWAY.exists())
             self.assertEqual([p.name for p in mig.ROOT.iterdir() if p.name.startswith('.migrated-away')], [], 'the temp file is removed')
-            with unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0):
-                self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+            self.assertTrue(fake.host().resume_source(OWNER)['verified'])
             self.assertEqual(fake.policies(), {s: 'always' for s in mig.SERVICES})
 
     def test_a_marker_write_that_fails_after_the_rename_is_the_cutover_and_the_resume_refuses(self):
@@ -1388,7 +1431,7 @@ class VersionAndRescueCleanupControls(unittest.TestCase):
                 info(bad).native_version()
 
     def test_a_resumed_source_keeps_no_trace_of_this_run_and_none_of_anothers_is_touched(self):
-        with Sandbox(), unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0):
+        with Sandbox():
             claim()
             mine, theirs = mig.ROOT / (mig.OUT_PREFIX + OWNER), mig.ROOT / (mig.OUT_PREFIX + OTHER)
             for d in (mine, theirs):
@@ -1441,10 +1484,6 @@ class JournalReadControls(unittest.TestCase):
         'a JSON string': lambda path: path.write_text('"text"\n'),
         'a directory (EISDIR)': lambda path: path.mkdir(),
     }
-
-    def setUp(self):
-        self.addCleanup(unittest.mock.patch.stopall)
-        unittest.mock.patch.object(mig.Host, 'RESUME_WAIT', 0).start()
 
     def test_a_missing_journal_is_the_empty_journal_and_a_readable_one_is_returned(self):
         with Sandbox():
@@ -1511,6 +1550,176 @@ class JournalReadControls(unittest.TestCase):
             result = host.finish_source(OWNER, 'tgt-b', '4.14.1')
             self.assertEqual(result['changed'], True)
             self.assertTrue(mig.AWAY.exists())
+
+
+class HealthWaitControls(unittest.TestCase):
+    """kjelly/pilot#579: every wait of this helper for the indexer (or the manager) is the shared progress-based wait.
+
+    Ready means at least yellow, not an HTTP 200. The deadline moves forward only while the shards show progress, fails after
+    HEALTH_STALL_SECONDS without it and ends at HEALTH_CEILING_SECONDS. The clock is simulated (Sandbox.clock); the cluster
+    health bodies are of the documented shape, not target captures. Each refusal has a passing twin.
+    """
+
+    def stopped(self, **kwargs):
+        return ResumeSourceControls.stopped(self, **kwargs)
+
+    def moving(self, sandbox, until, every=300, start=100):
+        """A health script: red with the unassigned shards going down every `every` seconds, yellow from `until` on."""
+        clock = sandbox.clock
+
+        def script(n):
+            if clock.now >= until:
+                return 200, health_body('yellow', 90.0, 0, 0, 2)
+            return 200, health_body('red', 50.0, 0, 0, start - int(clock.now // every))
+        return script
+
+    def test_http_200_with_a_red_cluster_is_not_ready_but_yellow_and_green_are(self):
+        for status in ('yellow', 'green'):
+            with self.subTest(status), Sandbox():
+                fake, out = self.stopped(health_status=status)
+                self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+        with Sandbox():
+            fake, out = self.stopped(health_status='red')
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertEqual(str(raised.exception),
+                             'indexer readiness wait timed out after 1200 seconds (stalled); '
+                             'shards red 75.0% init=0 reloc=0 unassigned=3; last probe: the indexer is not at least yellow')
+            self.assertTrue(mig.JOURNAL.exists() and out.exists(), 'an indexer that is not ready keeps the journal and the cold backup')
+
+    def test_a_200_that_is_not_the_documented_shape_or_has_an_unknown_status_is_not_ready(self):
+        for what, answer in {'an empty object': (200, '{}'), 'not JSON': (200, 'Open sesame'), 'a status that is not one of the three': (200, health_body('purple')),
+                             'a count that is a bool': (200, health_body(unassigned=True)), 'a negative count': (200, health_body(initializing=-1)),
+                             'a percent over 100': (200, health_body(percent=100.5)),
+                             'a 503': (503, 'OpenSearch Security not initialized.'), 'a 408': (408, health_body('yellow'))}.items():
+            with self.subTest(what), Sandbox():
+                fake, _ = self.stopped(health_script=lambda n, answer=answer: answer)
+                with self.assertRaises(mig.Refused) as raised:
+                    fake.host().resume_source(OWNER)
+                self.assertIn('indexer readiness wait timed out after 1200 seconds (stalled); shards unknown', str(raised.exception))
+
+    def test_a_cluster_that_keeps_assigning_shards_is_waited_for_far_past_the_former_ten_minutes(self):
+        with Sandbox() as sandbox:
+            fake, out = self.stopped(health_script=lambda n: None)
+            fake.health_script = self.moving(sandbox, until=2000)
+            result = fake.host().resume_source(OWNER)
+            self.assertTrue(result['verified'])
+            self.assertTrue(2000 <= sandbox.clock.now < 2000 + mig.HEALTH_POLL_SECONDS + 1, sandbox.clock.now)
+            self.assertFalse(mig.JOURNAL.exists())
+
+    def test_the_same_cluster_whose_shards_stopped_moving_fails_at_the_stall_window_after_its_last_progress(self):
+        with Sandbox() as sandbox:
+            fake, out = self.stopped()
+            clock = sandbox.clock
+
+            def stuck_after_1500(n):
+                moved = min(clock.now, 1500)
+                return 200, health_body('red', 50.0, 0, 0, 100 - int(moved // 300))
+            fake.health_script = stuck_after_1500
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertTrue(str(raised.exception).startswith('indexer readiness wait timed out after 2700 seconds (stalled); '
+                                                              'shards red 50.0% init=0 reloc=0 unassigned=95;'), str(raised.exception))
+            self.assertEqual(clock.now, 2700)
+            self.assertTrue(mig.JOURNAL.exists() and out.exists())
+
+    def test_progress_that_never_ends_stops_at_the_ceiling_and_a_cluster_that_turns_yellow_before_it_passes(self):
+        for turns_yellow, passes in ((None, False), (3500, True)):
+            with self.subTest(turns_yellow=turns_yellow), Sandbox() as sandbox:
+                fake, out = self.stopped()
+                clock = sandbox.clock
+
+                def forever(n):
+                    if turns_yellow is not None and clock.now >= turns_yellow:
+                        return 200, health_body('yellow', 90.0, 0, 0, 2)
+                    return 200, health_body('red', 50.0, 0, 0, 10 ** 9 - int(clock.now // 60))
+                fake.health_script = forever
+                if passes:
+                    self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+                    self.assertTrue(3500 <= clock.now < 3510, clock.now)
+                else:
+                    with self.assertRaises(mig.Refused) as raised:
+                        fake.host().resume_source(OWNER)
+                    self.assertTrue(str(raised.exception).startswith('indexer readiness wait timed out after 3600 seconds (ceiling); shards red 50.0%'),
+                                    str(raised.exception))
+                    self.assertEqual(clock.now, mig.HEALTH_CEILING_SECONDS)
+
+    def test_the_check_after_the_restart_requires_at_least_yellow_too(self):
+        # The wait passes (the first GET is yellow); the one-shot check after the policies are restored reads the cluster again.
+        with Sandbox():
+            fake, out = self.stopped(health_script=lambda n: (200, health_body('yellow') if n == 1 else health_body('red')))
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertEqual(str(raised.exception), 'the indexer is not at least yellow')
+            self.assertTrue(mig.JOURNAL.exists() and out.exists())
+        with Sandbox():  # the passing twin: still yellow, and a 200 that carries green passes as well
+            fake, out = self.stopped(health_script=lambda n: (200, health_body('yellow' if n == 1 else 'green')))
+            self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+
+    def test_the_manager_wait_has_no_shards_to_show_so_its_bound_is_the_stall_window(self):
+        with Sandbox() as sandbox:
+            fake, out = self.stopped(manager_answers=False)
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().resume_source(OWNER)
+            self.assertEqual(str(raised.exception), 'manager answer wait timed out after 1200 seconds (stalled); shards unknown; '
+                                                    'last probe: operation failed: docker rc=1')
+            self.assertEqual(sandbox.clock.now, 1200 + 0, 'the indexer answered at once, so the whole 1200 s are the manager wait')
+        with Sandbox() as sandbox:  # the twin: the manager answers late but inside the window
+            fake, out = self.stopped()
+            real = fake.script
+
+            def late(argv):
+                if argv[:2] == ['docker', 'exec'] and argv[2] == mig.CONTAINERS['manager'] and sandbox.clock.now < 1100:
+                    return Result(returncode=1)
+                return real(argv)
+            fake.runner.script = late
+            self.assertTrue(fake.host().resume_source(OWNER)['verified'])
+            self.assertTrue(1100 <= sandbox.clock.now < 1105, sandbox.clock.now)
+
+    def started(self, sandbox, script):
+        claim()
+        fake = StackFake(health_script=script, policies={s: 'always' for s in mig.SERVICES})
+        working = mig.COMPOSE_ROOT / 'wazuh-docker-4.14.1' / 'single-node'
+        mig.JOURNAL.write_text(json.dumps({'owner': OWNER, 'role': 'target', 'phase': 'restored'}))
+        return fake, str(working), [str(working / 'docker-compose.yml')]
+
+    def test_start_target_waits_past_the_former_900_seconds_while_the_shards_move(self):
+        with Sandbox() as sandbox:
+            fake, working, files = self.started(sandbox, None)
+            fake.health_script = self.moving(sandbox, until=1500)
+            self.assertEqual(fake.host().start_target(OWNER, working, files), {'changed': True})
+            self.assertTrue(1500 <= sandbox.clock.now < 1505, sandbox.clock.now)
+            self.assertEqual(json.loads(mig.JOURNAL.read_text())['phase'], 'started')
+
+    def test_start_target_gives_up_when_the_shards_do_not_move_and_still_needs_every_container_and_the_manager(self):
+        with Sandbox() as sandbox:
+            fake, working, files = self.started(sandbox, lambda n: (200, health_body('red', 50.0, 0, 0, 40)))
+            with self.assertRaises(mig.Refused) as raised:
+                fake.host().start_target(OWNER, working, files)
+            self.assertEqual(str(raised.exception), 'restored stack start wait timed out after 1200 seconds (stalled); '
+                                                    'shards red 50.0% init=0 reloc=0 unassigned=40; last probe: the indexer is not at least yellow')
+            self.assertEqual(json.loads(mig.JOURNAL.read_text())['phase'], 'restored', 'a stack that did not start is not journaled as started')
+        for what in ('a container that is not running', 'a manager that does not answer'):
+            with self.subTest(what), Sandbox() as sandbox:
+                fake, working, files = self.started(sandbox, lambda n: (200, health_body('yellow')))
+                if what.startswith('a container'):
+                    fake.state['dashboard']['running'] = False
+                else:
+                    fake.manager_answers = False
+                with self.assertRaises(mig.Refused) as raised:
+                    fake.host().start_target(OWNER, working, files)
+                self.assertIn('restored stack start wait timed out after 1200 seconds (stalled); shards yellow 75.0%', str(raised.exception))
+                self.assertEqual(json.loads(mig.JOURNAL.read_text())['phase'], 'restored')
+        with Sandbox() as sandbox:  # the passing twin
+            fake, working, files = self.started(sandbox, lambda n: (200, health_body('green', 100.0, 0, 0, 0)))
+            self.assertEqual(fake.host().start_target(OWNER, working, files), {'changed': True})
+            self.assertEqual(sandbox.clock.now, 0, 'a stack that is up at once is not waited for')
+
+    def test_a_cluster_that_is_ready_at_once_is_not_asked_a_second_time_by_the_wait(self):
+        with Sandbox():
+            fake, _ = self.stopped()
+            fake.host().resume_source(OWNER)
+            self.assertEqual(fake.health_gets, 2, 'one GET for the wait (probe and sample are the same read) and one for the final check')
 
 
 class RefusalTextControls(unittest.TestCase):

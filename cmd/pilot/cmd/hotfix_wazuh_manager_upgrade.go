@@ -37,7 +37,15 @@ var (
 // and image switch included), but a production manager holds much more and the backup time grows with the data.
 // A timeout kills ansible-playbook and leaves the coordinator's transaction half done (recovering it needs the
 // break-glass procedure), so the ceiling errs on the side of too long.
-const hotfixMgrUpDefaultTimeout = "2h"
+//
+// 3h is derived, not picked (kjelly/pilot#579): the coordinator's health wait (HEALTH_CEILING_SECONDS, 3600 s in
+// wazuh-transaction.py) can run twice inside the one apply call, once after the switch and once after the rollback
+// that follows a failed switch, so 2 x 3600 s, plus about 490 s for everything else on the small data set of the #576
+// drills (2890 s for two full 1200 s waits there), is 7690 s, already past the 2h (7200 s) this was before. 3h leaves
+// 3110 s on top of that for the cold backup, image load and restore of a production-size manager, and for the one probe
+// and one sample a wait may run past its deadline. internal/spec TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts
+// locks this relation to the coordinator's constant.
+const hotfixMgrUpDefaultTimeout = "3h"
 
 // hotfixManagerVersionCommand is the coordinator's read-only observation of the manager's native release:
 // it takes a shared lock, refuses while a Wazuh transaction is unfinished, and creates nothing. The path is
@@ -74,8 +82,10 @@ var hotfixWazuhManagerUpgradeCmd = &cobra.Command{
 inventory 的 group_vars／host_vars。執行本指令即表示確認升級期間停機、以及（manager 已有主機 rsyslog
 reader 時）共用 rsyslog 停機與可能重送造成的重複事件。本指令不會遷移或變更轉送設定。
 
---timeout（預設 2h）是每次 ansible 呼叫（偵測、預覽、套用各自計時）的上限，不是預期時間：vm-target 上的升級約 7 分鐘
-（manager 約 8.7 GiB 的 docker volume，含冷備份與換 image），正式環境的資料量大得多，備份時間隨資料量成長。逾時會讓
+--timeout（預設 3h）是每次 ansible 呼叫（偵測、預覽、套用各自計時）的上限，不是預期時間：vm-target 上的升級約 7 分鐘
+（manager 約 8.7 GiB 的 docker volume，含冷備份與換 image），正式環境的資料量大得多，備份時間隨資料量成長。套用這一次呼叫裡，
+coordinator 等 stack 恢復健康最多等兩次（切換後、回復後），每次最長 1 小時（只要 indexer 的 shard 還在有進展才會等那麼久；沒有進展
+20 分鐘就放棄），所以預設是這兩次的上限加上其餘步驟與餘裕。逾時會讓
 ansible-playbook 被殺、把 coordinator 留在交易中途（要用 break-glass 回復），所以寧可上限寬鬆；偵測與預覽本來就只要幾秒。
 
 前置條件不成立（登記表有版本為 (null) 的 agent、有未完成的交易、版本組合不在 coordinator 的轉換表）
