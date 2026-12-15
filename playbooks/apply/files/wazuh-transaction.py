@@ -7795,6 +7795,13 @@ class Agent(Transaction):
             old = item['packages'].get(item['installed'])
             if item['installed'] and (not old or digest(old['path']) != old['sha256']):
                 raise Refused('old agent package is unavailable; journal retained')
+            # kjelly/pilot#581: when the journal already proves the cold restore of this recovery completed (restore_completed),
+            # the retained old package was reinstalled and the state restored by the earlier attempt, so neither is repeated:
+            # a second reinstall and a second restore would discard what the restored agent has written since. The package must
+            # still be exactly the old one, and that is proved before the agent is touched.
+            completed = self.restore_completed(item)
+            if completed and self.installed() != item['installed']:
+                raise Refused('old exact package has not been reinstalled')
             self.r.run(['systemctl', 'stop', 'wazuh-agent'], timeout=90)
             if self.r.run(['systemctl', 'is-active', 'wazuh-agent'], allowed=(0, 3, 4)).returncode == 0:
                 raise Refused('agent failed to quiesce before recovery')
@@ -7802,10 +7809,10 @@ class Agent(Transaction):
             self.audit_check(item, stopped=True, capture=cold)
             self.write(item, 'recovering')
             self.guard().protect(item['installed'], require_installed=False)
-            result = {'reinstall': bool(item['installed']), 'version': item['installed'],
+            result = {'reinstall': bool(item['installed']) and not completed, 'version': item['installed'],
                     'package_path': old['path'] if old else '', 'restored': False,
                     'need_commit': True, 'manager_host': item.get('manager_host', '')}
-            if self.family == 'RedHat':
+            if self.family == 'RedHat' and not completed:
                 result.update(self.authorize_rpm(owner, recovery=True))
             return result
 
@@ -7826,6 +7833,37 @@ class Agent(Transaction):
                 raise Refused('agent recovery archive validation failed before restoration')
             self.audit_runtime().validate_archive(entry['path'], entry['archive'], item['capture'], item.get('audit_runtime'))
 
+    @staticmethod
+    def restored_archives(item):
+        """What restore_state records once the cold restore is complete, and the one thing restore_completed accepts: the
+        digest of every archive of THIS transaction, in order. Binding the record to the archives keeps it from ever being
+        taken for the proof of another transaction's restore (or of an archive that has since been replaced)."""
+        return [entry['sha256'] for entry in item['archives']]
+
+    @classmethod
+    def restore_completed(cls, item):
+        """Does the durable journal prove that the cold restore of this recovery already completed? (kjelly/pilot#581)
+
+        restore_state writes `restored_archives` once, after the last step of the physical restore (every archive extracted,
+        the absent sources removed, the hardlinks re-established and verified, each synced to disk), and BEFORE the proofs of
+        availability, identity and pin that follow it. A failure in one of those proofs therefore leaves the restored state
+        on disk with this record in the journal; a restore that was interrupted, or that has not started, leaves no record.
+        The decision reads only that record: never the phase, which a completed restore shares with an unfinished one
+        (`recovering`), and never anything that is merely present. A record that is missing, not a list, empty, or not exactly
+        the digests of the archives of this transaction (an older coordinator wrote none; a journal can be edited) proves
+        nothing, and the state is restored again, as it always was.
+        This is the one definition: prepare_recovery and restore_state are its only readers. A rerun that finds it true must
+        neither reinstall the old package nor restore the archives again, because what the restored agent has written since
+        would be lost.
+        """
+        recorded = item.get('restored_archives')
+        if not isinstance(recorded, list) or not recorded or not all(isinstance(value, str) for value in recorded):
+            return False
+        try:
+            return recorded == cls.restored_archives(item)
+        except (KeyError, TypeError):
+            return False
+
     def restore_state(self, owner):
         with self.lock(owner=owner):
             item = self.owned(owner, ('recovering',))
@@ -7834,15 +7872,24 @@ class Agent(Transaction):
             if item['installed'] and self.installed() != item['installed']:
                 raise Refused('old exact package has not been reinstalled')
             self.audit_check(item, stopped=True)
-            for entry in item['archives']:
-                self.restore(entry['path'], entry['archive'], entry['sha256'], capture=item['capture'],
-                             runtime=self.audit_runtime(), proof=item.get('audit_runtime'))
-            self.restore_absence(item)
+            # Decided before anything is changed (kjelly/pilot#581): a restore the journal proves complete is not repeated.
+            completed = self.restore_completed(item)
+            if not completed:
+                for entry in item['archives']:
+                    self.restore(entry['path'], entry['archive'], entry['sha256'], capture=item['capture'],
+                                 runtime=self.audit_runtime(), proof=item.get('audit_runtime'))
+                self.restore_absence(item)
             # Native protection stays on old while availability/identity are
             # proved; its exact original state is restored at final recovery.
             self.guard().protect(item['installed'])
-            deferred = [str(Path(PackageGuard.LOCKS))] if self.family == 'RedHat' else []
-            ClosedCapture.relink(item['capture'], self.root, deferred=deferred)
+            if not completed:
+                deferred = [str(Path(PackageGuard.LOCKS))] if self.family == 'RedHat' else []
+                ClosedCapture.relink(item['capture'], self.root, deferred=deferred)
+                # Everything restored above is already on disk (each archive is synced when extracted, the absent sources and
+                # the links when they are removed or made), and the agent is stopped for all of it, so a crash before this write
+                # only restores again. After it, a rerun does not: the proofs below can fail and be repeated without the restore.
+                item['restored_archives'] = self.restored_archives(item)
+                self.write(item, 'recovering')
             self.verify_pin(item)
             self.hook_verify(item)
             self.audit_check(item, stopped=True)

@@ -2719,6 +2719,12 @@ class AgentColdRecoveryTests(unittest.TestCase):
                 real_path = w.Path
                 real_sync_file, real_sync_tree, real_sync_directory = w.sync_file, w.sync_tree, w.sync_directory
                 sealed, restored, synced_directories = set(), set(), set()
+                relinked, seen_records = [], []
+                relink_descriptor, real_relink = w.ClosedCapture.__dict__['relink'], w.ClosedCapture.relink
+                def relink(*args, **kwargs):
+                    outcome = real_relink(*args, **kwargs)
+                    relinked.append(True)
+                    return outcome
                 def sync_directory(filename):
                     real_sync_directory(filename)
                     synced_directories.add(str(filename))
@@ -2758,6 +2764,18 @@ class AgentColdRecoveryTests(unittest.TestCase):
                             self_test.assertTrue({entry['path'] for entry in item['packages'].values()}.issubset(sealed))
                         if phase == 'backed-up':
                             self_test.assertTrue({entry['archive'] for entry in item['archives']}.issubset(sealed))
+                        if phase == 'recovering' and 'restored_archives' in item:
+                            # kjelly/pilot#581: the record that stops a recovery rerun from restoring again is written once, and only
+                            # after everything it vouches for is on disk and verified: every archive extracted and synced (sync_tree),
+                            # the absent sources removed with their parent synced, and the hardlinks re-established (relink).
+                            seen_records.append(dict(item))
+                            self_test.assertTrue({str(path(value)) for value in item['paths']}.issubset(restored),
+                                                 'the restore record must not precede the synced restore of every path')
+                            self_test.assertEqual(relinked, [True], 'the restore record must follow the verified relink')
+                            if not item['pin_state']['present']:
+                                self_test.assertFalse(path(self.pin_path()).exists())
+                                self_test.assertIn(str(path(self.pin_path()).parent), synced_directories,
+                                                   'absent pin deletion must sync its parent before the restore record')
                         if phase == 'restored':
                             self_test.assertTrue({str(path(value)) for value in item['paths']}.issubset(restored))
                             if not item['pin_state']['present']:
@@ -2770,6 +2788,7 @@ class AgentColdRecoveryTests(unittest.TestCase):
                                 for release in (installed, target)}
                 self_test = self
                 w.Path, w.sync_file, w.sync_tree, w.sync_directory = path, seal, barrier, sync_directory
+                w.ClosedCapture.relink = staticmethod(relink)
                 try:
                     for filename, content in {
                         '/var/ossec/etc/client.keys': '001 synthetic any SYNTHETIC_KEY_ONLY\n',
@@ -2810,7 +2829,10 @@ class AgentColdRecoveryTests(unittest.TestCase):
                     recovery = agent.prepare_recovery(owner)
                     self.assertTrue(recovery['reinstall'])
                     native.installed = '4.14.1-1'  # shared framework's retained-package reinstall
+                    restored.clear(); synced_directories.clear()  # what is asserted below was synced by THIS restore
                     agent.restore_state(owner)
+                    self.assertEqual(len(seen_records), 1, 'the restore record is written exactly once, by the restore itself')
+                    self.assertEqual(seen_records[0]['restored_archives'], [entry['sha256'] for entry in seen_records[0]['archives']])
                     self.assertEqual(path('/var/ossec/etc/ossec.conf').read_text(), 'old config and data')
                     self.assertEqual(path('/etc/hosts').read_text(), 'old hosts')
                     self.assertEqual(path('/var/ossec/etc/client.keys').read_text(), '001 synthetic any SYNTHETIC_KEY_ONLY\n')
@@ -2829,6 +2851,7 @@ class AgentColdRecoveryTests(unittest.TestCase):
                 finally:
                     w.Path = real_path
                     w.sync_file, w.sync_tree, w.sync_directory = real_sync_file, real_sync_tree, real_sync_directory
+                    w.ClosedCapture.relink = relink_descriptor
 
 
 class CaptureClosureTests(unittest.TestCase):
@@ -4872,6 +4895,618 @@ class AgentRecoveryDispatchTests(unittest.TestCase):
                                      else ['restore-absence', 'verify-old-pin'])
                     self.assertTrue(result['need_commit'])
                     self.assertEqual(agent.active()['phase'], phase)
+
+    def test_a_recovering_journal_that_records_a_completed_restore_dispatches_without_a_reinstall(self):
+        # kjelly/pilot#581: the same dispatch, for the one phase that has two meanings. `recovering` with the record means the
+        # earlier attempt restored the state and failed in a proof; without it, the restore has to be done (and the old package
+        # reinstalled) as before. The same journal is built both ways, so the record is the only difference.
+        for family in ('Debian', 'RedHat'):
+            for record in (True, False):
+                with self.subTest(family=family, record=record), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    calls = []
+                    class Native(Commands):
+                        def __init__(self): super().__init__(family, '4.14.1-1')
+                        def run(self, argv, **kwargs):
+                            calls.append(str(argv[0]) + ':' + str(argv[1]))
+                            if argv[0] == 'systemctl' and argv[1] == 'stop':
+                                return subprocess.CompletedProcess(argv, 0, '', '')
+                            return super().run(argv, **kwargs)
+                    class Guard(PackagePolicyHarness):
+                        def protect(self, *args, **kwargs): calls.append('protect')
+                    class Agent(w.Agent):
+                        def guard(self): return Guard(self.r)
+                        def authorize_rpm(self, owner, recovery=False):
+                            calls.append('authorize-rpm')
+                            return {'dnf_action': 'reinstall'}
+                        def audit_check(self, *args, **kwargs): return None
+                        def validate_agent_layout(self, item, recovery=False): return None
+                        def validate_agent_archives(self, item): calls.append('validate-all-archives')
+                        def hook_verify(self, item): calls.append('hook-verify')
+                        def capture_sources(self, sealed=False, recovery=False):
+                            calls.append('strict-cold-sources')
+                            return {'sealed': True}
+                    agent = Agent(family, runner=Native(), root=root / 'backups')
+                    (agent.root / 'rpm-stage').mkdir(parents=True)
+                    package = root / 'old.pkg'
+                    package.write_bytes(b'synthetic retained old package')
+                    archives = [{'path': '/var/ossec', 'archive': str(root / 'a.tar'), 'sha256': 'a' * 64},
+                                {'path': '/etc/hosts', 'archive': str(root / 'b.tar'), 'sha256': 'b' * 64}]
+                    w.HostWriter(agent.root).claim('f' * 32, 'agent')
+                    with agent.lock():
+                        item = agent.begin('f' * 32, {'installed': '4.14.1-1', 'manager_host': 'synthetic-manager', 'archives': archives,
+                                                    'packages': {'4.14.1-1': {'path': str(package), 'sha256': w.digest(package)}}})
+                        if record:
+                            item['restored_archives'] = [entry['sha256'] for entry in archives]
+                        agent.write(item, 'recovering')
+                    result = agent.prepare_recovery('f' * 32)
+                    self.assertEqual(calls[:2], ['validate-all-archives', 'hook-verify'])
+                    self.assertIn('systemctl:stop', calls, 'the agent is stopped for the proofs either way: availability only')
+                    self.assertGreater(calls.index('strict-cold-sources'), calls.index('systemctl:stop'))
+                    self.assertEqual(result['reinstall'], not record)
+                    self.assertEqual('authorize-rpm' in calls, family == 'RedHat' and not record)
+                    self.assertEqual(calls.count('protect'), 1, 'the old package stays protected whether or not it is reinstalled')
+                    self.assertFalse(result['restored'], 'the restore-state step of the playbook still runs, and proves the tail')
+                    self.assertTrue(result['need_commit'])
+                    self.assertEqual(agent.active()['phase'], 'recovering')
+                    self.assertEqual('restored_archives' in agent.active(), record)
+
+
+class AgentRecoveryRerunTests(unittest.TestCase):
+    """kjelly/pilot#581: a recovery rerun after the cold restore completed neither reinstalls the old package nor restores again.
+
+    The agent transaction's `recovering` phase is written before the restore and stays the phase while the proofs after it
+    (pin, hook, audit, service, identity) run, so a failure in one of them used to leave a journal that was byte-for-byte the
+    journal of an unrestored agent: the break-glass rerun reinstalled the retained package again and extracted every archive
+    again, discarding what the restored agent and the operator had written in between. restore_state now records the digests of
+    this transaction's archives once, after the last step of the physical restore; Agent.restore_completed is the one
+    judgment on that record, and prepare_recovery and restore_state are its only readers.
+
+    The restore is real (GNU tar, prune, relink) in a temporary tree; the native package, systemd and audit answers are the
+    harness of RestoreScopeTests.agent. Every fixture here starts where the playbook leaves the agent after its retained old
+    package is reinstalled: phase `recovering`, the old package installed, the target's changes still on disk.
+    """
+    OWNER = 'd' * 32
+    RECORD = 'restored_archives'
+    FAMILIES = (('Debian', False), ('Debian', True), ('RedHat', False))
+    # The proofs that follow the restore, in the order restore_state runs them; a failure in any of them is after the record.
+    POINTS = ('verify_pin', 'hook_verify', 'audit_stopped', 'restore_service', 'audit_ready', 'check_identity')
+
+    @contextlib.contextmanager
+    def recovering(self, family='Debian', absent_pin=False):
+        with RestoreScopeTests().agent(family) as (agent, native, path, root):
+            pin = path(agent.pin_path())
+            if absent_pin:
+                pin.unlink()
+            agent.reserve(self.OWNER, w.agent_plan('4.14.1-1', '4.14.9', '4.14.9', True))
+            agent.cold_backup(self.OWNER)
+            agent.authorize_install(self.OWNER)
+            native.installed = '4.14.9-1'
+            path('/var/ossec/etc/ossec.conf').write_text('target migrated config')
+            if absent_pin:
+                pin.write_text('target-only pin')
+            agent.activate(self.OWNER)
+            self.trace(agent, native)
+            entry = agent.prepare_recovery(self.OWNER)  # the automatic recovery entry
+            self.assertTrue(entry['reinstall'])
+            native.installed = '4.14.1-1'  # the playbook's reinstall of the retained old package
+            journal = agent.active()
+            self.assertEqual(journal['phase'], 'recovering')
+            self.assertNotIn(self.RECORD, journal)
+            yield agent, native, path, root
+
+    @staticmethod
+    def trace(agent, native):
+        """Put the coordinator's own steps on the native command list, so one list says in what order everything ran."""
+        for name in ('restore', 'restore_absence', 'verify_pin', 'hook_verify', 'audit_check', 'check_identity', 'restore_service',
+                     'authorize_rpm'):
+            def spy(name, real):
+                def call(*args, **kwargs):
+                    label = name + (':stopped' if kwargs.get('stopped') else ':ready' if kwargs.get('ready') else '')
+                    native.calls.append(['TRACE', label, str(native.active)])
+                    return real(*args, **kwargs)
+                return call
+            setattr(agent, name, spy(name, getattr(agent, name)))
+        # The native protection (hold / versionlock) is set through the guard: trace its protect() as well, so a rerun that
+        # skipped it (the old package would be left unprotected while the proofs run) is seen, not only one that skipped a proof.
+        real_guard = agent.guard
+        def guard():
+            held = real_guard()
+            real_protect = held.protect
+            def protect(*args, **kwargs):
+                native.calls.append(['TRACE', 'protect', str(native.active)])
+                return real_protect(*args, **kwargs)
+            held.protect = protect
+            return held
+        agent.guard = guard
+
+    @staticmethod
+    def timeline(calls):
+        """The events that say what a stretch of the run did, in order: coordinator steps, systemctl stop and start, tar extraction."""
+        events = []
+        for call in calls:
+            if call[0] == 'TRACE':
+                events.append(call[1])
+            elif call[:2] == ['systemctl', 'stop']:
+                events.append('systemctl-stop')
+            elif call[:2] == ['systemctl', 'start']:
+                events.append('systemctl-start')
+            elif call[0] == 'tar' and '-xpf' in call:
+                events.append('tar-extract')
+        return events
+
+    @staticmethod
+    def leave_a_trace(path):
+        """What the restored agent (or the operator) writes after the restore: a second restore would discard it."""
+        marker = path('/var/ossec/queue/written-after-the-restore')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('state written after the restore')
+        return marker
+
+    def fail_once(self, agent, native, path, point):
+        """Make the first restore_state fail once at `point`; for the proofs that is after the restore record is written."""
+        armed = [True]
+        def recorded():
+            return self.RECORD in agent.active()
+        def around(name, applies=lambda *args, **kwargs: True):
+            real = getattr(agent, name)
+            def call(*args, **kwargs):
+                if armed and recorded() and applies(*args, **kwargs):
+                    armed.pop()
+                    raise w.Refused('injected failure of ' + point)
+                return real(*args, **kwargs)
+            setattr(agent, name, call)
+        if point == 'verify_pin':
+            around('verify_pin')
+        elif point == 'hook_verify':
+            around('hook_verify')
+        elif point == 'audit_stopped':
+            around('audit_check', lambda item, stopped=False, ready=False, capture=None: stopped)
+        elif point == 'audit_ready':
+            around('audit_check', lambda item, stopped=False, ready=False, capture=None: ready)
+        elif point in ('restore_service', 'check_identity'):
+            real_run = native.run
+            def run(argv, **kwargs):
+                if point == 'restore_service' and armed and [str(value) for value in argv][:2] == ['systemctl', 'start']:
+                    armed.pop()
+                    raise w.Refused('injected: systemctl start wazuh-agent failed')
+                result = real_run(argv, **kwargs)
+                if point == 'check_identity' and armed and [str(value) for value in argv][:2] == ['systemctl', 'start']:
+                    armed.pop()  # the restored agent starts and enrolls again: its identity is no longer the original one
+                    path('/var/ossec/etc/client.keys').write_text('009 reenrolled any SYNTHETIC_NEW\n')
+                return result
+            native.run = run
+        else:
+            raise AssertionError(point)
+
+    def first_attempt(self, agent, native, path, point):
+        """restore_state, failing at `point`; returns what the operator is left with."""
+        self.fail_once(agent, native, path, point)
+        mark = len(native.calls)
+        with self.assertRaises(w.Refused) as failure:
+            agent.restore_state(self.OWNER)
+        self.assertIn('tar-extract', self.timeline(native.calls[mark:]), 'the premise: this attempt did restore the archives')
+        journal = agent.active()
+        self.assertEqual(journal['phase'], 'recovering')
+        self.assertTrue(w.Agent.restore_completed(journal), 'the premise: the journal proves the restore completed')
+        self.assertEqual(journal[self.RECORD], [entry['sha256'] for entry in journal['archives']])
+        self.assertEqual(path('/var/ossec/etc/ossec.conf').read_text(), 'original data')
+        return str(failure.exception)
+
+    # What a rerun does after a completed restore, in order: prove the old package is still there, quiesce, check the stopped
+    # state (prepare_recovery); then, with no restore, run every proof that follows it (restore_state).
+    # Native protection of the old package (`protect`) is set again in both steps: it is not part of the restore that is skipped.
+    PREPARE = ['audit_check', 'hook_verify', 'systemctl-stop', 'audit_check:stopped', 'protect']
+    PROOFS = ['hook_verify', 'audit_check:stopped', 'protect', 'verify_pin', 'hook_verify', 'audit_check:stopped', 'restore_service',
+              'systemctl-start', 'audit_check:ready', 'check_identity']
+
+    def assert_rerun_prepares_without_reinstalling(self, agent, native, path, family):
+        mark = len(native.calls)
+        entry = agent.prepare_recovery(self.OWNER)
+        self.assertEqual({key: entry[key] for key in ('reinstall', 'restored', 'need_commit')},
+                         {'reinstall': False, 'restored': False, 'need_commit': True},
+                         'nothing to reinstall; the restore-state step still runs to prove the rest')
+        self.assertNotIn('dnf_conf_file', entry, 'a completed restore has no RPM reinstall to authorize')
+        calls = native.calls[mark:]
+        self.assertEqual(self.timeline(calls), self.PREPARE)
+        self.assertEqual([call[2] for call in calls if call[:2] == ['TRACE', 'audit_check:stopped']], ['False'],
+                         'the agent really was stopped when the stopped state was checked')
+        self.assertEqual(agent.active()['phase'], 'recovering')
+        self.assertTrue(w.Agent.restore_completed(agent.active()))
+
+    def assert_rerun_proves_without_restoring(self, agent, native, marker):
+        mark = len(native.calls)
+        agent.restore_state(self.OWNER)
+        calls = native.calls[mark:]
+        self.assertEqual(self.timeline(calls), self.PROOFS)
+        self.assertEqual([call[2] for call in calls if call[:2] == ['TRACE', 'audit_check:stopped']], ['False', 'False'])
+        self.assertTrue(marker.exists(), 'what was written after the restore is still there')
+        self.assertEqual(marker.read_text(), 'state written after the restore')
+        self.assertEqual(agent.active()['phase'], 'restored')
+
+    def test_a_rerun_after_a_failed_service_start_reinstalls_and_restores_nothing(self):
+        # The case of the Issue: the restore completed, the agent could not be started (systemctl start failed), and the rerun
+        # went through the whole recovery again.
+        for family, absent_pin in self.FAMILIES:
+            with self.subTest(family=family, absent_pin=absent_pin), self.recovering(family, absent_pin) as (agent, native, path, root):
+                self.assertIn('injected: systemctl start', self.first_attempt(agent, native, path, 'restore_service'))
+                marker = self.leave_a_trace(path)
+                self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                self.assert_rerun_proves_without_restoring(agent, native, marker)
+                self.assertTrue(native.active, 'the previous availability is restored')
+                agent.finish_recovery(self.OWNER)
+                self.assertFalse(agent.path.exists(), 'the recovery completes')
+                self.assertTrue(marker.exists())
+                self.assertEqual(path('/var/ossec/etc/ossec.conf').read_text(), 'original data')
+                if absent_pin:
+                    self.assertFalse(path(agent.pin_path()).exists())
+
+    def test_every_proof_after_the_restore_can_fail_and_be_rerun_without_restoring_again(self):
+        # The six proofs that follow the restore. Two of them (the audit check of a ready agent, the enrollment identity) fail
+        # with the restored agent already RUNNING: the rerun must stop it before it checks the stopped state.
+        for family, absent_pin in self.FAMILIES:
+            for point in self.POINTS:
+                if point == 'check_identity':
+                    continue  # its rerun refuses again by design: test_a_changed_enrollment_identity_keeps_refusing_until_it_is_put_back
+                with self.subTest(family=family, absent_pin=absent_pin, point=point), self.recovering(family, absent_pin) as (agent, native, path, root):
+                    self.assertIn('injected', self.first_attempt(agent, native, path, point))
+                    running = native.active
+                    self.assertEqual(running, point == 'audit_ready', 'the premise: the agent runs when the ready check failed')
+                    marker = self.leave_a_trace(path)
+                    self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                    self.assert_rerun_proves_without_restoring(agent, native, marker)
+                    agent.finish_recovery(self.OWNER)
+                    self.assertFalse(agent.path.exists())
+                    self.assertTrue(marker.exists())
+
+    def test_a_changed_enrollment_identity_keeps_refusing_until_it_is_put_back(self):
+        # The agent enrolled again once it was started, so client.keys is no longer the original. A rerun does not undo that
+        # by restoring again (it would discard everything written since): it refuses again, with the data kept, until the
+        # operator puts the original client.keys back (docs/runbooks/wazuh-fim.md).
+        for family, absent_pin in self.FAMILIES:
+            with self.subTest(family=family, absent_pin=absent_pin), self.recovering(family, absent_pin) as (agent, native, path, root):
+                original_keys = path('/var/ossec/etc/client.keys').read_text()
+                self.assertIn('agent enrollment identity changed', self.first_attempt(agent, native, path, 'check_identity'))
+                self.assertTrue(native.active)
+                reenrolled = path('/var/ossec/etc/client.keys').read_text()
+                self.assertNotEqual(reenrolled, original_keys)
+                marker = self.leave_a_trace(path)
+                for attempt in (1, 2):  # and again, and again: it never restores in the meantime
+                    self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                    mark = len(native.calls)
+                    with self.assertRaisesRegex(w.Refused, 'agent enrollment identity changed'):
+                        agent.restore_state(self.OWNER)
+                    self.assertEqual(self.timeline(native.calls[mark:]), self.PROOFS, 'the proofs ran and the last one refused')
+                    self.assertEqual(agent.active()['phase'], 'recovering')
+                    self.assertEqual(path('/var/ossec/etc/client.keys').read_text(), reenrolled, 'the data is kept')
+                    self.assertTrue(marker.exists())
+                # The operator puts the original identity back (the agent is stopped for it, as prepare_recovery leaves it).
+                path('/var/ossec/etc/client.keys').write_text(original_keys)
+                self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                self.assert_rerun_proves_without_restoring(agent, native, marker)
+                agent.finish_recovery(self.OWNER)
+                self.assertFalse(agent.path.exists())
+
+    def test_a_failure_before_the_restore_is_complete_leaves_no_record_and_restores_again(self):
+        # The control of every test above: the record is written only after the last step of the physical restore, so a failure
+        # in the restore itself is replayed in full, exactly as it always was (a record written earlier would turn it into a
+        # restore that is never finished).
+        class FailingGuard(PackagePolicyHarness):
+            def protect(self, *args, **kwargs): raise w.Refused('injected failure of protect')
+        for family, absent_pin in self.FAMILIES:
+            for point in ('restore', 'restore_absence', 'protect', 'relink'):
+                with self.subTest(family=family, absent_pin=absent_pin, point=point), self.recovering(family, absent_pin) as (agent, native, path, root):
+                    boundary = contextlib.ExitStack()
+                    if point == 'restore':
+                        real, extracted = agent.restore, [0]
+                        def restore(*args, **kwargs):
+                            if extracted[0]:
+                                raise w.Refused('injected failure of the second archive')
+                            extracted[0] += 1
+                            return real(*args, **kwargs)
+                        agent.restore = restore
+                    elif point == 'restore_absence':
+                        def refuse(item): raise w.Refused('injected failure of restore_absence')
+                        agent.restore_absence = refuse
+                    elif point == 'protect':
+                        agent.guard = lambda: FailingGuard(agent.r)
+                    else:
+                        boundary.enter_context(mock.patch.object(w.ClosedCapture, 'relink', side_effect=w.Refused('injected failure of relink')))
+                    with boundary:
+                        with self.assertRaisesRegex(w.Refused, 'injected failure'):
+                            agent.restore_state(self.OWNER)
+                    for name in ('restore', 'restore_absence', 'guard'):
+                        agent.__dict__.pop(name, None)
+                    self.trace(agent, native)
+                    journal = agent.active()
+                    self.assertEqual(journal['phase'], 'recovering')
+                    self.assertNotIn(self.RECORD, journal, 'the restore had not completed: nothing may say it had')
+                    self.assertFalse(w.Agent.restore_completed(journal))
+                    marker = self.leave_a_trace(path)  # a restore that is replayed in full discards it
+                    mark = len(native.calls)
+                    entry = agent.prepare_recovery(self.OWNER)
+                    self.assertTrue(entry['reinstall'])
+                    self.assertEqual('authorize_rpm' in self.timeline(native.calls[mark:]), family == 'RedHat')
+                    mark = len(native.calls)
+                    agent.restore_state(self.OWNER)
+                    self.assertIn('tar-extract', self.timeline(native.calls[mark:]))
+                    self.assertFalse(marker.exists(), 'an incomplete restore is replayed in full')
+                    self.assertEqual(path('/var/ossec/etc/ossec.conf').read_text(), 'original data')
+                    self.assertEqual(agent.active()['phase'], 'restored')
+                    self.assertTrue(w.Agent.restore_completed(agent.active()), 'and now it is complete, and says so')
+                    agent.finish_recovery(self.OWNER)
+                    self.assertFalse(agent.path.exists())
+
+    def test_restore_completed_accepts_only_the_exact_digests_of_this_transactions_archives(self):
+        archives = [{'sha256': 'a' * 64}, {'sha256': 'b' * 64}]
+        exact = ['a' * 64, 'b' * 64]
+        judge = w.Agent.restore_completed
+        self.assertIs(judge({'archives': archives, self.RECORD: exact}), True)
+        # Only the record is read: not the phase (a completed restore shares `recovering` with an unfinished one), not the rest.
+        for phase in (*w.AGENT_RECOVERY, 'installing', None):
+            self.assertIs(judge({'archives': archives, self.RECORD: exact, 'phase': phase}), True, phase)
+        for name, item in {
+            'no record (a journal an older coordinator left)': {'archives': archives},
+            'an empty journal': {},
+            'record None': {'archives': archives, self.RECORD: None},
+            'a bare True': {'archives': archives, self.RECORD: True},
+            'a digest string': {'archives': archives, self.RECORD: 'a' * 64},
+            'a dict': {'archives': archives, self.RECORD: {'a' * 64: 'b' * 64}},
+            'an empty list': {'archives': archives, self.RECORD: []},
+            'an empty list for no archives': {'archives': [], self.RECORD: []},
+            'too short': {'archives': archives, self.RECORD: exact[:1]},
+            'too long': {'archives': archives, self.RECORD: exact + ['c' * 64]},
+            'another order': {'archives': archives, self.RECORD: exact[::-1]},
+            'one digest of another transaction': {'archives': archives, self.RECORD: ['a' * 64, 'c' * 64]},
+            'another case': {'archives': archives, self.RECORD: ['A' * 64, 'b' * 64]},
+            'not strings': {'archives': archives, self.RECORD: [['a' * 64], ['b' * 64]]},
+            'a number among the digests': {'archives': archives, self.RECORD: ['a' * 64, 1]},
+            'the archives were replaced': {'archives': [{'sha256': 'a' * 64}, {'sha256': 'd' * 64}], self.RECORD: exact},
+            'no archives to compare': {self.RECORD: exact},
+            'archives that are not a list': {'archives': 'x', self.RECORD: exact},
+            'an archive without a digest': {'archives': [{'sha256': 'a' * 64}, {}], self.RECORD: exact},
+            'an archive that is not a mapping': {'archives': [{'sha256': 'a' * 64}, None], self.RECORD: exact},
+        }.items():
+            with self.subTest(case=name):
+                self.assertIs(judge(item), False)
+
+    def test_a_record_that_is_not_this_transactions_proves_nothing_and_the_restore_is_done_again(self):
+        # End to end, the same judgment: the journal of another transaction (or an edited one) has a record of its own archives,
+        # not these; the safe reading is the old behaviour, a full reinstall and restore.
+        for family, absent_pin in self.FAMILIES[::2]:
+            with self.subTest(family=family), self.recovering(family, absent_pin) as (agent, native, path, root):
+                self.first_attempt(agent, native, path, 'restore_service')
+                item = agent.active()
+                item[self.RECORD] = ['0' * 64] + item[self.RECORD][1:]
+                agent.write(item, 'recovering')
+                marker = self.leave_a_trace(path)
+                mark = len(native.calls)
+                entry = agent.prepare_recovery(self.OWNER)
+                self.assertTrue(entry['reinstall'])
+                agent.restore_state(self.OWNER)
+                self.assertIn('tar-extract', self.timeline(native.calls[mark:]))
+                self.assertFalse(marker.exists())
+                self.assertEqual(agent.active()[self.RECORD], [entry['sha256'] for entry in agent.active()['archives']],
+                                 'the restore that was done again records its own archives')
+
+    def test_a_journal_from_before_the_record_existed_is_restored_in_full_and_one_with_it_is_not(self):
+        # Mixed coordinators on one journal: the record is an added key, so a coordinator that does not know it ignores it, and
+        # this one treats a journal without it as it always did. The same failed attempt, with and without the record.
+        for family, absent_pin in self.FAMILIES[::2]:
+            for older in (True, False):
+                with self.subTest(family=family, older_coordinator=older), self.recovering(family, absent_pin) as (agent, native, path, root):
+                    self.first_attempt(agent, native, path, 'restore_service')
+                    item = agent.active()
+                    if older:
+                        del item[self.RECORD]  # what the journal looked like before this coordinator wrote the record
+                        agent.write(item, 'recovering')
+                    marker = self.leave_a_trace(path)
+                    mark = len(native.calls)
+                    entry = agent.prepare_recovery(self.OWNER)
+                    self.assertEqual(entry['reinstall'], older)
+                    agent.restore_state(self.OWNER)
+                    self.assertEqual('tar-extract' in self.timeline(native.calls[mark:]), older)
+                    self.assertEqual(marker.exists(), not older)
+                    self.assertEqual(agent.active()['phase'], 'restored')
+                    self.assertIn(self.RECORD, agent.active(), 'a journal without the record is brought up to date by the restore')
+                    agent.finish_recovery(self.OWNER)
+                    self.assertFalse(agent.path.exists())
+
+    def test_documented_limit_a_record_outlives_an_old_coordinators_interrupted_restore(self):
+        # DOCUMENTED LIMIT, not a behaviour to keep (docs/runbooks/wazuh-fim.md section 7, AGENTS.md v1.109): the record is an added
+        # key, so a coordinator from before it ignores it and writes it back with the rest of the journal. If that old coordinator
+        # runs the recovery of a journal that already holds the record (reinstalls, and its restore is interrupted midway), the
+        # record is still there when the NEW coordinator reruns, and the half-restored tree is accepted as restored. The two
+        # coordinators must not be mixed on one journal. If this limit is ever removed, this test is the one to change.
+        for family, absent_pin in self.FAMILIES[::2]:
+            with self.subTest(family=family), self.recovering(family, absent_pin) as (agent, native, path, root):
+                self.first_attempt(agent, native, path, 'restore_service')
+                agent.write(agent.active(), 'recovering')  # what the old coordinator's prepare_recovery does: every key written back
+                self.assertIn(self.RECORD, agent.active())
+                path('/etc/hosts').write_text('what the target left')  # and its restore, interrupted midway, leaves the tree half restored
+                self.assertTrue(w.Agent.restore_completed(agent.active()),
+                                'the limit: nothing in the journal says the record is not the old coordinator\'s to trust')
+                marker = self.leave_a_trace(path)
+                self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                self.assert_rerun_proves_without_restoring(agent, native, marker)
+                self.assertEqual(path('/etc/hosts').read_text(), 'what the target left', 'the half-restored tree was accepted as restored')
+
+    def test_a_package_that_changed_between_the_attempts_is_refused_before_the_agent_is_touched(self):
+        # The old package is not reinstalled by the rerun, so it must still be exactly the old one. This is checked before the
+        # stop: nothing is stopped, written or authorized for a package that is not the one the restore was made for.
+        for family, absent_pin in self.FAMILIES[::2]:
+            for installed in ('4.14.9-1', ''):  # the target, or nothing at all
+                with self.subTest(family=family, installed=installed), self.recovering(family, absent_pin) as (agent, native, path, root):
+                    self.first_attempt(agent, native, path, 'restore_service')
+                    before = (agent.path.read_bytes(), (Path(agent.active()['backup']) / 'manifest.json').read_bytes())
+                    native.installed = installed
+                    mark = len(native.calls)
+                    for step in (agent.prepare_recovery, agent.restore_state):
+                        with self.assertRaisesRegex(w.Refused, 'old exact package has not been reinstalled'):
+                            step(self.OWNER)
+                    self.assertNotIn('systemctl-stop', self.timeline(native.calls[mark:]))
+                    self.assertNotIn('tar-extract', self.timeline(native.calls[mark:]))
+                    self.assertNotIn('authorize_rpm', self.timeline(native.calls[mark:]))
+                    self.assertEqual((agent.path.read_bytes(), (Path(agent.active()['backup']) / 'manifest.json').read_bytes()), before)
+                    native.installed = '4.14.1-1'  # put right, the rerun goes on
+                    marker = self.leave_a_trace(path)
+                    self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                    self.assert_rerun_proves_without_restoring(agent, native, marker)
+
+    def test_a_retained_archive_that_changed_after_a_completed_restore_is_still_refused(self):
+        # The archives are what a restore would use and what the record is bound to: the journal's scope is validated against
+        # them before the record is even read, so a changed one refuses, before the stop, whether or not the restore completed.
+        for family, absent_pin in self.FAMILIES[::2]:
+            with self.subTest(family=family), self.recovering(family, absent_pin) as (agent, native, path, root):
+                self.first_attempt(agent, native, path, 'restore_service')
+                marker = self.leave_a_trace(path)
+                archive = Path(agent.active()['archives'][0]['archive'])
+                original = archive.read_bytes()
+                archive.write_bytes(original + b'tampered')
+                before = agent.path.read_bytes()
+                mark = len(native.calls)
+                for step in (agent.prepare_recovery, agent.restore_state):
+                    with self.assertRaisesRegex(w.Refused, 'recovery archive validation failed'):
+                        step(self.OWNER)
+                self.assertEqual(self.timeline(native.calls[mark:]), ['audit_check'],
+                                 'only the read-only audit check at the head of prepare_recovery ran: no stop, no restore')
+                self.assertEqual(agent.path.read_bytes(), before)
+                archive.write_bytes(original)
+                self.assert_rerun_prepares_without_reinstalling(agent, native, path, family)
+                self.assert_rerun_proves_without_restoring(agent, native, marker)
+
+    def test_a_preserved_audit_runtime_is_neither_pruned_nor_disturbed_by_a_rerun_after_a_completed_restore(self):
+        # The same position on the fixture whose restore is the preserving one (prune keeps the live audit endpoint): the first
+        # attempt prunes, the rerun not at all, the endpoint and its anchors are exactly what they were, and the audit
+        # proofs (stopped, then ready on the old package) still pass.
+        with PreservedAuditRuntimeTests().fixture() as (agent, native, path, root, runtime):
+            anchors = {str(name): runtime.node(name) for name in runtime.anchors()}
+            agent.reserve(self.OWNER, w.agent_plan('4.14.1-1', '4.14.9', '4.14.9', True))
+            agent.cold_backup(self.OWNER); agent.authorize_install(self.OWNER)
+            native.installed = '4.14.9-1'; agent.activate(self.OWNER)
+            path('/var/ossec/etc/ossec.conf').write_text('new config')
+            agent.prepare_recovery(self.OWNER); native.installed = '4.14.1-1'
+            self.trace(agent, native)
+            pruned, real_prune = [], runtime.prune
+            def prune(source, proof):
+                pruned.append(str(source))
+                return real_prune(source, proof)
+            runtime.prune = prune
+            self.first_attempt(agent, native, path, 'restore_service')
+            self.assertTrue(pruned, 'the premise: the first attempt pruned the data it restored over')
+            pruned_by_the_first_attempt = len(pruned)
+            marker = self.leave_a_trace(path)
+            self.assert_rerun_prepares_without_reinstalling(agent, native, path, 'Debian')
+            self.assert_rerun_proves_without_restoring(agent, native, marker)
+            self.assertEqual(len(pruned), pruned_by_the_first_attempt, 'the rerun did not prune the restored data')
+            self.assertTrue(runtime.endpoint().exists())
+            self.assertEqual({str(name): runtime.node(name) for name in runtime.anchors()}, anchors)
+            self.assertEqual(path('/var/ossec/etc/ossec.conf').read_text(), 'original data')
+            agent.finish_recovery(self.OWNER)
+            self.assertFalse(agent.path.exists())
+            self.assertIn('4.14.1-1', runtime.readiness)
+
+    def test_a_proof_that_failed_the_first_time_is_proved_again_not_assumed(self):
+        # The rerun does not trust the record for the proofs: each one still has to hold now. The pin, for one, is what the
+        # old state has (the target-only pin must not come back); a proof that fails again refuses and the record stays.
+        with self.recovering('Debian', True) as (agent, native, path, root):
+            self.first_attempt(agent, native, path, 'restore_service')
+            marker = self.leave_a_trace(path)
+            path(agent.pin_path()).write_text('a pin that is not the original state (absent)')
+            self.assert_rerun_prepares_without_reinstalling(agent, native, path, 'Debian')
+            with self.assertRaisesRegex(w.Refused, 'version pin does not match'):
+                agent.restore_state(self.OWNER)
+            self.assertEqual(agent.active()['phase'], 'recovering')
+            self.assertTrue(w.Agent.restore_completed(agent.active()))
+            self.assertTrue(marker.exists())
+            path(agent.pin_path()).unlink()  # the operator removes it, and the rerun goes on
+            self.assert_rerun_prepares_without_reinstalling(agent, native, path, 'Debian')
+            self.assert_rerun_proves_without_restoring(agent, native, marker)
+
+
+class RecoveryRestoreJudgmentGuardTests(unittest.TestCase):
+    """A coordinator method that restores archives must first ask restore_completed (kjelly/pilot#581, after #577).
+
+    Both transactions had the same shape: the restore is journalled as `recovering` before it starts and the proofs after it fail
+    in the same phase, so a restore that is repeated blindly discards what was written since. Central.rollback asks
+    Reader.restore_completed and Agent.restore_state asks Agent.restore_completed; a new method that calls self.restore(...)
+    has to do the same (or be listed with the reason it cannot repeat harm). The scan reads the syntax tree: it sees the methods
+    that call `self.restore(`, not other restore flows (the config snapshot's `transaction.restore` is a separate flow).
+    """
+    SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
+    EXEMPT = {
+        # hook_cleanup puts back the one global policy hook file, and only while hook_matches says it is not the sealed original:
+        # the restore is guarded by the content it restores, so repeating it is a no-op and it can never discard newer state.
+        'Agent.hook_cleanup': 'content-guarded: restores only while the hook differs from the sealed original',
+    }
+
+    @staticmethod
+    def restorers(tree):
+        """{'Class.method': (line of the first self.restore call, line of the first restore_completed call or None)}."""
+        found = {}
+        for owner in ast.walk(tree):
+            if not isinstance(owner, ast.ClassDef):
+                continue
+            for method in owner.body:
+                if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                calls = [node for node in ast.walk(method) if isinstance(node, ast.Call)]
+                restores = [call.lineno for call in calls if isinstance(call.func, ast.Attribute) and call.func.attr == 'restore'
+                            and isinstance(call.func.value, ast.Name) and call.func.value.id == 'self']
+                if restores:
+                    asks = [call.lineno for call in calls if (isinstance(call.func, ast.Attribute) and call.func.attr == 'restore_completed')
+                            or (isinstance(call.func, ast.Name) and call.func.id == 'restore_completed')]
+                    found[owner.name + '.' + method.name] = (min(restores), min(asks) if asks else None)
+        return found
+
+    def problems(self, tree, exempt):
+        found = self.restorers(tree)
+        problems = []
+        for name, (restore, asks) in sorted(found.items()):
+            if name in exempt:
+                if asks is not None:
+                    problems.append('%s is exempt but already asks restore_completed: remove it from the exemptions' % name)
+            elif asks is None:
+                problems.append('%s restores archives without asking restore_completed' % name)
+            elif asks > restore:
+                problems.append('%s asks restore_completed only after it restores' % name)
+        problems += ['%s is exempt but no longer calls self.restore' % name for name in sorted(exempt) if name not in found]
+        return problems
+
+    def test_every_method_that_restores_archives_asks_restore_completed_first(self):
+        tree = ast.parse(self.SOURCE.read_text())
+        self.assertEqual(self.problems(tree, self.EXEMPT), [])
+        self.assertEqual(set(self.restorers(tree)), {'Central.rollback', 'Agent.restore_state', 'Agent.hook_cleanup'},
+                         'the scan must see the restorers this guard is about: a new one has to be judged here')
+
+    def test_the_guard_fires_on_what_it_must_catch_and_passes_what_it_must_not(self):
+        good = ("class Central:\n"
+                "    def rollback(self, item):\n"
+                "        if self.reader.restore_completed(item): return\n"
+                "        for entry in item: self.restore(entry)\n"
+                "class Agent:\n"
+                "    def restore_state(self, item):\n"
+                "        completed = self.restore_completed(item)\n"
+                "        if not completed: self.restore(item)\n"
+                "    def hook_cleanup(self):\n"
+                "        self.restore('hook')\n"
+                "    def other(self): return self.restored_archives({})\n")
+        exempt = {'Agent.hook_cleanup': 'reason'}
+        self.assertEqual(self.problems(ast.parse(good), exempt), [])
+        for name, source in {
+            'a restorer that never asks': good + "class New:\n    def go(self, item): self.restore(item)\n",
+            'a restorer that asks after it restores': good.replace(
+                "        completed = self.restore_completed(item)\n        if not completed: self.restore(item)\n",
+                "        self.restore(item)\n        completed = self.restore_completed(item)\n"),
+            'the question is asked of something else': good.replace('self.restore_completed(item)', 'self.restored_completed(item)'),
+            'a restorer that was exempt and now asks': good.replace(
+                "        self.restore('hook')\n", "        if self.restore_completed(1): return\n        self.restore('hook')\n"),
+            'an exemption for a method that no longer restores': good.replace("        self.restore('hook')\n", "        pass\n"),
+        }.items():
+            with self.subTest(case=name):
+                self.assertTrue(self.problems(ast.parse(source), exempt), name)
+        # Only calls on self count as restores: another object's restore is another flow.
+        self.assertEqual(self.restorers(ast.parse("class A:\n    def f(self): transaction.restore(1)\n")), {})
 
 
 class OfficialRpmSignatureTests(RpmFixture, unittest.TestCase):
