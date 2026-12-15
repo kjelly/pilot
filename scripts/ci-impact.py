@@ -50,7 +50,7 @@ DOC_PREFIXES = ("docs/superpowers/plans/", "docs/superpowers/specs/", "docs/evid
 # Reads the derivation reports as `wide` are not followed (a path no suite names): see the test for the ones judged.
 # A read of the whole tracked tree (every symlink, every go:embed) cannot be written as a path: this list never sees a file mode or the
 # lines of a Go file. Those suites are NOT skipped by `needs_skill_tests`: the skills job runs them for every change as
-# `make skill-tree-test` (no `if:`), and scripts/tests/test_ci_impact.py makes every `git reads the state of` source classify itself.
+# part of `make skill-test` or via `make skill-tree-test`, and scripts/tests/test_ci_impact.py makes every `git reads the state of` source classify itself.
 SKILL_TEST_TRIGGER_PREFIXES = (".agents/", ".claude/", ".codex/")
 SKILL_TEST_TRIGGER_FILES = frozenset({
     "scripts/pr_loop.py", "Makefile", ".github/workflows/ci.yml",
