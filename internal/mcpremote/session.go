@@ -184,6 +184,7 @@ func RunSession(ctx context.Context, cfg *Config) error {
 		defer cancel()
 	}
 	serveErr := cfg.Serve(serveCtx, ServeOptions{
+		Environment: cfg.Env, ConfigRevision: manifest.Source.CommitSHA,
 		Dir:               configDir,
 		AuditDir:          cfg.auditDir(),
 		DiagnoseInventory: filepath.Join(configDir, "inventory.yml"),

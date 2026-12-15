@@ -8,6 +8,8 @@ package networkcheck
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 )
 
@@ -26,6 +28,22 @@ type ResolvedInventory struct {
 	// this instead. Nil when the inventory was built without
 	// ParseInventoryList.
 	GroupOrder map[string][]string
+}
+
+// Hosts returns sorted, unique inventory host names, including hosts with no
+// variables (which Ansible can omit from HostVars). It never expands patterns
+// or treats group names as hosts. HostVars keys also support partial inventories.
+func (ri ResolvedInventory) Hosts() []string {
+	hosts := make(map[string]struct{}, len(ri.HostVars))
+	for _, members := range ri.GroupHosts {
+		for _, host := range members {
+			hosts[host] = struct{}{}
+		}
+	}
+	for host := range ri.HostVars {
+		hosts[host] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(hosts))
 }
 
 // OrderedGroupHosts returns group's hosts in Ansible's groups[...] order,

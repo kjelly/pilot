@@ -228,15 +228,28 @@ func gitContextError(args []string, ctxErr error, timeout time.Duration) error {
 func classifyGitError(args []string, stderr string, err error) error {
 	msg := strings.TrimSpace(stderr)
 	lower := strings.ToLower(msg)
-	for _, auth := range []string{"authentication failed", "permission denied", "could not read username", "terminal prompts disabled", "host key verification failed", "could not read from remote repository"} {
-		if strings.Contains(lower, auth) {
-			return &Error{Code: CodeGitAuthRequired, Msg: fmt.Sprintf("git %s: %s", args[0], firstLine(msg))}
-		}
-	}
 	if msg == "" {
 		msg = err.Error()
 	}
-	return &Error{Code: CodeGitFailed, Msg: fmt.Sprintf("git %s: %s", args[0], firstLine(msg))}
+	e := &Error{Code: CodeGitFailed, Msg: fmt.Sprintf("git %s: %s", args[0], firstLine(msg))}
+	// Explicit authentication failures win even if a transport message is also
+	// present. Git's generic SSH footer alone does not identify the cause.
+	for _, auth := range []string{"authentication failed", "permission denied", "could not read username", "terminal prompts disabled", "host key verification failed"} {
+		if strings.Contains(lower, auth) {
+			e.Code = CodeGitAuthRequired
+			return e
+		}
+	}
+	// Inspect all lines before reducing the diagnostic to its first line. This
+	// preserves retry eligibility when SSH prints a warning before the failure.
+	if strings.Contains(lower, "connection reset by peer") || strings.Contains(lower, "temporary failure in name resolution") {
+		e.gitTransient = true
+		return e
+	}
+	if strings.Contains(lower, "could not read from remote repository") {
+		e.Code = CodeGitAuthRequired
+	}
+	return e
 }
 
 func firstLine(s string) string {

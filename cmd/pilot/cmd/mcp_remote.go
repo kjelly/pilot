@@ -190,6 +190,7 @@ func mcpRemoteGenerateInventory(configDir string, stderr io.Writer) error {
 // raw, active or repair (spec §8).
 func remoteServeOptions(o mcpremote.ServeOptions) mcpServeOptions {
 	return mcpServeOptions{
+		Environment: o.Environment, ConfigRevision: o.ConfigRevision,
 		Dir:                 o.Dir,
 		AuditDir:            o.AuditDir,
 		AllowWrite:          o.AllowWrite,

@@ -95,6 +95,10 @@ func connectLive(t *testing.T, p Profile, profileName string) *liveSession {
 	// Even when the test fails early, close the agent side so the remote
 	// session, ssh and Connect all end.
 	t.Cleanup(func() { session.Close() }) //nolint:errcheck
+	attempts, err := StartupHistory(o.StatePath, profileName)
+	if err != nil || len(attempts) != 1 || attempts[0].Result != "remote_ready" || attempts[0].SessionID == "" {
+		t.Fatalf("startup trace %+v: %v", attempts, err)
+	}
 	return ls
 }
 
@@ -189,6 +193,20 @@ func TestIntegrationObserveSession(t *testing.T) {
 		t.Fatalf("inspect = %s", resultText(inspect))
 	}
 	// I16: delivery tools find the generated inventory and the catalog.
+	names := toolNames(t, ls.mcp)
+	for _, tool := range []string{"pilot_environment_overview", "pilot_diagnose_fleet_health", "pilot_delivery_provenance", "pilot_diagnose_drift"} {
+		if !names[tool] {
+			t.Fatalf("missing %s", tool)
+		}
+	}
+	overview := callTool(t, ls.mcp, "pilot_environment_overview", map[string]any{})
+	if overview.IsError || !strings.Contains(resultText(overview), "web-1") || structured(t, overview)["environment"] != "prod" {
+		t.Fatalf("overview: %s", resultText(overview))
+	}
+	bad := callTool(t, ls.mcp, "pilot_diagnose_fleet_health", map[string]any{"hosts": []string{"web-1", "*"}})
+	if !bad.IsError {
+		t.Fatal("accepted wildcard fleet scope")
+	}
 	delivery := callTool(t, ls.mcp, "pilot_diagnose_delivery", map[string]any{"host": "web-1", "component": "docker"})
 	if text := resultText(delivery); delivery.IsError || strings.Contains(text, "inventory file not found") || strings.Contains(text, "contract root") {
 		t.Fatalf("delivery = %s", text)

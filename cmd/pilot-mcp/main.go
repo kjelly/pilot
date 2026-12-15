@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/kjelly/pilot/internal/mcpclient"
 	"github.com/spf13/cobra"
@@ -77,8 +78,12 @@ func newRootCmd() *cobra.Command {
 		Short: "Start a session and relay MCP over stdio (run by the coding agent, not by hand)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			started := time.Now()
 			o, err := options(cmd)
 			if err != nil {
+				if saveErr := mcpclient.RecordProfileFailure(flagProfile, started); saveErr != nil {
+					fmt.Fprintln(cmd.ErrOrStderr(), "pilot-mcp: could not save startup history")
+				}
 				return err
 			}
 			return mcpclient.Connect(cmd.Context(), o)
@@ -190,7 +195,19 @@ func newRootCmd() *cobra.Command {
 		_ = c.MarkFlagRequired("profile")
 	}
 	sessions.Flags().StringVar(&flagProfile, "profile", "", "only this profile's sessions")
-	root.AddCommand(connect, doctor, changes, sessions, versionCmd)
+	history := &cobra.Command{Use: "history", Short: "Show the last 50 connect startup attempts as JSON (remote ready precedes MCP initialization)", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		path, err := mcpclient.DefaultStatePath()
+		if err != nil {
+			return err
+		}
+		records, err := mcpclient.StartupHistory(path, flagProfile)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(records)
+	}}
+	history.Flags().StringVar(&flagProfile, "profile", "", "only this profile's attempts")
+	root.AddCommand(connect, doctor, changes, sessions, history, versionCmd)
 	return root
 }
 
