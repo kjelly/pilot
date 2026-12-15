@@ -30,6 +30,9 @@ type Error struct {
 	Code       string
 	RemoteCode string
 	Msg        string
+
+	// Derived from the full Git stderr without retaining additional diagnostics.
+	gitTransient bool
 }
 
 func (e *Error) Error() string {

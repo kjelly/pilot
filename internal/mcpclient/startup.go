@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -98,11 +97,7 @@ func StartupHistory(state, profile string) ([]Startup, error) {
 func (s *Startup) resolve(ctx context.Context, resolve func(context.Context) (string, error)) (string, error) {
 	rev, err := resolve(ctx)
 	e, ok := errors.AsType[*Error](err)
-	if !ok || e.Code != CodeGitFailed {
-		return rev, err
-	}
-	msg := strings.ToLower(e.Msg)
-	if !strings.Contains(msg, "connection reset by peer") && !strings.Contains(msg, "temporary failure in name resolution") {
+	if !ok || e.Code != CodeGitFailed || !e.gitTransient {
 		return rev, err
 	}
 	select {
