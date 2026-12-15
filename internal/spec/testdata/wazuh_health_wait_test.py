@@ -569,7 +569,7 @@ def python_files():
 YAML_FIXED_HEALTH_WAITS = {
     'wazuh-manager-apply.yml::Step 11b: Wait for the Indexer cluster to reach at least yellow (spec C13)':
         'a fixed 60 x 10 s retry for yellow after the Indexer is recreated: the same class as #576 and #579, in a playbook task; '
-        'separate defect, not fixed by #579; no tracking Issue yet',
+        'separate defect, not fixed by #579; tracked in #595',
 }
 
 
