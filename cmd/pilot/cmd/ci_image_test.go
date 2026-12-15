@@ -410,6 +410,168 @@ func TestCIImageReleaseTagTriggerCheckCatchesDrift(t *testing.T) {
 	}
 }
 
+// ciNightlyCron is ci.yml's one schedule entry. GitHub evaluates cron in UTC,
+// so 18:00 on Sunday-Thursday is 02:00 Asia/Taipei (UTC+8, no DST) on
+// Monday-Friday: the "weekdays 02:00 Taipei" that ci.yml, TESTING.md and
+// AGENTS.md describe. The ansible-core 2.22 lane, main's shard-weight
+// measurement and the validation-reuse freshness window all depend on this
+// run existing, and nothing else fails when the trigger is deleted.
+const ciNightlyCron = "0 18 * * 0-4"
+
+// taipeiWeekdaysAt returns the Asia/Taipei weekdays (0=Sunday) and hour that a
+// UTC "M H * * D" cron fires on, for the one shape this repo uses: a fixed
+// minute and hour, any day of month and month, and a day-of-week list or range.
+func taipeiWeekdaysAt(cron string) (days []int, minute, hour int, err error) {
+	f := strings.Fields(cron)
+	if len(f) != 5 || f[2] != "*" || f[3] != "*" {
+		return nil, 0, 0, fmt.Errorf("cron %q is not \"<minute> <hour> * * <days>\"", cron)
+	}
+	if minute, err = strconv.Atoi(f[0]); err != nil {
+		return nil, 0, 0, fmt.Errorf("cron %q has a non-numeric minute", cron)
+	}
+	if hour, err = strconv.Atoi(f[1]); err != nil || hour < 0 || hour > 23 {
+		return nil, 0, 0, fmt.Errorf("cron %q has a non-numeric or out of range hour", cron)
+	}
+	var utcDays []int
+	for _, part := range strings.Split(f[4], ",") {
+		lo, hi, isRange := strings.Cut(part, "-")
+		a, errA := strconv.Atoi(lo)
+		b := a
+		var errB error
+		if isRange {
+			b, errB = strconv.Atoi(hi)
+		}
+		if errA != nil || errB != nil || a < 0 || b > 7 || a > b {
+			return nil, 0, 0, fmt.Errorf("cron %q has an unsupported day-of-week field %q", cron, f[4])
+		}
+		for d := a; d <= b; d++ {
+			utcDays = append(utcDays, d%7)
+		}
+	}
+	shift := 0
+	if hour+8 >= 24 {
+		shift = 1
+	}
+	for _, d := range utcDays {
+		days = append(days, (d+shift)%7)
+	}
+	slices.Sort(days)
+	return slices.Compact(days), minute, (hour + 8) % 24, nil
+}
+
+// checkCINightlySchedule reports why ciYAML's on.schedule is not exactly one
+// entry whose cron is want, or whose cron does not mean Monday-Friday 02:00
+// Asia/Taipei, or "" when it is.
+func checkCINightlySchedule(ciYAML, want string) string {
+	var wf struct {
+		On struct {
+			Schedule any
+		} `yaml:"on"`
+	}
+	if err := yaml.Unmarshal([]byte(ciYAML), &wf); err != nil {
+		return "parse ci.yml: " + err.Error()
+	}
+	if wf.On.Schedule == nil {
+		return "ci.yml has no on.schedule, so the nightly run (2.22 lane, shard weights, validation reuse) never starts"
+	}
+	list, ok := wf.On.Schedule.([]any)
+	if !ok {
+		return fmt.Sprintf("on.schedule is a %T, want a list of {cron: ...} entries", wf.On.Schedule)
+	}
+	if len(list) != 1 {
+		return fmt.Sprintf("on.schedule has %d entries, want exactly one (%s)", len(list), want)
+	}
+	entry, ok := list[0].(map[string]any)
+	if !ok {
+		return fmt.Sprintf("on.schedule entry is a %T, want a mapping with a cron key", list[0])
+	}
+	cron, ok := entry["cron"].(string)
+	if !ok {
+		return fmt.Sprintf("on.schedule cron is a %T, want a string", entry["cron"])
+	}
+	if cron != want {
+		return "on.schedule cron " + strconv.Quote(cron) + " is not " + strconv.Quote(want) +
+			"; change ciNightlyCron together with the comment in ci.yml, TESTING.md and AGENTS.md"
+	}
+	days, minute, hour, err := taipeiWeekdaysAt(cron)
+	if err != nil {
+		return err.Error()
+	}
+	if !slices.Equal(days, []int{1, 2, 3, 4, 5}) || hour != 2 || minute != 0 {
+		return fmt.Sprintf("cron %q fires on Asia/Taipei weekdays %v at %02d:%02d, but the documented schedule is Monday-Friday (1-5) 02:00 Taipei (GitHub cron is UTC)",
+			cron, days, hour, minute)
+	}
+	return ""
+}
+
+func TestCINightlyScheduleIsLocked(t *testing.T) {
+	if msg := checkCINightlySchedule(readCIYAML(t), ciNightlyCron); msg != "" {
+		t.Fatal(msg)
+	}
+}
+
+func TestCINightlyScheduleCheckCatchesDrift(t *testing.T) {
+	on := func(schedule string) string {
+		return "on:\n  push:\n    branches: [main]\n" + schedule
+	}
+	cron := func(c string) string { return "  schedule:\n    - cron: '" + c + "'\n" }
+	cases := []struct{ name, ci, want string }{
+		{"documented cron", on(cron(ciNightlyCron)), ""},
+		{"no schedule key", on(""), "no on.schedule"},
+		{"empty schedule list", on("  schedule: []\n"), "0 entries"},
+		{"different cron", on(cron("0 19 * * 0-4")), "is not " + strconv.Quote(ciNightlyCron)},
+		// What this PR first shipped: UTC Monday-Friday 18:00 is Taipei
+		// Tuesday-Saturday 02:00, not the documented Monday-Friday.
+		{"old weekday range", on(cron("0 18 * * 1-5")), "is not " + strconv.Quote(ciNightlyCron)},
+		{"two entries", on(cron(ciNightlyCron) + "    - cron: '0 6 * * 6'\n"), "2 entries"},
+		{"schedule is a string", on("  schedule: nightly\n"), "want a list"},
+		{"entry is a string", on("  schedule:\n    - nightly\n"), "want a mapping"},
+		{"cron is a number", on("  schedule:\n    - cron: 18\n"), "want a string"},
+		{"entry without cron", on("  schedule:\n    - timezone: UTC\n"), "want a string"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkCINightlySchedule(tc.ci, ciNightlyCron)
+			if tc.want == "" && got != "" {
+				t.Fatalf("want no error, got %q", got)
+			}
+			if tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Fatalf("want error containing %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+// TestCINightlyScheduleMeaningCatchesAClaimMismatch pins the weekday
+// semantics independently of the string: a cron that equals the expected
+// string but does not mean Monday-Friday 02:00 Taipei must fail, so changing
+// the cron without the claim (or the claim without the cron) is caught.
+func TestCINightlyScheduleMeaningCatchesAClaimMismatch(t *testing.T) {
+	ci := func(c string) string { return "on:\n  schedule:\n    - cron: '" + c + "'\n" }
+	for _, tc := range []struct {
+		cron, want string
+	}{
+		{"0 18 * * 0-4", ""},
+		{"0 18 * * 1-5", "weekdays [2 3 4 5 6] at 02:00"},
+		{"0 17 * * 0-4", "at 01:00"},
+		{"0 18 * * 0,1,2,3", "weekdays [1 2 3 4]"},
+		{"0 15 * * 1-5", "weekdays [1 2 3 4 5] at 23:00"},
+		{"0 6 * * 1-5", "weekdays [1 2 3 4 5] at 14:00"},
+		{"30 18 * * 0-4", "at 02:30"},
+		{"0 18 1 * 0-4", "is not"},
+	} {
+		t.Run(tc.cron, func(t *testing.T) {
+			got := checkCINightlySchedule(ci(tc.cron), tc.cron)
+			if tc.want == "" && got != "" {
+				t.Fatalf("want no error, got %q", got)
+			}
+			if tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Fatalf("want error containing %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
 // checkCIWorkflowConcurrency reports why ci.yml's workflow-level concurrency
 // can drop or serialise runs of events other than pull_request, or "" when it
 // cannot. A group that falls back to github.ref puts every push to main into

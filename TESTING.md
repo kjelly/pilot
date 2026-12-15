@@ -149,7 +149,7 @@ selector 與 `CI_SHARD_INDEX` 或報告目錄會拒絕。
 `internal/ansible.SupportedSeries`），CI 多一條同矩陣、同 `make test-race` 的 lane
 （`test-ansible-22`，artifact 前綴 `go-shard-ansible-22-<attempt>-<shard>`），並有自己的
 核對 job `go-test-results-ansible-22`；`image` 與 `ci-results` 都 needs 它們。這條 lane 只在
-每晚的排程 run（平日 02:00 台北時間）、手動觸發（workflow_dispatch）與 release tag 上跑，
+每晚的排程 run（cron 為 UTC 週日至週四 18:00，即台北時間週一至週五 02:00）、手動觸發（workflow_dispatch）與 release tag 上跑，
 不在 PR 也不在 push 到 main 時跑，所以 2.22 的回歸最晚在隔天的排程 run 被發現，release
 tag 的 image 一定等它通過。該 lane 不重複
 `test` job 與 Ansible 版本無關的 vet、build、live-driver 步驟，權重只在 `test` 量測與強制。
