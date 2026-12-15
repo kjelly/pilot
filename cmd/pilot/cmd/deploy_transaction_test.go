@@ -19,6 +19,17 @@ import (
 )
 
 func TestExecuteRecordedDeploymentPersistsTransactionAfterAuthorization(t *testing.T) {
+	testRecordedDeploymentRuntimeBaseline(t, "", "IN_SYNC")
+}
+
+func TestExecuteRecordedDeploymentPartialVerificationIsNotRuntimeBaseline(t *testing.T) {
+	// Exercise the real planner, tag scope and SQLite evidence writer. C4
+	// checks socket permissions and cannot establish a running daemon.
+	testRecordedDeploymentRuntimeBaseline(t, "docker-C4", "UNKNOWN")
+}
+
+func testRecordedDeploymentRuntimeBaseline(t *testing.T, tags, wantVerdict string) {
+	t.Helper()
 	root := repoRootForTest(t)
 	t.Chdir(root)
 	// Named to avoid shadowing the package-level dataDir flag var — this
@@ -75,7 +86,7 @@ printf '{"plays":[{"tasks":[{"hosts":{"host-a":{"stdout":"%s","rc":0}}}]}]}\n' "
 	restorePrompt := stubDeploymentSkipPreflight(t)
 	defer restorePrompt()
 	stubDeploymentAvailabilityAllReachable(t)
-	if err := executeRecordedDeployment(context.Background(), runner, &bytes.Buffer{}, "playbooks/apply/docker-apply.yml", inv, "", "", []string{"stage=sandbox", "example=value"}, vaultInput{}, "sandbox", []string{"docker"}); err != nil {
+	if err := executeRecordedDeployment(context.Background(), runner, &bytes.Buffer{}, "playbooks/apply/docker-apply.yml", inv, "", tags, []string{"stage=sandbox", "example=value"}, vaultInput{}, "sandbox", []string{"docker"}); err != nil {
 		t.Fatal(err)
 	}
 	s, err := store.Open(filepath.Join(txnDataDir, "history.db"))
@@ -111,14 +122,25 @@ printf '{"plays":[{"tasks":[{"hosts":{"host-a":{"stdout":"%s","rc":0}}}]}]}\n' "
 	if len(rows) == 0 || projection.EvidenceRows != len(rows) {
 		t.Fatalf("deployment verification evidence missing: %+v", projection)
 	}
-	drift := runtimeDrift(
-		diagnoseMCPToolsOptions{Environment: "sandbox", ConfigRevision: origin.Revision},
-		diagnoseComponentInput{Host: "host-a", Component: "docker"},
-		diagnoseComponentOutput{Verdict: "healthy", RuntimeConfigured: true, RuntimeRunning: true, VerifySpec: "docs/verification/docker.md"},
-		run, rows,
-	)
-	if drift.Verdict != "IN_SYNC" {
-		t.Fatalf("actual deployment verification rows did not support runtime comparison: %+v", drift)
+	if tags != "" && (len(rows) != 1 || rows[0].RowID != "C4" || rows[0].Verdict != "pass" || rows[0].ProbeStatus != "ok") {
+		t.Fatalf("expected the real scoped planner/store to retain only passing C4: %+v", rows)
+	}
+	for _, running := range []bool{true, false} {
+		live := diagnoseComponentOutput{Verdict: "healthy", RuntimeConfigured: true, RuntimeRunning: running, VerifySpec: "docs/verification/docker.md"}
+		want := wantVerdict
+		if !running {
+			live.Verdict = "degraded"
+			if want == "IN_SYNC" {
+				want = "DRIFTED"
+			}
+		}
+		drift := runtimeDrift(
+			diagnoseMCPToolsOptions{WorkspaceDir: root, Environment: "sandbox", ConfigRevision: origin.Revision},
+			diagnoseComponentInput{Host: "host-a", Component: "docker"}, live, run, rows,
+		)
+		if drift.Verdict != want {
+			t.Errorf("running=%t: deployment verification rows should give %s: %+v", running, want, drift)
+		}
 	}
 }
 

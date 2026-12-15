@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kjelly/pilot/internal/contract"
+	"github.com/kjelly/pilot/internal/delivery"
 	"github.com/kjelly/pilot/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -112,21 +113,11 @@ func runtimeDrift(opts diagnoseMCPToolsOptions, in diagnoseComponentInput, live 
 	if run.Outcome != "success" || live.VerifySpec == "" {
 		return out
 	}
-	verified := false
-	for _, row := range rows {
-		// Auto-verify stores the path relative to the deployment checkout or
-		// prefixed with its absolute root. Match the complete contract path.
-		spec := filepath.Clean(row.SpecPath)
-		if row.Host != in.Host || (spec != live.VerifySpec && (!filepath.IsAbs(spec) || !strings.HasSuffix(spec, "/"+live.VerifySpec))) {
-			continue
-		}
-		if row.Verdict != "pass" || row.ProbeStatus != "ok" {
-			out.Reason = "incomplete_verification"
-			return out
-		}
-		verified = true
+	if !completeRuntimeBaseline(opts, in, live.VerifySpec, rows) {
+		out.Reason = "incomplete_verification"
+		return out
 	}
-	if !verified || opts.ConfigRevision == "" {
+	if opts.ConfigRevision == "" {
 		return out
 	}
 	if opts.ConfigRevision != p.Actions.Revision {
@@ -145,6 +136,49 @@ func runtimeDrift(opts diagnoseMCPToolsOptions, in diagnoseComponentInput, live 
 		out.Reason = "runtime_running"
 	}
 	return out
+}
+
+// Tag-scoped verification can succeed without checking runtime availability.
+// Require the full canonical component/spec row set for this host before using
+// that deployment as a baseline, even when the live runtime is stopped.
+func completeRuntimeBaseline(opts diagnoseMCPToolsOptions, in diagnoseComponentInput, verifySpec string, rows []store.RunEvidence) bool {
+	root := diagnoseWorkspaceRoot(opts)
+	loader, err := contract.NewLoader(root)
+	if err != nil {
+		return false
+	}
+	catalog, err := loader.LoadDefaultCatalog()
+	if err != nil {
+		return false
+	}
+	plans, err := delivery.PlanVerification(root, catalog, []string{in.Component})
+	if err != nil {
+		return false
+	}
+	pending := make(map[string]bool)
+	for _, plan := range plans {
+		if filepath.Clean(plan.SpecPath) == verifySpec {
+			for _, row := range plan.Rows {
+				pending[row.ID] = true
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return false
+	}
+	for _, row := range rows {
+		// Auto-verify stores the path relative to the deployment checkout or
+		// prefixed with its absolute root. Match the complete contract path.
+		spec := filepath.Clean(row.SpecPath)
+		if row.Host != in.Host || (spec != verifySpec && (!filepath.IsAbs(spec) || !strings.HasSuffix(spec, "/"+verifySpec))) {
+			continue
+		}
+		if row.Verdict != "pass" || row.ProbeStatus != "ok" {
+			return false
+		}
+		delete(pending, row.RowID)
+	}
+	return len(pending) == 0
 }
 
 func registerDeliveryInsights(server *mcp.Server, opts diagnoseMCPToolsOptions) {

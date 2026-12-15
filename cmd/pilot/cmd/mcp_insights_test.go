@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/contract"
+	"github.com/kjelly/pilot/internal/delivery"
 	"github.com/kjelly/pilot/internal/networkcheck"
 	"github.com/kjelly/pilot/internal/store"
 )
@@ -127,7 +129,29 @@ func TestMCPActionsOriginAndDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	const spec = "docs/verification/docker.md"
-	if err := w.AppendEvidence(ctx, []store.VerifyEvidence{{SpecPath: spec, Host: "a", Attempt: 1, OperationID: "obs", RowID: "C1", Command: "true", Expected: "ok", ProbeStatus: "ok", Verdict: "pass"}}); err != nil {
+	root := repoRootForTest(t)
+	loader, err := contract.NewLoader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := loader.LoadDefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := delivery.PlanVerification(root, catalog, []string{"docker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence []store.VerifyEvidence
+	for _, plan := range plans {
+		for _, row := range plan.Rows {
+			evidence = append(evidence, store.VerifyEvidence{SpecPath: plan.SpecPath, Host: "a", Attempt: 1, OperationID: "obs-" + row.ID, RowID: row.ID, Command: row.Command, Expected: row.Expected, ProbeStatus: "ok", Verdict: "pass"})
+		}
+	}
+	if len(evidence) < 2 {
+		t.Fatal("expected multi-row full verification evidence")
+	}
+	if err := w.AppendEvidence(ctx, evidence); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Finish(ctx, store.RunFinished{Outcome: "success"}); err != nil {
@@ -137,10 +161,10 @@ func TestMCPActionsOriginAndDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := projectOrigin(r, rows); !p.Known || *p.Actions != *a || p.EvidenceRows != 1 {
+	if p := projectOrigin(r, rows); !p.Known || *p.Actions != *a || p.EvidenceRows != len(evidence) {
 		t.Fatalf("lost origin %+v", p)
 	}
-	opts := diagnoseMCPToolsOptions{Environment: "prod", ConfigRevision: a.Revision}
+	opts := diagnoseMCPToolsOptions{WorkspaceDir: root, Environment: "prod", ConfigRevision: a.Revision}
 	in := diagnoseComponentInput{Host: "a", Component: "docker"}
 	live := diagnoseComponentOutput{Verdict: "healthy", RuntimeConfigured: true, RuntimeRunning: true, VerifySpec: spec}
 	check := func(want string) {
@@ -150,6 +174,29 @@ func TestMCPActionsOriginAndDrift(t *testing.T) {
 		}
 	}
 	check("IN_SYNC")
+	complete := slices.Clone(rows)
+	rows = rows[:1]
+	check("UNKNOWN")
+	// A count match made of repeated rows is still incomplete coverage.
+	rows = make([]store.RunEvidence, len(complete))
+	for i := range rows {
+		rows[i] = complete[0]
+	}
+	check("UNKNOWN")
+	rows = slices.Clone(complete)
+	rows[0].Verdict = "skip"
+	check("UNKNOWN")
+	rows[0].Verdict = "fail"
+	check("UNKNOWN")
+	rows[0].Verdict = "pass"
+	rows[0].ProbeStatus = "error"
+	check("UNKNOWN")
+	rows[0].ProbeStatus = "ok"
+	check("IN_SYNC")
+	workspace := opts.WorkspaceDir
+	opts.WorkspaceDir = t.TempDir()
+	check("UNKNOWN")
+	opts.WorkspaceDir = workspace
 	rows[0].SpecPath = "/pilot/" + spec
 	check("IN_SYNC")
 	rows[0].SpecPath = "/pilot/other/docker.md"
