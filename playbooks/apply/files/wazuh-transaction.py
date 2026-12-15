@@ -2569,6 +2569,62 @@ def imfile_id(data):
     return (v[0] ^ v[1] ^ v[2] ^ v[3]).to_bytes(8, 'little').hex()
 
 
+class FdRound:
+    """What the descriptors of ONE classification round of ONE process share (kjelly/pilot#589).
+
+    ReaderSource.fds() classifies a live FD table in rounds (kjelly/pilot#326). Two things belong to the round, not to a descriptor:
+
+    * The process's mount table. descriptor() used to parse /proc/<pid>/mountinfo once per descriptor (about 0.7 ms each, the
+      dominant cost of the scan, and the window in which another process changes the table); it is read once per round, when the
+      first descriptor that needs a mount row asks, and every row is looked up in that read. A row taken from it is never trusted
+      past the round: stale() reads the table again at the end of the round and names the descriptors whose classification relied on
+      a row that is no longer exactly what the process's table says, and fds() then treats the round as a changed round (the same
+      wait and retry as a changed listing), so a stale row can only cause a retry, never an acceptance. A mount id the first read
+      does not have causes one fresh read at once (a mount made since is normal); only an id the fresh read lacks too is unknown.
+      Only the rows that were USED are compared, so a mount change that no classification relied on cannot cause a refusal.
+    * How many of its descriptors needed the expensive stage (fdinfo and a mount row): the number FD_EXPENSIVE_BOUND bounds.
+    """
+
+    def __init__(self, folder):
+        self.path = Path(folder) / 'mountinfo'
+        self.table = None      # mount id -> the rows of that id, as of the last read of this round
+        self.used = {}         # mount id -> the distinct rows a classification of this round relied on
+        self.numbers = {}      # mount id -> the descriptor numbers that relied on it
+        self.expensive = 0     # the descriptors of this round that reached the expensive stage
+
+    def read(self):
+        rows = {}
+        for row in MountTable(self.path.read_text()).rows:
+            rows.setdefault(row['id'], []).append(row)
+        return rows
+
+    def row(self, number, mount):
+        """The single mount row of id ``mount`` with a filesystem root, or None: no such row (after one fresh read), more than one
+        row for the id, or a kernel object mount without a root. A row that is returned is remembered as used by ``number``."""
+        if self.table is None: self.table = self.read()
+        rows = self.table.get(mount)
+        if rows is None:
+            self.table = self.read()
+            rows = self.table.get(mount)
+        if rows is None or len(rows) != 1 or rows[0]['root'] is None:
+            return None
+        row = rows[0]
+        if row not in self.used.setdefault(mount, []): self.used[mount].append(row)
+        self.numbers.setdefault(mount, []).append(number)
+        return row
+
+    def stale(self):
+        """The descriptor numbers that relied on a row the process's mount table no longer has exactly as it was used (a fresh read)."""
+        if not self.used: return set()
+        fresh = self.read()
+        changed = set()
+        for mount, rows in self.used.items():
+            now = fresh.get(mount)
+            if now is None or len(now) != 1 or any(row != now[0] for row in rows):
+                changed.update(self.numbers[mount])
+        return changed
+
+
 class ReaderSource:
     """Fresh Docker-bound source closure; proc names never grant FD authority."""
 
@@ -2581,6 +2637,28 @@ class ReaderSource:
     # several processes churn. A test pins both constants so the bound is not enlarged quietly.
     FD_ROUNDS = 6
     FD_WAIT_FIRST = 0.05
+    # kjelly/pilot#589: two bounds on ONE process's FD table, each an always-refusal (never a skip: a descriptor that was not
+    # classified cannot be proved unrelated to the source). Neither is an inventory variable or a tunable (AGENTS.md 4.6).
+    # FD_EXPENSIVE_BOUND: the descriptors of ONE process, per round, that pass the cheap pre-filters of descriptor() (a regular file
+    # on the source's filesystem, or one in the source's inode groups or under its path) and so need fdinfo and a mount row. A
+    # healthy single-node OpenSearch Indexer has many: its data volume is on the same filesystem as the logs volume. Its default
+    # cluster.max_shards_per_node is 1000 (an upstream default, not verified on any one host) and one production Indexer measured
+    # about 9.5 descriptors per open shard (477 shards, about 4,550 descriptors), so a node at that default holds about 9,500;
+    # 16,384 leaves the headroom of merges, translogs and a few thousand more. The time envelope below is for exactly that kind of
+    # descriptor, one on the source's filesystem that is NOT related to the source: with one mount table read per round (FdRound)
+    # it costs about 0.07 to 0.1 ms (a local measurement: 16,001 of them in about 1.2 s), so a full round is about 1.2 to 1.7 s, no
+    # more than the 4,096 x about 0.73 ms (about 3 s) that the old per-descriptor mount parse accepted at its old bound. A descriptor
+    # that IS related to the source (an alias of an alerts file) takes the visible loop of descriptor(), which scans the host's whole
+    # mount table and stats through the process's root (about 0.9 ms, a local measurement; about 1.6 ms before this change): this
+    # bound does not make that envelope, and nothing bounds the sum over several processes. A process holding thousands of related
+    # descriptors is refused by the owner rules (unowned or orphan) after it is classified, so that cost is spent only on a stack
+    # that is already going to be refused.
+    # FD_TABLE_BOUND: the entries of the listing of /proc/<pid>/fd. A descriptor that fails the pre-filters costs only a stat and a
+    # readlink (about 0.011 ms), so 262,144 entries are about 3 s a round. The listing (ReaderSource.listing, through os.scandir)
+    # stops asking for entries once it has seen one more than the bound; the kernel batch already read when it stops is at most
+    # about 1,365 entries more of /proc/<pid>/fd (one 32 KiB getdents), not the whole table. 16 x FD_EXPENSIVE_BOUND.
+    FD_EXPENSIVE_BOUND = 16384
+    FD_TABLE_BOUND = 262144
     # How many changed descriptor numbers a refusal names (the rest are only counted): the message must stay inside typed_error's 300.
     FD_NAMES_SHOWN = 6
 
@@ -2654,8 +2732,14 @@ class ReaderSource:
             self.projection = self.mounts.project(self.source)
         return self.projection
 
-    def descriptor(self, pid, number, protected_reader=False, producer=False):
+    def descriptor(self, pid, number, protected_reader=False, producer=False, cycle=None):
+        """Classify one descriptor of ``pid``: its record, None when it cannot alias the source, or a Refused.
+
+        ``cycle`` is the FdRound of the scan this descriptor belongs to (fds() passes it, so the process's mount table is read once
+        per round and the expensive stage is counted); a caller that classifies one descriptor alone gets a round of its own.
+        """
         folder = self.proc / str(pid)
+        cycle = cycle or FdRound(folder)
         link = folder / 'fd' / number
         info = link.stat()
         if not stat.S_ISREG(info.st_mode): return None
@@ -2664,6 +2748,11 @@ class ReaderSource:
         if (key not in self.groups and str(os.major(info.st_dev)) + ':' + str(os.minor(info.st_dev)) != self.source_projection()[0]
                 and not name.startswith(str(self.source) + '/')):
             return None  # Different backing filesystem cannot alias this source.
+        # Only what reaches this point costs fdinfo and a mount row (kjelly/pilot#589): that is what FD_EXPENSIVE_BOUND bounds, and
+        # past it the scan refuses rather than skips, because an uncounted descriptor cannot be proved unrelated.
+        cycle.expensive += 1
+        if cycle.expensive > self.FD_EXPENSIVE_BOUND:
+            raise Refused(self.exceeds(pid, cycle.expensive, self.FD_EXPENSIVE_BOUND, 'classified'))
         raw = (folder / 'fdinfo' / number).read_text()
         fields = dict(line.split(':', 1) for line in raw.splitlines() if ':' in line)
         if not all(re.fullmatch(r'\s*[0-9]+\s*', fields.get(key, '')) for key in ('pos', 'mnt_id', 'ino')):
@@ -2673,11 +2762,9 @@ class ReaderSource:
         position, flags = int(fields['pos']), int(fields['flags'], 8)
         if position > (1 << 63) - 1 or int(fields['ino']) != info.st_ino:
             raise Refused('source FD inode/offset metadata differs')
-        table = MountTable((folder / 'mountinfo').read_text())
-        rows = [row for row in table.rows if row['id'] == fields['mnt_id'].strip()]
-        if len(rows) != 1 or rows[0]['root'] is None:
+        row = cycle.row(number, fields['mnt_id'].strip())
+        if row is None:
             raise Refused('source FD mount identity is unknown')
-        row = rows[0]
         device = str(os.major(info.st_dev)) + ':' + str(os.minor(info.st_dev))
         if row['device'] != device:
             raise Refused('source FD mount device differs from fstat')
@@ -2736,16 +2823,15 @@ class ReaderSource:
         if producer and reader:
             raise Refused('a native reader is never classified as a producer container')
         before = self.process(pid)
-        folder = self.proc / str(pid) / 'fd'
         moved, wait = set(), self.FD_WAIT_FIRST
         for attempt in range(self.FD_ROUNDS):
-            names = sorted(path.name for path in folder.iterdir())
-            if len(names) > 4096: raise Refused('source FD count exceeds bound')
+            names = self.listing(pid)
+            cycle = FdRound(self.proc / str(pid))
             result = []
             try:
                 for number in names:
                     if not number.isdecimal(): raise Refused('unknown source FD entry')
-                    value = self.descriptor(pid, number, reader, producer)
+                    value = self.descriptor(pid, number, reader, producer, cycle=cycle)
                     if value: result.append(value)
             except FileNotFoundError:
                 # A closed slot may vanish in a live FD table. A reused or
@@ -2759,14 +2845,36 @@ class ReaderSource:
             else:
                 if self.process(pid) != before:
                     raise Refused('source FD process changed during classification')
-                after = sorted(path.name for path in folder.iterdir())
-                if after == names:
+                # The end of the round: a mount row a classification relied on must still be what the process's table says
+                # (FdRound), exactly as the listing must still be the listing the round started from.
+                stale = cycle.stale()
+                after = self.listing(pid)
+                if after == names and not stale:
                     return result
                 moved.update(set(names) ^ set(after))
+                moved.update(stale)
             if attempt + 1 < self.FD_ROUNDS:
                 time.sleep(wait)
                 wait *= 2
         raise Refused(self.unsettled(pid, moved))
+
+    def listing(self, pid):
+        """The sorted entry names of a process's FD directory: the one place this class reads it.
+
+        A table with more than FD_TABLE_BOUND entries is refused as soon as it is seen to be, whatever the descriptors are: the
+        directory is read through os.scandir, entry by entry, so the loop never holds more than FD_TABLE_BOUND + 1 names and stops
+        asking for more at that point. (Path.iterdir() would not do: CPython 3.11 to 3.14 read the whole directory with os.listdir
+        before it yields the first entry.) What scandir cannot avoid is the batch that is already read: the kernel returns the
+        entries a getdents call fills its 32 KiB buffer with, about 1,365 of /proc/<pid>/fd, and only the entries the loop pulls
+        become Python objects. A refused table therefore costs at most one batch more than the bound, never the whole table.
+        """
+        names = []
+        with os.scandir(self.proc / str(pid) / 'fd') as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > self.FD_TABLE_BOUND:
+                    raise Refused(self.exceeds(pid, len(names), self.FD_TABLE_BOUND, 'table'))
+        return sorted(names)
 
     @staticmethod
     def label(value, limit):
@@ -2774,17 +2882,12 @@ class ReaderSource:
         text = re.sub(r'[^A-Za-z0-9._+:@/() -]', '?', value)
         return text if len(text) <= limit else '...' + text[len(text) - limit + 3:]
 
-    def unsettled(self, pid, moved):
-        """The refusal for a live FD table that did not settle in FD_ROUNDS rounds (kjelly/pilot#326).
+    def who(self, pid):
+        """``pid=<pid> comm=[<comm>] exe=[<exe>]`` for a refusal that names a process.
 
-        It names the process and the descriptor numbers that kept changing, so an operator can tell which process to look at. The
-        prefix is the fixed text the playbook and the hotfix already extract. Everything after it is built from five values and
-        nothing else: the pid, the process's comm and exe, the round count and the changed descriptor NUMBERS. comm and exe are
-        read best effort from this capability's own proc root ('?' when unreadable: the refusal must still be a Refused) and are
-        controlled by the process, so each is reduced to a typed_error-clean alphabet and cut; ``fds`` is the symmetric difference of
-        the two listings of a changed round, plus the slot being classified when a descriptor vanished (the ENOENT may have come from
-        that slot's fdinfo or mountinfo rather than from the link itself); cmdline, environ, cwd and the
-        targets of the FD links are never read. The result is at most 280 characters, inside typed_error's 300.
+        comm and exe are read best effort from this capability's own proc root ('?' when unreadable: the refusal must still be a
+        Refused) and are controlled by the process, so each is reduced to a typed_error-clean alphabet and cut; cmdline, environ, cwd and
+        the targets of the FD links are never read. At most 125 characters.
         """
         folder = self.proc / str(pid)
         try:
@@ -2795,12 +2898,35 @@ class ReaderSource:
             exe = os.readlink(folder / 'exe')
         except OSError:
             exe = ''
+        return 'pid=%s comm=[%s] exe=[%s]' % (self.label(str(pid), 10), self.label(comm, 16) or '?', self.label(exe, 80) or '?')
+
+    def exceeds(self, pid, count, bound, kind):
+        """The refusal for a process whose FD table is too big to classify in bounded time (kjelly/pilot#589).
+
+        The fixed prefix is the text the playbook and the hotfix already extract (and the one this refusal always had); what follows
+        names the process (who) and which bound was crossed: ``kind=table`` is the listing of the FD directory against
+        FD_TABLE_BOUND, ``kind=classified`` is the descriptors that reached the expensive stage against FD_EXPENSIVE_BOUND. The scan
+        stops at the first value over the bound, so ``count`` is that value (always bound + 1), not the size of the table. Built from
+        the process's pid, comm and exe and three integers or a fixed word, at most 220 characters, inside typed_error's 300.
+        """
+        return ('source FD count exceeds bound: %s count=%d bound=%d kind=%s' % (self.who(pid), count, bound, kind))
+
+    def unsettled(self, pid, moved):
+        """The refusal for a live FD table that did not settle in FD_ROUNDS rounds (kjelly/pilot#326).
+
+        It names the process and the descriptor numbers that kept changing, so an operator can tell which process to look at. The
+        prefix is the fixed text the playbook and the hotfix already extract. Everything after it is built from five values and
+        nothing else: the pid, the process's comm and exe (who), the round count and the changed descriptor NUMBERS. ``fds`` is the
+        symmetric difference of the two listings of a changed round, plus the slot being classified when a descriptor vanished (the
+        ENOENT may have come from that slot's fdinfo or mountinfo rather than from the link itself), plus the descriptors that relied
+        on a mount row that had changed by the end of the round (kjelly/pilot#589, FdRound). The result is at most 280 characters,
+        inside typed_error's 300.
+        """
         numbers = sorted(int(name) for name in moved if re.fullmatch(r'[0-9]{1,10}', name))
         shown = numbers[:self.FD_NAMES_SHOWN]
         listed = ','.join(map(str, shown)) + (',...' if len(moved) > len(shown) else '')
-        return ('source FD set changed during bounded classification: pid=%s comm=[%s] exe=[%s] rounds=%d fds=%s total=%d'
-                % (self.label(str(pid), 10), self.label(comm, 16) or '?', self.label(exe, 80) or '?',
-                   self.FD_ROUNDS, listed or '?', len(moved)))
+        return ('source FD set changed during bounded classification: %s rounds=%d fds=%s total=%d'
+                % (self.who(pid), self.FD_ROUNDS, listed or '?', len(moved)))
 
     def frozen(self, keys):
         result = {}
