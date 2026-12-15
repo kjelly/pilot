@@ -49,7 +49,7 @@ writer marker 與暫時金鑰（見 §5.3），所以預設寧可寬鬆。
 失敗處理是**順序與證明的承諾，不是 rollback**。停機當下 A 的三個容器的 restart policy 先記進 journal 再全部改成 `no`（官方 compose 是 `always`，不改的話冷備份期間
 docker 重啟會把停掉的 A 帶回來）。run 失敗時 rescue 在當下重新讀 A 上的 `migrated-away.json` 決定切換有沒有發生（讀不到就是「不知道」，什麼都不做）：
 
-- 沒有這個檔案：先移除 B 的容器並證明一個都不剩 → 再重新啟動 A 並證明三個容器都在 running、manager 與 indexer 都回應、restart policy 依 journal 還原（`resume-source`，證明之後才刪
+- 沒有這個檔案：先移除 B 的容器並證明一個都不剩 → 再重新啟動 A 並證明三個容器都在 running、manager 回應、indexer 至少 yellow、restart policy 依 journal 還原（`resume-source`，證明之後才刪
   A 上這次的冷備份與 journal）→ 最後清除 B 上這次建立的東西（連同 B 的 journal，`cleanup-target`），並釋放兩台的 writer。任何一步沒被證明（回傳碼加 helper 自己的回答），後面的步驟都不做，
   兩台的 writer claim 保留；journal 只在它對應的步驟被證明時才會被刪（A 的在 `resume-source`、B 的在 `cleanup-target`），所以沒被證明的步驟留下的 journal 還在，
   而 A 的 journal 是三個容器**原本 restart policy 的唯一記錄**（`stop-source` 先把原值寫進去才改成 `no`）；
@@ -122,7 +122,7 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
    `role` 要是 `source`，`policies` 要剛好有 `manager`、`indexer`、`dashboard` 三個 key（缺任何一個就依步驟 4 處理，不要只還原記得到的那幾個），值是 `docker update --restart=` 接受的字串（`always`、`unless-stopped`、`on-failure:3`……）。
 3. **啟動 A（依 indexer → manager → dashboard 的順序）並還原 restart policy，讀回確認：**
    ```bash
-   docker start single-node-wazuh.indexer-1     # 等 indexer 回應後再啟動下一個
+   docker start single-node-wazuh.indexer-1     # 等 indexer 的 _cluster/health 至少是 yellow 後再啟動下一個
    docker start single-node-wazuh.manager-1
    docker start single-node-wazuh.dashboard-1
    docker update --restart=<manager 的原值> single-node-wazuh.manager-1
@@ -169,9 +169,9 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 | 讀不到標記，不知道切換有沒有發生 | rescue 什麼都沒動：兩台各自檢查 A 的 `migrated-away.json`、兩邊的容器，A 與 B 不可同時執行 manager |
 | 沒有看到 rescue 的回報、或回報讀不到（含被 ansible-core 2.22 遮蔽） | 指令不知道狀態，等同「不知道」；不要重跑，依 §5.3 檢查 |
 
-**A 從未停止的 rescue（`stop-source` 在 claim 之下拒絕）。** 當 `stop-source` 因為 A 的狀態與確認的不同而拒絕時（§3），它還沒有寫 journal、改 restart policy 或停任何東西，但 run 仍然失敗，所以 rescue 照常執行同一條順序：B 的容器移除（B 上本來就沒有，證明為 `yes`）→ `resume-source` → `cleanup-target` → 移除暫時金鑰並釋放兩台的 claim。這時 `resume-source` 對一個**從未被停過**的 A 是「沒有這次 run 的 journal，所以不啟動任何東西、不改任何 restart policy」，只證明三個容器在跑、manager 與 indexer 有回應。所以：
+**A 從未停止的 rescue（`stop-source` 在 claim 之下拒絕）。** 當 `stop-source` 因為 A 的狀態與確認的不同而拒絕時（§3），它還沒有寫 journal、改 restart policy 或停任何東西，但 run 仍然失敗，所以 rescue 照常執行同一條順序：B 的容器移除（B 上本來就沒有，證明為 `yes`）→ `resume-source` → `cleanup-target` → 移除暫時金鑰並釋放兩台的 claim。這時 `resume-source` 對一個**從未被停過**的 A 是「沒有這次 run 的 journal，所以不啟動任何東西、不改任何 restart policy」，只證明三個容器在跑、manager 回應、indexer 至少 yellow。所以：
 
-- `PILOT_MIGRATE_RESCUE … source_resumed=yes` 的意思是「A 的三個容器在跑、manager 與 indexer 回應、restart policy 沒被改過或已還原」，**不是**「A 被重新啟動過」；指令的說法也是「A 的三個容器在跑、manager 與 indexer 回應：已證實」。
+- `PILOT_MIGRATE_RESCUE … source_resumed=yes` 的意思是「A 的三個容器在跑、manager 回應、indexer 至少 yellow、restart policy 沒被改過或已還原」，**不是**「A 被重新啟動過」；指令的說法是「A 的三個容器在跑、manager 與 indexer 回應：已證實」，其中 indexer 回應指 `_cluster/health` 回 HTTP 200 且 status 至少是 yellow（red 或讀不到 status 都不算），不是只要 HTTP 200。
 - `PILOT_MIGRATE_CLEANUP … source_journal=cleared` 在 A 根本沒有 journal 時仍可能出現：`cleared` 只代表**負責刪它的那一步（`resume-source`）被證實**，不代表曾經有一份 journal 被刪掉。
 - 完整的預期輸出是 `PILOT_MIGRATE_RESCUE cutover=no target_stopped=yes source_resumed=yes target_cleaned=yes claims_kept=no`，兩台的 claim 都已釋放，run 失敗並印出 typed 文字。
 
@@ -193,6 +193,24 @@ ansible-playbook 被殺時，`always` 區段不會執行：writer marker、B 上
 容量 gate）由 `internal/spec/wazuh_manager_migrate_bookkeeping_test.go` 以同樣的方式（連不上的主機用 ssh 連到關閉的連接埠）鎖住；helper 的每個動作由 `internal/spec/testdata/wazuh_manager_migrate_test.py` 鎖住。這些路徑中，下列已在 vm-target 實跑並記在 [evidence](../evidence/wazuh-manager-migrate-hotfix/LATEST.md)（每一項是在目前 candidate 還是在先前 candidate 上跑的，以 evidence 的兩張表為準，沒有重跑的項目寫明了沿用的理由與限制）：A 容量不足（Play A 與停機當下各一次）、B 收到的檔案被改一個 byte、B 啟動後失敗的 rescue 順序與 A 的 restart policy 讀回、
 B 停不下來、journal 損毀、journal 缺一個容器的 policy（`resume-source` 在啟動任何容器之前拒絕）、policy 還原失敗、回復已證實但釋放 claim 失敗、切換之後來源或目標連不上、空的 `active_agent_ids`、冷備份期間重啟 docker daemon。
 **尚未實跑**：controller 被殺或逾時（`always` 區段不執行）後的殘留、`rescue` 在連不上的主機上的行為、EL 目標。
+
+### 5.5 等待 indexer、manager 與還原後的 stack（kjelly/pilot#579）
+
+這個 helper 有四處在等剛啟動的 stack 恢復：`resume-source`（rescue 重新啟動 A 之後）等 indexer 與 manager、啟動 restart policy 還原之後再讀一次 indexer，
+以及 `start-target`（在 B 還原冷備份之後啟動 B 的 stack）。它們和 `pilot hotfix wazuh-manager-upgrade` 的 coordinator 用**同一段**等待程式
+（`playbooks/apply/files/wazuh-manager-migrate.py` 與 `wazuh-transaction.py` 裡逐字相同的區塊，細節見 [hotfix-wazuh-manager-upgrade.md](hotfix-wazuh-manager-upgrade.md) 的「等待 stack 恢復健康」）：
+
+- 「indexer 就緒」是 `GET /_cluster/health` 回 HTTP 200 **且** status 是 `yellow` 或 `green`；`red`、讀不到 status 或欄位格式不對都不算（以前只要 HTTP 200 就算，red 的 cluster 也會被當成就緒）。
+- 截止時間跟著 shard 進展走：`initializing_shards`、`relocating_shards`、`unassigned_shards` 變少或 `active_shards_percent_as_number` 變高就把截止時間順延成「進展時間 + 1200 秒」，
+  沒有進展滿 1200 秒就放棄，不論有沒有進展最多 3600 秒。`start-target` 原本固定 900 秒、`resume-source` 原本固定 600 秒，現在都是這個規則。
+- manager 沒有 shard 可看（`agent_control -l` 回得來就算就緒），所以它的等待只受 1200 秒的無進展上限限制。
+- 失敗的拒絕文字例如 `indexer readiness wait timed out after 1200 seconds (stalled); shards red 75.0% init=0 reloc=0 unassigned=3; last probe: the indexer is not at least yellow`，
+  `resume-source` 失敗時 journal 與冷備份照舊保留（這是上面 §5.3 的手動收尾的起點）。
+- 預設 `--timeout` 3h 涵蓋最壞的失敗路徑：`start-target` 最多 3600 秒、接著 rescue 的 indexer 等待最多 3600 秒、manager 等待最多 1200 秒，合計 8400 秒，剩下約 40 分鐘給冷備份、傳輸與還原以外的工作；
+  這個預設沒有改，`internal/spec` 的 `TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts` 鎖住 8400 秒加上 30 分鐘餘裕不超過它。
+  冷備份、傳輸與還原本身的時間隨資料量成長，沒有在這裡量過，仍然是操作者要自己評估的部分。
+- **限制**：沒有用真正在恢復中的 indexer 驗證；測試用模擬時鐘與 OpenSearch 文件形狀的 `_cluster/health`。red cluster 實際回的 HTTP 狀態碼沒有擷取，若不是 200，樣本讀不到、不算進展，
+  等待以沒有進展結束（fail closed）。
 
 ## 6. 驗收結果
 
