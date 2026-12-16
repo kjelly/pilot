@@ -360,13 +360,8 @@ func TestCoordinatorRefusalsReadAHealthWaitRefusalWhole(t *testing.T) {
 	}
 }
 
-// kjelly/pilot#589: the refusal of a process whose FD table is too big to classify names the process, the bound and which bound
-// (`pid=… comm=[…] exe=[…] count=N bound=B kind=…`). The reader takes it whole (brackets, equals signs, slashes), the fixed prefix
-// `source FD count exceeds bound` is the one it always had, and nothing about it says the stack was changed: it is a refusal in
-// the preview, before any change.
+// kjelly/pilot#604: a refusal of one descriptor ends with the process and the descriptor, and the reader takes the whole string.
 func TestCoordinatorRefusalsReadANamedFDRefusalWhole(t *testing.T) {
-	// kjelly/pilot#604: a refusal of one descriptor of a process now ends with the process and the descriptor, after the text the
-	// playbook and this package already extract; the whole string is what an operator needs to find the process.
 	data, err := os.ReadFile("testdata/ansible-coordinator-refusal-fd-named.txt")
 	if err != nil {
 		t.Fatal(err)
@@ -382,6 +377,10 @@ func TestCoordinatorRefusalsReadANamedFDRefusalWhole(t *testing.T) {
 	}
 }
 
+// kjelly/pilot#589: the refusal of a process whose FD table is too big to classify names the process, the bound and which bound
+// (`pid=… comm=[…] exe=[…] count=N bound=B kind=…`). The reader takes it whole (brackets, equals signs, slashes), the fixed prefix
+// `source FD count exceeds bound` is the one it always had, and nothing about it says the stack was changed: it is a refusal in
+// the preview, before any change.
 func TestCoordinatorRefusalsReadAnFDBoundRefusalWhole(t *testing.T) {
 	data, err := os.ReadFile("testdata/ansible-coordinator-refusal-fd-bound.txt")
 	if err != nil {

@@ -214,7 +214,8 @@ coordinator 在 admission、預覽、停機後的檢查與套用時，對主機�
   而且現在**指名 process 與 FD**：`central refused: <原本的文字>: pid=<pid> comm=[<名稱>] exe=[<路徑>] fd=<號碼>`（原本的文字是前綴，後面多了 process 與 FD 號碼，整串不超過 300 個字元）。
   適用的原本文字：`unknown source FD metadata`、`unknown source FD flags`、`source FD inode/offset metadata differs`、`source FD mount identity is unknown`、`source FD mount device differs from fstat`、
   `orphan or unknown protected source FD`、`source FD has an outside hardlink alias`、`native reader has a writable or opaque source FD`、`source FD mount does not expose a closed source alias`、
-  `source descriptor has no closed inode group`、`unknown non-alert native reader source group`、`unknown source FD entry`。處置：`ls -l /proc/<pid>/fd/<號碼>` 與 `cat /proc/<pid>/fdinfo/<號碼>` 看那個 process 握著什麼，再依該文字的意思處理；這些拒絕都發生在 admission 或預覽（還沒停機）時沒有改動任何東西。
+  `source descriptor has no closed inode group`、`unknown non-alert native reader source group`、`unknown source FD entry`。處置：`ls -l /proc/<pid>/fd/<號碼>` 與 `cat /proc/<pid>/fdinfo/<號碼>` 看那個 process 握著什麼，再依該文字的意思處理。在 admission 或預覽（還沒停機）時被拒絕，沒有改動任何東西，處理後重跑 `--preview-only` 即可；
+  同一個掃描在停機之後（`pause`、`cold_ready`、`resume`，回復路徑的 `rollback` 也會經過）也會執行，那種拒絕發生在停機之後，依 §5.6 處理（與下一節 #589 的說法相同）。
   `orphan or unknown protected source FD`（已被輪替刪除的 alerts 檔仍被握著，#592）刻意沒有放寬，只是現在看得出是誰。
 - mount id 被重用（核心會把最小的空 id 再發出去）、使得這一輪讀到的 mount table 與 FD 的 device 對不上時，coordinator 會重讀那個 process 的 mount table 一次再判斷；靠過期資料列做的判斷讓那一輪成為變動的一輪，不是拒絕；重讀之後仍對不上才是真的異常（`source FD mount device differs from fstat`，指名 process 與 FD）。
 - 「需要 fdinfo 與 mount 資料的 FD 數」的上限（下一節的 `FD_EXPENSIVE_BOUND`）現在是**每一段**各算一次：第二段新出現的 FD 不會讓一張剛好在上限的表超過上限。`FD_ROUNDS`、等待的排程與兩個上限都沒有改。

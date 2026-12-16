@@ -2941,6 +2941,9 @@ class ReaderSource:
         device, inode, kind = identity
         if kind != stat.S_IFREG: return False
         if (device, inode) in self.groups or self.device_name(device) == self.source_projection()[0]: return True
+        # This name clause never changes what descriptor() finally classifies as related (that needs the inode group or the source's
+        # device, both accepted above): it only affects the expensive counter and the refusal path of odd metadata, and is kept as the
+        # defensive check the pre-filter has always had.
         return link is not None and os.readlink(link).startswith(str(self.source) + '/')
 
     def descriptor(self, pid, number, protected_reader=False, producer=False, cycle=None):

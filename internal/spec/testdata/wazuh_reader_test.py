@@ -1383,6 +1383,26 @@ class FdTableSettlingTests(FdProcHarness):
                 self.assertEqual(run.rounds(202), 2, 'the replaced descriptor made round 1 a changed round')
                 self.assertSleeps(run, self.SCHEDULE[:1])
 
+    def test_a_related_descriptor_that_became_unrelated_is_a_change_and_its_stale_record_is_not_returned(self):
+        # ReaderSource.differences, the record -> quiet case: the number is in both listings and was a record in pass 1, and in pass 2
+        # it is a file that cannot alias the source (a pipe, a device node, ...). That is a changed round, so the record of pass 1 is
+        # not the answer: the round is done again and the settled one holds no record. (Control: an unrelated number that comes and
+        # goes is not a change, test_unrelated_churn_of_every_kind_is_accepted_in_one_round_without_waiting.)
+        for kind in self.QUIET:
+            with self.subTest(became=kind):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.related(world, folder, 60)
+                capability = self.capability(world)
+                self.assertEqual([record['fd'] for record in capability.fds(202)], ['60'])
+                def swap(pid, round):
+                    if round == 1: self.close(folder, 60); self.entry(world, folder, kind, 60)
+                with self.driven(after_classification=swap) as run:
+                    records = capability.fds(202)
+                self.assertEqual(records, [], 'the record of pass 1 is stale: the descriptor is no longer one of the source')
+                self.assertEqual(run.rounds(202), 2, 'a changed round, then the settled one')
+                self.assertSleeps(run, self.SCHEDULE[:1])
+
     def test_unrelated_churn_of_every_kind_is_accepted_in_one_round_without_waiting(self):
         # kjelly/pilot#604: Prometheus-like churn. Nothing in it can alias the source, so no round is a changed round, whatever comes
         # and goes between the two listings: before, this refused after six rounds.
@@ -2089,6 +2109,23 @@ class FdBoundTests(FdProcHarness):
         self.assertEqual(run.rounds(202), 1)
         self.assertSleeps(run, [])
 
+    def test_stale_compares_only_the_rows_of_the_descriptor_it_is_asked_about(self):
+        # FdRound.stale(number) is what ReaderSource.judge asks: a mount row that only ANOTHER descriptor relied on must not make this
+        # one's refusal a retry. Two descriptors rely on two different mount ids; only the second one's row changes.
+        world = self.world()
+        folder = self.quiet(world, 202)
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/var', '/mnt')))
+        device = w.ReaderSource.device_name(world.source.stat().st_dev)
+        cycle = w.FdRound(folder)
+        self.assertIsNotNone(cycle.row('10', '1', device))
+        self.assertIsNotNone(cycle.row('11', '2', device))
+        self.assertEqual((cycle.stale(), cycle.stale('10'), cycle.stale('11')), (set(), set(), set()), 'nothing changed: nothing is stale')
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/srv', '/mnt')))
+        self.assertEqual(cycle.stale(), {'11'}, 'the round names the one that relied on the row that changed')
+        self.assertEqual(cycle.stale('11'), {'11'}, 'asked about it, it is stale')
+        self.assertEqual(cycle.stale('10'), set(), 'asked about the one whose row did not change, it is not')
+        self.assertEqual(cycle.stale('99'), set(), 'a descriptor that relied on no row is never stale')
+
     def test_a_row_that_disappears_by_the_end_of_the_round_ends_as_an_unknown_mount(self):
         world = self.world()
         folder = self.quiet(world, 202)
@@ -2535,6 +2572,30 @@ class FdChurnTests(FdProcHarness):
                             with self.assertRaises(w.Refused) as caught:
                                 capability.judge(202, '10', False, False, cycle)
                             self.assertEqual(str(caught.exception), self.persistent(text, 202, 10))
+
+    def test_judge_turns_a_refusal_into_a_retry_only_for_a_mount_row_that_descriptor_relied_on(self):
+        # The refusal of a descriptor is a changed round when the mount row IT relied on has changed (FdRound.stale(number)), and a
+        # verdict when only another descriptor's row changed. Both descriptors are refused with the same persistent text.
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.related(world, folder, 10, 11)
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/var', '/mnt')))
+        capability = self.capability(world)
+        device = capability.device_name(world.source.stat().st_dev)
+        cycle = w.FdRound(folder)
+        changed = self.table(world, ('1', '/', '/'), ('2', '/srv', '/mnt'))
+        def refusing(pid, number, reader=False, producer=False, cycle=None):
+            cycle.seen[number] = capability.identity((folder / 'fd' / number).stat())
+            cycle.row(number, '1' if number == '10' else '2', device)       # what this descriptor's classification relied on
+            if number == '11': (folder / 'mountinfo').write_text(changed)  # ... and mount 2's row changes under descriptor 11 only
+            raise w.Refused('orphan or unknown protected source FD')
+        with mock.patch.object(capability, 'descriptor', side_effect=refusing):
+            self.assertEqual(capability.judge(202, '11', False, False, cycle)[0], 'moved',
+                             'its own row is no longer what the process says: a changed round')
+            with self.assertRaises(w.Refused) as caught:
+                capability.judge(202, '10', False, False, cycle)
+        self.assertEqual(str(caught.exception), self.persistent('orphan or unknown protected source FD', 202, 10),
+                         'its row did not change; the change of another descriptor\'s row does not clear its refusal')
 
     def test_judge_lets_a_refusal_that_names_its_process_through_as_it_is(self):
         world = self.world()

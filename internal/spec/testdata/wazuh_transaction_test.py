@@ -229,8 +229,10 @@ class TypedErrorContractTests(unittest.TestCase):
             # cwd and FD link targets are never read (FdTableSettlingTests.test_the_refusal_never_carries_what_it_must_not_read).
             ('ReaderSource.fds', 'self.unsettled(pid, moved)'),
             # kjelly/pilot#604: a refusal of ONE descriptor that is the same on every read, now naming the process and the descriptor.
-            # `text` is one of the fixed literals descriptor() raises (ReaderSourceClassificationGuardTests.test_every_refusal_of_a_
-            # descriptor_is_classified lists them and nothing else can reach judge()); pid is the caller's integer; `number` is the
+            # `text` is one of the fixed literals of descriptor() (ReaderSourceClassificationGuardTests.test_every_refusal_of_a_
+            # descriptor_is_classified lists them) or of the mount table descriptor() reads (MountTable: an unknown, non-canonical or
+            # empty host mount namespace, a path with no known enclosing host mount, ambiguous stacked mounts, a non-filesystem mount
+            # root); nothing else can reach judge(); pid is the caller's integer; `number` is the
             # decimal digits of an FD entry (or, for an entry that is not a number, the entry name as ReaderSource.label reduced it
             # to typed_error's alphabet and cut it); who() adds comm and exe the same way as every other naming refusal. At most 300
             # characters (FdChurnTests.test_the_named_refusal_is_typed_clean_bounded_and_read_whole_by_both_consumers).
@@ -683,8 +685,11 @@ class ReaderSourceClassificationGuardTests(unittest.TestCase):
     * fds() never compares two listings: see ProcListingComparisonGuardTests for the repo-wide rule.
 
     It reads text: it cannot see a refusal that is raised by a function descriptor() calls and that is not listed here (group() is the
-    one it calls today; process(), which fds() calls itself and which judge() never sees, keeps its own unnamed text), nor a table
-    that is edited together with the code. FdChurnTests drives each class.
+    one it classifies; the fixed literals of MountTable reach judge() as well, through source_projection(), mounts.project() and
+    FdRound.read(), and are not in this table: judge() refuses them at once and names the process like any other refusal, unless
+    the descriptor relied on a mount row that has changed since, which is a changed round for every refusal; process(), which fds()
+    calls itself and which judge() never sees, keeps its own unnamed text), nor a table that is edited together with the code.
+    FdChurnTests drives each class.
     """
     SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
     # Refused text -> why it is persistent. Each one is a property of what the process holds: it is the same on every read of the same

@@ -695,6 +695,27 @@ class LiveFdTableTests(LiveFdHarness):
             self.assertEqual(run.rounds(), 2)
             self.assertSleeps(run, self.SCHEDULE[:1])
 
+    def test_a_real_descriptor_swapped_from_the_source_to_something_unrelated_is_a_change_and_not_returned_stale(self):
+        # The other direction (record -> quiet): the number is in both listings, a record in pass 1 and a file that cannot alias the
+        # source in pass 2. The record of pass 1 is stale and must not be returned; the round is done again.
+        for into in ('an unrelated file of the same filesystem', 'a device node'):
+            with self.subTest(swapped_to=into), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); source, child = self.live(root)
+                unrelated = root / 'unrelated'
+                unrelated.write_bytes(b'not the source\n')
+                target = unrelated if into == 'an unrelated file of the same filesystem' else Path('/dev/null')
+                held = self.ask(child, 'open ' + str(source / 'alerts/alerts.json'))
+                capability = w.ReaderSource(source, root / 'private')
+                quiet = capability.fds(child.pid)
+                self.assertIn(held, [record['fd'] for record in quiet])
+                def swap(round):
+                    if round == 1: self.ask(child, 'swap %s %s' % (held, target))
+                with self.driven(capability, after=swap) as run:
+                    records = capability.fds(child.pid)
+                self.assertEqual(records, [record for record in quiet if record['fd'] != held])
+                self.assertEqual(run.rounds(), 2)
+                self.assertSleeps(run, self.SCHEDULE[:1])
+
     def test_a_real_process_that_opens_and_closes_the_source_all_the_time_is_still_not_settled(self):
         # What can alias the source and keeps changing is the one thing that is never accepted (fail closed).
         with tempfile.TemporaryDirectory() as temporary:
