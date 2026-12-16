@@ -191,6 +191,41 @@ reader 的 FD link count 比對不是這個情況的獨立兜底（它比的是�
 這一段的行為由本機的 Python harness 對真實檔案系統（含背景執行緒持續變動）鎖住，**沒有在 VM 或真實 Docker stack 上驗證**，target 上的結果以
 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
 
+### process 的 FD 表一直在變：無關的 process 不再讓 admission 被隨機拒絕（kjelly/pilot#604）
+
+coordinator 在 admission、預覽、停機後的檢查與套用時，對主機上每個 process 的 `/proc/<pid>/fd` 做同一件事：確認沒有不明的 process 握著 Wazuh 的 alerts 檔。舊版有兩個缺陷，
+都讓**與 Wazuh 完全無關**的忙碌 process（Prometheus、`wazuh-modulesd` 這類一直開關 socket 的 process）隨機拒絕整次 admission，重跑一次可能就過：
+
+1. 判斷「這張表穩定了」是把整個 `/proc/<pid>/fd` 的列表前後各讀一次，比較兩份**名單**。socket、pipe、匿名 inode 與不相干的檔案也在名單裡，任何一個在兩次讀取之間出現、消失或換了號碼，就是「沒穩定」；
+   六輪都沒穩定就拒絕 `source FD set changed during bounded classification`（Issue #604 的量測：同一個 process 以 0.25 秒間隔取樣 120 次，有 60 次的名單與前一次不同）。
+2. 同一個 FD 項目的兩次讀取（先 stat、再讀 fdinfo）不一致時立即拒絕：process 在兩次讀取之間把那個號碼關掉、重開成另一個檔案，就是這個樣子，但舊版把它當成異常
+   （`source FD inode/offset metadata differs`、`source FD mount identity is unknown`、`source FD mount device differs from fstat`、`source FD changed during classification`），而且沒有說是哪個 process。
+
+現在：
+
+- **只有「可能與 source 是同一個檔案」的 FD 會讓一輪成為「變動的一輪」**。一輪分兩段：第一段把名單上的每個 FD 分類，第二段重新列出名單，只對可能與 source 有關的 FD（source 的 inode 群組裡的檔案、
+  與 source 在同一個檔案系統上的一般檔案、名字在 source 路徑之下的檔案）與第一段無法分類的 FD 再分類一次；其餘的 FD（socket、pipe、匿名 inode、裝置、其他檔案系統的檔案）
+  只重新 stat 一次，確認那個號碼仍是同一個檔案。比較的是**分類後的記錄**（device、inode、flags、mount），不是名單：socket 與 pipe 的出現、消失、號碼被重用，**不是變動**，
+  一輪就通過、不等待。一個原本無關的號碼被換成指到 source 的檔案（`dup2`、關掉再重開）會被第二段的 stat 發現。
+- 與 source 有關的 FD 在兩段之間變了（記錄消失、新增、換成別的檔案、flags 或 mount 不同，或分類途中消失）才是變動的一輪，等待 0.05、0.1、0.2、0.4、0.8 秒後再來，共六輪（一個 process 最多多等 1.55 秒，與以前相同）。
+  六輪都沒穩定仍然拒絕，文字格式不變：`central refused: source FD set changed during bounded classification: pid=<pid> comm=[<名稱>] exe=[<路徑>] rounds=6 fds=<號碼…> total=<N>`；
+  差別是 `fds=` 只會列出可能與 source 有關的 FD 的號碼（以前會把 socket 的號碼也列進去）。看到這一句，表示那個 process 一直在開關**source 的檔案**（例如一直重開 `alerts.json` 的 `tail`），先結束它或等它穩定，再重跑 `--preview-only`。
+- 同一個項目的兩次讀取不一致時，coordinator 會再 stat 一次那個項目：變成另一個檔案或不見了，是變動的一輪（上面那一條）；**仍是同一個檔案**才是真的異常，立即拒絕，
+  而且現在**指名 process 與 FD**：`central refused: <原本的文字>: pid=<pid> comm=[<名稱>] exe=[<路徑>] fd=<號碼>`（原本的文字是前綴，後面多了 process 與 FD 號碼，整串不超過 300 個字元）。
+  適用的原本文字：`unknown source FD metadata`、`unknown source FD flags`、`source FD inode/offset metadata differs`、`source FD mount identity is unknown`、`source FD mount device differs from fstat`、
+  `orphan or unknown protected source FD`、`source FD has an outside hardlink alias`、`native reader has a writable or opaque source FD`、`source FD mount does not expose a closed source alias`、
+  `source descriptor has no closed inode group`、`unknown non-alert native reader source group`、`unknown source FD entry`。處置：`ls -l /proc/<pid>/fd/<號碼>` 與 `cat /proc/<pid>/fdinfo/<號碼>` 看那個 process 握著什麼，再依該文字的意思處理；這些拒絕都發生在 admission 或預覽（還沒停機）時沒有改動任何東西。
+  `orphan or unknown protected source FD`（已被輪替刪除的 alerts 檔仍被握著，#592）刻意沒有放寬，只是現在看得出是誰。
+- mount id 被重用（核心會把最小的空 id 再發出去）、使得這一輪讀到的 mount table 與 FD 的 device 對不上時，coordinator 會重讀那個 process 的 mount table 一次再判斷；靠過期資料列做的判斷讓那一輪成為變動的一輪，不是拒絕；重讀之後仍對不上才是真的異常（`source FD mount device differs from fstat`，指名 process 與 FD）。
+- 「需要 fdinfo 與 mount 資料的 FD 數」的上限（下一節的 `FD_EXPENSIVE_BOUND`）現在是**每一段**各算一次：第二段新出現的 FD 不會讓一張剛好在上限的表超過上限。`FD_ROUNDS`、等待的排程與兩個上限都沒有改。
+  第二段對每個無關的 FD 多一次 stat：本機量測約 0.005 ms（20,003 個 FD 共 0.106 秒），所以 262,144 個項目的表第二段約多 1.4 秒。
+
+**沒有改變、仍然是快照**：整個生命週期都落在同一段之內的 FD（開了又關）不會被看見，舊版也看不見；在第一次 stat 之前就消失的項目不處理；一個 process 在第二段進行中被換成另一個 process（pid 重用）
+只在兩段之間檢查一次。這個變更沒有放寬任何「同一個檔案、同一組讀取每次都一樣」的拒絕，也沒有動 `source_users()` 對 zombie 與無法讀取 `exe` 的 process 的處理（另案）。
+
+**限制**（記的是現狀）：這一段的行為由本機的 Python harness（合成的 /proc，以及真實 /proc 上的 child process：以 socketpair 高速開關、同檔案系統無關檔案的開關、source 的檔案反覆開關、號碼在 stat 與 fdinfo 之間被重用）與 Go 的 fixture 測試鎖住；
+production 主機上 FD 的實際變動速度、shard 規模的 Indexer 與 mount id 被重用的實際頻率沒有量測，target 上的結果以 [docs/evidence/wazuh-manager/LATEST.md](../evidence/wazuh-manager/LATEST.md) 為準。
+
 ### process 的 FD 表太大（coordinator 的 source FD 上限，kjelly/pilot#589）
 
 coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 process 打開的檔案（`/proc/<pid>/fd`），確認沒有不明的 process 握著 Wazuh 的 alerts 檔（§3 的「不明 process」）。
@@ -206,7 +241,7 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
   停下來時核心已經讀進緩衝的那一批項目不算（`/proc/<pid>/fd` 約 1,365 個、一次 32 KiB），所以**最多多讀一批**。本機以 strace 量過（Python 的 `os.scandir`，上限 100）：50,000 個項目的一般目錄與 20,000 個 FD 的 `/proc/<pid>/fd` 都只發出 1 次 `getdents64`，整張讀完則分別是 48 次與 19 次。
 - 兩個都是 coordinator 的常數，不是 `--timeout`，也不是 inventory 變數，沒有任何旗標可以調整。超過時**一律拒絕，不會略過那個 process**：沒有分類的 FD 無法證明與 source 無關。
 - 與 source 相關的 FD（握著現行 alerts 檔的主機 process、已被刪除而沒有名字的檔案、producer 持有的非 alert 的已刪除 log）不論在表中的哪個位置，分類都與以前相同，
-  拒絕的文字也相同（`unowned process retains a Wazuh producer source FD`、`orphan or unknown protected source FD`）。
+  拒絕的原因也相同（`unowned process retains a Wazuh producer source FD`、`orphan or unknown protected source FD`；後者從 #604 起指名 process 與 FD，見上一節）。
 
 超過上限時的拒絕文字：
 
@@ -220,7 +255,7 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
   這個上限是固定常數，沒有旗標或變數可以調整：更大的 stack 仍然會被拒絕並指名 process，請把拒絕文字回報（kjelly/pilot#589）。
   在 admission 與預覽（還沒停機）時被拒絕，沒有改動任何東西（**例外**：FD 超過 8192 的 process 會讓預覽清理 helper 也拒絕並留下 host writer 與預覽 scope，見下面的限制 (1)）。同一個掃描在 pause、cold_ready 與 resume 時也會執行，那時是套用階段、Indexer 已經停止；
   admission 通過之後才有某個 process 長到超過上限的情況沒有演練過，那種拒絕發生在停機之後，依 §5.6 處理。
-- 同一個 process 的 FD 在掃描期間一直新增或關閉、整輪都沒穩定時，拒絕的是另一句 `source FD set changed during bounded classification`（#326，文字與以前相同），不是這一句。
+- 同一個 process 的 FD 在掃描期間一直新增或關閉、整輪都沒穩定時，拒絕的是另一句 `source FD set changed during bounded classification`（#326；#604 起只算可能與 source 有關的 FD，見上一節），不是這一句。
 
 **限制**（記的是現狀）：(1) 預覽用的 helper（`playbooks/files/pilot-wazuh-delivery` 的預覽清理，位元組被 #502 釘住）有自己另一組固定的上限（8192 個 process、一個 process 8192 個 FD、一個 cmdline 65536 位元組），
 這一次沒有改；一台 FD 數超過 8192 的 process 仍可能讓那個 helper 的預覽清理拒絕，而且那個拒絕可能讓 host writer 留在主機上（追蹤：kjelly/pilot#593）。這一點已在 target 上用一個 17,000 個 FD 的 process 觀察到（修正前與修正後的結果相同）：預覽拒絕之後主機留著 `writer-active.json` 與一個預覽 scope，之後的 hotfix 在唯讀偵測就被 `active Wazuh writer prevents a stable external read` 拒絕；CLI 仍印「沒有變更任何東西」，那一句在這種情況不成立。復原這個狀態沒有演練過。
@@ -255,7 +290,7 @@ target 上實際跑過什麼，以 [docs/evidence/wazuh-manager/LATEST.md](../ev
 |------|------------------------|------------|
 | 有不明的 process 持有 `alerts.json`：主機上的 `tail -F`，或 `docker exec` 進 `pilot-promtail` 起的 shell（同一個 cgroup、但不是容器的 init process，不被接納） | `central refused: unowned process retains a Wazuh producer source FD` | 沒有改動。結束那個 process（或等它結束）後重跑 `--preview-only` |
 | 登記的容器身分或形狀不符：image 倉庫不同、privileged、logs 掛載不是唯讀同路徑 bind 或有多個與 stack 重疊的 mount、init process 的 FD 可寫、不透明或在可寫 mount 上、admission 之後容器被改動、名稱查詢回傳多個容器 | `central refused: known source observer does not match its registered identity`、`central refused: known source observer holds a writable or opaque source FD or one on a writable mount`、`central refused: known source observer changed during source exclusion`、`central refused: known source observer name is ambiguous` | 沒有改動。用 `docker inspect pilot-promtail` 對照 §2 的條件；不符的容器先用 log-shipping 的一般部署重建成登記的形狀，或自行移除該容器（升級後再部署 log-shipping），再重跑 `--preview-only` |
-| 剛過 UTC 00:00 的 Wazuh alerts 輪替之後，持有檔案的 process（含 `pilot-promtail`）還握著已被輪替掉、沒有名字的舊檔案（短暫，預期會發生；持續多久沒有量測） | `central refused: orphan or unknown protected source FD` | 沒有改動。稍後重跑 `--preview-only`。orphan 的判斷刻意不為觀察者放寬，不要為此改 coordinator；任何其他 process 持有不明或已無名字的 alerts 檔也是這個訊息 |
+| 剛過 UTC 00:00 的 Wazuh alerts 輪替之後，持有檔案的 process（含 `pilot-promtail`）還握著已被輪替掉、沒有名字的舊檔案（短暫，預期會發生；持續多久沒有量測） | `central refused: orphan or unknown protected source FD: pid=<pid> comm=[<名稱>] exe=[<路徑>] fd=<號碼>` | 沒有改動。稍後重跑 `--preview-only`。orphan 的判斷刻意不為觀察者放寬，不要為此改 coordinator；任何其他 process 持有不明或已無名字的 alerts 檔也是這個訊息 |
 | 套用已經開始、`docker stop` 之前，觀察者被改動（`known source observer changed since it was admitted`：例如被改名、換 image、加 privileged、logs 掛載不見，或被重建成不符登記形狀的容器；admission 之後可能隔了數個 image 下載的時間。若被重建成符合登記形狀、正在執行且接在目前 `_data` 的容器，coordinator 會自行回復並接受它，是下一列的 FAILED 文字，不需要 break-glass） | `central refused: central upgrade failed and was recovered, but a known source observer it stopped did not restart; journal retained`（文字說它「停止過」，實際上這種情況它**沒有被停止也沒有被啟動**；內層原因接在後面的 ` \| caused by: ` 之後，內層若不是 coordinator 自己的 typed 拒絕〔例如 `docker` 指令失敗〕只顯示 `non-refusal error`，內容刻意不印，要自己看容器） | stack 沒有被動過（回到 4.14.1，沒有留下新容器），但 journal 與 host writer 保留，一般 apply 與 hotfix 都被拒絕，**需要 §5.5 的 break-glass**（`wazuh_recover=true`）：先用 `docker inspect pilot-promtail` 找出被改動的地方並修好或用 log-shipping 的一般部署重建，再跑回復指令 |
 | 套用已經開始、停止 stack 之前，`docker stop` 後觀察者仍在執行（`known source observer did not stop`），或停止後它的 process 仍持有 alerts 檔 | `central refused: central upgrade failed; previous images, data and availability recovered \| caused by: <失敗的原因>` | coordinator 自己回復舊 stack；觀察者若已停止就重啟，若根本沒停就確認它仍在執行並接在目前的 `_data`（不需要 break-glass）。回復後重跑前，先檢查 `pilot-promtail` 為什麼停不下來。回復時重啟失敗則是 §5.5 的情形 |
 
