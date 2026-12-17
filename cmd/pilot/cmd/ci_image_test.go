@@ -328,6 +328,24 @@ func readPilotCLIDockerfile(t *testing.T) string {
 	return string(df)
 }
 
+func TestCIImageRevisionIndependentLayers(t *testing.T) {
+	builder, runtimeStage, ok := strings.Cut(readPilotCLIDockerfile(t), " AS runtime\n")
+	if !ok {
+		t.Fatal("missing runtime stage")
+	}
+	for _, stage := range []struct{ name, source, lastStable, firstVersioned string }{
+		{"builder", builder, "-o /out/pilot-linux-amd64", "-X main.commit="},
+		{"runtime", runtimeStage, "ansible-galaxy collection install", "LABEL org.opencontainers.image.revision="},
+	} {
+		stable := strings.Index(stage.source, stage.lastStable)
+		arg := strings.Index(stage.source, "\nARG ")
+		versioned := strings.Index(stage.source, stage.firstVersioned)
+		if stable < 0 || arg <= stable || versioned <= arg {
+			t.Errorf("%s: declare version arguments after %q and before %q", stage.name, stage.lastStable, stage.firstVersioned)
+		}
+	}
+}
+
 func TestCIImageBuildArgsMatchDockerfileARGs(t *testing.T) {
 	if msg := checkCIImageBuildArgs(readCIYAML(t), readPilotCLIDockerfile(t)); msg != "" {
 		t.Fatal(msg)

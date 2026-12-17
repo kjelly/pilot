@@ -236,6 +236,13 @@ enforce、`pilot-cli image` job 或其他與 Go 測試無關的原因變紅，�
 artifact 的 run，核對會拒絕整個 run，更新印出原因並改用下一個 run，不會把失敗分片的
 量測帶進權重。rest 分片沒有權重，artifact 不會被下載，它的結果不影響是否採用。
 
+[每週更新權重](.github/workflows/ci-go-weights.yml) 在台北時間週五 06:17 執行，
+也可在 Actions 選 main 手動觸發。它沿用上述來源驗證與中位數計算，接著執行
+`make ci-workflow-test`。驗證失敗時不發布。權重有變時，以檔案內容雜湊命名
+`ci/go-weights-…` 分支，同一份結果重跑會沿用分支。從該次執行的 Summary
+開啟比較頁，確認只更新權重後建立 PR，通過完整 CI 並合併後才生效。
+若已有更新的候選分支，請只採用最新一份。
+
 main 變紅時的處理步驟：
 
 1. 跑 `make ci-go-weights-refresh`，確認輸出採用的 run 與略過的 run（及原因）。
