@@ -19,7 +19,7 @@ hostCardinality: exactly-one
 resources: {minCPU: 1, minRAMMiB: 256, minDiskGiB: 5}
 groupVars:
   - {name: agent_controller_artifact_path, type: string, required: true, secret: false}
-  - {name: agent_controller_artifact_sha256, type: string, required: true, secret: false, validation: "^[a-f0-9]{64}$"}
+  - {name: agent_controller_artifact_sha256, type: string, required: false, default: "", secret: false, validation: "^$|^[a-f0-9]{64}$"}
   - {name: agent_controller_webhook_secret, type: string, required: true, secret: true}
   - {name: agent_controller_listen_port, type: integer, required: false, default: 8090, secret: false}
   - {name: agent_controller_max_concurrent_runs, type: integer, required: false, default: 4, secret: false}

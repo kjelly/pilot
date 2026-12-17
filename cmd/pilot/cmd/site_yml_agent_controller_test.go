@@ -137,6 +137,22 @@ func TestSiteYMLAgentControllerSelectedWhenAssigned(t *testing.T) {
 func TestSiteYMLAgentControllerUnassignedChangesNothing(t *testing.T) {
 	loadRealCatalogForSiteTests(t) // PILOT_ROOT for the helpers below; each subtest picks its own root
 	before := repoRootWithoutAgentControllerImport(t)
+	// The two roots differ exactly where the change is: the real one imports
+	// agent-controller, the rebuilt "before" does not.
+	realSite, err := os.ReadFile(filepath.Join(repoRootForTest(t), "playbooks", "site.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSite, err := os.ReadFile(filepath.Join(before, "playbooks", "site.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(realSite), "apply/agent-controller-apply.yml") {
+		t.Fatal("premise: the real playbooks/site.yml must import agent-controller")
+	}
+	if strings.Contains(string(beforeSite), "apply/agent-controller-apply.yml") {
+		t.Fatal("premise: the rebuilt \"before\" site.yml must not import agent-controller")
+	}
 
 	groups := day2RolesInventory()
 	groups["reverse-proxy"] = []string{"r1"}
@@ -462,15 +478,16 @@ func TestSiteYMLAgentControllerTagsSelectItsTasksInAnsible(t *testing.T) {
 
 // agentControllerInputs are the inputs the contract preflight requires of
 // agent-controller and host-monitoring, as `ansible-inventory --list` reports
-// them for the hosts that carry them. Only the shape is real: the artifact
-// checksum is not of any binary, and the secrets are random per run and never
-// leave the test (nothing here writes them to a file in the repository).
+// them for the hosts that carry them. agent_controller_artifact_sha256 is left
+// out on purpose: it is optional (the play reads the packaged sidecar, #362), so
+// the CLI run below is also the proof that `pilot deploy`'s preflight no longer
+// asks for it. The secrets are random per run and never leave the test (nothing
+// here writes them to a file in the repository).
 func agentControllerInputs(t *testing.T) map[string]map[string]any {
 	t.Helper()
 	return map[string]map[string]any{
 		"a1": {
 			"agent_controller_artifact_path":    "dist/pilot-agent-controller-linux-amd64",
-			"agent_controller_artifact_sha256":  strings.Repeat("ab", 32),
 			"agent_controller_webhook_secret":   lintRunSentinel(t),
 			"node_exporter_basic_auth_password": lintRunSentinel(t),
 		},
@@ -587,8 +604,9 @@ const (
 // real one except that contracts/agent-controller.yaml has `site.tags: []` and
 // playbooks/site.yml has no agent-controller import: the state before this
 // change. Everything else is a symlink to the real tree, so a comparison
-// between the two roots can only differ through those two edits. On a tree
-// that already lacks them (the base) the roots are identical.
+// between the two roots can only differ through those two edits. Both edits
+// must really happen: a tree that lacks the import or the site.tags (the base)
+// fails the premise instead of comparing two identical roots.
 func repoRootWithoutAgentControllerImport(t *testing.T) string {
 	t.Helper()
 	real := repoRootForTest(t)
@@ -622,7 +640,13 @@ func repoRootWithoutAgentControllerImport(t *testing.T) string {
 			t.Fatal(err)
 		}
 		if entry.Name() == "agent-controller.yaml" {
+			if n := strings.Count(string(data), agentControllerSiteTags); n != 1 {
+				t.Fatalf("premise: contracts/agent-controller.yaml has %d occurrence(s) of %q, want 1", n, agentControllerSiteTags)
+			}
 			data = []byte(strings.Replace(string(data), agentControllerSiteTags, "tags: []", 1))
+			if strings.Contains(string(data), agentControllerSiteTags) {
+				t.Fatal("the stripped contract still carries the agent-controller site.tags")
+			}
 		}
 		if err := os.WriteFile(filepath.Join(alt, "contracts", entry.Name()), data, 0o644); err != nil {
 			t.Fatal(err)
@@ -649,7 +673,14 @@ func repoRootWithoutAgentControllerImport(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(alt, "playbooks", "site.yml"), []byte(strings.Replace(string(site), agentControllerImportBlock, "", 1)), 0o644); err != nil {
+	if n := strings.Count(string(site), agentControllerImportBlock); n != 1 {
+		t.Fatalf("premise: playbooks/site.yml has %d occurrence(s) of the agent-controller import block, want 1", n)
+	}
+	stripped := strings.Replace(string(site), agentControllerImportBlock, "", 1)
+	if strings.Contains(stripped, "apply/agent-controller-apply.yml") {
+		t.Fatal("the stripped site.yml still imports agent-controller")
+	}
+	if err := os.WriteFile(filepath.Join(alt, "playbooks", "site.yml"), []byte(stripped), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return alt

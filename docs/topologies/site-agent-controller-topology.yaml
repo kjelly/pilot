@@ -27,9 +27,10 @@
 #
 # <vars file> is a vault-style YAML file outside this repository that holds
 # node_exporter_basic_auth_password (host-monitoring), agent_controller_webhook_secret
-# and the two agent-controller inputs agent_controller_artifact_path and
-# agent_controller_artifact_sha256 (the path of a built
-# dist/pilot-agent-controller-linux-amd64 and the SHA-256 of that file).
+# and agent_controller_artifact_path (the path of a binary built by
+# scripts/build-agent-controller.sh, which writes the <binary>.sha256 sidecar the
+# play resolves the checksum from). agent_controller_artifact_sha256 is optional:
+# leave it out for the sidecar resolution; an explicit pin is compared strictly.
 # None of those values is in this repository.
 #
 # Only agent-controller and host-monitoring are verified here: the two roles

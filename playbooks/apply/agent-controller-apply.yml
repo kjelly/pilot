@@ -20,8 +20,10 @@
 #   go run ./cmd/pilot vm-target run --name agentctl --sandbox \
 #       playbooks/apply/agent-controller-apply.yml --check --diff \
 #       -e agent_controller_artifact_path=dist/pilot-agent-controller-linux-amd64 \
-#       -e agent_controller_artifact_sha256=<sha256> \
 #       -e agent_controller_webhook_secret=<secret>
+#   (agent_controller_artifact_sha256 is optional: when it is not set the play
+#   reads the packaged <artifact>.sha256 sidecar, exactly like
+#   detection-engine-apply.yml; an explicit pin is still compared strictly.)
 #
 # Variables: see docs/verification/agent-controller.md §1.5 and
 # contracts/agent-controller.yaml's groupVars.
@@ -59,8 +61,10 @@
     # agent_controller_artifact_path / agent_controller_artifact_sha256 /
     # agent_controller_webhook_secret are DELIBERATELY NOT declared here
     # (same "no shadowing default" reasoning as detection-engine-
-    # apply.yml's own artifact vars) — all three are required and gated
-    # below; a hardcoded default here would silently defeat that gate.
+    # apply.yml's own artifact vars). The path and the secret are required and
+    # gated below; the sha256 is optional (contract default "") and resolved
+    # below from the packaged sidecar when it is not set. A hardcoded default
+    # here would silently defeat those gates, and would outrank group_vars.
 
   pre_tasks:
     - name: "Gate: staging or prod requires explicit confirm"
@@ -157,20 +161,19 @@
           in the same run.
       tags: [always]
 
-    - name: "Gate: artifact path/sha256/webhook secret are supplied"
+    - name: "Gate: artifact path and webhook secret are supplied"
       ansible.builtin.assert:
         that:
           - agent_controller_artifact_path is defined
           - agent_controller_artifact_path | length > 0
-          - agent_controller_artifact_sha256 is defined
-          - agent_controller_artifact_sha256 | length > 0
           - agent_controller_webhook_secret is defined
           - agent_controller_webhook_secret | length > 0
         fail_msg: >-
-          agent_controller_artifact_path, agent_controller_artifact_sha256,
-          and agent_controller_webhook_secret are all required — build with
-          scripts/build-agent-controller.sh first; unauthenticated webhooks
-          must fail closed (spec §5), so there is no default secret.
+          agent_controller_artifact_path and agent_controller_webhook_secret
+          are both required — build with scripts/build-agent-controller.sh
+          first; unauthenticated webhooks must fail closed (spec §5), so there
+          is no default secret. (agent_controller_artifact_sha256 is optional:
+          it falls back to the packaged <artifact>.sha256 sidecar.)
       no_log: true
       tags: [always]
 
@@ -199,6 +202,18 @@
              else (playbook_dir ~ '/../../' ~ agent_controller_artifact_path) }}
       tags: [always]
 
+    # The sidecar scripts/build-agent-controller.sh writes next to the binary
+    # (`sha256sum <binary> > <binary>.sha256`) and the pilot-cli image ships. The
+    # image's binary is built with the image's own git sha, so no static pin
+    # can survive an image upgrade: without this fallback every routine
+    # site-wide deploy after an upgrade failed the gate below (kjelly/pilot#362).
+    # An explicit agent_controller_artifact_sha256 is still honoured and still
+    # compared strictly with the binary.
+    - name: "Resolve the packaged artifact checksum sidecar path"
+      ansible.builtin.set_fact:
+        agent_controller_artifact_checksum_path: "{{ agent_controller_artifact_abs_path }}.sha256"
+      tags: [always]
+
     - name: "Gate: artifact exists on the controller"
       ansible.builtin.stat:
         path: "{{ agent_controller_artifact_abs_path }}"
@@ -207,6 +222,50 @@
       become: false
       run_once: true
       register: agent_controller_artifact_stat
+      tags: [always]
+
+    - name: "Gate: inspect the packaged artifact checksum sidecar"
+      ansible.builtin.stat:
+        path: "{{ agent_controller_artifact_checksum_path }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      register: agent_controller_artifact_checksum_stat
+      tags: [always]
+
+    # Only when no pin is set. The leading 64 lowercase hex digits followed by
+    # whitespace or the end of the file are the checksum (`sha256sum` output is
+    # "<hex>  <path>"); anything else resolves to '' and fails the next gate,
+    # which says why.
+    - name: "Auto-resolve artifact SHA256 from the adjacent sidecar"
+      ansible.builtin.set_fact:
+        agent_controller_artifact_sha256: >-
+          {{ lookup('ansible.builtin.file', agent_controller_artifact_checksum_path)
+             | trim | regex_search('^[a-f0-9]{64}(?=\s|$)') | default('', true) }}
+      when:
+        - agent_controller_artifact_sha256 | default('', true) | length == 0
+        - agent_controller_artifact_checksum_stat.stat.get('exists', false)
+      tags: [always]
+
+    - name: "Gate: an artifact SHA256 is available (supplied pin or packaged sidecar)"
+      ansible.builtin.assert:
+        that:
+          - (agent_controller_artifact_sha256 | default('', true)) is match('^[a-f0-9]{64}$')
+        fail_msg: >-
+          {{ ('agent_controller_artifact_sha256 is set to '
+              ~ agent_controller_artifact_sha256
+              ~ ', which is not 64 lowercase hex digits')
+             if (agent_controller_artifact_sha256 | default('', true) | length > 0)
+             else ('agent_controller_artifact_sha256 is not set and the packaged sidecar '
+                   ~ agent_controller_artifact_checksum_path
+                   ~ (' does not exist'
+                      if not agent_controller_artifact_checksum_stat.stat.get('exists', false)
+                      else (' does not start with 64 lowercase hex digits, or the empty value'
+                            ~ ' was passed with -e, which outranks the sidecar: do not pass an empty'
+                            ~ ' agent_controller_artifact_sha256 with -e'))) }}.
+          Build with scripts/build-agent-controller.sh (it writes the
+          sidecar) or set agent_controller_artifact_sha256 explicitly.
+      run_once: true
       tags: [always]
 
     - name: "Gate: controller-side artifact exists and its SHA256 matches"
@@ -218,7 +277,9 @@
           controller artifact {{ agent_controller_artifact_abs_path }} is
           missing or its SHA256 ({{ agent_controller_artifact_stat.stat.get('checksum', 'MISSING') }})
           does not match agent_controller_artifact_sha256
-          ({{ agent_controller_artifact_sha256 }}).
+          ({{ agent_controller_artifact_sha256 }}; the supplied pin, or the one
+          read from the packaged sidecar {{ agent_controller_artifact_checksum_path }}
+          when none was supplied).
       run_once: true
       tags: [always]
 

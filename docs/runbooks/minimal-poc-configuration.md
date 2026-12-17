@@ -180,7 +180,7 @@ group vars 明確填入 `nexus` 的 IP。Site-wide deploy 仍必須先確認這�
 |---|---|---|---|
 | `freeipa-server-replica` | `group_vars/freeipa.yml` | 沿用 §2.1 的 `freeipa_server_ip` | replica 與 primary 共用 `freeipa` 設定；`freeipa_replica_fqdn` 可省略時用預設 `ipa2.<freeipa_domain>`，拓撲已把 `freeipa-replica` 以這個名字寫進其他節點的 `/etc/hosts` |
 | `dns` | 無 | 全部有預設 | `dns_upstream` 預設 `1.1.1.1`；FreeIPA 內部網域自動送到 FreeIPA。沒有外網的環境要改成 lab 內可達的 upstream（staging 的 `dns.yml` 也只有註解） |
-| `agent-controller` | `group_vars/agent-controller.yml` | `agent_controller_artifact_path: dist/pilot-agent-controller-linux-amd64`、`agent_controller_artifact_sha256: <dist 內 .sha256 檔的值>` | `agent_controller_dispatcher_kind` 保持預設 `fake`（沒有外部 Agent Runtime）；`site.yml` 在 `host-monitoring` 與 `log-shipping` 之後依主機角色套用它：`nexus` 在 `agent-controller` group，site-wide deploy 就會安裝，不需要 `--show-experimental`（那個旗標只管單一元件 `pilot deploy --component agent-controller`）；重建 `dist/` 的 binary 之後要同步更新 `agent_controller_artifact_sha256`，否則全站部署在這個 play 的 gate 失敗（`pilot reconcile` 的 day-2 清單沒有它） |
+| `agent-controller` | `group_vars/agent-controller.yml` | `agent_controller_artifact_path: dist/pilot-agent-controller-linux-amd64`（`agent_controller_artifact_sha256` 可省略：play 讀 `dist/` 內的 `.sha256` sidecar；設了就嚴格比對） | `agent_controller_dispatcher_kind` 保持預設 `fake`（沒有外部 Agent Runtime）；`site.yml` 在 `host-monitoring` 與 `log-shipping` 之後依主機角色套用它：`nexus` 在 `agent-controller` group，site-wide deploy 就會安裝，不需要 `--show-experimental`（那個旗標只管單一元件 `pilot deploy --component agent-controller`）；`agent_controller_artifact_sha256` 沒設時 play 讀 `dist/` 內的 `.sha256` sidecar（image 內的 binary 每次 build 的 SHA256 都不同，所以不需要手動同步；明確設定的值與 binary 不符才會失敗）（`pilot reconcile` 的 day-2 清單沒有它） |
 | `agent-controller` | `.vault/main.yaml` | `agent_controller_webhook_secret` | Alertmanager 送 webhook 的 bearer token |
 | `detection-engine` | `group_vars/detection-engine.yml` | `detection_engine_artifact_path: dist/pilot-detection-engine-linux-amd64`、`detection_metrics_source_host`／`detection_alertmanager_target_host`：`nexus` 的 IP | `detection_model_provider_enabled` 保持預設 `false`：staging 用的 FLM／Ollama 服務在 PoC 沒有；contract 標為 opt-in，但 `site.yml` 有 import 它，site-wide deploy 會套用（要單獨部署時用 `pilot deploy` 選 `detection-engine`，不是 `pilot reconcile`） |
 | `pilot-access-gateway` | `host_vars/bastion.yml` | `gateway_id: poc-bastion`、`gateway_scope: all`（比照 prod `bastion-test`） | 另需 `pilot_binary_path: dist/pilot-linux-amd64`、`pilot_access_gateway_binary_path: dist/pilot-access-gateway-linux-amd64`，以及 vault 的 `ipa_admin_password` |
@@ -402,8 +402,9 @@ kjelly/pilot#195 已修）也由 `site.yml` 依主機角色套用，在 `host-mo
 textfile 目錄）、`log-shipping` 之後：`nexus` 在 `agent-controller` group，site-wide deployment 就會安裝它，
 **不需要 `--show-experimental`**（契約仍是 experimental，「inventory 指定角色」就是核准；那個旗標只管單一元件
 `pilot deploy --component agent-controller`）。已經把這個角色指定給 `nexus` 的既有 inventory，下一次 site-wide
-deployment 就會套用它，要先備妥 `dist/` 的 binary、`agent_controller_artifact_sha256` 與 vault 的
-`agent_controller_webhook_secret`，否則在這個 play 的 gate 失敗。它仍不在 `pilot reconcile` 的 day-2 清單裡。
+deployment 就會套用它，要先備妥 `dist/` 的 binary（旁邊要有 `.sha256` sidecar，或明確設定
+`agent_controller_artifact_sha256`）與 vault 的 `agent_controller_webhook_secret`，否則該主機在這個 play 的 gate 失敗
+（gate 標 `always`，任何涵蓋這台主機的全站 run 都會執行，包含任何 `--tags`）。它仍不在 `pilot reconcile` 的 day-2 清單裡。
 `detection-engine` 雖然在 contract 標為 opt-in，`site.yml` 有 import 它，site-wide deployment 已經套用
 （它依賴 `thanos-query`、`alertmanager`，順序由 `site.yml` 決定）；要單獨重跑時用 `pilot deploy`。
 `dns`、`pilot-access-gateway` 同樣在 `site.yml` 裡，不需要另外 reconcile。

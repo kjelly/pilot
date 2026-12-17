@@ -309,10 +309,12 @@
 #     符合 AGENTS.md §4.3.1 四點:1.由主機角色表達(agent-controller group,
 #     contract hostCardinality exactly-one);2.第二次 apply changed=0(#195 修掉
 #     always 備份步驟,Step 3–5 跟 Step 6 同 tag);3.角色一被指定就安裝,前置條件
-#     不滿足(artifact path/sha256/webhook secret 沒給、controller 端的 artifact
-#     sha 對不上、host-monitoring 的 textfile 目錄不在、不是 Ubuntu 24.04 amd64)
-#     時在任何變更之前明確失敗;4.不需要額外的單次授權。沒有主機被指定時 hosts:
-#     空 group 自動跳過,行為與沒有這行 import 完全相同。
+#     不滿足(artifact path/webhook secret 沒給、controller 端的 artifact 沒有可用
+#     的 sha256——沒設 agent_controller_artifact_sha256 又沒有 <binary>.sha256
+#     sidecar,或值不是 64 個小寫十六進位字元——、binary 的 SHA256 與明確設定的
+#     pin 或 sidecar 不符、host-monitoring 的 textfile 目錄不在、不是 Ubuntu 24.04
+#     amd64)時在任何變更之前明確失敗;4.不需要額外的單次授權。沒有主機被指定時
+#     hosts: 空 group 自動跳過,行為與沒有這行 import 完全相同。
 #
 #     contract 仍是 experimental: true。「inventory 把 agent-controller 角色指定
 #     給某台主機」就是操作者的明確核准,所以全站部署不帶 --show-experimental 也會
@@ -320,14 +322,19 @@
 #     單一元件 `pilot deploy --component agent-controller` 這條路徑仍受
 #     --show-experimental 閘門限制。
 #
-#     位置:一定要在 host-monitoring 之後(它的 always gate 要求 host-monitoring 的
-#     textfile 目錄,同一次 --check 預覽靠 host-monitoring Step 9b 留下的紀錄才能在
-#     全新主機通過,見 internal/spec/host_monitoring_textfile_checkmode_regression_
-#     test.go)。放在 log-shipping 之後、os-patch-sla 之前:它的 always gate 在
-#     artifact sha 失效(dist/ 重建但 sha256 沒更新)時會讓該主機在這個 play 失敗,
-#     放後面使同一台主機上被跳過的 play 最少;alertmanager 只在執行期讀 vault 的
-#     agent_controller_webhook_secret 設定 webhook route,agent-controller 的 apply 沒有
-#     對 alertmanager 的 apply 期依賴,所以不必排在 alertmanager 前後。
+#     這個 play 的 gate 標 always:任何涵蓋被指定主機的全站 run(包含任何 --tags,
+#     --tags 避不開 always gate;--limit 或其他元件的依賴展開剛好涵蓋它的 run 也一樣)
+#     都會在那台主機檢查,缺必填值、明確 pin 不符、沒有可用的 sidecar、沒有 textfile
+#     目錄都會讓那台主機在這個 play 失敗,同一台主機之後的 play 也不會執行。
+#
+#     位置:唯一硬性的限制是在 host-monitoring 之後(它的 always gate 要求
+#     host-monitoring 的 textfile 目錄,同一次 --check 預覽靠 host-monitoring
+#     Step 9b 留下的紀錄才能在全新主機通過,見 internal/spec/
+#     host_monitoring_textfile_checkmode_regression_test.go)。其餘照慣例:放在
+#     log-shipping 之後,os-patch-sla(day-2,放最後)之前;agent-controller 的 apply
+#     對 alertmanager 沒有 apply 期依賴(alertmanager 只在執行期讀 vault 的
+#     agent_controller_webhook_secret 設定 webhook route),所以不必排在
+#     alertmanager 前後。
 #     tags 必須含元件 ID(--limit 的依賴展開會把元件 ID 當 --tags 交給 ansible),
 #     與 contracts/agent-controller.yaml 的 site.tags 相同。
 - import_playbook: apply/agent-controller-apply.yml
