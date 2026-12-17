@@ -591,13 +591,17 @@ jobs:
         env:
           PR_LOOP_REQUIRE_TMUX: "1"
         run: make skill-test
-      # No `if:`: these suites read the whole tracked tree (every symlink, every go:embed), which a changed-path list
-      # cannot name, so the run_skill_tests selection above must not skip them (make skill-tree-test).
+      # Full unittest discovery already includes both whole-tree modules.
+      # Run them separately whenever discovery is skipped.
       - name: Whole-tree invariants of the skill suites, for every change (make skill-tree-test)
+        if: needs.changes.outputs.run_skill_tests != 'true'
         run: make skill-tree-test
+      # Full Go shards cover the layout and repository checks.
       - name: Verify skill layout
+        if: needs.changes.outputs.profile != 'full' || needs.changes.outputs.evidence_only == 'true'
         run: go test -count=1 -timeout 5m ./cmd/pilot/cmd -run '^TestAgentSkill'
       - name: Repo-wide lints that read .agents and .claude (make skill-repo-lint)
+        if: needs.changes.outputs.profile != 'full' || needs.changes.outputs.evidence_only == 'true'
         run: make skill-repo-lint
       - name: Duplicate YAML key check (repo-wide)
         run: python3 scripts/check-yaml-duplicate-keys.py

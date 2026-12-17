@@ -454,11 +454,11 @@ class SkillTestTriggerTests(unittest.TestCase):
 #
 # A suite that reads the tracked tree through `git` (every symlink, every `go:embed`) is affected by a change to ANY file, so
 # `needs_skill_tests` cannot be made to cover it: it sees neither a file mode nor the lines of a Go file. The skills job runs
-# these suites for every change (`make skill-tree-test`, no `if:`), and every `git reads the state of` source the derivation
+# these suites through discovery or the `make skill-tree-test` fallback, and every `git reads the state of` source the derivation
 # reports must be classified here, so a third reader cannot be added without a decision.
 TREE_STEP_RUN = "make skill-tree-test"
 SKILLS_DIR = ".agents/skills/"
-# Sources the unconditional step runs. The Makefile target is checked against exactly this set.
+# Sources the fallback step runs. The Makefile target is checked against exactly this set.
 COVERED_BY_THE_TREE_STEP = {
     ".agents/skills/issue-to-pr/tests/test_repo_symlinks.py":
         "every tracked symlink, against the manifest (the finding this step exists for: a link at a path no list names)",
@@ -499,7 +499,7 @@ def tree_reader_problems(derived, covered, judged, step_modules):
     for source, suite in sorted(sources.items()):
         if source not in covered and source not in judged:
             problems.append(f"{source} ({suite}) reads the tracked tree through git: classify it, either run it in the "
-                            "unconditional skill-tree-test step (COVERED_BY_THE_TREE_STEP) or judge it with a reason "
+                            "fallback skill-tree-test step (COVERED_BY_THE_TREE_STEP) or judge it with a reason "
                             "(JUDGED_TREE_READERS)")
     for registry, name in ((covered, "COVERED_BY_THE_TREE_STEP"), (judged, "JUDGED_TREE_READERS")):
         problems += [f"{name} lists {source}, which the derivation no longer reports as a tree reader: remove it"
@@ -531,8 +531,8 @@ def make_target_modules(makefile, target):
 SKILLS_JOB_IF = "    if: needs.changes.outputs.tests_reused != 'true'"
 
 
-def unconditional_skills_step(ci_text, run):
-    """The `run` of the skills job's step whose run is `run`, only when neither the step nor the job has an `if:`.
+def fallback_skills_step(ci_text, run):
+    """The `run` of the skills job's step whose run is `run`, only with the expected fallback guard.
     Read by lines (the `changes` job has no PyYAML): jobs are two-space keys, steps start with `      - `."""
     lines = ci_text.splitlines()
     start = next((i for i, line in enumerate(lines) if line == "  skills:"), None)
@@ -554,8 +554,9 @@ def unconditional_skills_step(ci_text, run):
     matching = [step for step in steps if any(line == f"        run: {run}" for line in step)]
     if len(matching) != 1:
         raise AssertionError(f"the skills job has {len(matching)} steps that run {run!r}")
-    if any(re.match(r"(      - |        )if:", line) for line in matching[0]):
-        raise AssertionError(f"the step that runs {run!r} has an `if:`")
+    guards = [line for line in matching[0] if re.match(r"(      - |        )if:", line)]
+    if guards != ["        if: needs.changes.outputs.run_skill_tests != 'true'"]:
+        raise AssertionError(f"the step that runs {run!r} has an `if:` mismatch")
     if any(re.match(r"(      - |        )continue-on-error:", line) for line in matching[0]):
         raise AssertionError(f"the step that runs {run!r} has `continue-on-error`")
     return run
@@ -611,15 +612,15 @@ class WholeTreeInvariantsTests(unittest.TestCase):
         self.git("-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "probe")
 
     def step(self):
-        """The command CI runs for every change, taken from the scratch copy's own ci.yml."""
-        run = unconditional_skills_step((self.root / ".github/workflows/ci.yml").read_text(), TREE_STEP_RUN)
+        """The command CI runs when skill discovery is skipped, taken from the scratch copy's own ci.yml."""
+        run = fallback_skills_step((self.root / ".github/workflows/ci.yml").read_text(), TREE_STEP_RUN)
         return run.split()
 
     def run_step(self):
         return subprocess.run(self.step(), cwd=self.root, env={**self.env, "PYTHONDONTWRITEBYTECODE": "1"},
                               capture_output=True, text=True, timeout=300)
 
-    def test_the_unconditional_step_passes_on_the_untouched_tree(self):
+    def test_the_fallback_step_passes_on_the_untouched_tree(self):
         done = self.run_step()
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         self.assertIn("Ran ", done.stderr, "the step ran no test")
@@ -634,7 +635,7 @@ class WholeTreeInvariantsTests(unittest.TestCase):
         self.assertEqual("full", impact.classify([self.PROBE_LINK]))
         self.assertFalse(impact.needs_skill_tests([self.PROBE_LINK]))
         done = self.run_step()
-        self.assertNotEqual(0, done.returncode, "a symlink nothing declares must fail the step that runs for every change")
+        self.assertNotEqual(0, done.returncode, "a symlink nothing declares must fail the fallback step")
         self.assertIn(self.PROBE_LINK, done.stdout + done.stderr)
 
     def test_a_go_embed_of_a_declared_non_execution_path_skips_skill_test_and_fails_the_step(self):
@@ -657,11 +658,12 @@ class WholeTreeInvariantsTests(unittest.TestCase):
         self.assertTrue(impact.needs_skill_tests([".agents/skills/x/probe.svg"]))
         self.assertFalse(impact.needs_skill_tests([self.PROBE_LINK]))
 
-    def test_the_step_finder_rejects_a_conditional_or_missing_step(self):
+    def test_the_step_finder_rejects_a_wrong_guard_or_missing_step(self):
         ci = (self.root / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(TREE_STEP_RUN, unconditional_skills_step(ci, TREE_STEP_RUN))
+        self.assertEqual(TREE_STEP_RUN, fallback_skills_step(ci, TREE_STEP_RUN))
         step = f"        run: {TREE_STEP_RUN}\n"
         for name, text, want in (
+                ("no guard", ci.replace("        if: needs.changes.outputs.run_skill_tests != 'true'\n", "", 1), "mismatch"),
                 ("a step if", ci.replace(step, "        if: needs.changes.outputs.run_skill_tests == 'true'\n" + step, 1), "has an `if:`"),
                 ("an if before the name", ci.replace("      - name: Whole-tree invariants", "      - if: false\n        name: Whole-tree invariants", 1), "has an `if:`"),
                 ("continue-on-error", ci.replace(step, step + "        continue-on-error: true\n", 1), "continue-on-error"),
@@ -669,7 +671,7 @@ class WholeTreeInvariantsTests(unittest.TestCase):
                 ("a job if", ci.replace("  skills:\n    name:", "  skills:\n    if: false\n    name:", 1), "the skills job has an `if:`")):
             with self.subTest(name):
                 with self.assertRaises(AssertionError) as raised:
-                    unconditional_skills_step(text, TREE_STEP_RUN)
+                    fallback_skills_step(text, TREE_STEP_RUN)
                 self.assertIn(want, str(raised.exception))
 
 

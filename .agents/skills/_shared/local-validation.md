@@ -109,7 +109,7 @@ context, an empty diff and any changed path in its derived trigger list (what `s
 imports, loads or reads, checked by `scripts/tests/test_ci_impact.py`); a change that touches none of them (a Go-only or
 playbook-only change, for example) skips it. Ready requires the job's result. The two suites that read the whole tracked tree
 through `git` (every symlink and every `go:embed`: `issue-to-pr`'s `test_repo_symlinks` and `test_repo_manifest_declarations`) are not a
-path a list can name, so the job runs them for every change, with no condition, as `make skill-tree-test`;
+path a list can name, so the job runs them through `make skill-test` or, when skipped, through `make skill-tree-test`.
 `scripts/tests/test_ci_impact.py` classifies every other test that reads the tree the same way. A CI failure in a suite the
 plan left out is a defect of the selection: repair the selection and the suite, and never
 list it as an `unrelated_failing_checks` entry. `pr-review-merge` ignores the selection: it
