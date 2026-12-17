@@ -10,10 +10,18 @@
 #  對應 spec:docs/verification/agent-controller.md
 #  詳細設計:docs/superpowers/specs/2026-09-01-agent-monitoring-phase-1-observe-only-controller-spec.md
 #
-#  這是 experimental 元件(contracts/agent-controller.yaml 的 site.include=
-#  false、optIn=true),不會自動進 site-wide deploy;要單獨用
-#  `pilot deploy` 選 agent-controller 或直接跑
-#  playbooks/apply/agent-controller-apply.yml。
+#  這是 experimental 元件(contracts/agent-controller.yaml 的 experimental:
+#  true、site.include=false、optIn=true)。site-wide deploy 依主機角色套用它
+#  (playbooks/site.yml 在 log-shipping 之後 import,2026-12 起,issue #362):
+#  inventory 的 agent-controller group 有機器就會安裝,沒有機器則什麼都不做,
+#  不需要 --show-experimental(「把角色指定給主機」就是核准)。要單獨套用:
+#  `pilot deploy --component agent-controller --show-experimental`(單一元件路徑
+#  仍受 experimental 閘門限制),或直接跑
+#  playbooks/apply/agent-controller-apply.yml。這個 play 的 gate 是 always tag:
+#  任何涵蓋被指定主機的全站 run(含任何 --tags)都會執行它們,下面的必填值沒給、
+#  明確設定的 SHA256 與 dist/ 裡的檔案對不上、沒有 sidecar 又沒有設 SHA256、
+#  或這台沒有 host-monitoring 的 textfile 目錄時,該主機會在這個 play 的 gate
+#  明確失敗(任何變更之前,不會裝到一半,也不會回報成功)。
 #
 #  Phase 1 是零 mutation 權限的觀測用 Incident Controller——不吃 SSH 憑證、
 #  不吃 vault password、不呼叫任何 Ansible module。它只接收 Alertmanager
@@ -22,13 +30,19 @@
 # ============================================================================
 
 # 控制端已建置好的 pilot-agent-controller 二進位檔路徑(相對於 repo root,
-# 或絕對路徑)。必填——套用前會先在控制端驗證這個檔案存在、SHA256 跟下面
-# 的 agent_controller_artifact_sha256 相符,套用後再對目標主機上的檔案驗
-# 一次。用 scripts/build-agent-controller.sh 建置。
+# 或絕對路徑)。必填——套用前會先在控制端驗證這個檔案存在、SHA256 跟
+# agent_controller_artifact_sha256(明確設定的值,或讀自 sidecar,見下)相符,
+# 套用後再對目標主機上的檔案驗一次。用 scripts/build-agent-controller.sh 建置。
 agent_controller_artifact_path: "dist/pilot-agent-controller-linux-amd64"
 
-# 上面那個二進位檔的 SHA256(build script 會一併產生 <binary>.sha256)。
-# 必填、不得留空。
+# 上面那個二進位檔的 SHA256,選填。留空(預設)時 play 讀二進位檔旁邊的
+# <binary>.sha256 sidecar 的開頭 64 個小寫十六進位字元(build script 與 pilot-cli
+# image 都會附上,`sha256sum` 格式),比照 detection-engine 與 login-probe:
+# image 內的 binary 以 image 自己的 git sha 建置,每次 image build 的 SHA256 都不同,
+# 靜態 pin 會在 image 升級後失效。要釘住特定 build 才設它;明確設定的值不會被
+# sidecar 取代,仍會與二進位檔嚴格比對(不符就在任何變更之前失敗,訊息印出兩個
+# SHA256)。沒有 sidecar 又沒設這個值、或值不是 64 個小寫十六進位字元,一樣明確失敗。
+# 不要用 -e 傳空字串:-e 的優先序高於 play 內的解析,sidecar 取代不了它。
 agent_controller_artifact_sha256: ""
 
 # Alertmanager webhook 的 bearer token 共用密鑰。必填、不得留空(unauthenticated

@@ -12,6 +12,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,6 +32,15 @@ import (
 // ansible's real outputs: "hosts (0):" without --limit, a hard error with it
 // (resolvePatternHosts normalizes that to zero hosts).
 func installFakeInventoryTools(t *testing.T, groups map[string][]string) {
+	t.Helper()
+	installFakeInventoryToolsWithHostVars(t, groups, nil)
+}
+
+// installFakeInventoryToolsWithHostVars is installFakeInventoryTools whose
+// ansible-inventory also reports hostVars (host -> variable -> value) as the
+// host's variables, the way the real one reports the merged inventory, group
+// vars and -e values: the inputs the contract preflight reads.
+func installFakeInventoryToolsWithHostVars(t *testing.T, groups map[string][]string, hostVars map[string]map[string]any) {
 	t.Helper()
 	binDir := t.TempDir()
 
@@ -54,7 +64,14 @@ func installFakeInventoryTools(t *testing.T, groups map[string][]string) {
 
 	hostvars := make([]string, 0, len(hostSet))
 	for host := range hostSet {
-		hostvars = append(hostvars, fmt.Sprintf("%q:{}", host))
+		encoded := []byte("{}")
+		if vars, ok := hostVars[host]; ok {
+			var err error
+			if encoded, err = json.Marshal(vars); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hostvars = append(hostvars, fmt.Sprintf("%q:%s", host, encoded))
 	}
 	sort.Strings(hostvars)
 	groupJSON := make([]string, 0, len(names))
@@ -375,6 +392,22 @@ func requireAnsiblePlaybookForSiteTests(t *testing.T, root string) {
 // the tags select.
 func listSiteTasks(t *testing.T, root string, groups map[string][]string, tags, limit string) string {
 	t.Helper()
+	return runSiteListing(t, root, groups, "--list-tasks", tags, limit)
+}
+
+// listSiteHosts is listSiteTasks for `--list-hosts`: the per-play host
+// pattern intersected with --limit, resolved by Ansible itself. --list-tasks
+// does not filter plays by host (it lists a play whose hosts pattern matches
+// nothing), so only this listing shows which hosts a play would run on.
+func listSiteHosts(t *testing.T, root string, groups map[string][]string, tags, limit string) string {
+	t.Helper()
+	return runSiteListing(t, root, groups, "--list-hosts", tags, limit)
+}
+
+// runSiteListing runs the real ansible-playbook with one listing flag over the
+// real playbooks/site.yml and a real inventory file built from groups.
+func runSiteListing(t *testing.T, root string, groups map[string][]string, listFlag, tags, limit string) string {
+	t.Helper()
 	dir := t.TempDir()
 	var inv strings.Builder
 	inv.WriteString("all:\n  children:\n")
@@ -397,7 +430,7 @@ func listSiteTasks(t *testing.T, root string, groups map[string][]string, tags, 
 	if err := os.WriteFile(cfg, []byte("[defaults]\nhost_key_checking = False\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"--list-tasks", "-i", invPath, "--limit", limit, filepath.Join(root, "playbooks", "site.yml")}
+	args := []string{listFlag, "-i", invPath, "--limit", limit, filepath.Join(root, "playbooks", "site.yml")}
 	if tags != "" {
 		args = append(args, "--tags", tags)
 	}

@@ -34,6 +34,20 @@ capability, and never execs a shell. C8 verifies the MCP capability
 boundary structurally; every other row verifies the controller's own
 webhook ingress, incident state machine, and persistence.
 
+## 1.5 依賴變數契約
+
+The apply playbook and the contract (`contracts/agent-controller.yaml`
+`groupVars`) use exactly these names; do not abbreviate or invent others.
+Only the variables that decide which binary is installed and who may call the
+webhook are listed here; the remaining `agent_controller_*` inputs are the
+optional, defaulted ones in the contract.
+
+| 變數名稱 | 說明/用途 | 是否必填 | 預設值 |
+|----------|-----------|----------|--------|
+| `agent_controller_artifact_path` | Controller-side path of the built `pilot-agent-controller` binary (relative = repo-root relative). Verified on the controller before any change and again on the target after the copy. | 是 | 無 |
+| `agent_controller_artifact_sha256` | SHA-256 the binary must have. When it is empty or unset the play reads the first 64 lowercase hex digits of the packaged sidecar `<artifact>.sha256` (what `scripts/build-agent-controller.sh` and the pilot-cli image write, `sha256sum` format) and uses that, exactly as `detection-engine` and `login-probe` do. An explicit pin is not replaced by the sidecar and is still compared strictly with the binary. The play fails before any change when there is no pin and no readable sidecar, when the pin or sidecar is not 64 lowercase hex digits, or when the pin (or the sidecar's value) does not match the binary; the message prints both checksums. | 否 | 空字串（讀 sidecar） |
+| `agent_controller_webhook_secret` | Shared bearer secret for Alertmanager's webhook route (vault). Unauthenticated webhooks fail closed (spec §5): there is no default. | 是 | 無 |
+
 ## Checks
 
 ```yaml
@@ -181,3 +195,4 @@ successfully delivered a live-fired alert end to end.
 |---|---|---|
 | 2026-09-01 | DRAFT | Phase 1 initial authoring per spec §15's C1-C13. No actual-run evidence yet. |
 | 2026-09-01 | v1.0 | Disposable-lane actual-run evidence recorded (see `docs/runbooks/agent-controller.md`): 13/13 Spec v2 PASS, idempotent changed=0, real Alertmanager v0.27 webhook delivery verified end to end. Found and fixed 3 real bugs during the run (HMAC-vs-bearer-token auth mismatch with real Alertmanager, C3/C8 probe defects) — see runbook §3. Phase 1 reaches VERIFICATION_READY. |
+| 2026-12-17 | v1.1 | kjelly/pilot#362 (site.yml applies the role): added §1.5 and made `agent_controller_artifact_sha256` optional with the packaged-sidecar resolution above (contract `required: false`, `default: ""`, `validation: "^$\|^[a-f0-9]{64}$"`). This is a change of the variable contract, not a relaxation of any row: the pilot-cli image's binary is built with the image's own git sha (`-X main.commit=...`), so a static pin goes stale at every image build and every routine site-wide deploy after an image upgrade would fail the play's gate; `detection-engine` and `login-probe` already resolve the same way. No row's Expected, command or tag changed (C1-C13 are untouched); the checksum gates still run before any mutation and still fail closed. |
