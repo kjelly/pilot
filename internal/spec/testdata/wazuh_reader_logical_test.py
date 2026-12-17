@@ -206,7 +206,10 @@ class PhysicalDescriptorTests(unittest.TestCase):
                     w.ReaderSource(source,root/'private').fds(child.pid)
 
     def test_real_orphan_outside_alias_and_fd_reuse_refuse(self):
-        for failure in ('orphan','outside','reuse','process-reuse'):
+        # kjelly/pilot#604: a number that is closed and reopened for another file between the reads of its entry is ordinary churn
+        # ('reuse': the descriptor that was the source is an unrelated file now, so there is nothing to refuse and nothing held);
+        # one that never stops being reopened is a table that does not settle ('reuse-forever'), refused with the settling text.
+        for failure in ('orphan','outside','reuse','reuse-forever','process-reuse'):
             with self.subTest(failure=failure),tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary);source,current,dated,child,number=self.fixture(root)
                 if failure=='outside':
@@ -218,19 +221,24 @@ class PhysicalDescriptorTests(unittest.TestCase):
                     with self.assertRaisesRegex(w.Refused,'orphan'):w.ReaderSource(source,root/'private').fds(child.pid)
                     continue
                 cap=w.ReaderSource(source,root/'private')
-                if failure=='reuse':
+                if failure in ('reuse','reuse-forever'):
                     foreign=root/'foreign';foreign.write_bytes(b'outside')
-                    original=cap.descriptor
+                    original=cap.descriptor;seen=[]
                     def changed(pid,fd,reader,producer=False,**extra):
-                        original_stat=w.os.readlink;seen=[]
+                        original_stat=w.os.readlink
                         def link(path,*args,**kwargs):
                             result=original_stat(path,*args,**kwargs)
-                            if str(path).endswith('/fd/'+number) and not seen:
-                                seen.append(True);child.stdin.write('reuse '+str(foreign)+'\n');child.stdin.flush()
+                            if str(path).endswith('/fd/'+number) and (failure=='reuse-forever' or not seen):
+                                target=foreign if len(seen)%2==0 else dated
+                                seen.append(True);child.stdin.write('reuse '+str(target)+'\n');child.stdin.flush()
                                 self.assertEqual(child.stdout.readline().strip(),number)
                             return result
                         with mock.patch.object(w.os,'readlink',side_effect=link):return original(pid,fd,reader,producer,**extra)
-                    with mock.patch.object(cap,'descriptor',side_effect=changed),self.assertRaises(w.Refused):cap.fds(child.pid)
+                    with mock.patch.object(cap,'descriptor',side_effect=changed),mock.patch.object(w.time,'sleep'):
+                        if failure=='reuse':
+                            self.assertEqual(cap.fds(child.pid),[]);self.assertEqual(len(seen),1,'the number was reused once, between the reads of its entry')
+                        else:
+                            with self.assertRaisesRegex(w.Refused,'^source FD set changed during bounded classification: pid=%d '%child.pid):cap.fds(child.pid)
                 else:
                     actual=cap.process;calls=[]
                     def identity(pid):
@@ -385,13 +393,21 @@ class ProducerOrphanTests(unittest.TestCase):
 
 
 class LiveFdHarness(unittest.TestCase):
-    """A real child process on the real /proc whose descriptor table the test drives (LiveFdTableTests, kjelly/pilot#326;
+    """A real child process on the real /proc whose descriptor table the test drives (LiveFdTableTests, kjelly/pilot#326, #604;
     LiveFdBoundTests, kjelly/pilot#589): the child answers one line of its stdin with one line of its stdout."""
-    PROGRAM = ('import os,sys\nprint(os.open(sys.argv[1],os.O_RDONLY),flush=True)\n'
+    PROGRAM = ('import os,socket,sys\nprint(os.open(sys.argv[1],os.O_RDONLY),flush=True)\nkeep=[]\n'
                'for line in sys.stdin:\n'
                ' word=line.split()\n'
                ' if word[0]=="open":print(os.open(word[1],os.O_RDONLY),flush=True)\n'
                ' elif word[0]=="close":os.close(int(word[1]));print("closed",flush=True)\n'
+               ' elif word[0]=="swap":\n'
+               '  fd=os.open(word[2],os.O_RDONLY);os.dup2(fd,int(word[1]));os.close(fd);print("swapped",flush=True)\n'
+               ' elif word[0]=="socket":\n'
+               '  keep.append(socket.socketpair());print(keep[-1][0].fileno(),flush=True)\n'
+               ' elif word[0]=="drop":\n'
+               '  for pair in keep[:int(word[1])]:\n'
+               '   for end in pair:end.close()\n'
+               '  del keep[:int(word[1])];print("dropped",flush=True)\n'
                ' elif word[0]=="quit":break\n')
     PREFIX = 'source FD set changed during bounded classification'
     ROUNDS = 6                                  # the bound (ReaderSource.FD_ROUNDS, pinned in FdTableSettlingTests)
@@ -425,20 +441,34 @@ class LiveFdHarness(unittest.TestCase):
         return child.stdout.readline().strip()
 
     @contextlib.contextmanager
-    def driven(self, capability, after=None, before=None):
-        calls, sleeps = [], []
-        process, descriptor = capability.process, capability.descriptor
+    def driven(self, capability, after=None, before=None, during=None):
+        """``after`` runs once per round between pass 1 and the second listing, ``before`` just before a descriptor is classified and
+        ``during`` after its first stat, when its fdinfo is read (kjelly/pilot#604): with (round, number). ``self.phase`` is 1 in pass 1
+        of a round and 2 in pass 2."""
+        calls, sleeps, rounds, capability_pid = [], [], [], [None]
+        process, descriptor, read_text = capability.process, capability.descriptor, w.Path.read_text
+        self.phase = 1
         def identity(pid):
             calls.append(1)
+            capability_pid[0] = pid
             if after and len(calls) > 1: after(len(calls) - 1)
-            return process(pid)
+            value = process(pid)
+            self.phase = 2
+            return value
         def classify(pid, number, *args, **kwargs):
+            if not rounds or rounds[-1] is not kwargs.get('cycle'):
+                rounds.append(kwargs.get('cycle')); self.phase = 1
             if before: before(len(calls), number)
             return descriptor(pid, number, *args, **kwargs)
+        def read(path, *args, **kwargs):
+            if during and path.parent.name == 'fdinfo' and path.parent.parent.name == str(capability_pid[0]):
+                during(len(calls), path.name)
+            return read_text(path, *args, **kwargs)
         with (mock.patch.object(capability, 'process', side_effect=identity),
               mock.patch.object(capability, 'descriptor', side_effect=classify),
+              mock.patch.object(w.Path, 'read_text', read),
               mock.patch.object(w.time, 'sleep', side_effect=sleeps.append)):
-            yield types.SimpleNamespace(sleeps=sleeps, rounds=lambda: len(calls) - 1)
+            yield types.SimpleNamespace(sleeps=sleeps, rounds=lambda: len(calls) - 1, pid=capability_pid)
 
     def assertSleeps(self, run, expected):
         self.assertEqual([round(value, 6) for value in run.sleeps], expected)
@@ -451,13 +481,16 @@ class LiveFdHarness(unittest.TestCase):
 
 
 class LiveFdTableTests(LiveFdHarness):
-    """kjelly/pilot#326 on the real /proc: a real child process changes its own descriptor table while ReaderSource.fds() scans it.
+    """kjelly/pilot#326, #604 on the real /proc: a real child process changes its own descriptor table while ReaderSource.fds() scans it.
 
     The child opens and closes descriptors when it is asked to (one line on its stdin, one answer on its stdout), so every step is
-    ordered and nothing depends on timing. The hooks run once per classification round: ``after`` between a round's classification
-    and its second listing (the child changes the table, so the two listings differ) and ``before`` just before one descriptor is
-    classified (the child closes it, so the kernel answers ENOENT for a slot the listing named: a vanished descriptor of a process
-    that is still alive). The clock is stopped. comm and exe are what the kernel reports for the child, read here independently.
+    ordered and nothing depends on timing. The hooks run once per classification round: ``after`` between a round's pass 1 and its
+    second listing, ``before`` just before one descriptor is classified (the child closes it first: the kernel answers ENOENT for
+    a slot the listing named, which is before its first stat and therefore nothing is known of it) and ``during`` after its first
+    stat and before its fdinfo is read (the child closes or swaps it there: the case kjelly/pilot#604 is about). A descriptor
+    that can alias the source is another open of the source's current input; anything else the child opens (sockets, /dev/null,
+    a file of another filesystem, an unrelated file of the same one) is unrelated churn. The clock is stopped. comm and exe are
+    what the kernel reports for the child, read here independently.
     """
     def test_a_real_table_that_changes_for_three_rounds_and_then_settles_is_accepted(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -467,11 +500,11 @@ class LiveFdTableTests(LiveFdHarness):
             self.assertEqual(len(quiet), 1)
             opened = []
             def after(round):
-                if round <= 3: opened.append(self.ask(child, 'open /dev/null'))
+                if round <= 3: opened.append(self.ask(child, 'open ' + str(source / 'alerts/alerts.json')))
             with self.driven(capability, after=after) as run:
                 records = capability.fds(child.pid)
             self.assertEqual(len(opened), 3)
-            self.assertEqual(records, quiet)
+            self.assertEqual(sorted(record['fd'] for record in records), sorted([quiet[0]['fd']] + opened))
             self.assertEqual(run.rounds(), 4)
             self.assertSleeps(run, self.SCHEDULE[:3])
 
@@ -480,7 +513,7 @@ class LiveFdTableTests(LiveFdHarness):
             root = Path(temporary); source, child = self.live(root)
             capability = w.ReaderSource(source, root / 'private')
             opened = []
-            def after(round): opened.append(self.ask(child, 'open /dev/null'))
+            def after(round): opened.append(self.ask(child, 'open ' + str(source / 'alerts/alerts.json')))
             with self.driven(capability, after=after) as run:
                 with self.assertRaises(w.Refused) as caught:
                     capability.fds(child.pid)
@@ -494,14 +527,15 @@ class LiveFdTableTests(LiveFdHarness):
             self.assertEqual(w.typed_error('refused', message)['error'], message)
 
     def test_a_real_descriptor_that_vanishes_from_a_live_process_is_refused_and_named(self):
-        # The kernel answers ENOENT for a slot the listing named; the process is still the same live process.
+        # The kernel answers ENOENT for a slot the listing named, after the descriptor's first stat said it can alias the source;
+        # the process is still the same live process.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); source, child = self.live(root)
             capability = w.ReaderSource(source, root / 'private')
-            extras = [self.ask(child, 'open /dev/null') for _ in range(8)]
+            extras = [self.ask(child, 'open ' + str(source / 'alerts/alerts.json')) for _ in range(8)]
             def close(round, number):
-                if round <= len(extras) and number == extras[round - 1]: self.ask(child, 'close ' + number)
-            with self.driven(capability, before=close) as run:
+                if self.phase == 1 and round <= len(extras) and number == extras[round - 1]: self.ask(child, 'close ' + number)
+            with self.driven(capability, during=close) as run:
                 with self.assertRaises(w.Refused) as caught:
                     capability.fds(child.pid)
             self.assertEqual(run.rounds(), self.ROUNDS)
@@ -515,15 +549,30 @@ class LiveFdTableTests(LiveFdHarness):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); source, child = self.live(root)
             capability = w.ReaderSource(source, root / 'private')
-            extras = [self.ask(child, 'open /dev/null') for _ in range(8)]
+            extras = [self.ask(child, 'open ' + str(source / 'alerts/alerts.json')) for _ in range(8)]
             quiet = capability.fds(child.pid)
             def close(round, number):
-                if round <= 2 and number == extras[round - 1]: self.ask(child, 'close ' + number)
-            with self.driven(capability, before=close) as run:
+                if self.phase == 1 and round <= 2 and number == extras[round - 1]: self.ask(child, 'close ' + number)
+            with self.driven(capability, during=close) as run:
                 records = capability.fds(child.pid)
-            self.assertEqual(records, quiet)
+            self.assertEqual(records, [record for record in quiet if record['fd'] not in extras[:2]])
             self.assertEqual(run.rounds(), 3)
             self.assertSleeps(run, self.SCHEDULE[:2])
+
+    def test_a_real_descriptor_that_is_gone_before_its_first_stat_is_ignored(self):
+        # kjelly/pilot#604 (a decision): nothing is known of it, as of a descriptor whose whole life is inside one pass.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            extras = [self.ask(child, 'open ' + str(source / 'alerts/alerts.json')) for _ in range(3)]
+            quiet = capability.fds(child.pid)
+            def close(round, number):
+                if self.phase == 1 and round == 1 and number == extras[0]: self.ask(child, 'close ' + number)
+            with self.driven(capability, before=close) as run:
+                records = capability.fds(child.pid)
+            self.assertEqual(records, [record for record in quiet if record['fd'] != extras[0]])
+            self.assertEqual(run.rounds(), 1)
+            self.assertSleeps(run, [])
 
     def test_a_real_process_that_ends_is_gone_not_refused(self):
         # What the real kernel raises once the process is gone: the callers (source_users) skip exactly these.
@@ -554,12 +603,133 @@ class LiveFdTableTests(LiveFdHarness):
                 return real(path)
             opened = []
             def after(round):
-                if round <= 2: opened.append(self.ask(child, 'open /dev/null'))
+                if round <= 2: opened.append(self.ask(child, 'open ' + str(source / 'alerts/alerts.json')))
             with mock.patch.object(capability.mounts, 'project', side_effect=counted), self.driven(capability, after=after) as run:
                 records = capability.fds(child.pid)
             self.assertEqual(run.rounds(), 3, 'sixty regular files in each of three rounds')
-            self.assertEqual(len(records), 1, 'only the descriptor on the source is a record')
+            self.assertEqual(len(records), 3, 'the descriptor on the source and the two that were opened on it; the sixty are not records')
             self.assertEqual(len(asked), 1)
+
+    # kjelly/pilot#604: what an unrelated process does to its own table is not a reason to refuse
+
+    def test_a_real_process_that_opens_and_closes_sockets_all_the_time_is_accepted_in_one_round(self):
+        # The measured case: Prometheus and wazuh-modulesd turn sockets over faster than a round is classified. Before, the whole
+        # listing was compared and 60 of 120 samples of one 0.25 s window were different.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            quiet = capability.fds(child.pid)
+            for _ in range(4): self.ask(child, 'socket')
+            steps = []
+            def churn(round=None, number=None):
+                steps.append(1)
+                self.ask(child, 'drop 1'); self.ask(child, 'socket'); self.ask(child, 'socket')
+            with self.driven(capability, after=churn, before=churn) as run:
+                records = capability.fds(child.pid)
+            self.assertGreater(len(steps), 3, 'the table changed while it was scanned')
+            self.assertEqual(records, quiet)
+            self.assertEqual(run.rounds(), 1)
+            self.assertSleeps(run, [])
+
+    def test_a_real_process_that_churns_unrelated_files_of_the_same_filesystem_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            unrelated = root / 'unrelated'
+            unrelated.write_bytes(b'not the source\n')
+            capability = w.ReaderSource(source, root / 'private')
+            quiet = capability.fds(child.pid)
+            opened = [self.ask(child, 'open ' + str(unrelated)) for _ in range(3)]
+            def churn(round):
+                number = opened[round % 3]
+                self.ask(child, 'close ' + number); self.ask(child, 'swap %s %s' % (number, unrelated))
+            with self.driven(capability, after=churn) as run:
+                records = capability.fds(child.pid)
+            self.assertEqual(records, quiet)
+            self.assertEqual(run.rounds(), 1)
+            self.assertSleeps(run, [])
+
+    def test_a_real_number_reused_between_stat_and_fdinfo_is_not_a_refusal(self):
+        # The defect itself, on the real kernel: the descriptor the first stat judged is closed and the number reopened for another
+        # file before fdinfo is read; fdinfo then belongs to the new file. Before: 'source FD inode/offset metadata differs'.
+        for into in ('an unrelated file', 'the source'):
+            with self.subTest(reused_for=into), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); source, child = self.live(root)
+                unrelated = root / 'unrelated'
+                unrelated.write_bytes(b'not the source\n')
+                target = source / 'alerts/alerts.json' if into == 'the source' else unrelated
+                capability = w.ReaderSource(source, root / 'private')
+                initial = [record['fd'] for record in capability.fds(child.pid)]
+                held = self.ask(child, 'open ' + str(unrelated if into == 'the source' else source / 'alerts/alerts.json'))
+                done = []
+                def swap(round, number):
+                    if number == held and not done:
+                        done.append(1); self.ask(child, 'swap %s %s' % (held, target))
+                with self.driven(capability, during=swap) as run:
+                    records = capability.fds(child.pid)
+                self.assertEqual(done, [1])
+                if into == 'the source':
+                    # stat'd as an unrelated file of the same filesystem, the source by the time fdinfo was read: a changed round, then found.
+                    self.assertEqual(sorted(record['fd'] for record in records), sorted(initial + [held]))
+                    self.assertEqual(run.rounds(), 2)
+                    self.assertSleeps(run, self.SCHEDULE[:1])
+                else:
+                    # the source when stat'd, an unrelated file by the time fdinfo was read: not a refusal, and not a record.
+                    self.assertEqual([record['fd'] for record in records], initial)
+                    self.assertEqual(run.rounds(), 1)
+                    self.assertSleeps(run, [])
+
+    def test_a_real_descriptor_swapped_to_the_source_after_it_was_judged_unrelated_is_found(self):
+        # Same number in both listings, a different file behind it: the listings are equal, the entry's first stat is not.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            unrelated = root / 'unrelated'
+            unrelated.write_bytes(b'not the source\n')
+            held = self.ask(child, 'open ' + str(unrelated))
+            capability = w.ReaderSource(source, root / 'private')
+            quiet = capability.fds(child.pid)
+            def swap(round):
+                if round == 1: self.ask(child, 'swap %s %s' % (held, source / 'alerts/alerts.json'))
+            with self.driven(capability, after=swap) as run:
+                records = capability.fds(child.pid)
+            self.assertEqual(sorted(record['fd'] for record in records), sorted([quiet[0]['fd'], held]))
+            self.assertEqual(run.rounds(), 2)
+            self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_a_real_descriptor_swapped_from_the_source_to_something_unrelated_is_a_change_and_not_returned_stale(self):
+        # The other direction (record -> quiet): the number is in both listings, a record in pass 1 and a file that cannot alias the
+        # source in pass 2. The record of pass 1 is stale and must not be returned; the round is done again.
+        for into in ('an unrelated file of the same filesystem', 'a device node'):
+            with self.subTest(swapped_to=into), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); source, child = self.live(root)
+                unrelated = root / 'unrelated'
+                unrelated.write_bytes(b'not the source\n')
+                target = unrelated if into == 'an unrelated file of the same filesystem' else Path('/dev/null')
+                held = self.ask(child, 'open ' + str(source / 'alerts/alerts.json'))
+                capability = w.ReaderSource(source, root / 'private')
+                quiet = capability.fds(child.pid)
+                self.assertIn(held, [record['fd'] for record in quiet])
+                def swap(round):
+                    if round == 1: self.ask(child, 'swap %s %s' % (held, target))
+                with self.driven(capability, after=swap) as run:
+                    records = capability.fds(child.pid)
+                self.assertEqual(records, [record for record in quiet if record['fd'] != held])
+                self.assertEqual(run.rounds(), 2)
+                self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_a_real_process_that_opens_and_closes_the_source_all_the_time_is_still_not_settled(self):
+        # What can alias the source and keeps changing is the one thing that is never accepted (fail closed).
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); source, child = self.live(root)
+            capability = w.ReaderSource(source, root / 'private')
+            opened = []
+            def churn(round):
+                if opened: self.ask(child, 'close ' + opened.pop())
+                else: opened.append(self.ask(child, 'open ' + str(source / 'alerts/alerts.json')))
+            with self.driven(capability, after=churn) as run, self.assertRaises(w.Refused) as caught:
+                capability.fds(child.pid)
+            self.assertEqual(run.rounds(), self.ROUNDS)
+            self.assertSleeps(run, self.SCHEDULE)
+            self.assertTrue(str(caught.exception).startswith(self.PREFIX + ': pid=%d comm=[' % child.pid), str(caught.exception))
 
 
 class LiveFdBoundTests(LiveFdHarness):
@@ -630,11 +800,15 @@ class LiveFdBoundTests(LiveFdHarness):
                 orphan = source / 'alerts/orphan.json'
                 orphan.write_bytes(b'an alerts file that will be unlinked while it is held\n')
                 if position != 'first': self.ask(child, 'many 5000 %s' % (root / 'unrelated'))
-                self.ask(child, 'open %s' % orphan)
+                orphaned = self.ask(child, 'open %s' % orphan)
                 orphan.unlink()
                 capability = w.ReaderSource(source, root / 'private')    # built after the unlink: no closed group holds it
-                with self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+                with self.assertRaises(w.Refused) as caught:
                     capability.fds(child.pid, reader=False, producer=False)
+                comm = (Path('/proc') / str(child.pid) / 'comm').read_text().strip()
+                exe = os.readlink(Path('/proc') / str(child.pid) / 'exe')
+                self.assertEqual(str(caught.exception), 'orphan or unknown protected source FD: pid=%d comm=[%s] exe=[%s] fd=%s' % (
+                    child.pid, comm, exe, orphaned))
 
     def test_a_real_process_over_the_expensive_bound_is_refused_with_the_process_named(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -663,21 +837,24 @@ class LiveFdBoundTests(LiveFdHarness):
             records = w.ReaderSource(source, root / 'private').fds(child.pid)
             self.assertEqual(len(records), 1, 'over 34,000 descriptors, 16,384 is the bound and only one of them needed fdinfo')
 
-    def test_a_real_big_table_that_never_settles_is_refused_with_the_settling_text_and_one_that_settles_is_accepted(self):
+    def test_a_real_big_table_whose_source_descriptors_never_settle_is_refused_with_the_settling_text_and_one_that_settles_is_accepted(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); source, child = self.holder(root, 6000)
             self.ask(child, 'many 5000 %s' % self.same_filesystem(root))
             capability = w.ReaderSource(source, root / 'private')
             quiet = capability.fds(child.pid)
             self.assertEqual(len(quiet), 1)
+            related = source / 'alerts/alerts.json'
+            settled = []
             def settles(round):
-                if round <= 2: self.ask(child, 'open /dev/null')
+                if round <= 2: settled.append(self.ask(child, 'open %s' % related))
             with self.driven(capability, after=settles) as run:
-                self.assertEqual(capability.fds(child.pid), quiet)
+                records = capability.fds(child.pid)
+            self.assertEqual(sorted(record['fd'] for record in records), sorted([quiet[0]['fd']] + settled))
             self.assertEqual(run.rounds(), 3)
             self.assertSleeps(run, self.SCHEDULE[:2])
             opened = []
-            def never(round): opened.append(self.ask(child, 'open /dev/null'))
+            def never(round): opened.append(self.ask(child, 'open %s' % related))
             with self.driven(capability, after=never) as run, self.assertRaises(w.Refused) as caught:
                 capability.fds(child.pid)
             self.assertEqual(run.rounds(), self.ROUNDS)

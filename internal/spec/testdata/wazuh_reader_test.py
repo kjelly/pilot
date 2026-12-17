@@ -1150,38 +1150,148 @@ class FdProcHarness(unittest.TestCase):
 
     @staticmethod
     def appear(folder, *numbers):
+        """Entries that are not regular files (a directory stands for a socket, a pipe, an anonymous inode): they change the table
+        and can never alias the source, which is what ordinary churn of an unrelated process is made of (kjelly/pilot#604)."""
         for number in numbers: (folder / 'fd' / str(number)).mkdir()
 
     @staticmethod
-    def vanishing(folder, pid, limit=None):
-        """Descriptor 40+n, listed at the start of round n, is closed just before it is classified (rounds up to ``limit``)."""
+    def quiet(world, pid, exe='/usr/bin/tail'):
+        """A modeled process that holds NO source descriptor (the harness's host() gives it the source in fd 5)."""
+        return native_model.process(world.proc, world.source, pid, exe, opened=False)
+
+    @staticmethod
+    def table(world, *rows):
+        """The text of a process's mountinfo: one ``(id, root, point)`` row each, all on the device of the source."""
+        device = world.source.stat().st_dev
+        return ''.join('%s 0 %d:%d %s %s rw - ext4 fixture rw\n' % (mount, os.major(device), os.minor(device), root, point)
+                       for mount, root, point in rows)
+
+    @staticmethod
+    def links(folder, target, numbers, mount='1', flags='0100000'):
+        """Descriptors ``numbers`` of the modeled process, each open on ``target`` (fdinfo says what the kernel would)."""
+        inode = Path(target).stat().st_ino
+        for number in numbers:
+            (folder / 'fd' / str(number)).symlink_to(target)
+            (folder / 'fdinfo' / str(number)).write_text('pos:\t0\nflags:\t%s\nmnt_id:\t%s\nino:\t%d\n' % (flags, mount, inode))
+
+    @staticmethod
+    def unrelated(world):
+        path = world.root / 'unrelated'
+        path.write_text('not the source')
+        return path
+
+    # What an unrelated process holds that can NOT alias the source (kjelly/pilot#604), as the synthetic /proc models it.
+    QUIET = ('a directory entry', 'a pipe', 'a device node', 'a regular file of another filesystem',
+             'an unrelated file of the same filesystem')
+
+    def entry(self, world, folder, kind, number):
+        """Descriptor ``number`` of the modeled process, open on something of ``kind`` (one of QUIET)."""
+        if kind == 'a directory entry': self.appear(folder, number)
+        elif kind == 'a pipe':
+            fifo = world.root / 'pipe'
+            if not fifo.exists(): os.mkfifo(fifo)
+            (folder / 'fd' / str(number)).symlink_to(fifo)
+        elif kind == 'a device node': (folder / 'fd' / str(number)).symlink_to('/dev/null')
+        elif kind == 'a regular file of another filesystem':
+            self.assertNotEqual(Path('/proc/version').stat().st_dev, world.source.stat().st_dev)
+            self.links(folder, Path('/proc/version'), [number], mount='99')
+        else: self.links(folder, self.unrelated(world), [number])
+
+    @classmethod
+    def related(cls, world, folder, *numbers):
+        """Descriptors ``numbers`` open on the source's current input: what a round settles on (it can alias the source)."""
+        cls.links(folder, world.source / 'alerts/alerts.json', numbers)
+
+    @staticmethod
+    def close(folder, *numbers):
+        """Descriptors ``numbers`` of the modeled process are closed, whatever they were."""
+        for number in numbers:
+            for name in ('fd', 'fdinfo'):
+                path = folder / name / str(number)
+                if path.is_dir() and not path.is_symlink(): path.rmdir()
+                elif path.is_symlink() or path.exists(): path.unlink()
+
+    @classmethod
+    def reopen(cls, folder, number, target, **kwargs):
+        """Descriptor ``number`` is closed and the same number is open on ``target`` (the kernel hands back the lowest free one)."""
+        cls.close(folder, number)
+        cls.links(folder, target, [number], **kwargs)
+
+    def vanishing(self, folder, pid, limit=None):
+        """Descriptor 40+n, listed at the start of round n, is closed just before it is classified in pass 1 (rounds up to ``limit``).
+        It is gone before its first stat, so nothing is known of it: kjelly/pilot#604 ignores it, as it ignores a descriptor whose
+        whole life is inside one pass. A descriptor that can alias the source and vanishes later is ``vanishing_midway``."""
         def hook(who, round, number):
-            if who == pid and number == str(40 + round) and (limit is None or round <= limit):
-                (folder / 'fd' / number).rmdir()
+            if who == pid and number == str(40 + round) and self.phase == 1 and (limit is None or round <= limit):
+                self.close(folder, number)
+        return hook
+
+    def vanishing_midway(self, folder, pid, limit=None):
+        """The hook of ``driven(during_descriptor=...)``: descriptor 40+n, listed at the start of round n, is closed after its first
+        stat and before its fdinfo is read, in pass 1 (rounds up to ``limit``): the kernel answers ENOENT for a descriptor whose
+        identity is known."""
+        def hook(who, round, number):
+            if who == pid and number == str(40 + round) and self.phase == 1 and (limit is None or round <= limit):
+                self.close(folder, number)
         return hook
 
     @contextlib.contextmanager
-    def driven(self, after_classification=None, before_descriptor=None, after_identity=None):
-        calls, sleeps = {}, []
+    def driven(self, after_classification=None, before_descriptor=None, after_identity=None, during_descriptor=None):
+        """The table is driven from outside: ``after_classification`` and ``after_identity`` run once per round (between pass 1 and
+        the second listing), ``before_descriptor`` before a descriptor is classified and ``during_descriptor`` after its first stat,
+        just before its fdinfo is read. Each is called with (pid, round[, number])."""
+        calls, sleeps, rounds = {}, [], {}
         process, descriptor = w.ReaderSource.process, w.ReaderSource.descriptor
+        read_text = w.Path.read_text
+        self.phase = 1                       # which pass of its round the scan is in: 1 until the identity check, 2 after it
         def identity(capability, pid):
             calls[pid] = calls.get(pid, 0) + 1
             if after_classification and calls[pid] > 1:
                 after_classification(pid, calls[pid] - 1)
             value = process(capability, pid)
+            self.phase = 2
             if after_identity and calls[pid] > 1:
                 after_identity(pid, calls[pid] - 1)
             return value
         def classify(capability, pid, number, *args, **kwargs):
+            if rounds.get(pid) is not kwargs.get('cycle'):        # a new FdRound: a new round, and pass 1 of it
+                rounds[pid] = kwargs.get('cycle'); self.phase = 1
             if before_descriptor: before_descriptor(pid, calls.get(pid, 0), number)
             return descriptor(capability, pid, number, *args, **kwargs)
+        def read(path, *args, **kwargs):
+            if during_descriptor and path.parent.name == 'fdinfo' and path.parent.parent.name.isdecimal():
+                during_descriptor(int(path.parent.parent.name), calls.get(int(path.parent.parent.name), 0), path.name)
+            return read_text(path, *args, **kwargs)
         with (mock.patch.object(w.ReaderSource, 'process', identity),
               mock.patch.object(w.ReaderSource, 'descriptor', classify),
+              mock.patch.object(w.Path, 'read_text', read),
               mock.patch.object(w.time, 'sleep', side_effect=sleeps.append)):
             yield types.SimpleNamespace(sleeps=sleeps, rounds=lambda pid: calls.get(pid, 0) - 1)
 
     def assertSleeps(self, run, expected):
         self.assertEqual([round(value, 6) for value in run.sleeps], expected)
+
+    @contextlib.contextmanager
+    def reading(self, pid):
+        """The reads of /proc/<pid>/mountinfo made while the block runs (not the capability's own /proc/self/mountinfo)."""
+        reads, real = [], w.Path.read_text
+        def counted(path, *args, **kwargs):
+            if path.name == 'mountinfo' and path.parent.name == str(pid): reads.append(1)
+            return real(path, *args, **kwargs)
+        with mock.patch.object(w.Path, 'read_text', counted):
+            yield reads
+
+    def consumers(self):
+        """The two patterns that take a typed coordinator refusal off the controller's output, from their own source."""
+        playbook = (existing.REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error"')}
+        hotfix = (existing.REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
+        return error_pattern, re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', hotfix).group(1)
+
+    @staticmethod
+    def persistent(text, pid, number, comm='tail', exe='/usr/bin/tail'):
+        """A refusal of one descriptor that is the same file on every read (kjelly/pilot#604): the text, then the process and the fd."""
+        return '%s: pid=%s comm=[%s] exe=[%s] fd=%s' % (text, pid, comm, exe, number)
 
     def expected(self, pid, comm, exe, fds, total):
         return ('%s: pid=%s comm=[%s] exe=[%s] rounds=%d fds=%s total=%d'
@@ -1189,15 +1299,18 @@ class FdProcHarness(unittest.TestCase):
 
 
 class FdTableSettlingTests(FdProcHarness):
-    """kjelly/pilot#326: a live process's FD table is classified in bounded, backed-off rounds; a table that does not settle is
-    refused with the process named, and a descriptor that vanishes from a live process is a changed round, not an absence.
+    """kjelly/pilot#326, #604: a live process's FD table is classified in bounded, backed-off rounds; a table whose DESCRIPTORS THAT
+    CAN ALIAS THE SOURCE do not settle is refused with the process named, and one of them that vanishes from a live process is a
+    changed round, not an absence. What an unrelated descriptor does (a socket or pipe that comes and goes, a file of another
+    filesystem, a number that is closed and reused for another unrelated file) is never a change (kjelly/pilot#604).
 
     The table is driven from outside, one step per classification round. ReaderSource.fds() takes the process identity once and
-    then once per round (after that round's classification, before its second listing): the n-th call after the first is that
-    moment of round n. `descriptor` classifies one FD, so a slot removed just before it raises the FileNotFoundError the kernel
-    raises for a closed one. Extra descriptors are directories: like the sockets and pipes of a real process they change the
-    table without being a source FD. The clock is stopped (time.sleep records its argument). This is a synthetic /proc, so it
-    proves the classification and refusal logic; the real /proc is exercised in wazuh_reader_logical_test.py.
+    then once per round (after pass 1 of that round's classification, before its second listing): the n-th call after the first is
+    that moment of round n. A descriptor that can alias the source is a symlink to the source's current input with the fdinfo the
+    kernel would show (``related``); `descriptor` classifies one FD, so a slot removed just before it raises the FileNotFoundError
+    the kernel raises for a closed one. A directory entry (``appear``) stands for the sockets and pipes of a real process: it
+    changes the table without being able to alias the source. The clock is stopped (time.sleep records its argument). This is a
+    synthetic /proc, so it proves the classification and refusal logic; the real /proc is exercised in wazuh_reader_logical_test.py.
     """
     # AC1: settling
 
@@ -1219,28 +1332,152 @@ class FdTableSettlingTests(FdProcHarness):
                 quiet = capability.fds(202)
                 self.assertEqual(len(quiet), 1)
                 def churn(pid, round):
-                    if round <= changed: self.appear(folder, 100 + round)
+                    if round <= changed: self.related(world, folder, 100 + round)
                 with self.driven(after_classification=churn) as run:
                     records = capability.fds(202)
-                self.assertEqual(records, quiet, 'a settled table classifies exactly as a quiet one')
+                self.assertEqual(sorted(record['fd'] for record in records),
+                                 sorted(['5'] + [str(100 + round) for round in range(1, changed + 1)]),
+                                 'a settled table holds the descriptors that settled')
+                self.assertEqual([record for record in records if record['fd'] == '5'], quiet,
+                                 'and classifies each exactly as a quiet table does')
                 self.assertEqual(run.rounds(202), changed + 1)
                 self.assertSleeps(run, self.SCHEDULE[:changed])
 
     def test_a_removal_or_a_swap_is_a_change_as_well(self):
         world = self.world()
         folder = self.host(world, 202)
-        self.appear(folder, 70, 71)
+        self.related(world, folder, 70, 71)
         capability = self.capability(world)
-        quiet = capability.fds(202)
+        self.assertEqual({record['fd'] for record in capability.fds(202)}, {'5', '70', '71'})
         def churn(pid, round):
-            if round == 1: (folder / 'fd/70').rmdir()                          # one entry fewer
+            if round == 1: self.close(folder, 70)                                          # one descriptor fewer
             elif round == 2:
-                (folder / 'fd/71').rmdir(); (folder / 'fd/72').mkdir()          # same count, another name
+                self.close(folder, 71); self.related(world, folder, 72)                    # same count, another number
         with self.driven(after_classification=churn) as run:
             records = capability.fds(202)
-        self.assertEqual(records, quiet)
+        self.assertEqual({record['fd'] for record in records}, {'5', '72'})
         self.assertEqual(run.rounds(202), 3)
         self.assertSleeps(run, self.SCHEDULE[:2])
+
+    def test_a_related_descriptor_that_is_replaced_by_another_inode_or_other_flags_is_a_change(self):
+        # Same number, same listing: what differs is which file it is, how it is open or on which mount (kjelly/pilot#604: the
+        # records of the two passes are compared, as the two listings were, and a number that kept its name is not the same thing).
+        for what in ('another source file', 'other flags', 'another mount'):
+            with self.subTest(what=what):
+                world = self.world()
+                folder = self.host(world, 202)
+                other = world.source / 'alerts/other.json'
+                other.write_text('another file of the source')
+                capability = self.capability(world)         # built after `other` exists: it is in a closed group of its own
+                (folder / 'mountinfo').write_text((folder / 'mountinfo').read_text() + self.table(world, ('7', '/', '/')))
+                self.related(world, folder, 70)
+                def churn(pid, round):
+                    if round != 1: return
+                    self.close(folder, 70)
+                    if what == 'another source file': self.links(folder, other, [70])
+                    elif what == 'other flags': self.links(folder, world.source / 'alerts/alerts.json', [70], flags='0100002')
+                    else: self.links(folder, world.source / 'alerts/alerts.json', [70], mount='7')
+                with self.driven(after_classification=churn) as run:
+                    records = capability.fds(202, reader=False)
+                self.assertEqual(sorted(record['fd'] for record in records), ['5', '70'])
+                self.assertEqual(run.rounds(202), 2, 'the replaced descriptor made round 1 a changed round')
+                self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_a_related_descriptor_that_became_unrelated_is_a_change_and_its_stale_record_is_not_returned(self):
+        # ReaderSource.differences, the record -> quiet case: the number is in both listings and was a record in pass 1, and in pass 2
+        # it is a file that cannot alias the source (a pipe, a device node, ...). That is a changed round, so the record of pass 1 is
+        # not the answer: the round is done again and the settled one holds no record. (Control: an unrelated number that comes and
+        # goes is not a change, test_unrelated_churn_of_every_kind_is_accepted_in_one_round_without_waiting.)
+        for kind in self.QUIET:
+            with self.subTest(became=kind):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.related(world, folder, 60)
+                capability = self.capability(world)
+                self.assertEqual([record['fd'] for record in capability.fds(202)], ['60'])
+                def swap(pid, round):
+                    if round == 1: self.close(folder, 60); self.entry(world, folder, kind, 60)
+                with self.driven(after_classification=swap) as run:
+                    records = capability.fds(202)
+                self.assertEqual(records, [], 'the record of pass 1 is stale: the descriptor is no longer one of the source')
+                self.assertEqual(run.rounds(202), 2, 'a changed round, then the settled one')
+                self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_unrelated_churn_of_every_kind_is_accepted_in_one_round_without_waiting(self):
+        # kjelly/pilot#604: Prometheus-like churn. Nothing in it can alias the source, so no round is a changed round, whatever comes
+        # and goes between the two listings: before, this refused after six rounds.
+        for kind in self.QUIET:
+            with self.subTest(kind=kind):
+                world = self.world()
+                folder = self.host(world, 202)
+                capability = self.capability(world)
+                quiet = capability.fds(202)
+                for number in range(100, 106): self.entry(world, folder, kind, number)
+                ran = []
+                def churn(pid, round):
+                    ran.append(round)
+                    if round > 1: return                                         # a scan that retries is the failure, not the churn
+                    self.close(folder, 100, 101)                                 # two listed entries are closed,
+                    self.entry(world, folder, kind, 200)                         # a new one is opened,
+                    self.close(folder, 102); self.entry(world, folder, kind, 102)   # and a number is reused for another one
+                with self.driven(after_classification=churn) as run:
+                    records = capability.fds(202)
+                self.assertEqual(ran, [1], 'the churn ran')
+                self.assertEqual(records, quiet)
+                self.assertEqual(run.rounds(202), 1)
+                self.assertSleeps(run, [])
+
+    def test_unrelated_churn_never_ends_and_a_round_still_settles(self):
+        # The churn goes on during pass 1 itself and between the passes of every round, of every kind at once.
+        world = self.world()
+        folder = self.host(world, 202)
+        capability = self.capability(world)
+        quiet = capability.fds(202)
+        steps = []
+        def churn(pid, round, number=None):
+            step = len(steps); steps.append(step)
+            kind = self.QUIET[step % len(self.QUIET)]
+            self.close(folder, 100 + step - 3)
+            self.entry(world, folder, kind, 100 + step)
+        with self.driven(after_classification=churn, before_descriptor=churn) as run:
+            records = capability.fds(202)
+        self.assertGreater(len(steps), 3, 'the churn ran while the table was classified')
+        self.assertEqual(records, quiet)
+        self.assertEqual(run.rounds(202), 1)
+        self.assertSleeps(run, [])
+
+    def test_a_descriptor_swapped_to_the_source_after_it_was_judged_unrelated_is_not_missed(self):
+        # The number is in both listings, so a comparison of the listings sees nothing (before: the source descriptor was missed).
+        for kind in self.QUIET:
+            with self.subTest(was=kind):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.entry(world, folder, kind, 60)
+                capability = self.capability(world)
+                self.assertEqual(capability.fds(202), [])
+                def swap(pid, round):
+                    if round == 1: self.close(folder, 60); self.related(world, folder, 60)
+                with self.driven(after_classification=swap) as run:
+                    records = capability.fds(202)
+                self.assertEqual([record['fd'] for record in records], ['60'])
+                self.assertEqual(run.rounds(202), 2, 'a changed round, then the settled one')
+                self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_a_descriptor_that_moves_to_a_quiet_number_is_not_missed_either(self):
+        # dup2(source, quiet number); close(source number): the listing loses one number and the other changes its file.
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.related(world, folder, 50)
+        self.entry(world, folder, 'a device node', 60)
+        capability = self.capability(world)
+        self.assertEqual([record['fd'] for record in capability.fds(202)], ['50'])
+        def move(pid, round):
+            if round == 1: self.close(folder, 50, 60); self.related(world, folder, 60)
+        with self.driven(after_classification=move) as run:
+            records = capability.fds(202)
+        self.assertEqual([record['fd'] for record in records], ['60'])
+        self.assertEqual(run.rounds(202), 2)
+        self.assertSleeps(run, self.SCHEDULE[:1])
 
     # AC2: a table that never settles
 
@@ -1249,7 +1486,7 @@ class FdTableSettlingTests(FdProcHarness):
         folder = self.host(world, 202)
         capability = self.capability(world)
         def churn(pid, round):
-            self.appear(folder, *(100 + 3 * round + step for step in range(3)))
+            self.related(world, folder, *(100 + 3 * round + step for step in range(3)))
         with self.driven(after_classification=churn) as run:
             with self.assertRaises(w.Refused) as caught:
                 capability.fds(202)
@@ -1264,7 +1501,7 @@ class FdTableSettlingTests(FdProcHarness):
         world = self.world()
         folder = self.host(world, 202)
         def churn(pid, round):
-            if round <= self.ROUNDS: self.appear(folder, 100 + round)
+            if round <= self.ROUNDS: self.related(world, folder, 100 + round)
         with self.driven(after_classification=churn) as run:
             with self.assertRaisesRegex(w.Refused, '^' + self.PREFIX):
                 self.capability(world).fds(202)
@@ -1274,10 +1511,11 @@ class FdTableSettlingTests(FdProcHarness):
     # AC3: a descriptor that vanishes from a live process
 
     def test_a_descriptor_that_keeps_vanishing_is_refused_and_named_not_retried_into_absence(self):
+        # It can alias the source (its first stat said so) and is gone when its fdinfo is read: ENOENT of a live process.
         world = self.world()
         folder = self.host(world, 202)
-        self.appear(folder, *range(41, 50))
-        with self.driven(before_descriptor=self.vanishing(folder, 202)) as run:
+        self.related(world, folder, *range(41, 50))
+        with self.driven(during_descriptor=self.vanishing_midway(folder, 202)) as run:
             with self.assertRaises(w.Refused) as caught:
                 self.capability(world).fds(202)
         self.assertEqual(run.rounds(202), self.ROUNDS)
@@ -1287,14 +1525,27 @@ class FdTableSettlingTests(FdProcHarness):
     def test_a_vanishing_descriptor_that_stops_vanishing_is_accepted(self):
         world = self.world()
         folder = self.host(world, 202)
-        self.appear(folder, *range(41, 50))
+        self.related(world, folder, *range(41, 50))
         capability = self.capability(world)
         quiet = capability.fds(202)
-        with self.driven(before_descriptor=self.vanishing(folder, 202, limit=2)) as run:
+        with self.driven(during_descriptor=self.vanishing_midway(folder, 202, limit=2)) as run:
             records = capability.fds(202)
-        self.assertEqual(records, quiet)
+        self.assertEqual(records, [record for record in quiet if record['fd'] not in ('41', '42')])
         self.assertEqual(run.rounds(202), 3)
         self.assertSleeps(run, self.SCHEDULE[:2])
+
+    def test_a_descriptor_that_is_gone_before_its_first_stat_is_ignored_not_retried(self):
+        # kjelly/pilot#604 (a decision, not an oracle): nothing is known of it, and a descriptor whose whole life is inside one pass
+        # was never seen before either. A descriptor that can alias the source and vanishes after its stat is the test above.
+        world = self.world()
+        folder = self.host(world, 202)
+        self.related(world, folder, *range(41, 50))
+        capability = self.capability(world)
+        with self.driven(before_descriptor=self.vanishing(folder, 202, limit=1)) as run:
+            records = capability.fds(202)
+        self.assertEqual(sorted(record['fd'] for record in records), sorted(['5'] + [str(number) for number in range(42, 50)]))
+        self.assertEqual(run.rounds(202), 1)
+        self.assertSleeps(run, [])
 
     def test_a_host_process_holding_the_source_that_keeps_losing_a_descriptor_is_refused_not_skipped(self):
         # Before: the third round re-raised FileNotFoundError and source_users skipped the pid, so a host process that holds the
@@ -1302,9 +1553,9 @@ class FdTableSettlingTests(FdProcHarness):
         world = self.world()
         self.host(world, 101, '/usr/sbin/rsyslogd')
         other = self.host(world, 102)
-        self.appear(other, *range(41, 50))
+        self.related(world, other, *range(41, 50))
         reader = self.reader(world)
-        with self.driven(before_descriptor=self.vanishing(other, 102)):
+        with self.driven(during_descriptor=self.vanishing_midway(other, 102)):
             with self.assertRaises(w.Refused) as caught:
                 reader.source_users(self.STATE, world.source, 101)
         self.assertEqual(str(caught.exception), self.expected(102, 'tail', '/usr/bin/tail', '41,42,43,44,45,46', 6))
@@ -1318,8 +1569,8 @@ class FdTableSettlingTests(FdProcHarness):
     def test_the_reader_that_keeps_losing_a_descriptor_is_named_not_reported_as_gone(self):
         world = self.world()
         folder = self.host(world, 101, '/usr/sbin/rsyslogd')
-        self.appear(folder, *range(41, 50))
-        with self.driven(before_descriptor=self.vanishing(folder, 101)):
+        self.related(world, folder, *range(41, 50))
+        with self.driven(during_descriptor=self.vanishing_midway(folder, 101)):
             with self.assertRaises(w.Refused) as caught:
                 self.reader(world).source_users(self.STATE, world.source, 101)
         message = str(caught.exception)
@@ -1377,7 +1628,7 @@ class FdTableSettlingTests(FdProcHarness):
         folder = self.host(world, pid, '/' + 'e' * 499)
         (folder / 'comm').write_bytes('a"{}\\é中z'.encode('utf-8') + b'\n')
         def churn(who, round):
-            self.appear(folder, *(9000000000 + 3 * round + step for step in range(3)))
+            self.related(world, folder, *(9000000000 + 3 * round + step for step in range(3)))
         with self.driven(after_classification=churn):
             with self.assertRaises(w.Refused) as caught:
                 self.capability(world).fds(pid)
@@ -1435,7 +1686,7 @@ class FdTableSettlingTests(FdProcHarness):
         (folder / 'cwd').symlink_to(world.root / ('cwd-' + sentinel))
         (world.root / ('fd-target-' + sentinel)).mkdir()
         (folder / 'fd/60').symlink_to(world.root / ('fd-target-' + sentinel))
-        def churn(pid, round): self.appear(folder, 100 + round)
+        def churn(pid, round): self.related(world, folder, 100 + round)
         with self.driven(after_classification=churn):
             with self.assertRaises(w.Refused) as caught:
                 self.capability(world).fds(202)
@@ -1457,7 +1708,7 @@ class FdTableSettlingTests(FdProcHarness):
                 elif case == 'comm is a directory': (folder / 'comm').unlink(); (folder / 'comm').mkdir()
                 elif case == 'comm is empty': (folder / 'comm').write_text('\n')
                 else: (folder / 'exe').unlink(); (folder / 'exe').write_text('not a link')
-                def churn(pid, round): self.appear(folder, 100 + round)
+                def churn(pid, round): self.related(world, folder, 100 + round)
                 with self.driven(after_classification=churn):
                     with self.assertRaises(w.Refused) as caught:
                         self.capability(world).fds(202)
@@ -1485,12 +1736,12 @@ class FdTableSettlingTests(FdProcHarness):
             if path == capability.source: asked.append(path)
             return real(path)
         def churn(pid, round):
-            if round <= 2: self.appear(folder, 100 + round)
+            if round <= 2: self.related(world, folder, 100 + round)
         with mock.patch.object(capability.mounts, 'project', side_effect=counted), self.driven(after_classification=churn) as run:
             records = capability.fds(202)
         self.assertEqual(run.rounds(202), 3, '40 descriptors in each of three rounds')
         self.assertEqual(len(asked), 1)
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 3, 'the descriptor on the source and the two related ones that were opened; the 40 are not records')
 
     def test_the_cached_projection_classifies_exactly_as_a_fresh_one(self):
         world = self.world()
@@ -1584,51 +1835,8 @@ class FdBoundTests(FdProcHarness):
     """
     COUNT = 'source FD count exceeds bound'
 
-    @staticmethod
-    def quiet(world, pid, exe='/usr/bin/tail'):
-        """A modeled process that holds NO source descriptor (the harness's host() gives it the source in fd 5)."""
-        return native_model.process(world.proc, world.source, pid, exe, opened=False)
-
-    @staticmethod
-    def table(world, *rows):
-        """The text of a process's mountinfo: one ``(id, root, point)`` row each, all on the device of the source."""
-        device = world.source.stat().st_dev
-        return ''.join('%s 0 %d:%d %s %s rw - ext4 fixture rw\n' % (mount, os.major(device), os.minor(device), root, point)
-                       for mount, root, point in rows)
-
-    @staticmethod
-    def links(folder, target, numbers, mount='1', flags='0100000'):
-        """Descriptors ``numbers`` of the modeled process, each open on ``target`` (fdinfo says what the kernel would)."""
-        inode = Path(target).stat().st_ino
-        for number in numbers:
-            (folder / 'fd' / str(number)).symlink_to(target)
-            (folder / 'fdinfo' / str(number)).write_text('pos:\t0\nflags:\t%s\nmnt_id:\t%s\nino:\t%d\n' % (flags, mount, inode))
-
-    @staticmethod
-    def unrelated(world):
-        path = world.root / 'unrelated'
-        path.write_text('not the source')
-        return path
-
     def source_file(self, world, name='alerts/alerts.json'):
         return world.source / name
-
-    @contextlib.contextmanager
-    def reading(self, pid):
-        """The reads of /proc/<pid>/mountinfo made while the block runs (not the capability's own /proc/self/mountinfo)."""
-        reads, real = [], w.Path.read_text
-        def counted(path, *args, **kwargs):
-            if path.name == 'mountinfo' and path.parent.name == str(pid): reads.append(1)
-            return real(path, *args, **kwargs)
-        with mock.patch.object(w.Path, 'read_text', counted):
-            yield reads
-
-    def consumers(self):
-        """The two patterns that take a typed coordinator refusal off the controller's output, from their own source."""
-        playbook = (existing.REPO / 'playbooks/apply/wazuh-manager-apply.yml').read_text()
-        error_pattern, = {value for value in re.findall(r"regex_search\('([^']+)'\)", playbook) if value.startswith('(?<="error"')}
-        hotfix = (existing.REPO / 'internal/hotfix/wazuh_manager_upgrade.go').read_text()
-        return error_pattern, re.search(r'coordinatorRefusal = regexp\.MustCompile\(`([^`]+)`\)', hotfix).group(1)
 
     def named(self, pid, comm, exe, count, bound, kind):
         return '%s: pid=%s comm=[%s] exe=[%s] count=%d bound=%d kind=%s' % (self.COUNT, pid, comm, exe, count, bound, kind)
@@ -1670,7 +1878,7 @@ class FdBoundTests(FdProcHarness):
                 self.assertEqual([record['fd'] for record in records], [str(position)])
                 self.assertEqual(records[0]['aliases'], [str(world.source / 'alerts/alerts.json')])
 
-    def test_an_orphan_beyond_the_old_bound_is_refused_with_the_same_text(self):
+    def test_an_orphan_beyond_the_old_bound_is_refused_with_the_same_text_and_now_names_the_descriptor(self):
         for position in (10, 6000):
             for producer in (False, True):
                 with self.subTest(position=position, producer=producer):
@@ -1681,8 +1889,9 @@ class FdBoundTests(FdProcHarness):
                     orphan.write_text('an alerts file that is in no closed group')
                     self.links(folder, self.unrelated(world), range(100, 5100))
                     self.links(folder, orphan, [position])
-                    with self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+                    with self.assertRaises(w.Refused) as caught:
                         capability.fds(202, reader=False, producer=producer)
+                    self.assertEqual(str(caught.exception), self.persistent('orphan or unknown protected source FD', 202, position))
 
     def test_a_producers_non_alert_log_beyond_the_old_bound_is_still_tolerated(self):
         world = self.world()
@@ -1693,8 +1902,9 @@ class FdBoundTests(FdProcHarness):
         self.links(folder, self.unrelated(world), range(100, 5100))
         self.links(folder, rotated, [6000])
         self.assertEqual(capability.fds(202, reader=False, producer=True), [])
-        with self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+        with self.assertRaises(w.Refused) as caught:
             capability.fds(202, reader=False, producer=False)       # a host process holding it is refused, as before
+        self.assertEqual(str(caught.exception), self.persistent('orphan or unknown protected source FD', 202, 6000))
 
     def test_a_host_process_holding_the_current_input_beyond_the_old_bound_is_refused_by_the_scan(self):
         world = self.world()
@@ -1843,7 +2053,7 @@ class FdBoundTests(FdProcHarness):
         self.links(folder, self.unrelated(world), range(10, 40))
         capability = self.capability(world)
         def churn(pid, round):
-            if round <= 2: self.appear(folder, 100 + round)
+            if round <= 2: self.related(world, folder, 100 + round)
         with self.reading(202) as reads, self.driven(after_classification=churn) as run:
             capability.fds(202)
         self.assertEqual((run.rounds(202), len(reads)), (3, 6), 'two reads in each of three rounds')
@@ -1868,8 +2078,9 @@ class FdBoundTests(FdProcHarness):
         moved = self.table(world, ('1', world.source, world.root))
         def move(pid, round):
             if round == 1: (folder / 'mountinfo').write_text(moved)
-        with self.driven(after_classification=move) as run, self.assertRaisesRegex(w.Refused, '^orphan or unknown protected source FD$'):
+        with self.driven(after_classification=move) as run, self.assertRaises(w.Refused) as caught:
             capability.fds(202)
+        self.assertEqual(str(caught.exception), self.persistent('orphan or unknown protected source FD', 202, 10))
         self.assertEqual(run.rounds(202), 1, 'round 1 finished, then was waited for and classified again; it was not accepted')
         self.assertSleeps(run, [0.05])
 
@@ -1898,14 +2109,32 @@ class FdBoundTests(FdProcHarness):
         self.assertEqual(run.rounds(202), 1)
         self.assertSleeps(run, [])
 
+    def test_stale_compares_only_the_rows_of_the_descriptor_it_is_asked_about(self):
+        # FdRound.stale(number) is what ReaderSource.judge asks: a mount row that only ANOTHER descriptor relied on must not make this
+        # one's refusal a retry. Two descriptors rely on two different mount ids; only the second one's row changes.
+        world = self.world()
+        folder = self.quiet(world, 202)
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/var', '/mnt')))
+        device = w.ReaderSource.device_name(world.source.stat().st_dev)
+        cycle = w.FdRound(folder)
+        self.assertIsNotNone(cycle.row('10', '1', device))
+        self.assertIsNotNone(cycle.row('11', '2', device))
+        self.assertEqual((cycle.stale(), cycle.stale('10'), cycle.stale('11')), (set(), set(), set()), 'nothing changed: nothing is stale')
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/srv', '/mnt')))
+        self.assertEqual(cycle.stale(), {'11'}, 'the round names the one that relied on the row that changed')
+        self.assertEqual(cycle.stale('11'), {'11'}, 'asked about it, it is stale')
+        self.assertEqual(cycle.stale('10'), set(), 'asked about the one whose row did not change, it is not')
+        self.assertEqual(cycle.stale('99'), set(), 'a descriptor that relied on no row is never stale')
+
     def test_a_row_that_disappears_by_the_end_of_the_round_ends_as_an_unknown_mount(self):
         world = self.world()
         folder = self.quiet(world, 202)
         self.links(folder, self.unrelated(world), [10])
         (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/', '/mnt')))
         def unmount(pid, round): (folder / 'mountinfo').write_text(self.table(world, ('2', '/', '/mnt')))
-        with self.driven(after_classification=unmount) as run, self.assertRaisesRegex(w.Refused, '^source FD mount identity is unknown$'):
+        with self.driven(after_classification=unmount) as run, self.assertRaises(w.Refused) as caught:
             self.capability(world).fds(202)
+        self.assertEqual(str(caught.exception), self.persistent('source FD mount identity is unknown', 202, 10))
         self.assertEqual(run.rounds(202), 1, 'round 1 finished as a changed round; round 2 is where the mount is unknown')
         self.assertSleeps(run, [0.05])
 
@@ -1926,8 +2155,9 @@ class FdBoundTests(FdProcHarness):
         other = self.world()
         holder = self.quiet(other, 202)
         self.links(holder, other.source / 'alerts/alerts.json', [10], mount='98')
-        with self.reading(202) as reads, self.driven() as run, self.assertRaisesRegex(w.Refused, '^source FD mount identity is unknown$'):
+        with self.reading(202) as reads, self.driven() as run, self.assertRaises(w.Refused) as caught:
             self.capability(other).fds(202)
+        self.assertEqual(str(caught.exception), self.persistent('source FD mount identity is unknown', 202, 10))
         self.assertEqual((run.rounds(202), len(reads)), (0, 2), 'refused inside the first round after one miss read')
         self.assertSleeps(run, [])
 
@@ -1939,17 +2169,24 @@ class FdBoundTests(FdProcHarness):
                 self.links(folder, world.source / 'alerts/alerts.json', [10], mount='1' if text is None else '5')
                 body = self.table(world, ('1', '/', '/'))
                 (folder / 'mountinfo').write_text(body + body if text is None else body + text)
-                with self.assertRaisesRegex(w.Refused, '^source FD mount identity is unknown$'):
+                with self.assertRaises(w.Refused) as caught:
                     self.capability(world).fds(202)
+                self.assertEqual(str(caught.exception), self.persistent('source FD mount identity is unknown', 202, 10))
 
     def test_the_other_classification_refusals_are_unchanged_for_a_descriptor_in_a_big_table(self):
-        # The descriptor that is judged is the same one with the same refusal text whether it is alone or behind 5,000 others.
+        # The descriptor that is judged is the same one with the same refusal text whether it is alone or behind 5,000 others. Since
+        # kjelly/pilot#604 the text names the process and the descriptor, and a descriptor that is the same file on every read is
+        # refused at once (the faked ino is indistinguishable from a reuse by its fdinfo alone, and the entry's own stat says it is
+        # still the same file: no retry).
         for case, change, text in (
                 ('metadata', lambda folder, n: (folder / 'fdinfo' / n).write_text('pos:\tx\nflags:\t0100000\nmnt_id:\t1\nino:\t1\n'),
                  'unknown source FD metadata'),
                 ('flags', lambda folder, n: (folder / 'fdinfo' / n).write_text(
                     'pos:\t0\nflags:\t9\nmnt_id:\t1\nino:\t%d\n' % (folder / 'fd' / n).stat().st_ino), 'unknown source FD flags'),
                 ('inode', lambda folder, n: (folder / 'fdinfo' / n).write_text('pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t1\n'),
+                 'source FD inode/offset metadata differs'),
+                ('position', lambda folder, n: (folder / 'fdinfo' / n).write_text(
+                    'pos:\t%d\nflags:\t0100000\nmnt_id:\t1\nino:\t%d\n' % (1 << 63, (folder / 'fd' / n).stat().st_ino)),
                  'source FD inode/offset metadata differs')):
             for crowd in (0, 5000):
                 with self.subTest(case=case, crowd=crowd):
@@ -1958,8 +2195,11 @@ class FdBoundTests(FdProcHarness):
                     if crowd: self.links(folder, self.unrelated(world), range(100, 100 + crowd))
                     self.links(folder, world.source / 'alerts/alerts.json', [10])
                     change(folder, '10')
-                    with self.assertRaisesRegex(w.Refused, '^' + re.escape(text) + '$'):
+                    with self.driven() as run, self.assertRaises(w.Refused) as caught:
                         self.capability(world).fds(202)
+                    self.assertEqual(str(caught.exception), self.persistent(text, 202, 10))
+                    self.assertEqual(run.rounds(202), 0, 'refused inside the first round: no retry, no wait')
+                    self.assertSleeps(run, [])
 
     # AC5: the refusal is safe to print and both consumers take it whole
 
@@ -2067,6 +2307,377 @@ class FdBoundTests(FdProcHarness):
                     literals = [side.value for side in sides if isinstance(side, ast.Constant) and isinstance(side.value, int)]
                     if sized and any(value >= 1024 for value in literals): found.append((function.name, node.lineno))
         self.assertEqual(found, [], 'a bound on a length is a named class constant with its derivation')
+
+
+class FdChurnTests(FdProcHarness):
+    """kjelly/pilot#604: a descriptor whose number is closed and reused is ordinary churn, not an anomaly, and an anomaly is named.
+
+    Before: two reads of one /proc fd entry that disagreed (stat and fdinfo of different files, because the process closed the
+    descriptor and opened another under the same number between them) were refused on the spot, unnamed, and the settle test
+    compared the whole listing of the process, sockets and pipes included, so a busy unrelated process (Prometheus: 60 of 120
+    samples of 0.25 s with a different listing) refused admission at random. Now ReaderSource.judge asks the entry again: another
+    file or gone is a changed round; the same file is a real anomaly and is refused at once, naming the process and the descriptor.
+    The table is driven from outside exactly as in FdTableSettlingTests; ``during_descriptor`` runs after the first stat of a
+    descriptor and before its fdinfo is read, where the kernel lets the number be reused.
+    """
+
+    def swap_once(self, folder, number, target, **kwargs):
+        """The hook of ``during_descriptor``: the first time fdinfo of ``number`` is read, the descriptor is another file."""
+        done = []
+        def hook(pid, round, which):
+            if which == str(number) and not done:
+                done.append(1)
+                self.reopen(folder, number, target, **kwargs)
+        return hook
+
+    # the discriminator: consistency refusals of descriptor()
+
+    def test_a_number_reused_between_stat_and_fdinfo_for_an_unrelated_file_is_not_a_refusal(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.related(world, folder, 10)
+        with self.driven(during_descriptor=self.swap_once(folder, 10, self.unrelated(world))) as run:
+            records = self.capability(world).fds(202)
+        self.assertEqual(records, [], 'the number is an unrelated file now: the source descriptor is closed')
+        self.assertEqual(run.rounds(202), 1)
+        self.assertSleeps(run, [])
+
+    def test_a_number_reused_between_stat_and_fdinfo_for_the_source_is_a_changed_round_and_then_found(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), [10])
+        with self.driven(during_descriptor=self.swap_once(folder, 10, world.source / 'alerts/alerts.json')) as run:
+            records = self.capability(world).fds(202)
+        self.assertEqual([record['fd'] for record in records], ['10'])
+        self.assertEqual(run.rounds(202), 2)
+        self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_a_number_reused_for_a_file_with_an_unknown_mount_is_a_changed_round_and_then_a_named_refusal(self):
+        # The text is the same ('mount identity is unknown') for the reused number and for the real anomaly: the entry's own stat
+        # tells them apart. Here it is first a reuse (the file behind the number changed), then the anomaly it turned out to be.
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.links(folder, self.unrelated(world), [10])
+        hook = self.swap_once(folder, 10, world.source / 'alerts/alerts.json', mount='98')
+        with self.driven(during_descriptor=hook) as run, self.assertRaises(w.Refused) as caught:
+            self.capability(world).fds(202)
+        self.assertEqual(str(caught.exception), self.persistent('source FD mount identity is unknown', 202, 10))
+        self.assertEqual(run.rounds(202), 1, 'pass 2 of round 1 saw the anomaly on a number that is no longer being swapped')
+        self.assertSleeps(run, [])
+
+    def test_a_descriptor_that_changes_its_own_fields_is_a_change_whatever_its_stat_says(self):
+        # CHANGED is the one refusal that is a change even when the entry is still the same file: nothing else says the descriptor
+        # is not what it was a moment ago. Once, it settles; every round, it never does.
+        for every in (False, True):
+            with self.subTest(every_round=every):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.related(world, folder, 10)
+                reads = []
+                def hook(pid, round, which):
+                    if which != '10': return
+                    reads.append(round)
+                    if len(reads) % 2 == 0 and (every or len(reads) == 2):      # the post-check read of a classification
+                        flags = '0100004' if len(reads) // 2 % 2 else '0100000'
+                        self.close(folder, 10); self.links(folder, world.source / 'alerts/alerts.json', [10], flags=flags)
+                with self.driven(during_descriptor=hook) as run:
+                    if every:
+                        with self.assertRaises(w.Refused) as caught:
+                            self.capability(world).fds(202, reader=False)
+                        self.assertEqual(str(caught.exception), self.expected(202, 'tail', '/usr/bin/tail', '10', 1))
+                        self.assertEqual(run.rounds(202), self.ROUNDS)
+                        self.assertSleeps(run, self.SCHEDULE)
+                    else:
+                        records = self.capability(world).fds(202, reader=False)
+                        self.assertEqual([(record['fd'], record['flags']) for record in records], [('10', 0o100004)])
+                        self.assertEqual(run.rounds(202), 2)
+                        self.assertSleeps(run, self.SCHEDULE[:1])
+
+    def test_a_persistent_refusal_that_a_stale_mount_row_caused_is_a_changed_round_not_a_refusal(self):
+        # The mount table is read once per round. A row it gave a descriptor can be out of date by the time the descriptor is
+        # judged; a refusal built on it is retried, and a refusal built on a table that still says the same thing is not.
+        for moved in (True, False):
+            with self.subTest(table_changes=moved):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                self.links(folder, world.source / 'alerts/alerts.json', [10])
+                self.links(folder, self.unrelated(world), [20], mount='99')
+                good = (folder / 'mountinfo').read_text() + self.table(world, ('99', '/', '/'))
+                bad = (folder / 'mountinfo').read_text() + self.table(world, ('99', world.source, world.root))
+                (folder / 'mountinfo').write_text(bad)          # mount 99 is rooted in the source: `unrelated` looks like an orphan of it
+                def change(pid, round, number):
+                    if number == '20' and moved and not getattr(change, 'done', False):
+                        change.done = True
+                        (folder / 'mountinfo').write_text(good)
+                capability = self.capability(world)
+                with self.driven(before_descriptor=change) as run:
+                    if moved:
+                        records = capability.fds(202, reader=False)
+                        self.assertEqual([record['fd'] for record in records], ['10'])
+                        self.assertEqual(run.rounds(202), 2)
+                        self.assertSleeps(run, self.SCHEDULE[:1])
+                    else:
+                        with self.assertRaises(w.Refused) as caught:
+                            capability.fds(202, reader=False)
+                        self.assertEqual(str(caught.exception), self.persistent('orphan or unknown protected source FD', 202, 20))
+                        self.assertEqual(run.rounds(202), 0)
+
+    def test_a_mount_id_reused_within_a_round_is_read_fresh_and_is_a_changed_round_not_a_refusal(self):
+        # The kernel hands out the lowest free mount id: the id the table of this round maps to one device can name another by the
+        # time a descriptor asks. One fresh read decides; the row the descriptor first met stays among the used ones, so the round
+        # that relied on it is a changed round. A table that still says another device after that read is a real anomaly.
+        wrong = '99 0 8:99 / / rw - ext4 fixture rw\n'
+        for table_changes in (True, False):
+            with self.subTest(table_changes=table_changes):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                source = world.source / 'alerts/alerts.json'
+                self.links(folder, source, [10], mount='1')
+                self.links(folder, source, [20], mount='99')
+                (folder / 'mountinfo').write_text((folder / 'mountinfo').read_text() + wrong)
+                def mounted(pid, round, number):
+                    if number == '20' and table_changes and not getattr(mounted, 'done', False):
+                        mounted.done = True
+                        (folder / 'mountinfo').write_text((folder / 'mountinfo').read_bytes().decode().replace(wrong, self.table(world, ('99', '/', '/'))))
+                with self.reading(202) as reads, self.driven(before_descriptor=mounted) as run:
+                    if table_changes:
+                        records = self.capability(world).fds(202, reader=False)
+                        self.assertEqual([(record['fd'], record['mount']) for record in records], [('10', 1), ('20', 99)])
+                        self.assertEqual(run.rounds(202), 2, 'round 1 relied on the row that is gone: a changed round')
+                        self.assertSleeps(run, self.SCHEDULE[:1])
+                        self.assertEqual(len(reads), 3 + 2, 'round 1: the table, the fresh read, the end check; round 2: the table and the end check')
+                    else:
+                        with self.assertRaises(w.Refused) as caught:
+                            self.capability(world).fds(202, reader=False)
+                        self.assertEqual(str(caught.exception), self.persistent('source FD mount device differs from fstat', 202, 20))
+                        self.assertEqual(run.rounds(202), 0)
+                        self.assertEqual(len(reads), 3, 'the table, the one fresh read, and the check that the table did not change under the refusal')
+
+    # a persistent anomaly is refused at once and names the process and the descriptor
+
+    def test_every_persistent_refusal_names_the_process_and_the_descriptor(self):
+        def hardlink(world, folder, capability, number):
+            os.link(world.source / 'alerts/alerts.json', world.root / 'foreign')      # after the closed group was taken
+        def other_log(world, folder, capability, number):
+            (world.source / 'ossec.log').write_text('not an alert')
+        cases = (
+            ('unknown source FD metadata', lambda world, folder, n: (folder / 'fdinfo' / n).write_text('pos:\tx\nflags:\t0100000\nmnt_id:\t1\nino:\t1\n'), {}),
+            ('unknown source FD flags', lambda world, folder, n: (folder / 'fdinfo' / n).write_text(
+                'pos:\t0\nflags:\t9\nmnt_id:\t1\nino:\t%d\n' % (folder / 'fd' / n).stat().st_ino), {}),
+            ('source FD inode/offset metadata differs', lambda world, folder, n: (folder / 'fdinfo' / n).write_text(
+                'pos:\t%d\nflags:\t0100000\nmnt_id:\t1\nino:\t%d\n' % (1 << 63, (folder / 'fd' / n).stat().st_ino)), {}),
+            ('source FD has an outside hardlink alias', lambda world, folder, n: os.link(world.source / 'alerts/alerts.json', world.root / 'foreign'), {}),
+            ('native reader has a writable or opaque source FD', lambda world, folder, n: (folder / 'fdinfo' / n).write_text(
+                'pos:\t0\nflags:\t0100002\nmnt_id:\t1\nino:\t%d\n' % (folder / 'fd' / n).stat().st_ino), {'reader': True}),
+            ('source FD mount does not expose a closed source alias', lambda world, folder, n: (
+                (folder / 'root').unlink(), (folder / 'root').symlink_to(world.root / 'nothing-here')), {}),
+        )
+        for text, change, kwargs in cases:
+            with self.subTest(text=text):
+                world = self.world()
+                (world.root / 'nothing-here').mkdir()
+                folder = self.quiet(world, 202)
+                capability = self.capability(world)
+                self.related(world, folder, 10)
+                change(world, folder, '10')
+                with self.driven() as run, self.assertRaises(w.Refused) as caught:
+                    capability.fds(202, **({'reader': False} | kwargs))
+                self.assertEqual(str(caught.exception), self.persistent(text, 202, 10))
+                self.assertEqual(run.rounds(202), 0, 'refused inside the first round: no retry, no wait')
+                self.assertSleeps(run, [])
+        # a source group that holds a file that is not an alert, for the native reader (raised by group(), through descriptor())
+        world = self.world()
+        (world.source / 'ossec.log').write_text('not an alert')
+        folder = self.quiet(world, 202)
+        capability = self.capability(world)
+        self.links(folder, world.source / 'ossec.log', [10])
+        with self.assertRaises(w.Refused) as caught:
+            capability.fds(202, reader=True)
+        self.assertEqual(str(caught.exception), self.persistent('unknown non-alert native reader source group', 202, 10))
+
+    def test_an_entry_that_is_not_a_number_is_named_as_it_is_written_and_cleaned(self):
+        world = self.world()
+        folder = self.host(world, 202)
+        self.appear(folder, 'a"{}\\z')
+        with self.assertRaises(w.Refused) as caught:
+            self.capability(world).fds(202)
+        message = str(caught.exception)
+        self.assertEqual(message, self.persistent('unknown source FD entry', 202, 'a????z'))
+        self.assertEqual(w.typed_error('refused', message)['error'], message)
+
+    def test_the_named_refusal_is_typed_clean_bounded_and_read_whole_by_both_consumers(self):
+        error_pattern, disclosed_pattern = self.consumers()
+        world = self.world()
+        pid = 1234567
+        folder = self.quiet(world, pid, '/' + 'e' * 499)
+        (folder / 'comm').write_bytes('a"{}\\é中z'.encode('utf-8') + b'\n')
+        capability = self.capability(world)
+        longest = 'source FD mount does not expose a closed source alias'
+        for text in w.ReaderSource.CONSISTENCY + (longest, 'native reader has a writable or opaque source FD'):
+            with self.subTest(text=text):
+                message = capability.named(text, 9999999999, '9' * 25)
+                self.assertTrue(message.startswith(text + ': pid=9999999999 comm=['), message)
+                self.assertTrue(message.endswith(' fd=...' + '9' * 7), message)
+                self.assertLessEqual(len(message), 300)
+                self.assertLessEqual(len(message), len(text) + 2 + 125 + 14)
+                self.assertEqual(w.typed_error('refused', message)['error'], message)
+                self.assertTrue(message.isascii())
+                self.assertFalse(set(message) & set('"{}\\'))
+                printed = json.dumps(w.typed_error('refused', message))
+                self.assertEqual(re.search(error_pattern, printed).group(0), message)
+                line = 'ok: [host] => {"msg": "Wazuh coordinator refusal: central refused: %s"}' % message
+                self.assertEqual(re.search(disclosed_pattern, line).group(1), 'central refused: ' + message)
+        hostile = capability.named(longest, pid, '1')
+        self.assertIn('comm=[a??????z] exe=[...' + 'e' * 77 + '] fd=1', hostile)
+
+    def test_the_refusal_names_nothing_the_process_controls_but_comm_exe_and_the_descriptor_number(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        sentinel = secrets.token_hex(12)
+        (folder / 'cmdline').write_bytes(('tail\0--sentinel=' + sentinel + '\0').encode())
+        (folder / 'environ').write_bytes(('SECRET=' + sentinel + '\0').encode())
+        target = world.root / ('unrelated-' + sentinel)
+        target.write_text('x')
+        self.links(folder, target, [10], flags='9')
+        with self.assertRaises(w.Refused) as caught:
+            self.capability(world).fds(202)
+        self.assertEqual(str(caught.exception), self.persistent('unknown source FD flags', 202, 10))
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    # the refusal a table-driven reading of every class gives
+
+    def test_judge_applies_the_class_of_every_refusal_descriptor_can_raise(self):
+        # The table is the guard's (wazuh_transaction_test.ReaderSourceClassificationGuardTests): a refusal added to descriptor() is in
+        # it or that guard fails, and then it is driven here. descriptor() is replaced by one that raises the text after the first stat,
+        # exactly where the real one raises it; the entry is then left as it was, replaced by another file, or closed.
+        guard = existing.ReaderSourceClassificationGuardTests
+        texts = [(text, 'persistent') for text in guard.PERSISTENT] + [(text, 'consistency') for text in guard.CONSISTENCY]
+        for text, kind in texts:
+            for what in ('unchanged', 'replaced by another file', 'closed'):
+                with self.subTest(text=text, entry=what):
+                    world = self.world()
+                    folder = self.quiet(world, 202)
+                    self.related(world, folder, 10)
+                    capability = self.capability(world)
+                    cycle = w.FdRound(folder)
+                    def refusing(pid, number, reader=False, producer=False, cycle=None):
+                        cycle.seen[number] = capability.identity((folder / 'fd' / number).stat())
+                        if what == 'replaced by another file': self.reopen(folder, 10, self.unrelated(world))
+                        elif what == 'closed': self.close(folder, 10)
+                        raise w.Refused(text)
+                    with mock.patch.object(capability, 'descriptor', side_effect=refusing):
+                        if kind == 'consistency' and (what != 'unchanged' or text == w.ReaderSource.CHANGED):
+                            self.assertEqual(capability.judge(202, '10', False, False, cycle)[0], 'moved')
+                        else:
+                            with self.assertRaises(w.Refused) as caught:
+                                capability.judge(202, '10', False, False, cycle)
+                            self.assertEqual(str(caught.exception), self.persistent(text, 202, 10))
+
+    def test_judge_turns_a_refusal_into_a_retry_only_for_a_mount_row_that_descriptor_relied_on(self):
+        # The refusal of a descriptor is a changed round when the mount row IT relied on has changed (FdRound.stale(number)), and a
+        # verdict when only another descriptor's row changed. Both descriptors are refused with the same persistent text.
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.related(world, folder, 10, 11)
+        (folder / 'mountinfo').write_text(self.table(world, ('1', '/', '/'), ('2', '/var', '/mnt')))
+        capability = self.capability(world)
+        device = capability.device_name(world.source.stat().st_dev)
+        cycle = w.FdRound(folder)
+        changed = self.table(world, ('1', '/', '/'), ('2', '/srv', '/mnt'))
+        def refusing(pid, number, reader=False, producer=False, cycle=None):
+            cycle.seen[number] = capability.identity((folder / 'fd' / number).stat())
+            cycle.row(number, '1' if number == '10' else '2', device)       # what this descriptor's classification relied on
+            if number == '11': (folder / 'mountinfo').write_text(changed)  # ... and mount 2's row changes under descriptor 11 only
+            raise w.Refused('orphan or unknown protected source FD')
+        with mock.patch.object(capability, 'descriptor', side_effect=refusing):
+            self.assertEqual(capability.judge(202, '11', False, False, cycle)[0], 'moved',
+                             'its own row is no longer what the process says: a changed round')
+            with self.assertRaises(w.Refused) as caught:
+                capability.judge(202, '10', False, False, cycle)
+        self.assertEqual(str(caught.exception), self.persistent('orphan or unknown protected source FD', 202, 10),
+                         'its row did not change; the change of another descriptor\'s row does not clear its refusal')
+
+    def test_judge_lets_a_refusal_that_names_its_process_through_as_it_is(self):
+        world = self.world()
+        folder = self.quiet(world, 202)
+        self.related(world, folder, 10)
+        capability = self.capability(world)
+        text = capability.exceeds(202, 16385, 16384, 'classified')
+        with mock.patch.object(capability, 'descriptor', side_effect=w.Refused(text)):
+            with self.assertRaises(w.Refused) as caught:
+                capability.judge(202, '10', False, False, w.FdRound(folder))
+        self.assertEqual(str(caught.exception), text)
+
+    def test_a_vanished_descriptor_is_a_change_only_if_it_could_have_aliased_the_source(self):
+        # ENOENT after the first stat: the identity says whether anything is lost. A socket or a file of another filesystem is not.
+        for kind, expected in (('a pipe', 'gone'), ('a regular file of another filesystem', 'gone'), ('a related file', 'moved')):
+            with self.subTest(vanished=kind):
+                world = self.world()
+                folder = self.quiet(world, 202)
+                if kind == 'a related file': self.related(world, folder, 10)
+                else: self.entry(world, folder, kind, 10)
+                capability = self.capability(world)
+                cycle = w.FdRound(folder)
+                def vanishing(pid, number, reader=False, producer=False, cycle=None):
+                    cycle.seen[number] = capability.identity((folder / 'fd' / number).stat())
+                    raise FileNotFoundError(number)
+                with mock.patch.object(capability, 'descriptor', side_effect=vanishing):
+                    self.assertEqual(capability.judge(202, '10', False, False, cycle)[0], expected)
+
+    # the end of the chain: source_users
+
+    def test_an_unrelated_busy_process_does_not_refuse_the_admission_and_one_that_holds_the_source_is_refused_for_that(self):
+        # kjelly/pilot#604 as the operator met it: Reader.source_users scans every process of the host. A process with nothing to do with
+        # the source whose table keeps changing (Prometheus, wazuh-modulesd) refused the whole admission with the settling text.
+        for holds in (False, True):
+            with self.subTest(unrelated_process_holds_the_source=holds):
+                world = self.world()
+                canonical = native_model.process(world.proc, world.source, 101, '/usr/sbin/rsyslogd', opened=True)
+                busy = native_model.process(world.proc, world.source, 202, '/usr/bin/prometheus', opened=holds)
+                central = Journal(world.root / 'private')
+                reader = w.Reader(central)
+                reader.PROC = world.proc
+                steps = []
+                def churn(pid, round):
+                    if pid != 202: return
+                    steps.append(round)
+                    self.close(busy, 400 + round - 1)
+                    self.entry(world, busy, self.QUIET[round % len(self.QUIET)], 400 + round)
+                with self.driven(after_classification=churn) as run:
+                    if holds:
+                        with self.assertRaisesRegex(w.Refused, 'unowned process'):
+                            reader.source_users(self.STATE, world.source, 101)
+                    else:
+                        reader.source_users(self.STATE, world.source, 101)
+                self.assertTrue(steps, 'the busy process was scanned while its table changed')
+                self.assertSleeps(run, [])
+
+    # the expensive stage is bounded per pass
+
+    def test_what_appears_in_pass_2_cannot_push_a_table_that_was_at_the_bound_over_it(self):
+        with mock.patch.object(w.ReaderSource, 'FD_EXPENSIVE_BOUND', 10):
+            world = self.world()
+            folder = self.host(world, 202)                                  # the record: 1 of the 10
+            self.links(folder, self.unrelated(world), range(100, 109))       # 9 same-filesystem files: 10 in all, exactly the bound
+            capability = self.capability(world)
+            def appear(pid, round):
+                if round == 1: self.links(folder, self.unrelated(world), [150])
+            with self.driven(after_classification=appear) as run:
+                self.assertEqual([record['fd'] for record in capability.fds(202)], ['5'])
+            self.assertEqual(run.rounds(202), 1)
+            self.assertSleeps(run, [])
+
+    def test_a_pass_2_that_is_itself_over_the_bound_is_refused_not_skipped(self):
+        with mock.patch.object(w.ReaderSource, 'FD_EXPENSIVE_BOUND', 10):
+            world = self.world()
+            folder = self.host(world, 202)
+            capability = self.capability(world)
+            def appear(pid, round):
+                if round == 1: self.links(folder, self.unrelated(world), range(150, 165))
+            with self.driven(after_classification=appear), self.assertRaises(w.Refused) as caught:
+                capability.fds(202)
+            self.assertEqual(str(caught.exception), 'source FD count exceeds bound: pid=202 comm=[tail] exe=[/usr/bin/tail] '
+                                                    'count=11 bound=10 kind=classified')
 
 
 class RunnerEnvironmentTests(unittest.TestCase):
