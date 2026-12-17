@@ -263,9 +263,9 @@ container-host-alias-test: ## Run the Prometheus sidecar, pilot-prometheus, Than
 
 .PHONY: container-host-alias-test
 
-site-day2-roles-test: ## Run the real freeipa-server-replica pre_tasks (G-ip, G-pool and G-resolve gates and its serial: 1, issue 362) and its rsyslog-follows-the-hostname probe and restart (round-32 F3, issue 343), and ask real ansible-playbook which tasks the site.yml tags of the two imported day-2 roles select, with mandatory real Ansible.
+site-day2-roles-test: ## Run the real freeipa-server-replica pre_tasks (G-ip, G-pool and G-resolve gates and its serial: 1, issue 362) and its rsyslog-follows-the-hostname probe and restart (round-32 F3, issue 343), and ask real ansible-playbook which tasks the site.yml tags of the imported day-2 roles (the replica, the dns-client, agent-controller) select and which hosts agent-controller's play runs on, with mandatory real Ansible.
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestRegression_SiteDay2Roles' ./internal/spec/
-	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestSiteYMLDay2RolesTagsSelectTheirTasksInAnsible$$' ./cmd/pilot/cmd/
+	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^(TestSiteYMLDay2RolesTagsSelectTheirTasksInAnsible|TestSiteYMLAgentControllerTagsSelectItsTasksInAnsible|TestSiteYMLAgentControllerPartialLimit)$$' ./cmd/pilot/cmd/
 
 .PHONY: site-day2-roles-test
 

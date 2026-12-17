@@ -1,0 +1,64 @@
+# Declarative two-node topology for issue #362 (remaining scope):
+# playbooks/site.yml applies the host-assigned role agent-controller on a fresh
+# node, after host-monitoring, and leaves a node that does not carry the role
+# alone.
+#
+#   i362ac-a1  Ubuntu 24.04 in host-monitoring and agent-controller: the host
+#              the site-wide run installs the controller on (agent-controller
+#              requires host-monitoring's textfile directory on the same host)
+#   i362ac-b1  Ubuntu 24.04 in host-monitoring only: the host that must stay
+#              untouched by agent-controller (the second arm, `--limit`)
+#
+# Command (the one an actual run uses; fresh nodes: L3 check-mode, apply,
+# verify, second apply with changed=0):
+#
+#   pilot vm-target topology test --ephemeral \
+#       --topology docs/topologies/site-agent-controller-topology.yaml \
+#       --playbook playbooks/site.yml \
+#       --verify docs/verification/agent-controller.md=agent-controller \
+#       --verify docs/verification/host-monitoring.md=host-monitoring \
+#       --verify-timeout 60 \
+#       -- -e stage=sandbox -e @<vars file>
+#
+# A second arm re-runs the same chain with `--limit i362ac-b1` appended to the
+# playbook arguments: the agent-controller play must run on no host and the
+# controller on i362ac-a1 must stay as it was. That arm is part of what the
+# evidence run is asked to do; this file is only the topology.
+#
+# <vars file> is a vault-style YAML file outside this repository that holds
+# node_exporter_basic_auth_password (host-monitoring), agent_controller_webhook_secret
+# and the two agent-controller inputs agent_controller_artifact_path and
+# agent_controller_artifact_sha256 (the path of a built
+# dist/pilot-agent-controller-linux-amd64 and the SHA-256 of that file).
+# None of those values is in this repository.
+#
+# Only agent-controller and host-monitoring are verified here: the two roles
+# this topology exists for.
+#
+# The node names carry the issue number so they cannot collide with another
+# disposable topology on the same host. No `services: local`: the host cache
+# stack is not required for this run.
+services: none
+nodes:
+  - name: i362ac-a1
+    base_image: ubuntu-24.04
+    memory: 2048
+    vcpus: 2
+    disk: 15
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups:
+      - host-monitoring
+      - agent-controller
+
+  - name: i362ac-b1
+    base_image: ubuntu-24.04
+    memory: 2048
+    vcpus: 2
+    disk: 15
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups:
+      - host-monitoring

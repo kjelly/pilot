@@ -1,8 +1,10 @@
 package cmd
 
 // Issue #367: a site-wide `pilot deploy` silently skipped an inventory-assigned
-// host role that playbooks/site.yml does not import (agent-controller,
-// pilot-access-target-policy). The skip is right (9550b38a); what was missing
+// host role that playbooks/site.yml does not import (agent-controller and
+// pilot-access-target-policy when the Issue was filed; agent-controller has
+// been imported since the remaining scope of #362, see
+// site_yml_agent_controller_test.go). The skip is right (9550b38a); what was missing
 // is any word about it. These tests drive the real contracts/ catalog, the
 // real playbooks/site.yml and the real cobra entry, with a fake
 // ansible-inventory/ansible that answers from a group table and a fake
@@ -67,8 +69,9 @@ func TestSiteRolesNotRun_RealCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The two components of the Issue are pinned as "not imported" here, so
-	// this test keeps describing them when agent-controller joins site.yml
-	// (#195); TestSiteRolesNotRun_HasOneSource is what follows the real file.
+	// this test keeps describing them although agent-controller has joined
+	// site.yml (#362); TestSiteRolesNotRun_HasOneSource is what follows the
+	// real file.
 	imported = maps.Clone(imported)
 	for _, id := range []string{"agent-controller", "pilot-access-target-policy"} {
 		component, ok := catalog.Component(id)
@@ -200,8 +203,8 @@ func TestSiteRolesNotRun_RealCatalog(t *testing.T) {
 
 // siteNotRunProviderHostComponent is the unrun component T2 puts on the
 // provider host: agent-controller, the Issue's case, while site.yml does not
-// import it. Once it does (#195) pilot-gateway-scope, a CLI backend with a
-// role of its own that never joins site.yml, keeps the two-hop shape.
+// import it. Now that it does (#362), pilot-gateway-scope, a CLI backend with
+// a role of its own that never joins site.yml, keeps the two-hop shape.
 func siteNotRunProviderHostComponent(t *testing.T, catalog contract.Catalog) string {
 	t.Helper()
 	roleLevel := siteNotRunRoleLevelStandalone(t, catalog)
@@ -350,8 +353,8 @@ func TestSiteRolesNotRun_SelectionIsUnchangedByTheAssignments(t *testing.T) {
 	baseline["misc"] = []string{"h9"}
 
 	// The components site.yml does not run, among the ones this test assigns:
-	// pilot-access-target-policy, agent-controller while it is not imported
-	// (#195), and pilot-gateway-scope.
+	// pilot-access-target-policy and pilot-gateway-scope (agent-controller
+	// while it is not imported, which it is not any more since #362).
 	roleLevel := siteNotRunRoleLevelStandalone(t, catalog)
 	var unrunIDs []string
 	withUnrun, hostOnlyUnrun := base(), base()
@@ -412,7 +415,7 @@ func TestSiteRolesNotRun_SelectionIsUnchangedByTheAssignments(t *testing.T) {
 // siteNotRunRoleLevelStandalone is what a site-wide run can list for hosts that
 // carry roles: the role-level subset of siteYMLStandaloneComponents (the
 // standalone components whose role no imported component has). Deriving the
-// CLI tests' expectation from it means importing agent-controller later moves
+// CLI tests' expectation from it means importing agent-controller (#362) moved
 // that component out of the expectation instead of breaking the test.
 // pilot-access-target-policy has to stay in it, or the derivation proved
 // nothing.
@@ -551,9 +554,9 @@ func notRunBlocks(out string) [][]string {
 
 // siteNotRunCLIInventory: h1 runs reverse-proxy (an imported component with no
 // dependencies and no required inputs) and carries pilot-access-target-policy,
-// h2 carries only roles site.yml does not run. agent-controller joins h2 while
-// it is still a role-level standalone component. expected is what the report
-// must list: component -> hosts.
+// h2 carries only roles site.yml does not run. agent-controller would join h2
+// while it was a role-level standalone component (it is not since #362).
+// expected is what the report must list: component -> hosts.
 func siteNotRunCLIInventory(t *testing.T, catalog contract.Catalog) (groups map[string][]string, expected map[string][]string) {
 	t.Helper()
 	derived := siteNotRunRoleLevelStandalone(t, catalog)

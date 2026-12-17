@@ -125,17 +125,17 @@ func readSiteYMLImports(t *testing.T, root string) []siteYMLImport {
 //     fails clearly instead of hanging or reporting success;
 //  4. needs no extra one-time authorization.
 //
-// A component meeting all four is imported (freeipa-server-replica and
-// freeipa-dns-client are, since #362); anything else stays standalone and is
-// listed here. The list is a ratchet: an entry whose component has since
-// been imported (or removed, or switched to role "all") fails the test, so
-// it cannot rot into an unexplained exemption. A site-wide deploy lists the
-// hosts the inventory assigned one of these roles to (the host-role ones:
-// agent-controller, pilot-access-target-policy; issue #367, siteRolesNotRun in
-// deploy_site_not_run.go), and TestSiteRolesNotRun_HasOneSource keeps that list
-// and this table on one source.
+// A component meeting all four is imported (freeipa-server-replica,
+// freeipa-dns-client and agent-controller are, since #362); anything else stays
+// standalone and is listed here. The list is a ratchet: an entry whose
+// component has since been imported (or removed, or switched to role "all")
+// fails the test, so it cannot rot into an unexplained exemption. A site-wide
+// deploy lists the hosts the inventory assigned one of these roles to (the
+// host-role ones, pilot-access-target-policy today; issue #367,
+// siteRolesNotRun in deploy_site_not_run.go), and
+// TestSiteRolesNotRun_HasOneSource keeps that list and this table on one
+// source.
 var siteYMLStandaloneComponents = map[string]string{
-	"agent-controller":           "not imported yet: its criterion-2 blocker (always-tagged backup Steps 3-5 reported changed on every run) was fixed by #195, but the import decision and the site-wide deploy run AGENTS.md section 5.7 point 5 requires are the remaining scope of #362; experimental Phase 1",
 	"freeipa-dns":                "criterion 1: a manifest-driven day-2 reconciler, not a host role; its role (freeipa-server) is shared with freeipa-server, so importing it would sweep it into every deploy that has a FreeIPA server host (the 2026-09-14 incident)",
 	"freeipa-identity":           "criterion 1/4: roster-driven, not a host role, affects every user, has its own lock and execution engine; role (freeipa-server) is shared with the server contract",
 	"freeipa-realm-replacement":  "criterion 2/3/4: one-time irreversible migration; a prior-state file makes it refuse a second run",
@@ -165,15 +165,16 @@ type siteYMLOrderRule struct {
 	Why           string
 }
 
-// siteYMLOrderRules are the placement constraints of the two host roles
-// issue #362 imports. Consumers of freeipa-dns-client are added by
-// siteYMLOrderRulesFor from the deploy catalog, not listed by hand.
+// siteYMLOrderRules are the placement constraints of the host roles issue #362
+// imports. Consumers of freeipa-dns-client are added by siteYMLOrderRulesFor
+// from the deploy catalog, not listed by hand.
 var siteYMLOrderRules = []siteYMLOrderRule{
 	{"freeipa-server", "freeipa-server-replica", "the primary must exist before a replica joins it"},
 	{"freeipa-server-replica", "dns", "dns-apply.yml asks FreeIPA which replicas serve DNS: an unpromoted replica is left out on the first apply and added on the second, so the second apply is not changed=0, and its G5 gate fails on a not-yet-promoted replica with freeipa_setup_dns: true"},
 	{"freeipa-server-replica", "freeipa-client", "the client pool and resolver tasks read the same replica-aware provider list"},
 	{"dns", "freeipa-dns-client", "freeipa-dns-client asks every nameserver it is about to write, so the dns tier must already answer"},
 	{"freeipa-client", "freeipa-dns-client", "freeipa-dns-client sits after enrolment so every later consumer finds the hosts of its group already resolving FreeIPA names"},
+	{"host-monitoring", "agent-controller", "agent-controller-apply.yml's always-tagged gate requires host-monitoring's textfile collector directory, and a --check preview of a fresh host passes it only through the record host-monitoring's Step 9b leaves earlier in the same run (internal/spec/host_monitoring_textfile_checkmode_regression_test.go)"},
 }
 
 // siteYMLDNSClientConsumers are consumers of freeipa-dns-client beyond the
@@ -215,6 +216,11 @@ func siteYMLOrderRulesFor(catalog contract.Catalog) []siteYMLOrderRule {
 	}
 	return rules
 }
+
+// siteYMLIssue362Imports are the host-assigned roles issue #362 imported into
+// playbooks/site.yml, in the order they were imported: freeipa-server-replica
+// and freeipa-dns-client first, agent-controller with the remaining scope.
+var siteYMLIssue362Imports = []string{"freeipa-server-replica", "freeipa-dns-client", "agent-controller"}
 
 // siteYMLHostRoleProblems returns every violation of the site.yml
 // invariants of issue #362 for the given catalog, import list and
@@ -354,10 +360,10 @@ func TestSiteYMLHostRolesAreImportedOrStandalone(t *testing.T) {
 		t.Fatalf("playbooks/site.yml and the contract catalog disagree (issue #362):\n  - %s", strings.Join(problems, "\n  - "))
 	}
 
-	// The two components #362 imports must be the ones this guard sees as
+	// The components #362 imports must be the ones this guard sees as
 	// imported; if the rule lists were emptied the checks above would pass
 	// vacuously.
-	for _, id := range []string{"freeipa-server-replica", "freeipa-dns-client"} {
+	for _, id := range siteYMLIssue362Imports {
 		component, ok := catalog.Component(id)
 		if !ok {
 			t.Fatalf("contract %q missing", id)
@@ -413,11 +419,46 @@ func TestSiteYMLHostRoleGuardFailsOnTheBrokenShapes(t *testing.T) {
 		}
 		return out
 	}
+	// moveBefore returns real with playbook taken out and put right before
+	// anchor, i.e. the import order a careless edit would produce.
+	moveBefore := func(playbook, anchor string) []siteYMLImport {
+		var moved siteYMLImport
+		for _, imp := range real {
+			if imp.Playbook == playbook {
+				moved = imp
+			}
+		}
+		var out []siteYMLImport
+		for _, imp := range without(playbook) {
+			if imp.Playbook == anchor {
+				out = append(out, moved)
+			}
+			out = append(out, imp)
+		}
+		return out
+	}
 	retag := func(playbook string, tags []string) []siteYMLImport {
 		out := append([]siteYMLImport(nil), real...)
 		for i := range out {
 			if out[i].Playbook == playbook {
 				out[i].Tags = tags
+			}
+		}
+		return out
+	}
+
+	standaloneWith := func(id, reason string) map[string]string {
+		out := map[string]string{id: reason}
+		for k, v := range siteYMLStandaloneComponents {
+			out[k] = v
+		}
+		return out
+	}
+	standaloneWithout := func(id string) map[string]string {
+		out := map[string]string{}
+		for k, v := range siteYMLStandaloneComponents {
+			if k != id {
+				out[k] = v
 			}
 		}
 		return out
@@ -449,8 +490,20 @@ func TestSiteYMLHostRoleGuardFailsOnTheBrokenShapes(t *testing.T) {
 			tagAllow: map[string]string{"freeipa-dns-client": "stale", "os-patch-sla": "x"},
 			want:     `siteYMLImportTagIDAllowlist lists "freeipa-dns-client"`},
 		{name: "standalone entry removed for a component that is not imported", imports: real,
-			standalone: map[string]string{"freeipa-identity": "kept"}, tagAllow: siteYMLImportTagIDAllowlist,
+			standalone: standaloneWithout("pilot-access-target-policy"), tagAllow: siteYMLImportTagIDAllowlist,
+			want: `component "pilot-access-target-policy"`},
+		// agent-controller (the remaining scope of #362): the same three
+		// defects the other two imports are guarded against, each from the
+		// real site.yml, plus the stale entry a half-reverted change leaves.
+		{name: "agent-controller import removed (the #362 defect)", imports: without(apply("agent-controller")), standalone: siteYMLStandaloneComponents, tagAllow: siteYMLImportTagIDAllowlist,
 			want: `component "agent-controller"`},
+		{name: "agent-controller moved before host-monitoring", imports: moveBefore(apply("agent-controller"), apply("host-monitoring")), standalone: siteYMLStandaloneComponents, tagAllow: siteYMLImportTagIDAllowlist,
+			want: "agent-controller (import #"},
+		{name: "agent-controller import tags lose the component ID", imports: retag(apply("agent-controller"), []string{"observability"}), standalone: siteYMLStandaloneComponents, tagAllow: siteYMLImportTagIDAllowlist,
+			want: `component ID "agent-controller"`},
+		{name: "agent-controller listed as standalone although site.yml imports it", imports: real,
+			standalone: standaloneWith("agent-controller", "stale"), tagAllow: siteYMLImportTagIDAllowlist,
+			want: `lists "agent-controller"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -467,4 +520,99 @@ func TestSiteYMLHostRoleGuardFailsOnTheBrokenShapes(t *testing.T) {
 			t.Fatalf("unexpected problems: %v", problems)
 		}
 	})
+}
+
+// siteYMLContractTagProblems reports, for each id, a contract whose
+// site.tags differ (as sets) from the tags playbooks/site.yml imports its
+// apply playbook with. componentMatchesTags reads site.tags to decide which
+// components `pilot deploy --tags <tag>` records and verifies, while Ansible
+// reads the import's tags to decide which plays run: when they differ, a
+// `--tags observability` deploy either records a component Ansible never ran
+// or runs one the run never recorded. overrides replaces a contract's
+// site.tags (a mutation test's way to break one without editing the contract).
+// Only the ids are checked: the same drift on eight other components is
+// tracked in kjelly/pilot#368 and is not this guard's scope.
+func siteYMLContractTagProblems(catalog contract.Catalog, imports []siteYMLImport, ids []string, overrides map[string][]string) []string {
+	importTags := map[string][]string{}
+	for _, imp := range imports {
+		if _, seen := importTags[imp.Playbook]; !seen {
+			importTags[imp.Playbook] = imp.Tags
+		}
+	}
+	sorted := func(tags []string) []string {
+		out := append([]string(nil), tags...)
+		sort.Strings(out)
+		return out
+	}
+	var problems []string
+	for _, id := range ids {
+		component, ok := catalog.Component(id)
+		if !ok {
+			problems = append(problems, fmt.Sprintf("contract %q is missing", id))
+			continue
+		}
+		tags, imported := importTags[component.Playbooks.Apply]
+		if !imported {
+			problems = append(problems, fmt.Sprintf("%s is not imported by playbooks/site.yml", id))
+			continue
+		}
+		siteTags := component.Site.Tags
+		if override, ok := overrides[id]; ok {
+			siteTags = override
+		}
+		if !slices.Equal(sorted(siteTags), sorted(tags)) {
+			problems = append(problems, fmt.Sprintf(
+				"contract %s site.tags %v differ from the tags playbooks/site.yml imports %s with, %v: `pilot deploy --tags <tag>` would record a component the run does not select, or the other way round",
+				id, siteTags, component.Playbooks.Apply, tags))
+		}
+	}
+	return problems
+}
+
+// TestSiteYMLIssue362ImportTagsMatchContractSiteTags keeps the contract's
+// site.tags of the three components issue #362 imported equal to their import
+// tags (the replica and dns-client already were; agent-controller's was [],
+// so --tags observability would have run its play without recording it).
+// The broken-shape rows prove the check is not vacuous (AGENTS.md section 5.12).
+func TestSiteYMLIssue362ImportTagsMatchContractSiteTags(t *testing.T) {
+	root, catalog := loadRealCatalogForSiteTests(t)
+	imports := readSiteYMLImports(t, root)
+
+	t.Run("the real contracts and site.yml agree", func(t *testing.T) {
+		if problems := siteYMLContractTagProblems(catalog, imports, siteYMLIssue362Imports, nil); len(problems) > 0 {
+			t.Fatalf("contract site.tags and the site.yml import tags differ:\n  - %s", strings.Join(problems, "\n  - "))
+		}
+	})
+
+	apply := func(id string) string {
+		component, _ := catalog.Component(id)
+		return component.Playbooks.Apply
+	}
+	retag := func(playbook string, tags []string) []siteYMLImport {
+		out := append([]siteYMLImport(nil), imports...)
+		for i := range out {
+			if out[i].Playbook == playbook {
+				out[i].Tags = tags
+			}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name      string
+		imports   []siteYMLImport
+		overrides map[string][]string
+		want      string
+	}{
+		{name: "agent-controller contract site.tags back to []", imports: imports, overrides: map[string][]string{"agent-controller": {}}, want: "contract agent-controller site.tags []"},
+		{name: "agent-controller contract site.tags without the component ID", imports: imports, overrides: map[string][]string{"agent-controller": {"observability"}}, want: "contract agent-controller site.tags [observability]"},
+		{name: "agent-controller import loses the observability tag", imports: retag(apply("agent-controller"), []string{"agent-controller"}), want: "contract agent-controller site.tags"},
+		{name: "replica contract site.tags drift", imports: imports, overrides: map[string][]string{"freeipa-server-replica": {"freeipa"}}, want: "contract freeipa-server-replica site.tags"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := strings.Join(siteYMLContractTagProblems(catalog, tc.imports, siteYMLIssue362Imports, tc.overrides), "\n")
+			if !strings.Contains(problems, tc.want) {
+				t.Fatalf("want a problem containing %q, got:\n%s", tc.want, problems)
+			}
+		})
+	}
 }

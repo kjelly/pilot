@@ -10,10 +10,16 @@
 #  對應 spec:docs/verification/agent-controller.md
 #  詳細設計:docs/superpowers/specs/2026-09-01-agent-monitoring-phase-1-observe-only-controller-spec.md
 #
-#  這是 experimental 元件(contracts/agent-controller.yaml 的 site.include=
-#  false、optIn=true),不會自動進 site-wide deploy;要單獨用
-#  `pilot deploy` 選 agent-controller 或直接跑
-#  playbooks/apply/agent-controller-apply.yml。
+#  這是 experimental 元件(contracts/agent-controller.yaml 的 experimental:
+#  true、site.include=false、optIn=true)。site-wide deploy 依主機角色套用它
+#  (playbooks/site.yml 在 log-shipping 之後 import,2026-12 起,issue #362):
+#  inventory 的 agent-controller group 有機器就會安裝,沒有機器則什麼都不做,
+#  不需要 --show-experimental(「把角色指定給主機」就是核准)。要單獨套用:
+#  `pilot deploy --component agent-controller --show-experimental`(單一元件路徑
+#  仍受 experimental 閘門限制),或直接跑
+#  playbooks/apply/agent-controller-apply.yml。下面三個必填值沒給、artifact 的
+#  SHA256 與 dist/ 裡的檔案對不上、或這台沒有 host-monitoring 的 textfile 目錄時,
+#  全站部署會在這個 play 的 gate 明確失敗(不會裝到一半,也不會回報成功)。
 #
 #  Phase 1 是零 mutation 權限的觀測用 Incident Controller——不吃 SSH 憑證、
 #  不吃 vault password、不呼叫任何 Ansible module。它只接收 Alertmanager

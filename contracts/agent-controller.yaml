@@ -61,4 +61,4 @@ traceability:
     "docs/verification/agent-controller.md#C11": {kind: verifyOnly, reason: "restart-preserves-state scenario evidence comes from the disposable-lane topology test, not a single already-applied host"}
     "docs/verification/agent-controller.md#C13": {kind: verifyOnly, reason: "idempotent-reapply changed=0 is proven by `pilot vm-target test`'s own apply-twice comparison, not a single probe row"}
 verification: {autoDeploy: false}
-site: {include: false, order: 0, vars: {}, tags: [], optIn: true}
+site: {include: false, order: 0, vars: {}, tags: [observability, agent-controller], optIn: true}
