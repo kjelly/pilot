@@ -6,6 +6,8 @@ observations use the adjacent backend model; ordinary file modules and private
 snapshot/tar restoration are real. This is not native VM acceptance.
 """
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from functools import cache
 import importlib.util
 import json
 import os
@@ -40,6 +42,16 @@ def metadata(path):
     data = path.stat()
     return {'bytes': path.read_bytes().hex(), 'mode': data.st_mode & 0o7777, 'uid': data.st_uid, 'gid': data.st_gid,
             'mtime_ns': data.st_mtime_ns, 'xattrs': W.ClosedCapture.attrs(path)}
+
+@cache
+def selection_sources():
+    # Each Python shard reads the same production inputs for every case. Never
+    # rewrite the cached objects: paths, injected faults and facts are per run.
+    patterns = ('apt-*.yml', 'wazuh-agent-*.yml', 'wazuh-endpoint-resolve.yml', 'resolve-hosts-alias-target.yml')
+    tasks = {path.name: yaml.safe_load(path.read_text())
+             for pattern in patterns for path in (SOURCE / 'tasks').glob(pattern)}
+    return yaml.safe_load((SOURCE / 'wazuh-fim-apply.yml').read_text())[0], tasks
+
 
 class SelectionGraphTests(unittest.TestCase):
     def graph(self, family='Debian', installed='4.14.1-1', flags=(), prepared=True, upgrade=False,
@@ -95,10 +107,8 @@ class SelectionGraphTests(unittest.TestCase):
             shim = root / 'shim'; shim.mkdir()
             (shim / 'pilot-wazuh-transaction').write_text('#!/bin/sh\nexec python3 %s %s "$@"\n' % (shlex.quote(str(worker)), shlex.quote(str(settings))))
             tasks = root / 'tasks'; tasks.mkdir()
-            for pattern in ('apt-*.yml', 'wazuh-agent-*.yml', 'wazuh-endpoint-resolve.yml', 'resolve-hosts-alias-target.yml'):
-                for source in (SOURCE / 'tasks').glob(pattern): shutil.copy2(source, tasks / source.name)
+            play, task_sources = deepcopy(selection_sources())
             (root/'files').mkdir();shutil.copy2(SOURCE/'files/wazuh-endpoint.py',root/'files/wazuh-endpoint.py')
-            play = yaml.safe_load((SOURCE / 'wazuh-fim-apply.yml').read_text())[0]
             play.update(connection='local', become=False, gather_facts=False)
             play['vars'].update(target_group='all', ansible_os_family=family, ansible_architecture='x86_64',
                                 ansible_distribution='Ubuntu' if family == 'Debian' else 'AlmaLinux',
@@ -194,14 +204,15 @@ class SelectionGraphTests(unittest.TestCase):
                         if module and module.get('path') in (paths['hosts'] if fault[0] == 'hosts' else '{{ wazuh_ossec_conf }}',):
                             replace(task, 'fault-' + fault[1]); task['changed_when'] = False
             rewrite(play['pre_tasks']); rewrite(play['tasks'])
-            for filename in tasks.glob('*.yml'):
-                content = yaml.safe_load(filename.read_text()); rewrite(content); filename.write_text(yaml.safe_dump(content, sort_keys=False))
+            for name, content in task_sources.items():
+                rewrite(content)
+                (tasks / name).write_text(yaml.safe_dump(content, sort_keys=False))
             filename = root / 'play.yml'; filename.write_text(yaml.safe_dump([play], sort_keys=False))
             if inherited:
                 wrapper = root / 'wrapper.yml'; wrapper.write_text(yaml.safe_dump([{'ansible.builtin.import_playbook': 'play.yml', 'tags': ['wazuh-fim']}]))
                 filename = wrapper
             config = root / 'ansible.cfg'; config.write_text('[defaults]\nfact_caching=memory\nretry_files_enabled=false\n')
-            env = dict(os.environ, ANSIBLE_CONFIG=str(config), ANSIBLE_LOCAL_TEMP=str(root / 'local'), ANSIBLE_REMOTE_TEMP=str(root / 'remote'), ANSIBLE_CACHE_PLUGIN='memory')
+            env = dict(os.environ, ANSIBLE_CONFIG=str(config), ANSIBLE_PIPELINING="true", ANSIBLE_LOCAL_TEMP=str(root / 'local'), ANSIBLE_REMOTE_TEMP=str(root / 'remote'), ANSIBLE_CACHE_PLUGIN='memory')
             inventory=root/'inventory.yml'
             host_vars = {'ansible_connection': 'local', 'ansible_host': manager_address}
             if preview_fresh_manager:

@@ -53,14 +53,6 @@ FROM golang:1.26-bookworm AS builder
 
 WORKDIR /src
 
-ARG PILOT_GIT_SHA=unknown
-ARG DETECTION_ENGINE_VERSION=0.0.0-dev
-ARG LOGIN_PROBE_VERSION=0.0.0-dev
-ARG AGENT_CONTROLLER_VERSION=0.0.0-dev
-ARG PILOT_ACCESS_GATEWAY_VERSION=0.0.0-dev
-ARG PILOT_ACCESS_DIRECTORY_VERSION=0.0.0-dev
-ARG PILOT_SESSION_STORE_VERSION=0.0.0-dev
-
 COPY go.mod go.sum ./
 RUN go mod download
 
@@ -90,6 +82,16 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w" \
       -o /out/pilot-linux-amd64 \
       ./cmd/pilot
+
+# BuildKit includes in-scope ARGs in every RUN cache key. Keep the
+# module download and unversioned CLI builds independent of the revision.
+ARG PILOT_GIT_SHA=unknown
+ARG DETECTION_ENGINE_VERSION=0.0.0-dev
+ARG LOGIN_PROBE_VERSION=0.0.0-dev
+ARG AGENT_CONTROLLER_VERSION=0.0.0-dev
+ARG PILOT_ACCESS_GATEWAY_VERSION=0.0.0-dev
+ARG PILOT_ACCESS_DIRECTORY_VERSION=0.0.0-dev
+ARG PILOT_SESSION_STORE_VERSION=0.0.0-dev
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath \
@@ -177,14 +179,6 @@ FROM python:3.12-slim-bookworm AS runtime
 # release so an unrelated uv update cannot change this image's build behavior.
 COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /uvx /bin/
 
-# Passed by `make pilot-cli-image`.  Keep this on the runtime stage so the
-# resulting image can be traced with `docker image inspect` without adding git
-# or the source worktree to the final image.
-ARG PILOT_GIT_SHA=unknown
-ARG PILOT_GIT_DIRTY=unknown
-LABEL org.opencontainers.image.revision="${PILOT_GIT_SHA}" \
-      io.pilot.git.dirty="${PILOT_GIT_DIRTY}"
-
 # openssh-client / sshpass: reaching real hosts over SSH.
 # git: ansible.builtin.git tasks (e.g. FreeIPA/Keycloak fetch steps).
 # ca-certificates: HTTPS (get_url/uri tasks, uv, ansible-galaxy).
@@ -265,6 +259,14 @@ COPY monitoring/ monitoring/
 COPY ansible.cfg ansible.cfg
 COPY inventory.example.yml inventory.example.yml
 COPY hosts.example.yml hosts.example.yml
+
+# Passed by `make pilot-cli-image`.  Keep this on the runtime stage so the
+# resulting image can be traced with `docker image inspect` without adding git
+# or the source worktree to the final image.
+ARG PILOT_GIT_SHA=unknown
+ARG PILOT_GIT_DIRTY=unknown
+LABEL org.opencontainers.image.revision="${PILOT_GIT_SHA}" \
+      io.pilot.git.dirty="${PILOT_GIT_DIRTY}"
 
 # No ENTRYPOINT: this image bundles two toolchains callers need to invoke
 # directly — `pilot ...` (Go binary) and `ansible-playbook`/`ansible-inventory`/
