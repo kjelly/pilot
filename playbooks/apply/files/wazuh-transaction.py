@@ -124,15 +124,147 @@ class LayoutRefused(Refused):
     """
 
 
-# Central.wait gives a (re)started central stack this long to pass every health probe. A restarted indexer that has to
-# recover its shards before it answers can take many minutes: one on-site stack needed 414 s (kjelly/pilot#576) and the former
-# 420 s allowance judged it failed, then rolled back a healthy upgrade. 1200 s is about three times that observation. The same
-# limit bounds the wait after a rollback and after a pre-switch recovery, so one upgrade attempt can spend it twice (after the
-# switch, after the restore) on top of the cold backup, image load and restore; that is estimated at 60-70 minutes, under the 2 h ceiling of one
-# ansible call under `pilot hotfix wazuh-manager-upgrade` (hotfixMgrUpDefaultTimeout). It is a constant, not an inventory
-# variable: a per-host value would be one more thing to keep equal to that ceiling.
-CENTRAL_HEALTH_WAIT_SECONDS = 1200
-CENTRAL_HEALTH_POLL_SECONDS = 5
+# --- BEGIN shared health wait (kjelly/pilot#579) -------------------------------------------------------------------------
+# This block is byte-identical in wazuh-transaction.py and wazuh-manager-migrate.py. Each helper is delivered to the host on
+# its own, so there is no module to share; internal/spec/testdata/wazuh_health_wait_test.py compares the two copies (text and
+# syntax tree). Change both or neither.
+#
+# How long a stack that is coming back up may take to answer. A restarted indexer recovers its shards before it answers, how
+# long that takes grows with the data, and no single number is right for every site: one on-site stack needed 414 s
+# (kjelly/pilot#576), the 420 s it was given judged a healthy upgrade failed, and the 1200 s that replaced it is still a guess
+# (kjelly/pilot#579). So a wait is not a fixed time. Its deadline moves forward while the indexer's own `_cluster/health` shows
+# shard progress, and it fails when no progress was seen for HEALTH_STALL_SECONDS, or when HEALTH_CEILING_SECONDS have gone by
+# in all, whichever comes first.
+#
+# HEALTH_STALL_SECONDS is 1200, the former fixed budget, on purpose: a probe can fail for a reason that never shows shard
+# progress (the manager's daemons still starting, a version probe), and a smaller stall would fail a stack that the single
+# 1200 s budget passed, which is #576 again. With it the deadline of a wait is never earlier than the old one. The ceiling
+# bounds one wait whatever the indexer reports. One upgrade attempt can spend a wait after the switch and another after the
+# rollback, so the --timeout of `pilot hotfix wazuh-manager-upgrade` (hotfixMgrUpDefaultTimeout) is derived from it: twice the
+# ceiling, plus the ~490 s the rest of an attempt took on the small data set of the #576 drills, plus headroom for a larger
+# one (internal/spec TestRegression_HealthWaitCeilingFitsTheHotfixTimeouts). They are constants, not inventory variables: a
+# per-host value would be one more number to keep equal to that timeout.
+HEALTH_CEILING_SECONDS = 3600
+HEALTH_STALL_SECONDS = 1200
+HEALTH_POLL_SECONDS = 5
+HEALTH_STATUSES = ('green', 'yellow', 'red')
+# "Ready" means at least yellow: a single node keeps its replica shards unassigned, so yellow is its healthy state. An HTTP
+# 200 alone is not readiness; the body says which status the cluster is in.
+HEALTH_READY_STATUSES = ('yellow', 'green')
+HEALTH_COUNTS = ('initializing_shards', 'relocating_shards', 'unassigned_shards')
+
+
+def shard_state(code, body):
+    """What a plain `GET /_cluster/health` says about the shards, or None when it says nothing usable.
+
+    The result is (status, active shards percent, initializing, relocating, unassigned). Only an HTTP 200 whose body is a JSON
+    object with the documented fields counts: the three counts are whole numbers >= 0 (a bool is not one), the percent is a
+    number within 0..100 (NaN and infinity are not) and the status is one of HEALTH_STATUSES. Anything else (another code, a body
+    that is not JSON, a field missing, mistyped or out of range) is None, never an exception, and no other field of the body is
+    read: a cluster name or any other text can never reach a refusal. The shapes are those of the OpenSearch cluster health
+    documentation, not a capture from a target.
+    """
+    if code != 200:
+        return None
+    try:
+        value = json.loads(body)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    counts = []
+    for name in HEALTH_COUNTS:
+        count = value.get(name)
+        if type(count) is not int or count < 0:
+            return None
+        counts.append(count)
+    percent = value.get('active_shards_percent_as_number')
+    if type(percent) not in (int, float) or not 0 <= percent <= 100:
+        return None
+    status = value.get('status')
+    if type(status) is not str or status not in HEALTH_STATUSES:
+        return None
+    return (status, percent, counts[0], counts[1], counts[2])
+
+
+class HealthProgress:
+    """What one health wait has seen of the shards, and when it last got better.
+
+    A sample is progress when one of the three counts is below the lowest value this wait has seen so far, or the percent is
+    above the highest: judged against the best so far, not against the previous sample, so a count that goes 5, 6, 5, 6 is
+    never progress. The first usable sample is only the baseline. A sample that is None (not readable) is nothing at all: not
+    progress, and it does not move the baseline either.
+    """
+
+    def __init__(self, now):
+        self.started = now
+        self.progressed = now
+        self.best = None
+        self.last = None
+
+    def observe(self, state, now):
+        if state is None:
+            return False
+        self.last = state
+        measure = (state[1], state[2], state[3], state[4])
+        if self.best is None:
+            self.best = measure
+            return False
+        better = measure[0] > self.best[0] or any(new < old for new, old in zip(measure[1:], self.best[1:]))
+        self.best = (max(measure[0], self.best[0]),) + tuple(min(new, old) for new, old in zip(measure[1:], self.best[1:]))
+        if better:
+            self.progressed = now
+        return better
+
+    def deadline(self):
+        """(monotonic time, 'ceiling' or 'stalled') this wait ends at, unless it makes more progress first."""
+        stall = self.progressed + HEALTH_STALL_SECONDS
+        ceiling = self.started + HEALTH_CEILING_SECONDS
+        if ceiling <= stall:
+            return ceiling, 'ceiling'
+        return stall, 'stalled'
+
+    def describe(self):
+        """The last usable shard state as words and integers only (the status is one of HEALTH_STATUSES)."""
+        if self.last is None:
+            return 'shards unknown'
+        status, percent, initializing, relocating, unassigned = self.last
+        return 'shards %s %.1f%% init=%d reloc=%d unassigned=%d' % (status, percent, initializing, relocating, unassigned)
+
+
+def wait_with_progress(label, probe, sample):
+    """Call probe() until it returns. The one wait for a stack that is coming back up (see the constants above).
+
+    Only a Refused is a failed probe worth waiting out; anything else (a native failure, a bug) surfaces at once. After a failed
+    probe sample() is asked for the shard state (shard_state's result, or None; a Refused from it is None) and the deadline is
+    moved forward if it shows progress. A probe that passes makes no sample. The clock is read after the sample and BEFORE the
+    sleep, and the sleep is cut to what is left, so a poll never sleeps past the deadline: the last probe starts at the
+    deadline, not after it. A probe or a sample that starts before the deadline may end after it, by at most its own commands'
+    timeouts, so a wait is bounded by its deadline plus one probe and one sample. The refusal names the wait (a fixed label),
+    how long it ran, whether it stalled or hit the ceiling, the last shard state seen (integers and closed words only) and the
+    last probe's reason. It does not hide the probe from the failure chain (no `from None`): the failure this wait was part of
+    recovering from is behind it.
+    """
+    started = time.monotonic()
+    progress = HealthProgress(started)
+    while True:
+        try:
+            probe()
+            return
+        except Refused as failed:
+            try:
+                state = sample()
+            except Refused:
+                state = None
+            now = time.monotonic()
+            progress.observe(state, now)
+            limit, cause = progress.deadline()
+            left = limit - now
+            if left <= 0:
+                raise Refused(label + ' timed out after ' + str(int(now - started)) + ' seconds (' + cause + '); '
+                              + progress.describe() + '; last probe: ' + str(failed))
+            time.sleep(min(HEALTH_POLL_SECONDS, left))
+# --- END shared health wait ----------------------------------------------------------------------------------------------
 
 # typed_error() keeps this many characters and no more; the failure chain below is composed to fit it.
 TYPED_ERROR_LIMIT = 300
@@ -6334,19 +6466,42 @@ class Central(Transaction):
                 or any(dict(observed).get(name) != 'is running' for name in required)):
             raise Refused('required manager native daemons are not healthy')
 
-    def indexer(self, suffix):
+    @staticmethod
+    def indexer_argv(path, options):
         # Read credentials from the container environment inside the container;
         # neither argv nor returned JSON contains them. Use its admin TLS cert.
-        cmd = ['docker', 'exec', 'single-node-wazuh.indexer-1', 'curl', '--fail',
-               '--silent', '--show-error', '--max-time', '30', '--cacert',
-               '/usr/share/wazuh-indexer/config/certs/root-ca.pem', '--cert',
-               '/usr/share/wazuh-indexer/config/certs/admin.pem', '--key',
-               '/usr/share/wazuh-indexer/config/certs/admin-key.pem',
-               'https://wazuh.indexer:9200' + suffix[0]]
+        return ['docker', 'exec', 'single-node-wazuh.indexer-1', 'curl', *options, '--cacert',
+                '/usr/share/wazuh-indexer/config/certs/root-ca.pem', '--cert',
+                '/usr/share/wazuh-indexer/config/certs/admin.pem', '--key',
+                '/usr/share/wazuh-indexer/config/certs/admin-key.pem',
+                'https://wazuh.indexer:9200' + path]
+
+    def indexer(self, suffix):
+        cmd = self.indexer_argv(suffix[0], ['--fail', '--silent', '--show-error', '--max-time', '30'])
         value = self.r.json(cmd, timeout=40, operation='authenticated indexer API probe')
-        if 'status' in value and value['status'] not in ('yellow', 'green'):
+        if 'status' in value and value['status'] not in HEALTH_READY_STATUSES:
             raise Refused('indexer health failed')
         return value
+
+    def shard_sample(self):
+        """One plain `GET /_cluster/health`, read for the shard state a failed health probe is judged against (kjelly/pilot#579).
+
+        Deliberately not `indexer()`: that is `curl --fail` on `?wait_for_status=yellow&timeout=20s`, which answers HTTP 408 when
+        the cluster is not yet yellow (documented behavior, not captured) and 503 while the security plugin is not initialised,
+        and then no body comes back at all. This asks without waiting and reads the HTTP status itself (the `-w` form the
+        migration helper's indexer_get uses). Whatever the indexer or the command can do wrong is None, which the wait counts as no
+        progress: a command that fails or times out (Refused), output that is not UTF-8 (UnicodeDecodeError, a ValueError, raised by
+        the decoding inside Runner.run and not a Refused), a status line that is not a number, a status other than 200, a body that
+        is not the documented shape. Only a bug in this code raises. Both bounds are needed: curl's --max-time 30 ends the
+        request, the Runner's timeout=40 ends the command if curl itself hangs (wazuh_recovery_entry_test.py pins both).
+        """
+        cmd = self.indexer_argv('/_cluster/health', ['--silent', '--max-time', '30', '-w', '\n%{http_code}'])
+        try:
+            out = self.r.run(cmd, timeout=40, operation='indexer shard progress sample').stdout
+            body, _, code = out.rpartition('\n')
+            return shard_state(int(code), body)
+        except (Refused, ValueError):
+            return None
 
     def data(self):
         # Bounded representative oracle: retain one real indexed document,
@@ -6409,37 +6564,29 @@ class Central(Transaction):
         return self.r.run(cmd + list(args), cwd=item['directory'], timeout=900)
 
     def wait(self, release, images):
-        """Poll until every health probe passes; refuse once CENTRAL_HEALTH_WAIT_SECONDS have gone by.
+        """Wait until every health probe passes: wait_with_progress (HEALTH_* above), over the probes below.
 
-        Only a Refused is a failed probe worth waiting out; anything else (a native failure, a bug) surfaces at once. The
-        deadline is read after every failed probe and BEFORE the sleep, and the sleep is cut to what is left, so a poll never
-        sleeps past it: the last probe starts at the deadline, not after it. A probe that starts before the deadline may end
-        after it, by at most its own commands' timeouts (every Runner call is bounded), so the wait is bounded by the limit
-        plus one probe. The refusal names the limit and the last probe's reason: the reader of `AND recovery failed` needs it.
+        The deadline of a wait that sees no shard progress is the old fixed 1200 s; it moves forward while the indexer's
+        `_cluster/health` (shard_sample, asked only after a probe failed) shows initializing, relocating or unassigned shards
+        going down or the active percent going up, up to HEALTH_CEILING_SECONDS. This wait is called after the upgrade's switch,
+        after a rollback's restore and after a pre-switch recovery, so one `pilot hotfix wazuh-manager-upgrade` attempt can spend
+        it twice: that is why its default --timeout is 3h (hotfixMgrUpDefaultTimeout), twice the ceiling and the rest of an
+        attempt with headroom. Only a Refused is a failed probe worth waiting out; the refusal names the wait, its duration, why it
+        ended and the last probe's reason: the reader of `AND recovery failed` needs it.
         """
-        until = time.monotonic() + CENTRAL_HEALTH_WAIT_SECONDS
-        while True:
-            try:
-                # Container IDs change on recreation; inspect known names.
-                current = dict(images)
-                for service in SERVICES:
-                    value = self.r.json(['docker', 'inspect', 'single-node-' + service + '-1'], timeout=30)[0]
-                    if not value['State']['Running'] or value['Image'] != images[service]['id']:
-                        raise Refused('central image identity or availability mismatch')
-                    if (images[service].get('config_hash')
-                            and value['Config']['Labels'].get('com.docker.compose.config-hash') != images[service]['config_hash']):
-                        raise Refused('recreated central service configuration hash differs from its validated control')
-                    current[service] = dict(images[service], container=value['Id'])
-                self.health(release, current)
-                return
-            except Refused as probe:
-                left = until - time.monotonic()
-                if left <= 0:
-                    # No `from None`: the failure this wait was part of recovering from is behind the probe in the chain, and the
-                    # operator needs it (refusal_text does not print the probe's text twice).
-                    raise Refused('central health wait timed out after ' + str(CENTRAL_HEALTH_WAIT_SECONDS)
-                                  + ' seconds; last probe: ' + str(probe))
-                time.sleep(min(CENTRAL_HEALTH_POLL_SECONDS, left))
+        def probe():
+            # Container IDs change on recreation; inspect known names.
+            current = dict(images)
+            for service in SERVICES:
+                value = self.r.json(['docker', 'inspect', 'single-node-' + service + '-1'], timeout=30)[0]
+                if not value['State']['Running'] or value['Image'] != images[service]['id']:
+                    raise Refused('central image identity or availability mismatch')
+                if (images[service].get('config_hash')
+                        and value['Config']['Labels'].get('com.docker.compose.config-hash') != images[service]['config_hash']):
+                    raise Refused('recreated central service configuration hash differs from its validated control')
+                current[service] = dict(images[service], container=value['Id'])
+            self.health(release, current)
+        wait_with_progress('central health wait', probe, self.shard_sample)
 
     def validate_project_scope(self, item):
         directory = self.project_directory(item['directory'])

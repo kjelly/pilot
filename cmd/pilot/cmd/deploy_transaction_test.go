@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,17 @@ import (
 )
 
 func TestExecuteRecordedDeploymentPersistsTransactionAfterAuthorization(t *testing.T) {
+	testRecordedDeploymentRuntimeBaseline(t, "", "IN_SYNC")
+}
+
+func TestExecuteRecordedDeploymentPartialVerificationIsNotRuntimeBaseline(t *testing.T) {
+	// Exercise the real planner, tag scope and SQLite evidence writer. C4
+	// checks socket permissions and cannot establish a running daemon.
+	testRecordedDeploymentRuntimeBaseline(t, "docker-C4", "UNKNOWN")
+}
+
+func testRecordedDeploymentRuntimeBaseline(t *testing.T, tags, wantVerdict string) {
+	t.Helper()
 	root := repoRootForTest(t)
 	t.Chdir(root)
 	// Named to avoid shadowing the package-level dataDir flag var — this
@@ -29,6 +42,14 @@ func TestExecuteRecordedDeploymentPersistsTransactionAfterAuthorization(t *testi
 	dataDir = txnDataDir
 	t.Cleanup(func() { dataDir = "" })
 	t.Setenv("PILOT_DATA_DIR", txnDataDir)
+	origin := actionOrigin{Repository: "example/config", RunID: "123", Attempt: "2", Revision: strings.Repeat("a", 40), ImageID: "sha256:" + strings.Repeat("b", 64), Mode: "apply"}
+	for key, value := range map[string]string{
+		"GITHUB_REPOSITORY": origin.Repository, "GITHUB_RUN_ID": origin.RunID,
+		"GITHUB_RUN_ATTEMPT": origin.Attempt, "GITHUB_SHA": origin.Revision,
+		"PILOT_IMAGE_ID": origin.ImageID, "DEPLOY_MODE": origin.Mode,
+	} {
+		t.Setenv(key, value)
+	}
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "ansible-inventory"), []byte("#!/bin/sh\nprintf '%s\\n' '{\"_meta\": {\"hostvars\": {\"host-a\": {}}}, \"docker\": {\"hosts\": [\"host-a\"]}}'\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -65,7 +86,7 @@ printf '{"plays":[{"tasks":[{"hosts":{"host-a":{"stdout":"%s","rc":0}}}]}]}\n' "
 	restorePrompt := stubDeploymentSkipPreflight(t)
 	defer restorePrompt()
 	stubDeploymentAvailabilityAllReachable(t)
-	if err := executeRecordedDeployment(context.Background(), runner, &bytes.Buffer{}, "playbooks/apply/docker-apply.yml", inv, "", "", []string{"stage=sandbox", "example=value"}, vaultInput{}, "sandbox", []string{"docker"}); err != nil {
+	if err := executeRecordedDeployment(context.Background(), runner, &bytes.Buffer{}, "playbooks/apply/docker-apply.yml", inv, "", tags, []string{"stage=sandbox", "example=value"}, vaultInput{}, "sandbox", []string{"docker"}); err != nil {
 		t.Fatal(err)
 	}
 	s, err := store.Open(filepath.Join(txnDataDir, "history.db"))
@@ -89,6 +110,37 @@ printf '{"plays":[{"tasks":[{"hosts":{"host-a":{"stdout":"%s","rc":0}}}]}]}\n' "
 	}
 	if runs[0].Metadata["source_revision"] == "" || runs[0].Metadata["artifact_sha256"] == nil {
 		t.Fatalf("supply-chain metadata missing: %s", encoded)
+	}
+	run, rows, err := s.GetRun(runs[0].RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection := projectOrigin(run, rows)
+	if !projection.Known || projection.Actions == nil || *projection.Actions != origin || !reflect.DeepEqual(projection.ComponentTargets, map[string][]string{"docker": {"host-a"}}) {
+		t.Fatalf("deployment provenance did not roundtrip: %+v", projection)
+	}
+	if len(rows) == 0 || projection.EvidenceRows != len(rows) {
+		t.Fatalf("deployment verification evidence missing: %+v", projection)
+	}
+	if tags != "" && (len(rows) != 1 || rows[0].RowID != "C4" || rows[0].Verdict != "pass" || rows[0].ProbeStatus != "ok") {
+		t.Fatalf("expected the real scoped planner/store to retain only passing C4: %+v", rows)
+	}
+	for _, running := range []bool{true, false} {
+		live := diagnoseComponentOutput{Verdict: "healthy", RuntimeConfigured: true, RuntimeRunning: running, VerifySpec: "docs/verification/docker.md"}
+		want := wantVerdict
+		if !running {
+			live.Verdict = "degraded"
+			if want == "IN_SYNC" {
+				want = "DRIFTED"
+			}
+		}
+		drift := runtimeDrift(
+			diagnoseMCPToolsOptions{WorkspaceDir: root, Environment: "sandbox", ConfigRevision: origin.Revision},
+			diagnoseComponentInput{Host: "host-a", Component: "docker"}, live, run, rows,
+		)
+		if drift.Verdict != want {
+			t.Errorf("running=%t: deployment verification rows should give %s: %+v", running, want, drift)
+		}
 	}
 }
 

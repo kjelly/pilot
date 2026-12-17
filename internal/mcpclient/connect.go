@@ -255,18 +255,26 @@ func readReady(r *bufio.Reader, stderr io.Writer) (mcpwire.Ready, error) {
 // build the snapshot, start the container over SSH, send the snapshot,
 // and check the ready line against the profile.
 func startSession(ctx context.Context, o *Options) (*sshProc, mcpwire.Ready, *Snapshot, error) {
+	return startTracked(ctx, o, &Startup{Elapsed: map[string]int64{}})
+}
+
+func startTracked(ctx context.Context, o *Options, trace *Startup) (*sshProc, mcpwire.Ready, *Snapshot, error) {
+	trace.step("image")
 	image, err := o.image()
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, err
 	}
+	trace.step("git_cache")
 	repo, err := openGitCache(ctx, o.CacheDir, o.Profile.Source.URL, o.Profile.gitTimeout())
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, &Error{Code: CodeGitFailed, Msg: "git cache: " + err.Error()}
 	}
-	commit, err := repo.resolve(ctx, o.Profile.Source.Ref)
+	trace.step("git_resolve")
+	commit, err := trace.resolve(ctx, func(ctx context.Context) (string, error) { return repo.resolve(ctx, o.Profile.Source.Ref) })
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, err
 	}
+	trace.step("snapshot")
 	snap, err := buildSnapshot(ctx, repo, o.Profile.Source, commit, o.Profile.Target.Env, o.ClientVersion, o.ClientUser)
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, err
@@ -275,10 +283,12 @@ func startSession(ctx context.Context, o *Options) (*sshProc, mcpwire.Ready, *Sn
 		fmt.Fprintf(o.Stderr, "pilot-mcp: not sent (provided by the deploy node or reserved): %s\n", p)
 	}
 
+	trace.step("ssh_spawn")
 	proc, err := startSSH(o, sessionCommand(o.Profile.Target, image, o.Profile.Mode), true)
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, err
 	}
+	trace.step("remote_ready")
 	// Write the snapshot while reading stdout, so neither side blocks the
 	// other; a remote that rejects early closes its stdin (EPIPE here).
 	go func() { _, _ = proc.stdin.Write(snap.Framed) }()
@@ -339,7 +349,12 @@ func startSession(ctx context.Context, o *Options) (*sshProc, mcpwire.Ready, *Sn
 // agent's stdin and stdout until either side ends. Nothing but MCP bytes
 // is ever written to Stdout.
 func Connect(ctx context.Context, o *Options) error {
-	proc, _, _, err := startSession(ctx, o)
+	trace := &Startup{Time: time.Now().UTC(), Profile: o.ProfileName, Elapsed: map[string]int64{}}
+	proc, ready, _, err := startTracked(ctx, o, trace)
+	trace.SessionID = ready.SessionID
+	if saveErr := trace.finish(ctx, o.StatePath, err); saveErr != nil {
+		fmt.Fprintln(o.Stderr, "pilot-mcp: could not save startup history")
+	}
 	if err != nil {
 		return err
 	}

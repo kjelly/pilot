@@ -50,12 +50,14 @@ import (
 // diagnose tool handlers close over. AdHocRunner is nil in production —
 // each call builds a real adapter — and injected only by tests.
 type diagnoseMCPToolsOptions struct {
-	WorkspaceDir   string
-	Inventory      string
-	AuditDir       string
-	StepTimeout    time.Duration
-	AnsibleRuntime deployAnsibleRuntime
-	AdHocRunner    diagnose.AdHocRunner
+	resolvedInventory           *networkcheck.ResolvedInventory
+	Environment, ConfigRevision string
+	WorkspaceDir                string
+	Inventory                   string
+	AuditDir                    string
+	StepTimeout                 time.Duration
+	AnsibleRuntime              deployAnsibleRuntime
+	AdHocRunner                 diagnose.AdHocRunner
 	// IdentityRunner is an optional test adapter for the separate effective-user probe.
 	IdentityRunner diagnose.AdHocRunner
 	// FreeIPAReader is the read-only principal the operator approved for
@@ -97,6 +99,10 @@ func diagnoseWorkspaceRoot(opts diagnoseMCPToolsOptions) string {
 // found" error indistinguishable from the inventory genuinely lacking
 // that host.
 func resolveDiagnoseInventory(ctx context.Context, opts diagnoseMCPToolsOptions) (networkcheck.ResolvedInventory, error) {
+	if opts.resolvedInventory != nil {
+		captureDiagnoseInventory(ctx, opts, *opts.resolvedInventory)
+		return *opts.resolvedInventory, nil
+	}
 	if _, err := autoRegenerateInventoryFromHosts(io.Discard, opts.Inventory); err != nil {
 		return networkcheck.ResolvedInventory{}, fmt.Errorf("refresh inventory from sibling hosts.yml: %w", err)
 	}
@@ -171,6 +177,7 @@ func registerDiagnoseTools(server *mcp.Server, opts diagnoseMCPToolsOptions) {
 	}, diagnoseDetectionHandler(opts))
 	registerDiagnoseCompositeTools(server, opts)
 	registerDeliveryTools(server, opts)
+	registerFleetTools(server, opts)
 }
 
 // normalizeLokiRange makes every caller-supplied log time unambiguous before

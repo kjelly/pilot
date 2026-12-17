@@ -99,16 +99,17 @@ func runMCPServe(cmd *cobra.Command, args []string) error {
 // mcpServeOptions is everything `pilot mcp serve` reads from its flags,
 // so `pilot mcp remote` can start the same server with fixed options.
 type mcpServeOptions struct {
-	Dir                  string
-	AuditDir             string
-	AllowWrite           bool
-	EnableDiagnose       bool
-	EnableDiagnoseActive bool
-	EnableDiagnoseRaw    bool
-	EnableRepair         bool
-	DiagnoseInventory    string
-	DiagnoseStepTimeout  time.Duration
-	FreeIPAReader        diagnoseFreeIPAReader
+	Environment, ConfigRevision string
+	Dir                         string
+	AuditDir                    string
+	AllowWrite                  bool
+	EnableDiagnose              bool
+	EnableDiagnoseActive        bool
+	EnableDiagnoseRaw           bool
+	EnableRepair                bool
+	DiagnoseInventory           string
+	DiagnoseStepTimeout         time.Duration
+	FreeIPAReader               diagnoseFreeIPAReader
 }
 
 // serveMCP builds the MCP server for opts and serves it on transport
@@ -169,6 +170,7 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 			return nil, fmt.Errorf("prepare ansible runtime for --enable-diagnose/--enable-diagnose-raw/--enable-repair: %w", err)
 		}
 		diagnoseOpts := diagnoseMCPToolsOptions{
+			Environment: opts.Environment, ConfigRevision: opts.ConfigRevision,
 			WorkspaceDir:   canonicalDir,
 			Inventory:      canonicalDiagnoseInventory,
 			AuditDir:       canonicalAuditDir,

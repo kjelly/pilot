@@ -29,6 +29,9 @@ class Interrupted(BaseException):
     pass
 
 
+RUNAWAY_SECONDS=100000  # a wait still going after this many simulated seconds never ends: fail it, do not hang the harness
+
+
 class SimulatedTime:
     """What the coordinator module sees as its `time`: a clock only the coordinator's own sleep advances.
 
@@ -43,9 +46,21 @@ class SimulatedTime:
         return self.now
     def sleep(self,seconds):
         self.now+=Fraction(seconds)
+        if self.now>RUNAWAY_SECONDS:raise AssertionError('the wait was still going after %d simulated seconds: it has no end'%RUNAWAY_SECONDS)
         for hook in self.hooks:hook(self.now)
     def __getattr__(self,name):
         return getattr(time,name)
+
+
+def health_body(status='yellow',percent=75.0,initializing=0,relocating=0,unassigned=3,**extra):
+    """`GET /_cluster/health` as the OpenSearch cluster health documentation shows it: DOCUMENTED SHAPE, NOT A TARGET CAPTURE."""
+    body={'cluster_name':'wazuh-cluster','status':status,'timed_out':False,'number_of_nodes':1,'number_of_data_nodes':1,
+          'discovered_master':True,'active_primary_shards':11,'active_shards':11,'relocating_shards':relocating,
+          'initializing_shards':initializing,'unassigned_shards':unassigned,'delayed_unassigned_shards':0,
+          'number_of_pending_tasks':0,'number_of_in_flight_fetch':0,'task_max_waiting_in_queue_millis':0,
+          'active_shards_percent_as_number':percent}
+    body.update(extra)
+    return json.dumps(body)
 
 
 def fixture(root, failure='partial', mode='disabled', retained=True, engine=None):
@@ -97,6 +112,11 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             # lists (release, simulated start time) of every one of them.
             self.agents={'001':'4.14.9'};self.hooks={}
             self.clock=None;self.slow_start=None;self.probe_cost=0;self.up_at=-10**9;self.probes=[]
+            # kjelly/pilot#579. The plain `GET /_cluster/health` a failed wait probe is judged against (Central.shard_sample): `shards`
+            # is None (a red cluster of the documented shape that never moves) or a function of the simulated time the GET starts at
+            # returning (HTTP status, body) or raising the Refused a failed curl raises; `sample_cost` seconds pass per GET; `samples`
+            # lists (release, simulated start time, argv) of every one of them. A health body is the DOCUMENTED SHAPE, not a target capture.
+            self.shards=None;self.sample_cost=0;self.samples=[];self.sample_kwargs=[]
 
         def phase(self):
             item=central.active()
@@ -138,6 +158,13 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
                 seconds,releases=self.slow_start
                 if self.release in releases and begun-self.up_at<seconds:return 'red'
             return 'green'
+        def sample_answer(self,argv,kwargs):
+            """What `curl -w '\\n%{http_code}' .../_cluster/health` prints; a failed curl raises like Runner.run does."""
+            begun=self.clock.now if self.clock is not None else 0
+            self.samples.append((self.release,begun,argv));self.sample_kwargs.append(dict(kwargs))
+            if self.clock is not None:self.clock.now+=self.sample_cost
+            code,body=self.shards(begun) if self.shards is not None else (200,health_body('red',29.4,0,0,24))
+            return body+'\n'+str(code)
         def image(self,service,release):
             digit=str(library.SERVICES.index(service)+(1 if release=='4.14.1' else 4))
             identity='sha256:'+digit*64
@@ -217,7 +244,8 @@ def fixture(root, failure='partial', mode='disabled', retained=True, engine=None
             elif argv[1]=='rm':
                 self.event('effect','remove');self.present.clear()
             elif argv[1]=='exec':
-                if argv[-1]=='info':text='WAZUH_VERSION="v'+self.release+'"\n'
+                if 'curl' in argv and argv[-1].endswith('/_cluster/health'):text=self.sample_answer(argv,kwargs)
+                elif argv[-1]=='info':text='WAZUH_VERSION="v'+self.release+'"\n'
                 elif argv[-1]=='status':
                     text='\n'.join('wazuh-'+name+' is running...' for name in
                         ('modulesd','logcollector','remoted','analysisd','execd','db','authd','apid'))
@@ -1454,18 +1482,22 @@ class RecoveryEntryTests(unittest.TestCase):
     def probes(self,central,release):
         return [begun for probed,begun in central.r.probes if probed==release]
 
-    TIMEOUT='central health wait timed out after 1200 seconds; last probe: indexer health failed'
+    TIMEOUT=('central health wait timed out after 1200 seconds (stalled); shards red 29.4% init=0 reloc=0 unassigned=24; '
+             'last probe: indexer health failed')
     FAILED_RECOVERY='central upgrade failed AND recovery failed; persistent journal retained'
 
-    def test_the_health_wait_is_one_constant_of_twenty_minutes_that_every_wait_reads(self):
-        self.assertEqual(w.CENTRAL_HEALTH_WAIT_SECONDS,1200)
+    def test_the_health_wait_is_the_shared_progress_wait_with_no_number_of_its_own_and_every_wait_goes_through_it(self):
+        # kjelly/pilot#579: the stall window is the former fixed budget (so a wait without shard progress ends exactly where it did),
+        # the ceiling bounds a wait that keeps progressing, and Central.wait holds neither number nor a deadline of its own.
+        self.assertEqual((w.HEALTH_STALL_SECONDS,w.HEALTH_CEILING_SECONDS,w.HEALTH_POLL_SECONDS),(1200,3600,5))
         tree=ast.parse((existing.REPO/'playbooks/apply/files/wazuh-transaction.py').read_text())
         central=next(node for node in ast.walk(tree) if isinstance(node,ast.ClassDef) and node.name=='Central')
         wait=next(node for node in central.body if isinstance(node,ast.FunctionDef) and node.name=='wait')
-        names={node.id for node in ast.walk(wait) if isinstance(node,ast.Name)}
         numbers={node.value for node in ast.walk(wait) if isinstance(node,ast.Constant) and type(node.value) in (int,float)}
-        self.assertLessEqual({'CENTRAL_HEALTH_WAIT_SECONDS','CENTRAL_HEALTH_POLL_SECONDS'},names)
-        self.assertNotIn(420,numbers,'the former allowance must not survive as a literal')
+        calls=[ast.unparse(node.func) for node in ast.walk(wait) if isinstance(node,ast.Call)]
+        self.assertIn('wait_with_progress',calls)
+        self.assertFalse({420,1200,3600,5}&numbers,'a number of its own in Central.wait is a second definition of the wait')
+        self.assertFalse([call for call in calls if call.startswith('time.')],'Central.wait must not read the clock or sleep itself')
         callers={node.name for node in ast.walk(central) if isinstance(node,ast.FunctionDef)
                  and any(isinstance(call,ast.Call) and ast.unparse(call.func)=='self.wait' for call in ast.walk(node))}
         # `start_restored` is the second half of `rollback` (kjelly/pilot#577): the restored stack is started and waited for there,
@@ -1482,7 +1514,7 @@ class RecoveryEntryTests(unittest.TestCase):
                 self.assertTrue(result['changed'])
                 self.assertIsNone(central.active(),'the transaction committed and its journal is gone')
                 self.assertEqual(central.discover()['version'],'4.14.9')
-                self.assertTrue(seconds<=clock.now<seconds+w.CENTRAL_HEALTH_POLL_SECONDS,clock.now)
+                self.assertTrue(seconds<=clock.now<seconds+w.HEALTH_POLL_SECONDS,clock.now)
                 self.assertNotIn('image-load',self.effects(central),'nothing was rolled back')
                 w.HostWriter(central.root).release(self.OWNER)
 
@@ -1500,7 +1532,7 @@ class RecoveryEntryTests(unittest.TestCase):
             self.assertIn(str(timeout.__context__),str(timeout),'the last probe is quoted in the message')
             target=self.probes(central,'4.14.9')
             self.assertEqual((target[0],target[-1]),(0,1200),'it probes from the start until the limit, no longer and no shorter')
-            self.assertEqual(target[1]-target[0],w.CENTRAL_HEALTH_POLL_SECONDS)
+            self.assertEqual(target[1]-target[0],w.HEALTH_POLL_SECONDS)
             self.assert_restored(central,document,compose,spool)
 
     def test_the_wait_never_sleeps_past_its_limit_and_its_last_probe_starts_at_the_limit(self):
@@ -1515,11 +1547,11 @@ class RecoveryEntryTests(unittest.TestCase):
             with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused):
                 central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
             target=self.probes(central,'4.14.9')
-            limit=target[0]+w.CENTRAL_HEALTH_WAIT_SECONDS
+            limit=target[0]+w.HEALTH_STALL_SECONDS
             self.assertTrue(all(begun<=limit for begun in target),target[-3:])
             self.assertEqual(target[-1],limit,'the last probe starts at the limit, not after it')
             self.assertTrue(all(begun+seconds<=limit for begun,seconds in sleeps),[entry for entry in sleeps if entry[0]+entry[1]>limit])
-            self.assertTrue(any(seconds<w.CENTRAL_HEALTH_POLL_SECONDS for _,seconds in sleeps),'the sleep before the limit was cut short')
+            self.assertTrue(any(seconds<w.HEALTH_POLL_SECONDS for _,seconds in sleeps),'the sleep before the limit was cut short')
             last=max(index for index,(release,_) in enumerate(central.r.probes) if release=='4.14.9')
             self.assertEqual(central.r.probes[last+1][1],limit+2,'it gave up when its last probe ended: the limit plus one probe')
 
@@ -1567,7 +1599,8 @@ class RecoveryEntryTests(unittest.TestCase):
             # What main() prints for this real chain: the rollback's own reason and then the failure that started it.
             printed=w.refusal_text(caught.exception)
             self.assertTrue(printed.startswith(self.FAILED_RECOVERY+w.CAUSE_SEPARATOR+self.TIMEOUT[:60]),printed)
-            self.assertIn('central health wait timed out after 1200 seconds; last probe: ',printed)
+            self.assertIn('central health wait timed out after 1200 seconds (stalled); shards red 29.4%',printed)
+            self.assertIn('; last probe: ',printed)
             self.assertEqual(printed.count(w.CAUSE_SEPARATOR),2,'outer, the failed recovery, the failure it was recovering from')
             self.assertEqual(printed.count('indexer health failed'),1,'the last probe is quoted once, not again as its own link')
             self.assertTrue(printed.endswith(w.CAUSE_SEPARATOR+'native Compose removed manager before target creation failed'),printed)
@@ -1596,6 +1629,188 @@ class RecoveryEntryTests(unittest.TestCase):
                         self.assertEqual(central.active()['phase'],'stopping')
                         restarted=self.probes(central,'4.14.1')[1:]
                         self.assertEqual((restarted[0],restarted[-1]),(0,1200))
+
+    # kjelly/pilot#579: the wait follows the shards. Its deadline moves forward only while the indexer's own plain `_cluster/health` (the
+    # fake's `shards`: a DOCUMENTED SHAPE, not a target capture) shows initializing/relocating/unassigned shards going down or the
+    # active percent going up; it fails after HEALTH_STALL_SECONDS without progress and at HEALTH_CEILING_SECONDS in all.
+
+    def moving(self,central,every=300,start=100,until=None):
+        """The unassigned shards go down by one every `every` seconds after the stack started (and stop going down at `until`)."""
+        def script(now):
+            moved=now-central.r.up_at
+            if until is not None:moved=min(moved,until)
+            return 200,health_body('red',50.0,0,0,start-int(moved//every))
+        central.r.shards=script
+
+    def test_an_indexer_that_keeps_assigning_shards_is_waited_for_past_the_stall_window(self):
+        for seconds in (1500,2000,3400):
+            with self.subTest(seconds=seconds),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None)
+                clock=self.slow(central,seconds,{'4.14.9'})
+                self.moving(central)
+                with mock.patch.object(w,'time',clock):
+                    result=central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertTrue(result['changed'])
+                self.assertEqual(central.discover()['version'],'4.14.9')
+                self.assertTrue(seconds<=clock.now<seconds+w.HEALTH_POLL_SECONDS,clock.now)
+                self.assertNotIn('image-load',self.effects(central),'nothing was rolled back')
+                self.assertTrue(central.r.samples,'the progress was read from the indexer')
+                w.HostWriter(central.root).release(self.OWNER)
+
+    def test_the_same_slow_indexer_whose_shards_do_not_move_is_refused_at_the_stall_window_and_rolled_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,2000,{'4.14.9'})
+            central.r.shards=lambda now:(200,health_body('red',50.0,0,0,40))
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception).startswith(self.RECOVERED),str(caught.exception))
+            self.assertEqual(str(caught.exception.__cause__),
+                             'central health wait timed out after 1200 seconds (stalled); shards red 50.0% init=0 reloc=0 unassigned=40; '
+                             'last probe: indexer health failed')
+            self.assertEqual(self.probes(central,'4.14.9')[-1],1200)
+            self.assert_restored(central,document,compose,spool)
+
+    def test_progress_that_stops_is_given_one_more_stall_window_from_the_last_progress(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,10**9,{'4.14.9'})
+            self.moving(central,until=1500)
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertEqual(str(caught.exception.__cause__),
+                             'central health wait timed out after 2700 seconds (stalled); shards red 50.0% init=0 reloc=0 unassigned=95; '
+                             'last probe: indexer health failed')
+            target=self.probes(central,'4.14.9')
+            self.assertEqual((target[0],target[-1]),(0,2700))
+            self.assert_restored(central,document,compose,spool)
+
+    def test_a_wait_that_keeps_progressing_still_ends_at_the_ceiling_and_one_that_turns_healthy_before_it_passes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,10**9,{'4.14.9'})
+            self.moving(central,every=60,start=10**6)
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(str(caught.exception.__cause__).startswith('central health wait timed out after 3600 seconds (ceiling); shards red 50.0%'),
+                            str(caught.exception.__cause__))
+            target=self.probes(central,'4.14.9')
+            self.assertEqual((target[0],target[-1]),(0,w.HEALTH_CEILING_SECONDS))
+            self.assert_restored(central,document,compose,spool)
+        with tempfile.TemporaryDirectory() as temporary:  # the control: the same progress, healthy at 3500
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,3500,{'4.14.9'})
+            self.moving(central,every=60,start=10**6)
+            with mock.patch.object(w,'time',clock):
+                self.assertTrue(central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)['changed'])
+            self.assertTrue(3500<=clock.now<3505,clock.now)
+            w.HostWriter(central.root).release(self.OWNER)
+
+    def test_a_wait_asks_the_indexer_for_its_shards_only_after_a_probe_failed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            result=central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            self.assertTrue(result['changed'])
+            self.assertEqual(central.r.samples,[],'a healthy stack makes no sample: the probe passed')
+            w.HostWriter(central.root).release(self.OWNER)
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,430,{'4.14.9'})
+            with mock.patch.object(w,'time',clock):
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            failed=len(self.probes(central,'4.14.9'))-1  # every probe but the last (the passing one) failed
+            self.assertEqual(len([sample for sample in central.r.samples if sample[0]=='4.14.9']),failed,'one sample per failed probe')
+            w.HostWriter(central.root).release(self.OWNER)
+
+    def test_the_sample_is_a_plain_get_that_reads_the_status_itself_and_the_probe_still_waits_and_fails_on_a_bad_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            self.assertIsNotNone(central.shard_sample())
+            argv=central.r.samples[-1][2]
+            self.assertEqual(argv[:4],['docker','exec','single-node-wazuh.indexer-1','curl'])
+            self.assertEqual(argv[-1],'https://wazuh.indexer:9200/_cluster/health','no wait_for_status, no timeout in the query')
+            self.assertNotIn('--fail',argv,'a 503 or a 408 must come back as a status to read, not as a failed command with no body')
+            self.assertIn('-w',argv)
+            self.assertEqual(argv[argv.index('-w')+1],'\n%{http_code}')
+            # Both bounds, each on its own: curl ends the request, the Runner's timeout ends the command when curl itself hangs.
+            self.assertIn('--max-time',argv,'the request is bounded by curl')
+            self.assertEqual(argv[argv.index('--max-time')+1],'30')
+            self.assertEqual(central.r.sample_kwargs[-1].get('timeout'),40,'the command is bounded by the Runner')
+            self.assertGreater(central.r.sample_kwargs[-1]['timeout'],int(argv[argv.index('--max-time')+1]),
+                               'the Runner outlives curl, so curl is what normally ends a slow request')
+            with mock.patch.object(central.r,'json',wraps=central.r.json) as spy:
+                central.indexer(['/_cluster/health?wait_for_status=yellow&timeout=20s'])
+            probe=spy.call_args[0][0]
+            self.assertIn('--fail',probe)
+            self.assertEqual(probe[-1],'https://wazuh.indexer:9200/_cluster/health?wait_for_status=yellow&timeout=20s')
+            self.assertEqual(probe[:4],argv[:4],'the same container and the same credentials')
+            self.assertEqual(probe[probe.index('--cacert'):probe.index('--cacert')+6],argv[argv.index('--cacert'):argv.index('--cacert')+6])
+
+    def test_a_sample_that_cannot_be_read_is_none_and_never_raises(self):
+        def refused(now):
+            raise w.Refused('operation failed: indexer shard progress sample rc=7')
+        def undecodable(now):
+            # what subprocess.run(text=True) raises inside Runner.run for output that is not UTF-8: a ValueError, not a Refused
+            raise UnicodeDecodeError('utf-8',b'\xff',0,1,'invalid start byte')
+        for what,answer in {'a failed command':refused,'output that is not UTF-8':undecodable,'a 503':lambda now:(503,health_body('red')),'a 408':lambda now:(408,health_body('red')),
+                            'not JSON':lambda now:(200,'<html>'),'a bool count':lambda now:(200,health_body(unassigned=True)),
+                            'a negative count':lambda now:(200,health_body(initializing=-1)),'a status outside the three':lambda now:(200,health_body('purple')),
+                            'a missing field':lambda now:(200,'{"status": "red"}'),'an array':lambda now:(200,'[1, 2]')}.items():
+            with self.subTest(what),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None)
+                central.r.shards=answer
+                self.assertIsNone(central.shard_sample())
+        with tempfile.TemporaryDirectory() as temporary:  # the passing twin
+            central,document,compose,spool=self.create(Path(temporary),None)
+            central.r.shards=lambda now:(200,health_body('yellow',90.0,1,2,3))
+            self.assertEqual(central.shard_sample(),('yellow',90.0,1,2,3))
+        with tempfile.TemporaryDirectory() as temporary:  # and the catch is narrow: a bug in the sampler is not a stalled cluster
+            central,document,compose,spool=self.create(Path(temporary),None)
+            def broken(now):
+                raise KeyError('a bug is not a failed sample')
+            central.r.shards=broken
+            with self.assertRaises(KeyError):
+                central.shard_sample()
+
+    def test_a_wait_whose_samples_are_never_readable_still_ends_at_the_stall_window_and_says_the_shards_are_unknown(self):
+        def refused(now):
+            raise w.Refused('operation failed: indexer shard progress sample rc=7')
+        def undecodable(now):
+            raise UnicodeDecodeError('utf-8',b'\xff',0,1,'invalid start byte')
+        for what,answer in (('a failed command',refused),('output that is not UTF-8',undecodable)):
+            with self.subTest(what),tempfile.TemporaryDirectory() as temporary:
+                central,document,compose,spool=self.create(Path(temporary),None)
+                clock=self.slow(central,10**9,{'4.14.9'})
+                central.r.shards=answer
+                with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                    central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+                self.assertEqual(str(caught.exception.__cause__),
+                                 'central health wait timed out after 1200 seconds (stalled); shards unknown; last probe: indexer health failed')
+                self.assertEqual(self.probes(central,'4.14.9')[-1],1200)
+
+    def test_nothing_the_indexer_says_beyond_the_five_fields_reaches_the_refusal(self):
+        # The sample's cluster name is text the indexer chose; only the status word and the integers of the five fields are printed.
+        with tempfile.TemporaryDirectory() as temporary:
+            central,document,compose,spool=self.create(Path(temporary),None)
+            clock=self.slow(central,10**9,{'4.14.9'})
+            central.r.shards=lambda now:(200,health_body('red',50.0,0,0,40,cluster_name='LEAK"}{ secret-sentinel \\ %s',leak='secret-sentinel'))
+            with mock.patch.object(w,'time',clock),self.assertRaises(w.Refused) as caught:
+                central.execute('4.14.9',upgrade=True,owner=self.OWNER,reader_ack=True)
+            printed=w.refusal_text(caught.exception)
+            self.assertNotIn('secret-sentinel',printed)
+            self.assertNotIn('LEAK',printed)
+            self.assertIn('shards red 50.0% init=0 reloc=0 unassigned=40',printed)
+
+    def test_the_two_consumers_of_the_refusal_text_read_the_wait_timeout_whole_with_its_shard_segment(self):
+        # The strict pattern of wazuh-manager-apply.yml's "Extract only the bounded typed refusal" task, and the one the hotfix reads.
+        text=(existing.REPO/'playbooks/apply/wazuh-manager-apply.yml').read_text()
+        pattern=re.search(r"regex_search\('(\(\?<=\"error\": \"\)\[\^\"\{\}\]\{1,300\}\(\?=\", \"error_kind\"\))'\)",text)
+        self.assertIsNotNone(pattern,'the playbook still extracts the typed error with this strict pattern')
+        wait=w.typed_error('refused',self.TIMEOUT)
+        encoded=json.dumps(wait)
+        self.assertEqual(re.search(pattern.group(1),encoded).group(0),self.TIMEOUT)
+        self.assertEqual(wait['error'],self.TIMEOUT,'the typed field keeps every character of the text')
+        self.assertLessEqual(len(wait['error']),w.TYPED_ERROR_LIMIT)
 
     # kjelly/pilot#576 (P3): an agent that registers while the stack is down or being restored is not a reason to leave recovery stuck.
 

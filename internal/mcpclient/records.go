@@ -35,6 +35,10 @@ func DefaultStatePath() (string, error) {
 }
 
 func appendRecord(path string, r Record) error {
+	return appendJSONLine(path, r)
+}
+
+func appendJSONLine(path string, r any) error {
 	if path == "" {
 		return nil
 	}
