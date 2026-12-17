@@ -1,6 +1,7 @@
 # Verification Spec — prometheus (per-site Prometheus + Thanos Sidecar)
 
-> 版本：v1.17（2026-12-04：S3 與 Alertmanager 別名也寫進容器的 `/etc/hosts`，新增 C25 檢查告警真的送到 Alertmanager，見 §1.5、§6）
+> 版本：v1.18（2026-12-17：新增 `thanos_s3_insecure`、`thanos_s3_ca_file`，kjelly/pilot#575；見 §1.5）
+> 前一版 v1.17（2026-12-04：S3 與 Alertmanager 別名也寫進容器的 `/etc/hosts`，新增 C25 檢查告警真的送到 Alertmanager，見 §1.5、§6）
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `seaweedfs-s3.md`/
 > `keycloak.md` 的 docker container 模式）
 > 維護者：sre
@@ -55,6 +56,8 @@
 | `thanos_s3_port` | S3 gateway port | 否 | `8333` |
 | `thanos_s3_bucket` | 存放 metrics TSDB blocks 的 bucket 名稱；**必須跟 `thanos-query.md` 那台用同一個值**，否則中央讀不到這一站上傳的資料 | 否 | `pilot-thanos-metrics` |
 | `thanos_s3_endpoint` | 完整覆寫 S3 endpoint（`host:port`），改指向外部/獨立 S3。`host` 部分不是 `thanos_s3_alias` 時視為外部 S3：容器不加別名對應，行為與以前相同（主機 `/etc/hosts` 的 pin 仍照 `thanos_s3_target_host` 有沒有填處理） | 否 | `"{{ thanos_s3_alias }}:{{ thanos_s3_port }}"` |
+| `thanos_s3_insecure` | `false` 時 Thanos 以 TLS 連 S3（objstore.yml 的 `insecure: false`）；預設 `true` = 明文 HTTP，與以前相同（kjelly/pilot#575）。與 Sidecar（prometheus 角色）及 Store／Compactor（thanos-query 角色）必須相同 | 否 | `true` |
+| `thanos_s3_ca_file` | 這台主機上的 CA bundle 路徑（非空的一般檔案）。pilot 複製到 `{{ thanos_config_dir }}/s3-ca/ca.crt`，以唯讀**目錄**掛進 Thanos 容器的 `/etc/thanos/s3-ca`，並在 objstore.yml 寫 `http_config.tls_config.ca_file`；內容改變時重建容器。只能和 `thanos_s3_insecure: false` 一起用，檔案不存在、不是一般檔案或是空檔案時在任何變更之前失敗；留空則移除先前安裝的 CA。TLS 憑證通常只有主機名稱 SAN，`thanos_s3_endpoint` 要用主機名稱，不能用 IP | 否 | `""` |
 | `thanos_aws_access_key_id` | S3 access key；一律用 vault 帶入，不進版控（拋棄式沙盒測試除外） | 是 | 無 |
 | `thanos_aws_secret_access_key` | S3 secret key | 是 | 無 |
 | `prometheus_scrape_interval` | 全域 scrape 間隔。host-health 規則啟用時必須是單一 Prometheus duration（例如 `15s`，不接受 `1m30s`），且 `login_probe_stale_seconds` ≥ 3 × 此值，playbook 會擋 | 否 | `15s` |
@@ -388,3 +391,4 @@ C23/C24 的 tagged apply 必須讓執行中的 Prometheus 載入目前的規則�
 | 2026-10-16 | v1.15 | PR #80 第八輪 review：`host_metrics_missing_success_window` 預設改為 150s，probe 間隔 gate 改為 interval + timeout + 15s + 2 × scrape，`login-probe-apply.yml` 也檢查；`host_metrics_missing_for` 上限改為 9m；§3 改為指向 runbook §0.5 | sre |
 | 2026-10-20 | v1.16 | #123：probe-round bound 改為嚴格小於時間窗，keep_firing_for 上限 5m；時間參數必須持久化於 inventory。row 未變 | sre |
 | 2026-12-04 | v1.17 | kjelly/pilot#506：S3 別名（`thanos_s3_alias`）與 Alertmanager 別名（`alertmanager_alias`）只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 `pilot-thanos-sidecar`、`pilot-prometheus` 用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理），Sidecar 的 block 上傳失敗、Prometheus 的告警送不出去，而 C3–C6 只看容器與 HTTP health、C11/C12 只看設定檔與 rules 載入，抓不到。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進兩個容器（外部 endpoint 不變），alias 模式由一個判斷決定（取代 `thanos_s3_alias in thanos_s3_endpoint` 的子字串比對）；新增 C25（Alertmanager 收到這一站的 Watchdog），C9 的說明改寫成容器內解析。既有 row 的 Command/Expected 不變；C25 的 Command 在全新套用後 Watchdog 還沒到的前一兩分鐘會誤判 fail，因此加上有界輪詢（每 5 秒、最多 150 秒，Expected 仍是 `0` 且仍要求本站 label 的 Watchdog），spec 加 `> 驗證逾時：200`；C25 比對 JSON 解碼後的 label 值（而不是序列化文字），所以 `é`、`region}east`、含 `"`／`\`／`&` 的 site 也能比對到同一筆 Watchdog | pilot |
+| 2026-12-17 | v1.18 | kjelly/pilot#575：Thanos 對 S3 一律寫死 `insecure: true`，無法接只提供 TLS 的物件儲存，也無法信任私有 CA。新增 `thanos_s3_insecure`（預設 `true`，行為與以前相同）與 `thanos_s3_ca_file`（主機上的 CA bundle），`prometheus` 與 `thanos-query` 角色處理方式相同。CA 複製到 `{{ thanos_config_dir }}/s3-ca/ca.crt`，以唯讀**目錄**掛進 Sidecar（Store、Compactor 見 thanos-query 規範）（單一檔案掛載會遇到 objstore.yml 那種 inode 漂移）；CA 改變時重建容器。閘門：`thanos_s3_ca_file` 需要 `thanos_s3_insecure: false`；檔案必須存在、是一般檔案且非空。未設定 CA 時移除先前安裝的 CA，`s3-ca` 目錄一律存在，所以開關 CA 不改變容器的 volumes。與 #506 的別名 pin 不衝突，但 TLS 憑證通常只有主機名稱 SAN，`thanos_s3_endpoint` 要用主機名稱。測試 `internal/spec/thanos_objstore_tls_regression_test.go`（預設與閘門、objstore.yml 與 CA 實際輸出含移除路徑、兩個角色的掛載與 contract 一致）。限制：未在 vm-target 以真實 TLS S3 實跑；Thanos 端 `ca_file` 的行為依上游 objstore 的 `http_config.tls_config` 文件，沒有在本機驗證握手。 | pilot |

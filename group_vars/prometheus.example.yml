@@ -45,6 +45,15 @@ thanos_s3_target_host: ""
 # 走外部 S3 時,取消註解並覆寫(此時上面的 thanos_s3_target_host 留空即可):
 # thanos_s3_endpoint: "s3.internal.example.com:443"
 
+# TLS 到物件儲存(kjelly/pilot#575):預設 true = 明文 HTTP(與舊版相同)。S3 只提供 TLS
+# (企業內部物件儲存、NAS 常見)時設 false。Thanos 容器不信任主機的 trust store,憑證若由
+# 私有 CA(例如 FreeIPA CA)簽發,還要用 thanos_s3_ca_file 指到這台主機上的 CA bundle
+# (一份非空的一般檔案,例如 /etc/ipa/ca.crt):pilot 會複製到 Thanos 設定目錄並唯讀掛進
+# Thanos 容器。憑證通常只有主機名稱 SAN,所以 thanos_s3_endpoint 要寫主機名稱,不能寫 IP。
+# 這兩個值必須跟 prometheus.example.yml 與 thanos-query.example.yml 的另一邊相同。
+# thanos_s3_insecure: false
+# thanos_s3_ca_file: "/etc/ipa/ca.crt"
+
 # S3 credentials —— 全部必填、沒有預設值,一律用 ansible-vault 加密檔帶入,
 # 不要明文寫在這裡或用 -e 帶(Vault 檔必須放在 group_vars/、host_vars/ 以外)。必須跟
 # thanos-query.example.yml 用同一組憑證。

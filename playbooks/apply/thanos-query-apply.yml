@@ -116,7 +116,9 @@
         thanos_query_sidecar_grpc_port: "{{ thanos_query_sidecar_grpc_port | default(10901) }}"
         thanos_query_store_group: "{{ thanos_query_store_group | default('prometheus') }}"
         thanos_s3_bucket: "{{ thanos_s3_bucket | default('pilot-thanos-metrics') }}"
+        thanos_s3_ca_file: "{{ thanos_s3_ca_file | default('', true) }}"
         thanos_s3_endpoint: "{{ thanos_s3_endpoint | default(thanos_s3_alias ~ ':' ~ thanos_s3_port) }}"
+        thanos_s3_insecure: "{{ thanos_s3_insecure | default(true) | bool }}"
       tags: [always]
 
     # The S3 endpoint is "the alias" when its host part IS the alias: that is
@@ -129,6 +131,38 @@
     - name: "Is the S3 endpoint the pinned alias? (decides the destination gate, the bucket step and the containers' etc_hosts)"
       ansible.builtin.set_fact:
         thanos_s3_alias_mode: "{{ (thanos_s3_endpoint | string | split(':') | first | lower) == (thanos_s3_alias | string | lower) }}"
+      tags: [always]
+
+    # TLS to the object store (kjelly/pilot#575). thanos_s3_insecure defaults to true: plain
+    # HTTP, what every earlier release rendered. A CA bundle only means something for a TLS
+    # endpoint, and it has to be a readable file on this host: it is copied into the Thanos
+    # config directory and mounted into the containers, which do not trust the host's store.
+    # prometheus-apply.yml and thanos-query-apply.yml must be given the same values
+    # (TestRegression_ThanosObjstoreTLS keeps their handling equal).
+    - name: "Gate: thanos_s3_ca_file needs a TLS S3 endpoint (thanos_s3_insecure: false)"
+      ansible.builtin.assert:
+        that:
+          - (thanos_s3_ca_file | string | length == 0) or not (thanos_s3_insecure | bool)
+        fail_msg: >-
+          thanos_s3_ca_file is set but thanos_s3_insecure is true, so Thanos would still talk
+          plain HTTP and never use the CA. Set thanos_s3_insecure: false, or clear thanos_s3_ca_file.
+      tags: [always]
+
+    - name: "Gate: the S3 CA bundle exists on this host"
+      ansible.builtin.stat:
+        path: "{{ thanos_s3_ca_file }}"
+      register: thanos_s3_ca_stat
+      when: thanos_s3_ca_file | string | length > 0
+      tags: [always]
+
+    - name: "Gate: the S3 CA bundle is a readable regular file"
+      ansible.builtin.assert:
+        that:
+          - thanos_s3_ca_stat.stat.exists
+          - thanos_s3_ca_stat.stat.isreg
+          - thanos_s3_ca_stat.stat.size > 0
+        fail_msg: "thanos_s3_ca_file {{ thanos_s3_ca_file }} is not a non-empty regular file on this host."
+      when: thanos_s3_ca_file | string | length > 0
       tags: [always]
 
     - name: "Gate: required S3 secrets present (fail early, before any mutation)"
@@ -298,6 +332,32 @@
             state: absent
           when: objstore_yml_stat.stat.exists and objstore_yml_stat.stat.isdir
 
+        # The containers do not read the host's trust store (kjelly/pilot#575): the CA bundle is
+        # copied next to objstore.yml and the directory is mounted read-only. A directory, not a
+        # single file, so a replaced bundle is seen by the container without the inode problem
+        # objstore.yml has (see the mount-drift check below). The directory is always there, so
+        # adding or dropping a CA never changes the container's volumes.
+        - name: "Ensure the Thanos S3 CA directory exists"
+          ansible.builtin.file:
+            path: "{{ thanos_config_dir }}/s3-ca"
+            state: directory
+            mode: "0755"
+
+        - name: "Install the S3 CA bundle for the Thanos containers"
+          ansible.builtin.copy:
+            src: "{{ thanos_s3_ca_file }}"
+            remote_src: true
+            dest: "{{ thanos_config_dir }}/s3-ca/ca.crt"
+            mode: "0644"
+          when: thanos_s3_ca_file | string | length > 0
+          register: thanos_s3_ca_result
+
+        - name: "Remove the S3 CA bundle when no CA is configured"
+          ansible.builtin.file:
+            path: "{{ thanos_config_dir }}/s3-ca/ca.crt"
+            state: absent
+          when: thanos_s3_ca_file | string | length == 0
+
         - name: "Render Thanos objstore config (S3 backend)"
           ansible.builtin.copy:
             dest: "{{ thanos_config_dir }}/objstore.yml"
@@ -309,7 +369,12 @@
                 endpoint: "{{ thanos_s3_endpoint }}"
                 access_key: "{{ thanos_aws_access_key_id }}"
                 secret_key: "{{ thanos_aws_secret_access_key }}"
-                insecure: true
+                insecure: {{ 'true' if (thanos_s3_insecure | bool) else 'false' }}
+              {% if thanos_s3_ca_file | string | length > 0 %}
+                http_config:
+                  tls_config:
+                    ca_file: /etc/thanos/s3-ca/ca.crt
+              {% endif %}
           no_log: true
           register: objstore_yml_result
 
@@ -345,6 +410,7 @@
             etc_hosts: "{{ thanos_s3_etc_hosts }}"
             restart: >-
               {{ (objstore_yml_result | default({})) is changed
+                 or (thanos_s3_ca_result | default({})) is changed
                  or container_mount_drift_stale | default(false) | bool }}
             networks:
               - name: "{{ docker_network_name }}"
@@ -357,6 +423,7 @@
             volumes:
               - "{{ thanos_store_data_dir }}:/var/lib/thanos-store"
               - "{{ thanos_config_dir }}/objstore.yml:/etc/thanos/objstore.yml:ro"
+              - "{{ thanos_config_dir }}/s3-ca:/etc/thanos/s3-ca:ro"
             ports:
               - "10903:10903"
               - "10904:10904"
@@ -400,6 +467,7 @@
             etc_hosts: "{{ thanos_s3_etc_hosts }}"
             restart: >-
               {{ (objstore_yml_result | default({})) is changed
+                 or (thanos_s3_ca_result | default({})) is changed
                  or container_mount_drift_stale | default(false) | bool }}
             networks:
               - name: "{{ docker_network_name }}"
@@ -416,6 +484,7 @@
             volumes:
               - "{{ thanos_compact_data_dir }}:/var/lib/thanos-compact"
               - "{{ thanos_config_dir }}/objstore.yml:/etc/thanos/objstore.yml:ro"
+              - "{{ thanos_config_dir }}/s3-ca:/etc/thanos/s3-ca:ro"
             ports:
               - "10905:10905"
 

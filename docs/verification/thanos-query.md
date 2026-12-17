@@ -1,6 +1,7 @@
 # Verification Spec — thanos-query (central Thanos Query + Store Gateway + Compactor)
 
-> 版本：v1.5（2026-12-04：S3 別名也寫進 Store Gateway 與 Compactor 容器的 `/etc/hosts`，新增 C14 檢查 Compactor 容器自己讀得到 S3，見 §1.5、§6）
+> 版本：v1.6（2026-12-17：新增 `thanos_s3_insecure`、`thanos_s3_ca_file`，kjelly/pilot#575；見 §1.5）
+> 前一版 v1.5（2026-12-04：S3 別名也寫進 Store Gateway 與 Compactor 容器的 `/etc/hosts`，新增 C14 檢查 Compactor 容器自己讀得到 S3，見 §1.5、§6）
 > 對齊規範：pilot 通用 container-backed 服務規範（比照 `seaweedfs-s3.md`/
 > `keycloak.md` 的 docker container 模式）
 > 維護者：sre
@@ -35,6 +36,8 @@
 | `thanos_s3_port` | S3 gateway port | 否 | `8333` |
 | `thanos_s3_bucket` | 存放 metrics TSDB blocks 的 bucket 名稱；**必須跟 `prometheus.md` 各站用同一個值** | 否 | `pilot-thanos-metrics` |
 | `thanos_s3_endpoint` | 完整覆寫 S3 endpoint（`host:port`）。`host` 部分不是 `thanos_s3_alias` 時視為外部 S3：容器不加別名對應，行為與以前相同（主機 `/etc/hosts` 的 pin 仍照 `thanos_s3_target_host` 有沒有填處理） | 否 | `"{{ thanos_s3_alias }}:{{ thanos_s3_port }}"` |
+| `thanos_s3_insecure` | `false` 時 Thanos 以 TLS 連 S3（objstore.yml 的 `insecure: false`）；預設 `true` = 明文 HTTP，與以前相同（kjelly/pilot#575）。與 Sidecar（prometheus 角色）及 Store／Compactor（thanos-query 角色）必須相同 | 否 | `true` |
+| `thanos_s3_ca_file` | 這台主機上的 CA bundle 路徑（非空的一般檔案）。pilot 複製到 `{{ thanos_config_dir }}/s3-ca/ca.crt`，以唯讀**目錄**掛進 Thanos 容器的 `/etc/thanos/s3-ca`，並在 objstore.yml 寫 `http_config.tls_config.ca_file`；內容改變時重建容器。只能和 `thanos_s3_insecure: false` 一起用，檔案不存在、不是一般檔案或是空檔案時在任何變更之前失敗；留空則移除先前安裝的 CA。TLS 憑證通常只有主機名稱 SAN，`thanos_s3_endpoint` 要用主機名稱，不能用 IP | 否 | `""` |
 | `thanos_aws_access_key_id` | S3 access key；必須跟各站 `prometheus.md` 用同一組憑證（同一個 SeaweedFS `s3.json` identity） | 是 | 無 |
 | `thanos_aws_secret_access_key` | S3 secret key | 是 | 無 |
 | `thanos_query_store_group` | 要自動探索的 Ansible inventory group 名稱（每個 host 視為一個站台，套用時讀 `hostvars[h].ansible_host` 組出 `--store=<ip>:10901`） | 否 | `prometheus` |
@@ -177,3 +180,4 @@
 | 2026-10-12 | v1.3 | 新增 C11–C13 與 `thanos_compact_retention_raw`/`_5m`/`_1h`（預設 30d/90d/90d），Query 啟用 `--query.auto-downsampling`。需求是保存 90 天的資料、越舊的解析度可以越低。原本 Compactor 沒有保留期限（永久保存），而且各站 Sidecar 從未上傳成功（見 `prometheus.md` v1.6），Store Gateway 載入 0 個 block，C8 只檢查讀得到 bucket 所以沒抓到；C13 改為檢查 Store 真的載入了 block。分層保留只靠 Compactor 不夠：查詢沒帶 `max_source_resolution` 時只讀 raw，raw 刪除後的時段會是空的（本機實測，見 §1.5），所以 Query 必須開 auto-downsampling | pilot |
 | 2026-10-12 | v1.4 | `thanos_compact_retention_raw` 預設由 `30d` 改為 `90d`，與 5m/1h 相同。PR #39 review 用同版本 image 重現：Compactor 只降採樣跨度至少 40h 的 raw block，45 天前只有 2 小時資料的 block 在 raw 30d 下被標記刪除，沒有 5m/1h 副本；停用或改 site label 的站台最後一段也一樣。新增 `scripts/thanos-retention-behavior-test.sh`（`make thanos-retention-test`，CI 每次都跑）實際跑 Compactor 檢查短命站台與停用／改名站台最後一段的 block 都留著、95 天前的 block 被刪除；regression test 鎖住 raw 不短於 5m/1h | pilot |
 | 2026-12-04 | v1.5 | kjelly/pilot#506：`thanos_s3_alias` 只 pin 進主機 `/etc/hosts`，接在 `pilot-metrics` 上的 Store Gateway、Compactor 容器用 Docker 內建 DNS，讀不到主機的 `/etc/hosts`；主機 `/etc/resolv.conf` 直接列 nameserver 時（freeipa-dns-client 在 Debian/Ubuntu 會這樣設，EL 由 NetworkManager 管理）容器內解析不到別名，Compactor 一直重試、Store Gateway 退出，而 C3/C6/C7 只看容器在跑與 HTTP health，抓不到。playbook 改把別名解析出的 IP 以 `etc_hosts` 寫進兩個容器（外部 endpoint 不變），alias 模式由一個判斷決定（`thanos_s3_endpoint` 去掉 `:port` 後等於 `thanos_s3_alias`，取代子字串比對）；新增 C14（Compactor 容器內 `thanos tools bucket ls`，與 C8 對稱），C8 的說明改寫成容器內解析。既有 row 的 Command/Expected 不變 | pilot |
+| 2026-12-17 | v1.6 | kjelly/pilot#575：Thanos 對 S3 一律寫死 `insecure: true`，無法接只提供 TLS 的物件儲存，也無法信任私有 CA。新增 `thanos_s3_insecure`（預設 `true`，行為與以前相同）與 `thanos_s3_ca_file`（主機上的 CA bundle），`prometheus` 與 `thanos-query` 角色處理方式相同。CA 複製到 `{{ thanos_config_dir }}/s3-ca/ca.crt`，以唯讀**目錄**掛進 Sidecar、Store、Compactor（單一檔案掛載會遇到 objstore.yml 那種 inode 漂移）；CA 改變時重建容器。閘門：`thanos_s3_ca_file` 需要 `thanos_s3_insecure: false`；檔案必須存在、是一般檔案且非空。未設定 CA 時移除先前安裝的 CA，`s3-ca` 目錄一律存在，所以開關 CA 不改變容器的 volumes。與 #506 的別名 pin 不衝突，但 TLS 憑證通常只有主機名稱 SAN，`thanos_s3_endpoint` 要用主機名稱。測試 `internal/spec/thanos_objstore_tls_regression_test.go`（預設與閘門、objstore.yml 與 CA 實際輸出含移除路徑、兩個角色的掛載與 contract 一致）。限制：未在 vm-target 以真實 TLS S3 實跑；Thanos 端 `ca_file` 的行為依上游 objstore 的 `http_config.tls_config` 文件，沒有在本機驗證握手。 | pilot |
