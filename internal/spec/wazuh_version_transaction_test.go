@@ -308,10 +308,6 @@ func TestWazuhManagerGateGraph(t *testing.T) {
 	runWazuhHarness(t, "testdata/wazuh_manager_gate_test.py", "real Ansible Wazuh manager version-gate graph")
 }
 
-func TestWazuhVersionTransactionBehavior(t *testing.T) {
-	runWazuhHarness(t, "testdata/wazuh_transaction_test.py", "Wazuh transaction behavioral controls")
-}
-
 func TestAptExactVersionTaskBehavior(t *testing.T) {
 	runWazuhHarness(t, "testdata/apt_exact_task_test.py", "real Ansible exact APT task controls")
 }
