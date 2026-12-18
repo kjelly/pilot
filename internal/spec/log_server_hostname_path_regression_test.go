@@ -26,6 +26,27 @@ import (
 // 24.04.4 / rsyslog 8.2312.0). These tests pin the fix from three sides: the
 // path templates themselves, every reader of the template text, and the real
 // rsyslogd.
+//
+// The real rsyslogd comes in two kinds (kjelly/pilot#628). A daemon with the
+// CVE-2026-92709 hardening (upstream f3aa2ca "omfile: Harden dynafile default
+// containment", 8.2608.0; Ubuntu backported it to 8.2512.0-1ubuntu4.5 and
+// 8.2312.0-3ubuntu9.7, and `rsyslogd -v` still prints 8.2512.0 / 8.2312.0)
+// contains every dynaFile path below the fixed prefix of its template: a record
+// whose path would leave it is DROPPED, with "omfile: dynafile path traversal
+// blocked: ..." on stderr, so on that daemon the pre-#363 template cannot be
+// seen to escape. The action parameter dynafile.dangerousPermitPathEscape="on"
+// opts out of the containment; a daemon without the hardening refuses that
+// parameter at `rsyslogd -N1` ("parameter ... not known"). The oracle control
+// below therefore asks the daemon which kind it is (rsyslogDynafileContainment,
+// never the version string) and, only when it contains, opts out its three
+// dynaFile actions, so the control reproduces #363 on both kinds and its
+// expectations stay the same: five frames escape the root, the others do not.
+// The production receiver and both C13 cases run the production config as
+// rendered, without the opt-out, on both kinds of daemon. On a hardened daemon
+// a dropped line would be a different, safer, outcome for the traversal
+// frames, but #363's invariant, every source landing exactly one directory
+// below the root, is what the production template's secpath-replace
+// guarantees, and what the production case asserts on either kind.
 
 // TestRegression_LogServerPathTemplatesNeutraliseTheHostname pins the exact
 // spelling of the three path templates. The repo-wide rule is
@@ -191,6 +212,52 @@ func siemHostnameFrames(tag string) []hostnameFrame {
 type siemReceiverHarness struct {
 	base, root, conf string
 	port             int
+	// daemon is the private copy of rsyslogd the harness runs, set when the
+	// receiver is started (before mutate runs). stderr is the file its
+	// standard error goes to.
+	daemon, stderr string
+	// containment is true when daemon contains dynaFile paths below the fixed
+	// prefix of their template by default (CVE-2026-92709), decided by
+	// rsyslogDynafileContainment, set when the receiver is started.
+	containment bool
+}
+
+// stderrTail returns at most max bytes from the end of the daemon's standard
+// error, for a failure message: the daemon says there why it did not write a
+// record (for example "dynafile path traversal blocked"). It returns a note
+// instead when there is nothing to show.
+func (h *siemReceiverHarness) stderrTail(max int) string {
+	if h.stderr == "" {
+		return "(the daemon was not started)"
+	}
+	raw, err := os.ReadFile(h.stderr)
+	if err != nil {
+		return fmt.Sprintf("(cannot read %s: %v)", h.stderr, err)
+	}
+	if len(raw) == 0 {
+		return "(empty)"
+	}
+	if len(raw) > max {
+		return "...\n" + string(raw[len(raw)-max:])
+	}
+	return string(raw)
+}
+
+// permitDynafilePathEscape opts the three dynaFile actions of the rendered
+// receiver out of the containment of a hardened rsyslogd. It is for the oracle
+// control only: the production config never carries the parameter
+// (TestRegression_PlaybooksNeverOptOutOfDynafileContainment).
+func permitDynafilePathEscape(t *testing.T, text string) string {
+	t.Helper()
+	const action = `action(type="omfile" dynaFile=`
+	if n := strings.Count(text, action); n != 3 {
+		t.Fatalf("the rendered receiver has %d dynaFile actions, want its 3", n)
+	}
+	text = strings.ReplaceAll(text, action, `action(type="omfile" `+dynafileContainmentOptOut+`="on" dynaFile=`)
+	if n := strings.Count(text, dynafileContainmentOptOut+`="on"`); n != 3 {
+		t.Fatalf("%d actions opt out of the containment, want exactly the 3 dynaFile actions", n)
+	}
+	return text
 }
 
 // startSiemReceiver renders the production Step 3 through Ansible, lets
@@ -243,6 +310,20 @@ func startSiemReceiver(t *testing.T, mutate func(h *siemReceiverHarness, text st
 	if err != nil {
 		t.Fatal(err)
 	}
+	if start {
+		// A private byte-identical copy of the daemon avoids the host's
+		// path-attached AppArmor profile, as the Wazuh native harness does.
+		// mutate needs to know what kind of daemon it is (the oracle control
+		// opts out of the containment of a hardened one), and the same copy
+		// is the one that runs.
+		h.daemon = privateDaemonCopy(t, "rsyslogd", ctl)
+		contained, err := rsyslogDynafileContainment(h.daemon, ctl)
+		if err != nil {
+			t.Fatalf("cannot tell whether this rsyslogd contains dynaFile paths (CVE-2026-92709): %v", err)
+		}
+		h.containment = contained
+		t.Logf("rsyslogd dynaFile path containment (CVE-2026-92709): %v", h.containment)
+	}
 	h.conf = filepath.Join(ctl, "receiver.conf")
 	if err := os.WriteFile(h.conf, []byte(mutate(h, string(text))), 0o600); err != nil {
 		t.Fatal(err)
@@ -251,13 +332,12 @@ func startSiemReceiver(t *testing.T, mutate func(h *siemReceiverHarness, text st
 		return h
 	}
 
-	// A private byte-identical copy of the daemon avoids the host's
-	// path-attached AppArmor profile, as the Wazuh native harness does.
-	daemon := privateDaemonCopy(t, "rsyslogd", ctl)
+	daemon := h.daemon
 	if out, err := exec.Command(daemon, "-N1", "-f", h.conf).CombinedOutput(); err != nil {
 		t.Fatalf("rsyslogd -N1 rejects the receiver config: %v\n%s", err, out)
 	}
-	logFile, err := os.Create(filepath.Join(ctl, "rsyslogd.stderr"))
+	h.stderr = filepath.Join(ctl, "rsyslogd.stderr")
+	logFile, err := os.Create(h.stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +451,8 @@ func (h *siemReceiverHarness) waitLanded(t *testing.T, frames []hostnameFrame) (
 			return got, files
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("frames never landed anywhere under %s: %v\nfiles: %v", h.base, missing, files)
+			t.Fatalf("frames never landed anywhere under %s: %v\nfiles: %v\ncontainment=%v; the end of the daemon's stderr (a hardened daemon says there when it drops a path):\n%s",
+				h.base, missing, files, h.containment, h.stderrTail(2048))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -450,13 +531,22 @@ func requireSiemReceiverTools(t *testing.T) {
 // <root>/<one directory>/<leaf>, the legitimate names must keep their own
 // directory, and nothing may appear above the root. The same frames against the
 // pre-#363 spelling of the templates must escape, per frame, which is what
-// proves the oracle can see the defect.
+// proves the oracle can see the defect. On an rsyslogd that contains dynaFile
+// paths by default (see the top of this file) the control opts its three
+// actions out of that containment to reproduce #363; what it expects does not
+// change, and the production receiver is never opted out.
 func TestRegression_LogServerReceiverKeepsHostnamePathsUnderTheRoot(t *testing.T) {
 	requireSiemReceiverTools(t)
 
 	t.Run("production template", func(t *testing.T) {
 		t.Parallel()
-		h := startSiemReceiver(t, func(_ *siemReceiverHarness, text string) string { return text }, true)
+		h := startSiemReceiver(t, func(_ *siemReceiverHarness, text string) string {
+			// The production receiver is tested as rendered, on a hardened daemon too.
+			if strings.Contains(strings.ToLower(text), strings.ToLower(dynafileContainmentOptOut)) {
+				t.Fatalf("the production receiver opts out of the dynaFile containment of rsyslogd:\n%s", text)
+			}
+			return text
+		}, true)
 		frames := siemHostnameFrames(fmt.Sprintf("PILOT-T363-%d", time.Now().UnixNano()))
 		h.send(t, frames)
 		got, files := h.waitLanded(t, frames)
@@ -485,11 +575,16 @@ func TestRegression_LogServerReceiverKeepsHostnamePathsUnderTheRoot(t *testing.T
 
 	t.Run("pre-#363 template escapes (oracle control)", func(t *testing.T) {
 		t.Parallel()
-		h := startSiemReceiver(t, func(_ *siemReceiverHarness, text string) string {
+		h := startSiemReceiver(t, func(h *siemReceiverHarness, text string) string {
 			if n := strings.Count(text, "%HOSTNAME:::secpath-replace%"); n != 3 {
 				t.Fatalf("the rendered receiver has %d secpath-replace hostnames, want its 3 path templates", n)
 			}
-			return strings.ReplaceAll(text, "%HOSTNAME:::secpath-replace%", "%HOSTNAME%")
+			text = strings.ReplaceAll(text, "%HOSTNAME:::secpath-replace%", "%HOSTNAME%")
+			if h.containment {
+				t.Logf("this rsyslogd contains dynaFile paths by default (CVE-2026-92709): the control opts its 3 dynaFile actions out with %s to reproduce #363", dynafileContainmentOptOut)
+				text = permitDynafilePathEscape(t, text)
+			}
+			return text
 		}, true)
 		frames := siemHostnameFrames(fmt.Sprintf("PILOT-T363-%d", time.Now().UnixNano()))
 		h.send(t, frames)

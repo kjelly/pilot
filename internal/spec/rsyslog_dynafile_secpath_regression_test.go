@@ -483,3 +483,89 @@ func TestRsyslogDynaFileLintCases(t *testing.T) {
 		})
 	}
 }
+
+// An rsyslogd with the CVE-2026-92709 hardening contains every dynaFile path
+// below the fixed prefix of its template, and omfile has a parameter that opts
+// an action (or the module) out: dynafile.dangerousPermitPathEscape. The log
+// server receiver tests use it, for the oracle control only, to reproduce #363
+// on such a daemon (kjelly/pilot#628, see log_server_hostname_path_regression_test.go).
+// playbooks/** must never carry it: a production receiver that opted out would
+// keep the sender-chosen path without the daemon's own second layer, and
+// secpath-replace (above) would be the only thing left between a HOSTNAME and
+// the file system.
+
+// rsyslogPermitPathEscape matches the parameter name in any spelling of case,
+// with or without the dynafile. prefix of the action and module forms.
+var rsyslogPermitPathEscape = regexp.MustCompile(`(?i)dangerouspermitpathescape`)
+
+// rsyslogPermitsPathEscape returns where srcs name the opt-out. Whole-line
+// rsyslog comments and Jinja blocks are not read, as in the lint above.
+func rsyslogPermitsPathEscape(srcs []rsyslogSource) []string {
+	var found []string
+	for _, s := range srcs {
+		text := rsyslogPrepare(s.text)
+		for _, m := range rsyslogPermitPathEscape.FindAllStringIndex(text, -1) {
+			found = append(found, fmt.Sprintf("%s+%d", s.loc, rsyslogLine(text, m[0])))
+		}
+	}
+	return found
+}
+
+// TestRegression_PlaybooksNeverOptOutOfDynafileContainment: nothing in
+// playbooks/** names the opt-out.
+func TestRegression_PlaybooksNeverOptOutOfDynafileContainment(t *testing.T) {
+	srcs := rsyslogSourcesUnder(t, "../../playbooks")
+	for _, loc := range rsyslogPermitsPathEscape(srcs) {
+		t.Errorf("%s opts a dynaFile action out of rsyslog's path containment (dynafile.dangerousPermitPathEscape); only the oracle control of the receiver test may, and it lives in a test", loc)
+	}
+	// A scan that read nothing would pass anything: it has to be reading the receiver.
+	seen := false
+	for _, s := range srcs {
+		seen = seen || strings.Contains(s.text, "SiemAuditPath")
+	}
+	if !seen {
+		t.Error("the scan did not read the receiver template text; the scanner is broken or the receiver moved")
+	}
+}
+
+// TestRsyslogPermitsPathEscapeLintCases: what the lint above reports and what
+// it accepts, on rsyslog text and on a real YAML file (decoded scalars, where a
+// YAML comment is not text rsyslog would ever see).
+func TestRsyslogPermitsPathEscapeLintCases(t *testing.T) {
+	const safe = `template(name="P" type="string" string="/v/%HOSTNAME:::secpath-replace%/a.log")` + "\n"
+	for _, tc := range []struct {
+		name string
+		text string
+		want int
+	}{
+		{"production action", safe + `action(type="omfile" dynaFile="P" createDirs="on")` + "\n", 0},
+		{"named in a whole-line rsyslog comment", "# never dynafile.dangerousPermitPathEscape\n" + safe, 0},
+		{"on an action", safe + `action(type="omfile" dynaFile="P" dynafile.dangerousPermitPathEscape="on")` + "\n", 1},
+		{"on the module", `module(load="builtin:omfile" dynafile.dangerousPermitPathEscape="on")` + "\n" + safe, 1},
+		{"any spelling of case", safe + `action(type="omfile" dynaFile="P" DYNAFILE.dangerousPERMITpathescape="on")` + "\n", 1},
+		{"without the dynafile prefix", safe + `action(type="omfile" dynaFile="P" dangerousPermitPathEscape="on")` + "\n", 1},
+		{"behind a Jinja condition", "{% if x %}\n" + safe + `action(type="omfile" dynaFile="P" dynafile.dangerousPermitPathEscape="on")` + "\n{% endif %}\n", 1},
+		{"on every action", safe + strings.Repeat(`action(type="omfile" dynaFile="P" dynafile.dangerousPermitPathEscape="on")`+"\n", 3), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rsyslogPermitsPathEscape([]rsyslogSource{{loc: "case", text: tc.text}})
+			if len(got) != tc.want {
+				t.Errorf("found %d place(s) %v, want %d", len(got), got, tc.want)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("opt-out.yml", "- name: render\n  ansible.builtin.copy:\n    content: |\n      "+safe+`      action(type="omfile" dynaFile="P" dynafile.dangerousPermitPathEscape="on")`+"\n    dest: /etc/rsyslog.d/x.conf\n")
+	write("comment-only.yml", "# dynafile.dangerousPermitPathEscape is for the test oracle, never for this file\n- name: render\n  ansible.builtin.copy:\n    content: |\n      "+safe+`      action(type="omfile" dynaFile="P")`+"\n    dest: /etc/rsyslog.d/y.conf\n")
+	got := rsyslogPermitsPathEscape(rsyslogSourcesUnder(t, dir))
+	if len(got) != 1 || !strings.Contains(got[0], "opt-out.yml") {
+		t.Errorf("on a YAML file the lint must report exactly opt-out.yml, got %v", got)
+	}
+}
