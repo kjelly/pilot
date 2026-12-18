@@ -1,0 +1,23 @@
+# Disposable single-VM target for kjelly/pilot#575 (Thanos talking to an S3 that serves TLS only).
+# One node carries docker, prometheus (Sidecar) and thanos-query (Store Gateway, Compactor) on
+# purpose: the two roles share /etc/pilot/thanos, which is the host layout where a CA rotation can be
+# applied by the first playbook and missed by the second (kjelly/pilot#611 review). The TLS S3 is a
+# second SeaweedFS container started by playbooks/test/fixtures/thanos-s3-tls-fixtures.yml, not a
+# role of the node, so there is no seaweedfs-s3 group here.
+# Use it with playbooks/test/thanos-s3-tls-chain.yml. No host cache services: the node reaches
+# the package mirrors and image registries directly (switch to `services: local` when the shared
+# dev-lite stack is healthy).
+services: none
+nodes:
+  - name: p575-tls
+    base_image: ubuntu-24.04
+    memory: 8192
+    vcpus: 4
+    disk: 50
+    ssh_user: root
+    ssh_timeout: 5m
+    boot_timeout: 8m
+    groups:
+      - docker
+      - prometheus
+      - thanos-query
