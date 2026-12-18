@@ -228,6 +228,16 @@ class TypedErrorContractTests(unittest.TestCase):
             # cut), the round count and the changed descriptor NUMBERS (digits), at most 280 characters in all; cmdline, environ,
             # cwd and FD link targets are never read (FdTableSettlingTests.test_the_refusal_never_carries_what_it_must_not_read).
             ('ReaderSource.fds', 'self.unsettled(pid, moved)'),
+            # kjelly/pilot#604: a refusal of ONE descriptor that is the same on every read, now naming the process and the descriptor.
+            # `text` is one of the fixed literals of descriptor() (ReaderSourceClassificationGuardTests.test_every_refusal_of_a_
+            # descriptor_is_classified lists them) or of the mount table descriptor() reads (MountTable: an unknown, non-canonical or
+            # empty host mount namespace, a path with no known enclosing host mount, ambiguous stacked mounts, a non-filesystem mount
+            # root); nothing else can reach judge(); pid is the caller's integer; `number` is the
+            # decimal digits of an FD entry (or, for an entry that is not a number, the entry name as ReaderSource.label reduced it
+            # to typed_error's alphabet and cut it); who() adds comm and exe the same way as every other naming refusal. At most 300
+            # characters (FdChurnTests.test_the_named_refusal_is_typed_clean_bounded_and_read_whole_by_both_consumers).
+            ('ReaderSource.judge', "self.named('unknown source FD entry', pid, number)"),
+            ('ReaderSource.judge', 'self.named(text, pid, number)'),
             # kjelly/pilot#589: a process whose FD table is too big to classify. The fixed prefix, then ReaderSource.who (pid, comm and
             # exe, each reduced to typed_error's alphabet and cut), `count=`, `bound=` and `kind=` with two integers and one of the two
             # words table or classified: at most 220 characters (FdBoundTests). The two call sites are the listing of the table
@@ -654,6 +664,374 @@ class ProcLengthBoundGuardTests(unittest.TestCase):
         self.assertEqual(len(self.problems({key: [3, 7, 9]}, {key: (2, 'tracked in #1')})), 1, 'a third comparison in a reviewed function')
         self.assertEqual(len(self.problems({}, {key: (2, 'tracked in #1')})), 1, 'an entry that matches nothing is stale')
         self.assertEqual(len(self.problems({key: [3, 7]}, {key: (2, 'no issue here')})), 1, 'an entry names the issue that reviewed it')
+
+
+class ReaderSourceClassificationGuardTests(unittest.TestCase):
+    """kjelly/pilot#604 (class live-consistency-check-refuses-ordinary-churn, second occurrence after #578): the places in
+    ReaderSource where the scan of a live process's descriptor table decides between 'it changed under me, look again' and 'this
+    is an anomaly, refuse'.
+
+    Both halves of the defect were a decision made in the wrong place: fds() called a round settled by comparing the WHOLE listing
+    of a process with itself a moment later (an unrelated process's sockets and pipes made that false forever), and descriptor()
+    refused on the spot when two reads of one entry disagreed, which is what a closed and reused FD number looks like. Now every
+    refusal descriptor() can raise is a member of exactly one reviewed class, judge() is the one place that applies the class, and
+    fds() compares RECORDS (ReaderSource.differences), never listings. This test reads the coordinator's syntax tree:
+
+    * every ``raise Refused`` of ReaderSource.descriptor (and of group(), which it calls) is one of the texts below, so
+      a new refusal cannot appear without being put in a class (PERSISTENT: the same on every read, refused at once and named;
+      CONSISTENCY: two reads of one entry disagreed, so it is asked again; COUNT: already names the process);
+    * ReaderSource.CONSISTENCY, CHANGED and COUNT are what this table says, and judge() raises only named text or re-raises;
+    * the can-it-alias-the-source decision is ReaderSource.candidate, used by descriptor() and judge(), with no second copy;
+    * fds() never compares two listings: see ProcListingComparisonGuardTests for the repo-wide rule.
+
+    It reads text: it cannot see a refusal that is raised by a function descriptor() calls and that is not listed here (group() is the
+    one it classifies; the fixed literals of MountTable reach judge() as well, through source_projection(), mounts.project() and
+    FdRound.read(), and are not in this table: judge() refuses them at once and names the process like any other refusal, unless
+    the descriptor relied on a mount row that has changed since, which is a changed round for every refusal; process(), which fds()
+    calls itself and which judge() never sees, keeps its own unnamed text), nor a table that is edited together with the code.
+    FdChurnTests drives each class.
+    """
+    SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
+    # Refused text -> why it is persistent. Each one is a property of what the process holds: it is the same on every read of the same
+    # file, so retrying cannot clear it, and it is refused at once with the process and the descriptor named.
+    PERSISTENT = {
+        'unknown source FD metadata': 'fdinfo does not hold the three numbers',
+        'unknown source FD flags': 'the flags field is not octal',
+        'orphan or unknown protected source FD': 'a file of the source in no closed group (#592: not relaxed here)',
+        'source FD has an outside hardlink alias': 'the link count is not the closed group',
+        'native reader has a writable or opaque source FD': 'the reader holds it writable or O_PATH',
+        'source FD mount does not expose a closed source alias': 'no closed alias is visible through the descriptor\'s mount',
+        'source descriptor has no closed inode group': 'raised by group()',
+        'unknown non-alert native reader source group': 'raised by group()',
+    }
+    CONSISTENCY = {
+        'source FD inode/offset metadata differs': 'fdinfo disagrees with the entry: a reused number, or a real forgery',
+        'source FD mount identity is unknown': 'the mount row of the round is absent: a reused mount id, or a real unknown mount',
+        'source FD mount device differs from fstat': 'the mount row of the round names another device: a reused mount id, or a real one',
+        'source FD changed during classification': 'the descriptor\'s own fields changed between its first and last read',
+    }
+    EXCEEDS = '<exceeds>'
+    CLASS = 'ReaderSource'
+
+    @classmethod
+    def klass(cls, source=None):
+        tree = ast.parse(source or cls.SOURCE.read_text())
+        return next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == cls.CLASS)
+
+    @staticmethod
+    def method(klass, name):
+        return next(node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == name)
+
+    @classmethod
+    def refusals(cls, function):
+        """[text] of every ``raise Refused(...)`` in ``function``: the literal, or EXCEEDS for ``self.exceeds(...)``, else the source."""
+        found = []
+        for node in ast.walk(function):
+            if not (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and ast.unparse(node.exc.func) == 'Refused'): continue
+            argument = node.exc.args[0]
+            if isinstance(argument, ast.Constant): found.append(argument.value)
+            elif isinstance(argument, ast.Call) and ast.unparse(argument.func) == 'self.exceeds': found.append(cls.EXCEEDS)
+            else: found.append(ast.unparse(argument))
+        return found
+
+    @classmethod
+    def problems(cls, source):
+        """What is wrong with the descriptor refusals of ``source``: unclassified, classified twice, or no longer raised."""
+        klass = cls.klass(source)
+        raised = []
+        for name in ('descriptor', 'group'):
+            raised.extend(cls.refusals(cls.method(klass, name)))
+        wrong = []
+        classes = set(cls.PERSISTENT) | set(cls.CONSISTENCY) | {cls.EXCEEDS}
+        for text in sorted(set(raised) - classes): wrong.append('descriptor() can refuse %r and no class says what that means' % text)
+        for text in sorted(classes - set(raised)): wrong.append('%r is classified here and no longer raised' % text)
+        for text in sorted(set(cls.PERSISTENT) & set(cls.CONSISTENCY)): wrong.append('%r is in both classes' % text)
+        return wrong
+
+    def test_every_refusal_of_a_descriptor_is_classified(self):
+        self.assertEqual(self.problems(self.SOURCE.read_text()), [])
+
+    def test_the_classes_in_the_code_are_the_classes_in_this_table(self):
+        self.assertEqual(set(w.ReaderSource.CONSISTENCY), set(self.CONSISTENCY))
+        self.assertEqual(len(w.ReaderSource.CONSISTENCY), len(self.CONSISTENCY))
+        self.assertIn(w.ReaderSource.CHANGED, self.CONSISTENCY)
+        self.assertEqual(w.ReaderSource.COUNT, 'source FD count exceeds bound')
+        # exceeds() starts with COUNT: judge() re-raises it as it is because it already names the process.
+        bare = w.ReaderSource.__new__(w.ReaderSource)
+        bare.proc = Path('/nonexistent-proc')
+        self.assertTrue(bare.exceeds(1, 2, 3, 'table').startswith(w.ReaderSource.COUNT))
+        klass = self.klass()
+        judge = self.method(klass, 'judge')
+        raised = [ast.unparse(node.exc.args[0]) for node in ast.walk(judge)
+                  if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and ast.unparse(node.exc.func) == 'Refused']
+        self.assertEqual(sorted(raised), ["self.named('unknown source FD entry', pid, number)", 'self.named(text, pid, number)'],
+                         'judge() refuses with named text only: a refusal that does not name the process is the defect')
+        self.assertEqual(len([node for node in ast.walk(judge) if isinstance(node, ast.Raise) and node.exc is None]), 1,
+                         'and re-raises exactly the refusal that already names it (COUNT)')
+
+    def test_one_definition_decides_whether_a_descriptor_can_alias_the_source(self):
+        klass = self.klass()
+        descriptor, candidate = self.method(klass, 'descriptor'), self.method(klass, 'candidate')
+        text = ast.unparse(descriptor)
+        self.assertIn('self.candidate(', text, 'descriptor() asks the shared definition')
+        self.assertIn('self.candidate(', ast.unparse(self.method(klass, 'judge')), 'and so does judge()')
+        for name in ('S_ISREG', 'S_IFREG'):
+            self.assertNotIn(name, text, 'a second copy of the definition would let fds() and descriptor() disagree')
+        self.assertIn('S_IFREG', ast.unparse(candidate))
+        self.assertNotIn('startswith', text)
+
+    def test_fds_asks_differences_and_nothing_else_about_what_changed(self):
+        fds = self.method(self.klass(), 'fds')
+        calls = [ast.unparse(node.func) for node in ast.walk(fds) if isinstance(node, ast.Call)]
+        self.assertIn('self.differences', calls)
+        self.assertIn('self.judge', calls)
+        self.assertNotIn('self.descriptor', calls, 'a refusal of a descriptor is decided by judge(), nowhere else')
+        raised = sorted(ast.unparse(node.exc.args[0]) for node in ast.walk(fds)
+                        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and ast.unparse(node.exc.func) == 'Refused')
+        self.assertEqual(raised, ["'a native reader is never classified as a producer container'",
+                                  "'source FD process changed during classification'", 'self.unsettled(pid, moved)'])
+
+    def test_the_guard_fires_on_what_it_must_catch(self):
+        source = self.SOURCE.read_text()
+        extra = ("class ReaderSource:\n    def descriptor(self):\n        raise Refused('a brand new refusal')\n"
+                 "    def group(self):\n        raise Refused('source descriptor has no closed inode group')\n"
+                 "    def process(self):\n        raise Refused('source FD process is not live')\n")
+        self.assertEqual(self.problems(source.replace("raise Refused('source FD has an outside hardlink alias')",
+                                                      "raise Refused('source FD has an outside hardlink alias or not')")),
+                         ["descriptor() can refuse 'source FD has an outside hardlink alias or not' and no class says what that means",
+                          "'source FD has an outside hardlink alias' is classified here and no longer raised"])
+        added = source.replace("raise Refused('source FD changed during classification')",
+                               "raise Refused('source FD changed during classification')\n        raise Refused('a brand new refusal')")
+        self.assertEqual(self.problems(added), ["descriptor() can refuse 'a brand new refusal' and no class says what that means"])
+        dynamic = source.replace("raise Refused('unknown source FD flags')", "raise Refused('flags ' + fields['flags'])")
+        self.assertEqual(len(self.problems(dynamic)), 2, self.problems(dynamic))
+        self.assertEqual(self.refusals(self.method(self.klass(extra), 'descriptor')), ['a brand new refusal'])
+
+
+class ProcListingComparisonGuardTests(unittest.TestCase):
+    """kjelly/pilot#604 (class live-consistency-check-refuses-ordinary-churn): no helper under playbooks/ decides that a live /proc
+    table 'did not settle' by comparing two listings of it.
+
+    The listing of /proc/<pid>/fd holds every socket, pipe and file the process has open; a process that is busy with anything else
+    changes it all the time, so two listings of one table are different in exactly the cases nobody is looking at. ReaderSource.fds
+    did this (``after == names`` and ``set(names) ^ set(after)``): an unrelated Prometheus or wazuh-modulesd made the table 'not
+    settle' in 6 rounds and refused the admission. What a scan must compare is the state of the things it will act on: the
+    classified records (ReaderSource.differences), never the names.
+
+    The guard reads every Python helper under playbooks/ (ProcLengthBoundGuardTests.helpers). In each function (outermost, nested
+    functions included) that reads a /proc directory at least twice (a call that iterates one, as in the other /proc guards, or a call
+    of a function of the same file that does, such as ReaderSource.listing) it follows the name of everything those reads produced,
+    through assignments, loops, comprehensions and ``with ... as``, and flags a comparison (==, !=, <, in ...), a set operation
+    (``-`` ``^`` ``&`` ``|``, ``.difference`` ``.symmetric_difference`` ...) whose two sides come from DIFFERENT reads. A comparison of
+    one read with a constant, or of anything with a value that did not come from a listing, is not flagged. It reads text: it cannot
+    see a comparison made by a helper the function calls with both listings (ReaderSource.differences is such a helper, and compares
+    records), a listing kept on an attribute, or one read by another function and passed in; those need review.
+    """
+    ROOT = ProcLengthBoundGuardTests.ROOT
+    COMPARES = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
+    BINARY = (ast.BitXor, ast.Sub, ast.BitAnd, ast.BitOr)
+    METHODS = {'difference', 'symmetric_difference', 'intersection', 'union', 'issubset', 'issuperset', 'isdisjoint', 'difference_update'}
+    MUTATORS = {'add', 'append', 'update', 'extend', 'setdefault', 'insert'}
+    PRESERVING = {'set', 'frozenset', 'list', 'tuple', 'sorted', 'reversed', 'dict', 'iter', 'enumerate', 'copy', 'keys'}
+    # Reviewed sites, each a ratchet (file::function and how many comparisons it holds); empty since ReaderSource.fds was fixed.
+    ALLOWED = {}
+
+    @classmethod
+    def reads_here(cls, call, producers):
+        """Does this call read a /proc directory: it iterates one, or it is a call of a function of the same file that does."""
+        func = call.func
+        if isinstance(func, ast.Attribute) and func.attr in ProcLengthBoundGuardTests.ITERATING:
+            if ProcLengthBoundGuardTests.names_proc(func.value, set()) or any(ProcLengthBoundGuardTests.names_proc(a, set()) for a in call.args):
+                return True
+        if isinstance(func, ast.Name) and func.id in ProcLengthBoundGuardTests.ITERATING:
+            if any(ProcLengthBoundGuardTests.names_proc(a, set()) for a in call.args): return True
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+        return name in producers
+
+    @classmethod
+    def found(cls, source):
+        """[(outermost function, line)] of every comparison of two listings of a /proc table made inside one function."""
+        tree = ast.parse(source)
+        functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        producers = {function.name for function in functions if ProcLengthBoundGuardTests.scans_proc(function)}
+        result = []
+        def visit(node, scope):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    name = (scope + '.' if scope else '') + child.name
+                    result.extend((name, line) for line in cls.compared(child, producers))
+                elif isinstance(child, ast.ClassDef):
+                    visit(child, (scope + '.' if scope else '') + child.name)
+                else:
+                    visit(child, scope)
+        visit(tree, '')
+        return result
+
+    @classmethod
+    def compared(cls, function, producers):
+        reads = sorted((node for node in ast.walk(function) if isinstance(node, ast.Call) and cls.reads_here(node, producers)),
+                       key=lambda node: (node.lineno, node.col_offset))
+        if len(reads) < 2: return []
+        ident = {id(node): index for index, node in enumerate(reads)}
+        taint = {}
+        def flow(node):
+            """The reads whose NAMES ``node`` holds: the listing itself, a copy, a sorted or set form of it, a comprehension over it
+            that yields its names, a set operation on two of them. What is computed FROM a name (a stat, a lookup, a record) is not."""
+            if isinstance(node, ast.Name): return set(taint.get(node.id, ()))
+            if isinstance(node, ast.Attribute): return flow(node.value)
+            if isinstance(node, ast.Starred): return flow(node.value)
+            if isinstance(node, ast.IfExp): return flow(node.body) | flow(node.orelse)
+            if isinstance(node, (ast.List, ast.Tuple, ast.Set)): return set().union(*(flow(e) for e in node.elts)) if node.elts else set()
+            if isinstance(node, ast.Dict): return set().union(*(flow(k) for k in node.keys if k is not None)) if node.keys else set()
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)): return flow(node.elt)
+            if isinstance(node, ast.DictComp): return flow(node.key)
+            if isinstance(node, ast.Subscript): return flow(node.value) if isinstance(node.slice, ast.Slice) else set()
+            if isinstance(node, ast.BinOp) and isinstance(node.op, cls.BINARY + (ast.Add,)): return flow(node.left) | flow(node.right)
+            if isinstance(node, ast.Call):
+                if id(node) in ident: return {ident[id(node)]}
+                func = node.func
+                name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ''
+                if name in cls.PRESERVING or name in cls.METHODS:
+                    found = set().union(*(flow(a) for a in node.args)) if node.args else set()
+                    return found | (flow(func.value) if isinstance(func, ast.Attribute) else set())
+            return set()
+        def names(target):
+            return {part.id for part in ast.walk(target) if isinstance(part, ast.Name)}
+        def grow(targets, found):
+            for name in targets:
+                if not found <= taint.setdefault(name, set()): taint[name] |= found
+        for _ in range(6):
+            for node in ast.walk(function):
+                if isinstance(node, ast.Assign):
+                    grow(set().union(*(names(t) for t in node.targets if not isinstance(t, ast.Subscript))), flow(node.value))
+                elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and node.value is not None and not isinstance(node.target, ast.Subscript):
+                    grow(names(node.target), flow(node.value))
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    found = flow(node.iter)
+                    grow(names(node.target), found)
+                elif isinstance(node, ast.With):
+                    for item in node.items:
+                        if item.optional_vars is not None: grow(names(item.optional_vars), flow(item.context_expr))
+                elif isinstance(node, ast.comprehension):
+                    grow(names(node.target), flow(node.iter))
+                # A container that receives names, one at a time: seen[number] = ..., seen.add(number), names.append(entry.name)
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name): grow({target.value.id}, flow(target.slice))
+                elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in cls.MUTATORS
+                      and isinstance(node.func.value, ast.Name) and node.args):
+                    grow({node.func.value.id}, set().union(*(flow(a) for a in node.args)))
+        lines = []
+        for node in ast.walk(function):
+            pairs = []
+            if isinstance(node, ast.Compare) and any(isinstance(op, cls.COMPARES) for op in node.ops):
+                operands = [node.left] + node.comparators
+                pairs = list(zip(operands, operands[1:]))
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, cls.BINARY): pairs = [(node.left, node.right)]
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in cls.METHODS and node.args:
+                pairs = [(node.func.value, node.args[0])]
+            for left, right in pairs:
+                a, b = flow(left), flow(right)
+                if a and b and len(a | b) >= 2: lines.append(node.lineno)
+        return sorted(set(lines))
+
+    @classmethod
+    def tree(cls):
+        flagged = {}
+        for path in ProcLengthBoundGuardTests.helpers():
+            for scope, line in cls.found(path.read_text()):
+                flagged.setdefault(path.relative_to(REPO).as_posix() + '::' + scope, []).append(line)
+        return flagged
+
+    @classmethod
+    def problems(cls, flagged, allowed):
+        wrong = []
+        for key, lines in sorted(flagged.items()):
+            if key not in allowed:
+                wrong.append('%s compares two listings of a /proc table (line %s): compare what was classified, not the names '
+                             '(ReaderSource.differences), or review it into ALLOWED' % (key, ', '.join(map(str, lines))))
+            elif len(lines) != allowed[key][0]:
+                wrong.append('%s holds %d such comparisons, ALLOWED says %d' % (key, len(lines), allowed[key][0]))
+        for key in sorted(set(allowed) - set(flagged)):
+            wrong.append('%s is in ALLOWED and no longer matches anything: delete the entry' % key)
+        for key, (_, reason) in allowed.items():
+            if not re.search(r'#[0-9]+', reason): wrong.append(key + ': the reason names no issue')
+        return wrong
+
+    def test_no_helper_decides_a_proc_table_changed_by_comparing_two_listings_of_it(self):
+        files = {path.relative_to(REPO).as_posix() for path in ProcLengthBoundGuardTests.helpers()}
+        self.assertIn('playbooks/apply/files/wazuh-transaction.py', files, 'the guard must read the coordinator it protects')
+        self.assertEqual(self.problems(self.tree(), self.ALLOWED), [])
+
+    def test_the_old_settling_test_of_the_coordinator_is_what_the_guard_fires_on(self):
+        old = (
+            "class ReaderSource:\n"
+            "    def listing(self, pid):\n        return sorted(path.name for path in (self.proc / str(pid) / 'fd').iterdir())\n"
+            "    def fds(self, pid):\n        for attempt in range(6):\n            names = self.listing(pid)\n"
+            "            result = [self.descriptor(pid, n) for n in names]\n            after = self.listing(pid)\n"
+            "            if after == names: return result\n            moved = set(names) ^ set(after)\n")
+        self.assertEqual([scope for scope, _ in self.found(old)], ['ReaderSource.fds', 'ReaderSource.fds'])
+        # and the real coordinator: reads two listings, and compares neither with the other
+        source = (REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text()
+        klass = next(node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.ClassDef) and node.name == 'ReaderSource')
+        fds = next(node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == 'fds')
+        producers = {'listing'}
+        reads = [node for node in ast.walk(fds) if isinstance(node, ast.Call) and self.reads_here(node, producers)]
+        self.assertEqual(len(reads), 2, 'fds() reads the table twice, so the guard is looking at the function it protects')
+        self.assertEqual(self.compared(fds, producers), [])
+
+    def test_the_guard_fires_on_what_it_must_catch_and_passes_what_it_must_not(self):
+        listing = "def listing(pid):\n    return sorted(p.name for p in Path('/proc/%d/fd' % pid).iterdir())\n"
+        fires = {
+            'two listings compared for equality': ("def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n"
+                                                   "    return first == second\n", 'a'),
+            'two listings compared for inequality': ("def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n"
+                                                     "    return first != second\n", 'a'),
+            'a symmetric difference': ("def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n"
+                                       "    return set(first) ^ set(second)\n", 'a'),
+            'a difference': ("def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n    return set(first) - set(second)\n", 'a'),
+            'the method form': ("def a(pid):\n    first = set(listing(pid))\n    second = set(listing(pid))\n"
+                                "    return first.symmetric_difference(second)\n", 'a'),
+            'a name in the other listing': ("def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n"
+                                            "    return [n for n in second if n not in first]\n", 'a'),
+            'a listing read directly twice': ("def a(pid):\n    first = os.listdir('/proc/%d/fd' % pid)\n"
+                                              "    second = os.listdir('/proc/%d/fd' % pid)\n    return first == second\n", 'a'),
+            'a name derived from a listing through a loop': (
+                "def a(pid):\n    first = listing(pid)\n    seen = set()\n    for n in listing(pid):\n        seen.add(n)\n"
+                "    return seen != set(first)\n", 'a'),
+            'a with block': ("def a(pid):\n    first = listing(pid)\n    with os.scandir('/proc/%d/fd' % pid) as entries:\n"
+                             "        second = [e.name for e in entries]\n    return first == second\n", 'a'),
+            'a method of a class': ("class K:\n    def a(self, pid):\n        first = listing(pid)\n        second = listing(pid)\n"
+                                    "        return first == second\n", 'K.a'),
+            'a nested function': ("def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n    def same():\n"
+                                  "        return first == second\n    return same()\n", 'a'),
+        }
+        for name, (body, scope) in fires.items():
+            with self.subTest(fires=name):
+                self.assertEqual([found for found, _ in self.found(listing + body)], [scope])
+        passes = {
+            'one listing': "def a(pid):\n    first = listing(pid)\n    return first == ['0']\n",
+            'two listings that are never compared': "def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n    return len(first) + len(second)\n",
+            'a listing against a constant': "def a(pid):\n    first = listing(pid)\n    second = listing(pid)\n    return first == [] or second == []\n",
+            'a listing against something that is not a listing': "def a(pid, other):\n    first = listing(pid)\n    second = listing(pid)\n    return first == other\n",
+            'the two listings in two functions': "def a(pid):\n    return listing(pid) == ['0']\n\ndef b(pid):\n    return listing(pid) == []\n",
+            'records compared by a helper': ("def a(pid):\n    first = {n: classify(n) for n in listing(pid)}\n    second = {n: classify(n) for n in listing(pid)}\n"
+                                             "    return differences(first, second)\n"),
+            'a number taken from the second listing and looked up in the first record map': (
+                "def a(pid):\n    first = {n: classify(n) for n in listing(pid)}\n    for n in listing(pid):\n"
+                "        earlier = first.get(n)\n        if earlier is not None and earlier[0] == 'quiet': continue\n"),
+        }
+        for name, body in passes.items():
+            with self.subTest(passes=name):
+                self.assertEqual(self.found(listing + body), [])
+
+    def test_the_ratchet_fails_for_a_new_a_changed_a_stale_and_an_unexplained_entry(self):
+        key = 'playbooks/files/x::K.a'
+        self.assertEqual(self.problems({key: [3, 7]}, {key: (2, 'tracked in #1')}), [])
+        self.assertEqual(len(self.problems({key: [3]}, {})), 1, 'a site nobody reviewed')
+        self.assertEqual(len(self.problems({key: [3, 7, 9]}, {key: (2, 'tracked in #1')})), 1)
+        self.assertEqual(len(self.problems({}, {key: (2, 'tracked in #1')})), 1, 'an entry that matches nothing is stale')
+        self.assertEqual(len(self.problems({key: [3, 7]}, {key: (2, 'no issue here')})), 1)
 
 
 class PolicyTests(unittest.TestCase):

@@ -2702,9 +2702,9 @@ def imfile_id(data):
 
 
 class FdRound:
-    """What the descriptors of ONE classification round of ONE process share (kjelly/pilot#589).
+    """What the descriptors of ONE classification round of ONE process share (kjelly/pilot#589, #604).
 
-    ReaderSource.fds() classifies a live FD table in rounds (kjelly/pilot#326). Two things belong to the round, not to a descriptor:
+    ReaderSource.fds() classifies a live FD table in rounds (kjelly/pilot#326). Three things belong to the round, not to a descriptor:
 
     * The process's mount table. descriptor() used to parse /proc/<pid>/mountinfo once per descriptor (about 0.7 ms each, the
       dominant cost of the scan, and the window in which another process changes the table); it is read once per round, when the
@@ -2713,8 +2713,15 @@ class FdRound:
       a row that is no longer exactly what the process's table says, and fds() then treats the round as a changed round (the same
       wait and retry as a changed listing), so a stale row can only cause a retry, never an acceptance. A mount id the first read
       does not have causes one fresh read at once (a mount made since is normal); only an id the fresh read lacks too is unknown.
+      A row on another device than the descriptor's own is read once more as well (kjelly/pilot#604: the kernel hands out the lowest
+      free mount id, so an id the table of this round maps to one mount can name another by the time a descriptor asks); the row it
+      first relied on stays among the used ones, so a table that changed is a changed round and never a refusal on a stale row.
       Only the rows that were USED are compared, so a mount change that no classification relied on cannot cause a refusal.
-    * How many of its descriptors needed the expensive stage (fdinfo and a mount row): the number FD_EXPENSIVE_BOUND bounds.
+    * How many of its descriptors needed the expensive stage (fdinfo and a mount row) in the CURRENT PASS (a round has two, see
+      ReaderSource.fds): the number FD_EXPENSIVE_BOUND bounds. fds() sets it to 0 when a pass starts.
+    * What the first stat of each descriptor saw (``seen``: descriptor number -> (device, inode, type)). descriptor() writes it;
+      ReaderSource.judge reads it to tell a descriptor that was swapped for another file while it was classified from one that is
+      still the file it started with, without a second stat of its own.
     """
 
     def __init__(self, folder):
@@ -2722,7 +2729,8 @@ class FdRound:
         self.table = None      # mount id -> the rows of that id, as of the last read of this round
         self.used = {}         # mount id -> the distinct rows a classification of this round relied on
         self.numbers = {}      # mount id -> the descriptor numbers that relied on it
-        self.expensive = 0     # the descriptors of this round that reached the expensive stage
+        self.expensive = 0     # the descriptors of this pass that reached the expensive stage
+        self.seen = {}         # descriptor number -> (device, inode, type) its classification saw first
 
     def read(self):
         rows = {}
@@ -2730,63 +2738,102 @@ class FdRound:
             rows.setdefault(row['id'], []).append(row)
         return rows
 
-    def row(self, number, mount):
+    def remember(self, number, mount, row):
+        """``number`` relied on ``row`` of mount id ``mount``: stale() compares it with the table of the end of the round."""
+        if row not in self.used.setdefault(mount, []): self.used[mount].append(row)
+        self.numbers.setdefault(mount, []).append(number)
+
+    def row(self, number, mount, device=None):
         """The single mount row of id ``mount`` with a filesystem root, or None: no such row (after one fresh read), more than one
-        row for the id, or a kernel object mount without a root. A row that is returned is remembered as used by ``number``."""
+        row for the id, or a kernel object mount without a root. A row that is returned is remembered as used by ``number``.
+
+        ``device`` (the descriptor's own, from fstat) asks for a fresh read when the first row names another device, and the row of
+        the first read is remembered as used as well: it is the row a classification would otherwise have refused on."""
         if self.table is None: self.table = self.read()
         rows = self.table.get(mount)
+        if (device is not None and rows is not None and len(rows) == 1 and rows[0]['root'] is not None
+                and rows[0]['device'] != device):
+            self.remember(number, mount, rows[0])
+            rows = None
         if rows is None:
             self.table = self.read()
             rows = self.table.get(mount)
         if rows is None or len(rows) != 1 or rows[0]['root'] is None:
             return None
-        row = rows[0]
-        if row not in self.used.setdefault(mount, []): self.used[mount].append(row)
-        self.numbers.setdefault(mount, []).append(number)
-        return row
+        self.remember(number, mount, rows[0])
+        return rows[0]
 
-    def stale(self):
-        """The descriptor numbers that relied on a row the process's mount table no longer has exactly as it was used (a fresh read)."""
+    def stale(self, number=None):
+        """The descriptor numbers that relied on a row the process's mount table no longer has exactly as it was used (a fresh read).
+        With ``number`` only that descriptor's rows are compared (the answer is then that one number, or nothing)."""
         if not self.used: return set()
+        used = {mount: rows for mount, rows in self.used.items() if number is None or number in self.numbers[mount]}
+        if not used: return set()
         fresh = self.read()
         changed = set()
-        for mount, rows in self.used.items():
+        for mount, rows in used.items():
             now = fresh.get(mount)
             if now is None or len(now) != 1 or any(row != now[0] for row in rows):
-                changed.update(self.numbers[mount])
+                changed.update(self.numbers[mount] if number is None else {number})
         return changed
 
 
 class ReaderSource:
     """Fresh Docker-bound source closure; proc names never grant FD authority."""
 
-    # kjelly/pilot#326: a live process's FD table is classified in bounded rounds. A round that saw the table change (the listing
-    # taken before differs from the one taken after, or a descriptor vanished while it was classified) is followed by a wait that
-    # doubles from FD_WAIT_FIRST; only a changed round waits, and none follows the last round. FD_ROUNDS rounds therefore add at most
-    # FD_WAIT_FIRST * (2 ** (FD_ROUNDS - 1) - 1) = 0.05 * 31 = 1.55 s to one process; a table that never settles is still refused
-    # (fail-closed), now with the process named. The bound is a design choice, not an oracle: long enough for a short burst of
+    # kjelly/pilot#326, #604: a live process's FD table is classified in bounded rounds, and a round settles on the descriptors that
+    # can alias the source, never on the whole table. A round is two passes over the table with the process's identity checked
+    # between them: pass 1 classifies every listed descriptor, pass 2 lists the table again and asks, of each descriptor that was
+    # quiet (cannot alias the source: a socket, a pipe, an anonymous inode, a device node, a regular file of another filesystem, or
+    # one of the source's filesystem that is not related to it), only whether its first stat still says the same file, and
+    # classifies again every other one (a record, one that could not be classified because it changed under the scan, one that was
+    # not there in pass 1, and a quiet one whose first stat now says another file). The round is a CHANGED round, followed by a wait
+    # that doubles from FD_WAIT_FIRST, when a descriptor that can alias the source differs between the passes (a record that is gone,
+    # new or no longer the same device, inode, flags and mount; one that changed under its own classification in either pass; one
+    # that vanished while classified; or one that relied on a mount row the process's table no longer has, FdRound). A quiet
+    # descriptor that comes and goes, or is closed and reused for another unrelated file, is NOT a change: an unrelated busy
+    # process (a scraper opening and closing sockets) never makes a round a changed one. Only a changed round waits, and none
+    # follows the last round. FD_ROUNDS rounds therefore add at most FD_WAIT_FIRST * (2 ** (FD_ROUNDS - 1) - 1) = 0.05 * 31 = 1.55 s
+    # to one process; a table that never settles is still refused (fail-closed), with the process named and the numbers that kept
+    # changing (those that can alias the source). The bound is a design choice, not an oracle: long enough for a short burst of
     # descriptor churn to settle, short enough that source_users(), which scans EVERY process on the host, stays bounded when
-    # several processes churn. A test pins both constants so the bound is not enlarged quietly.
+    # several processes churn. A test pins both constants so the bound is not enlarged quietly. What stays a snapshot, as before:
+    # a descriptor whose whole life is inside one pass is not seen at all.
     FD_ROUNDS = 6
     FD_WAIT_FIRST = 0.05
+    # kjelly/pilot#604: the refusals of descriptor() that two reads of ONE /proc fd entry can produce when the process closes the
+    # descriptor and opens another file under the same number between the reads. None of them is a verdict on a descriptor on its
+    # own: judge() stats the entry again, and only a descriptor that is still the very same file is refused (named, at once). Every
+    # other refusal of descriptor() is a function of data the reads already agreed on (the stat, fdinfo and mount row of one file),
+    # so it is refused at once, named. ReaderSourceClassificationGuardTests (internal/spec/testdata/wazuh_transaction_test.py)
+    # classifies every raise of descriptor() into one of the two (or as already naming the process), so a new refusal cannot be
+    # added without deciding which it is.
+    CONSISTENCY = ('source FD inode/offset metadata differs', 'source FD mount identity is unknown',
+                   'source FD mount device differs from fstat', 'source FD changed during classification')
+    # The one refusal that is a change whatever a stat says: the descriptor's own fields changed between its first and last read.
+    CHANGED = 'source FD changed during classification'
+    # The prefix of a refusal that already names the process (exceeds); judge() raises it as it is.
+    COUNT = 'source FD count exceeds bound'
     # kjelly/pilot#589: two bounds on ONE process's FD table, each an always-refusal (never a skip: a descriptor that was not
     # classified cannot be proved unrelated to the source). Neither is an inventory variable or a tunable (AGENTS.md 4.6).
-    # FD_EXPENSIVE_BOUND: the descriptors of ONE process, per round, that pass the cheap pre-filters of descriptor() (a regular file
-    # on the source's filesystem, or one in the source's inode groups or under its path) and so need fdinfo and a mount row. A
+    # FD_EXPENSIVE_BOUND: the descriptors of ONE process, per PASS (kjelly/pilot#604: a round has two, and each counts from 0, so what
+    # appeared since pass 1 cannot push a table that was at the bound over it), that pass the cheap pre-filters of descriptor() (a
+    # regular file on the source's filesystem, or one in the source's inode groups or under its path) and so need fdinfo and a mount row. A
     # healthy single-node OpenSearch Indexer has many: its data volume is on the same filesystem as the logs volume. Its default
     # cluster.max_shards_per_node is 1000 (an upstream default, not verified on any one host) and one production Indexer measured
     # about 9.5 descriptors per open shard (477 shards, about 4,550 descriptors), so a node at that default holds about 9,500;
     # 16,384 leaves the headroom of merges, translogs and a few thousand more. The time envelope below is for exactly that kind of
     # descriptor, one on the source's filesystem that is NOT related to the source: with one mount table read per round (FdRound)
-    # it costs about 0.07 to 0.1 ms (a local measurement: 16,001 of them in about 1.2 s), so a full round is about 1.2 to 1.7 s, no
-    # more than the 4,096 x about 0.73 ms (about 3 s) that the old per-descriptor mount parse accepted at its old bound. A descriptor
+    # it costs about 0.07 to 0.1 ms (a local measurement: 16,001 of them in about 1.2 s), so a full pass is about 1.2 to 1.7 s, no
+    # more than the 4,096 x about 0.73 ms (about 3 s) that the old per-descriptor mount parse accepted at its old bound; pass 2 then
+    # costs one stat of each of them (about 0.005 ms: a local measurement, 20,003 stats in 0.106 s), because a quiet descriptor is not classified again unless its stat changed. A descriptor
     # that IS related to the source (an alias of an alerts file) takes the visible loop of descriptor(), which scans the host's whole
     # mount table and stats through the process's root (about 0.9 ms, a local measurement; about 1.6 ms before this change): this
     # bound does not make that envelope, and nothing bounds the sum over several processes. A process holding thousands of related
     # descriptors is refused by the owner rules (unowned or orphan) after it is classified, so that cost is spent only on a stack
     # that is already going to be refused.
     # FD_TABLE_BOUND: the entries of the listing of /proc/<pid>/fd. A descriptor that fails the pre-filters costs only a stat and a
-    # readlink (about 0.011 ms), so 262,144 entries are about 3 s a round. The listing (ReaderSource.listing, through os.scandir)
+    # readlink (about 0.011 ms), so 262,144 entries are about 3 s a pass (and about 1.4 s more for the stat of pass 2; local measurements, 20,003 entries: 0.205 s for a stat and a readlink, 0.106 s for a stat). The listing (ReaderSource.listing, through os.scandir)
     # stops asking for entries once it has seen one more than the bound; the kernel batch already read when it stops is at most
     # about 1,365 entries more of /proc/<pid>/fd (one 32 KiB getdents), not the whole table. 16 x FD_EXPENSIVE_BOUND.
     FD_EXPENSIVE_BOUND = 16384
@@ -2864,22 +2911,56 @@ class ReaderSource:
             self.projection = self.mounts.project(self.source)
         return self.projection
 
+    @staticmethod
+    def identity(info):
+        """What a stat of a descriptor says about WHICH file it is: (device, inode, file type)."""
+        return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+    def identity_of(self, link):
+        """identity() of the descriptor entry ``link`` now, or None when the entry is gone."""
+        try:
+            return self.identity(link.stat())
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def device_name(device):
+        """The ``major:minor`` spelling of a device number that mountinfo and fdinfo use."""
+        return str(os.major(device)) + ':' + str(os.minor(device))
+
+    def candidate(self, identity, link=None):
+        """Can a descriptor with this identity alias the source: the ONE definition of 'related enough to classify'.
+
+        A regular file that is in one of the source's inode groups, or on the source's backing filesystem, or (only when ``link``,
+        the descriptor entry, is given, because that costs a readlink) whose name is under the source path. Everything else (a
+        socket, a pipe, an anonymous inode, a device node, a regular file of another filesystem) cannot alias the source, and
+        descriptor() skips it before the expensive stage; fds() settles a round on the descriptors this accepts and on no other
+        (kjelly/pilot#604), and judge() uses it to tell whether a descriptor that vanished could have been one. Given only an
+        identity it is the answer that does not need the name, which is what a descriptor that is already gone can be asked.
+        """
+        device, inode, kind = identity
+        if kind != stat.S_IFREG: return False
+        if (device, inode) in self.groups or self.device_name(device) == self.source_projection()[0]: return True
+        # This name clause never changes what descriptor() finally classifies as related (that needs the inode group or the source's
+        # device, both accepted above): it only affects the expensive counter and the refusal path of odd metadata, and is kept as the
+        # defensive check the pre-filter has always had.
+        return link is not None and os.readlink(link).startswith(str(self.source) + '/')
+
     def descriptor(self, pid, number, protected_reader=False, producer=False, cycle=None):
         """Classify one descriptor of ``pid``: its record, None when it cannot alias the source, or a Refused.
 
         ``cycle`` is the FdRound of the scan this descriptor belongs to (fds() passes it, so the process's mount table is read once
-        per round and the expensive stage is counted); a caller that classifies one descriptor alone gets a round of its own.
+        per round and the expensive stage is counted); a caller that classifies one descriptor alone gets a round of its own. The
+        identity its first stat saw is left in ``cycle.seen`` for judge().
         """
         folder = self.proc / str(pid)
         cycle = cycle or FdRound(folder)
         link = folder / 'fd' / number
         info = link.stat()
-        if not stat.S_ISREG(info.st_mode): return None
+        identity = cycle.seen[number] = self.identity(info)
+        if not self.candidate(identity, link): return None  # It cannot alias the source: another kind of file or another filesystem.
         name = os.readlink(link)
         key = (info.st_dev, info.st_ino)
-        if (key not in self.groups and str(os.major(info.st_dev)) + ':' + str(os.minor(info.st_dev)) != self.source_projection()[0]
-                and not name.startswith(str(self.source) + '/')):
-            return None  # Different backing filesystem cannot alias this source.
         # Only what reaches this point costs fdinfo and a mount row (kjelly/pilot#589): that is what FD_EXPENSIVE_BOUND bounds, and
         # past it the scan refuses rather than skips, because an uncounted descriptor cannot be proved unrelated.
         cycle.expensive += 1
@@ -2894,10 +2975,10 @@ class ReaderSource:
         position, flags = int(fields['pos']), int(fields['flags'], 8)
         if position > (1 << 63) - 1 or int(fields['ino']) != info.st_ino:
             raise Refused('source FD inode/offset metadata differs')
-        row = cycle.row(number, fields['mnt_id'].strip())
+        device = self.device_name(info.st_dev)
+        row = cycle.row(number, fields['mnt_id'].strip(), device)
         if row is None:
             raise Refused('source FD mount identity is unknown')
-        device = str(os.major(info.st_dev)) + ':' + str(os.minor(info.st_dev))
         if row['device'] != device:
             raise Refused('source FD mount device differs from fstat')
         # The diagnostic suffix is used ONLY to reject an unknown protected
@@ -2950,6 +3031,71 @@ class ReaderSource:
                 'links': info.st_nlink, 'size': info.st_size, 'position': position,
                 'flags': flags, 'mount': int(fields['mnt_id']), 'aliases': sorted(aliases)}
 
+    def judge(self, pid, number, reader, producer, cycle):
+        """Classify one descriptor of one pass and say what it is: ``(kind, identity, record)`` (kjelly/pilot#604).
+
+        The ONE place a refusal of descriptor() is decided, so that an unrelated process's ordinary churn is never mistaken for an
+        anomaly and a real anomaly always names its process:
+
+        * ``quiet``: descriptor() found it cannot alias the source (``record`` None). ``identity`` is what its first stat saw.
+        * ``record``: a descriptor of the source, as descriptor() returns it.
+        * ``moved``: it could not be classified because it changed under the classification: the entry vanished while a descriptor that
+          could alias the source was being classified, or a read of it disagreed with another (CONSISTENCY) and the entry is now another
+          file or gone, or its own fields changed (CHANGED), or a mount row it relied on is no longer what the process's table says.
+          A process closes a descriptor and reuses its number all the time; this is a changed round, not a verdict.
+        * ``gone``: the entry was gone before it was first stat'ed, or it vanished and could not have aliased the source. Nothing to
+          classify.
+
+        Anything else descriptor() refuses is raised at once and now names the process and the descriptor: it is a property of what the
+        process holds, not of when it was looked at. A refusal that already names the process (COUNT) is raised as it is.
+        """
+        if not number.isdecimal(): raise Refused(self.named('unknown source FD entry', pid, number))
+        link = self.proc / str(pid) / 'fd' / number
+        try:
+            record = self.descriptor(pid, number, reader, producer, cycle=cycle)
+        except FileNotFoundError:
+            seen = cycle.seen.get(number)
+            return ('moved', seen, None) if seen is not None and self.candidate(seen) else ('gone', None, None)
+        except Refused as refusal:
+            text = str(refusal)
+            if text.startswith(self.COUNT): raise
+            seen = cycle.seen.get(number)
+            if seen is not None and (text == self.CHANGED or (text in self.CONSISTENCY and self.identity_of(link) != seen)
+                                     or number in cycle.stale(number)):
+                return ('moved', seen, None)
+            raise Refused(self.named(text, pid, number)) from None
+        seen = cycle.seen.get(number)
+        return ('quiet', seen, None) if record is None else ('record', seen, record)
+
+    @staticmethod
+    def fingerprint(record):
+        """What of a record must be the same at the start and the end of a round: which file, how it is open, on which mount. Not its
+        position or size, which a live producer moves all the time."""
+        return (record['device'], record['inode'], record['flags'], record['mount'])
+
+    def differences(self, first, second):
+        """The descriptor numbers whose state, as far as it can alias the source, differs between pass 1 and pass 2 of a round.
+
+        ``first`` and ``second`` map a number to its judge() answer (a number absent from ``second`` is not in the second listing).
+        A record that is not the same record in both, a descriptor that could not be classified in pass 2, and one that could not be
+        classified in pass 1 and is gone in pass 2 while it could have aliased the source: those are changes. A quiet descriptor, one
+        that was only ever quiet or gone, never is.
+        """
+        changed = set()
+        for number in set(first) | set(second):
+            a, b = first.get(number), second.get(number)
+            a = None if a is None or a[0] == 'gone' else a
+            b = None if b is None or b[0] == 'gone' else b
+            if b is not None and b[0] == 'moved':
+                changed.add(number)
+            elif (a is not None and a[0] == 'record') or (b is not None and b[0] == 'record'):
+                if not (a is not None and b is not None and a[0] == b[0] == 'record'
+                        and self.fingerprint(a[2]) == self.fingerprint(b[2])):
+                    changed.add(number)
+            elif a is not None and a[0] == 'moved' and b is None and self.candidate(a[1]):
+                changed.add(number)
+        return changed
+
     def fds(self, pid, reader=True, producer=False):
         if not pid: return []
         if producer and reader:
@@ -2957,34 +3103,31 @@ class ReaderSource:
         before = self.process(pid)
         moved, wait = set(), self.FD_WAIT_FIRST
         for attempt in range(self.FD_ROUNDS):
-            names = self.listing(pid)
             cycle = FdRound(self.proc / str(pid))
-            result = []
-            try:
-                for number in names:
-                    if not number.isdecimal(): raise Refused('unknown source FD entry')
-                    value = self.descriptor(pid, number, reader, producer, cycle=cycle)
-                    if value: result.append(value)
-            except FileNotFoundError:
-                # A closed slot may vanish in a live FD table. A reused or
-                # foreign descriptor is a Refused, never retried into absence.
-                # A process that itself ended raises FileNotFoundError from
-                # process() below (the caller skips it); one that is still the
-                # same process but lost a descriptor is a changed round.
-                if self.process(pid) != before:
-                    raise Refused('source FD process changed during classification')
-                moved.add(number)
-            else:
-                if self.process(pid) != before:
-                    raise Refused('source FD process changed during classification')
-                # The end of the round: a mount row a classification relied on must still be what the process's table says
-                # (FdRound), exactly as the listing must still be the listing the round started from.
-                stale = cycle.stale()
-                after = self.listing(pid)
-                if after == names and not stale:
-                    return result
-                moved.update(set(names) ^ set(after))
-                moved.update(stale)
+            names = self.listing(pid)
+            first = {number: self.judge(pid, number, reader, producer, cycle) for number in names}
+            # A descriptor that vanished while it was classified, or a process that ended, is a changed round or an absence; a
+            # process that is not the one this round started with (the pid was reused) is not classified at all.
+            if self.process(pid) != before:
+                raise Refused('source FD process changed during classification')
+            # Pass 2 (kjelly/pilot#604): the table is listed again, and what can alias the source is classified again. A quiet
+            # descriptor is not, unless its first stat now says another file: the stat is what makes a number that was closed and
+            # reused for the source (or any related file) after it was judged unrelated show up here.
+            cycle.expensive = 0
+            second = {}
+            for number in self.listing(pid):
+                earlier = first.get(number)
+                if earlier is not None and earlier[0] == 'quiet':
+                    now = self.identity_of(self.proc / str(pid) / 'fd' / number)
+                    if now is None: continue  # closed since it was listed: nothing of it is left to classify
+                    if now == earlier[1]:
+                        second[number] = earlier
+                        continue
+                second[number] = self.judge(pid, number, reader, producer, cycle)
+            changed = self.differences(first, second) | cycle.stale()
+            if not changed:
+                return [first[number][2] for number in names if first[number][0] == 'record']
+            moved.update(changed)
             if attempt + 1 < self.FD_ROUNDS:
                 time.sleep(wait)
                 wait *= 2
@@ -3043,16 +3186,27 @@ class ReaderSource:
         """
         return ('source FD count exceeds bound: %s count=%d bound=%d kind=%s' % (self.who(pid), count, bound, kind))
 
+    def named(self, text, pid, number):
+        """``text`` with the process and the descriptor it is about: ``<text>: pid=<pid> comm=[<comm>] exe=[<exe>] fd=<number>``.
+
+        The refusal of a descriptor that is the same file on every read (kjelly/pilot#604; it used to be the bare ``text``, from which
+        an operator could not tell which process to look at). ``text`` stays the prefix; what follows is built from the pid, the
+        process's comm and exe (who) and the descriptor number cut to ten characters and reduced to typed_error's alphabet (a
+        descriptor entry that is not a number is named too): at most 54 + 2 + 125 + 14 characters, inside typed_error's 300.
+        """
+        return '%s: %s fd=%s' % (text, self.who(pid), self.label(number, 10))
+
     def unsettled(self, pid, moved):
         """The refusal for a live FD table that did not settle in FD_ROUNDS rounds (kjelly/pilot#326).
 
         It names the process and the descriptor numbers that kept changing, so an operator can tell which process to look at. The
         prefix is the fixed text the playbook and the hotfix already extract. Everything after it is built from five values and
         nothing else: the pid, the process's comm and exe (who), the round count and the changed descriptor NUMBERS. ``fds`` is the
-        symmetric difference of the two listings of a changed round, plus the slot being classified when a descriptor vanished (the
-        ENOENT may have come from that slot's fdinfo or mountinfo rather than from the link itself), plus the descriptors that relied
-        on a mount row that had changed by the end of the round (kjelly/pilot#589, FdRound). The result is at most 280 characters,
-        inside typed_error's 300.
+        union over the rounds of what fds() found different between the two passes of a round (kjelly/pilot#604): only descriptors that
+        can alias the source (a record that came, went or changed; one that changed under its own classification or vanished while it
+        was classified), plus the descriptors that relied on a mount row that had changed by the end of the round (kjelly/pilot#589,
+        FdRound). A socket or pipe or unrelated file that comes and goes is never in it. The result is at most 280 characters, inside
+        typed_error's 300.
         """
         numbers = sorted(int(name) for name in moved if re.fullmatch(r'[0-9]{1,10}', name))
         shown = numbers[:self.FD_NAMES_SHOWN]

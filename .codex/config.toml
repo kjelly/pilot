@@ -7,27 +7,24 @@ max_depth = 1
 
 interrupt_message = true
 
-[mcp_servers.pilot]
-command = "ssh"
-args = [ "ubuntu@infra-deploy",
-        "docker",
-        "run",
-        "--rm",
-        "--network=host",
-        "-i",
-        "-v",
-        "./infra-config:/pilot/config",
-        "pilot-cli:latest",
-        "pilot",
-        "mcp",
-        "serve",
-        "--dir",
-        "/pilot/config/",
-        "--enable-diagnose",
-        "--enable-diagnose-raw",
-        "--diagnose-inventory",
-        "/pilot/config/inventory.yml",
-        "--allow-write"
+[mcp_servers.pilot-infra]
+command = "/home/kjelly/.local/bin/pilot-mcp"
+args = [
+  "connect",
+  "--profile", "prod-observe",
+  "--image", "pilot-cli:1.1.6"
 ]
-env = { PROJECT_ROOT = "${workspaceFolder}" }
+startup_timeout_sec = 240
+tool_timeout_sec = 120
+enabled = true
 
+[mcp_servers.pilot-staging]
+command = "pilot-mcp"
+args = [
+  "connect",
+  "--profile", "staging-observe",
+  "--image", "pilot-cli:1.1.6"
+]
+startup_timeout_sec = 240
+tool_timeout_sec = 120
+enabled = true

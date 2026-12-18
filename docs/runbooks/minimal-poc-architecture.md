@@ -1386,7 +1386,8 @@ which needs the FreeIPA server the same deploy creates. So:
 `site.yml`, `changed=0`).
 *(Dated 2026-11-17: since kjelly/pilot#362 `site.yml` also applies `freeipa-server-replica` and `freeipa-dns-client`,
 so those two steps are now reruns of the site-wide deploy; this order has not been rerun on the five-node topology
-since.)*
+since. Likewise `agent-controller` is applied by `site.yml` by host role since kjelly/pilot#362 (2026-12-17) and
+does not need `--show-experimental` there; the rounds listed in this file describe the behavior at the time.)*
 
 **Prompt chains that differ from §3.4/§3.5 (re-derive from the live screen, do not copy blindly).**
 

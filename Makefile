@@ -184,11 +184,11 @@ skill-test:    ## Run the unit tests of every project-local agent skill (.agents
 # needs_skill_tests cannot see a file mode or the go:embed lines of a Go file), so the `skills` job runs this target for
 # every change, with no `if:`. scripts/tests/test_ci_impact.py pins the module list to what the derivation reports.
 .PHONY: skill-tree-test
-skill-tree-test: ## Run the whole-tree invariants of the issue-to-pr suite (every tracked symlink against .github/pr-evidence.json; no go:embed target declared non-execution); CI runs this for every change, make skill-test runs them too
+skill-tree-test: ## Run the whole-tree invariants of the issue-to-pr suite (every tracked symlink against .github/pr-evidence.json; no go:embed target declared non-execution); CI uses this when skipping skill-test
 	cd .agents/skills/issue-to-pr && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_repo_symlinks tests.test_repo_manifest_declarations
 
 .PHONY: skill-repo-lint
-skill-repo-lint: ## Run the repo-wide Go lints that read .agents/.claude (the skills/docs CI profiles skip the Go shards; CI runs this)
+skill-repo-lint: ## Run the repo-wide Go lints that read .agents/.claude (CI fallback when Go shards are skipped)
 	go test -count=1 -timeout 5m ./internal/spec -run '^(TestRegression_SSHControlPathTemplatesAreBounded|TestRegression_NoArchivedYAMLImport)$$'
 
 test-prereq: ## Check go / docker / ansible availability
@@ -263,9 +263,9 @@ container-host-alias-test: ## Run the Prometheus sidecar, pilot-prometheus, Than
 
 .PHONY: container-host-alias-test
 
-site-day2-roles-test: ## Run the real freeipa-server-replica pre_tasks (G-ip, G-pool and G-resolve gates and its serial: 1, issue 362) and its rsyslog-follows-the-hostname probe and restart (round-32 F3, issue 343), and ask real ansible-playbook which tasks the site.yml tags of the two imported day-2 roles select, with mandatory real Ansible.
+site-day2-roles-test: ## Run the real freeipa-server-replica pre_tasks (G-ip, G-pool and G-resolve gates and its serial: 1, issue 362) and its rsyslog-follows-the-hostname probe and restart (round-32 F3, issue 343), and ask real ansible-playbook which tasks the site.yml tags of the imported day-2 roles (the replica, the dns-client, agent-controller) select and which hosts agent-controller's play runs on, with mandatory real Ansible.
 	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestRegression_SiteDay2Roles' ./internal/spec/
-	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^TestSiteYMLDay2RolesTagsSelectTheirTasksInAnsible$$' ./cmd/pilot/cmd/
+	PILOT_REQUIRE_CONTAINER_TESTS=1 go test -count=1 -v -timeout 10m -run '^(TestSiteYMLDay2RolesTagsSelectTheirTasksInAnsible|TestSiteYMLAgentControllerTagsSelectItsTasksInAnsible|TestSiteYMLAgentControllerPartialLimit)$$' ./cmd/pilot/cmd/
 
 .PHONY: site-day2-roles-test
 

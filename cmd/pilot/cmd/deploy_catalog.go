@@ -277,7 +277,7 @@ var deployCatalog = []deployPlaybook{
 	{
 		Key: "agent-controller", Label: "Agent Monitoring Phase 1(observe-only incident controller)",
 		Playbook: "playbooks/apply/agent-controller-apply.yml", DefaultGroup: "agent-controller", StageVar: "stage",
-		Note: "接收 Alertmanager webhook、正規化成 incident,派送唯讀診斷請求給外部 Agent Runtime;零 mutation 權限,不吃 SSH 憑證。experimental,預設不進 site.yml。",
+		Note: "接收 Alertmanager webhook、正規化成 incident,派送唯讀診斷請求給外部 Agent Runtime;零 mutation 權限,不吃 SSH 憑證。experimental:選這個單一元件要帶 --show-experimental;inventory 把 agent-controller 角色指定給主機時,全站部署(site.yml)會直接套用它,不需要那個旗標。",
 	},
 	{
 		Key: "dashboard", Label: "觀測畫面(Grafana + Loki)",

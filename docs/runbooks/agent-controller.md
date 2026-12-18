@@ -26,6 +26,44 @@ SSH 憑證。
   tag 選擇、check mode、Step 6 前後的失敗、空快照、沒有 `state.db` 的升級,以及 main 的對照組;tested
   revision、verdict、各情境結果與未涵蓋範圍見[最新 evidence](../evidence/agent-controller/LATEST.md)。
 
+## 1.1 全站部署會套用它(2026-12 起,issue #362 剩下的範圍)
+
+`playbooks/site.yml` 現在依主機角色套用 agent-controller:inventory 的 `agent-controller` group 有機器,
+`pilot deploy` 的全站流程(以及直接跑 `ansible-playbook playbooks/site.yml`)就會安裝它;group 是空的,
+這個 play 自動跳過,行為與以前完全相同。這是一個行為變更:**已經把 `agent-controller` 角色指定給主機的既有
+inventory,下一次全站部署就會在那台主機套用它**(以前全站部署會靜默略過它,只在部署結果前後列出
+「site.yml 不會執行的主機角色」,見 AGENTS.md §4.3.1)。
+
+- **不需要 `--show-experimental`**。契約仍是 `experimental: true`,但「inventory 把角色指定給某台主機」就是
+  操作者的明確核准;那個旗標只管單一元件路徑 `pilot deploy --component agent-controller`,那條路徑照舊在沒有旗標時拒絕。
+- 位置:`site.yml` 在 `host-monitoring` 之後(它的 gate 要求 host-monitoring 的 textfile 目錄,同一次 `--check` 預覽
+  靠 host-monitoring 留下的紀錄才能在全新主機通過)、`log-shipping` 之後、`os-patch-sla` 之前。Alertmanager 的
+  webhook route 仍是操作者手動設定(§6),不是 apply 期依賴。
+- 前置條件不滿足時在任何變更之前明確失敗,不會裝到一半、也不會回報成功:`agent_controller_artifact_path`、
+  `agent_controller_webhook_secret` 沒給;controller 端 `dist/` 的 binary 不存在;沒有設
+  `agent_controller_artifact_sha256` 而二進位檔旁邊也沒有可讀的 `<binary>.sha256` sidecar;明確設定的值或 sidecar
+  的值不是 64 個小寫十六進位字元,或與 binary 的 SHA256 不符(訊息印出兩個 SHA256);這台沒有 host-monitoring 的
+  textfile 目錄;不是 Ubuntu 24.04 amd64。
+- **`agent_controller_artifact_sha256` 是選填,預設讀 sidecar**(比照 detection-engine 與 login-probe):沒設(或設成空字串)
+  時,play 讀 `<artifact 路徑>.sha256` 開頭的 64 個小寫十六進位字元(`scripts/build-agent-controller.sh` 與 pilot-cli
+  image 都會附上,`sha256sum` 格式)當作要比對的值。原因:pilot-cli image 內的 binary 以 image 自己的 git sha 建置
+  (`-X main.commit=...`),每次 image build 的 SHA256 都不同,靜態 pin 會在 image 升級後失效,例行全站部署就會在
+  這個 play 失敗。**明確設定的 pin 仍受支援**:它不會被 sidecar 取代,仍與 binary 嚴格比對,不符就在任何變更之前
+  失敗(要釘住特定 build 時用它)。重建 `dist/pilot-agent-controller-linux-amd64` 時用 `scripts/build-agent-controller.sh`
+  一併重寫 sidecar;只覆蓋 binary、不更新 sidecar 時,sidecar 與 binary 不符,同樣在 gate 失敗。不要用 `-e` 傳空的
+  `agent_controller_artifact_sha256`:`-e` 的優先序高於 play 內的解析,sidecar 取代不了它,gate 會失敗並說明。
+- **always gate 對任何涵蓋被指定主機的全站 run 都會執行**:它們標 `always`,所以任何涵蓋那台主機的全站 run(包含任何
+  `--tags`——`--tags` 避不開 always gate,以及 `--limit` 或其他元件的依賴展開剛好涵蓋它的 run)都會在那台主機檢查:缺必填值、
+  明確設定的 pin 與 binary 不符、沒有 pin 又沒有可用的 sidecar、沒有 host-monitoring 的 textfile 目錄,都會讓那台主機在
+  這個 play 失敗(帶 row tag 的變更 task 則只在選到的 run 執行)。detection-engine 有同樣的行為。
+- contract 沒有宣告 `host-monitoring` 的 `sameHosts` 依賴(detection-engine 有),所以 `--limit` 只框一台有 agent-controller
+  但沒有 host-monitoring 的主機時沒有依賴展開,會在 textfile 目錄的 gate 明確失敗;追蹤:kjelly/pilot#616。
+- 每次全站部署都會選到 Step 6(複製並驗證 binary,tag `agent-controller-C4`):binary 沒變時它不回報 changed、
+  不重啟服務(第二次 apply 是 `changed=0`),但這代表已知限制 #395(§5 最後一段)每次全站部署都適用,
+  不只是特地選它的部署。
+- `/var/backups/pilot-agent-controller/apply-*` 在每次真正升級(binary 內容改變)時新增一個目錄,**不會自動清除**
+  (失敗的升級也會留一個,且在 restic 備份範圍內);經常重建 binary 的環境要自己定期清舊目錄。
+
 ## 2. 部署鏈(實際指令 + 真實輸出摘要)
 
 ```bash
@@ -186,7 +224,7 @@ config.yaml、unit 或 `webhook-secret.env`、重啟過服務;這些不會還原
 可還原(第一次安裝、binary 沒變)時,服務維持停止且停用。第一次安裝在 unit 建立之前失敗時,systemd 沒有這個
 unit(`LoadState=not-found`),沒有服務可停,訊息會這樣說,不會寫成「無法停止」。最後的錯誤訊息只描述實際發生的事。
 
-已知限制(kjelly/pilot#395,尚未修):run 選到 Step 6 但沒有真的換掉 binary(例如 binary 已是這個版本),
+已知限制(kjelly/pilot#395,尚未修;自 site.yml 納入 agent-controller 起,每次全站部署都會選到 Step 6,所以每次全站部署都適用):run 選到 Step 6 但沒有真的換掉 binary(例如 binary 已是這個版本),
 Step 6 之後才失敗時,rescue 仍會停止並停用一個健康的服務,沒有快照可還原就不會重啟;升級的 run 會還原
 binary 與 state.db 並重啟,但 rescue 從不還原 config.yaml、unit 與 `webhook-secret.env`(detection-engine
 有,這裡尚未移植),也不在重啟後檢查服務是否可用。細節見 #395。
@@ -221,3 +259,4 @@ pilot vm-target down --name agentctl
 |---|---|---|
 | 2026-09-01 | v1.0 | Phase 1 初次實跑:vm-target 四層部署鏈全綠、13/13 Spec v2 PASS、冪等 changed=0、真實 Alertmanager v0.27 webhook 遞送鏈驗證通過;實跑中發現並修好 3 個真 bug(HMAC→bearer token、C3 探針位址、C8 探針期望值反了)。tested revision: `38d7ed7`(`feat(agent-monitoring): implement Phase 1 observe-only Incident Controller`)。 |
 | 2026-11-19 | v1.1 | kjelly/pilot#195:升級備份與 rollback 改成只在 Step 6 會換 binary 時才備份,每次升級用自己的 `apply-*` 目錄,rescue 只還原這次驗證過的快照,Step 6 之前失敗不動服務(§5);已知限制見 #395。vm-target 實跑結果見 §1 的 evidence 連結。 |
+| 2026-12-17 | v1.2 | kjelly/pilot#362 剩下的範圍:`playbooks/site.yml` 依主機角色套用 agent-controller(§1.1,不需要 `--show-experimental`;已指定角色的既有 inventory 下一次全站部署就會套用);`agent_controller_artifact_sha256` 改為選填、預設讀 `<binary>.sha256` sidecar(明確 pin 仍嚴格比對);always gate 對任何涵蓋被指定主機的全站 run 都會執行、#395 限制每次全站部署都適用、`apply-*` 備份目錄不會自動清除的磁碟成長都寫進 §1.1。尚未對凍結的 candidate 在 vm-target 上實跑全站部署,目前有效的實跑範圍以 `../evidence/agent-controller/LATEST.md` 為準。 |

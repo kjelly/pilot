@@ -224,8 +224,7 @@ func TestCIMakeHelpClaimsAreFoundOnlyInHelpLines(t *testing.T) {
 // TestCIMakeHelpClaimsAgainstTheRealWorkflow replays the two help texts that
 // existed before kjelly/pilot#507 against today's ci.yml: the skill-test text
 // (CI skips that step for a `docs` change) must be reported, the
-// skill-repo-lint text (its step has no `if:`, and its text says which
-// profiles skip the Go shards) must not.
+// old unconditional skill-repo-lint claim must also be reported now that it is a fallback.
 func TestCIMakeHelpClaimsAgainstTheRealWorkflow(t *testing.T) {
 	ci := readCIYAML(t)
 	const skillTest = "skill-test:    ## Run the unit tests of every project-local agent skill (.agents/skills/*/tests; CI runs this); " +
@@ -236,7 +235,7 @@ func TestCIMakeHelpClaimsAgainstTheRealWorkflow(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0], "Makefile target skill-test:") || !strings.Contains(got[0], "needs.changes.outputs.run_skill_tests == 'true'") {
 		t.Errorf("the skill-test help from before #507 was not reported against ci.yml: %q", got)
 	}
-	if got := checkMakeHelpCIClaims(skillRepoLint, ci); len(got) != 0 {
-		t.Errorf("the skill-repo-lint help was reported although its step has no if: %q", got)
+	if got := checkMakeHelpCIClaims(skillRepoLint, ci); len(got) != 1 {
+		t.Errorf("expected the old skill-repo-lint claim to be reported: %q", got)
 	}
 }

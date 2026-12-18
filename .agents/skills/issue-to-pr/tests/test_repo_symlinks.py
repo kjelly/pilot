@@ -12,11 +12,11 @@ from this checkout. Neither hands the repository root to a process, because that
 path of the repository (`_shared` is the one suite allowed to, and its tests assert that nobody else does):
 `.github/pr-evidence.json` is a named source of the suite (a manifest change selects it), while the tree is read by `git` the
 way the gates read it, which the derivation cannot name, so a link added in a change that touches nothing else this suite
-reads is still checked: the `skills` job of CI runs this module and `test_repo_manifest_declarations` for EVERY change, with no
-condition, as `make skill-tree-test` (the changed-path selection that can skip `make skill-test` cannot see a file mode).
+reads is still checked: the `skills` job of CI runs this module and `test_repo_manifest_declarations` through `make skill-test`
+or its fallback `make skill-tree-test` (the changed-path selection that can skip `make skill-test` cannot see a file mode).
 `scripts/tests/test_ci_impact.py` runs that step on a scratch repository with a tracked symlink the selection does not name.
 
-Where it runs: in every CI profile (the `docs` profile included) through `make skill-tree-test`, and in `make skill-test`.
+Where it runs: in every CI profile (the `docs` profile included) through `make skill-test` or `make skill-tree-test`.
 What it does not cover is the local plan: `skill_suites.py` derives
 only `_shared` for a change that adds a skill and its link, so run `make skill-tree-test` before pushing a new link. The Go
 `TestAgentSkill*` layout test also always runs and pins every `.claude/skills/<name>` link (it must point at its skill). A bad

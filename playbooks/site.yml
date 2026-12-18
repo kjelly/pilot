@@ -35,15 +35,18 @@
 #                         → seaweedfs-s3 → restic-backup → restic-maintenance
 #                         → alertmanager → prometheus → thanos-query → dashboard
 #                         → log-shipping (log-server/Wazuh logs → Loki)
+#                         → agent-controller (observe-only incident controller)
 #                         → OS 補丁
 #
 #  注意:哪些元件放進 site.yml,依 AGENTS.md §4.3 的四點標準判斷(由主機角色
 #  表達、可重複執行 changed=0、第一次套用可自動進行且前置條件不滿足時明確失敗、
 #  不需要額外的單次授權);freeipa-server-replica 與 freeipa-dns-client 符合,
 #  2026-11-17 起(issue #362)在下方依主機角色套用——inventory 把這兩個角色指定給
-#  某台主機,全站部署就會安裝/改寫它,不再靜默略過。agent-controller 的備份步驟問題
-#  (#195)已修,但還沒放進來:是否 import 與全站部署的實跑證據(AGENTS.md §5.7
-#  第 5 點)是 #362 剩下的範圍,目前仍單獨執行。
+#  某台主機,全站部署就會安裝/改寫它,不再靜默略過。agent-controller 也符合
+#  (備份步驟問題 #195 已修,第二次 apply changed=0),同一個 issue 的後續變更把它
+#  放在 5d 之後依主機角色套用:inventory 把 agent-controller 角色指定給某台主機,
+#  全站部署就會安裝它,不需要 --show-experimental(那個旗標只管單一元件
+#  `pilot deploy --component agent-controller` 的路徑,見 AGENTS.md §4.3.1)。
 #
 #  注意:FreeIPA 使用者/權限(freeipa-identity-apply.yml)是「資料驅動的 day-2
 #  維運」,需要 vault roster,刻意不放進 site.yml。單獨執行,見 DELIVERY.md。
@@ -301,6 +304,41 @@
     target_group: >-
       {{ 'log-server' if (groups['log-server'] | default([]) | length > 0) else 'wazuh-manager' }}
   tags: [observability, log-shipping]
+
+# ── 5e. agent-controller(observe-only incident controller,issue #362)─────
+#     符合 AGENTS.md §4.3.1 四點:1.由主機角色表達(agent-controller group,
+#     contract hostCardinality exactly-one);2.第二次 apply changed=0(#195 修掉
+#     always 備份步驟,Step 3–5 跟 Step 6 同 tag);3.角色一被指定就安裝,前置條件
+#     不滿足(artifact path/webhook secret 沒給、controller 端的 artifact 沒有可用
+#     的 sha256——沒設 agent_controller_artifact_sha256 又沒有 <binary>.sha256
+#     sidecar,或值不是 64 個小寫十六進位字元——、binary 的 SHA256 與明確設定的
+#     pin 或 sidecar 不符、host-monitoring 的 textfile 目錄不在、不是 Ubuntu 24.04
+#     amd64)時在任何變更之前明確失敗;4.不需要額外的單次授權。沒有主機被指定時
+#     hosts: 空 group 自動跳過,行為與沒有這行 import 完全相同。
+#
+#     contract 仍是 experimental: true。「inventory 把 agent-controller 角色指定
+#     給某台主機」就是操作者的明確核准,所以全站部署不帶 --show-experimental 也會
+#     套用被指定的主機(optInRolesAssignedInScope 本來就不看 experimental);只有
+#     單一元件 `pilot deploy --component agent-controller` 這條路徑仍受
+#     --show-experimental 閘門限制。
+#
+#     這個 play 的 gate 標 always:任何涵蓋被指定主機的全站 run(包含任何 --tags,
+#     --tags 避不開 always gate;--limit 或其他元件的依賴展開剛好涵蓋它的 run 也一樣)
+#     都會在那台主機檢查,缺必填值、明確 pin 不符、沒有可用的 sidecar、沒有 textfile
+#     目錄都會讓那台主機在這個 play 失敗,同一台主機之後的 play 也不會執行。
+#
+#     位置:唯一硬性的限制是在 host-monitoring 之後(它的 always gate 要求
+#     host-monitoring 的 textfile 目錄,同一次 --check 預覽靠 host-monitoring
+#     Step 9b 留下的紀錄才能在全新主機通過,見 internal/spec/
+#     host_monitoring_textfile_checkmode_regression_test.go)。其餘照慣例:放在
+#     log-shipping 之後,os-patch-sla(day-2,放最後)之前;agent-controller 的 apply
+#     對 alertmanager 沒有 apply 期依賴(alertmanager 只在執行期讀 vault 的
+#     agent_controller_webhook_secret 設定 webhook route),所以不必排在
+#     alertmanager 前後。
+#     tags 必須含元件 ID(--limit 的依賴展開會把元件 ID 當 --tags 交給 ansible),
+#     與 contracts/agent-controller.yaml 的 site.tags 相同。
+- import_playbook: apply/agent-controller-apply.yml
+  tags: [observability, agent-controller]
 
 # ── 6. OS 補丁 SLA(day-2,放最後)──────────────────────────────────────
 - import_playbook: apply/os-patch-sla-apply.yml

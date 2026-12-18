@@ -360,6 +360,23 @@ func TestCoordinatorRefusalsReadAHealthWaitRefusalWhole(t *testing.T) {
 	}
 }
 
+// kjelly/pilot#604: a refusal of one descriptor ends with the process and the descriptor, and the reader takes the whole string.
+func TestCoordinatorRefusalsReadANamedFDRefusalWhole(t *testing.T) {
+	data, err := os.ReadFile("testdata/ansible-coordinator-refusal-fd-named.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"central refused: orphan or unknown protected source FD: pid=3812 comm=[java] " +
+		"exe=[/usr/share/wazuh-indexer/jdk/bin/java] fd=187"}
+	got := CoordinatorRefusals(string(data))
+	if !slices.Equal(got, want) {
+		t.Fatalf("CoordinatorRefusals(named FD refusal) = %q, want %q", got, want)
+	}
+	if ClassifyApplyRecovery(got) != RecoveryUnproven {
+		t.Errorf("a refusal that proves nothing about recovery must stay unproven, got %d", ClassifyApplyRecovery(got))
+	}
+}
+
 // kjelly/pilot#589: the refusal of a process whose FD table is too big to classify names the process, the bound and which bound
 // (`pid=… comm=[…] exe=[…] count=N bound=B kind=…`). The reader takes it whole (brackets, equals signs, slashes), the fixed prefix
 // `source FD count exceeds bound` is the one it always had, and nothing about it says the stack was changed: it is a refusal in
