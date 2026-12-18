@@ -391,7 +391,9 @@ def agent_plan(installed, manager, requested='', upgrade=False):
 
 # The three pinned inspection helpers (pilot-wazuh-heartbeat inspect-reader, pilot-wazuh-delivery
 # local, which also runs pilot-siem-relp-check) read when rsyslog started from `systemctl show` and
-# date(1) in whatever zone they run in; their bytes are pinned by the journal (kjelly/pilot#502).
+# date(1) in whatever zone they run in; their digests are pinned by the journal (kjelly/pilot#502): heartbeat and relp-check keep
+# their bytes, delivery may change only together with a HELPER_SUCCESSORS entry (kjelly/pilot#593), and the pinned check_local
+# still reads the start time as it always did, so this zone rule stays with the caller.
 # Without TZ=UTC the text ends in the local zone's abbreviation, which uutils date (the Ubuntu 25.10+
 # default) reads from its own table (CST is US Central, 14 h off in Asia/Taipei): the start time is
 # read late and a config newer than rsyslog is judged loaded. Only the three places that start a
@@ -4906,12 +4908,54 @@ def preview_tools(value, owner, operation, checker, tools):
         raise Refused(str(exc)) from exc
 
 
+# Helper digests an unfinished journal or a retained replay receipt written by an already-deployed pilot may still pin, each mapped
+# to the ONE digest the tracked helper has now (kjelly/pilot#502 for the mechanism, kjelly/pilot#593 for its first entry: the preview
+# cleanup of pilot-wazuh-delivery refused a host for the size of /proc). Exactly one successor per (helper, digest); never a chain
+# (a pinned digest accepts its own successor only, not the successor's successor), never the other direction, and only for the
+# helper named. pilot-wazuh-heartbeat and pilot-siem-relp-check have no entry: their bytes stay pinned exactly.
+# Single definition: read by helper_pin_accepts (the only judgment of a pin against the bytes that exist) and helper_pin_writable
+# (a new journal never pins a superseded digest) and by nothing else; internal/spec/wazuh_journal_pinned_helpers_regression_test.go
+# keeps it equal to the tracked sources, and HelperPinGuardTests keeps every comparison of a pin going through that function.
+HELPER_SUCCESSORS = {
+    ('pilot-wazuh-delivery', '87513f32efdbbde496c518ea34807814b7b5a418d1f800b6f83373c22030a4f0'):
+        '715c7702bfb89ba9f07f80571e666fd85fbc00491ca1418ac6eddfe918c6c3f7',
+}
+
+
+def helper_pin_accepts(name, pinned, actual):
+    """May a helper whose bytes hash to `actual` stand for the digest `pinned` that a journal or receipt recorded?
+
+    Yes when they are the same 64 lowercase hex digits, or when HELPER_SUCCESSORS declares `actual` the replacement of `pinned` for
+    this helper. Anything else, an absent, empty or malformed value included, is no: not a chain, not the reverse, not another helper.
+    """
+    if not (isinstance(name, str) and isinstance(pinned, str) and isinstance(actual, str)
+            and re.fullmatch('[a-f0-9]{64}', pinned) and re.fullmatch('[a-f0-9]{64}', actual)):
+        return False
+    return actual == pinned or HELPER_SUCCESSORS.get((name, pinned)) == actual
+
+
+def helper_pin_writable(name, pin):
+    """May a journal written now pin `pin` for this helper? Not a digest that HELPER_SUCCESSORS declares replaced."""
+    return not (isinstance(pin, str) and (name, pin) in HELPER_SUCCESSORS)
+
+
+def helper_required(capability, name, pinned):
+    """The digest to hand to a preview capability for `name`: its own (desired) one when that stands for `pinned`, else `pinned`.
+
+    The capability compares what it is given with the desired digest it authenticated, exactly. A pin that
+    helper_pin_accepts judges replaced by that desired digest is asked for as the desired digest; everything else is passed through
+    unchanged, so the capability refuses it with the text it always had.
+    """
+    desired = capability.value['tools'].get(name)
+    return desired if helper_pin_accepts(name, pinned, desired) else pinned
+
+
 def preview_tool(capability,name,required):
-    try:return capability.tool(name,required)
+    try:return capability.tool(name,helper_required(capability,name,required))
     except ValueError as exc:raise Refused(str(exc)) from exc
 
 def preview_argv(capability,name,required,*arguments):
-    try:return capability.argv(name,required,*arguments)
+    try:return capability.argv(name,helper_required(capability,name,required),*arguments)
     except ValueError as exc:raise Refused(str(exc)) from exc
 
 def container_scope(cgroups, identity):
@@ -4995,7 +5039,8 @@ class Reader:
         info = checker.stat()
         if any(parent.stat().st_uid != 0 or parent.stat().st_mode & 0o022 for parent in checker.parents):
             raise Refused('reader inspection helper has untrusted ancestors')
-        if info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022 or digest(checker) != self.checker_hash:
+        if (info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022
+                or not helper_pin_accepts('pilot-wazuh-heartbeat', self.checker_hash, digest(checker))):
             raise Refused('reader inspection helper differs from tracked source')
         # A failed or timed-out tool child does NOT latch the preview unsettled:
         # Runner.run reaps its direct child on every path, and a descendant that
@@ -5235,7 +5280,13 @@ class Reader:
                                 raise Refused('mixed TLS material and version transition refused')
                         if observed['action'].get('tls.permittedpeer') != self.request.get('peer'):
                             raise Refused('mixed TLS peer and version transition refused')
-        # checker_sha256 and request.tools pin helper bytes into the journal: never edit the three helpers, see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502)
+        # checker_sha256 and request.tools pin helper bytes into the journal. Heartbeat and relp-check bytes may not change; a delivery
+        # change needs a HELPER_SUCCESSORS entry (internal/spec/wazuh_journal_pinned_helpers_regression_test.go, kjelly/pilot#502,
+        # #593). A journal written now pins what is deployed now, never a digest that table declares replaced.
+        tools = self.request.get('tools')
+        pins = dict(tools if isinstance(tools, dict) else {}, **{'pilot-wazuh-heartbeat': self.checker_hash})
+        if not all(helper_pin_writable(name, pin) for name, pin in pins.items()):
+            raise Refused('new reader journal cannot pin a superseded helper digest')
         result = {'schema': 1, 'protocol': 2, 'source_epoch': uuid.uuid4().hex,
                   'mode': mode, 'phase': 'admitted', 'cycle': 0,
                   'generation': None, 'checkpoints': [], 'checker_sha256': self.checker_hash,
@@ -5308,12 +5359,13 @@ class Reader:
         return result
 
     def verify_tools(self):
-        # The journal's request.tools pins these helpers by sha256: see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502)
+        # The journal's request.tools pins these helpers by sha256, judged only by helper_pin_accepts (HELPER_SUCCESSORS declares the
+        # one delivery digest an older journal may still pin): see internal/spec/wazuh_journal_pinned_helpers_regression_test.go (kjelly/pilot#502, #593)
         tools = self.request.get('tools', {})
         for name in ('pilot-wazuh-delivery', 'pilot-siem-relp-check'):
             path = preview_tool(self.preview_tools,name,tools.get(name)) if self.preview_tools else Path('/usr/local/libexec') / name
             path_shape(path, 'file')
-            if path.stat().st_uid != 0 or path.stat().st_mode & 0o022 or digest(path) != tools.get(name):
+            if path.stat().st_uid != 0 or path.stat().st_mode & 0o022 or not helper_pin_accepts(name, tools.get(name), digest(path)):
                 raise Refused('reader proof tool differs from tracked source')
 
     def local(self, operation):

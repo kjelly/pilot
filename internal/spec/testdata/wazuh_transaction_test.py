@@ -263,16 +263,73 @@ class TypedErrorContractTests(unittest.TestCase):
             ('ScopeLayout.walk.visit', 'cls.unsettled(cause, purpose, roots, path, cls.DIR_ROUNDS)'),
         }, 'a new non-literal Refused message can carry tool output or secrets onto the screen')
 
-    def test_every_delivery_value_error_is_a_fixed_literal(self):
-        tree = ast.parse(self.DELIVERY.read_text())
-        count = 0
+    # kjelly/pilot#593: the preview cleanup's census refuses with a process, so its texts are the one composition of this file that is
+    # not a bare literal: a fixed literal, then `pid=`, an optional `fd=` and `processes=` with integers only (PreviewTools.named
+    # applies int() to each, so nothing read from /proc can reach the text). Every other ValueError of the helper is a fixed literal.
+    DELIVERY_NAMED = {
+        ('PreviewTools.census', "self.named('preview child has not exited', pid, scanned)"),
+        ('PreviewTools.census', "self.named('preview child retains its scope', pid, scanned)"),
+        ('PreviewTools.census', "self.named('preview child retains an open member', pid, scanned, int(entry.name) if entry.name.isdecimal() else None)"),
+        ('PreviewTools.census', "self.named('preview process is unreadable', pid, scanned)"),
+    }
+
+    def delivery_value_errors(self, source):
+        """({fixed literals}, {(function, composition)}) of every `raise ValueError(...)` of the delivery helper."""
+        tree = ast.parse(source)
+        owner = self.enclosing(tree)
+        literals, composed = 0, set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and getattr(node.exc.func, 'id', '') == 'ValueError':
-                count += 1
-                self.assertTrue(len(node.exc.args) == 1 and isinstance(node.exc.args[0], ast.Constant)
-                                and isinstance(node.exc.args[0].value, str),
-                                'ValueError at line %d is not a fixed literal' % node.lineno)
-        self.assertGreater(count, 30)
+                self.assertEqual(len(node.exc.args), 1, 'ValueError at line %d takes exactly one message' % node.lineno)
+                argument = node.exc.args[0]
+                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                    literals += 1
+                else:
+                    composed.add((owner[node], ast.unparse(argument)))
+        return literals, composed
+
+    def test_every_delivery_value_error_is_a_fixed_literal(self):
+        literals, composed = self.delivery_value_errors(self.DELIVERY.read_text())
+        self.assertGreater(literals, 30)
+        self.assertEqual(composed, self.DELIVERY_NAMED, 'a new non-literal ValueError can carry /proc text or a secret onto the screen')
+
+    def test_the_named_census_texts_are_a_fixed_literal_and_integers_and_typed_error_clean(self):
+        # The composition itself, run: every refusal of the census is `<fixed literal>: pid=<int> [fd=<int>] processes=<int>`, built
+        # with int() so no other text can enter, inside typed_error's alphabet and its 300 characters.
+        loaded = runpy.run_path(str(self.DELIVERY))
+        named, typed = loaded['PreviewTools'].named, loaded['typed_error']
+        for text in ('preview child has not exited', 'preview child retains its scope', 'preview process is unreadable'):
+            value = named(text, 4242, 7)
+            self.assertEqual(value, text + ': pid=4242 processes=7')
+            self.assertEqual(typed('refused', value)['error'], value, 'typed_error must not rewrite a refusal of the census')
+        value = named('preview child retains an open member', 4242, 7, 9001)
+        self.assertEqual(value, 'preview child retains an open member: pid=4242 fd=9001 processes=7')
+        self.assertEqual(typed('refused', value)['error'], value)
+        self.assertRegex(value, r'^[ !#-\[\]-z|~]*$')
+        self.assertLessEqual(len(value), 300)
+        # int() is the only door: a value that is not a number is an error, and one that int() accepts (4242 with a newline, bytes, a
+        # float) becomes digits, never the text it came from.
+        for hostile in ('1; rm -rf /', '{"x": 1}', None, [1], '4242\n', b'7', 1.5e30):
+            with self.subTest(pid=hostile):
+                try:
+                    value = named('preview child has not exited', hostile, 1)
+                except (ValueError, TypeError):
+                    continue
+                self.assertRegex(value, r'^preview child has not exited: pid=-?[0-9]+ processes=1$')
+        # and the playbook's own extraction (wazuh-manager-apply.yml, wazuh_cleanup_reason) reads the whole text back
+        encoded = json.dumps(typed('refused', value))
+        self.assertEqual(re.search('(?<="error": ")[^"{}]{1,300}(?=", "error_kind")', encoded).group(0), value)
+
+    def test_the_delivery_value_error_scan_fires_on_what_it_must_catch(self):
+        # A scan that finds nothing proves nothing: an f-string, a concatenation with a variable, a format call and a composition
+        # outside the census are all non-literal and must be reported; a literal, and a literal built by the census, must not.
+        source = ("class PreviewTools:\n    def census(self, pid):\n        raise ValueError(self.named('x', pid, 1))\n"
+                  "    def other(self, pid, text):\n        raise ValueError('a literal')\n"
+                  "def f(text):\n    raise ValueError(f'bad {text}')\n    raise ValueError('bad ' + text)\n    raise ValueError('bad %s' % text)\n")
+        literals, composed = self.delivery_value_errors(source)
+        self.assertEqual(literals, 1)
+        self.assertEqual(composed, {('PreviewTools.census', "self.named('x', pid, 1)"), ('f', "f'bad {text}'"),
+                                    ('f', "'bad ' + text"), ('f', "'bad %s' % text")})
 
     def test_coordinator_and_delivery_typed_errors_agree_and_never_need_escaping(self):
         delivery = runpy.run_path(str(self.DELIVERY))['typed_error']
@@ -493,14 +550,10 @@ class ProcLengthBoundGuardTests(unittest.TestCase):
     ITERATING = ProcFdTableScanTests.ITERATING
     COMPONENTS = {'fd', 'fdinfo'}
     # Reviewed sites, each a ratchet: the entry names the file and function and how many comparisons it holds, so a new one in the
-    # same function fails too, and an entry that no longer matches anything must be deleted.
-    ALLOWED = {
-        'playbooks/files/pilot-wazuh-delivery::PreviewTools.remove': (
-            3, '#593: the preview cleanup of the pinned helper (its bytes are pinned by #502) has its own fixed census of 8192 '
-               'processes, 8192 descriptors of one process and 65536 bytes of one cmdline, refused for their size. A separate '
-               'defect from the coordinator scan (a different program, and a refusal that leaves the host writer behind), tracked '
-               'in #593 and not fixed here.'),
-    }
+    # same function fails too, and an entry that no longer matches anything must be deleted. Empty since the preview cleanup of
+    # pilot-wazuh-delivery streams its census (kjelly/pilot#593): its three bounds, 8192 processes, 8192 descriptors of one process
+    # and 65536 bytes of one command line, were the last entries.
+    ALLOWED = {}
 
     @classmethod
     def names_proc(cls, node, tainted):
@@ -597,15 +650,33 @@ class ProcLengthBoundGuardTests(unittest.TestCase):
         self.assertIn('playbooks/files/pilot-wazuh-delivery', files, 'a helper without a suffix is read too')
         self.assertEqual(self.problems(self.tree(), self.ALLOWED), [])
 
+    # What the delivery helper's preview cleanup was before kjelly/pilot#593 (its three bounds, verbatim in shape): the guard must keep
+    # firing on it, so that "no entry in ALLOWED" below means the helper is clean and not that the guard went blind.
+    OLD_DELIVERY_CENSUS = (
+        "class PreviewTools:\n    def remove(self):\n        processes = list(self.PROC.iterdir())\n"
+        "        if len(processes) > 8192: raise ValueError('preview process census exceeds bound')\n"
+        "        for process in processes:\n            with (process / 'cmdline').open('rb') as stream: raw = stream.read(65537)\n"
+        "            if len(raw) > 65536: raise ValueError('preview child identity exceeds bound')\n"
+        "            descriptors = list((process / 'fd').iterdir())\n"
+        "            if len(descriptors) > 8192: raise ValueError('preview descriptor census exceeds bound')\n")
+
     def test_the_guard_sees_the_scans_of_the_real_helpers(self):
-        # The coordinator's bounded listing is a /proc scan with no literal bound (what the guard must pass); the delivery helper's
-        # three comparisons are what it must flag.
+        # The coordinator's bounded listing is a /proc scan with no literal bound (what the guard must pass); so is the delivery
+        # helper's streamed census (kjelly/pilot#593), and nothing in the tree is left to flag.
         listing = ast.parse((REPO / 'playbooks/apply/files/wazuh-transaction.py').read_text())
         klass = next(node for node in ast.walk(listing) if isinstance(node, ast.ClassDef) and node.name == 'ReaderSource')
         function = next(node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == 'listing')
         self.assertTrue(self.scans_proc(function))
         self.assertEqual([self.sized(node) for node in ast.walk(function) if isinstance(node, ast.Compare)], [False])
-        self.assertEqual(sorted(self.tree()), ['playbooks/files/pilot-wazuh-delivery::PreviewTools.remove'])
+        delivery = ast.parse((REPO / 'playbooks/files/pilot-wazuh-delivery').read_text())
+        klass = next(node for node in ast.walk(delivery) if isinstance(node, ast.ClassDef) and node.name == 'PreviewTools')
+        census = next(node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == 'census')
+        self.assertTrue(self.scans_proc(census), 'the guard must see the delivery helper scan /proc, or an empty tree proves nothing')
+        self.assertEqual([self.sized(node) for node in ast.walk(census) if isinstance(node, ast.Compare)].count(True), 0)
+        self.assertEqual(self.tree(), {})
+
+    def test_the_old_bounds_of_the_delivery_helper_are_what_the_guard_fires_on(self):
+        self.assertEqual([scope for scope, _ in self.found(self.OLD_DELIVERY_CENSUS)], ['PreviewTools.remove'] * 3)
 
     def test_the_old_bound_of_the_coordinator_is_what_the_guard_fires_on(self):
         old = ("class ReaderSource:\n    def fds(self, pid):\n        folder = self.proc / str(pid) / 'fd'\n"
@@ -1032,6 +1103,245 @@ class ProcListingComparisonGuardTests(unittest.TestCase):
         self.assertEqual(len(self.problems({key: [3, 7, 9]}, {key: (2, 'tracked in #1')})), 1)
         self.assertEqual(len(self.problems({}, {key: (2, 'tracked in #1')})), 1, 'an entry that matches nothing is stale')
         self.assertEqual(len(self.problems({key: [3, 7]}, {key: (2, 'no issue here')})), 1)
+
+
+class HelperPinGuardTests(unittest.TestCase):
+    """kjelly/pilot#593 (the mechanism of kjelly/pilot#502): a helper digest recorded by an already-deployed pilot is judged in ONE
+    place, helper_pin_accepts, against ONE table, HELPER_SUCCESSORS.
+
+    Before, every reader compared the pin with the bytes it had, exactly, so a helper could never change. #593 needed the delivery helper
+    to change, so one digest is now allowed to stand for another. A second, unreviewed judgment of a pin (a comparison that forgets the
+    table, or one that reads the table differently) would strand a journal on the old side, or accept a pin it must refuse on the new.
+    The guard reads the coordinator's syntax tree and requires that:
+
+    * HELPER_SUCCESSORS is read by exactly two functions: helper_pin_accepts (the judgment) and helper_pin_writable (a journal
+      written now never pins a digest the table declares replaced);
+    * no comparison that names a pin (checker_hash, checker_sha256, tools, or one of the three helper names) exists outside
+      preview_tools, where the desired source is compared with the bytes staged for it, exactly, which is not a pin;
+    * a preview capability is asked for a tool or an argv only by preview_tool and preview_argv, each handing it the digest that
+      helper_required chose, and only helper_required reads the capability's own tool digests.
+
+    It reads text: a comparison made through a helper the function calls, or a digest passed around by name, needs review.
+    """
+    SOURCE = REPO / 'playbooks/apply/files/wazuh-transaction.py'
+    TABLE = 'HELPER_SUCCESSORS'
+    JUDGES = {'helper_pin_accepts', 'helper_pin_writable'}
+    HELPERS = {'pilot-wazuh-heartbeat', 'pilot-wazuh-delivery', 'pilot-siem-relp-check'}
+    PIN_NAMES = {'checker_hash', 'checker_sha256', 'reader_checker_sha256', 'tools'}
+    COMPARES = (ast.Eq, ast.NotEq, ast.In, ast.NotIn, ast.Is, ast.IsNot)
+    # Reviewed pin comparisons outside the judgment, each a ratchet (function: how many, why): the desired source against the bytes
+    # staged for it, inside the capability's own constructor, which is exact by design (a pin is judged by helper_pin_accepts).
+    ALLOWED = {
+        'preview_tools': (3, 'the desired invocation descriptor against the request it was built from, and the desired delivery '
+                             'against the bytes staged for it: both are the SAME desired digest, not a retained pin (#593)'),
+    }
+
+    @classmethod
+    def scopes(cls, tree):
+        return TypedErrorContractTests.enclosing(tree)
+
+    @classmethod
+    def table_readers(cls, source):
+        """{enclosing function: lines} of every read of HELPER_SUCCESSORS (the module-level assignment is a write)."""
+        tree = ast.parse(source)
+        owner = cls.scopes(tree)
+        found = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == cls.TABLE and isinstance(node.ctx, ast.Load):
+                found.setdefault(owner.get(node, ''), []).append(node.lineno)
+        return found
+
+    @classmethod
+    def mentions_a_pin(cls, node):
+        for part in ast.walk(node):
+            if isinstance(part, ast.Name) and part.id in cls.PIN_NAMES: return True
+            if isinstance(part, ast.Attribute) and part.attr in cls.PIN_NAMES: return True
+            if isinstance(part, ast.Constant) and isinstance(part.value, str) and (part.value in cls.HELPERS or part.value in ('checker_sha256', 'tools')):
+                return True
+        return False
+
+    @classmethod
+    def pin_compares(cls, source):
+        """{enclosing function: lines} of every comparison one of whose sides names a helper pin."""
+        tree = ast.parse(source)
+        owner = cls.scopes(tree)
+        found = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare) and any(isinstance(op, cls.COMPARES) for op in node.ops):
+                if any(cls.mentions_a_pin(side) for side in [node.left] + node.comparators):
+                    found.setdefault(owner.get(node, ''), []).append(node.lineno)
+        return found
+
+    @classmethod
+    def capability_problems(cls, source):
+        """What is wrong with how the source reaches a preview capability's tool, argv and desired digests."""
+        tree = ast.parse(source)
+        owner = cls.scopes(tree)
+        wrong = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ('tool', 'argv'):
+                home = 'preview_' + node.func.attr
+                if owner.get(node) != home:
+                    wrong.append('%s() is called outside %s (line %d)' % (node.func.attr, home, node.lineno))
+                    continue
+                second = node.args[1] if len(node.args) > 1 else None
+                if not (isinstance(second, ast.Call) and isinstance(second.func, ast.Name) and second.func.id == 'helper_required'):
+                    wrong.append('%s() in %s is not handed helper_required(...) as the digest (line %d)' % (node.func.attr, home, node.lineno))
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == 'value'
+                    and isinstance(node.slice, ast.Constant) and node.slice.value == 'tools' and owner.get(node) != 'helper_required'):
+                wrong.append("a capability's own tool digests are read outside helper_required (line %d)" % node.lineno)
+        return wrong
+
+    @classmethod
+    def problems(cls, source, allowed):
+        wrong = []
+        readers = cls.table_readers(source)
+        if set(readers) != cls.JUDGES:
+            wrong.append('%s is read by %s, want exactly %s' % (cls.TABLE, sorted(readers) or 'nothing', sorted(cls.JUDGES)))
+        flagged = cls.pin_compares(source)
+        for scope, lines in sorted(flagged.items()):
+            if scope not in allowed:
+                wrong.append('%s compares a helper pin (line %s): judge it with helper_pin_accepts' % (scope or 'module level', ', '.join(map(str, lines))))
+            elif len(lines) != allowed[scope][0]:
+                wrong.append('%s holds %d comparisons of a pin, ALLOWED says %d' % (scope, len(lines), allowed[scope][0]))
+        for scope in sorted(set(allowed) - set(flagged)):
+            wrong.append('%s is in ALLOWED and no longer matches anything: delete the entry' % scope)
+        return wrong + cls.capability_problems(source)
+
+    def test_every_judgment_of_a_helper_pin_goes_through_the_one_function(self):
+        source = self.SOURCE.read_text()
+        self.assertEqual(self.problems(source, self.ALLOWED), [])
+        self.assertEqual(sorted(self.table_readers(source)), sorted(self.JUDGES), 'the guard must see the two readers of the table')
+
+    def test_the_guard_fires_on_what_it_must_catch_and_passes_what_it_must_not(self):
+        table = "HELPER_SUCCESSORS = {}\n"
+        judges = ("def helper_pin_accepts(name, pinned, actual):\n    return actual == pinned or HELPER_SUCCESSORS.get((name, pinned)) == actual\n"
+                  "def helper_pin_writable(name, pin):\n    return (name, pin) not in HELPER_SUCCESSORS\n")
+        good = (table + judges
+                + "def helper_required(capability, name, pinned):\n    return capability.value['tools'].get(name)\n"
+                  "def preview_tool(capability, name, required):\n    return capability.tool(name, helper_required(capability, name, required))\n"
+                  "def preview_argv(capability, name, required, *a):\n    return capability.argv(name, helper_required(capability, name, required), *a)\n")
+        self.assertEqual(self.problems(good, {}), [], 'the shape the coordinator has must pass')
+        fires = {
+            'a third reader of the table': good + "def cheat(name, pin):\n    return HELPER_SUCCESSORS[(name, pin)]\n",
+            'the judgment lost its table': good.replace("or HELPER_SUCCESSORS.get((name, pinned)) == actual", ""),
+            'the old exact comparison': good + "class Reader:\n    def verify_tools(self, path):\n        tools = self.request.get('tools', {})\n"
+                                              "        return digest(path) != tools.get('pilot-wazuh-delivery')\n",
+            'the heartbeat compared exactly': good + "class Reader:\n    def observe(self, checker):\n        return digest(checker) != self.checker_hash\n",
+            'a pin compared with in': good + "def f(name, digests):\n    return 'pilot-wazuh-delivery' in digests\n",
+            'a pin compared at module level': good + "assert checker_hash == 'x'\n",
+            'a capability asked for a tool directly': good + "def f(capability, name, required):\n    return capability.tool(name, required)\n",
+            'preview_tool not using helper_required': good.replace("helper_required(capability, name, required))\ndef preview_argv", "required)\ndef preview_argv", 1),
+            'a capability asked for an argv directly': good + "def f(capability, name, required):\n    return capability.argv(name, required)\n",
+            "a second reader of the capability's digests": good + "def f(capability, name):\n    return capability.value['tools'][name]\n",
+        }
+        for name, source in fires.items():
+            with self.subTest(fires=name):
+                self.assertNotEqual(self.problems(source, {}), [], name)
+        passes = {
+            'a comparison that names no pin': good + "def f(a, b):\n    return a == b or a in (1, 2)\n",
+            'a digest of something else': good + "def f(path, expected):\n    return digest(path) != expected\n",
+            'a reviewed comparison with its ratchet': good + "def preview_tools(value, expected):\n    return value['tools'] != expected\n",
+        }
+        for name, source in passes.items():
+            with self.subTest(passes=name):
+                self.assertEqual(self.problems(source, {'preview_tools': (1, 'reviewed')} if 'ratchet' in name else {}), [], name)
+        # the ratchet is both ways: a second pin comparison in the reviewed function, and a reviewed entry that matches nothing
+        two = good + "def preview_tools(value, expected):\n    return value['tools'] != expected or value['tools'] == expected\n"
+        self.assertEqual(len(self.problems(two, {'preview_tools': (1, 'reviewed')})), 1)
+        self.assertEqual(len(self.problems(good, {'preview_tools': (1, 'reviewed')})), 1)
+
+
+class HelperPinTests(unittest.TestCase):
+    """kjelly/pilot#593: what helper_pin_accepts and helper_pin_writable answer, for every shape of pin and every direction.
+
+    OLD is the delivery helper as released before #593 (its digest is what journals written by that pilot pin); NEW is the tracked
+    helper now. The behavior of the paths that consult them (verify_tools, the receipt checks, the preview capability, Reader.admit)
+    is in wazuh_preview_tools_test.py and below.
+    """
+    OLD = '87513f32efdbbde496c518ea34807814b7b5a418d1f800b6f83373c22030a4f0'
+    DELIVERY = 'pilot-wazuh-delivery'
+    HEARTBEAT = 'pilot-wazuh-heartbeat'
+    RELP = 'pilot-siem-relp-check'
+
+    @classmethod
+    def new(cls):
+        return hashlib.sha256((REPO / 'playbooks/files' / cls.DELIVERY).read_bytes()).hexdigest()
+
+    def test_the_table_is_exactly_the_one_reviewed_successor(self):
+        self.assertEqual(w.HELPER_SUCCESSORS, {(self.DELIVERY, self.OLD): self.new()})
+
+    def test_a_pin_is_accepted_exactly_or_through_its_one_declared_successor(self):
+        new, other = self.new(), 'c' * 64
+        for name, pinned, actual, want in (
+                (self.DELIVERY, self.OLD, new, True),      # a journal of the released pilot, the helper of this one
+                (self.DELIVERY, new, new, True),           # a journal of this pilot
+                (self.DELIVERY, self.OLD, self.OLD, True),  # still the released helper
+                (self.DELIVERY, other, other, True),       # any equal pair of digests is exact equality
+                (self.DELIVERY, new, self.OLD, False),     # the reverse direction: a journal of this pilot, the released helper
+                (self.DELIVERY, self.OLD, other, False),   # a third digest
+                (self.DELIVERY, other, new, False),
+                (self.HEARTBEAT, self.OLD, new, False),    # another helper has no successor
+                (self.RELP, self.OLD, new, False),
+                ('pilot-unknown', self.OLD, new, False),
+                (self.HEARTBEAT, other, other, True),
+                (self.RELP, other, other, True)):
+            with self.subTest(name=name, pinned=pinned[:8], actual=actual[:8]):
+                self.assertIs(w.helper_pin_accepts(name, pinned, actual), want)
+
+    def test_a_missing_or_malformed_digest_is_never_accepted_not_even_equal_to_itself(self):
+        new = self.new()
+        bad = (None, '', 'x' * 64, 'A' * 64, 'a' * 63, 'a' * 65, new + '\n', ' ' + new, new.upper(), 7, True, b'a' * 64, [new], {}, ())
+        for value in bad:
+            with self.subTest(value=repr(value)[:30]):
+                self.assertIs(w.helper_pin_accepts(self.DELIVERY, value, new), False)
+                self.assertIs(w.helper_pin_accepts(self.DELIVERY, self.OLD, value), False)
+                self.assertIs(w.helper_pin_accepts(self.DELIVERY, value, value), False)
+        for name in (None, 7, b'pilot-wazuh-delivery', ['pilot-wazuh-delivery']):
+            with self.subTest(name=repr(name)):
+                self.assertIs(w.helper_pin_accepts(name, self.OLD, new), False)
+
+    def test_there_is_no_chain_and_no_reverse_whatever_the_table_holds(self):
+        a, b, c = 'a' * 64, 'b' * 64, 'c' * 64
+        with mock.patch.object(w, 'HELPER_SUCCESSORS', {(self.DELIVERY, a): b, (self.DELIVERY, b): c}):
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, a, b), True)
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, b, c), True)
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, a, c), False, 'a pin accepts its own successor only, not the successor of that')
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, c, a), False)
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, b, a), False, 'never the reverse')
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, c, b), False)
+            self.assertIs(w.helper_pin_accepts(self.HEARTBEAT, a, b), False, 'only the helper the entry names')
+        with mock.patch.object(w, 'HELPER_SUCCESSORS', {}):
+            self.assertIs(w.helper_pin_accepts(self.DELIVERY, self.OLD, self.new()), False, 'without the entry the old pin is refused')
+
+    def test_a_new_journal_never_pins_a_digest_the_table_declares_replaced(self):
+        for name, pin, want in ((self.DELIVERY, self.OLD, False), (self.DELIVERY, self.new(), True), (self.HEARTBEAT, self.OLD, True),
+                                (self.RELP, self.OLD, True), (self.DELIVERY, None, True), (self.DELIVERY, '', True),
+                                (self.DELIVERY, ['unhashable'], True)):
+            with self.subTest(name=name, pin=repr(pin)[:12]):
+                self.assertIs(w.helper_pin_writable(name, pin), want)
+
+    def admit(self, tools, checker=''):
+        """The real Reader.admit over a stand-in reader that has already inspected a host with no reader (mode never)."""
+        with tempfile.TemporaryDirectory() as temporary:
+            observed = {'mode': 'never', 'pid': 0, 'source_proof': {'source': '/modeled/source'}}
+            reader = types.SimpleNamespace(inspect=lambda state: observed, request={'tools': tools}, checker_hash=checker, ack=False,
+                                           source_users=lambda *args, **kwargs: None, SPOOL=Path(temporary) / 'absent')
+            return w.Reader.admit(reader, {})
+
+    def test_the_journal_written_by_admit_refuses_a_superseded_digest_and_records_the_current_one(self):
+        new = self.new()
+        tools = {self.DELIVERY: new, self.RELP: 'd' * 64}
+        written = self.admit(tools, checker='e' * 64)
+        self.assertEqual((written['request']['tools'], written['checker_sha256']), (tools, 'e' * 64))
+        for name, pin in ((self.DELIVERY, self.OLD),):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(w.Refused, 'cannot pin a superseded helper digest'):
+                    self.admit(dict(tools, **{name: pin}), checker='e' * 64)
+        # another helper's digest equal to the superseded one is not superseded for it: the table is keyed by helper
+        self.assertEqual(self.admit(dict(tools, **{self.RELP: self.OLD}))['request']['tools'][self.RELP], self.OLD)
+        # and no request, or none with tools, is as before
+        self.assertEqual(self.admit({})['request'], {'tools': {}})
 
 
 class PolicyTests(unittest.TestCase):
