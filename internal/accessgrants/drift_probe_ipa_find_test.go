@@ -264,12 +264,13 @@ func ipaFindFailureCases(t *testing.T) []struct {
 		{"c rc 1 with the footer only on stderr", ipaAnswer{stderr: noRules.stdout, rc: 1}},
 		{"d truncated listing (real capture: rc 0, warning on stderr)", truncated},
 		{"e zero-match footer and rc 1 but ipa: ERROR on stderr", ipaAnswer{stdout: noRules.stdout, stderr: noTicket.stderr, rc: 1}},
+		{"f rc 1 with the footer text in the middle of a stdout line, not on its own line", ipaAnswer{stdout: "note: " + zeroMatchMarker + " in a message\n", rc: 1}},
 	}
 }
 
 // TestRegression_IdentitySecretDriftProbeFindFailuresAreNotEmptyListings is
 // the should-trigger side of the same fix, for BOTH find tasks (the HBAC one
-// had the identical defect): whichever of the five answers above either task
+// had the identical defect): whichever of the six answers above either task
 // gets, the probe fails and names that task (`identity drift` and `access drift`
 // both stop there) and `access health` is unknown instead of reporting an
 // empty realm. The other task
