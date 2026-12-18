@@ -26,10 +26,12 @@ import (
 // uses: a container path with a file extension is a file mount (checked there), anything else is a
 // directory.
 
-// grafanaFollowUpIssue is the issue for Grafana's provisioning directories (they are read when
-// Grafana starts and nothing restarts it when they change). 0 = not filed yet; it is filled in
-// when the issue exists, and the two entries below keep their `followUp` marker until then.
-const grafanaFollowUpIssue = 0
+// grafanaFollowUpIssue is the issue for Grafana's provisioning directories. Whether Grafana
+// re-reads them on its own, or only when it starts, has not been measured: the restart
+// condition there is only the render task's `is changed`, which is the same shape as the gap
+// the s3-ca entries above close. The issue asks for the measurement and for the fix or the
+// corrected reason.
+const grafanaFollowUpIssue = 631
 
 type dirMountAllowance struct {
 	count    int      // how many containers of that file mount it (every one is covered by the entry)
@@ -63,12 +65,12 @@ var readOnlyDirMountAllowlist = map[string]dirMountAllowance{
 	},
 	"playbooks/apply/dashboard-apply.yml::/etc/grafana/provisioning": {
 		count:    1,
-		how:      "Grafana reads its provisioning files when it boots; nothing restarts it when they change",
+		how:      "NOT verified: Grafana may read its provisioning files only when it boots, and the restart condition is only the render task's `is changed` (follow-up issue)",
 		followUp: true, issue: grafanaFollowUpIssue,
 	},
 	"playbooks/apply/dashboard-apply.yml::/etc/grafana/dashboards-json": {
 		count:    1,
-		how:      "dashboard JSON is polled by the provisioner (updateIntervalSeconds) but the provider definitions that point at it are read at boot",
+		how:      "NOT verified: dashboard JSON may be polled by the provisioner (updateIntervalSeconds) while the provider definitions that point at it are read at boot (follow-up issue)",
 		followUp: true, issue: grafanaFollowUpIssue,
 	},
 	"playbooks/apply/prometheus-apply.yml::prometheus_targets_container_dir": {
@@ -211,8 +213,8 @@ func dirMountProblems(found map[string]int, allow map[string]dirMountAllowance, 
 		if !entry.followUp && len(entry.tests) == 0 && !strings.Contains(entry.how, "no restart is needed") && !strings.Contains(entry.how, "not configuration") {
 			problems = append(problems, fmt.Sprintf("%s: entry names neither a test that proves it nor a reason no restart is needed", k))
 		}
-		if entry.followUp && entry.issue < 0 {
-			problems = append(problems, fmt.Sprintf("%s: a follow-up entry needs its tracking issue (0 until it is filed)", k))
+		if entry.followUp && entry.issue <= 0 {
+			problems = append(problems, fmt.Sprintf("%s: a follow-up entry needs its tracking issue number", k))
 		}
 		for _, name := range entry.tests {
 			if !testNames[name] {
@@ -385,7 +387,8 @@ func TestDirectoryBindMountAllowlistChecksFire(t *testing.T) {
 		{"no reason", map[string]int{"f::/a": 1}, map[string]dirMountAllowance{"f::/a": {count: 1, tests: []string{"TestReal"}}}, "does not say how"},
 		{"no proof", map[string]int{"f::/a": 1}, map[string]dirMountAllowance{"f::/a": {count: 1, how: "magic"}}, "names neither a test"},
 		{"test that does not exist", map[string]int{"f::/a": 1}, map[string]dirMountAllowance{"f::/a": {count: 1, how: "x", tests: []string{"TestGone"}}}, "which does not exist"},
-		{"follow-up needs no test", map[string]int{"f::/a": 1}, map[string]dirMountAllowance{"f::/a": {count: 1, how: "boot only", followUp: true}}, ""},
+		{"follow-up needs no test", map[string]int{"f::/a": 1}, map[string]dirMountAllowance{"f::/a": {count: 1, how: "boot only", followUp: true, issue: 1}}, ""},
+		{"follow-up without an issue", map[string]int{"f::/a": 1}, map[string]dirMountAllowance{"f::/a": {count: 1, how: "boot only", followUp: true}}, "needs its tracking issue number"},
 		{"unparsed mount", map[string]int{"f::UNPARSED:x:ro": 1}, map[string]dirMountAllowance{"f::UNPARSED:x:ro": ok}, "cannot read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
