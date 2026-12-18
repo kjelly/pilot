@@ -321,15 +321,14 @@ func TestRegression_IdentitySecretDriftProbeFindFailuresAreNotEmptyListings(t *t
 	}
 }
 
-// TestRegression_IdentitySecretDriftProbeEmptyHBACListingNeedsCapture covers
-// an empty HBAC listing. The repository has no real capture of `ipa
-// hbacrule-find` with zero matches, so this test FAILS (it does not skip)
-// until testdata/freeipa-ipa-cli/hbacrule-find-no-rules.{rc,stdout,stderr}
-// exists, instead of using a hand-written answer (AGENTS.md section 5.6). The
-// capture: on FreeIPA 4.13.4, run an `ipa hbacrule-find` that matches nothing
-// (a criteria string no rule contains, or a realm whose rules were removed)
-// and save its stdout, stderr and exit code under that name.
-func TestRegression_IdentitySecretDriftProbeEmptyHBACListingNeedsCapture(t *testing.T) {
+// TestRegression_IdentitySecretDriftProbeAcceptsAnEmptyHBACListing covers an
+// empty HBAC listing with the real capture
+// testdata/freeipa-ipa-cli/hbacrule-find-no-rules.{rc,stdout,stderr}
+// (FreeIPA 4.13.4 on AlmaLinux 9.8, `ipa hbacrule-find --raw --sizelimit=0
+// --timelimit=0 <a criteria string no rule contains>`; the probe passes no
+// criteria, but the zero-match answer has the same shape). The test FAILS, it
+// does not skip, if the capture is missing (AGENTS.md section 5.6).
+func TestRegression_IdentitySecretDriftProbeAcceptsAnEmptyHBACListing(t *testing.T) {
 	noHBACRules := readIPAAnswer(t, "hbacrule-find-no-rules",
 		"run an `ipa hbacrule-find` that matches nothing (e.g. `ipa hbacrule-find <criteria no rule contains>`; exit 1 expected) and save its stdout, stderr and exit code")
 	if noHBACRules.rc != 1 || !strings.Contains(noHBACRules.stdout, zeroMatchMarker) || noHBACRules.stderr != "" {
@@ -348,15 +347,15 @@ func TestRegression_IdentitySecretDriftProbeEmptyHBACListingNeedsCapture(t *test
 	assertOnlyFindCalls(t, calls())
 }
 
-// TestRegression_IdentitySecretDriftProbeNonEmptySudoRawListingNeedsCapture
-// covers a non-empty `ipa sudorule-find --raw` listing: the sudo names must
-// still be listed after the fix. The only sudo listing in the repository is the
+// TestRegression_IdentitySecretDriftProbeListsANonEmptySudoRawListing covers a
+// non-empty `ipa sudorule-find --raw` listing: the sudo names must still be
+// listed after the fix. The only other sudo listing in the repository is the
 // non-raw one (`Rule name:` lines), which the probe's `cn:` parse would not
-// read, so this test FAILS (it does not skip) until testdata/freeipa-ipa-cli/
-// sudorule-find-raw-some.{rc,stdout,stderr} exists. The capture: on FreeIPA
-// 4.13.4 with at least one sudo rule, run `ipa sudorule-find --raw
-// --sizelimit=0 --timelimit=0` and save its stdout, stderr and exit code.
-func TestRegression_IdentitySecretDriftProbeNonEmptySudoRawListingNeedsCapture(t *testing.T) {
+// read, so the capture is testdata/freeipa-ipa-cli/
+// sudorule-find-raw-some.{rc,stdout,stderr} (FreeIPA 4.13.4 on AlmaLinux 9.8,
+// `ipa sudorule-find --raw --sizelimit=0 --timelimit=0` on a realm with one
+// sudo rule). The test FAILS, it does not skip, if the capture is missing.
+func TestRegression_IdentitySecretDriftProbeListsANonEmptySudoRawListing(t *testing.T) {
 	someSudoRules := readIPAAnswer(t, "sudorule-find-raw-some",
 		"run `ipa sudorule-find --raw --sizelimit=0 --timelimit=0` on a realm with at least one sudo rule (exit 0 expected) and save its stdout, stderr and exit code")
 	want := listedNames(someSudoRules.stdout)
