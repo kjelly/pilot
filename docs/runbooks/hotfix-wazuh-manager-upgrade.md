@@ -264,6 +264,7 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
 拒絕時保留預覽 scope 與 host writer（不確定就保留，設計如此），文字是 `preview child has not exited`、`preview child retains its scope`、`preview child retains an open member` 或 `preview process is unreadable`，後面接 `: pid=<pid> [fd=<n>] processes=<已讀的 process 數>`
 （只有整數，不含 command line、路徑或 comm）；只有讀取途中消失的 process 才被略過。被這樣拒絕之後，host writer 與預覽 scope 仍在，之後的 hotfix 在唯讀偵測會被 `active Wazuh writer prevents a stable external read` 拒絕，CLI 說「沒有變更任何東西」的那一句在這種情況不成立；
 文字裡的 pid 指出是哪個 process。本文沒有演練過清除這個狀態的做法（待 target 演練確認），也不建議手動刪除 `writer-active.json` 或預覽 scope。
+這段拒絕文字（含 pid）目前只出現在 Ansible 輸出的 `Preview cleanup retained … reason=…` 那一行；CLI 不顯示它（CLI 的呈現不在 #593 的範圍）。
 **跨版本方向**：舊版 pilot 寫下、釘住舊 delivery helper digest 的 journal 與 replay receipt，由這一版接受（coordinator 的 `HELPER_SUCCESSORS` 宣告「舊 digest 對應目前 digest」的一對一 successor，原 fingerprints 不被改寫）；
 反過來，這一版寫下的 journal 若用**舊版 pilot 的 checkout** 做 break-glass 回復，舊版 coordinator 逐位元比對 digest，會（journal 帶 reader 時）以 `reader proof tool differs from tracked source` 拒絕，所以 break-glass 一律用寫下那份 journal 的同一版或更新版的 checkout。這個方向是讀舊版原始碼得出的，沒有在舊版 checkout 或 target 上實跑；這一版自己對「已部署的 helper 與 journal 釘住的 digest 不符」的拒絕有本機測試鎖住。
 (2) 已被輪替刪除的 alerts 檔仍被 `wazuh-csyslogd` 握著時，由 `orphan or unknown protected source FD` 拒絕，這是刻意不放寬的規則，不在這次範圍（追蹤：kjelly/pilot#592）。

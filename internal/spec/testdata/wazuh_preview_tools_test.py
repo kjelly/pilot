@@ -904,8 +904,6 @@ class PreviewCensusTests(unittest.TestCase):
     integers only. /proc here is a synthetic directory (the process of the test is not root and /proc is not the subject): the
     bytes, inodes, symlinks and the census code are real.
     """
-    OLD_BOUND_TEXT='census exceeds bound|identity exceeds bound'
-
     def build(self,temporary):
         root=Path(temporary);cls,value,scope,ledger,proc=setup(root)
         elsewhere=root/'elsewhere';elsewhere.mkdir();decoy=elsewhere/'file';decoy.write_text('x')
@@ -921,10 +919,20 @@ class PreviewCensusTests(unittest.TestCase):
         self.assertIs(certificate['scope_absent'],True)
         self.assertFalse(scope.exists());self.assertTrue((ledger/'writer-active.json').exists())
 
-    def refused(self,cls,value,scope,ledger,expected):
+    def refused(self,cls,value,scope,ledger,expected,seen=None):
+        """Remove must refuse with `expected`; processes= must be the number of processes the census read.
+
+        `seen` is the list of command-line opens made by a hook the caller installed (when it needs its own); otherwise it is counted here.
+        """
+        hook=contextlib.nullcontext()
+        if seen is None:
+            seen=[]
+            def counting(path,real):
+                seen.append(path);return real()
+            hook=reading(cls,counting)
         with native_metadata():
             instance=cls(value,OWNER,OP)
-            with self.assertRaises(ValueError) as caught:instance.remove()
+            with hook,self.assertRaises(ValueError) as caught:instance.remove()
         error=caught.exception;text=str(error)
         self.assertIs(type(error),ValueError,'typed_error shows a plain ValueError only')
         self.assertRegex(text,expected)
@@ -933,6 +941,7 @@ class PreviewCensusTests(unittest.TestCase):
         self.assertEqual(typed['error'],text,'typed_error must show the whole refusal')
         self.assertRegex(text,r'^[ !#-\[\]-z|~]{1,300}$')
         self.assertNotIn(str(scope),text);self.assertNotIn('SECRET',text)
+        self.assertEqual(int(text.rsplit('processes=',1)[1]),len(seen),'processes= is the number of processes read, not a constant')
         return text
 
     def test_a_host_without_a_holder_is_never_refused_for_its_size(self):
@@ -1027,11 +1036,77 @@ class PreviewCensusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             cls,value,scope,ledger,proc,decoy=self.build(temporary);self.fill(proc,decoy,3)
             process(proc,7000001,cmdline=b'SECRET\0',decoy=decoy)
+            seen=[]
             def denied(path,real):
+                seen.append(path)
                 if path.endswith('/7000001/cmdline'):raise PermissionError(13,'/proc/7000001/cmdline: Permission denied')
                 return real()
             with reading(cls,denied):
-                self.refused(cls,value,scope,ledger,r'^preview process is unreadable: pid=7000001 processes=[0-9]+$')
+                self.refused(cls,value,scope,ledger,r'^preview process is unreadable: pid=7000001 processes=[0-9]+$',seen=seen)
+
+    def test_a_holder_whose_command_line_is_empty_is_still_refused(self):
+        # A kernel thread, a zombie or a process that blanked its argv has an empty cmdline: reading nothing there must not end the
+        # census of that process, because its working directory and its descriptors are what hold the scope.
+        for argv in (b'',b'\0',b'\0\0\0'):
+            cases={
+                'a working directory in the scope':(lambda scope,decoy:dict(cwd=scope,count=3),r'^preview child retains its scope: pid=7000001 processes=[0-9]+$'),
+                'a member open':(lambda scope,decoy:dict(count=3,descriptors={11:scope/'pilot-wazuh-heartbeat'}),r'^preview child retains an open member: pid=7000001 fd=11 processes=[0-9]+$'),
+                'the scope itself open':(lambda scope,decoy:dict(descriptors={7:scope}),r'^preview child retains an open member: pid=7000001 fd=7 processes=[0-9]+$')}
+            for name,(make,expected) in cases.items():
+                with self.subTest(argv=argv,holder=name),tempfile.TemporaryDirectory() as temporary:
+                    cls,value,scope,ledger,proc,decoy=self.build(temporary);self.fill(proc,decoy,3)
+                    holder=process(proc,7000001,cmdline=argv,decoy=decoy,**make(scope,decoy))
+                    self.refused(cls,value,scope,ledger,expected)
+                    shutil.rmtree(holder);self.settled(cls,value,scope,ledger)
+
+    def test_a_descriptor_that_cannot_be_inspected_refuses_the_process_by_pid_and_only_a_vanished_one_is_skipped(self):
+        expected=r'^preview process is unreadable: pid=7000001 processes=[0-9]+$'
+        # ELOOP, for real: a symlink in the descriptor table that points at itself
+        with tempfile.TemporaryDirectory() as temporary:
+            cls,value,scope,ledger,proc,decoy=self.build(temporary);self.fill(proc,decoy,3)
+            base=process(proc,7000001,cmdline=b'x\0',count=2,decoy=decoy);(base/'fd/9').symlink_to(base/'fd/9')
+            self.refused(cls,value,scope,ledger,expected)
+        # EACCES and EIO on the stat of one descriptor, which a plain directory cannot make for a process that is root: the delivery
+        # helper's os.scandir is wrapped so that the entries of that one table fail to stat with the given error
+        real=os
+        class Entry:
+            def __init__(self,entry,error):self.name=entry.name;self.error=error
+            def stat(self,*args,**kwargs):raise self.error
+        class Listing:
+            def __init__(self,path,error):self.inner=real.scandir(path);self.error=error
+            def __enter__(self):self.inner.__enter__();return self
+            def __exit__(self,*args):return self.inner.__exit__(*args)
+            def __iter__(self):return (Entry(entry,self.error) for entry in self.inner)
+        class Proxy:
+            def __init__(self,error):self.error=error
+            def __getattr__(self,name):return getattr(real,name)
+            def scandir(self,path):return Listing(path,self.error) if str(path).endswith('/7000001/fd') else real.scandir(path)
+        for name,error in (('EACCES',PermissionError(13,'Permission denied')),('EIO',OSError(5,'Input/output error')),('ELOOP',OSError(40,'Too many levels of symbolic links'))):
+            with self.subTest(error=name),tempfile.TemporaryDirectory() as temporary:
+                cls,value,scope,ledger,proc,decoy=self.build(temporary);self.fill(proc,decoy,3)
+                process(proc,7000001,cmdline=b'x\0',count=2,decoy=decoy);seen=[]
+                def counting(path,real_open):
+                    seen.append(path);return real_open()
+                with reading(cls,counting),mock.patch.dict(cls.remove.__globals__,{'os':Proxy(error)}):
+                    self.refused(cls,value,scope,ledger,expected,seen=seen)
+        # the control: the same table with a descriptor that went away (ENOENT) is not refused
+        with tempfile.TemporaryDirectory() as temporary:
+            cls,value,scope,ledger,proc,decoy=self.build(temporary);self.fill(proc,decoy,3)
+            base=process(proc,7000001,cmdline=b'x\0',count=2,decoy=decoy);(base/'fd/9').symlink_to(base/'no such file')
+            self.settled(cls,value,scope,ledger)
+
+    def test_processes_in_a_refusal_is_the_number_read_up_to_and_including_the_refused_process(self):
+        # One process in the table: processes=1. Then three that are read first and one that refuses: the hook sees every open.
+        with tempfile.TemporaryDirectory() as temporary:
+            cls,value,scope,ledger,proc,decoy=self.build(temporary)
+            process(proc,7000001,cmdline=str(scope/'pilot-wazuh-heartbeat').encode()+b'\0',decoy=decoy)
+            self.assertEqual(self.refused(cls,value,scope,ledger,r'^preview child has not exited: pid=7000001 processes=1$'),
+                             'preview child has not exited: pid=7000001 processes=1')
+        with tempfile.TemporaryDirectory() as temporary:
+            cls,value,scope,ledger,proc,decoy=self.build(temporary);self.fill(proc,decoy,200)
+            process(proc,7000001,cmdline=b'',cwd=scope,decoy=decoy)
+            text=self.refused(cls,value,scope,ledger,r'^preview child retains its scope: pid=7000001 processes=[0-9]+$')
+            self.assertGreaterEqual(int(text.rsplit('=',1)[1]),1);self.assertLessEqual(int(text.rsplit('=',1)[1]),201)
 
     def test_the_refusal_reaches_the_cli_whole_and_leaves_scope_and_writer(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1132,7 +1207,9 @@ class PreviewRetainedPinTests(unittest.TestCase):
 
     def test_a_receipt_pinning_the_released_delivery_is_admitted_in_preview_and_nothing_else_is(self):
         for pin,relp,checker,outcome in (('released',None,None,'custody'),('equal',None,None,'custody'),('third',None,None,'refused'),
-                                         ('released','0'*64,None,'refused'),('released',None,'0'*64,'refused')):
+                                         ('released','0'*64,None,'refused'),('released',None,'0'*64,'refused'),
+                                         # only the delivery helper has a successor: the released delivery digest is no pin for the others
+                                         ('released',self.OLD,None,'refused'),('released',None,self.OLD,'refused')):
             with self.subTest(delivery=pin,relp=relp,checker=checker),tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary);cls,value,scope,ledger,proc,digests=self.staged(root)
                 central=w.Central(root=ledger);receipt=w.ReplayReceipt(central)
