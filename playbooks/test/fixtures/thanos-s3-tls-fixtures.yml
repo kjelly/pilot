@@ -238,12 +238,17 @@
       register: tls_s3_fixture_cert
       when: not ansible_check_mode
 
+    # 0644, not 0600: the SeaweedFS image runs `weed` as uid 1000 (user `seaweed`), so a root-owned 0600 key
+    # is unreadable inside the container. The server then accepts TCP, reads the ClientHello and answers
+    # with a TLS alert (server log: `http: TLS handshake error ... EOF`), with no message about the key,
+    # and every curl/Thanos handshake fails. This key belongs to a throwaway PKI that is generated on the
+    # disposable test node and trusted by nothing else; the CA and intermediate keys stay 0600.
     - name: "Install the active server key"
       ansible.builtin.copy:
         src: "{{ tls_s3_fixture_dir }}/{{ tls_s3_fixture_ca }}-server.key"
         remote_src: true
         dest: "{{ tls_s3_fixture_dir }}/server.key"
-        mode: "0600"
+        mode: "0644"
       register: tls_s3_fixture_key
       no_log: true
       when: not ansible_check_mode
