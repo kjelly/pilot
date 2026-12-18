@@ -1,0 +1,348 @@
+---
+# Test fixture for kjelly/pilot#575 / #611 (not a deployable role, disposable targets only):
+# an S3 endpoint that serves TLS only, with a certificate chain Thanos has to be told to trust.
+#
+# What it builds on the target (everything lives under /etc/pilot-test/thanos-s3-tls, nothing is
+# read from the repository or from a vault, no key material is ever committed):
+#   - three independent private PKIs, `ca1`, `ca2` and `wrong`: root -> intermediate -> server,
+#     ECDSA P-256, 30 days. The server certificate's SAN is DNS:s3-tls.pilot.test and nothing else
+#     (no IP), so an endpoint written as an IP address must fail the handshake.
+#   - ca-bundle.pem = intermediate + root of the ACTIVE PKI. The server sends the leaf only, so the
+#     client has to hold the intermediate too (kjelly/pilot#611: a ca_file replaces the system
+#     roots and has to complete the chain itself). wrong-bundle.pem is the bundle of the `wrong`
+#     PKI, for the arm that must be refused.
+#   - a second SeaweedFS container `pilot-test-s3-tls` (the image playbooks/apply/seaweedfs-s3-apply.yml
+#     uses) that serves S3 over HTTPS only, published as host port 8443 (container 8333). No s3.json:
+#     the point is the transport, not authentication.
+#   - the bucket thanos_s3_bucket (default pilot-thanos-metrics), created through `weed shell` and
+#     matched against the whole listing line.
+#   - an /etc/hosts line `<ansible_host><TAB>s3-tls.pilot.test`, the exact line the prometheus and
+#     thanos-query playbooks pin themselves when thanos_s3_target_host is this node's address, so
+#     whichever runs first leaves the file as the other expects it (second run: changed=0).
+#
+# Rotation arm: `-e tls_s3_fixture_ca=ca2` re-points the server certificate at the second PKI,
+# restarts the TLS S3 and rewrites ca-bundle.pem (same path) with the second PKI's bundle. A
+# following prometheus and thanos-query apply must then restart the Sidecar, the Store Gateway and
+# the Compactor (Thanos reads ca_file only when it starts). `-e tls_s3_fixture_ca=ca1` goes back.
+#
+# Idempotent: every generated file is guarded with `creates:`, the active files are copied with
+# `copy` (changed only when the content differs) and the container restarts only when its
+# certificate or key file changed. Every change is skipped in --check, where docker and the
+# generated files do not exist yet on a fresh node; the read-only checks still run.
+#
+# Variables (all optional):
+#   tls_s3_fixture_ca           ca1 (default) or ca2: which PKI the server and ca-bundle.pem use
+#   tls_s3_fixture_dir          /etc/pilot-test/thanos-s3-tls
+#   tls_s3_fixture_name         s3-tls.pilot.test (the only SAN)
+#   tls_s3_fixture_port         8443
+#   tls_s3_fixture_container    pilot-test-s3-tls
+#   tls_s3_fixture_image        chrislusf/seaweedfs:4.37
+#   thanos_s3_bucket            pilot-thanos-metrics
+#
+# No secrets, no stage gate (playbooks/test/** is the test side of AGENTS.md section 4.0): the
+# target is whatever disposable inventory the caller names. docker must already be installed
+# (playbooks/apply/docker-apply.yml runs before this fixture in thanos-s3-tls-chain.yml).
+- name: "Fixture: an S3 endpoint that serves TLS only (private CA chain, SAN is a name)"
+  hosts: "{{ target_group | default('all') }}"
+  become: true
+  gather_facts: false
+  vars:
+    tls_s3_fixture_ca: ca1
+    tls_s3_fixture_dir: /etc/pilot-test/thanos-s3-tls
+    tls_s3_fixture_data_dir: /var/lib/pilot-test/thanos-s3-tls
+    tls_s3_fixture_name: s3-tls.pilot.test
+    tls_s3_fixture_port: 8443
+    tls_s3_fixture_container: pilot-test-s3-tls
+    tls_s3_fixture_image: "chrislusf/seaweedfs:4.37"
+    tls_s3_fixture_pkis: [ca1, ca2, wrong]
+  tasks:
+    - name: "Gate: the active PKI is ca1 or ca2"
+      ansible.builtin.assert:
+        that:
+          - tls_s3_fixture_ca in ['ca1', 'ca2']
+        fail_msg: "tls_s3_fixture_ca={{ tls_s3_fixture_ca }}: use ca1 or ca2 ('wrong' is only ever a bundle to be refused)."
+
+    - name: "Gate: openssl is on the target"
+      ansible.builtin.command:
+        argv: [openssl, version]
+      changed_when: false
+      check_mode: false
+
+    - name: "Ensure the fixture directory exists"
+      ansible.builtin.file:
+        path: "{{ tls_s3_fixture_dir }}"
+        state: directory
+        mode: "0755"
+      when: not ansible_check_mode
+
+    - name: "Ensure the TLS S3 data directory exists"
+      ansible.builtin.file:
+        path: "{{ tls_s3_fixture_data_dir }}"
+        state: directory
+        mode: "0755"
+      when: not ansible_check_mode
+
+    # Extension files are public data. basicConstraints pathlen:0 on the intermediate and
+    # serverAuth on the leaf make this a chain a real client would accept.
+    - name: "Write the certificate extension files"
+      ansible.builtin.copy:
+        dest: "{{ tls_s3_fixture_dir }}/{{ item.name }}"
+        content: "{{ item.content }}\n"
+        mode: "0644"
+      loop:
+        - name: root.ext
+          content: "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign"
+        - name: intermediate.ext
+          content: "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign"
+        - name: server.ext
+          content: "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{{ tls_s3_fixture_name }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: not ansible_check_mode
+
+    - name: "Generate each PKI's root certificate"
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -newkey
+          - ec
+          - -pkeyopt
+          - ec_paramgen_curve:prime256v1
+          - -nodes
+          - -keyout
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-root.key"
+          - -out
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-root.pem"
+          - -days
+          - "30"
+          - -subj
+          - "/CN=Pilot test root {{ item }}"
+          - -addext
+          - basicConstraints=critical,CA:TRUE
+          - -addext
+          - keyUsage=critical,keyCertSign,cRLSign
+        creates: "{{ tls_s3_fixture_dir }}/{{ item }}-root.pem"
+      loop: "{{ tls_s3_fixture_pkis }}"
+      when: not ansible_check_mode
+
+    - name: "Generate each PKI's intermediate key and request"
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -newkey
+          - ec
+          - -pkeyopt
+          - ec_paramgen_curve:prime256v1
+          - -nodes
+          - -keyout
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.key"
+          - -out
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.csr"
+          - -subj
+          - "/CN=Pilot test intermediate {{ item }}"
+        creates: "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.csr"
+      loop: "{{ tls_s3_fixture_pkis }}"
+      when: not ansible_check_mode
+
+    - name: "Sign each PKI's intermediate with its root"
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - x509
+          - -req
+          - -in
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.csr"
+          - -CA
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-root.pem"
+          - -CAkey
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-root.key"
+          - -CAcreateserial
+          - -out
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.pem"
+          - -days
+          - "30"
+          - -extfile
+          - "{{ tls_s3_fixture_dir }}/intermediate.ext"
+        creates: "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.pem"
+      loop: "{{ tls_s3_fixture_pkis }}"
+      when: not ansible_check_mode
+
+    - name: "Generate each PKI's server key and request"
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -newkey
+          - ec
+          - -pkeyopt
+          - ec_paramgen_curve:prime256v1
+          - -nodes
+          - -keyout
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-server.key"
+          - -out
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-server.csr"
+          - -subj
+          - "/CN={{ tls_s3_fixture_name }}"
+        creates: "{{ tls_s3_fixture_dir }}/{{ item }}-server.csr"
+      loop: "{{ tls_s3_fixture_pkis }}"
+      when: not ansible_check_mode
+
+    - name: "Sign each PKI's server certificate with its intermediate"
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - x509
+          - -req
+          - -in
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-server.csr"
+          - -CA
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.pem"
+          - -CAkey
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.key"
+          - -CAcreateserial
+          - -out
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-server.pem"
+          - -days
+          - "30"
+          - -extfile
+          - "{{ tls_s3_fixture_dir }}/server.ext"
+        creates: "{{ tls_s3_fixture_dir }}/{{ item }}-server.pem"
+      loop: "{{ tls_s3_fixture_pkis }}"
+      when: not ansible_check_mode
+
+    # The trust bundle a client needs when the server sends the leaf only: intermediate, then root.
+    - name: "Assemble each PKI's CA bundle (intermediate + root)"
+      ansible.builtin.command:
+        argv:
+          - sh
+          - -c
+          - 'cat "$0" "$1" > "$2"'
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-intermediate.pem"
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-root.pem"
+          - "{{ tls_s3_fixture_dir }}/{{ item }}-bundle.pem"
+        creates: "{{ tls_s3_fixture_dir }}/{{ item }}-bundle.pem"
+      loop: "{{ tls_s3_fixture_pkis }}"
+      when: not ansible_check_mode
+
+    # The files the TLS S3 and the clients actually use. The path of ca-bundle.pem never changes;
+    # a rotation rewrites its content.
+    - name: "Install the active server certificate"
+      ansible.builtin.copy:
+        src: "{{ tls_s3_fixture_dir }}/{{ tls_s3_fixture_ca }}-server.pem"
+        remote_src: true
+        dest: "{{ tls_s3_fixture_dir }}/server.pem"
+        mode: "0644"
+      register: tls_s3_fixture_cert
+      when: not ansible_check_mode
+
+    - name: "Install the active server key"
+      ansible.builtin.copy:
+        src: "{{ tls_s3_fixture_dir }}/{{ tls_s3_fixture_ca }}-server.key"
+        remote_src: true
+        dest: "{{ tls_s3_fixture_dir }}/server.key"
+        mode: "0600"
+      register: tls_s3_fixture_key
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: "Install the active CA bundle (ca-bundle.pem keeps its path across a rotation)"
+      ansible.builtin.copy:
+        src: "{{ tls_s3_fixture_dir }}/{{ tls_s3_fixture_ca }}-bundle.pem"
+        remote_src: true
+        dest: "{{ tls_s3_fixture_dir }}/ca-bundle.pem"
+        mode: "0644"
+      when: not ansible_check_mode
+
+    - name: "Run the TLS-only SeaweedFS S3 ({{ tls_s3_fixture_container }})"
+      community.docker.docker_container:
+        name: "{{ tls_s3_fixture_container }}"
+        image: "{{ tls_s3_fixture_image }}"
+        state: started
+        restart_policy: unless-stopped
+        restart: "{{ (tls_s3_fixture_cert | default({})) is changed or (tls_s3_fixture_key | default({})) is changed }}"
+        command: >-
+          server -dir=/data -s3 -ip.bind=0.0.0.0
+          -s3.cert.file=/tls/server.pem -s3.key.file=/tls/server.key
+        volumes:
+          - "{{ tls_s3_fixture_data_dir }}:/data"
+          - "{{ tls_s3_fixture_dir }}:/tls:ro"
+        ports:
+          - "{{ tls_s3_fixture_port }}:8333"
+      when: not ansible_check_mode
+
+    # Plain HTTP to the TLS port must be refused: the whole point of the fixture is that there is
+    # no clear-text endpoint. (curl exits 52/56 or prints 400 for an HTTP request to an HTTPS port.)
+    - name: "Wait for the TLS S3 to answer a handshake that verifies the chain"
+      ansible.builtin.command:
+        argv:
+          - curl
+          - -sS
+          - -o
+          - /dev/null
+          - -w
+          - "%{http_code}"
+          - --cacert
+          - "{{ tls_s3_fixture_dir }}/ca-bundle.pem"
+          - --resolve
+          - "{{ tls_s3_fixture_name }}:{{ tls_s3_fixture_port }}:127.0.0.1"
+          - "https://{{ tls_s3_fixture_name }}:{{ tls_s3_fixture_port }}/"
+      register: tls_s3_fixture_handshake
+      until: tls_s3_fixture_handshake.rc == 0 and tls_s3_fixture_handshake.stdout in ['200', '403']
+      retries: 30
+      delay: 2
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: "Read the buckets of the TLS S3"
+      community.docker.docker_container_exec:
+        container: "{{ tls_s3_fixture_container }}"
+        command: sh -c "echo 's3.bucket.list' | weed shell"
+      register: tls_s3_fixture_buckets
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: "Create the Thanos bucket in the TLS S3 when it is not listed"
+      community.docker.docker_container_exec:
+        container: "{{ tls_s3_fixture_container }}"
+        command: "sh -c \"echo 's3.bucket.create -name {{ thanos_s3_bucket | default('pilot-thanos-metrics') }}' | weed shell\""
+      when:
+        - not ansible_check_mode
+        - tls_s3_fixture_buckets.stdout is not search('^\s*' ~ ((thanos_s3_bucket | default('pilot-thanos-metrics')) | regex_escape) ~ '\s', multiline=True)
+
+    # The same line (and the same TAB) the prometheus and thanos-query playbooks pin for the alias
+    # when thanos_s3_target_host is this node's address.
+    - name: "Pin the S3 name to this node in /etc/hosts"
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ tls_s3_fixture_name }}$'
+        line: "{{ ansible_host | default(inventory_hostname) }}\t{{ tls_s3_fixture_name }}"
+        state: present
+      when: not ansible_check_mode
+
+    - name: "Prove the premise: the endpoint serves TLS only and the chain needs the intermediate"
+      ansible.builtin.command:
+        argv:
+          - sh
+          - -c
+          - |
+            set -u
+            url="$0"
+            resolve="$1"
+            good="$2"
+            # Verifies with the active bundle.
+            curl -sS -o /dev/null --cacert "$good" --resolve "$resolve" "$url" || exit 10
+            # Plain HTTP to the TLS port is not an S3 answer.
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --resolve "$resolve" "http://${url#https://}" 2>/dev/null || true)
+            [ "$code" != "200" ] || exit 11
+            # The root alone does not complete the chain when the server sends the leaf only.
+            curl -sS -o /dev/null --cacert "$3" --resolve "$resolve" "$url" 2>/dev/null && exit 12
+            exit 0
+          - "https://{{ tls_s3_fixture_name }}:{{ tls_s3_fixture_port }}/"
+          - "{{ tls_s3_fixture_name }}:{{ tls_s3_fixture_port }}:127.0.0.1"
+          - "{{ tls_s3_fixture_dir }}/ca-bundle.pem"
+          - "{{ tls_s3_fixture_dir }}/{{ tls_s3_fixture_ca }}-root.pem"
+      changed_when: false
+      when: not ansible_check_mode
