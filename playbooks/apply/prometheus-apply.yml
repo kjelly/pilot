@@ -235,6 +235,21 @@
         prometheus_scrape_configs: "{{ prometheus_scrape_configs | default(prometheus_default_scrape_configs) }}"
       tags: [always]
 
+    # An unset thanos_s3_insecure means "plain HTTP, as before"; anything else has to parse as a
+    # boolean. `| bool` turns "", null and a misspelling into false (plus a deprecation warning),
+    # which would silently switch a plain-HTTP site to TLS (restic-backup-apply.yml does the same
+    # for restic_backup_timer_enabled).
+    - name: "Gate: thanos_s3_insecure must be a boolean when it is set"
+      ansible.builtin.assert:
+        that:
+          - >-
+            thanos_s3_insecure is not defined
+            or (thanos_s3_insecure | string | lower) in ['true', 'false', 'yes', 'no', 'on', 'off', '1', '0']
+        fail_msg: >-
+          {{ inventory_hostname }}: thanos_s3_insecure={{ thanos_s3_insecure | default('') | to_json }} is not a
+          boolean. Use true (plain HTTP, the default) or false (TLS); leave it unset for the default.
+      tags: [always]
+
     # Values an operator may set in group_vars/host_vars (contract groupVars,
     # group_vars/<role>.example.yml). They are defaulted here instead of in
     # the play's vars:, which outrank group_vars/host_vars and silently
@@ -266,24 +281,50 @@
 
     # TLS to the object store (kjelly/pilot#575). thanos_s3_insecure defaults to true: plain
     # HTTP, what every earlier release rendered. A CA bundle only means something for a TLS
-    # endpoint, and it has to be a readable file on this host: it is copied into the Thanos
+    # endpoint, and it has to be a readable PEM file on this host: it is copied into the Thanos
     # config directory and mounted into the containers, which do not trust the host's store.
-    # prometheus-apply.yml and thanos-query-apply.yml must be given the same values
+    # prometheus-apply.yml and thanos-query-apply.yml carry these gates word for word
     # (TestRegression_ThanosObjstoreTLS keeps their handling equal).
     - name: "Gate: thanos_s3_ca_file needs a TLS S3 endpoint (thanos_s3_insecure: false)"
       ansible.builtin.assert:
         that:
           - (thanos_s3_ca_file | string | length == 0) or not (thanos_s3_insecure | bool)
         fail_msg: >-
-          thanos_s3_ca_file is set but thanos_s3_insecure is true, so Thanos would still talk
-          plain HTTP and never use the CA. Set thanos_s3_insecure: false, or clear thanos_s3_ca_file.
+          {{ inventory_hostname }}: thanos_s3_ca_file is set but thanos_s3_insecure is true, so Thanos would
+          still talk plain HTTP and never use the CA. Set thanos_s3_insecure: false, or clear thanos_s3_ca_file.
       tags: [always]
 
+    # follow: true, so a CA path that is a symlink (EL9's /etc/pki/tls/certs/ca-bundle.crt) is
+    # judged by what it points at, as Thanos and `copy` read it. A dangling link or a link to a
+    # directory is still refused below.
     - name: "Gate: the S3 CA bundle exists on this host"
       ansible.builtin.stat:
         path: "{{ thanos_s3_ca_file }}"
+        follow: true
+        get_checksum: true
+        checksum_algorithm: sha256
       register: thanos_s3_ca_stat
       when: thanos_s3_ca_file | string | length > 0
+      tags: [always]
+
+    # In a --check preview of a from-scratch site the CA is produced by an earlier playbook of
+    # site.yml (freeipa-client writes /etc/ipa/ca.crt only when it really runs), so "not there
+    # yet" is not an error then. Anything that IS there is judged exactly as in a real run, and
+    # a real run never skips a gate. The sha256 is what the rendered objstore.yml carries.
+    - name: "Resolve the S3 CA bundle facts (present, preview waiting for it, sha256)"
+      ansible.builtin.set_fact:
+        thanos_s3_ca_present: "{{ (thanos_s3_ca_file | string | length > 0) and ((thanos_s3_ca_stat.stat | default({})).exists | default(false) | bool) }}"
+        thanos_s3_ca_preview_pending: "{{ (ansible_check_mode | bool) and (thanos_s3_ca_file | string | length > 0) and not ((thanos_s3_ca_stat.stat | default({})).exists | default(false) | bool) }}"
+        thanos_s3_ca_sha256: "{{ (thanos_s3_ca_stat.stat | default({})).checksum | default('pending-an-earlier-playbook') }}"
+      tags: [always]
+
+    - name: "Preview: the S3 CA bundle is expected from an earlier playbook, not checked yet"
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: thanos_s3_ca_file {{ thanos_s3_ca_file }} does not exist yet. In a --check
+          preview a CA that an earlier playbook produces is not an error; a real run fails here
+          unless the file exists, is non-empty and holds a PEM certificate.
+      when: thanos_s3_ca_preview_pending | bool
       tags: [always]
 
     - name: "Gate: the S3 CA bundle is a readable regular file"
@@ -292,8 +333,34 @@
           - thanos_s3_ca_stat.stat.exists
           - thanos_s3_ca_stat.stat.isreg
           - thanos_s3_ca_stat.stat.size > 0
-        fail_msg: "thanos_s3_ca_file {{ thanos_s3_ca_file }} is not a non-empty regular file on this host."
-      when: thanos_s3_ca_file | string | length > 0
+        fail_msg: >-
+          {{ inventory_hostname }}: thanos_s3_ca_file {{ thanos_s3_ca_file }} is not a non-empty regular
+          file on this host (a symlink is followed; a missing file, a directory, a dangling link
+          and an empty file are refused).
+      when: (thanos_s3_ca_file | string | length > 0) and not (thanos_s3_ca_preview_pending | bool)
+      tags: [always]
+
+    # Thanos reads ca_file as PEM and refuses anything else only when its client is created
+    # (DER: "unable to use specified CA cert"), long after this apply reported success.
+    - name: "Gate: read the S3 CA bundle for PEM certificate blocks"
+      ansible.builtin.command:
+        argv: [grep, -a, -q, -F, -e, "-----BEGIN CERTIFICATE-----", "--", "{{ thanos_s3_ca_file }}"]
+      register: thanos_s3_ca_pem
+      changed_when: false
+      failed_when: thanos_s3_ca_pem.rc > 1
+      check_mode: false
+      when: thanos_s3_ca_present | bool
+      tags: [always]
+
+    - name: "Gate: the S3 CA bundle holds a PEM certificate"
+      ansible.builtin.assert:
+        that:
+          - thanos_s3_ca_pem.rc == 0
+        fail_msg: >-
+          {{ inventory_hostname }}: thanos_s3_ca_file {{ thanos_s3_ca_file }} has no "-----BEGIN CERTIFICATE-----"
+          block. Thanos only reads a PEM bundle (convert a DER certificate with
+          `openssl x509 -inform der -in <file> -out <file>.pem`).
+      when: thanos_s3_ca_present | bool
       tags: [always]
 
     # Auto-fallback for the common single-inventory case: if the caller left
@@ -1495,10 +1562,16 @@
           when: objstore_yml_stat.stat.exists and objstore_yml_stat.stat.isdir
 
         # The containers do not read the host's trust store (kjelly/pilot#575): the CA bundle is
-        # copied next to objstore.yml and the directory is mounted read-only. A directory, not a
-        # single file, so a replaced bundle is seen by the container without the inode problem
-        # objstore.yml has (see the mount-drift check below). The directory is always there, so
-        # adding or dropping a CA never changes the container's volumes.
+        # copied next to objstore.yml and its directory is mounted read-only. Thanos reads
+        # ca_file ONCE, when it starts (objstore exthttp.NewTLSConfig), and
+        # tasks/container-file-mount-drift.yml skips directory mounts, so nothing would restart a
+        # container after the CA is rotated. The rotation is therefore recorded in objstore.yml,
+        # a single-file mount that check does cover: its first line is a comment carrying the
+        # CA's sha256, so a new CA gives objstore.yml a new inode and content, and every
+        # container that mounts it restarts (this run, or the next one if --tags/a failure
+        # skipped the restart), including the second role on a host that runs prometheus and
+        # thanos-query, whose own `copy` of the CA then reports ok. The directory is always
+        # there, so adding or dropping a CA never changes the container's volumes.
         - name: "Ensure the Thanos S3 CA directory exists"
           ansible.builtin.file:
             path: "{{ thanos_config_dir }}/s3-ca"
@@ -1525,6 +1598,9 @@
             dest: "{{ thanos_config_dir }}/objstore.yml"
             mode: "0644"
             content: |
+              {% if thanos_s3_ca_file | string | length > 0 %}
+              # pilot: thanos S3 CA sha256 {{ thanos_s3_ca_sha256 }}
+              {% endif %}
               type: S3
               config:
                 bucket: "{{ thanos_s3_bucket }}"

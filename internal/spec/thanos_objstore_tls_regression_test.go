@@ -2,7 +2,6 @@ package spec
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,15 +19,24 @@ var thanosObjstorePlaybooks = []struct{ id, playbook string }{
 	{"thanos-query", "thanos-query-apply.yml"},
 }
 
+// thanosTLSGatePrefixes are the tasks that judge thanos_s3_insecure and thanos_s3_ca_file, in the
+// order both playbooks run them. They are identical in prometheus-apply.yml and thanos-query-apply.yml.
+var thanosTLSGatePrefixes = []string{
+	"Gate: thanos_s3_insecure must be a boolean",
+	"Gate: thanos_s3_ca_file needs a TLS S3 endpoint",
+	"Gate: the S3 CA bundle exists on this host",
+	"Resolve the S3 CA bundle facts",
+	"Preview: the S3 CA bundle is expected",
+	"Gate: the S3 CA bundle is a readable regular file",
+	"Gate: read the S3 CA bundle for PEM certificate blocks",
+	"Gate: the S3 CA bundle holds a PEM certificate",
+}
+
 func isThanosTLSTask(name string) bool {
 	if isDefaultsTask(name) {
 		return true
 	}
-	for _, prefix := range []string{
-		"Gate: thanos_s3_ca_file needs a TLS S3 endpoint",
-		"Gate: the S3 CA bundle exists on this host",
-		"Gate: the S3 CA bundle is a readable regular file",
-	} {
+	for _, prefix := range thanosTLSGatePrefixes {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
@@ -47,9 +55,7 @@ func writeCA(t *testing.T, body string) string {
 
 // The defaults keep the old behavior, and each gate refuses the setting it exists for.
 func TestRegression_ThanosObjstoreTLSInputsAndGates(t *testing.T) {
-	if _, err := exec.LookPath("ansible-playbook"); err != nil {
-		t.Skip(err)
-	}
+	requireAnsible(t)
 	ca := writeCA(t, "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
 	empty := writeCA(t, "")
 	for _, tc := range []struct {
@@ -90,7 +96,7 @@ func TestRegression_ThanosObjstoreTLSInputsAndGates(t *testing.T) {
 }
 
 func isThanosObjstoreRenderTask(name string) bool {
-	if isDefaultsTask(name) {
+	if isThanosTLSTask(name) {
 		return true
 	}
 	for _, prefix := range []string{
@@ -109,9 +115,7 @@ func isThanosObjstoreRenderTask(name string) bool {
 // What lands in objstore.yml and the CA directory, through Ansible, for each combination, including
 // dropping a CA that was installed before (AGENTS.md 5.14: the removal path is tested like the add path).
 func TestRegression_ThanosObjstoreTLSRender(t *testing.T) {
-	if _, err := exec.LookPath("ansible-playbook"); err != nil {
-		t.Skip(err)
-	}
+	requireAnsible(t)
 	const caBody = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 	for _, tc := range []struct {
 		name         string
@@ -212,6 +216,30 @@ func TestRegression_ThanosObjstoreTLSRender(t *testing.T) {
 // bundle changes; the two roles declare the two inputs the same way; and nothing renders a literal
 // `insecure: true` any more.
 func TestRegression_ThanosObjstoreTLSMountsAndContracts(t *testing.T) {
+	// The gates, the CA install and the objstore.yml render are the same tasks in both playbooks:
+	// a host with both roles shares one config directory, so a difference is rewritten by the
+	// other playbook on every run (or hides a CA rotation from it).
+	tlsTask := func(name string) bool {
+		if isThanosObjstoreRenderTask(name) {
+			return !isDefaultsTask(name)
+		}
+		return false
+	}
+	var rendered [2][]byte
+	for i, pb := range thanosObjstorePlaybooks {
+		tasks := pickTasks(loadFirstPlay(t, pb.playbook), tlsTask)
+		if len(tasks) != len(thanosTLSGatePrefixes)+4 {
+			t.Errorf("%s: %d TLS gate/install/render tasks, want %d", pb.playbook, len(tasks), len(thanosTLSGatePrefixes)+4)
+		}
+		raw, err := yaml.Marshal(tasks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rendered[i] = raw
+	}
+	if string(rendered[0]) != string(rendered[1]) {
+		t.Errorf("prometheus-apply.yml and thanos-query-apply.yml handle thanos_s3_insecure/thanos_s3_ca_file differently:\n%s\n----\n%s", rendered[0], rendered[1])
+	}
 	for _, pb := range thanosObjstorePlaybooks {
 		raw, err := os.ReadFile("../../playbooks/apply/" + pb.playbook)
 		if err != nil {
