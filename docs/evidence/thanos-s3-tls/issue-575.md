@@ -1270,7 +1270,7 @@ The container log lines quoted in F1, F6 and F7 (`unknown authority`, the IP-SAN
 
 Facts recorded on that node: `/etc/resolv.conf` is a symlink to `/run/systemd/resolve/stub-resolv.conf` (a 127.0.0.53 stub resolver). The containers' own `/etc/resolv.conf` is the one Docker generates, and the name `s3-tls.pilot.test` resolves inside them through the `etc_hosts` entry the playbooks add for `thanos_s3_alias` (the alias path), not through DNS.
 
-A first attempt of the chain on the preceding candidate (`ac10c359`) failed inside the test fixture, not in a playbook under test: the TLS-only SeaweedFS runs as uid 1000 and could not read a root-owned `0600` server key, so every handshake failed. The fixture now installs that one throwaway key `0644`; the candidate above is the first one with that fix.
+A first attempt of the chain on the preceding candidate (`ac10c359`) failed inside the test fixture, not in a playbook under test: the TLS-only SeaweedFS runs as uid 1000 and could not read a root-owned `0600` server key, so every handshake failed. The fixture now installs that one throwaway key `0644`; `7a6c05e0` was the first candidate with that fix, and the candidate of this record (`f4fe7541`) contains it.
 
 ## Not covered / limits (fill in)
 
