@@ -45,12 +45,35 @@ thanos_s3_target_host: ""
 # 走外部 S3 時,取消註解並覆寫(此時上面的 thanos_s3_target_host 留空即可):
 # thanos_s3_endpoint: "s3.internal.example.com:443"
 
-# TLS 到物件儲存(kjelly/pilot#575):預設 true = 明文 HTTP(與舊版相同)。S3 只提供 TLS
-# (企業內部物件儲存、NAS 常見)時設 false。Thanos 容器不信任主機的 trust store,憑證若由
-# 私有 CA(例如 FreeIPA CA)簽發,還要用 thanos_s3_ca_file 指到這台主機上的 CA bundle
-# (一份非空的一般檔案,例如 /etc/ipa/ca.crt):pilot 會複製到 Thanos 設定目錄並唯讀掛進
-# Thanos 容器。憑證通常只有主機名稱 SAN,所以 thanos_s3_endpoint 要寫主機名稱,不能寫 IP。
-# 這兩個值必須跟 prometheus.example.yml 與 thanos-query.example.yml 的另一邊相同。
+# TLS 到物件儲存(kjelly/pilot#575、#611):預設 true = 明文 HTTP(與舊版相同)。S3 只提供 TLS
+# (企業內部物件儲存、NAS 常見)時設 false。thanos_s3_insecure 只能是 true/false/yes/no/on/off/1/0
+# 或不設;空字串、null、拼錯的值會在任何變更之前被拒絕(不會被默默當成 false)。
+#
+# Thanos 容器不信任主機的 trust store,憑證若由私有 CA(例如 FreeIPA CA)簽發,還要用
+# thanos_s3_ca_file 指到這台主機上的 CA bundle(例如 /etc/ipa/ca.crt)。pilot 會複製到
+# /etc/pilot/thanos/s3-ca/ca.crt,以唯讀目錄掛進 Thanos 容器。規則:
+#   - 檔案必須是非空、含 PEM 憑證(-----BEGIN CERTIFICATE-----)的一般檔案;symlink 會被跟隨
+#     (EL9 的 /etc/pki/tls/certs/ca-bundle.crt 是 symlink,可以用),DER 格式、空檔、目錄、
+#     指到不存在檔案的 symlink 都在任何變更之前被拒絕。多張憑證串在同一個 PEM 檔可以。
+#   - ca_file 是「取代」系統信任,不是附加:要同時信任公開 CA 與私有 CA,把兩者串成同一個檔。
+#     server 只送 leaf 憑證時,bundle 要含 intermediate CA(只放 root 不夠,
+#     "x509: certificate signed by unknown authority")。
+#   - thanos_s3_endpoint 必須是主機名稱,不能是 IP:憑證通常只有 DNS 名稱 SAN,用 IP 時 Thanos
+#     報 "x509: cannot validate certificate for <IP> because it doesn't contain any IP SANs"。
+#     objstore 設定沒有 server_name 可以覆寫。走 thanos_s3_alias 模式時,憑證的 SAN 必須含
+#     thanos_s3_alias 這個名稱。
+#   - 容器內必須能解析端點的主機名稱(前提,pilot 不替真實 DNS 名稱處理):容器用 Docker
+#     內建 DNS,繼承主機的 resolver 設定。不想依賴 DNS 時用別名路徑(kjelly/pilot#506):
+#       thanos_s3_alias: "<憑證 SAN 的名稱>"
+#       thanos_s3_endpoint: "<憑證 SAN 的名稱>:<port>"
+#       thanos_s3_target_host: "<S3 的 IP>"
+#     pilot 會把別名 pin 進主機的 /etc/hosts 與每個 Thanos 容器的 etc_hosts。
+#   - 每台跑 Sidecar、Store、Compactor 的主機都要有這個 CA 檔(路徑可以不同),thanos_s3_insecure
+#     與 thanos_s3_ca_file 在 prometheus.example.yml 與 thanos-query.example.yml 的兩邊必須一致。
+#   - 第一次升級套用到已經在跑的 Thanos 容器時,容器會因為新增的掛載與指紋被重建一次。
+#   - CA 輪替(同一路徑換新內容)靠 objstore.yml 第一行的指紋註解
+#     `# pilot: thanos S3 CA sha256 <hex>` 觸發容器重啟:Thanos 只在啟動時讀 CA 檔,
+#     只換檔案不會生效。objstore.yml 不能多加任何欄位(Thanos 嚴格解析,未知欄位會拒絕啟動)。
 # thanos_s3_insecure: false
 # thanos_s3_ca_file: "/etc/ipa/ca.crt"
 
