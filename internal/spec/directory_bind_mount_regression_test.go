@@ -138,8 +138,7 @@ func readOnlyDirMounts(args map[string]any) []string {
 // readOnlyDirMountSites counts read-only directory mounts per "<file>::<container path or variable>".
 func readOnlyDirMountSites(doc any, file string) map[string]int {
 	sites := map[string]int{}
-	var collect func(list any)
-	collect = func(list any) {
+	collect := func(list any) {
 		walkTaskTree(list, nil, func(task map[string]any, _ []string) {
 			args := dockerContainerArgs(task)
 			if args == nil {
