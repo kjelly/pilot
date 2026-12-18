@@ -28,8 +28,8 @@ import (
 // rsyslogd.
 //
 // The real rsyslogd comes in two kinds (kjelly/pilot#628). A daemon with the
-// CVE-2026-92709 hardening (upstream f3aa2ca "omfile: Harden dynafile default
-// containment", 8.2608.0; Ubuntu backported it to 8.2512.0-1ubuntu4.5 and
+// CVE-2026-92709 hardening (upstream commit f3aa2ca "omfile: harden dynafile
+// default containment"; Ubuntu backported it to 8.2512.0-1ubuntu4.5 and
 // 8.2312.0-3ubuntu9.7, and `rsyslogd -v` still prints 8.2512.0 / 8.2312.0)
 // contains every dynaFile path below the fixed prefix of its template: a record
 // whose path would leave it is DROPPED, with "omfile: dynafile path traversal

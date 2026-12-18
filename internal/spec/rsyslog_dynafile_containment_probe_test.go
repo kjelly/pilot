@@ -12,9 +12,9 @@ import (
 	"github.com/kjelly/pilot/internal/execfile"
 )
 
-// A rsyslogd that carries the CVE-2026-92709 hardening (upstream f3aa2ca,
-// "omfile: Harden dynafile default containment", released in 8.2608.0 and
-// backported by Ubuntu as 8.2512.0-1ubuntu4.5 and 8.2312.0-3ubuntu9.7)
+// A rsyslogd that carries the CVE-2026-92709 hardening (upstream commit
+// f3aa2ca, "omfile: harden dynafile default containment", backported by Ubuntu
+// as 8.2512.0-1ubuntu4.5 and 8.2312.0-3ubuntu9.7)
 // DROPS a record whose expanded dynaFile path leaves the template's fixed
 // prefix, so the pre-#363 receiver can no longer be seen to escape on it.
 // The same change adds the action parameter below, which opts an action out;
@@ -88,10 +88,10 @@ rsyslogd: End of config validation run. Bye.
 rsyslogd: End of config validation run. Bye.
 `
 	uncontainedDaemonOutput = `rsyslogd: version 8.2512.0, config validation run (level 1), master config probe.conf
-rsyslogd: error during parsing file probe.conf, on or before line 1: parameter 'dynafile.dangerousPermitPathEscape' not known -- typo in config file? [v8.2512.0 try https://www.rsyslog.com/e/2207 ]
+rsyslogd: error during parsing file probe.conf, on or before line 2: parameter 'dynafile.dangerousPermitPathEscape' not known -- typo in config file? [v8.2512.0 try https://www.rsyslog.com/e/2207 ]
 `
 	otherUnknownParameterOutput = `rsyslogd: version 8.2512.0, config validation run (level 1), master config probe.conf
-rsyslogd: error during parsing file probe.conf, on or before line 1: parameter 'bogusparam' not known -- typo in config file? [v8.2512.0 try https://www.rsyslog.com/e/2207 ]
+rsyslogd: error during parsing file probe.conf, on or before line 2: parameter 'bogusparam' not known -- typo in config file? [v8.2512.0 try https://www.rsyslog.com/e/2207 ]
 `
 )
 
