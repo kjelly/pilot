@@ -1,4 +1,4 @@
-# freeipa-access-drift-probe: empty sudo/HBAC listing (issue #75) — live run of candidate 273e0d21, 2026-12-18
+# freeipa-access-drift-probe: empty sudo/HBAC listing (issue #75) — live run of candidate d4dd6611, 2026-12-18
 
 This record covers the change that makes the drift probe (`playbooks/check/freeipa-access-drift-probe.yml`, behind
 `pilot access drift`, `pilot identity drift` and `pilot access health`) read an `ipa hbacrule-find` or
@@ -10,14 +10,14 @@ read-only `playbooks/check` playbook, not an apply playbook, so there is no appl
 
 | Item | Value |
 |---|---|
-| Candidate | `273e0d21816023d35ebd73cf268e9647abed5b5a` (tree `7ba32c35312c956b501c1e9e381553f0ebe4d34f`), run from a clean read-only `git archive` export of that commit; every `pilot` and `ansible-playbook` command ran from the export. Base for the contrast arm: `635ed3ce9568af1d45c7504baf868d80b7486143`, built the same way |
-| Run window | 2026-12-18 03:22–03:45 UTC. Operator: a coding agent on the maintainer's workstation |
+| Candidate | `d4dd6611e47dcc87c93c51a55603dfded5670e8b` (tree `a2e0fca5fe4fd5a6075a97fbced03c654f4cce98`), run from a clean read-only `git archive` export of that commit; every `pilot` and `ansible-playbook` command ran from the export. Base for the contrast arm: `635ed3ce9568af1d45c7504baf868d80b7486143`, built the same way. **The arms were run twice on the same server**, first on the earlier candidate `273e0d21816023d35ebd73cf268e9647abed5b5a` (tree `7ba32c35312c956b501c1e9e381553f0ebe4d34f`) and again, with the same results in every arm, on `d4dd6611`. The two commits differ only in a Go test file, an allowlist test file, `AGENTS.md` and this record; `playbooks/check/freeipa-access-drift-probe.yml` and the two include files below are byte-identical in both (the hashes below are the same blobs). The tables describe the second run; the first run's only deviation is the one listed under "Deviations" |
+| Run window | 2026-12-18 03:22–03:45 UTC (first run) and about 03:50–04:01 UTC (second run). Operator: a coding agent on the maintainer's workstation |
 | Controller | ansible-core 2.19.2, go1.26.8; `pilot` built from each export with `-buildvcs=false` |
 | Target | One new `pilot vm-target`, 2 vCPU, 4096 MiB, 30 GiB, from the `almalinux-9` golden image (sha256 `b780998adca7c69ff6dbd41a05b51769ef6ab6708a7defbd286195186fbcc8ac`): AlmaLinux 9.8, `ipa-server` `4.13.4-1.el9_9.2`, `389-ds-base` `2.9.0-6.el9_9`, realm `IPA.PILOT.INTERNAL`, server `ipa1.ipa.pilot.internal`. Installed with `freeipa-server-apply.yml` (ok=61 changed=16 failed=0 skipped=7), 9 of 9 `ipactl` services running, then snapshotted. The VM was created with `--hosts freeipa-server`, so the inventory has the server in group `freeipa-server` and no `target_group` override is used |
 | Inputs | A sandbox vault vars file outside the repository supplying `ipa_admin_password` (only the key name was listed; the value was never printed), passed as `--vars-file`. A scratch roster outside the repository: `schema_version: 2`, the admin principal with the password as a template of the vault value, no users, no groups |
 | Verdict | **PASS** for every arm below. One deviation that did not come from the candidate (a stale SSH control socket after a snapshot rollback), under "Deviations" |
 
-## Execution-affecting file hashes (sha256, from the candidate commit)
+## Execution-affecting file hashes (sha256, identical in both candidates)
 
 | File | SHA-256 |
 |---|---|
