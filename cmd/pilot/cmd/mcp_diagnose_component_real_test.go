@@ -142,6 +142,37 @@ func TestRealAnsible_DockerInspectStepRunsAndIsClassified(t *testing.T) {
 	})
 }
 
+// The container name is quoted in the docker commands as the commands they
+// replaced quoted it: a name that got past the contract linter's rule (the first
+// line of defence) still arrives as ONE argv element, never as a second option
+// or a second word. A real ansible-core splits the string the way the quoting
+// is written for, so what the fake docker records is what Docker would get.
+func TestRealAnsible_DockerNameIsOneArgvElement(t *testing.T) {
+	const name = "name with spaces;--all"
+	tools := newFakeHostTools(t, "printf '[]\\n'\nexit 1\n", "")
+	spec := diagnose.ComponentSpec{RuntimeKind: "docker", RuntimeName: name, LogsSource: "docker"}
+	inspect := diagnose.DockerInspectStep(name)
+	logs, ok := diagnose.ComponentLogsStep(spec, []diagnose.StepResult{{Step: inspect, Result: diagnose.AdHocResult{RCKnown: true, Stdout: dcgmFixture(t, "inspect-running.json")}}})
+	if !ok {
+		t.Fatal("no logs step")
+	}
+	runRealDiagnoseSteps(t, []diagnose.Step{inspect, logs}, 20*time.Second)
+	calls := tools.dockerCalls(t)
+	if len(calls) != 2 {
+		t.Fatalf("docker calls = %v", calls)
+	}
+	for _, call := range calls {
+		if call[len(call)-1] != name {
+			t.Errorf("the container name did not arrive as one last argv element: %q", call)
+		}
+		for _, a := range call[:len(call)-1] {
+			if strings.Contains(a, "name with") || a == "--all" || a == "spaces;--all" {
+				t.Errorf("the name leaked into another argv element %q: %q", a, call)
+			}
+		}
+	}
+}
+
 // docker logs: the argv is exactly the documented one (no `2>&1`, no shell),
 // and the container's output, which docker prints on its own stderr, is read.
 func TestRealAnsible_DockerLogsStepReadsBothStreams(t *testing.T) {
@@ -200,6 +231,42 @@ func TestRealAnsible_NvidiaSMIStepIsBoundedAndClassified(t *testing.T) {
 	}
 }
 
+// The probe starts `timeout`, not nvidia-smi. With a real ansible-core, a host
+// that has nvidia-smi but not `timeout` must not be reported as one that lacks
+// nvidia-smi: Ansible cannot start the command at all and nvidia-smi was never
+// run. PATH holds the ansible entry points and a fake nvidia-smi, and no
+// `timeout`.
+func TestRealAnsible_MissingTimeoutIsNotAMissingNvidiaSMI(t *testing.T) {
+	requireRealAnsible(t)
+	dir := t.TempDir()
+	for _, tool := range []string{"ansible", "ansible-playbook", "ansible-inventory"} {
+		real, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatalf("%s: %v", tool, err)
+		}
+		if err := os.Symlink(real, filepath.Join(dir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte("#!/bin/sh\nprintf '%s\\n' 'GPU 0: Fixture GPU (UUID: GPU-00000000-0000-0000-0000-000000000000)'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if _, err := exec.LookPath("timeout"); err == nil {
+		t.Skip("a `timeout` is on the restricted PATH; the missing-launcher case cannot be built here")
+	}
+	steps := diagnose.AcceleratorSteps("nvidia", 9*time.Second)
+	results := runRealDiagnoseSteps(t, steps[1:], 9*time.Second)
+	r := results[0].Result
+	if !r.CommandStartFailed {
+		t.Fatalf("a launcher that is not on PATH was not reported as a command start failure: %+v", r)
+	}
+	got := diagnose.ObserveAccelerator("nvidia", diagnose.AdHocResult{RCKnown: true, Stdout: "620.73.04\n"}, r)
+	if got.SMI.Status != diagnose.StatusUnknown || !strings.Contains(got.SMI.Reason, "`timeout`") {
+		t.Fatalf("nvidia-smi status = %q (%s), want unknown naming timeout; result=%+v", got.SMI.Status, got.SMI.Reason, r)
+	}
+}
+
 // ss against a real listening socket and a closed port.
 func TestRealAnsible_ListenStepSeesARealSocket(t *testing.T) {
 	requireDiagnoseTool(t, "ss")
@@ -207,7 +274,7 @@ func TestRealAnsible_ListenStepSeesARealSocket(t *testing.T) {
 	closed := closedLoopbackPort(t)
 	results := runRealDiagnoseSteps(t, []diagnose.Step{diagnose.ListenStep(port), diagnose.ListenStep(closed)}, 20*time.Second)
 
-	spec := diagnose.ListenSpec{Endpoint: "metrics", PortVar: "p", Port: port, PortSource: "inventory", PortNote: "n"}
+	spec := diagnose.ListenSpec{Endpoint: "metrics", PortVar: "p", Port: port, PortSource: "inventory", PortBasis: "n"}
 	open := diagnose.ObserveListen(spec, results[0].Result, nil)
 	if open.HostSocket.Status != diagnose.StatusOK || len(open.HostSocket.Addresses) == 0 || !strings.HasSuffix(open.HostSocket.Addresses[0], fmt.Sprintf(":%d", port)) {
 		t.Fatalf("listening socket = %+v result=%+v", open.HostSocket, results[0].Result)

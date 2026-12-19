@@ -27,17 +27,17 @@ func TestComponentLogsStep_WindowFollowsTheContainerState(t *testing.T) {
 		ok      bool
 	}{
 		{"running container: the last lookback up to now", runtimeResult(t, "inspect-running.json"),
-			"docker logs --timestamps --since 1800s --tail 50 pilot-dcgm-exporter", true},
+			"docker logs --timestamps --since 1800s --tail 50 'pilot-dcgm-exporter'", true},
 		// The container exited 2026-12-04T01:22:51.204381096Z (real capture):
 		// the window is the lookback BEFORE that exit, so the output of the run
 		// that failed is read even when it failed hours ago.
 		{"exited container: the lookback before its last exit", runtimeResult(t, "inspect-exited-0.json"),
-			"docker logs --timestamps --since 2026-12-04T00:52:51.204381096Z --until 2026-12-04T01:22:51.204381096Z --tail 50 pilot-dcgm-exporter", true},
+			"docker logs --timestamps --since 2026-12-04T00:52:51.204381096Z --until 2026-12-04T01:22:51.204381096Z --tail 50 'pilot-dcgm-exporter'", true},
 		{"created container has no exit: relative window", runtimeResult(t, "inspect-created.json"),
-			"docker logs --timestamps --since 1800s --tail 50 pilot-dcgm-exporter", true},
+			"docker logs --timestamps --since 1800s --tail 50 'pilot-dcgm-exporter'", true},
 		{"absent container: nothing to read", []StepResult{absentInspectResult(t, testContainer)}, "", false},
 		{"inspect that could not be answered still tries the log", []StepResult{{Step: Step{ID: "runtime-state"}, Result: AdHocResult{Unreachable: true}}},
-			"docker logs --timestamps --since 1800s --tail 50 pilot-dcgm-exporter", true},
+			"docker logs --timestamps --since 1800s --tail 50 'pilot-dcgm-exporter'", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,5 +223,50 @@ func TestEvidenceView_DockerLogs(t *testing.T) {
 	failed := AdHocResult{RCKnown: true, RC: 1, Stderr: string(readTestdata(t, "dcgm/docker-no-such-container.stderr"))}
 	if got := EvidenceView(StepResult{Step: step, Result: failed}); got.Stderr != failed.Stderr {
 		t.Fatalf("docker's own error text was changed: %+v", got)
+	}
+}
+
+// The evidence of a log read is the lines the diagnosis kept, not whatever fits
+// the line count: fifty maximum-size lines are about 50 KiB, more than
+// LogMaxBytes, and the step evidence used to carry all of them next to a logs
+// section that carried 16 KiB (kjelly/pilot#632 review). Both are built from
+// keepLogLines now, so the evidence is the section's lines, and when the byte
+// limit dropped some, the evidence says how many.
+func TestEvidenceView_DockerLogsHoldsNoMoreThanTheDiagnosisKeeps(t *testing.T) {
+	step := Step{ID: "recent-errors", Evidence: EvidenceDockerLogs, Subject: testContainer}
+	var many []string
+	for i := 0; i < LogTailLines; i++ {
+		many = append(many, fmt.Sprintf("2026-12-17T06:00:%02d.000000000Z %03d %s", i, i, strings.Repeat("x", LogMaxLineBytes-40)))
+	}
+	r := logResult("", strings.Join(many, "\n"))
+	section := ParseDockerLogs(dcgmSpec(), ContainerSection{Running: true}, r)
+	if !section.Truncated || strings.Join(section.TruncatedBy, ",") != "line_limit,byte_limit" {
+		t.Fatalf("section = truncated %v by %v; the fixture does not exceed the byte limit", section.Truncated, section.TruncatedBy)
+	}
+	sectionBytes := len(strings.Join(section.Lines, "\n"))
+	if sectionBytes > LogMaxBytes {
+		t.Fatalf("the section keeps %d bytes, over %d", sectionBytes, LogMaxBytes)
+	}
+
+	view := EvidenceView(StepResult{Step: step, Result: r})
+	lines := strings.Split(view.Stdout, "\n")
+	if !strings.HasPrefix(lines[0], "[pilot omitted ") || !strings.Contains(lines[0], fmt.Sprintf("%d-byte log limit", LogMaxBytes)) {
+		t.Fatalf("the evidence does not say lines were dropped: %q", lines[0])
+	}
+	var omitted int
+	if _, err := fmt.Sscanf(lines[0], "[pilot omitted %d older log lines", &omitted); err != nil || omitted != LogTailLines-len(section.Lines) {
+		t.Fatalf("omitted %d (%v), want %d: %q", omitted, err, LogTailLines-len(section.Lines), lines[0])
+	}
+	if strings.Join(lines[1:], "\n") != strings.Join(section.Lines, "\n") {
+		t.Fatalf("the evidence is not the lines the diagnosis kept: %d lines against %d", len(lines)-1, len(section.Lines))
+	}
+	if len(view.Stdout) > LogMaxBytes+len(lines[0])+1 {
+		t.Fatalf("the evidence holds %d bytes, over the %d-byte log limit plus its one-line note", len(view.Stdout), LogMaxBytes)
+	}
+
+	// Within the limit nothing is dropped and nothing is added.
+	small := logResult("", strings.Join(many[:5], "\n"))
+	if v := EvidenceView(StepResult{Step: step, Result: small}); strings.Contains(v.Stdout, "[pilot omitted") || len(strings.Split(v.Stdout, "\n")) != 5 {
+		t.Fatalf("a read inside the limits was changed: %q", v.Stdout)
 	}
 }

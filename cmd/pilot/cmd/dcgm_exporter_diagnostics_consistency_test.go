@@ -167,7 +167,7 @@ func dcgmDiagnosticsDrift(c contract.Contract, playbook []byte) []string {
 	}
 
 	// The diagnosis inspects the container the playbook starts, as a docker runtime.
-	if rs := diagnose.RuntimeStateStep(d.Runtime.Kind, d.Runtime.Name); rs == nil || !strings.HasSuffix(rs.Command, " "+playContainer) {
+	if rs := diagnose.RuntimeStateStep(d.Runtime.Kind, d.Runtime.Name); rs == nil || !strings.HasSuffix(rs.Command, " '"+playContainer+"'") {
 		fail("the runtime-state step does not inspect %q", playContainer)
 	}
 	// Basic Auth and a variable host port make a fixed readiness URL wrong.

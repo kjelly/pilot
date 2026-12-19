@@ -55,7 +55,9 @@ type LogsSection struct {
 // container that is not running ends at its last exit (`--since`/`--until`
 // from State.FinishedAt): a container that crashed an hour ago has nothing in
 // the last 30 minutes, and that would read as a quiet, healthy log. Every
-// value in the command is a number or a timestamp pilot formatted itself.
+// value in the command is a number or a timestamp pilot formatted itself,
+// except the container name: the contract linter restricts it, and it is quoted
+// as one argv element here too (shlexQuote).
 func ComponentLogsStep(spec ComponentSpec, results []StepResult) (step Step, ok bool) {
 	if spec.LogsSource != "docker" || spec.RuntimeKind != "docker" || spec.RuntimeName == "" {
 		return Step{}, false
@@ -66,7 +68,7 @@ func ComponentLogsStep(spec ComponentSpec, results []StepResult) (step Step, ok 
 	}
 	flags, _ := logWindow(spec, obs.Section)
 	return Step{ID: "recent-errors", Description: "bounded recent container log tail", Module: "command",
-		Command:  fmt.Sprintf("docker logs --timestamps %s --tail %d %s", flags, LogTailLines, spec.RuntimeName),
+		Command:  fmt.Sprintf("docker logs --timestamps %s --tail %d %s", flags, LogTailLines, shlexQuote(spec.RuntimeName)),
 		Evidence: EvidenceDockerLogs, Subject: spec.RuntimeName}, true
 }
 
@@ -124,20 +126,33 @@ func ParseDockerLogs(spec ComponentSpec, container ContainerSection, r AdHocResu
 	if len(lines) >= LogTailLines {
 		section.truncate("line_limit")
 	}
-	// Keep the newest lines that fit the byte limit.
+	kept, byBytes := keepLogLines(lines)
+	if byBytes > 0 {
+		section.truncate("byte_limit")
+	}
+	section.Lines = kept
+	if len(section.Lines) == 0 {
+		section.Reason = "no log lines in the window"
+	}
+	return section
+}
+
+// keepLogLines is the one selection of which log lines a diagnosis keeps: the
+// newest LogTailLines, and of those the newest that fit LogMaxBytes. Both the
+// logs section and the step evidence (EvidenceView) are built from it, so the
+// evidence cannot hold more than the diagnosis reports. droppedForBytes is how
+// many lines the byte limit dropped (lines past the line limit are not
+// counted: Docker's --tail already cut those, and the section flags them).
+func keepLogLines(lines []string) (kept []string, droppedForBytes int) {
+	if len(lines) > LogTailLines {
+		lines = lines[len(lines)-LogTailLines:]
+	}
 	total, start := 0, len(lines)
 	for start > 0 && total+len(lines[start-1])+1 <= LogMaxBytes {
 		start--
 		total += len(lines[start]) + 1
 	}
-	if start > 0 {
-		section.truncate("byte_limit")
-	}
-	section.Lines = lines[start:]
-	if len(section.Lines) == 0 {
-		section.Reason = "no log lines in the window"
-	}
-	return section
+	return lines[start:], start
 }
 
 func (l *LogsSection) truncate(by string) {

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/contract"
 )
 
@@ -13,6 +14,13 @@ import (
 // from the component's contract and the target host's own inventory values.
 // Port is zero when it could not be resolved; PortNote then says why. The
 // port is never taken from the caller of the diagnosis.
+//
+// PortBasis and PortNote are exclusive. PortBasis is standing information about
+// a port that WAS resolved (where it was read from and what that cannot show);
+// it is not a report of missing evidence. PortNote is the cause of a port that
+// could not be resolved, which is missing evidence: the audit record's
+// completeness reads every field whose name ends in "_note" as such a report,
+// so the two must not share a name.
 type ListenSpec struct {
 	Endpoint string
 	PortVar  string
@@ -21,34 +29,44 @@ type ListenSpec struct {
 	// "contract_default" (the host has none, so the contract's default) or
 	// "unresolved".
 	PortSource string
+	PortBasis  string
 	PortNote   string
 }
 
-// portLimitNote is what a port read from the inventory cannot show: a value
+// portLimitBasis is what a port read from the inventory cannot show: a value
 // given at deploy time (`-e`) or from an encrypted vault never reaches the
 // resolved inventory.
-const portLimitNote = "read from the resolved inventory; a value given at deploy time with -e or kept in a vault is not visible to pilot"
+const portLimitBasis = "read from the resolved inventory; a value given at deploy time with -e or kept in a vault is not visible to pilot"
 
 // ResolveListenPort resolves the host port of a contract's diagnostics.listen
 // block for one host. hostVars is the host's resolved inventory variables.
 // The value is normalized with contract.NormalizeInteger (the rule the
 // preflight uses for an integer input) and must be a TCP port; an unrendered
-// Jinja template, a non-integer or an out-of-range value leaves the port
-// unresolved rather than being guessed or passed on.
+// Jinja template, a value that holds the placeholder ansible-core 2.22 prints
+// for a vault value (the real value is not what pilot read), a non-integer or
+// an out-of-range value leaves the port unresolved rather than being guessed or
+// passed on. The note names the cause and never echoes the value: a partly
+// masked one holds real fragments of the secret.
 func ResolveListenPort(c contract.Contract, hostVars map[string]any) ListenSpec {
 	l := c.Diagnostics.Listen
 	spec := ListenSpec{Endpoint: l.Endpoint, PortVar: l.PortVar, PortSource: "unresolved"}
 	if value, ok := hostVars[l.PortVar]; ok && value != nil {
-		if text, isText := value.(string); isText && containsJinja(text) {
-			spec.PortNote = "the inventory value of " + l.PortVar + " is an unrendered template; pilot does not evaluate it"
-			return spec
+		if text, isText := value.(string); isText {
+			switch {
+			case ansible.Masked(text):
+				spec.PortNote = "the inventory value of " + l.PortVar + " is masked (ansible-core 2.22 prints a placeholder for a vault value), so it is not the real port; pilot does not use it"
+				return spec
+			case containsJinja(text):
+				spec.PortNote = "the inventory value of " + l.PortVar + " is an unrendered template; pilot does not evaluate it"
+				return spec
+			}
 		}
 		n, ok := contract.NormalizeInteger(value)
 		if !ok || n < 1 || n > 65535 {
 			spec.PortNote = "the inventory value of " + l.PortVar + " is not a TCP port (an integer from 1 to 65535)"
 			return spec
 		}
-		spec.Port, spec.PortSource, spec.PortNote = int(n), "inventory", portLimitNote
+		spec.Port, spec.PortSource, spec.PortBasis = int(n), "inventory", portLimitBasis
 		return spec
 	}
 	for _, groupVar := range c.GroupVars {
@@ -60,7 +78,7 @@ func ResolveListenPort(c contract.Contract, hostVars map[string]any) ListenSpec 
 			break
 		}
 		spec.Port, spec.PortSource = int(n), "contract_default"
-		spec.PortNote = "the host has no value for " + l.PortVar + ", so the contract default applies; " + portLimitNote
+		spec.PortBasis = "the host has no value for " + l.PortVar + ", so the contract default applies; " + portLimitBasis
 		return spec
 	}
 	spec.PortNote = "no value for " + l.PortVar + " in the inventory and no usable contract default"
@@ -92,13 +110,15 @@ type DockerMapping struct {
 }
 
 // ListenSection reports the port, where pilot read it from, and the host
-// socket and the docker mapping side by side.
+// socket and the docker mapping side by side. PortBasis is said of a resolved
+// port, PortNote of one that could not be resolved (see ListenSpec).
 type ListenSection struct {
 	Section
 	Endpoint      string        `json:"endpoint"`
 	PortVar       string        `json:"port_var"`
 	Port          int           `json:"port,omitempty"`
 	PortSource    string        `json:"port_source"`
+	PortBasis     string        `json:"port_basis,omitempty"`
 	PortNote      string        `json:"port_note,omitempty"`
 	HostSocket    HostSocket    `json:"host_socket"`
 	DockerMapping DockerMapping `json:"docker_mapping"`
@@ -115,7 +135,7 @@ const maxListenAddresses = 16
 func ObserveListen(spec ListenSpec, socket AdHocResult, container *ContainerObservation) ListenSection {
 	out := ListenSection{
 		Section:  Section{StepIDs: stepIDs("listen-socket")},
-		Endpoint: spec.Endpoint, PortVar: spec.PortVar, Port: spec.Port, PortSource: spec.PortSource, PortNote: spec.PortNote,
+		Endpoint: spec.Endpoint, PortVar: spec.PortVar, Port: spec.Port, PortSource: spec.PortSource, PortBasis: spec.PortBasis, PortNote: spec.PortNote,
 	}
 	if container != nil {
 		out.StepIDs = append(out.StepIDs, "runtime-state")

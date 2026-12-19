@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/diagnose"
 	"github.com/kjelly/pilot/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -23,12 +24,22 @@ type answer struct {
 	stderr      string
 	unreachable bool
 	err         error
+	// capture is a real ad-hoc callback document (testdata/adhoc) whose host
+	// is "localhost"; it is answered as is for the target host.
+	capture string
 }
 
 func (a answer) doc(t *testing.T, host string) (string, int, error) {
 	t.Helper()
 	if a.err != nil {
 		return "", 0, a.err
+	}
+	if a.capture != "" {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "diagnose", "testdata", "adhoc", a.capture))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(data), `"localhost"`, fmt.Sprintf("%q", host)), 0, nil
 	}
 	if a.unreachable {
 		doc := map[string]any{"plays": []any{map[string]any{"tasks": []any{map[string]any{"hosts": map[string]any{
@@ -78,7 +89,7 @@ func (h *dcgmHost) run(t *testing.T) diagnose.AdHocRunner {
 		h.calls = append(h.calls, command)
 		var a answer
 		switch {
-		case command == "docker inspect --type container pilot-dcgm-exporter":
+		case command == "docker inspect --type container 'pilot-dcgm-exporter'":
 			a = h.inspect
 		case command == "cat /sys/module/nvidia/version":
 			a = h.module
@@ -86,7 +97,7 @@ func (h *dcgmHost) run(t *testing.T) diagnose.AdHocRunner {
 			a = h.smi
 		case command == fmt.Sprintf(`ss -Htln "sport = :%d"`, h.port):
 			a = h.socket
-		case strings.HasPrefix(command, "docker logs --timestamps --since ") && strings.HasSuffix(command, " --tail 50 pilot-dcgm-exporter"):
+		case strings.HasPrefix(command, "docker logs --timestamps --since ") && strings.HasSuffix(command, " --tail 50 'pilot-dcgm-exporter'"):
 			a = h.logs
 		default:
 			t.Errorf("unexpected command %q", command)
@@ -121,6 +132,9 @@ func diagnoseDCGM(t *testing.T, inv string, h *dcgmHost) (diagnoseComponentOutpu
 	requireRealAnsible(t)
 	t.Setenv("PILOT_ROOT", repoRootForTest(t))
 	opts := baseDiagnoseOpts(t, inv, h.run(t))
+	// The execution identity is observed (not left to a real `id -un`), so the
+	// audit record's completeness depends only on what the diagnosis reports.
+	opts.IdentityRunner = evidenceIdentityRunner(t)
 	result, out, err := diagnoseComponentHandler(opts)(context.Background(), &mcp.CallToolRequest{}, diagnoseComponentInput{Host: "web1", Component: "dcgm-exporter"})
 	if err != nil || result != nil {
 		t.Fatalf("handler err=%v result=%+v calls=%v", err, result, h.calls)
@@ -269,7 +283,12 @@ func TestDiagnoseComponentHandler_DCGMAccelerator(t *testing.T) {
 		{"no GPU", answer{rc: 6, stdout: "No devices were found\n"}, nil, diagnose.StatusNoGPU, "degraded"},
 		{"module not loaded", answer{rc: 127, stderr: "timeout: failed to run command 'nvidia-smi': No such file or directory"},
 			&answer{rc: 1, stderr: strings.TrimSpace(fx(t, "nvidia-module-missing.stderr"))}, diagnose.StatusNotLoaded, "degraded"},
-		{"nvidia-smi missing", answer{rc: 127, stderr: "timeout: failed to run command 'nvidia-smi': No such file or directory"}, nil, diagnose.StatusToolMissing, "insufficient_evidence"},
+		{"nvidia-smi missing", answer{rc: 127, stderr: strings.TrimSpace(fx(t, "timeout-command-not-found.gnu-c-locale.stderr"))}, nil, diagnose.StatusToolMissing, "insufficient_evidence"},
+		// `timeout` itself could not be started: nvidia-smi was never run, so
+		// nothing is known about it, and it is not "tool_missing".
+		{"timeout missing", answer{capture: "missing-executable.json"}, nil, diagnose.StatusUnknown, "insufficient_evidence"},
+		// nvidia-smi (its dynamic loader) exited 127 itself: not a missing tool.
+		{"nvidia-smi exits 127 itself", answer{rc: 127, stderr: strings.TrimSpace(fx(t, "nvidia-smi-missing-library.stderr"))}, nil, diagnose.StatusFailed, "insufficient_evidence"},
 		{"nvidia-smi timeout", answer{rc: 124}, nil, diagnose.StatusTimeout, "insufficient_evidence"},
 		{"nvidia-smi killed", answer{rc: 137}, nil, diagnose.StatusTimeout, "insufficient_evidence"},
 	} {
@@ -321,7 +340,12 @@ func TestDiagnoseComponentHandler_DCGMListen(t *testing.T) {
 		}
 	})
 	t.Run("a port that is not a TCP port is unknown and reaches no command", func(t *testing.T) {
-		for _, vars := range []string{`, dcgm_exporter_port: "9400; reboot"`, ", dcgm_exporter_port: 70000", `, dcgm_exporter_port: "{{ vault_dcgm_port }}"`} {
+		// The masked values stand for an Ansible that masks the listing pilot
+		// reads too (issue #455): the placeholder, whole or in part, is not the
+		// real port and reaches no command.
+		masked := ansible.MaskPlaceholder
+		for _, vars := range []string{`, dcgm_exporter_port: "9400; reboot"`, ", dcgm_exporter_port: 70000", `, dcgm_exporter_port: "{{ vault_dcgm_port }}"`,
+			`, dcgm_exporter_port: "` + masked + `"`, `, dcgm_exporter_port: "94` + masked + `"`, `, dcgm_exporter_port: "` + masked + `00"`} {
 			h := healthyDCGMHost(t, 9400)
 			out, _ := diagnoseDCGM(t, dcgmInventory(t, vars), h)
 			if out.Listen.Status != diagnose.StatusUnknown || out.Listen.Port != 0 || out.Listen.PortSource != "unresolved" || out.Verdict != "insufficient_evidence" {
@@ -329,6 +353,14 @@ func TestDiagnoseComponentHandler_DCGMListen(t *testing.T) {
 			}
 			if h.called("ss ") {
 				t.Fatalf("%s: a socket probe ran for an unresolved port: %v", vars, h.calls)
+			}
+			for _, c := range h.calls {
+				if strings.Contains(c, masked) {
+					t.Fatalf("%s: a masked value reached a command: %q", vars, c)
+				}
+			}
+			if strings.Contains(vars, masked) && !strings.Contains(out.Listen.Reason, "masked") {
+				t.Fatalf("%s: the reason does not name the masking: %q", vars, out.Listen.Reason)
 			}
 			// The other parts are reported as observed.
 			if out.Container.Status != diagnose.StatusOK || out.Accelerator.Status != diagnose.StatusOK {
@@ -481,7 +513,7 @@ func TestDiagnoseComponentHandler_DCGMNeverExposesSecrets(t *testing.T) {
 	var sawInspect bool
 	for _, s := range rec.Steps {
 		if s.ID == "runtime-state" {
-			sawInspect = s.Command == "docker inspect --type container pilot-dcgm-exporter"
+			sawInspect = s.Command == "docker inspect --type container 'pilot-dcgm-exporter'"
 		}
 	}
 	if !sawInspect {
@@ -541,7 +573,7 @@ func TestMonitoringPipelineRuntimeStageReadsTheContainerState(t *testing.T) {
 			runner := func(_ context.Context, args []string, _ int) (string, int, error) {
 				command := args[len(args)-1]
 				if strings.HasPrefix(command, "docker inspect") {
-					if command != "docker inspect --type container pilot-snmp-exporter" {
+					if command != "docker inspect --type container 'pilot-snmp-exporter'" {
 						t.Errorf("runtime command = %q", command)
 					}
 					return tc.reply(t, args[0])
@@ -565,5 +597,103 @@ func TestMonitoringPipelineRuntimeStageReadsTheContainerState(t *testing.T) {
 				t.Fatalf("verdict = exporter_down for a runtime that is %s", tc.stage)
 			}
 		})
+	}
+}
+
+// A diagnosis that observed everything it set out to is complete evidence. The
+// note that says where the port was read from is standing information, not a
+// report that evidence is missing; only a port pilot could not resolve (which
+// is missing evidence) is incomplete (kjelly/pilot#632 review).
+func TestDiagnoseComponentHandler_DCGMEvidenceCompleteness(t *testing.T) {
+	audited := func(t *testing.T, vars string, h *dcgmHost) (diagnoseComponentOutput, diagnoseAuditRecord) {
+		t.Helper()
+		out, _ := diagnoseDCGM(t, dcgmInventory(t, vars), h)
+		rec, _, err := readDiagnoseArtifact(out.AuditDirectory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, rec
+	}
+	for name, vars := range map[string]string{
+		"the contract default port": "",
+		"a port from the inventory": ", dcgm_exporter_port: 9500",
+	} {
+		t.Run("healthy, "+name, func(t *testing.T) {
+			port := 9400
+			if vars != "" {
+				port = 9500
+			}
+			out, rec := audited(t, vars, healthyDCGMHost(t, port))
+			if out.Verdict != "healthy" || out.Listen.PortBasis == "" || out.Listen.PortNote != "" {
+				t.Fatalf("verdict %q listen = %+v", out.Verdict, out.Listen)
+			}
+			if rec.EvidenceCompleteness != "complete" || out.EvidenceCompleteness != "complete" {
+				t.Fatalf("a healthy, fully observed diagnosis is %s: %v", rec.EvidenceCompleteness, rec.IncompleteReasons)
+			}
+		})
+	}
+	for name, vars := range map[string]string{
+		"an unrendered template": `, dcgm_exporter_port: "{{ vault_dcgm_port }}"`,
+		"a masked value":         `, dcgm_exporter_port: "` + ansible.MaskPlaceholder + `"`,
+	} {
+		t.Run("unresolved port, "+name, func(t *testing.T) {
+			out, rec := audited(t, vars, healthyDCGMHost(t, 9400))
+			if out.Listen.Status != diagnose.StatusUnknown || out.Listen.PortNote == "" || out.Listen.PortBasis != "" {
+				t.Fatalf("listen = %+v", out.Listen)
+			}
+			if rec.EvidenceCompleteness != "incomplete" || !strings.Contains(strings.Join(rec.IncompleteReasons, ","), "diagnosis_reported_missing_evidence") {
+				t.Fatalf("a port that could not be resolved is missing evidence, got %s: %v", rec.EvidenceCompleteness, rec.IncompleteReasons)
+			}
+		})
+	}
+}
+
+// The log text in one diagnosis response has an explicit bound: three copies
+// (the logs section, the flat recent_error_lines kept for existing readers, and
+// the step evidence), each at most diagnose.LogMaxBytes (the evidence carries
+// one more line saying how many older lines were dropped). A container that
+// writes fifty maximum-size lines must not grow any of them past that.
+func TestDiagnoseComponentHandler_DCGMLogTextIsBounded(t *testing.T) {
+	var lines []string
+	for i := 0; i < diagnose.LogTailLines; i++ {
+		lines = append(lines, fmt.Sprintf("2026-12-17T06:00:%02d.000000000Z %03d %s", i, i, strings.Repeat("x", diagnose.LogMaxLineBytes-40)))
+	}
+	h := healthyDCGMHost(t, 9400)
+	h.logs = answer{stderr: strings.Join(lines, "\n") + "\n"}
+	out, _ := diagnoseDCGM(t, dcgmInventory(t, ""), h)
+
+	size := func(ls []string) int { return len(strings.Join(ls, "\n")) }
+	if out.Logs == nil || size(out.Logs.Lines) > diagnose.LogMaxBytes || out.Logs.Lines[0] == "" {
+		t.Fatalf("logs section = %d bytes of %d lines", size(out.Logs.Lines), len(out.Logs.Lines))
+	}
+	if strings.Join(out.RecentErrorLines, "\n") != strings.Join(out.Logs.Lines, "\n") {
+		t.Fatalf("the flat recent_error_lines (kept for existing readers) differ from logs.lines")
+	}
+	var evidence string
+	for _, s := range out.Steps {
+		if s.ID == "recent-errors" {
+			evidence = s.Stdout
+		}
+	}
+	if evidence == "" || !strings.Contains(evidence, "[pilot omitted ") {
+		t.Fatalf("the log step evidence = %q", evidence)
+	}
+	const note = 200
+	if len(evidence) > diagnose.LogMaxBytes+note {
+		t.Fatalf("the log step evidence holds %d bytes", len(evidence))
+	}
+	total := size(out.Logs.Lines) + size(out.RecentErrorLines) + len(evidence)
+	if total > 3*diagnose.LogMaxBytes+note {
+		t.Fatalf("the log text in the response is %d bytes, over 3 x %d", total, diagnose.LogMaxBytes)
+	}
+	// What the audit record persists is the same bounded evidence.
+	rec, _, err := readDiagnoseArtifact(out.AuditDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range rec.Steps {
+		if s.ID == "recent-errors" && len(s.Stdout) > diagnose.LogMaxBytes+note {
+			t.Fatalf("the audit record holds %d bytes of log text", len(s.Stdout))
+		}
 	}
 }

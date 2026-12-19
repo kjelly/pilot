@@ -2,6 +2,7 @@ package diagnose
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -15,7 +16,8 @@ const (
 	// ContainerSection projection instead.
 	EvidenceDockerInspect EvidenceKind = "docker-inspect"
 	// EvidenceDockerLogs: evidence carries the bounded, redacted lines the
-	// diagnosis kept, not whatever Docker printed.
+	// diagnosis kept (the same selection, keepLogLines), not whatever Docker
+	// printed.
 	EvidenceDockerLogs EvidenceKind = "docker-logs"
 )
 
@@ -49,11 +51,16 @@ func EvidenceView(r StepResult) AdHocResult {
 		if res.RC != 0 || res.RunErr != nil || res.Unreachable || !res.HasCommandResult() {
 			return res // docker's own error text, not container output
 		}
+		// The same selection the logs section keeps (keepLogLines): at most
+		// LogTailLines lines and LogMaxBytes bytes, so the evidence is no larger
+		// than what the diagnosis reports. Lines the byte limit dropped are
+		// counted in a first line rather than disappearing without a trace.
 		lines, _, _ := mergeLogStreams(res.Stdout, res.Stderr)
-		if len(lines) > LogTailLines {
-			lines = lines[len(lines)-LogTailLines:]
+		kept, dropped := keepLogLines(lines)
+		if dropped > 0 {
+			kept = append([]string{fmt.Sprintf("[pilot omitted %d older log lines to stay within the %d-byte log limit]", dropped, LogMaxBytes)}, kept...)
 		}
-		res.Stdout, res.Stderr = strings.Join(lines, "\n"), ""
+		res.Stdout, res.Stderr = strings.Join(kept, "\n"), ""
 	}
 	return res
 }

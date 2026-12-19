@@ -145,13 +145,13 @@ func TestDiagnoseComponentHandler_AlertmanagerSuccessBuildsOutput(t *testing.T) 
 	// commands are answered, so a regression to the old strings fails here.
 	inspect := strings.ReplaceAll(dcgmFixture(t, "inspect-running.json"), "/pilot-dcgm-exporter", "/pilot-alertmanager")
 	fake := &diagnoseFakeRunner{byCommand: map[string]func() (string, int, error){
-		"docker inspect --type container pilot-alertmanager": func() (string, int, error) {
+		"docker inspect --type container 'pilot-alertmanager'": func() (string, int, error) {
 			return diagnoseOKDoc(t, "web1", 0, inspect), 0, nil
 		},
 		"curl -sS -G http://127.0.0.1:9093/-/ready -w '\\nHTTP_STATUS:%{http_code}'": func() (string, int, error) {
 			return diagnoseOKDoc(t, "web1", 0, "\nHTTP_STATUS:200"), 0, nil
 		},
-		"docker logs --timestamps --since 1800s --tail 50 pilot-alertmanager": func() (string, int, error) {
+		"docker logs --timestamps --since 1800s --tail 50 'pilot-alertmanager'": func() (string, int, error) {
 			return diagnoseDocWithStderr(t, "web1", 0, "", dcgmFixture(t, "docker-logs.stderr")), 0, nil
 		},
 	}}

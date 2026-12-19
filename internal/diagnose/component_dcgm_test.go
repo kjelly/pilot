@@ -46,7 +46,7 @@ func dcgmComponentSpec(port int) ComponentSpec {
 	spec := dcgmSpec()
 	spec.Accelerator = "nvidia"
 	spec.StepTimeout = 5 * time.Second
-	spec.Listen = &ListenSpec{Endpoint: "metrics", PortVar: "dcgm_exporter_port", Port: port, PortSource: "contract_default", PortNote: "n"}
+	spec.Listen = &ListenSpec{Endpoint: "metrics", PortVar: "dcgm_exporter_port", Port: port, PortSource: "contract_default", PortBasis: "n"}
 	return spec
 }
 
@@ -273,7 +273,7 @@ func TestBuildComponentOutput_PerPartitionUnknown(t *testing.T) {
 func TestComponentSteps_DCGMCommands(t *testing.T) {
 	spec := dcgmComponentSpec(9500)
 	want := map[string]string{
-		"runtime-state":      "docker inspect --type container pilot-dcgm-exporter",
+		"runtime-state":      "docker inspect --type container 'pilot-dcgm-exporter'",
 		"accelerator-driver": "cat /sys/module/nvidia/version",
 		"accelerator-smi":    "timeout -k 2 2 nvidia-smi -L",
 		"listen-socket":      `ss -Htln "sport = :9500"`,

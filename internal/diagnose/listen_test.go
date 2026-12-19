@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/contract"
 )
 
@@ -53,14 +54,20 @@ func TestResolveListenPort(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := ResolveListenPort(dcgmContract(), tc.hostVars)
-			if got.Port != tc.port || got.PortSource != tc.source || got.PortNote == "" || got.Endpoint != "metrics" || got.PortVar != "dcgm_exporter_port" {
+			if got.Port != tc.port || got.PortSource != tc.source || got.Endpoint != "metrics" || got.PortVar != "dcgm_exporter_port" {
 				t.Fatalf("listen = %+v", got)
+			}
+			// A resolved port has a basis and no note; an unresolved one has a
+			// note (missing evidence) and no basis. The audit record reads any
+			// non-empty *_note as a report that evidence is missing.
+			if resolved := tc.source != "unresolved"; resolved != (got.PortBasis != "") || resolved == (got.PortNote != "") {
+				t.Fatalf("basis/note do not match the resolution (resolved=%v): %+v", resolved, got)
 			}
 			if tc.source == "unresolved" && got.Port != 0 {
 				t.Fatalf("an unresolved port carries a value: %+v", got)
 			}
-			if tc.source == "inventory" && !strings.Contains(got.PortNote, "-e") {
-				t.Fatalf("an inventory port does not say what it cannot see: %q", got.PortNote)
+			if tc.source == "inventory" && !strings.Contains(got.PortBasis, "-e") {
+				t.Fatalf("an inventory port does not say what it cannot see: %q", got.PortBasis)
 			}
 		})
 	}
@@ -74,6 +81,24 @@ func TestResolveListenPort(t *testing.T) {
 	}
 	if got := ResolveListenPort(dcgmContract(), map[string]any{"dcgm_exporter_port": "metrics"}); strings.Contains(got.PortNote, "template") {
 		t.Errorf("a non-template value was called a template: %q", got.PortNote)
+	}
+	// A value that holds the placeholder ansible-core 2.22 prints for a vault
+	// value is not a port pilot may use, whole or in part, and the note names
+	// the masking without echoing the value.
+	for _, masked := range []string{ansible.MaskPlaceholder, "94" + ansible.MaskPlaceholder, ansible.MaskPlaceholder + "00", "9" + ansible.MaskPlaceholder + "0"} {
+		got := ResolveListenPort(dcgmContract(), map[string]any{"dcgm_exporter_port": masked})
+		if got.Port != 0 || got.PortSource != "unresolved" || got.PortBasis != "" || !strings.Contains(got.PortNote, "masked") {
+			t.Errorf("%q: %+v", masked, got)
+		}
+		if ansible.Masked(got.PortNote) || strings.Contains(got.PortNote, masked) {
+			t.Errorf("%q: the note echoes the value: %q", masked, got.PortNote)
+		}
+		spec := ComponentSpec{Listen: &got}
+		for _, s := range ComponentSteps(spec, nil) {
+			if s.ID == "listen-socket" || strings.Contains(s.Command, "ss ") {
+				t.Errorf("%q: a masked port produced a socket probe: %+v", masked, s)
+			}
+		}
 	}
 	// A contract whose default is not a usable port leaves an absent host value unresolved.
 	c := dcgmContract()
@@ -150,7 +175,7 @@ func ports9400(hostIP, hostPort string) map[string]any {
 }
 
 func TestObserveListen_HostSocketAndDockerMappingAreSeparate(t *testing.T) {
-	spec := ListenSpec{Endpoint: "metrics", PortVar: "dcgm_exporter_port", Port: 9400, PortSource: "contract_default", PortNote: "n"}
+	spec := ListenSpec{Endpoint: "metrics", PortVar: "dcgm_exporter_port", Port: 9400, PortSource: "contract_default", PortBasis: "n"}
 	listening := ssResult("LISTEN 0 4096 0.0.0.0:9400 0.0.0.0:*\nLISTEN 0 4096 [::]:9400 [::]:*\n")
 	silent := ssResult("")
 	published := inspectWith(t, func(d map[string]any) {
@@ -204,7 +229,7 @@ func TestObserveListen_HostSocketAndDockerMappingAreSeparate(t *testing.T) {
 			if got.Status != tc.overall || got.HostSocket.Status != tc.hostSocket || got.DockerMapping.Status != tc.mapping || got.degrades() != tc.degrades {
 				t.Fatalf("listen = %s / socket %s / mapping %s / degrades %v: %+v", got.Status, got.HostSocket.Status, got.DockerMapping.Status, got.degrades(), got)
 			}
-			if got.Port != 9400 || got.PortSource != "contract_default" || got.PortNote != "n" {
+			if got.Port != 9400 || got.PortSource != "contract_default" || got.PortBasis != "n" {
 				t.Fatalf("port fields lost: %+v", got)
 			}
 		})

@@ -23,13 +23,16 @@ import (
 // at "Finalization of task args" with no command result at all, and the
 // `2>/dev/null || echo absent` around it would have turned a daemon that could
 // not be reached into "absent". name must already satisfy the contract linter's
-// docker runtime name rule; it is a single argv element.
+// docker runtime name rule (the first line of defence); it is also quoted with
+// shlexQuote, as the commands this replaced did, so that a name that got past
+// the linter still reaches the `command` module as one opaque argv element.
+// The quoting adds no Jinja delimiter (TestNoDiagnoseStepCommandHoldsAJinjaDelimiter).
 //
 // The raw document includes Config.Env, so it is never put into evidence:
 // EvidenceView replaces it with the projection (EvidenceDockerInspect).
 func DockerInspectStep(name string) Step {
 	return Step{ID: "runtime-state", Description: "docker container present/running state", Module: "command",
-		Command:  "docker inspect --type container " + name,
+		Command:  "docker inspect --type container " + shlexQuote(name),
 		Evidence: EvidenceDockerInspect, Subject: name}
 }
 

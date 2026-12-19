@@ -86,6 +86,13 @@ var (
 	moduleVersion = regexp.MustCompile(`^[0-9][0-9A-Za-z._+-]{0,63}$`)
 	smiGPULine    = regexp.MustCompile(`(?m)^GPU [0-9]+:`)
 	smiMIGLine    = regexp.MustCompile(`(?m)^\s+MIG `)
+	// timeoutNotFoundLine is `timeout`'s own message for a command it could
+	// not find, on a line of its own that starts with the program's name. GNU
+	// coreutils ("timeout: failed to run command 'x': No such file or
+	// directory"), uutils ("timeout: failed to execute process: No such file or
+	// directory (os error 2)") and busybox ("timeout: can't execute 'x': No such
+	// file or directory") all say it this way (testdata/dcgm/timeout-command-not-found.*).
+	timeoutNotFoundLine = regexp.MustCompile(`(?m)^timeout: .*No such file or directory`)
 )
 
 // ObserveAccelerator classifies the two accelerator probes. Failure modes are
@@ -145,9 +152,26 @@ func observeNvidiaModule(r AdHocResult) AcceleratorDriver {
 // permission); its messages are matched first because they are what an
 // operator reads. The messages and return codes are NVIDIA's documentation,
 // not captures from a target (no vm-target has a GPU).
+//
+// The program the `command` module starts is `timeout`, not nvidia-smi, so two
+// different things look like "not found":
+//
+//   - Ansible could not start `timeout` itself (ENOENT from the launcher). That
+//     says nothing about nvidia-smi, which was never run: the section is
+//     `unknown` and the reason names `timeout`.
+//   - `timeout` ran and could not find nvidia-smi: it exits 127 and says so on
+//     stderr (timeoutNotFoundLine). That is `tool_missing`. An exit code of 127
+//     without that message is not told apart from nvidia-smi (or the dynamic
+//     loader, for a library it needs) exiting 127 itself, so it is `failed` with
+//     that reason and no claim that the tool is absent.
 func observeNvidiaSMI(r AdHocResult) AcceleratorSMI {
 	out := AcceleratorSMI{Section: Section{StepIDs: stepIDs("accelerator-smi")}}
-	if status, reason, unavailable := stepUnavailable("nvidia-smi -L", r); unavailable {
+	if r.CommandStartFailed && r.LauncherRCKnown && r.LauncherRC == 2 {
+		out.Status = StatusUnknown
+		out.Reason = "`timeout`, which limits how long nvidia-smi may run, was not found on the host, so nvidia-smi was not run and nothing is known about it"
+		return out
+	}
+	if status, reason, unavailable := stepUnavailable("timeout (which runs nvidia-smi -L)", r); unavailable {
 		out.Status, out.Reason = status, reason
 		return out
 	}
@@ -155,8 +179,11 @@ func observeNvidiaSMI(r AdHocResult) AcceleratorSMI {
 	switch {
 	case r.RC == 124 || r.RC == 137:
 		out.Status, out.Reason = StatusTimeout, "nvidia-smi did not answer before its time limit (a hung driver)"
+	case r.RC == 127 && timeoutNotFoundLine.MatchString(r.Stderr):
+		out.Status, out.Reason = StatusToolMissing, "nvidia-smi was not found on the host (timeout could not run it)"
 	case r.RC == 127:
-		out.Status, out.Reason = StatusToolMissing, "nvidia-smi was not found on the host"
+		out.Status = StatusFailed
+		out.Reason = "the probe exited 127 without timeout's own `command not found` message, so it is not shown whether nvidia-smi is missing or it (or a library it loads) exited 127 itself"
 	case r.RC == 126 || r.RC == 125:
 		out.Status, out.Reason = StatusFailed, fmt.Sprintf("nvidia-smi could not be run (exit %d)", r.RC)
 	case strings.Contains(text, "no devices were found") || r.RC == 6:

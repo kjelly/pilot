@@ -273,6 +273,12 @@ type DiagnosticsReadiness struct {
 // summary comes from. Lookback is a Go duration in (0, 24h]: the time window
 // the log read is limited to (empty means DefaultLogLookback in
 // internal/diagnose).
+//
+// Only the docker source reads Lookback (`docker logs --since`). The systemd
+// source always reads `journalctl -u <unit> --no-pager -n 30`, so a Lookback on
+// a systemd source has no effect; the linter does not reject it (detection-engine
+// and login-probe state one), and nothing should read it as a promise that the
+// journal is bounded by time.
 type DiagnosticsLogs struct {
 	Source   string `yaml:"source"` // docker | systemd
 	Lookback string `yaml:"lookback"`

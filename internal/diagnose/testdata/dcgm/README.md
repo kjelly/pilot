@@ -24,6 +24,10 @@ authoritative capture of the target OS family. Target captures are Root's.
 | `ss-listening-22.txt` | `ss -Htln "sport = :22"`: IPv4 and IPv6 wildcard listeners | none (port 22 because nothing here listens on 9400) |
 | `nvidia-module-version.txt` / `nvidia-module-missing.stderr` | `cat /sys/module/nvidia/version` (loaded) and the same for a module that is not loaded (rc 1) | the missing-module path |
 | `nvidia-smi-L.txt` | `nvidia-smi -L` | the GPU UUID replaced by an all-zero placeholder |
+| `timeout-command-not-found.gnu.stderr` / `.gnu-c-locale.stderr` | `timeout -k 2 2 nvidia-smi -L` of GNU coreutils 9.7 (program name `timeout`) with no `nvidia-smi` on PATH: rc 127 and this stderr, in a UTF-8 locale (curly quotes) and in the C locale | none |
+| `timeout-command-not-found.uutils.stderr` | the same with uutils coreutils 0.10.0 (the Ubuntu 26.04 default): rc 127, a message that does not name the command | none |
+| `timeout-command-not-found.busybox.stderr` | the same with busybox `timeout`: rc 127 | none |
+| `nvidia-smi-missing-library.stderr` | a dynamically linked `nvidia-smi` (a stub built for this fixture) whose shared library cannot be found, run under `timeout -k 2 2 nvidia-smi -L`: the dynamic loader exits **127** with this stderr, and `timeout` forwards it, so rc 127 is not always "nvidia-smi not found" | the library's name replaced by `libnvidia-ml.so.1` |
 
 ## Synthetic (written from documentation, labelled `.synthetic.`)
 
@@ -35,7 +39,10 @@ No machine available here can produce these, so they are not captures:
 * `docker-permission-denied-pre29.synthetic.stderr` - the wording of Docker before 29 ("Got permission denied while trying to connect to the Docker daemon socket"), kept because targets run older Docker.
 
 The `timeout`-wrapped exit codes (124 timed out, 137 killed, 127 not found,
-126 not runnable) are `timeout(1)`'s documented codes. The real-Ansible test
+126 not runnable) are `timeout(1)`'s documented codes; the not-found case is told
+apart from nvidia-smi exiting 127 itself by `timeout`'s own stderr line (the
+`timeout-command-not-found.*` captures above), and a launcher that Ansible
+cannot start at all is a different thing again (`testdata/adhoc/missing-executable.json`). The real-Ansible test
 (`TestRealAnsible...`) exercises the missing-executable and Jinja behaviour
 against a real ansible-core; the nvidia-smi rc 6/9 behaviour is covered only by
 these synthetic strings, and the GPU-present healthy path has not been run on
