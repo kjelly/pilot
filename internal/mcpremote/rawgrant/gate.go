@@ -78,9 +78,10 @@ type Gate struct {
 	verifier *Verifier
 	audit    AuditWriter
 
-	mu     sync.Mutex // guards seq, closed and every event write
-	seq    int
-	closed bool
+	mu       sync.Mutex // guards seq, closed, inflight and every event write
+	seq      int
+	closed   bool
+	inflight int // calls that BeginCall returned and Call.End has not yet recorded
 
 	notAfter time.Time
 }
@@ -329,18 +330,33 @@ type Call struct {
 	ended      bool
 }
 
+// callEndWait bounds how long End waits for calls that have started and not
+// ended: the process's own commands are killed with the session's context, so
+// they end promptly, and a handler that never ends its call must not hold the
+// session open.
+var callEndWait = 10 * time.Second
+
 // BeginCall decides whether one command may run now. It re-verifies
 // everything (Authorize), and only then records call_start, synced to disk,
 // before it returns: when the start cannot be recorded it returns an
 // *AuditError and the command must not run. A refusal is a *DenyError,
-// recorded as call_denied.
+// recorded as call_denied. Every Call that is returned must be ended
+// (Call.End): Gate.End waits for the ones still running before it records
+// session_end.
 func (g *Gate) BeginCall(ctx context.Context, req CallRequest) (*Call, error) {
 	g.mu.Lock()
-	closed := g.closed
-	g.mu.Unlock()
-	if closed {
+	if g.closed {
+		g.mu.Unlock()
 		return nil, ErrClosed
 	}
+	g.inflight++
+	g.mu.Unlock()
+	returned := false
+	defer func() {
+		if !returned {
+			g.callFinished()
+		}
+	}()
 	summary := Summarize(req.Command)
 	id, err := randomID()
 	if err != nil {
@@ -366,7 +382,28 @@ func (g *Gate) BeginCall(ctx context.Context, req CallRequest) (*Call, error) {
 	if err := g.record(Event{Event: EventCallStart, CallID: id, Grant: c.ref, Target: &c.target, Command: &c.summary, Client: ClientRef{MCPClient: clip(req.MCPClient, 200)}}); err != nil {
 		return nil, err
 	}
+	returned = true
 	return c, nil
+}
+
+func (g *Gate) callFinished() {
+	g.mu.Lock()
+	g.inflight--
+	g.mu.Unlock()
+}
+
+// waitForCalls waits, up to d, for every started call to end.
+func (g *Gate) waitForCalls(d time.Duration) {
+	deadline := time.Now().Add(d)
+	for {
+		g.mu.Lock()
+		n := g.inflight
+		g.mu.Unlock()
+		if n == 0 || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // CallResult is how a call ended. It carries sizes, never output.
@@ -391,6 +428,7 @@ func (c *Call) End(res CallResult) error {
 	}
 	c.ended = true
 	c.mu.Unlock()
+	defer c.g.callFinished()
 	return c.g.record(Event{
 		Event: EventCallEnd, CallID: c.ID, Grant: c.ref, Target: &c.target, Command: &c.summary,
 		Client: ClientRef{MCPClient: clip(c.mcpClient, 200)},
@@ -403,21 +441,22 @@ func (c *Call) End(res CallResult) error {
 	})
 }
 
-// End records session_end and releases the audit directory. A session that
-// has no session_end in its directory did not end cleanly: the process was
-// killed or the node went down. why is one of client_disconnect,
-// max_duration, shutdown or error.
+// End records session_end and releases the audit directory. No call begins
+// once End has started; the calls that already began are given a bounded
+// time to record their call_end first, so that session_end is the last event
+// of a session that ended cleanly. A session that has no session_end in its
+// directory did not end cleanly: the process was killed or the node went
+// down. why is one of client_disconnect, max_duration, shutdown or error.
 func (g *Gate) End(why string) error {
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
 		return nil
 	}
-	g.mu.Unlock()
-	err := g.record(Event{Event: EventSessionEnd, Reason: pick(why, endReasons, "error")})
-	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()
+	g.waitForCalls(callEndWait)
+	err := g.record(Event{Event: EventSessionEnd, Reason: pick(why, endReasons, "error")})
 	if cerr := g.audit.Close(); err == nil && cerr != nil {
 		err = cerr
 	}

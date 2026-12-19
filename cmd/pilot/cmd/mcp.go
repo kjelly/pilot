@@ -12,6 +12,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -110,6 +111,15 @@ type mcpServeOptions struct {
 	DiagnoseInventory           string
 	DiagnoseStepTimeout         time.Duration
 	FreeIPAReader               diagnoseFreeIPAReader
+	// RawGate is the deploy node's raw gate of a raw pilot-mcp session. With
+	// it, pilot_diagnose_run is the controlled tool: every call is
+	// re-authorized and recorded by the gate before the command runs
+	// (mcp_diagnose_raw_remote.go). Without it, EnableDiagnoseRaw registers
+	// the local tool `pilot mcp serve --enable-diagnose-raw` has always had.
+	RawGate diagnoseRawGate
+	// RequireRawGate is set by every remote session: raw tools without a
+	// gate are an error there, never the ungated local tool.
+	RequireRawGate bool
 }
 
 // serveMCP builds the MCP server for opts and serves it on transport
@@ -138,6 +148,16 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 	canonicalAuditDir, err := filepath.Abs(auditDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve --audit-dir: %w", err)
+	}
+
+	// A typed nil pointer in the interface is no gate.
+	if rawGateIsNil(opts.RawGate) {
+		opts.RawGate = nil
+	}
+	// A remote session never serves the ungated pilot_diagnose_run: the
+	// refusal comes before anything is registered.
+	if opts.EnableDiagnoseRaw && opts.RequireRawGate && opts.RawGate == nil {
+		return nil, errors.New("raw diagnose tools are enabled but there is no raw gate: refusing to serve pilot_diagnose_run ungated")
 	}
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "pilot-edit", Version: rootCmd.Version}, nil)
@@ -185,7 +205,11 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 			registerActiveDiagnoseTools(server, diagnoseOpts)
 		}
 		if opts.EnableDiagnoseRaw {
-			registerDiagnoseRunTool(server, diagnoseOpts)
+			if opts.RawGate != nil {
+				registerDiagnoseRunToolGated(server, diagnoseOpts, opts.RawGate)
+			} else {
+				registerDiagnoseRunTool(server, diagnoseOpts)
+			}
 		}
 		if opts.EnableRepair {
 			// A SEPARATE tool family and options struct from diagnose's

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -635,5 +636,109 @@ func TestRawCallsFromManyGoroutinesKeepOneSequence(t *testing.T) {
 	}
 	if len(starts) != n {
 		t.Fatalf("%d distinct calls, want %d", len(starts), n)
+	}
+}
+
+// A session that ends while a command is running is ended in order: the
+// command's call_end is recorded first and session_end is the last event, and
+// no new call begins once the end has started.
+func TestRawSessionEndWaitsForACallThatIsStillRunning(t *testing.T) {
+	r := newRig(t)
+	g := r.mustStart(sessionA)
+	c, err := r.call(g, "web-1", "sleep 30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- g.End("max_duration") }()
+
+	// End has started: no session_end while the call is open, and a new call
+	// is refused.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		g.mu.Lock()
+		closed := g.closed
+		g.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("End did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if c2, err := r.call(g, "web-1", "uptime"); c2 != nil || !errors.Is(err, ErrClosed) {
+		t.Fatalf("a call began after the session started to end: %v, %v", c2, err)
+	}
+	select {
+	case err := <-ended:
+		t.Fatalf("End returned (%v) while a call was still running", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if hasEvent(eventsOf(t, r.auditDir(sessionA)), EventSessionEnd) {
+		t.Fatal("session_end was written before the running call ended")
+	}
+
+	outcome, kind := ClassifyOutcome(ClassifyInput{RunErr: context.DeadlineExceeded})
+	if err := c.End(CallResult{Outcome: outcome, ErrorKind: kind}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ended; err != nil {
+		t.Fatal(err)
+	}
+	events := eventsOf(t, r.auditDir(sessionA))
+	if last := lastEvent(t, events); last.Event != EventSessionEnd || last.Reason != "max_duration" {
+		t.Fatalf("last event = %+v", last)
+	}
+	want := []string{EventSessionStart, EventGrantClaimed, EventCallStart, EventCallEnd, EventSessionEnd}
+	if got := eventNames(events); !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+// The wait is bounded: a handler that never ends its call cannot keep the
+// session, and the process, open. The trail then shows the call without a
+// call_end, which is the mark of a call that did not finish.
+func TestRawSessionEndGivesUpOnACallThatNeverEnds(t *testing.T) {
+	prev := callEndWait
+	callEndWait = 100 * time.Millisecond
+	t.Cleanup(func() { callEndWait = prev })
+
+	r := newRig(t)
+	g := r.mustStart(sessionA)
+	if _, err := r.call(g, "web-1", "sleep 30"); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if err := g.End("shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("End waited %s", took)
+	}
+	want := []string{EventSessionStart, EventGrantClaimed, EventCallStart, EventSessionEnd}
+	if got := eventNames(eventsOf(t, r.auditDir(sessionA))); !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+// A call that was refused or whose start could not be recorded never runs, so
+// it must not hold End back either.
+func TestRawSessionEndDoesNotWaitForCallsThatNeverStarted(t *testing.T) {
+	prev := callEndWait
+	callEndWait = 30 * time.Second
+	t.Cleanup(func() { callEndWait = prev })
+
+	r := newRig(t)
+	g := r.mustStart(sessionA)
+	if _, err := r.call(g, "db-1", "uptime"); ReasonOf(err) != ReasonHostNotGranted {
+		t.Fatalf("a host outside the grant: %v", err)
+	}
+	began := time.Now()
+	if err := g.End("client_disconnect"); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("End waited %s for a call that was refused", took)
 	}
 }

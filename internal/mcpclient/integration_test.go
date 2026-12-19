@@ -69,10 +69,17 @@ type liveSession struct {
 // agent side of its stdio.
 func connectLive(t *testing.T, p Profile, profileName string) *liveSession {
 	t.Helper()
+	return connectLiveGrant(t, p, profileName, "")
+}
+
+// connectLiveGrant is connectLive for a session that claims the raw grant
+// (empty for observe and edit).
+func connectLiveGrant(t *testing.T, p Profile, profileName, rawGrant string) *liveSession {
+	t.Helper()
 	agentIn, clientIn := io.Pipe()   // agent writes requests; Connect reads them
 	clientOut, agentOut := io.Pipe() // Connect writes replies; the agent reads them
 	ls := &liveSession{done: make(chan error, 1), stderr: &lockedBuffer{}, out: &firstByte{Writer: agentOut}}
-	o := &Options{ProfileName: profileName, Profile: p, Stdin: agentIn, Stdout: ls.out, Stderr: ls.stderr,
+	o := &Options{ProfileName: profileName, Profile: p, Stdin: agentIn, Stdout: ls.out, Stderr: ls.stderr, RawGrant: rawGrant,
 		CacheDir: t.TempDir(), StatePath: filepath.Join(t.TempDir(), "sessions.jsonl"), ClientVersion: "it", ClientUser: "tester"}
 	go func() {
 		err := Connect(context.Background(), o)

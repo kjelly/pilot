@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/kjelly/pilot/internal/mcpremote/rawgrant"
 	"github.com/kjelly/pilot/internal/mcpwire"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -54,7 +55,13 @@ type ServeOptions struct {
 	AuditDir                    string
 	DiagnoseInventory           string
 	AllowWrite                  bool
-	Transport                   mcp.Transport
+	// Mode is the session's mode (observe, edit or raw).
+	Mode string
+	// Raw is the started raw gate of a raw session and nil in any other
+	// mode. A raw session that reaches Serve always has one: the session
+	// does not get that far unless the grant was verified and claimed.
+	Raw       *rawgrant.Gate
+	Transport mcp.Transport
 }
 
 // Config is one `pilot mcp remote` invocation. cmd/pilot/cmd fills the
@@ -71,6 +78,14 @@ type Config struct {
 	ConfigLink string // symlink to the workspace; "" serves the work dir directly
 
 	MaxSessionDuration time.Duration
+
+	// RawGrant is --raw-grant: the id of the grant a raw session claims.
+	// It is set for a raw session and empty for any other.
+	RawGrant string
+	// NewHostResolver returns the HostResolver a raw session's gate uses,
+	// reading the inventory file at the given path (the workspace's
+	// generated inventory.yml). Required for a raw session.
+	NewHostResolver func(inventory string) (rawgrant.HostResolver, error)
 
 	Stdin  io.Reader
 	Stdout io.Writer

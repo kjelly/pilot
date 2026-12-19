@@ -60,6 +60,12 @@ const (
 	mcpErrHostNotFound = "host_not_found"
 	mcpErrInvalidParam = "invalid_param"
 
+	// mcpErrRawNotAuthorized is the refusal of one pilot_diagnose_run call in
+	// a raw pilot-mcp session (mcp_diagnose_raw_remote.go): the grant, the
+	// clock or the host does not allow it. The message starts with the
+	// stable reason code of internal/mcpremote/rawgrant.
+	mcpErrRawNotAuthorized = "raw_not_authorized"
+
 	// mcpErrInternal is produced only by addRecoveredTool's panic
 	// recovery (mcp_tool_recovery.go) — a tool handler panicked instead
 	// of returning normally.

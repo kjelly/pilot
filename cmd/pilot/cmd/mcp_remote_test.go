@@ -11,12 +11,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kjelly/pilot/internal/mcpremote"
+	"github.com/kjelly/pilot/internal/mcpremote/rawgrant"
+	"github.com/kjelly/pilot/internal/mcpremote/rawgrant/rawgranttest"
 	"github.com/kjelly/pilot/internal/mcpwire"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -30,26 +33,65 @@ func TestRemoteServeOptionsMatchTheWireToolLists(t *testing.T) {
 	dataDir = t.TempDir()
 	t.Cleanup(func() { dataDir = prev })
 
-	for _, mode := range []string{mcpwire.ModeObserve, mcpwire.ModeEdit} {
+	for _, mode := range mcpwire.Modes {
 		dir := t.TempDir()
-		opts := remoteServeOptions(mcpremote.ServeOptions{
+		so := mcpremote.ServeOptions{
 			Dir: dir, AuditDir: t.TempDir(), DiagnoseInventory: filepath.Join(dir, "inventory.yml"),
-			AllowWrite: mode == mcpwire.ModeEdit,
-		})
-		names := serveMCPToolNames(t, opts)
+			Mode: mode, AllowWrite: mode == mcpwire.ModeEdit,
+		}
+		if mode == mcpwire.ModeRaw {
+			so.Raw = newRawCmdRig(t).gate
+		}
+		names := serveMCPToolNames(t, remoteServeOptions(so))
 		if err := mcpwire.CheckTools(mode, names); err != nil {
 			t.Fatal(err)
+		}
+		// The lists are exact for the one tool raw adds: no mode but raw has
+		// it, and raw has nothing the observe session lacks besides it.
+		if names[mcpwire.DiagnoseRunTool] != (mode == mcpwire.ModeRaw) {
+			t.Fatalf("%s: pilot_diagnose_run listed = %v", mode, names[mcpwire.DiagnoseRunTool])
+		}
+	}
+	observe := mcpremote.ServeOptions{Mode: mcpwire.ModeObserve, Dir: t.TempDir(), AuditDir: t.TempDir(), DiagnoseInventory: "unused"}
+	observeNames := serveMCPToolNames(t, remoteServeOptions(observe))
+	raw := mcpremote.ServeOptions{Mode: mcpwire.ModeRaw, Dir: t.TempDir(), AuditDir: t.TempDir(), DiagnoseInventory: "unused", Raw: newRawCmdRig(t).gate}
+	rawNames := serveMCPToolNames(t, remoteServeOptions(raw))
+	delete(rawNames, mcpwire.DiagnoseRunTool)
+	if len(rawNames) != len(observeNames) {
+		t.Fatalf("raw tools minus pilot_diagnose_run = %v, observe tools = %v: raw must add only that tool", rawNames, observeNames)
+	}
+	for name := range observeNames {
+		if !rawNames[name] {
+			t.Fatalf("raw lacks the observe tool %s", name)
 		}
 	}
 }
 
-func TestRemoteServeOptionsNeverEnableRawActiveOrRepair(t *testing.T) {
-	for _, allowWrite := range []bool{false, true} {
-		o := remoteServeOptions(mcpremote.ServeOptions{AllowWrite: allowWrite})
-		if o.EnableDiagnoseRaw || o.EnableDiagnoseActive || o.EnableRepair || !o.EnableDiagnose || o.AllowWrite != allowWrite {
-			t.Fatalf("remoteServeOptions(%v) = %+v", allowWrite, o)
+func TestRemoteServeOptionsNeverEnableActiveRepairOrWritesInRaw(t *testing.T) {
+	gate := newRawCmdRig(t).gate
+	for _, mode := range mcpwire.Modes {
+		for _, allowWrite := range []bool{false, true} {
+			if mode == mcpwire.ModeObserve && allowWrite {
+				continue
+			}
+			o := remoteServeOptions(mcpremote.ServeOptions{Mode: mode, AllowWrite: allowWrite, Raw: rawGateFor(mode, gate)})
+			wantWrite := allowWrite && mode != mcpwire.ModeRaw
+			wantRaw := mode == mcpwire.ModeRaw
+			if o.EnableDiagnoseRaw != wantRaw || o.EnableDiagnoseActive || o.EnableRepair || !o.EnableDiagnose || o.AllowWrite != wantWrite || !o.RequireRawGate {
+				t.Fatalf("remoteServeOptions(%s, write %v) = %+v", mode, allowWrite, o)
+			}
+			if (o.RawGate != nil) != wantRaw {
+				t.Fatalf("remoteServeOptions(%s): gate set = %v", mode, o.RawGate != nil)
+			}
 		}
 	}
+}
+
+func rawGateFor(mode string, gate *rawgrant.Gate) *rawgrant.Gate {
+	if mode == mcpwire.ModeRaw {
+		return gate
+	}
+	return nil
 }
 
 // remoteTestSnapshot frames files as the snapshot pilot-mcp sends.
@@ -201,6 +243,13 @@ func TestMCPRemoteFailuresPrintOneCodeLineAndExitWithItsCode(t *testing.T) {
 		{"env mismatch", []string{"session", "--protocol", "v1", "--mode", "observe", "--env", "staging"},
 			remoteTestSnapshot(t, "prod", map[string]string{"hosts.yml": remoteTestHosts}), mcpwire.CodeEnvMismatch, 65},
 		{"changes bad id", []string{"changes", "--protocol", "v1", "--env", "prod", "nope"}, nil, mcpwire.CodeCommandInvalid, 64},
+		{"raw without a grant", []string{"session", "--protocol", "v1", "--mode", "raw", "--env", "prod"}, nil, mcpwire.CodeCommandInvalid, 64},
+		{"a grant that is not an id", []string{"session", "--protocol", "v1", "--mode", "raw", "--env", "prod", "--raw-grant", "../" + strings.Repeat("a", 29)}, nil, mcpwire.CodeCommandInvalid, 64},
+		{"a grant in observe mode", []string{"session", "--protocol", "v1", "--mode", "observe", "--env", "prod", "--raw-grant", strings.Repeat("a", 32)}, nil, mcpwire.CodeCommandInvalid, 64},
+		{"a grant in edit mode", []string{"session", "--protocol", "v1", "--mode", "edit", "--env", "prod", "--raw-grant", strings.Repeat("a", 32)}, nil, mcpwire.CodeCommandInvalid, 64},
+		{"a mode that does not exist", []string{"session", "--protocol", "v1", "--mode", "root", "--env", "prod"}, nil, mcpwire.CodeCommandInvalid, 64},
+		{"raw with a grant the deploy node does not have", []string{"session", "--protocol", "v1", "--mode", "raw", "--env", "prod", "--raw-grant", strings.Repeat("a", 32)},
+			remoteTestSnapshot(t, "prod", map[string]string{"hosts.yml": remoteTestHosts}), mcpwire.CodeRawNotAuthorized, 65},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -226,5 +275,182 @@ func TestMCPRemoteFailuresPrintOneCodeLineAndExitWithItsCode(t *testing.T) {
 				t.Fatalf("stdout = %q, want nothing on failure", stdout.String())
 			}
 		})
+	}
+}
+
+// The mode error names every mode the image serves, raw included.
+func TestMCPRemoteUnknownModeListsTheModes(t *testing.T) {
+	binary := buildPilotBinary(t)
+	cmd := exec.Command(binary, "--data-dir", t.TempDir(), "mcp", "remote", "session", "--protocol", "v1", "--mode", "root", "--env", "prod")
+	cmd.Env = hostToolEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	_ = cmd.Run()
+	_, msg, ok := mcpwire.ParseErrorLine(stderr.String())
+	if !ok {
+		t.Fatalf("no error line: %q", stderr.String())
+	}
+	for _, mode := range mcpwire.Modes {
+		if !strings.Contains(msg, mode) {
+			t.Fatalf("the --mode error %q does not name %s", msg, mode)
+		}
+	}
+}
+
+// pilot mcp remote version tells pilot-mcp which modes this image serves.
+func TestMCPRemoteVersionListsTheModes(t *testing.T) {
+	binary := buildPilotBinary(t)
+	cmd := exec.Command(binary, "--data-dir", t.TempDir(), "mcp", "remote", "version")
+	cmd.Env = hostToolEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v mcpwire.Version
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatalf("%q: %v", out, err)
+	}
+	if v.Protocol != mcpwire.Protocol || !slices.Equal(v.Modes, mcpwire.Modes) || v.PilotBinarySHA256 == "" {
+		t.Fatalf("version = %+v, want modes %v", v, mcpwire.Modes)
+	}
+}
+
+// remoteTestDigest is the content digest of the snapshot remoteTestSnapshot
+// frames for files.
+func remoteTestDigest(t *testing.T, files map[string]string) string {
+	t.Helper()
+	var entries []mcpwire.FileEntry
+	for p, c := range files {
+		entries = append(entries, mcpwire.FileEntry{Path: p, Size: int64(len(c)), SHA256: mcpwire.SHA256Hex([]byte(c))})
+	}
+	digest, err := mcpwire.ContentDigest(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+// startRemoteRaw runs the real binary in raw mode on a deploy node whose
+// vault and data directories are the given ones.
+func startRemoteRaw(t *testing.T, vault, data, grant string) *remoteProc {
+	t.Helper()
+	binary := buildPilotBinary(t)
+	cmd := exec.Command(binary, "--data-dir", data, "mcp", "remote", "session",
+		"--protocol", mcpwire.ProtocolFlag, "--mode", mcpwire.ModeRaw, "--env", "prod", "--raw-grant", grant,
+		"--vault-dir", vault, "--tmp-dir", t.TempDir(), "--pilot-root", repoRootForTest(t), "--config-link", "")
+	cmd.Env = hostToolEnv()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &remoteProc{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout), stderr: &bytes.Buffer{}, data: data}
+	cmd.Stderr = p.stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		_ = cmd.Process.Kill()
+		cmd.Wait() //nolint:errcheck
+	})
+	return p
+}
+
+// A raw session over the real binary: the ready line carries the grant and its
+// end, the tool list is observe's plus pilot_diagnose_run, a host outside the
+// grant is refused and recorded, ending the session writes session_end, and
+// the grant cannot start a second session.
+func TestMCPRemoteRawSessionOverTheRealBinary(t *testing.T) {
+	requireRealAnsible(t)
+	rawgranttest.SSHKeygen(t)
+	files := map[string]string{
+		"hosts.yml":          remoteTestHosts + "  web-2:\n    ansible_host: \"192.0.2.11\"\n    roles: [docker]\n    env: prod\n",
+		"group_vars/all.yml": "a: 1\n",
+	}
+	vault, data := t.TempDir(), t.TempDir()
+	ap := rawgranttest.NewApprover(t)
+	ap.InstallSigners(t, vault)
+	notAfter := time.Now().Add(time.Hour).Truncate(time.Second)
+	grant := ap.InstallGrant(t, vault, rawgranttest.GrantSpec{Env: "prod", Hosts: []string{"web-1"}, ContentDigest: remoteTestDigest(t, files), NotAfter: notAfter}).ID
+
+	p := startRemoteRaw(t, vault, data, grant)
+	if _, err := p.stdin.Write(remoteTestSnapshot(t, "prod", files)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := p.stdout.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read ready line: %v\nstderr: %s", err, p.stderr.String())
+	}
+	ready, err := mcpwire.ParseReady(line)
+	if err != nil || ready.Mode != mcpwire.ModeRaw || ready.RawGrant != grant || ready.RawNotAfter != notAfter.UTC().Format(time.RFC3339) {
+		t.Fatalf("ready = %+v, %v (line %q)", ready, err, line)
+	}
+	if _, err := os.Stat(filepath.Join(data, "mcp", "raw-claims", grant+".json")); err != nil {
+		t.Fatalf("the ready line was sent but the grant is not claimed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "remote-raw-test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: pipeReadCloser{p.stdout}, Writer: p.stdin}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v\nstderr: %s", err, p.stderr.String())
+	}
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, tool := range tools.Tools {
+		names[tool.Name] = true
+	}
+	if err := mcpwire.CheckTools(mcpwire.ModeRaw, names); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pilot_diagnose_run", Arguments: map[string]any{"host": "web-2", "command": "id"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, mcpErrRawNotAuthorized) || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, rawgrant.ReasonHostNotGranted) {
+		t.Fatalf("a host outside the grant: %+v", res)
+	}
+	session.Close() //nolint:errcheck
+	if err := p.cmd.Wait(); err != nil {
+		t.Fatalf("remote exit: %v\nstderr: %s", err, p.stderr.String())
+	}
+
+	trail := filepath.Join(data, "mcp", "audit", "raw", ready.SessionID)
+	entries, err := os.ReadDir(trail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	for _, e := range entries {
+		events = append(events, strings.TrimSuffix(strings.SplitN(e.Name(), "-", 2)[1], ".json"))
+	}
+	if want := []string{rawgrant.EventSessionStart, rawgrant.EventGrantClaimed, rawgrant.EventCallDenied, rawgrant.EventSessionEnd}; !slices.Equal(events, want) {
+		t.Fatalf("trail = %v, want %v", events, want)
+	}
+
+	// One grant, one session.
+	again := startRemoteRaw(t, vault, data, grant)
+	if _, err := again.stdin.Write(remoteTestSnapshot(t, "prod", files)); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.cmd.Wait(); err == nil {
+		t.Fatal("a second session on the same grant exited 0")
+	} else if exit := new(exec.ExitError); !errors.As(err, &exit) || exit.ExitCode() != 65 {
+		t.Fatalf("second session: %v", err)
+	}
+	if code, msg, ok := mcpwire.ParseErrorLine(again.stderr.String()); !ok || code != mcpwire.CodeRawNotAuthorized || !strings.HasPrefix(msg, rawgrant.ReasonAlreadyUsed) {
+		t.Fatalf("second session error line: %q", again.stderr.String())
+	}
+	if extra, _ := os.ReadDir(filepath.Join(data, "mcp", "audit", "raw")); len(extra) != 2 {
+		t.Fatalf("%d session trails, want the first session and the refused one", len(extra))
 	}
 }
