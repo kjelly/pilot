@@ -29,10 +29,11 @@ import (
 // vector the way Python's shlex.split does. There is no shell on the managed
 // host: `$(...)`, backquotes, globs, pipes and redirections do nothing. The
 // command module still applies its own expand_argument_vars (on by default):
-// a `$NAME`, a `${NAME}` and a leading `~` in an argument are expanded on the
-// managed host from the environment of the remote account, which is the same
-// thing that happens to any command Ansible runs. The text is not made
-// strictly literal beyond that, and callers say so (spec section 8.5).
+// a `$NAME`, a `${NAME}`, a leading `~` and a leading `~user` in an argument
+// are expanded on the managed host, from the environment and the user database
+// of the remote account, which is the same thing that happens to any command
+// Ansible runs. The text is not made strictly literal beyond that, and callers
+// say so (spec section 8.5).
 //
 // What the encoding and the refusals below are checked against is the
 // ansible-core of ansible.SupportedSeries (2.19 and 2.22): the tests run the

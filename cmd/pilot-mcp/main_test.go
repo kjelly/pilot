@@ -270,3 +270,28 @@ func TestCLISessionsListShowsTheRawGrant(t *testing.T) {
 		t.Fatalf("sessions output:\n%s", out)
 	}
 }
+
+// The help of `connect` says what a raw command does on the managed host, and
+// the words are the ones the tool, the runbook and the spec use: the host's
+// command module still expands $NAME, ${NAME}, a leading ~ and a leading ~user,
+// and an empty command is invalid_param (the tool answers it before the gate; it
+// is not one of the command_refused kinds).
+func TestConnectHelpStatesWhatARawCommandDoesOnTheHost(t *testing.T) {
+	var long string
+	for _, c := range newRootCmd().Commands() {
+		if c.Name() == "connect" {
+			long = strings.Join(strings.Fields(c.Long), " ")
+		}
+	}
+	if long == "" {
+		t.Fatal("the connect command has no long help")
+	}
+	for _, want := range []string{"$NAME", "${NAME}", "a leading ~ and a leading ~user", "an empty command is invalid_param", "command_refused"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("the connect help does not say %q:\n%s", want, long)
+		}
+	}
+	if strings.Contains(long, "(empty, over") {
+		t.Errorf("the connect help still lists an empty command among the command_refused kinds:\n%s", long)
+	}
+}

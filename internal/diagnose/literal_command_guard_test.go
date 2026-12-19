@@ -29,11 +29,25 @@ import (
 // same-package functions that put one of their parameters into a Step command.
 // It fails when a Step's Command (a keyed or positional literal, or an
 // assignment to the Command field of a variable that holds a Step) reads any of
-// it. It reads names, not types, and it does not see a value that is built at
-// run time from the input by a function of another package, so a Step that is
-// built in internal/diagnose from input that was validated there is not its
-// concern: those commands are constructed by the generators the Jinja guard
-// (jinja_guard_test.go) reads.
+// it. It reads names, not types.
+//
+// What it covers is only that: the direct flow of a handler's client input,
+// in cmd/pilot/cmd, into diagnose.Step.Command (a Step literal, keyed or
+// positional; an element of a []diagnose.Step literal whose own type is left
+// out; or an assignment to the Command field of a variable that holds a Step).
+// What it does not cover, and no one should read it as covering:
+//
+//   - a Step that a generator in internal/diagnose builds from the client's
+//     input (the observe tools' logs and metrics paths are such generators;
+//     jinja_guard_test.go reads the generators for Jinja in what they build, which
+//     is a different question; spec section 16 lists the observe tools' query
+//     parameters as a separate matter);
+//   - a handler that gives a runner an argument without going through a Step;
+//   - any other package.
+//
+// The controlled raw tool is covered by behavior as well:
+// TestRawRunPassesTheLiteralArgumentToTheRunner (cmd/pilot/cmd) shows what its
+// runner is actually handed.
 //
 // This file uses nothing but the standard library so it can be dropped into a
 // copy of an older tree to show it fails there.

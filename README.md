@@ -340,10 +340,11 @@ one-use, time-limited grant for that session, and it adds a tool that runs a
 caller-supplied command on a managed host (it can change the host); active and
 repair tools are never offered. The command is handed to Ansible as data, never
 as `-a` text that Ansible would read on the deploy node (Jinja, `key=value`
-options and a JSON object are not evaluated; `$NAME`, `${NAME}` and a leading
-`~` are still expanded by the managed host's command module), and raw refuses
-only a command that cannot be carried that way (empty, over 16384 bytes, a NUL
-byte or not UTF-8: `command_refused`, nothing is run) and starts only on a
+options and a JSON object are not evaluated; `$NAME`, `${NAME}`, a leading `~`
+and a leading `~user` are still expanded by the managed host's command module),
+and raw refuses only a command that cannot be carried that way (over 16384
+bytes, a NUL byte or not UTF-8: `command_refused`, nothing is run; an empty
+command is `invalid_param`, also not run and not recorded) and starts only on a
 supported ansible-core series. See the runbook before using it. Spec:
 `docs/superpowers/specs/2026-10-30-pilot-mcp-remote-access-spec.md`; setup,
 raw-mode authorization and troubleshooting:

@@ -462,6 +462,19 @@ func TestDocsStateTheCommandContractAndTheSupportedSeries(t *testing.T) {
 	for _, k := range diagnose.LiteralCommandKinds() {
 		kinds = append(kinds, string(k))
 	}
+	// The kinds a tool call can be refused with. An empty command is answered
+	// invalid_param by the tool before it reaches the gate (the handler is
+	// tested in cmd/pilot/cmd, TestRawDocsSayWhereAnEmptyCommandIsRefused), and
+	// "encoding" is the encoder refusing its own output, not a client's command:
+	// neither is a command_refused the documents may list for the tool.
+	var toolKinds []string
+	for _, k := range diagnose.LiteralCommandKinds() {
+		if k != diagnose.LiteralCommandEmpty && k != diagnose.LiteralCommandEncoding {
+			toolKinds = append(toolKinds, string(k))
+		}
+	}
+	slices.Sort(toolKinds)
+	refusalList := regexp.MustCompile("command_refused: <([a-z0-9_|]+)>")
 	for name, text := range sections {
 		flat := whitespace.ReplaceAllString(text, " ")
 		for _, code := range []string{ReasonCommandRefused, ReasonAnsibleUnsupported} {
@@ -474,7 +487,7 @@ func TestDocsStateTheCommandContractAndTheSupportedSeries(t *testing.T) {
 		}
 		// The command is data, through the one encoder, and the gate's field is
 		// the only way out.
-		for _, want := range []string{"LiteralCommandArgs", "__ansible_unsafe", "shlex.split", "`$NAME`", "`${NAME}`", "`~`", "`key=value`", "env -C", "NUL", "UTF-8"} {
+		for _, want := range []string{"LiteralCommandArgs", "__ansible_unsafe", "shlex.split", "`$NAME`", "`${NAME}`", "`~`", "`~user`", "`key=value`", "env -C", "NUL", "UTF-8"} {
 			if !strings.Contains(flat, want) {
 				t.Errorf("%s does not state %s", name, want)
 			}
@@ -491,6 +504,17 @@ func TestDocsStateTheCommandContractAndTheSupportedSeries(t *testing.T) {
 			if !strings.Contains(flat, "`"+k+"`") && !strings.Contains(flat, "<"+k+"|") && !strings.Contains(flat, "|"+k+"|") && !strings.Contains(flat, "|"+k+">") {
 				t.Errorf("%s does not name the refusal kind %s", name, k)
 			}
+		}
+		// What a tool call is refused with is listed as the code lists it, without the
+		// kinds that cannot reach a tool call.
+		shown := refusalList.FindStringSubmatch(flat)
+		if shown == nil {
+			t.Errorf("%s does not show the refusal the tool gives, command_refused: <kind|kind|...>", name)
+		} else if got := strings.Split(shown[1], "|"); !slices.Equal(slices.Sorted(slices.Values(got)), toolKinds) {
+			t.Errorf("%s shows the refusal the tool gives with the kinds %v, the code refuses a tool call with %v", name, got, toolKinds)
+		}
+		if strings.Contains(flat, "<empty|") {
+			t.Errorf("%s still lists empty among what the tool refuses with command_refused: an empty command is invalid_param before the gate", name)
 		}
 		// The deny-list is gone: no document may still say a command is refused for
 		// holding template syntax.

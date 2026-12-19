@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -236,40 +237,10 @@ func TestRawRunCommandRefusalComesAfterTheGrantAndHostChecks(t *testing.T) {
 // host splits it, what is still expanded there, what is refused and why, and
 // neither keeps the claims of the earlier text check or of the local tool.
 func TestRawToolStatesWhatItDoes(t *testing.T) {
-	r := newRawCmdRig(t)
-	session := r.serve(t, rawToolOpts(t, (&recordingRunner{}).run))
-	tools, err := session.ListTools(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tool *mcp.Tool
-	for _, tl := range tools.Tools {
-		if tl.Name == "pilot_diagnose_run" {
-			tool = tl
-		}
-	}
-	if tool == nil {
-		t.Fatalf("pilot_diagnose_run is not listed: %v", tools.Tools)
-	}
-	schema, err := json.Marshal(tool.InputSchema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parsed struct {
-		Properties map[string]struct {
-			Description string `json:"description"`
-		} `json:"properties"`
-	}
-	if err := json.Unmarshal(schema, &parsed); err != nil {
-		t.Fatal(err)
-	}
-	param := parsed.Properties["command"].Description
-	if param == "" {
-		t.Fatalf("the command parameter has no description: %s", schema)
-	}
+	description, param := rawToolTexts(t)
 	limit := fmt.Sprint(diagnose.MaxLiteralCommandBytes)
-	for what, text := range map[string]string{"the tool description": tool.Description, "the command parameter": param} {
-		for _, want := range []string{"shlex.split", "no shell", limit, "NUL", "UTF-8", "$NAME", "${NAME}", "~", "chdir=", "deploy node", "as written"} {
+	for what, text := range map[string]string{"the tool description": description, "the command parameter": param} {
+		for _, want := range []string{"shlex.split", "no shell", limit, "NUL", "UTF-8", "$NAME", "${NAME}", "~", "~user", "chdir=", "deploy node", "as written"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s does not say %q:\n%s", what, want, text)
 			}
@@ -289,7 +260,7 @@ func TestRawToolStatesWhatItDoes(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(tool.Description, rawgrant.ReasonCommandRefused) {
+	if !strings.Contains(description, rawgrant.ReasonCommandRefused) {
 		t.Errorf("the tool description does not say what a refusal looks like (%s)", rawgrant.ReasonCommandRefused)
 	}
 	// The local tool is not this tool: its input type is unchanged.
@@ -469,6 +440,23 @@ func TestRawRunCommandTextIsNeverReadByTheDeployNode(t *testing.T) {
 		got = callRaw(t, session, "web1", "echo $(echo 6) a;b >c | d")
 		if want := "$(echo 6) a;b >c | d"; strings.TrimSpace(got.out.Stdout) != want {
 			t.Fatalf("stdout = %q, want the words as they are (there is no shell): %q", got.out.Stdout, want)
+		}
+	})
+
+	// The same module expands a leading ~user to that account's home (the user
+	// database of the host, not its environment), and only there: ~+, an account
+	// that does not exist, a ~ inside a word and $$ are left as they are.
+	t.Run("the host also expands a leading ~user, and still nothing else of a shell", func(t *testing.T) {
+		root, err := user.Lookup("root")
+		if err != nil || root.HomeDir == "" {
+			t.Skipf("this machine has no root account to look up: %v", err)
+		}
+		r := newRawCmdRig(t)
+		counting := &countingRunner{inner: realDiagnoseAdHocRunner()}
+		session := r.serve(t, baseDiagnoseOpts(t, inventory, counting.run))
+		got := callRaw(t, session, "web1", "echo ~root ~root/y ~+ ~no-such-account-pilot x~root $$")
+		if want := root.HomeDir + " " + root.HomeDir + "/y ~+ ~no-such-account-pilot x~root $$"; strings.TrimSpace(got.out.Stdout) != want {
+			t.Fatalf("stdout = %q, want %q", got.out.Stdout, want)
 		}
 	})
 

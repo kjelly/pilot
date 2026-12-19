@@ -33,6 +33,9 @@ const (
 	// diagnose.MaxLiteralCommandBytes, holding a NUL, or not valid UTF-8. It is
 	// a call refusal: the grant and the host were fine, the command was not run.
 	// Text that Ansible would evaluate is not a reason: it is passed as data.
+	// Through the MCP tool an empty command never gets here: the tool answers
+	// invalid_param first, so the gate's "empty" detail is seen only by a caller
+	// that reaches BeginCall directly.
 	ReasonCommandRefused = "command_refused"
 	// ReasonAnsibleUnsupported is a session that cannot start because the
 	// deploy node's ansible-core is not one of ansible.SupportedSeries, or its

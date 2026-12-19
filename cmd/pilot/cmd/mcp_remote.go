@@ -113,9 +113,10 @@ environment's .pilot-data/mcp/audit/raw/ before it runs.
 The controlled tool hands the command to Ansible as data, so nothing in it is
 evaluated on this deploy node (Jinja, key=value options and a JSON object are
 not interpreted; the managed host's command module still expands $NAME,
-${NAME} and a leading ~). It refuses (command_refused, nothing is run) only a
-command that cannot be carried that way: empty, over 16384 bytes, a NUL byte or
-not UTF-8. A raw session starts only when this node's ansible-core is a
+${NAME}, a leading ~ and a leading ~user). It refuses (command_refused, nothing
+is run) only a command that cannot be carried that way: over 16384 bytes, a NUL
+byte or not UTF-8. An empty command is invalid_param before the gate (nothing is
+run, nothing is recorded). A raw session starts only when this node's ansible-core is a
 supported series (ansible_unsupported otherwise; the grant is not used up).
 See spec section 8.5.`,
 	Args:          mcpRemoteNoArgs,

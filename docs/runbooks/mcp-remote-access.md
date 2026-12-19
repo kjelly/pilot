@@ -162,11 +162,16 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   - 指令由受管主機的 `command` 模組用 `shlex.split` 切成 argv（引號可以把字組在一起）後直接 exec，**沒有 shell**：`|`、`>`、`;`、`&&`、
     `$(…)`、反引號與萬用字元都不會被解讀。
   - `chdir=`、`creates=`、`removes=`、`stdin=` 不再是選項，只是一般的引數文字；要換目錄請寫 `env -C <目錄> <指令>`。
-  - **受管主機的 `command` 模組仍會展開引數裡的 `$NAME`、`${NAME}` 與開頭的 `~`**（`expand_argument_vars` 的預設行為，依遠端帳號的
-    環境變數），這是主機端的行為，不是 deploy node 上的；沒有設定的變數名稱、`$(…)` 與反引號不動。
-  - 只有這些會被拒絕（原因碼 `command_refused`，在寫 `call_start` 之前；agent 看到工具錯誤 `raw_not_authorized`，訊息以
-    `command_refused: <empty|too_long|nul|not_utf8>` 開頭並註明指令沒有執行；稽核寫 `call_denied`，沒有 `call_start`）：
-    空字串或只有空白、長度大於 16384 位元組、含 NUL、不是合法的 UTF-8。
+  - **受管主機的 `command` 模組仍會展開引數裡的 `$NAME`、`${NAME}`、開頭的 `~` 與 `~user`（例如 `~root`）**（`expand_argument_vars` 的
+    預設行為，依遠端帳號的環境變數與帳號資料庫），這是主機端的行為，不是 deploy node 上的；沒有設定的變數名稱、`$$`、`$(…)`、反引號、
+    `~+`、不存在的使用者名稱與不在引數開頭的 `~` 都不動。
+  - 只有這些會被拒絕：
+    - 長度大於 16384 位元組、含 NUL、不是合法的 UTF-8：原因碼 `command_refused`，在寫 `call_start` 之前；agent 看到工具錯誤
+      `raw_not_authorized`，訊息以 `command_refused: <too_long|nul|not_utf8>` 開頭並註明指令沒有執行；稽核寫 `call_denied`，沒有
+      `call_start`。
+    - 空字串或只有空白（Unicode 空白也算，例如 NBSP、U+2028、NEL）：**不是** `command_refused`。工具在進 gate 之前就以 `invalid_param`
+      （訊息 `command must not be empty`）拒絕，不進 gate、不寫 `call_denied`，沒有任何稽核事件（session 的稽核目錄裡看不到這次呼叫）；
+      gate 的 `empty` kind 只有直接呼叫 rawgrant 套件時才會出現，經 MCP 工具到不了。
   - 若 Ansible 的執行環境（例如自製 image 的 `ENV`）設了 `_ANSIBLE_TEMPLAR_UNTRUSTED_TEMPLATE_BEHAVIOR=error`，含 `{{` 的指令會因為
     「不受信任的範本」而失敗（fail closed：工具回應沒有 rc，不是被主機執行過的結果），不含它的指令照常執行；沒有設時含 `{{` 的指令照字面執行。
     這是在本機 ansible-core 2.19.2 與 2.22.1 觀察到的行為（`TestRawRunCommandTextIsNeverReadByTheDeployNode` 鎖住），不是在 vm-target 驗證過的。
@@ -374,7 +379,7 @@ stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` �
 | `connection_not_ssh` | 該主機的 `ansible_connection` 不是 ssh（`local`、`docker`、模板等） | raw 只用於 ssh 連線的受管主機 |
 | `verifier_unavailable` | deploy node 的 image 內 `ssh-keygen` 不存在、無法執行、逾時（10 秒）或被中止，答案未知所以拒絕 | 確認 image 內有 `/usr/bin/ssh-keygen`；稍後重試（新的 grant 不需要，因為 claim 尚未建立）；換有 `openssh-client` 的 image |
 | `ansible_unsupported` | deploy node 的 `ansible --version` 讀不到、沒有 ansible-core 版本，或 series 不在支援清單內（`2.19`、`2.22`）。只在啟動時出現；claim 尚未建立，grant 不會被用掉 | 在 deploy node 上確認 image 內的 ansible-core：`docker run --rm --pull never --log-driver none --entrypoint ansible <repo>:<tag> --version`（第一行是 `ansible [core X.Y.Z]`）；換用支援 series 的 image，不要改 grant |
-| `command_refused` | 呼叫的指令字串無法當成一個字面的模組引數交給 Ansible：空字串或只有空白（`empty`）、長度大於 16384 位元組（`too_long`）、含 NUL（`nul`）、不是合法的 UTF-8（`not_utf8`）。只出現在呼叫的工具錯誤與稽核的 `call_denied`；指令沒有執行。含 `{{` 等 Jinja 語法的指令**不會**被拒絕，它們照字面執行 | 修改指令；不需要新的 grant |
+| `command_refused` | 呼叫的指令字串無法當成一個字面的模組引數交給 Ansible：長度大於 16384 位元組（`too_long`）、含 NUL（`nul`）、不是合法的 UTF-8（`not_utf8`）。只出現在呼叫的工具錯誤與稽核的 `call_denied`；指令沒有執行。含 `{{` 等 Jinja 語法的指令**不會**被拒絕，它們照字面執行。空字串或只有空白不在這裡：工具在進 gate 之前以 `invalid_param` 拒絕，不進 gate、不寫 `call_denied`，沒有任何稽核事件（gate 的 `empty` kind 只有直接呼叫 rawgrant 時才會出現） | 修改指令；不需要新的 grant |
 | `claim_failed` | claim 建立失敗，而且不是因為已被使用（例如 `.pilot-data/mcp/raw-claims/` 寫不進去）。只出現在稽核的 `session_denied`；終端機上是 `RUNTIME_ERROR` | 修好 `.pilot-data` 的權限或空間；grant 在 claim 建立前不會被用掉 |
 
 另外兩個工具錯誤不是 grant 的問題：`recording_failed`（`call_start` 寫不進稽核，指令**沒有**執行）與回應裡的 `audit_status: incomplete`
@@ -424,7 +429,8 @@ docker run --rm --pull never --log-driver none --entrypoint /usr/local/bin/pilot
 | `PROFILE_INVALID`（raw） | `mode: raw` 的 profile 沒有 `--raw-grant`、其他 mode 的 profile 帶了 `--raw-grant`，或 grant id 不是 32 個小寫 hex；在 Git 與 SSH 之前就拒絕 |
 | `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: <原因碼>` | deploy node 不授權這個 raw session；原因碼與處理方式見 §5.8 |
 | `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: ansible_unsupported` | deploy node 的 ansible-core 不是支援的 series，或讀不到版本；見 §5.8。grant 沒有被用掉，換 image 後可以用同一個 grant |
-| 工具錯誤 `raw_not_authorized`，訊息以 `command_refused` 開頭（指令沒有執行） | 指令是空的、長度大於 16384 位元組、含 NUL 或不是合法的 UTF-8；訊息的第二段（`empty`、`too_long`、`nul`、`not_utf8`）說是哪一種；見 §5.1 |
+| 工具錯誤 `raw_not_authorized`，訊息以 `command_refused` 開頭（指令沒有執行） | 指令長度大於 16384 位元組、含 NUL 或不是合法的 UTF-8；訊息的第二段（`too_long`、`nul`、`not_utf8`）說是哪一種；見 §5.1 |
+| 工具錯誤 `invalid_param`，訊息 `command must not be empty`（指令沒有執行） | 指令是空字串或只有空白：工具在進 gate 之前就拒絕（不進 gate，不是 `command_refused`），沒有 `call_denied`，也沒有任何稽核事件；見 §5.1 |
 | `REMOTE_REJECTED: COMMAND_INVALID`（raw，提示跑 doctor） | deploy node 的 image 不認得 raw 模式；見 §5.10 |
 | `CHANGESET_CONFLICT` | `--into` 不是乾淨的最上層 clone、origin 不同、HEAD 在 base 之後改過同一個檔案，或新增的路徑在 clone 裡已經存在（目錄，或 macOS 上大小寫／Unicode 拼法不同的同名檔） |
 | `CHANGESET_INVALID`（`changes`） | 修改後的設定會被下一個 session 拒絕（訊息列出 import 的 code 與檔案，包含沒被修改、但 image 升級後才被拒絕的檔案），或修改含只改大小寫的改名、目錄與檔案互換。這類修改帶不回：在設定 repo 修正或直接做，再用新的 edit session 重做 |
