@@ -374,6 +374,16 @@ func realDiagnoseAdHocRunner() diagnose.AdHocRunner {
 			command.Env = os.Environ()
 		}
 		command.Env = append(command.Env, "ANSIBLE_LOAD_CALLBACK_PLUGINS=1", "ANSIBLE_STDOUT_CALLBACK=ansible.posix.json")
+		// The JSON callback prints the whole result of the step, and with the
+		// runtime's ANSIBLE_LOG_PATH Ansible writes that document to ansible.log
+		// verbatim. A diagnose step can read what the log's name-based redaction
+		// does not mask: `docker inspect` carries Config.Env (an SNMP community or
+		// username, kept under names that are not password-like) and `docker logs`
+		// the container's own output. The result reaches the caller through the MCP
+		// output and the audit record, which hold a projection of it; the
+		// controller log gets none (issue #632). Before HoldCommandLog, which reads
+		// the log path of the command's environment.
+		keepValuesOutOfAnsibleLog(command)
 		var stdout, stderr strings.Builder
 		command.Stdout = &stdout
 		command.Stderr = &stderr

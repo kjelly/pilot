@@ -177,7 +177,9 @@ point as the narrow `pilot_diagnose_*` tools from Phase 1's design (spec
   (`TestNoDiagnoseStepCommandHoldsAJinjaDelimiter` forbids a Jinja opener in
   any diagnose Step command), and the raw inspect document (it holds
   `Config.Env`) is never put in `steps[]` or the audit record — only its
-  projection is.
+  projection is. The diagnose runner also writes no controller Ansible log
+  (`ANSIBLE_LOG_PATH=/dev/null` for each ad-hoc command): the log's redaction
+  masks only secret-named assignments, and the callback prints the whole result.
 - **`pilot_diagnose_recent_changes`** does NOT introduce a second
   competing change-tracking store. `internal/store`'s existing
   `DeliveryRun`/`ListRuns` (SQLite, one row per `pilot deploy` run) is

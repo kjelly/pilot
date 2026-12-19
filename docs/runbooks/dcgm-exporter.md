@@ -270,24 +270,28 @@ GPU，見 `internal/diagnose/testdata/dcgm/README.md`）。
   遮蔽。
 - `docker inspect` 的完整輸出含 `Config.Env`，所以 `steps[]` 與持久化的 audit
   紀錄只放投影（`container` 區段），不放原始 JSON。
-- **限制：控制端的 Ansible log 不受上面的保護。** 這個保護（`EvidenceView`）只作用
-  在 MCP 回應的 `steps[]` 與 audit 紀錄。每個步驟都是一次真實的 `ansible` ad-hoc
-  執行，controller 的 `ANSIBLE_LOG_PATH`（`<data-dir>/ansible/ansible.log`，權限
-  0600）會記下 JSON callback 的**完整**結果：完整的 `docker inspect` JSON（含
-  `Config.Env` 與 labels）和**未截斷**的 `docker logs` stdout/stderr 都在裡面
-  （已在真實 ansible-core 2.19.2 對印出含 env 的 inspect 的替身 `docker` 驗證）。
-  這份 log 只經 `ansible.MaintainLog` 的遮蔽：每次 ad-hoc 執行後，用
-  `RedactSecrets`（逐行的 assignment 樣式，另有私鑰區塊）遮蔽新寫入的行，超過
-  100 MiB 輪替、保留 3 份。名稱像 `PASSWORD`、`TOKEN` 的環境變數會被遮蔽，名稱看不
-  出是秘密的值與 labels 不會（上面的驗證中，`PASSWORD=…`、`…_TOKEN=…` 被遮蔽，
-  一個名稱普通的環境變數與一個 label 的值原樣留在 log 裡）。
-  共用的 `RuntimeStateStep` 讓 monitoring pipeline 的 runtime 階段與 `pilot repair`
-  的 dependency preflight 用同一個 `docker inspect` 步驟，所以它們檢查的 docker
-  runtime 元件（contracts 目前宣告 docker runtime 的有 alertmanager、
-  dcgm-exporter、prometheus、snmp-exporter）同樣取回完整的 inspect，同樣進這份 log。
-  `dcgm-exporter` 容器本身以掛載檔案（web-config）而不是環境變數取得 secret，沒有
-  含 secret 的 env；其他元件的容器不保證如此。要把這份 log 視為含有 `docker
-  inspect` 的內容來保管，不要把它當成已經遮蔽乾淨的 evidence。
+- **控制端的 Ansible log 不記錄診斷步驟的結果。** 每個診斷步驟都是一次真實的
+  `ansible` ad-hoc 執行，JSON callback 會印出該步驟的**完整**結果：完整的
+  `docker inspect` JSON（含 `Config.Env` 與 labels）和**未截斷**的 `docker logs`
+  stdout/stderr。controller 的 `ANSIBLE_LOG_PATH`（`<data-dir>/ansible/ansible.log`）
+  只經 `ansible.MaintainLog` 的遮蔽，那是逐行 assignment 樣式：名稱像 `PASSWORD`、
+  `TOKEN` 的環境變數會被遮蔽，名稱看不出是秘密的值（例如 snmp-exporter 的 env_file
+  注入的 `SNMP_<REF>_COMMUNITY`、`SNMP_<REF>_USERNAME`）與 labels 不會。所以
+  `realDiagnoseAdHocRunner` 對它啟動的每個 ad-hoc 指令都把 `ANSIBLE_LOG_PATH` 設成
+  `/dev/null`（`keepValuesOutOfAnsibleLog`，在 `ansible.HoldCommandLog` 之前）：步驟的
+  結果只經 MCP 輸出與 audit 紀錄，兩者都是投影或已遮蔽的內容（`EvidenceView`、
+  上面的遮蔽與位元組上限）。MCP 的 diagnose 工具、`pilot_diagnose_monitoring_pipeline`
+  的 runtime 階段、`pilot_diagnose_drift` 與 `pilot repair` 的 dependency preflight
+  都走這個 runner，共用的 `RuntimeStateStep` 取回的 docker runtime 元件（contracts
+  目前宣告 docker runtime 的有 alertmanager、dcgm-exporter、prometheus、
+  snmp-exporter）因此同樣不進 log。代價：diagnose 的 ad-hoc 步驟不再出現在
+  `ansible.log`，要看某一步實際跑了什麼，看該次呼叫的 audit 紀錄。這只涵蓋
+  diagnose 的 runner；`pilot verify` 等其他會執行 spec 指令的路徑不在內，spec row
+  不應讀出含 secret 的 `docker inspect`。測試：
+  `TestDiagnoseStepsKeepContainerEnvironmentOutOfTheAnsibleLog`（對照組是沒有關掉
+  log 的 runner，會把 community、username、label 與日誌行寫進 log）、
+  `TestDiagnoseComponentSNMPKeepsContainerEnvironmentOutOfOutputAuditAndAnsibleLog`、
+  `TestRepairDependencyPreflightKeepsContainerEnvironmentOutOfTheAnsibleLog`。
 - docker 的 logging driver 若不支援 `docker logs`（例如 `syslog`），日誌區段是
   `unknown` 並附 docker 的訊息，不影響其他區段。
 
@@ -363,4 +367,4 @@ rm -f /etc/apt/sources.list.d/nvidia-container-toolkit.list
 | 日期 | 版本 | 變更 | 變更者 |
 |------|------|------|--------|
 | 2026-08-24 | v1.0 | 初版：`dcgm-exporter` 元件落地，真實 GPU 主機（Ubuntu 24.04 + NVIDIA RTX PRO 6000 Blackwell）實跑 apply/verify/idempotency/port-occupied 情境全 PASS；修好 2 個 check-mode 真 bug + 1 個 spec 層 Jinja finalization/digest-vs-tag 真 bug | sre |
-| 2026-12-19 | v1.1 | 新增 §4b：`pilot_diagnose_component` 對 `dcgm-exporter` 回報容器（存在、狀態、最後結束碼或「沒有結束紀錄」、重啟次數與政策）、有界已遮蔽日誌、NVIDIA 驅動與 `nvidia-smi`、主機 TCP LISTEN 與 Docker port 對應（kjelly/pilot#632）；`contracts/dcgm-exporter.yaml` 新增 `diagnostics`。同一個變更修正共用的 docker runtime-state 指令（原本含 `{{ }}`，被 Ansible 當成樣板，從未到達 Docker） | pilot |
+| 2026-12-19 | v1.1 | 新增 §4b：`pilot_diagnose_component` 對 `dcgm-exporter` 回報容器（存在、狀態、最後結束碼或「沒有結束紀錄」、重啟次數與政策）、有界已遮蔽日誌、NVIDIA 驅動與 `nvidia-smi`、主機 TCP LISTEN 與 Docker port 對應（kjelly/pilot#632）；`contracts/dcgm-exporter.yaml` 新增 `diagnostics`。同一個變更修正共用的 docker runtime-state 指令（原本含 `{{ }}`，被 Ansible 當成樣板，從未到達 Docker）；行為變更：`pilot_diagnose_drift` 對 docker 元件原本回 `missing_live_evidence`（runtime 狀態取不到），修正後會真的查容器，可能回 `IN_SYNC` 或 `DRIFTED`；diagnose 的 ad-hoc 步驟不再寫 controller 的 `ansible.log`（見 §4b） | pilot |
