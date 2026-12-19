@@ -32,6 +32,7 @@ class PreviewTools:
     NAMES = frozenset(('pilot-wazuh-heartbeat','pilot-wazuh-delivery','pilot-siem-relp-check'))
     KIND = 'WAZUH_PREVIEW_TOOLS'
     LIMIT = 1024 * 1024
+    CHUNK = 64 * 1024
 
     @staticmethod
     def identity(info):
@@ -215,6 +216,58 @@ class PreviewTools:
                 'path':self.value['path'],'identity':self.value['identity'],
                 'source_sha256':self.value['tools']['pilot-wazuh-delivery']}
 
+    @staticmethod
+    def named(text,pid,scanned,descriptor=None):
+        # A refusal of the census names the process (and the descriptor) and says how many processes were looked at, with integers
+        # only: never a command line, a path or any other text read from /proc. typed_error shows exactly this and nothing more.
+        return (text+': pid='+str(int(pid))+(' fd='+str(int(descriptor)) if descriptor is not None else '')
+                +' processes='+str(int(scanned)))
+
+    @classmethod
+    def names_scope(cls,stream,target):
+        """Is any NUL-separated argument of this command line the scope itself or below it?
+
+        Read CHUNK bytes at a time with only the first len(target)+1 bytes of the argument in progress kept, so the memory does not
+        depend on how long the command line is and no length refuses it (kjelly/pilot#593). Same decision as splitting the whole text
+        on NUL and testing ``token == target or token.startswith(target + '/')``, the final argument (no terminating NUL) included.
+        """
+        below=target+b'/';keep=len(below);head=b''
+        while True:
+            chunk=stream.read(cls.CHUNK)
+            if not chunk:return head==target or head==below
+            first,*rest=chunk.split(b'\0')
+            head+=first[:keep-len(head)]
+            for part in rest:
+                if head==target or head==below:return True
+                head=part[:keep]
+
+    def census(self,path,identities):
+        """Refuse while another process names, stands in or holds open this invocation's scope.
+
+        /proc, each command line and each descriptor table are read entry by entry and never collected, so neither the number of
+        processes, the length of a command line nor the number of descriptors refuses a host that has no holder (kjelly/pilot#593). A
+        process that exits while it is looked at is skipped; one that cannot be read is refused by pid, never skipped.
+        """
+        target=str(path).encode();own=os.getpid();scanned=0
+        with os.scandir(self.PROC) as processes:
+            for process in processes:
+                if not process.name.isdecimal() or int(process.name)==own:continue
+                pid=int(process.name);scanned+=1;base=self.PROC/process.name
+                try:
+                    with open(base/'cmdline','rb') as stream:
+                        if self.names_scope(stream,target):raise ValueError(self.named('preview child has not exited',pid,scanned))
+                    cwd=os.stat(base/'cwd')
+                    if (cwd.st_dev,cwd.st_ino) in identities:raise ValueError(self.named('preview child retains its scope',pid,scanned))
+                    with os.scandir(base/'fd') as descriptors:
+                        for entry in descriptors:
+                            try:info=entry.stat()
+                            except FileNotFoundError:continue
+                            if (info.st_dev,info.st_ino) in identities:
+                                raise ValueError(self.named('preview child retains an open member',pid,scanned,
+                                                            int(entry.name) if entry.name.isdecimal() else None))
+                except (FileNotFoundError,ProcessLookupError):continue
+                except OSError as error:raise ValueError(self.named('preview process is unreadable',pid,scanned)) from error
+
     def remove(self):
         path=self.bootstrap(self.value,self.owner,self.operation,absent=True)
         # Exact already-absent retry is admitted only by main's independent
@@ -232,26 +285,7 @@ class PreviewTools:
         path=self.validate(partial=True)
         identities={tuple(self.identity(path.lstat())[:2])}
         identities.update((file.stat().st_dev,file.stat().st_ino) for file in path.iterdir())
-        processes=list(self.PROC.iterdir())
-        if len(processes)>8192:raise ValueError('preview process census exceeds bound')
-        for process in processes:
-            if not process.name.isdecimal() or int(process.name)==os.getpid():continue
-            try:
-                with (process/'cmdline').open('rb') as stream:raw=stream.read(65537)
-                if len(raw)>65536:raise ValueError('preview child identity exceeds bound')
-                argv=raw.split(b'\0')
-                if any(token==str(path).encode() or token.startswith(str(path).encode()+b'/') for token in argv):
-                    raise ValueError('preview child has not exited')
-                cwd=(process/'cwd').stat()
-                if (cwd.st_dev,cwd.st_ino) in identities:raise ValueError('preview child retains its scope')
-                descriptors=list((process/'fd').iterdir())
-                if len(descriptors)>8192:raise ValueError('preview descriptor census exceeds bound')
-                for entry in descriptors:
-                    try:
-                        info=entry.stat()
-                        if (info.st_dev,info.st_ino) in identities:raise ValueError('preview child retains an open member')
-                    except FileNotFoundError:continue
-            except (FileNotFoundError,ProcessLookupError):continue
+        self.census(path,identities)
         fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         parent=os.open(self.RUN,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         try:
@@ -470,8 +504,10 @@ def typed_error(kind, text):
     """Bounded, secret-free failure field; same contract as the coordinator's.
 
     The Ansible cleanup task runs under no_log, which hides why it was refused.
-    kind is a closed set; text is a fixed ValueError literal of this file (or a
-    generic message), reduced to printable ASCII without quote, backslash or brace.
+    kind is a closed set; text is a fixed ValueError literal of this file, or
+    that literal followed by the integers PreviewTools.named appends (a pid, a
+    descriptor number, a count: kjelly/pilot#593), or a generic message, reduced
+    to printable ASCII without quote, backslash or brace.
     """
     assert kind in ('refused', 'native')
     return {'error': re.sub(r'[^ !#-\[\]-z|~]', '?', str(text))[:300], 'error_kind': kind}
