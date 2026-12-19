@@ -89,68 +89,70 @@ func TestReadSourcesRefusals(t *testing.T) {
 		{"mcp-raw does not exist", func(t *testing.T, v string) { os.RemoveAll(filepath.Join(v, "mcp-raw")) }, ReasonNotConfigured},
 		{"mcp-raw is a symlink to a directory", func(t *testing.T, v string) {
 			real := filepath.Join(v, "real-raw")
-			os.Rename(filepath.Join(v, "mcp-raw"), real)
-			os.Symlink(real, filepath.Join(v, "mcp-raw"))
+			mustRename(t, filepath.Join(v, "mcp-raw"), real)
+			mustSymlink(t, real, filepath.Join(v, "mcp-raw"))
 		}, ReasonNotConfigured},
 		{"mcp-raw is a file", func(t *testing.T, v string) {
 			os.RemoveAll(filepath.Join(v, "mcp-raw"))
-			os.WriteFile(filepath.Join(v, "mcp-raw"), nil, 0o644)
+			mustWriteFile(t, filepath.Join(v, "mcp-raw"), nil, 0o644)
 		}, ReasonNotConfigured},
 		{"allowed_signers is missing", func(t *testing.T, v string) { os.Remove(filepath.Join(v, "mcp-raw/allowed_signers")) }, ReasonNotConfigured},
-		{"allowed_signers is empty", func(t *testing.T, v string) { os.WriteFile(filepath.Join(v, "mcp-raw/allowed_signers"), nil, 0o644) }, ReasonNotConfigured},
+		{"allowed_signers is empty", func(t *testing.T, v string) {
+			mustWriteFile(t, filepath.Join(v, "mcp-raw/allowed_signers"), nil, 0o644)
+		}, ReasonNotConfigured},
 		{"allowed_signers is blank", func(t *testing.T, v string) {
-			os.WriteFile(filepath.Join(v, "mcp-raw/allowed_signers"), []byte(" \n\t\n"), 0o644)
+			mustWriteFile(t, filepath.Join(v, "mcp-raw/allowed_signers"), []byte(" \n\t\n"), 0o644)
 		}, ReasonNotConfigured},
 		{"allowed_signers is a directory", func(t *testing.T, v string) {
 			p := filepath.Join(v, "mcp-raw/allowed_signers")
 			os.Remove(p)
-			os.Mkdir(p, 0o755)
+			mustMkdir(t, p, 0o755)
 		}, ReasonNotConfigured},
 		{"allowed_signers is a symlink", func(t *testing.T, v string) {
 			p := filepath.Join(v, "mcp-raw/allowed_signers")
 			os.Remove(p)
-			os.Symlink(elsewhere(t, v, "signers", "alice ssh-ed25519 AAAA\n"), p)
+			mustSymlink(t, elsewhere(t, v, "signers", "alice ssh-ed25519 AAAA\n"), p)
 		}, ReasonNotConfigured},
-		{"allowed_signers is writable by others", func(t *testing.T, v string) { os.Chmod(filepath.Join(v, "mcp-raw/allowed_signers"), 0o646) }, ReasonNotConfigured},
-		{"allowed_signers is writable by the group", func(t *testing.T, v string) { os.Chmod(filepath.Join(v, "mcp-raw/allowed_signers"), 0o664) }, ReasonNotConfigured},
+		{"allowed_signers is writable by others", func(t *testing.T, v string) { mustChmod(t, filepath.Join(v, "mcp-raw/allowed_signers"), 0o646) }, ReasonNotConfigured},
+		{"allowed_signers is writable by the group", func(t *testing.T, v string) { mustChmod(t, filepath.Join(v, "mcp-raw/allowed_signers"), 0o664) }, ReasonNotConfigured},
 		{"allowed_signers is too large", func(t *testing.T, v string) {
-			os.WriteFile(filepath.Join(v, "mcp-raw/allowed_signers"), bytes.Repeat([]byte("a"), maxSignersSize+1), 0o644)
+			mustWriteFile(t, filepath.Join(v, "mcp-raw/allowed_signers"), bytes.Repeat([]byte("a"), maxSignersSize+1), 0o644)
 		}, ReasonNotConfigured},
 		{"grants/ does not exist", func(t *testing.T, v string) { os.RemoveAll(filepath.Join(v, "mcp-raw/grants")) }, ReasonGrantNotFound},
 		{"grants/ is a symlink", func(t *testing.T, v string) {
 			real := filepath.Join(v, "real-grants")
-			os.Rename(filepath.Join(v, "mcp-raw/grants"), real)
-			os.Symlink(real, filepath.Join(v, "mcp-raw/grants"))
+			mustRename(t, filepath.Join(v, "mcp-raw/grants"), real)
+			mustSymlink(t, real, filepath.Join(v, "mcp-raw/grants"))
 		}, ReasonGrantInvalid},
 		{"grants/ is a file", func(t *testing.T, v string) {
 			os.RemoveAll(filepath.Join(v, "mcp-raw/grants"))
-			os.WriteFile(filepath.Join(v, "mcp-raw/grants"), nil, 0o644)
+			mustWriteFile(t, filepath.Join(v, "mcp-raw/grants"), nil, 0o644)
 		}, ReasonGrantInvalid},
 		{"the grant is missing", func(t *testing.T, v string) { os.Remove(filepath.Join(v, grant)) }, ReasonGrantNotFound},
 		{"the signature is missing", func(t *testing.T, v string) { os.Remove(filepath.Join(v, sig)) }, ReasonGrantNotFound},
 		{"the grant is a symlink", func(t *testing.T, v string) {
 			os.Remove(filepath.Join(v, grant))
-			os.Symlink(elsewhere(t, v, "g.json", `{"a":1}`), filepath.Join(v, grant))
+			mustSymlink(t, elsewhere(t, v, "g.json", `{"a":1}`), filepath.Join(v, grant))
 		}, ReasonGrantInvalid},
 		{"the signature is a symlink", func(t *testing.T, v string) {
 			os.Remove(filepath.Join(v, sig))
-			os.Symlink(elsewhere(t, v, "g.sig", "SIG"), filepath.Join(v, sig))
+			mustSymlink(t, elsewhere(t, v, "g.sig", "SIG"), filepath.Join(v, sig))
 		}, ReasonGrantInvalid},
 		{"the grant is a dangling symlink", func(t *testing.T, v string) {
 			os.Remove(filepath.Join(v, grant))
-			os.Symlink(filepath.Join(v, "nowhere"), filepath.Join(v, grant))
+			mustSymlink(t, filepath.Join(v, "nowhere"), filepath.Join(v, grant))
 		}, ReasonGrantInvalid},
 		{"the grant is a directory", func(t *testing.T, v string) {
 			os.Remove(filepath.Join(v, grant))
-			os.Mkdir(filepath.Join(v, grant), 0o755)
+			mustMkdir(t, filepath.Join(v, grant), 0o755)
 		}, ReasonGrantInvalid},
-		{"the grant is writable by others", func(t *testing.T, v string) { os.Chmod(filepath.Join(v, grant), 0o666) }, ReasonGrantInvalid},
-		{"the signature is writable by the group", func(t *testing.T, v string) { os.Chmod(filepath.Join(v, sig), 0o664) }, ReasonGrantInvalid},
+		{"the grant is writable by others", func(t *testing.T, v string) { mustChmod(t, filepath.Join(v, grant), 0o666) }, ReasonGrantInvalid},
+		{"the signature is writable by the group", func(t *testing.T, v string) { mustChmod(t, filepath.Join(v, sig), 0o664) }, ReasonGrantInvalid},
 		{"the grant is too large", func(t *testing.T, v string) {
-			os.WriteFile(filepath.Join(v, grant), bytes.Repeat([]byte("a"), MaxGrantBytes+1), 0o644)
+			mustWriteFile(t, filepath.Join(v, grant), bytes.Repeat([]byte("a"), MaxGrantBytes+1), 0o644)
 		}, ReasonGrantInvalid},
 		{"the signature is too large", func(t *testing.T, v string) {
-			os.WriteFile(filepath.Join(v, sig), bytes.Repeat([]byte("a"), maxSigSize+1), 0o644)
+			mustWriteFile(t, filepath.Join(v, sig), bytes.Repeat([]byte("a"), maxSigSize+1), 0o644)
 		}, ReasonGrantInvalid},
 		{"the grant is a FIFO", func(t *testing.T, v string) {
 			p := filepath.Join(v, grant)
@@ -168,7 +170,7 @@ func TestReadSourcesRefusals(t *testing.T) {
 			go func() { _, err := l.readSources(testGrantID); done <- err }()
 			select {
 			case err := <-done:
-				d := wantDeny(t, err, tc.reason)
+				d := denyOf(t, err, tc.reason)
 				if strings.Contains(d.Detail, vault) {
 					t.Errorf("the refusal names a path: %q", d.Detail)
 				}

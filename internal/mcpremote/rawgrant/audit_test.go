@@ -13,7 +13,7 @@ func TestDirAuditWriterWritesPrivateExclusiveFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer w.Close()
+	defer closeOrFail(t, w)
 	dir := l.AuditDir(sessionA)
 	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("audit dir: %v %v", info, err)
@@ -59,7 +59,7 @@ func TestDirAuditWriterRefusesADirectoryThatIsNotItsOwn(t *testing.T) {
 			t.Fatal(err)
 		}
 		if w, err := NewDirAuditWriter(l, sessionA); err == nil {
-			w.Close()
+			closeOrFail(t, w)
 			t.Fatal("opened an audit directory that is a symlink")
 		}
 	})
@@ -70,7 +70,7 @@ func TestDirAuditWriterRefusesADirectoryThatIsNotItsOwn(t *testing.T) {
 		}
 		l := newLayoutT(t, t.TempDir(), data)
 		if w, err := NewDirAuditWriter(l, sessionA); err == nil {
-			w.Close()
+			closeOrFail(t, w)
 			t.Fatal("followed a symlink out of the data dir")
 		}
 		if entries, _ := os.ReadDir(outside); len(entries) != 0 {
@@ -81,7 +81,7 @@ func TestDirAuditWriterRefusesADirectoryThatIsNotItsOwn(t *testing.T) {
 		l := newLayoutT(t, t.TempDir(), t.TempDir())
 		for _, id := range []string{"", "../x", "short", sessionA + "0"} {
 			if w, err := NewDirAuditWriter(l, id); err == nil {
-				w.Close()
+				closeOrFail(t, w)
 				t.Errorf("accepted session id %q", id)
 			}
 		}
@@ -94,7 +94,7 @@ func TestDirAuditWriterDiscardsAHalfWrittenEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer w.Close()
+	defer closeOrFail(t, w)
 	name := "000001-call_start.json"
 	if err := os.WriteFile(filepath.Join(l.AuditDir(sessionA), name), []byte("half"), 0o600); err != nil {
 		t.Fatal(err)

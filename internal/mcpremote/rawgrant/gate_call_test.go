@@ -149,7 +149,7 @@ func TestRawCallReverifiesEverythingEachTime(t *testing.T) {
 			c.GrantSHA256 = sha256Hex([]byte("another grant"))
 			rewriteClaim(t, r, c)
 		}, ReasonClaimMismatch},
-		{"the claim is garbage", "web-1", "uptime", func(r *rig, g *Gate) { os.WriteFile(r.claimFile(), []byte("x"), 0o600) }, ReasonClaimMismatch},
+		{"the claim is garbage", "web-1", "uptime", func(r *rig, g *Gate) { mustWriteFile(r.t, r.claimFile(), []byte("x"), 0o600) }, ReasonClaimMismatch},
 		{"a host the grant does not name", "db-1", "uptime", func(r *rig, g *Gate) {}, ReasonHostNotGranted},
 		{"a host that is neither granted nor in the inventory", "ghost", "uptime", func(r *rig, g *Gate) {}, ReasonHostNotGranted},
 		{"the host all", "all", "uptime", func(r *rig, g *Gate) {}, ReasonHostNotGranted},
@@ -167,14 +167,14 @@ func TestRawCallReverifiesEverythingEachTime(t *testing.T) {
 		{"a host whose connection is the ssh module", "web-1", "uptime", func(r *rig, g *Gate) { r.inv.set("web-1", HostInfo{Connection: "ansible.builtin.ssh"}) }, ""},
 		{"the verifier goes missing", "web-1", "uptime", func(r *rig, g *Gate) { g.verifier.Binary = missing }, ReasonVerifierUnavailable},
 		{"the grant file becomes writable by others", "web-1", "uptime", func(r *rig, g *Gate) {
-			os.Chmod(filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json"), 0o666)
+			mustChmod(r.t, filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json"), 0o666)
 		}, ReasonGrantInvalid},
 		{"the grant becomes a symlink", "web-1", "uptime", func(r *rig, g *Gate) {
 			p := filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json")
 			copyTo := filepath.Join(t.TempDir(), "g.json")
-			os.WriteFile(copyTo, r.signed, 0o644)
+			mustWriteFile(r.t, copyTo, r.signed, 0o644)
 			os.Remove(p)
-			os.Symlink(copyTo, p)
+			mustSymlink(r.t, copyTo, p)
 		}, ReasonGrantInvalid},
 	}
 	for _, tc := range cases {
@@ -186,7 +186,7 @@ func TestRawCallReverifiesEverythingEachTime(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer g.End("shutdown")
+			defer endGate(t, g, "shutdown")
 			tc.change(r, g)
 			before := len(eventsOf(t, r.auditDir(sessionA)))
 			c, err := r.call(g, tc.host, tc.command)
@@ -203,7 +203,7 @@ func TestRawCallReverifiesEverythingEachTime(t *testing.T) {
 			if c != nil {
 				t.Fatalf("BeginCall succeeded; want %s", tc.reason)
 			}
-			d := wantDeny(t, err, tc.reason)
+			d := denyOf(t, err, tc.reason)
 			if d.AuditErr != nil {
 				t.Fatalf("the refusal was not recorded: %v", d.AuditErr)
 			}
@@ -242,7 +242,7 @@ func TestRawGrantRevokedMidSessionStopsTheNextCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.End(CallResult{Outcome: OutcomeCompleted, RC: 0, RCKnown: true})
+	endCall(t, c, CallResult{Outcome: OutcomeCompleted, RC: 0, RCKnown: true})
 
 	os.Remove(filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json"))
 	_, err = r.call(g, "web-1", "uptime")
@@ -252,7 +252,7 @@ func TestRawGrantRevokedMidSessionStopsTheNextCall(t *testing.T) {
 	if c, err := r.call(g, "web-1", "uptime"); err != nil {
 		t.Fatalf("after the grant came back: %v", err)
 	} else {
-		c.End(CallResult{Outcome: OutcomeCompleted, RC: 0, RCKnown: true})
+		endCall(t, c, CallResult{Outcome: OutcomeCompleted, RC: 0, RCKnown: true})
 	}
 	// Removing the approver's key from allowed_signers revokes it as well.
 	r.writeFile("mcp-raw/allowed_signers", []byte(newSigner(t, "someone-else").signersLine(principalAlice)))
@@ -271,7 +271,7 @@ func TestRawGrantExpiredMidSessionStopsTheNextCall(t *testing.T) {
 		if err != nil {
 			t.Fatalf("at %s: %v", at, err)
 		}
-		c.End(CallResult{Outcome: OutcomeCompleted, RC: 0, RCKnown: true})
+		endCall(t, c, CallResult{Outcome: OutcomeCompleted, RC: 0, RCKnown: true})
 	}
 	r.clk.set(time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC))
 	_, err := r.call(g, "web-1", "uptime")
@@ -333,7 +333,7 @@ func TestRawCallNotRunWhenPreRecordFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer g.End("shutdown")
+	defer endGate(t, g, "shutdown")
 
 	ran := false
 	c, err := g.BeginCall(context.Background(), CallRequest{Host: "web-1", Command: "reboot"})
@@ -380,7 +380,7 @@ func TestRawCallEndFailureIsReportedAndTheCallStillEnded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer g.End("shutdown")
+	defer endGate(t, g, "shutdown")
 	c, err := r.call(g, "web-1", "uptime")
 	if err != nil {
 		t.Fatal(err)
@@ -431,9 +431,9 @@ func TestRawCallDenialIsRefusedEvenWhenItCannotBeRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer g.End("shutdown")
+	defer endGate(t, g, "shutdown")
 	c, err := r.call(g, "db-1", "uptime")
-	d := wantDeny(t, err, ReasonHostNotGranted)
+	d := denyOf(t, err, ReasonHostNotGranted)
 	if c != nil {
 		t.Fatal("a refused call returned a call")
 	}
@@ -567,7 +567,7 @@ func TestRawNothingSecretReachesTheDataDir(t *testing.T) {
 	if _, err := r.call(g, strings.Repeat("h", 300), "uptime"); err == nil {
 		t.Fatal("that host is not granted")
 	}
-	g.End("client_disconnect")
+	endGate(t, g, "client_disconnect")
 	for _, s := range []string{s1, s2, s3, s4} {
 		if hits := treeContains(t, r.data, s); len(hits) != 0 {
 			t.Errorf("a secret reached the data dir: %v", hits)

@@ -82,7 +82,7 @@ func Summarize(command string) Summary {
 	// after it is too.
 	mask, afterHeader := 0, false
 	for _, w := range words {
-		masked := w
+		var masked string
 		if mask > 0 {
 			masked = redactedMarker
 			mask--

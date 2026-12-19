@@ -14,6 +14,7 @@
 | 驗證 target | 拋棄式 vm-target（Ubuntu 24.04 golden），已刪除；inventory 只有 `all` 一台 host |
 | 結果 | fixture `--check --diff` 對全新 VM 通過；fixture 冪等（第二次 `changed=0`）；E2E 4/4 PASS；`pilot-mcp doctor` 全部 pass；Claude Code `claude mcp get` 為 `✔ Connected` |
 | 真實 deploy node | 尚未依本 runbook 設定（由操作者決定時機，規格 §16） |
+| raw 模式（§5） | 預設關閉的 opt-in 模式（規格 D3、D9–D11）。上面的驗證紀錄涵蓋 observe 與 edit；raw 的 vm-target 實跑紀錄在凍結 candidate 之後才產生，在那之前 §5 的指令尚未對 vm-target 實跑，本表不引用任何 raw 的紀錄 |
 | 外部 state | 每個環境的 `<env-root>/<env>/.vault/`：Ansible 用的 SSH key 與 `main.yaml` 等；MCP 以唯讀掛載，不讀寫 secret 值 |
 | 對齊決定 | 不適用：本功能不是 Ansible 元件，沒有 spec §1 Targets table |
 
@@ -24,7 +25,7 @@ workspace 只在 GitHub、`.vault` 與 `.pilot-data` 另外存放」後已無法
 新做法：
 - 設定的版本來自 GitHub，每個 session 固定一個 commit。
 - secret 留在 deploy node，以唯讀掛載提供。
-- 只開放 observe 與 edit。
+- 預設只開放 observe 與 edit；raw（在受管主機上執行臨時指令）是需要簽章 grant 的 opt-in，見 §5。
 - deploy node 上每個 session 只啟動一個 container。
 
 ## 2. Deploy node 設定（操作者）
@@ -137,7 +138,253 @@ edit profile（`mode: edit`）的 session 結束後，把變更寫進設定 repo
 vault、roster 密碼與 roster 本身都不能經 edit session 修改（規格 §8）：vault 由操作者在 deploy node 上維護，
 roster 直接在設定 repo 送 PR。
 
-## 5. 疑難排解
+## 5. raw 模式（opt-in，預設關閉）
+
+raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的受管主機上，以 inventory 設定的 Ansible 帳號
+（有設 `ansible_become` 時以 become 執行）執行一條指令（Ansible `command` 模組，argv 直接 exec，沒有 shell）。
+**這個指令可以改變目標主機。** 沒有 grant 就沒有這個工具；observe 與 edit 的行為不受影響。設計見規格 D3、D9–D11、§8。
+
+### 5.1 先讀這些限制
+
+- 授權是 deploy node 上的檔案：核准者用 SSH key 對 grant 簽章，deploy node 以自己的 `ssh-keygen` 驗證。client 的 profile、
+  旗標與 MCP 工具都不是授權。這擋的是 client、profile、旗標與工具自行升權，**擋不住持有 deploy node SSH key 的人**
+  （他本來就能 `docker run` 掛載 `.vault` 與 `.pilot-data`，改 grant、改稽核、刪 claim）。要擋 key 持有者需要另一份規格。
+- grant 只能啟動**一個** session（一次性）；有效期上限 12 小時；綁定環境、snapshot 的 `content_digest` 與主機清單。
+  只能連 ssh 連線的 inventory 主機。每次呼叫都重新驗證。
+- 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：只以位置參數
+  出現的秘密認不出來，會留在摘要裡。
+- 稽核與 claim 不會被程式刪除。可寫 `<env-root>/<env>/.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant。
+- 不拒絕 `ansible_host` 指向 deploy node 本身的 ssh 主機（例如 `127.0.0.1`）：簽 grant 前請核對 inventory 的主機位址。
+
+### 5.2 一次性設定：核准者的 key 與 deploy node 上的目錄
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+核准者（不一定是使用 agent 的人）在自己的電腦產生一把專用的簽章 key，私鑰留在核准者手上，不放上 deploy node：
+
+```bash
+ssh-keygen -t ed25519 -C <principal> -f <approver-key>
+```
+
+`<principal>` 是 `allowed_signers` 裡的名稱（`^[A-Za-z0-9._@+-]{1,128}$`，不以 `-` 開頭）；grant 會指名它。
+
+在 deploy node 上以 **root** 建立目錄與 `allowed_signers`（root 擁有、目錄 0755、檔案 0644：container 以 `--cap-drop ALL`
+執行，讀不到「非 root 擁有、0600」的檔案；group 或 other 可寫的檔案一律被拒絕）：
+
+```bash
+install -d -m 0755 -o root -g root <env-root>/<env>/.vault/mcp-raw <env-root>/<env>/.vault/mcp-raw/grants
+printf '%s namespaces="pilot-mcp-raw-grant" %s\n' '<principal>' '<key-type> <public-key>' \
+  > <env-root>/<env>/.vault/mcp-raw/allowed_signers
+chown root:root <env-root>/<env>/.vault/mcp-raw/allowed_signers
+chmod 0644 <env-root>/<env>/.vault/mcp-raw/allowed_signers
+```
+
+`<key-type> <public-key>` 是核准者公鑰檔（`<approver-key>.pub`）的前兩欄（例如 `ssh-ed25519 AAAA…`），由核准者交給 root。每行三欄：
+名稱、`namespaces="pilot-mcp-raw-grant"`、key type 與公鑰；namespaces 限制讓這把 key 的簽章只對 raw grant 有效。
+
+`allowed_signers` 不存在或是空的，raw 一律是 `raw_not_configured`。每個環境各自一份。
+
+### 5.3 核准一個 session（每次都要做）
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+1. 取得這個 profile 現在對應的 `content_digest`（grant 綁定這個值；raw profile 建議 `source.ref` 寫完整 SHA，這樣核准的內容就是
+   啟動時的內容；branch 前進之後舊 grant 會是 `content_digest_mismatch`）：
+
+   ```bash
+   <bin-dir>/pilot-mcp doctor --profile <raw-profile> --json | jq -r .content_digest
+   ```
+
+   raw profile 的 doctor 只做 profile、git、snapshot、remote-version、raw-mode 五步，不開 session，所以不會用掉 grant。
+
+2. 寫 grant（核准者的電腦）。`hosts` 是 inventory 裡的精確主機名稱（區分大小寫），至多 32 台；有效期上限 12 小時，建議越短越好；
+   `reason` 必填、至多 200 字元：
+
+   ```bash
+   id=$(openssl rand -hex 16)
+   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+   until=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)
+   jq -nc --arg id "$id" --arg env <env> --arg principal <principal> --arg host <host> \
+     --arg digest <content-digest> --arg nb "$now" --arg na "$until" --arg reason '<為什麼需要>' \
+     '{schema:"pilot-mcp-raw-grant/v1", id:$id, env:$env, principal:$principal, hosts:[$host],
+       content_digest:$digest, not_before:$nb, not_after:$na, reason:$reason}' > "$id.json"
+   ```
+
+   時間只接受 `2006-01-02T15:04:05Z` 這種 UTC 整秒；多台主機把 `hosts:[$host]` 改成清單。grant 檔至多 16 KiB，不接受未知欄位。
+   `commit_sha`（選填）只做格式檢查，不參與授權；授權綁定的是 `content_digest`。
+
+3. 簽章（簽的是 grant 檔案的位元組，之後不能再改它）：
+
+   ```bash
+   ssh-keygen -Y sign -f <approver-key> -n pilot-mcp-raw-grant "$id.json"
+   ```
+
+   產生 `"$id.json.sig"`。namespace 必須是 `pilot-mcp-raw-grant`。
+
+4. 安裝到 deploy node（root；先 grant、再簽章）。檔案必須是 root 擁有、0644：
+
+   ```bash
+   ssh <admin-ssh-alias> 'umask 022 && cat > <env-root>/<env>/.vault/mcp-raw/grants/'"$id"'.json' < "$id.json"
+   ssh <admin-ssh-alias> 'umask 022 && cat > <env-root>/<env>/.vault/mcp-raw/grants/'"$id"'.json.sig' < "$id.json.sig"
+   ssh <admin-ssh-alias> 'stat -c "%U:%G %a %n" <env-root>/<env>/.vault/mcp-raw/grants/'"$id"'.json*'
+   ```
+
+   `<admin-ssh-alias>` 是能以 root 登入 deploy node 的 alias（不是給 agent 用的 `<ssh-alias>`）。`stat` 應顯示 `root:root 644`。
+   把 `$id` 交給要啟動 session 的人。
+
+### 5.4 啟用：raw profile 與 agent 設定
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+raw profile（`mode: raw`；profile 只是「要求」raw，不授權任何事）：
+
+```yaml
+    <profile>-raw:
+      source:
+        url: https://github.com/<org>/<config-repo>
+        ref: <完整 40 位 commit SHA>
+        subdir: <env 目錄>
+      target:
+        ssh_host: <ssh-alias>
+        env: <env>
+        env_root: <env-root>
+        image: <repo>:<tag>
+      mode: raw
+```
+
+grant id 不寫在 profile 裡，由 `--raw-grant` 給。`mode: raw` 的 profile 沒有 `--raw-grant`、或其他 mode 的 profile 帶了 `--raw-grant`，
+`pilot-mcp` 都以 `PROFILE_INVALID`（結束碼 2）拒絕，而且在 Git 與 SSH 之前：
+
+```bash
+<bin-dir>/pilot-mcp connect --profile <profile>-raw --raw-grant <id>
+claude mcp add --transport stdio --scope local <name>-raw -- <bin-dir>/pilot-mcp connect --profile <profile>-raw --raw-grant <id>
+```
+
+**一個 grant 只能用一次**：`connect` 每次啟動都會用 grant 開一個 session，建立 claim 的那一刻 grant 就用掉了，之後同一個 grant 一律
+`grant_already_used`，不會自動重試。因此：
+
+- **不要**在實際使用之前先跑會連線的健康檢查（例如 `claude mcp get`）：它們啟動 MCP server，會用掉 grant。要先確認環境，
+  用 `pilot-mcp doctor --profile <profile>-raw`（不用掉 grant）。
+- agent 在啟動、重新載入設定或斷線重連時可能重新啟動 MCP server；第一次之後的重啟都會失敗。只在需要 raw 的那一次工作才把
+  raw 的 agent 設定加進去，用完就移除（`claude mcp remove <name>-raw`），下次再核准新的 grant。
+- `pilot-mcp sessions --profile <profile>-raw` 會在這個 session 那一行列出 `raw-grant <id>`。
+
+`pilot_diagnose_run` 的 `host` 必須是 grant 裡的精確主機名稱，而且只有 ssh 連線的 inventory 主機可用（`ansible_connection` 未設、
+`ssh` 或 `ansible.builtin.ssh`）。單次指令最多 20 秒；session 與指令都不會超過 grant 的結束時間。
+
+### 5.5 撤銷與到期
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+每次呼叫都重新讀取 `allowed_signers`、grant、簽章與 claim，所以撤銷在**下一次呼叫**生效（已經在執行的指令不會被中止）：
+
+```bash
+# 撤銷這個 grant：刪掉它與簽章 → 下一次呼叫是 grant_not_found
+ssh <admin-ssh-alias> 'rm -f <env-root>/<env>/.vault/mcp-raw/grants/<id>.json <env-root>/<env>/.vault/mcp-raw/grants/<id>.json.sig'
+```
+
+撤銷某個核准者：用編輯器刪掉 `<env-root>/<env>/.vault/mcp-raw/allowed_signers` 裡他的那一行 → 他簽過的所有 grant 下一次呼叫都是
+`signature_invalid`（key 不在清單）；刪成空檔案是 `raw_not_configured`。grant 到期（`not_after`）時 session 自行結束，稽核的
+`session_end` 原因是 `max_duration`。
+
+要立刻中止一個正在跑的 session：在 deploy node 上 `docker ps` 找到用該 image 啟動的 container，`docker stop <container>`。
+
+### 5.6 查稽核
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+稽核在 deploy node：`<env-root>/<env>/.pilot-data/mcp/audit/raw/<session-id>/`，每個事件一個檔案 `<seq:06d>-<event>.json`
+（目錄 0700、檔案 0600，由 root 讀取）。claim 在 `<env-root>/<env>/.pilot-data/mcp/raw-claims/<grant-id>.json`。事件有
+`session_start`、`session_denied`、`grant_claimed`、`call_denied`、`call_start`、`call_end`、`session_end`，schema 是
+`pilot-mcp-raw-audit/v1`。被拒絕的啟動也會留下一個含 `session_denied` 的目錄。
+
+```bash
+cd <env-root>/<env>/.pilot-data/mcp/audit/raw
+ls                                    # 每個 session 一個目錄
+ls <session-id>
+# 一個 session 發生了什麼（時間序）
+jq -c '{seq, event, time, call_id, host: .target.host, outcome: .result.outcome, rc: .result.rc, reason, command: .command.summary}' <session-id>/*.json
+# 哪個 grant、誰核准、什麼時候結束
+jq -c 'select(.event=="session_start") | {session_id, grant: .grant.id, principal: .grant.principal, signer_fp: .grant.signer_fp, not_after: .grant.not_after, commit_sha, content_digest}' <session-id>/*.json
+# 有 call_start 卻沒有 call_end 的呼叫（可能已執行、結果不明）
+jq -s '[.[] | select(.event=="call_start" or .event=="call_end")] | group_by(.call_id) | map(select(length==1)) | map(.[0] | {call_id, host: .target.host, time, command: .command.summary})' <session-id>/*.json
+# 某個 grant 用在哪個 session
+jq . <env-root>/<env>/.pilot-data/mcp/raw-claims/<grant-id>.json
+```
+
+稽核記錄的是：誰（grant 的 principal 與簽章者指紋）、哪個 snapshot（`commit_sha`、`content_digest`）、哪台主機（名稱、解析出的位址、
+連線方式、inventory 設定的 remote user 與 become）、什麼指令（遮蔽過的摘要、原始位元組數、argc）、結果（`outcome`、`rc`、耗時、stdout 與
+stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` 是 client 的聲明（`verified` 一律 `false`）。
+
+指令摘要會遮蔽 `password=…`、`--token …` 這類選項與賦值、Authorization/Bearer/Basic 憑證、URL 內的帳密與 PEM；遮蔽處是
+`[REDACTED]`，`redacted` 為 `true`；超過 512 位元組標 `truncated`。**位置參數的秘密不會被認出**。
+
+### 5.7 保留與存取權限
+
+- 稽核與 claim 不會被程式清除，保留到操作者手動刪除；保存多久由操作者決定。
+- 稽核目錄與檔案是 root 建立的（0700／0600）；只有能讀 `.pilot-data` 的人（deploy node 的 root、docker group 成員）看得到。
+- **刪除 claim 會讓同一個 grant 在有效期內重新可用。** 要清理舊紀錄時，先確認 grant 已過 `not_after`，或同時刪掉 grant 與簽章
+  （§5.5）；只刪 claim 不刪 grant 等於重新核准。
+
+### 5.8 原因碼
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+拒絕有穩定的原因碼：啟動時在 stderr 是 `pilot-mcp: REMOTE_REJECTED: RAW_NOT_AUTHORIZED: <原因碼>: <說明>`（結束碼 6）；session 之後每次呼叫
+被拒絕是 agent 看到的工具錯誤 `raw_not_authorized`（訊息以原因碼開頭，並註明指令沒有執行）；稽核的 `reason` 欄位是同一組。
+
+| 原因碼 | 什麼時候 | 怎麼處理 |
+|---|---|---|
+| `raw_not_configured` | `.vault/mcp-raw/` 或 `allowed_signers` 不存在、不是真正的目錄或一般檔案、或是空的 | 完成 §5.2 |
+| `grant_not_found` | grant 或簽章檔不存在（或 `grants/` 不存在） | 確認 id；§5.3 第 4 步安裝兩個檔案；是否已被撤銷（§5.5） |
+| `grant_invalid` | grant 不符 schema 或值域（未知欄位、重複 key、不是字串、id 與檔名不一致、檔案過大、symlink、group 或 other 可寫等） | 重新寫 grant 並重簽；檔案權限改 root:root 0644 |
+| `signature_invalid` | 簽章不成立：key 不在 `allowed_signers`、namespace 不是 `pilot-mcp-raw-grant`、grant 簽完後被改過、簽章檔損毀 | 重簽（`-n pilot-mcp-raw-grant`）；確認簽章者的公鑰在 `allowed_signers` |
+| `principal_not_listed` | 簽章者的 key 有列在 `allowed_signers`，但不是以 grant 的 `principal` 這個名稱（`*` 與 pattern 行也不算） | 讓 grant 的 `principal` 與 `allowed_signers` 的名稱字面相同 |
+| `grant_not_yet_valid` | 現在早於 `not_before` | 等到 `not_before`，或重寫 grant |
+| `grant_expired` | 現在不早於 `not_after` | 核准新的 grant（新的 id） |
+| `grant_window_too_long` | `not_after` 減 `not_before` 超過 12 小時 | 縮短有效期（上限 12 小時）後重簽 |
+| `env_mismatch` | grant 的 `env` 不是這個 session 的環境 | 為正確的環境寫 grant |
+| `content_digest_mismatch` | grant 核准的 snapshot 與這次 session 的不同（commit 前進、設定檔被改） | 重新取得 `content_digest`（§5.3 第 1 步）並重簽；profile 的 `source.ref` 建議釘完整 SHA |
+| `host_not_in_inventory` | grant 的主機（啟動時）或被呼叫的主機不是這個 session inventory 內的單一主機，或 inventory 無法解析 | 對照 `hosts.yml` 的主機名稱（精確、區分大小寫） |
+| `grant_already_used` | 這個 grant 已經啟動過 session（claim 已存在；訊息盡量帶原 session id）。agent 的健康檢查或重連也會造成 | 核准新的 grant；見 §5.4 的提醒 |
+| `claim_mismatch` | 呼叫時，這個 session 的 claim 不存在、讀不到、屬於別的 session，或磁碟上的 grant 不是 claim 記下的那一份 | 結束 session；查 `.pilot-data/mcp/raw-claims/` 是否被動過；核准新的 grant |
+| `host_not_granted` | 被呼叫的主機不在 grant 的 `hosts`（精確比對，包括大小寫） | 呼叫 grant 裡的主機，或核准包含它的新 grant |
+| `connection_not_ssh` | 該主機的 `ansible_connection` 不是 ssh（`local`、`docker`、模板等） | raw 只用於 ssh 連線的受管主機 |
+| `verifier_unavailable` | deploy node 的 image 內 `ssh-keygen` 不存在、無法執行、逾時（10 秒）或被中止，答案未知所以拒絕 | 確認 image 內有 `/usr/bin/ssh-keygen`；稍後重試（新的 grant 不需要，因為 claim 尚未建立）；換有 `openssh-client` 的 image |
+| `claim_failed` | claim 建立失敗，而且不是因為已被使用（例如 `.pilot-data/mcp/raw-claims/` 寫不進去）。只出現在稽核的 `session_denied`；終端機上是 `RUNTIME_ERROR` | 修好 `.pilot-data` 的權限或空間；grant 在 claim 建立前不會被用掉 |
+
+另外兩個工具錯誤不是 grant 的問題：`recording_failed`（`call_start` 寫不進稽核，指令**沒有**執行）與回應裡的 `audit_status: incomplete`
+（指令**已經**執行，但 `call_end` 沒寫進去，`audit_error` 說明原因）。稽核或 claim 寫不進去不會被當成授權：啟動時是 `RUNTIME_ERROR`、不送 ready。
+
+### 5.9 session 中斷之後怎麼追溯
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+- 沒有 `session_end`：session 沒有正常結束（container 被殺、deploy node 當機、ssh 被切斷後 container 仍在等）。
+- 有 `call_start` 沒有 `call_end`：指令**可能已經在主機上執行**，結果不明。到該主機的 `journalctl`／`auth.log` 與 `last` 查那個時間點
+  附近的活動（稽核有 `time`、`host`、`resolved_addr` 與指令摘要）。
+- `seq` 有缺口：那個序號的事件寫入失敗（寫到一半的檔案被移除，序號不重用）。
+- grant 已用掉（claim 存在），即使 session 啟動後馬上失敗：要再開一個 raw session 必須核准新的 grant。
+- 授權與執行之間有幾秒的窗口：已通過驗證的指令，若在它真正啟動之前 grant 被撤銷，仍會執行（期限是 grant 的結束時間，單次至多 20 秒）；
+  下一次呼叫才保證被拒絕。這個指令仍有 `call_start`。
+
+### 5.10 doctor 與舊 image
+
+`pilot-mcp doctor --profile <profile>-raw` 對 raw profile 不開 session、不列工具（一次性的 grant 不能被健康檢查用掉）：只檢查 profile、
+git、snapshot（detail 列出 `content_digest`）、remote-version，以及 `raw-mode`（image 回報的 `modes` 要含 `raw`）。observe 與 edit 的
+doctor 仍是六步，不變。
+
+deploy node 的 image 若在 raw 模式之前 build（沒有 `modes`、不認得 `--mode raw`）：doctor 的 `raw-mode` 步驟失敗；直接 `connect` 時
+是 `REMOTE_REJECTED: COMMAND_INVALID`，訊息提示「image 可能不支援 raw 模式，請跑 `pilot-mcp doctor`」，而且不會建立 claim、不會用掉 grant。
+重新 build 並載入 image（§2 第 1 步）；確認：
+
+```bash
+docker run --rm --pull never --log-driver none --entrypoint /usr/local/bin/pilot <repo>:<tag> mcp remote version
+```
+
+輸出的 `modes` 應含 `"raw"`。
+
+## 6. 疑難排解
 
 `pilot-mcp` 在 stderr 印一行 `pilot-mcp: <CODE>: <訊息>`，結束碼見規格 §11。
 
@@ -150,10 +397,13 @@ roster 直接在設定 repo 送 PR。
 | `REMOTE_REJECTED: ENV_MISMATCH` | profile 的 `env` 與設定裡主機的 `env` 不同 |
 | `REMOTE_REJECTED: SECRET_POLICY_VIOLATION` | 設定的 `group_vars`/`host_vars` 有明文 secret（訊息只列檔案、欄位與行號） |
 | `REMOTE_REJECTED: PATH_OUT_OF_SCOPE` | 設定裡有字面路徑指向 `/pilot/vault`、`/pilot/data` 或 `/tmp/pilot-mcp`；改用 `/pilot/config/...` |
+| `PROFILE_INVALID`（raw） | `mode: raw` 的 profile 沒有 `--raw-grant`、其他 mode 的 profile 帶了 `--raw-grant`，或 grant id 不是 32 個小寫 hex；在 Git 與 SSH 之前就拒絕 |
+| `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: <原因碼>` | deploy node 不授權這個 raw session；原因碼與處理方式見 §5.8 |
+| `REMOTE_REJECTED: COMMAND_INVALID`（raw，提示跑 doctor） | deploy node 的 image 不認得 raw 模式；見 §5.10 |
 | `CHANGESET_CONFLICT` | `--into` 不是乾淨的最上層 clone、origin 不同、HEAD 在 base 之後改過同一個檔案，或新增的路徑在 clone 裡已經存在（目錄，或 macOS 上大小寫／Unicode 拼法不同的同名檔） |
 | `CHANGESET_INVALID`（`changes`） | 修改後的設定會被下一個 session 拒絕（訊息列出 import 的 code 與檔案，包含沒被修改、但 image 升級後才被拒絕的檔案），或修改含只改大小寫的改名、目錄與檔案互換。這類修改帶不回：在設定 repo 修正或直接做，再用新的 edit session 重做 |
 
-## 6. 測試
+## 7. 測試
 
 不用 Docker 的整合測試（本機 sshd）：
 
@@ -177,3 +427,20 @@ pilot vm-target down --name <vm>
 
 `<fixture-vars.json>` 的欄位見 fixture 檔頭（image tarball、image tag、client 與 managed-host 的公鑰、managed-host
 私鑰路徑），全部用測試值。
+
+raw 模式的端對端（同一個 vm-target 與同一組環境變數；測試機需要 `ssh-keygen`，grant 由測試簽章，並以 `<root-alias>` 安裝到
+deploy node 的 `.vault/mcp-raw/`，root 擁有、目錄 0755、檔案 0644，測試結束後移除）：
+
+<!-- B6: verify each command against the vm-target run before merge -->
+
+```bash
+PILOT_MCP_E2E=1 PILOT_MCP_E2E_SSH_CONFIG=<ssh-config> PILOT_MCP_E2E_SSH_HOST=<alias> \
+  PILOT_MCP_E2E_ADMIN_HOST=<root-alias> PILOT_MCP_E2E_TARGET_IP=<vm-ip> \
+  PILOT_MCP_E2E_ENV_ROOT=/srv/pilot-mcp-e2e/env PILOT_MCP_E2E_IMAGE=<repo>:<tag> \
+  PILOT_MCP_E2E_IMAGE_ALIAS=<repo>:<tag2> PILOT_MCP_E2E_MANAGED_USER=mcp-managed \
+  go test -count=1 -timeout 20m -run TestE2ERawSessionOnTheRealImage ./internal/mcpclient
+```
+
+它檢查：raw doctor（不用掉 grant）、`pilot_diagnose_run` 的三種結局（結束碼 0、非 0、逾時）、不在 grant 內的主機被拒絕、deploy node 上的稽核
+事件序列與 claim，以及同一個 grant 第二次使用被拒絕。程式內的規則、原因碼與常數由 `internal/mcpremote/rawgrant/docs_consistency_test.go`
+與本檔、規格逐項對照（`go test -count=1 -run TestDocsStateTheRawConstantsTheCodeEnforces ./internal/mcpremote/rawgrant`）。

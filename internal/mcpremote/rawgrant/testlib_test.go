@@ -297,8 +297,9 @@ func lastEvent(t testing.TB, events []Event) Event {
 	return events[len(events)-1]
 }
 
-// wantDeny requires err to be a refusal with this reason.
-func wantDeny(t testing.TB, err error, reason string) *DenyError {
+// denyOf requires err to be a refusal with this reason and returns it, for a
+// test that goes on to look at the refusal's detail or audit error.
+func denyOf(t testing.TB, err error, reason string) *DenyError {
 	t.Helper()
 	var d *DenyError
 	if !errors.As(err, &d) {
@@ -310,14 +311,80 @@ func wantDeny(t testing.TB, err error, reason string) *DenyError {
 	return d
 }
 
+// wantDeny requires err to be a refusal with this reason.
+func wantDeny(t testing.TB, err error, reason string) {
+	t.Helper()
+	_ = denyOf(t, err, reason) // denyOf already failed the test if it is not that refusal
+}
+
+// The helpers below set up the files a case changes. A change that did not
+// happen would leave the case testing the unchanged state and passing for the
+// wrong reason, so a failure stops the test.
+
+func mustWriteFile(t testing.TB, name string, data []byte, perm os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(name, data, perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustChmod(t testing.TB, name string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(name, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustSymlink(t testing.TB, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustRename(t testing.TB, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustMkdir(t testing.TB, dir string, perm os.FileMode) {
+	t.Helper()
+	if err := os.Mkdir(dir, perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// closeOrFail closes c and fails the test if the close fails.
+func closeOrFail(t testing.TB, c interface{ Close() error }) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("close: %v", err)
+	}
+}
+
+// endGate ends the session and fails the test if its trail cannot be completed.
+func endGate(t testing.TB, g *Gate, why string) {
+	t.Helper()
+	if err := g.End(why); err != nil {
+		t.Errorf("End(%s): %v", why, err)
+	}
+}
+
+// endCall ends the call with res and stops the test if call_end cannot be recorded.
+func endCall(t testing.TB, c *Call, res CallResult) {
+	t.Helper()
+	if err := c.End(res); err != nil {
+		t.Fatalf("call End: %v", err)
+	}
+}
+
 // failingAudit is an AuditWriter that fails on a chosen event name and
 // otherwise writes into a real directory.
 type failingAudit struct {
 	inner AuditWriter
 	fail  func(name string) error
-
-	mu      sync.Mutex
-	written []string
 }
 
 func (f *failingAudit) WriteEvent(name string, data []byte) error {
@@ -326,19 +393,10 @@ func (f *failingAudit) WriteEvent(name string, data []byte) error {
 			return err
 		}
 	}
-	f.mu.Lock()
-	f.written = append(f.written, name)
-	f.mu.Unlock()
 	return f.inner.WriteEvent(name, data)
 }
 
 func (f *failingAudit) Close() error { return f.inner.Close() }
-
-func (f *failingAudit) names() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.written)
-}
 
 func failOn(event string) func(string) error {
 	return func(name string) error {

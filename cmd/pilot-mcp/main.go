@@ -77,7 +77,18 @@ func newRootCmd() *cobra.Command {
 	connect := &cobra.Command{
 		Use:   "connect",
 		Short: "Start a session and relay MCP over stdio (run by the coding agent, not by hand)",
-		Args:  cobra.NoArgs,
+		Long: `Start a session on the deploy node and relay MCP over stdio. This is the command a
+coding agent runs as its MCP server; it is not meant to be run by hand.
+
+observe and edit profiles need nothing else. A profile with mode: raw starts a
+raw session, which adds a tool that runs a caller-supplied command on a managed
+host as the Ansible account (with become, when the inventory sets it) and can
+change that host. It is off unless the deploy node itself verifies a signed
+grant, and each grant starts exactly one session: --raw-grant names it, the
+first session the deploy node accepts uses it up, and the agent's retries,
+health checks and reconnects then fail with grant_already_used. Every call is audited on the deploy node. See the
+raw-mode section of docs/runbooks/mcp-remote-access.md before using it.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			started := time.Now()
 			o, err := options(cmd)
@@ -91,7 +102,7 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 	connect.Flags().StringVar(&flagImage, "image", "", "pilot-cli image as <repository>:<tag> (overrides target.image)")
-	connect.Flags().StringVar(&flagRawGrant, "raw-grant", "", "id of the one-use grant a raw session claims (required with a mode: raw profile, refused otherwise); the grant itself is installed on the deploy node, not sent from here")
+	connect.Flags().StringVar(&flagRawGrant, "raw-grant", "", "id of the signed grant a raw session claims: required with a mode: raw profile, refused with any other; the session can run commands that change a managed host, and the first session the deploy node accepts uses the grant up (it cannot be reused); the grant itself is installed on the deploy node, not sent from here")
 
 	doctor := &cobra.Command{
 		Use:   "doctor",

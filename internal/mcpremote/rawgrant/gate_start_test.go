@@ -136,12 +136,12 @@ func TestRawStartDenials(t *testing.T) {
 		{"the grant file is a symlink", func(r *rig, cfg *Config) {
 			p := filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json")
 			copyTo := filepath.Join(t.TempDir(), "g.json")
-			os.WriteFile(copyTo, r.signed, 0o644)
+			mustWriteFile(r.t, copyTo, r.signed, 0o644)
 			os.Remove(p)
-			os.Symlink(copyTo, p)
+			mustSymlink(r.t, copyTo, p)
 		}, ReasonGrantInvalid},
 		{"the grant file may be written by others", func(r *rig, cfg *Config) {
-			os.Chmod(filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json"), 0o666)
+			mustChmod(r.t, filepath.Join(r.vault, "mcp-raw/grants", testGrantID+".json"), 0o666)
 		}, ReasonGrantInvalid},
 		{"the grant is for a host with a pattern", func(r *rig, cfg *Config) {
 			r.grant["hosts"] = []string{"web*"}
@@ -159,17 +159,17 @@ func TestRawStartDenials(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Start: %v", err)
 				}
-				defer g.End("shutdown")
+				defer endGate(t, g, "shutdown")
 				if !hasEvent(events, EventSessionStart) || !hasEvent(events, EventGrantClaimed) || hasEvent(events, EventSessionDenied) {
 					t.Fatalf("events = %v", eventNames(events))
 				}
 				return
 			}
 			if g != nil {
-				g.End("shutdown")
+				endGate(t, g, "shutdown")
 				t.Fatalf("Start succeeded; want %s", tc.reason)
 			}
-			d := wantDeny(t, err, tc.reason)
+			d := denyOf(t, err, tc.reason)
 			if d.AuditErr != nil {
 				t.Fatalf("the refusal was not recorded: %v", d.AuditErr)
 			}
@@ -194,7 +194,7 @@ func TestRawGrantReuseAcrossSessionsIsRefused(t *testing.T) {
 	claimBefore, _ := os.ReadFile(r.claimFile())
 
 	_, err := r.start(sessionB)
-	d := wantDeny(t, err, ReasonAlreadyUsed)
+	d := denyOf(t, err, ReasonAlreadyUsed)
 	if !strings.Contains(d.Detail, sessionA) {
 		t.Errorf("the refusal does not say who holds the grant: %q", d.Detail)
 	}
@@ -251,7 +251,7 @@ func TestRawGrantRacingSessionsHaveOneWinner(t *testing.T) {
 	wg.Wait()
 	close(gates)
 	for g := range gates {
-		g.End("shutdown")
+		endGate(t, g, "shutdown")
 	}
 	if wins.Load() != 1 || used.Load() != racers-1 {
 		t.Fatalf("%d sessions started, %d refused as used; want 1 and %d", wins.Load(), used.Load(), racers-1)
@@ -337,7 +337,7 @@ func TestRawStartRefusesWhatItCannotRecord(t *testing.T) {
 		}
 		cfg.Audit = &failingAudit{inner: inner, fail: failOn(EventSessionDenied)}
 		_, err = Start(context.Background(), cfg)
-		d := wantDeny(t, err, ReasonNotConfigured)
+		d := denyOf(t, err, ReasonNotConfigured)
 		var ae *AuditError
 		if !errors.As(d.AuditErr, &ae) {
 			t.Fatalf("the failed record is not on the refusal: %v", d.AuditErr)
@@ -359,7 +359,7 @@ func TestRawStartChecksItsOwnConfiguration(t *testing.T) {
 			cfg := r.config(sessionA)
 			mutate(&cfg)
 			if g, err := Start(context.Background(), cfg); err == nil {
-				g.End("error")
+				endGate(t, g, "error")
 				t.Fatal("Start accepted it")
 			}
 		})
@@ -397,7 +397,7 @@ esac`
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer g.End("shutdown")
+	defer endGate(t, g, "shutdown")
 	if on, _ := os.ReadFile(grantPath); string(on) == string(evil) {
 		t.Fatal("the fake verifier did not swap the grant")
 	}

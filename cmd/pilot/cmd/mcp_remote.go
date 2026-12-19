@@ -96,8 +96,19 @@ var mcpRemoteVersionCmd = &cobra.Command{
 }
 
 var mcpRemoteSessionCmd = &cobra.Command{
-	Use:           "session",
-	Short:         "Read the snapshot from stdin, then serve MCP on the rest of the connection",
+	Use:   "session",
+	Short: "Read the snapshot from stdin, then serve MCP on the rest of the connection",
+	Long: `Read the snapshot from stdin, then serve MCP on the rest of the connection.
+Started by pilot-mcp, not by hand.
+
+--mode observe and --mode edit need nothing else. --mode raw serves the
+controlled pilot_diagnose_run tool, which runs a caller-supplied command on one
+granted inventory host as the Ansible account (with become, when the inventory
+sets it) and can change that host. It starts only when this deploy node verifies
+the signed grant named by --raw-grant (a one-use, time-limited file under the
+environment's .vault/mcp-raw/); once the session is claimed the grant is used
+up, whatever happens next. Every call re-verifies the grant and is audited under the
+environment's .pilot-data/mcp/audit/raw/ before it runs.`,
 	Args:          mcpRemoteNoArgs,
 	SilenceErrors: true,
 	SilenceUsage:  true,
@@ -253,8 +264,8 @@ func init() {
 		c.Flags().StringVar(&mcpRemotePilotRoot, "pilot-root", mcpwire.ContainerPilotRoot, "directory holding contracts/ and group_vars/ (test override; also becomes the working directory)")
 		c.Flags().StringVar(&mcpRemoteConfigLink, "config-link", mcpwire.ContainerConfigLink, `symlink pointed at the session workspace; "" serves the work directory directly (test override)`)
 	}
-	mcpRemoteSessionCmd.Flags().StringVar(&mcpRemoteMode, "mode", "", "one of "+strings.Join(mcpwire.Modes, ", "))
-	mcpRemoteSessionCmd.Flags().StringVar(&mcpRemoteRawGrant, "raw-grant", "", "id of the signed raw-mode grant to claim; required with --mode raw and refused with any other mode")
+	mcpRemoteSessionCmd.Flags().StringVar(&mcpRemoteMode, "mode", "", "one of "+strings.Join(mcpwire.Modes, ", ")+"; raw serves a tool that can change a managed host and needs --raw-grant")
+	mcpRemoteSessionCmd.Flags().StringVar(&mcpRemoteRawGrant, "raw-grant", "", "id of the signed grant to claim: required with --mode raw and refused with any other mode; raw runs caller-supplied commands that can change a managed host, and a grant starts one session only (claiming it uses it up)")
 	mcpRemoteSessionCmd.Flags().DurationVar(&mcpRemoteMaxDuration, "max-session-duration", 12*time.Hour, "end the session after this long")
 	for _, c := range []*cobra.Command{mcpRemoteCmd, mcpRemoteVersionCmd, mcpRemoteSessionCmd, mcpRemoteChangesCmd} {
 		c.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return mcpRemoteUsage("%v", err) })
