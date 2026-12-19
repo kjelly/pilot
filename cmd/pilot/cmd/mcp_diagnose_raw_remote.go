@@ -56,18 +56,19 @@ func rawGateIsNil(g diagnoseRawGate) bool {
 func registerDiagnoseRunToolGated(server *mcp.Server, opts diagnoseMCPToolsOptions, gate diagnoseRawGate) {
 	addRecoveredTool(server, &mcp.Tool{
 		Name:        "pilot_diagnose_run",
-		Description: "run a caller-supplied command against one real inventory host via ansible's `command` module (the command is exec'd as an argument vector on the host — no shell, so pipes/redirects/chaining/variable expansion are not interpreted there). Ansible reads the command on the deploy node first and evaluates Jinja in it, so this tool REFUSES (command_refused, nothing is run) any command that holds {{, {% or {#, a #jinja2: line, or a \\x, \\u, \\U or \\N{...} escape: for example `docker ... --format '{{.Names}}'` cannot be used here. UNLIKE pilot_diagnose_sudo/pilot_diagnose_dns this is NOT a fixed read-only allow-list: it runs anything the connecting ansible_user (and become, if the inventory configures it) is permitted to run, including commands that mutate the target. Only available in a raw pilot-mcp session, which a signed one-use grant authorized for specific hosts and a limited time. Every call is checked against that grant again and recorded on the deploy node before it runs (a redacted summary of the command and its outcome, never its output); a call that cannot be recorded does not run. Do not put secrets on the command line. Prefer pilot_diagnose_sudo/pilot_diagnose_dns when they already answer the question.",
+		Description: "run a caller-supplied command against one real inventory host via ansible's `command` module, as the Ansible account (and with become, if the inventory configures it). The command is passed to Ansible as data, exactly as written: the host's command module splits it into an argument vector the way Python's shlex.split does (quotes group words) and execs it — there is no shell, so pipes, redirects, `;`/`&&`, `$(...)`, backquotes and globs do nothing, and key=value words such as chdir= or stdin= are ordinary arguments, not options (use `env -C <dir> cmd` to change directory). Nothing in the command is evaluated on the deploy node, so `docker ps --format '{{.Names}}'` works as written. The command module on the host still expands `$NAME`, `${NAME}` and a leading `~` in an argument from the remote account's environment. A command is refused (command_refused, nothing is run) only when it is empty, longer than 16384 bytes, holds a NUL byte or is not valid UTF-8. UNLIKE pilot_diagnose_sudo/pilot_diagnose_dns this is NOT a fixed read-only allow-list: it runs anything the connecting ansible_user (and become, if the inventory configures it) is permitted to run, including commands that mutate the target. Only available in a raw pilot-mcp session, which a signed one-use grant authorized for specific hosts and a limited time. Every call is checked against that grant again and recorded on the deploy node before it runs (a redacted summary of the command and its outcome, never its output); a call that cannot be recorded does not run. Do not put secrets on the command line. Prefer pilot_diagnose_sudo/pilot_diagnose_dns when they already answer the question.",
 	}, diagnoseRunRawHandler(opts, gate))
 }
 
 // diagnoseRawRunInput is the controlled tool's input. It is not
 // diagnoseRunInput, the local tool's, because what the command field says
-// differs: the controlled tool refuses what Ansible would evaluate on the
-// deploy node (rawgrant.TemplateSyntaxIn), and the schema is where an agent
-// reads that.
+// differs: the controlled tool passes the command to Ansible as data
+// (diagnose.LiteralCommandArgs, through rawgrant.Call.ModuleArgs) and refuses
+// only what cannot be carried that way, and the schema is where an agent reads
+// that.
 type diagnoseRawRunInput struct {
 	Host    string `json:"host" jsonschema:"exact inventory hostname — must be an exact ansible-inventory key, never a pattern/group/wildcard, and one of the hosts the session's grant names"`
-	Command string `json:"command" jsonschema:"command and its arguments, run by ansible's command module — no shell, so pipes/redirects/chaining are not interpreted. Refused, and not run: any command holding {{, {% or {#, a #jinja2: line, or a \\x, \\u, \\U or \\N{...} escape (Ansible evaluates those on the deploy node)"`
+	Command string `json:"command" jsonschema:"command and its arguments, run by ansible's command module and passed as data, exactly as written: split like Python's shlex.split and exec'd on the host with no shell, so pipes, redirects, chaining, $(...) and globs do nothing, key=value words such as chdir= are ordinary arguments, and {{ }} or backslash escapes are not evaluated on the deploy node; the host expands $NAME, ${NAME} and a leading ~ in an argument. Refused, and not run: an empty command, more than 16384 bytes, a NUL byte, or text that is not valid UTF-8"`
 }
 
 // diagnoseRawRunOutput is the response of a controlled call. It has no
@@ -183,7 +184,10 @@ func diagnoseRunRawHandler(opts diagnoseMCPToolsOptions, gate diagnoseRawGate) m
 		if runner == nil {
 			runner = realDiagnoseAdHocRunner()
 		}
-		step := diagnose.Step{ID: "run", Description: "caller-supplied command", Module: "command", Command: in.Command}
+		// The step's command is the gate's literal module argument, never the
+		// client's text: Ansible reads what it is given for -a on this node with
+		// grammars of its own (call.ModuleArgs is the one form the gate hands out).
+		step := diagnose.Step{ID: "run", Description: "caller-supplied command", Module: "command", Command: call.ModuleArgs}
 		results := diagnose.RunSteps(execCtx, runner, opts.Inventory, in.Host, []diagnose.Step{step}, opts.StepTimeout)
 		result := results[0].Result
 

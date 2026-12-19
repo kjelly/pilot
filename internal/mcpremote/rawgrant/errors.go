@@ -28,15 +28,16 @@ const (
 	// ReasonClaimFailed is a claim that could not be made for a reason other
 	// than the grant being used: the claims directory is not writable.
 	ReasonClaimFailed = "claim_failed"
-	// ReasonCommandRefused is a command that holds text Ansible would evaluate
-	// on the deploy node before it ever reaches the managed host (see
-	// TemplateSyntaxIn). It is a call refusal: the grant and the host were
-	// fine, the command was not run.
+	// ReasonCommandRefused is a command that cannot be carried as a literal
+	// module argument (diagnose.LiteralCommandArgs): empty, longer than
+	// diagnose.MaxLiteralCommandBytes, holding a NUL, or not valid UTF-8. It is
+	// a call refusal: the grant and the host were fine, the command was not run.
+	// Text that Ansible would evaluate is not a reason: it is passed as data.
 	ReasonCommandRefused = "command_refused"
 	// ReasonAnsibleUnsupported is a session that cannot start because the
 	// deploy node's ansible-core is not one of ansible.SupportedSeries, or its
-	// version could not be read: what raw refuses in a command is only known
-	// to be complete for the supported series.
+	// version could not be read: that Ansible leaves the literal argument
+	// alone was verified for the supported series only.
 	ReasonAnsibleUnsupported = "ansible_unsupported"
 )
 

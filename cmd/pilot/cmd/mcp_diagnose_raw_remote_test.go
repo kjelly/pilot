@@ -263,8 +263,8 @@ func TestRawRunRecordsCallStartBeforeTheCommandRuns(t *testing.T) {
 	if want := []string{rawgrant.EventSessionStart, rawgrant.EventGrantClaimed, rawgrant.EventCallStart, rawgrant.EventCallEnd}; !slices.Equal(r.eventNames(), want) {
 		t.Fatalf("trail = %v, want %v", r.eventNames(), want)
 	}
-	if calls := runner.calls(); !slices.Equal(calls, []string{"systemctl restart nginx"}) {
-		t.Fatalf("runner got %v: the command must run verbatim and nothing else may run (no identity probe)", calls)
+	if calls, want := runner.calls(), []string{literalArgOf(t, "systemctl restart nginx")}; !slices.Equal(calls, want) {
+		t.Fatalf("runner got %v, want %v: the command must run as the literal argument and nothing else may run (no identity probe)", calls, want)
 	}
 	end := r.lastEvent(rawgrant.EventCallEnd)
 	if end.Result == nil || end.Result.Outcome != rawgrant.OutcomeCompleted || !end.Result.RCKnown || end.Result.RC != 0 || end.CallID != got.out.RawCallID {

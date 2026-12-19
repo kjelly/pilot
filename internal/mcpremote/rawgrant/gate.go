@@ -292,11 +292,11 @@ func (g *Gate) checkAllHosts(ctx context.Context, grant Grant) *DenyError {
 }
 
 // checkAnsible refuses a deploy node whose ansible-core is not a series raw
-// supports. The command guard (TemplateSyntaxIn) says what text Ansible
-// evaluates on the controller; that was verified for ansible.SupportedSeries
-// only, so another series, or an answer that cannot be read, is a refusal and
-// never a guess. It is asked once, when the session starts: the image does not
-// change under a running session.
+// supports. The literal argument LiteralCommandArgs builds (Call.ModuleArgs)
+// is what keeps a client's text from being read by Ansible on the controller;
+// that was verified for ansible.SupportedSeries only, so another series, or an
+// answer that cannot be read, is a refusal and never a guess. It is asked once,
+// when the session starts: the image does not change under a running session.
 func (g *Gate) checkAnsible(ctx context.Context) *DenyError {
 	line, err := g.cfg.AnsibleVersion(ctx)
 	if err != nil {
@@ -357,6 +357,13 @@ type Call struct {
 	ID         string
 	Host       string
 	Authorized Authorization
+	// ModuleArgs is the value to give `ansible -m command -a` for this call's
+	// command: diagnose.LiteralCommandArgs of the command the client sent. It
+	// is the only form of the command that may be handed to Ansible (the
+	// client's own text is read by Ansible's argument parsers on the deploy
+	// node), and it exists only on a call that was authorized and whose start is
+	// on disk.
+	ModuleArgs string
 	g          *Gate
 	ref        GrantRef
 	target     TargetRef
@@ -374,13 +381,14 @@ type Call struct {
 var callEndWait = 10 * time.Second
 
 // BeginCall decides whether one command may run now. It re-verifies
-// everything (Authorize), refuses a command that holds text Ansible would
-// evaluate on the deploy node (command_refused; TemplateSyntaxIn), and only
-// then records call_start, synced to disk,
-// before it returns: when the start cannot be recorded it returns an
+// everything (Authorize), refuses a command that cannot be carried as a literal
+// module argument (command_refused: empty, over the limit, a NUL, not UTF-8;
+// diagnose.LiteralCommandArgs), and only then records call_start, synced to
+// disk, before it returns: when the start cannot be recorded it returns an
 // *AuditError and the command must not run. A refusal is a *DenyError,
-// recorded as call_denied. Every Call that is returned must be ended
-// (Call.End): Gate.End waits for the ones still running before it records
+// recorded as call_denied. The Call it returns carries ModuleArgs, the one
+// argument the command may be run with. Every Call that is returned must be
+// ended (Call.End): Gate.End waits for the ones still running before it records
 // session_end.
 func (g *Gate) BeginCall(ctx context.Context, req CallRequest) (*Call, error) {
 	g.mu.Lock()
@@ -414,16 +422,19 @@ func (g *Gate) BeginCall(ctx context.Context, req CallRequest) (*Call, error) {
 		Host: req.Host, ResolvedAddr: auth.Host.ResolvedAddr, Connection: "ssh",
 		RemoteUser: auth.Host.RemoteUser, Become: auth.Host.Become,
 	}
-	// The command is untrusted data and is checked after the grant and the
-	// host, so that a call the grant does not allow gets its authorization
-	// reason, and before call_start, so that a command that must not run has no
-	// start in the trail. The check reads the command exactly as sent.
-	if d := commandRefusal(req.Command); d != nil {
+	// The command is untrusted data and is turned into its literal module
+	// argument after the grant and the host are checked, so that a call the
+	// grant does not allow gets its authorization reason, and before call_start,
+	// so that a command that cannot be run has no start in the trail. It is
+	// read exactly as sent. The argument is built once, here, and is what the
+	// Call hands out.
+	moduleArgs, d := moduleArgsFor(req.Command)
+	if d != nil {
 		g.recordDenial(EventCallDenied, ref, &target, &summary, id, d)
 		return nil, d
 	}
 	c := &Call{
-		ID: id, Host: req.Host, Authorized: auth, g: g, ref: auth.Grant, summary: summary, mcpClient: req.MCPClient,
+		ID: id, Host: req.Host, Authorized: auth, ModuleArgs: moduleArgs, g: g, ref: auth.Grant, summary: summary, mcpClient: req.MCPClient,
 		target: target,
 		start:  g.now(),
 	}

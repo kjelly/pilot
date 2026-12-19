@@ -420,14 +420,16 @@ func TestMCPRemoteRawSessionOverTheRealBinary(t *testing.T) {
 	if !res.IsError || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, mcpErrRawNotAuthorized) || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, rawgrant.ReasonHostNotGranted) {
 		t.Fatalf("a host outside the grant: %+v", res)
 	}
-	// A granted host, a command Ansible would evaluate on the deploy node: the
-	// real process refuses it (no ssh is attempted, no host is reached).
-	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "pilot_diagnose_run", Arguments: map[string]any{"host": "web-1", "command": "echo {{ 6 * 7 }}"}})
+	// A granted host, a command that cannot be carried as a literal module
+	// argument (it holds a NUL byte): the real process refuses it (no ssh is
+	// attempted, no host is reached). A command that holds Jinja is not refused
+	// any more, and is not sent here: it would reach ssh.
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "pilot_diagnose_run", Arguments: map[string]any{"host": "web-1", "command": "echo a\x00b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := res.Content[0].(*mcp.TextContent).Text; !res.IsError || !strings.Contains(text, mcpErrRawNotAuthorized) || !strings.Contains(text, rawgrant.ReasonCommandRefused) || strings.Contains(text, `"42"`) {
-		t.Fatalf("a command with template syntax on a granted host: %+v", res)
+	if text := res.Content[0].(*mcp.TextContent).Text; !res.IsError || !strings.Contains(text, mcpErrRawNotAuthorized) || !strings.Contains(text, rawgrant.ReasonCommandRefused+": nul") {
+		t.Fatalf("a command with a NUL byte on a granted host: %+v", res)
 	}
 	session.Close() //nolint:errcheck
 	if err := p.cmd.Wait(); err != nil {

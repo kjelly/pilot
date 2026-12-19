@@ -785,15 +785,26 @@ func TestE2ERawSessionOnTheRealImage(t *testing.T) {
 	if slow["rc_known"] == true {
 		t.Fatalf("sleep 60 = %v, want a step that ran out of time and has no exit status", slow)
 	}
-	// Ansible would evaluate this text on the deploy node before the command ran,
-	// so the gate refuses it; the arithmetic is a harmless probe.
+	// The command is passed to Ansible as data, so text that Ansible would
+	// evaluate on the deploy node runs as it was written: echo prints it. The
+	// arithmetic is a harmless probe; 42 would mean the deploy node evaluated it.
 	templated := runTool(t, ls.mcp, "mcp-vm", "echo {{ 6 * 7 }}")
-	if !templated.IsError || !strings.Contains(resultText(templated), rawgrant.ReasonCommandRefused) || strings.Contains(resultText(templated), "42") {
-		t.Fatalf("a command with template syntax: %s", resultText(templated))
+	if templated.IsError {
+		t.Fatalf("a command with Jinja syntax: %s", resultText(templated))
+	}
+	if got := structured(t, templated); got["outcome"] != "completed" || got["stdout"] != "{{ 6 * 7 }}" {
+		t.Fatalf("echo {{ 6 * 7 }} = %v, want its own text and not 42", got)
 	}
 	outside := runTool(t, ls.mcp, "mcp-vm-not-granted", "id -un")
 	if !outside.IsError {
 		t.Fatalf("a host outside the grant: %s", resultText(outside))
+	}
+	// What cannot be carried as a literal argument is refused before it starts.
+	for name, command := range map[string]string{"a NUL byte": "echo a\x00b", "too long": strings.Repeat("a", 16385)} {
+		refused := runTool(t, ls.mcp, "mcp-vm", command)
+		if !refused.IsError || !strings.Contains(resultText(refused), rawgrant.ReasonCommandRefused) {
+			t.Fatalf("%s: %s", name, resultText(refused))
+		}
 	}
 	ls.end(t)
 	e.waitNoContainer(t, 30*time.Second)
@@ -807,7 +818,8 @@ func TestE2ERawSessionOnTheRealImage(t *testing.T) {
 	}
 	want := []string{rawgrant.EventSessionStart, rawgrant.EventGrantClaimed,
 		rawgrant.EventCallStart, rawgrant.EventCallEnd, rawgrant.EventCallStart, rawgrant.EventCallEnd, rawgrant.EventCallStart, rawgrant.EventCallEnd,
-		rawgrant.EventCallDenied, rawgrant.EventCallDenied, rawgrant.EventSessionEnd}
+		rawgrant.EventCallStart, rawgrant.EventCallEnd,
+		rawgrant.EventCallDenied, rawgrant.EventCallDenied, rawgrant.EventCallDenied, rawgrant.EventSessionEnd}
 	if !slices.Equal(kinds, want) {
 		t.Fatalf("trail on the node = %v, want %v", kinds, want)
 	}

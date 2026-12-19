@@ -454,11 +454,6 @@ func TestDocsStateTheCommandGuardAndTheSupportedSeries(t *testing.T) {
 	series := "支援的 ansible-core series（`internal/ansible.SupportedSeries`）：" + strings.Join(wantSeries, "、")
 	for name, text := range sections {
 		flat := whitespace.ReplaceAllString(text, " ")
-		for _, form := range RefusedSyntax() {
-			if !strings.Contains(flat, form) {
-				t.Errorf("%s does not name the refused form %q", name, form)
-			}
-		}
 		for _, code := range []string{ReasonCommandRefused, ReasonAnsibleUnsupported} {
 			if !strings.Contains(flat, code) {
 				t.Errorf("%s does not name the reason %s", name, code)

@@ -4,197 +4,169 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kjelly/pilot/internal/diagnose"
 )
 
-// A raw command is data a client sent, and Ansible on the deploy node reads it
-// before the host does. These tests are the guard that keeps text Ansible would
-// evaluate there out of the trail's "started" calls (issue #633). They stay on
-// this side of Ansible: that Ansible really does evaluate each refused form,
-// and that the gate keeps it from being asked, is proved in cmd/pilot/cmd
-// (TestRawRunTemplateSyntaxIsNeverEvaluatedOnTheDeployNode).
+// A raw command is data a client sent, and the Ansible on the deploy node reads
+// its -a argument with grammars of its own before the host sees anything. The
+// gate keeps the client's text out of that argument: it hands out only
+// diagnose.LiteralCommandArgs of the command (Call.ModuleArgs), and refuses
+// the commands that cannot be carried that way (issue #633). These tests stay
+// on this side of Ansible; that the real Ansible of each supported series
+// leaves the argument alone, and that the tool uses nothing else, is proved in
+// cmd/pilot/cmd (TestRawRunCommandTextIsNeverReadByTheDeployNode).
 
-// Each form is written the way an agent could send it. The refused rows are
-// the three delimiters, the override line that can swap them for others, and
-// the escapes Ansible decodes first; the allowed rows are the look-alikes a
-// text check that is too broad would refuse, and a diagnostic command has every
-// reason to contain.
-func TestTemplateSyntaxInRefusesWhatAnsibleEvaluatesAndNothingElse(t *testing.T) {
-	refused := []struct {
-		name, command, found string
-	}{
-		{"an expression", "echo {{ 6 * 7 }}", "{{"},
-		{"an expression with no space", "echo {{6*7}}", "{{"},
-		{"only the opening", "echo {{", "{{"},
-		{"a statement", "echo {% if 1 %}x{% endif %}", "{%"},
-		{"only the opening of a statement", "{%", "{%"},
-		{"a comment", "echo a{# c #}b", "{#"},
-		{"only the opening of a comment", "echo {#", "{#"},
-		{"inside single quotes", "echo '{{'", "{{"},
-		{"inside double quotes", `echo "x{%y"`, "{%"},
-		{"in the middle of an argument", "docker ps --format={{.Names}}", "{{"},
-		{"in a format argument", "docker inspect --format '{{.State.Status}}' web", "{{"},
-		{"after whitespace and a tab", "echo\t  {{ x }}", "{{"},
-		{"on a later line", "echo a\n{{ x }}", "{{"},
-		{"after a carriage return", "echo a\r{{ x }}", "{{"},
-		{"at the very end", "echo ok {{", "{{"},
-		{"the override line", "#jinja2: variable_start_string:\"[[\", variable_end_string:\"]]\"\necho [[ 6 * 7 ]]", "#jinja2:"},
-		{"the override line without a space", "#jinja2:variable_start_string:\"[[\"\necho x", "#jinja2:"},
-		{"the override line after a space", " #jinja2: lstrip_blocks: True\necho x", "#jinja2:"},
-		{"the override line after a newline", "\n#jinja2: lstrip_blocks: True\necho x", "#jinja2:"},
-		{"the override line in capitals", "#JINJA2: lstrip_blocks: True\necho x", "#jinja2:"},
-		{"the override line in the middle", "echo x #jinja2: y", "#jinja2:"},
-		{"a two-digit hexadecimal escape", `echo \x41`, `a \x, \u, \U or \N{…} escape`},
-		{"a hexadecimal escape in capitals", `echo \x4A`, `a \x, \u, \U or \N{…} escape`},
-		{"a four-digit unicode escape", `echo \u007b`, `a \x, \u, \U or \N{…} escape`},
-		{"an eight-digit unicode escape", `echo \U0000007b`, `a \x, \u, \U or \N{…} escape`},
-		{"a named unicode escape", `echo \N{LEFT CURLY BRACKET}`, `a \x, \u, \U or \N{…} escape`},
-		{"an escape after a key and an equals sign", `chdir="\x2f" echo hi`, `a \x, \u, \U or \N{…} escape`},
-		{"an escape after a doubled backslash (a superset on purpose)", `echo \\x41`, `a \x, \u, \U or \N{…} escape`},
-		{"a delimiter first, an escape later", `echo {{ \x41`, "{{"},
+// refusedCommands cannot be carried as a literal module argument.
+var refusedCommands = []struct {
+	name, command string
+	kind          diagnose.LiteralCommandKind
+}{
+	{"an empty command", "", diagnose.LiteralCommandEmpty},
+	{"white space only", " \t\n", diagnose.LiteralCommandEmpty},
+	{"a NUL byte", "echo a\x00b", diagnose.LiteralCommandNUL},
+	{"a NUL byte after white space", "  \x00", diagnose.LiteralCommandNUL},
+	{"bytes that are not UTF-8", "echo \xff\xfe", diagnose.LiteralCommandNotUTF8},
+	{"a UTF-8 encoded surrogate", "echo \xed\xa0\x80", diagnose.LiteralCommandNotUTF8},
+	{"one byte over the limit", strings.Repeat("a", diagnose.MaxLiteralCommandBytes+1), diagnose.LiteralCommandTooLong},
+	{"a command far over the limit", strings.Repeat("a ", 1<<19), diagnose.LiteralCommandTooLong},
+}
+
+// carriedCommands are what the earlier text check refused, and more that a
+// diagnostic command may hold: text that Ansible's own grammars would act on if
+// it read them. None is refused now; each is carried as data.
+var carriedCommands = []string{
+	"systemctl status nginx",
+	"echo {{ 6 * 7 }}",
+	"echo {% if 6 * 7 == 42 %}yes{% endif %}",
+	"echo a{# c #}b",
+	"docker ps --format '{{.Names}}'",
+	"docker inspect --format '{{.State.Status}}' web",
+	"#jinja2: variable_start_string:\"[[\"\necho [[ 6 * 7 ]]",
+	`echo \x7b\x7b6*7\x7d\x7d`,
+	`echo \u007b \U0000007b \N{LEFT CURLY BRACKET}`,
+	"chdir=/tmp pwd",
+	"stdin=hello cat",
+	"creates=/tmp/x echo hi",
+	"{ echo hi; }",
+	`{"_raw_params":"echo {{ 6 * 7 }}"}`,
+	`{"_raw_params":"echo a | tr a b","_uses_shell":true}`,
+	"echo $(id) `id` ${HOME} ~",
+	"echo a | tr a b > /dev/null; true && false || true",
+	"echo 'it''s' \"a b\" \\",
+	"echo \u200b ｛｛ 6 * 7 ｝｝",
+	strings.Repeat("a ", diagnose.MaxLiteralCommandBytes/2),
+}
+
+// The gate's argument is the encoder's, byte for byte, for every command it
+// carries, and a refusal is for the kind of failure and says nothing of the
+// command.
+func TestModuleArgsForIsTheLiteralEncodingOrAFixedRefusal(t *testing.T) {
+	for _, command := range carriedCommands {
+		want, err := diagnose.LiteralCommandArgs(command)
+		if err != nil {
+			t.Fatalf("the encoder refused %q: %v", command, err)
+		}
+		got, d := moduleArgsFor(command)
+		if d != nil || got != want {
+			t.Fatalf("moduleArgsFor(%q) = %q, %v; want %q", command, got, d, want)
+		}
+		if got == command {
+			t.Fatalf("the argument for %q is the client's own text", command)
+		}
 	}
-	for _, tc := range refused {
-		t.Run("refused/"+tc.name, func(t *testing.T) {
-			if got := TemplateSyntaxIn(tc.command); got != tc.found {
-				t.Fatalf("TemplateSyntaxIn(%q) = %q, want %q", tc.command, got, tc.found)
+	for _, tc := range refusedCommands {
+		t.Run(tc.name, func(t *testing.T) {
+			args, d := moduleArgsFor(tc.command)
+			if d == nil || d.Reason != ReasonCommandRefused || args != "" {
+				t.Fatalf("moduleArgsFor = %q, %v, want a %s refusal and no argument", args, d, ReasonCommandRefused)
 			}
-			d := commandRefusal(tc.command)
-			if d == nil || d.Reason != ReasonCommandRefused {
-				t.Fatalf("commandRefusal(%q) = %v", tc.command, d)
+			// The detail is the kind and the encoder's fixed text; it is the same
+			// whatever the command was and holds none of it.
+			want := string(tc.kind) + ": " + (&diagnose.LiteralCommandError{Kind: tc.kind}).Error()
+			if d.Detail != want {
+				t.Fatalf("detail = %q, want %q", d.Detail, want)
 			}
-			// The refusal names the form, never the command.
-			for _, secret := range []string{"echo", "docker", "chdir", "variable_start_string"} {
-				if strings.Contains(d.Detail, secret) && strings.Contains(tc.command, secret) {
-					t.Errorf("the refusal repeats part of the command (%q): %s", secret, d.Detail)
+			for _, part := range []string{"echo", "\x00", "\xff", "aaaa"} {
+				if strings.Contains(tc.command, part) && strings.Contains(d.Detail, part) {
+					t.Errorf("the refusal repeats part of the command (%q): %s", part, d.Detail)
 				}
 			}
 		})
 	}
-
-	allowed := []struct{ name, command string }{
-		{"a plain command", "systemctl status nginx"},
-		{"one opening brace", "echo {"},
-		{"one closing brace", "echo }"},
-		{"two closing braces", "echo }}"},
-		{"a shell-style variable", "echo ${x} ${HOME}"},
-		{"two braces with a space between", "echo { {"},
-		{"an empty brace pair", "echo {}"},
-		{"find's placeholder", "find /etc -name x -exec ls {} +"},
-		{"a brace and a percent sign apart", "echo { %"},
-		{"a percent sign and a brace", "date +%s{"},
-		{"a hash and a brace apart", "echo { #"},
-		{"awk's braces", "awk '{print $1}' /etc/hosts"},
-		{"a brace, a space and a hash comment", "echo a { # b }"},
-		{"a hash that is not the override line", "echo #jinja"},
-		{"the override line with a space inside it", "echo # jinja2: x"},
-		{"the word without a hash", "echo jinja2: x"},
-		{"full-width braces", "echo ｛｛ 6 * 7 ｝｝"},
-		{"a zero-width space between two braces", "echo {\u200b{ 6 * 7 }\u200b}"},
-		{"an escape that is too short", `echo \x4 \u12 \U1234567`},
-		{"an escape with no hexadecimal digit", `echo \xZZ \uzzzz \Uzzzzzzzz`},
-		{"a backslash and a word", `echo C:\users\name`},
-		{"a named escape with no name", `echo \N{}`},
-		{"a bare \\N", `echo \N`},
-		{"the escapes that cannot spell a brace", `echo a\nb\tc\\d \'q\' \"r\"`},
-		{"an octal escape", `echo \173\173`},
-		{"a line break and text", "echo a\necho b"},
-		{"a long command", strings.Repeat("a ", 500) + "b"},
-	}
-	for _, tc := range allowed {
-		t.Run("allowed/"+tc.name, func(t *testing.T) {
-			if got := TemplateSyntaxIn(tc.command); got != "" {
-				t.Fatalf("TemplateSyntaxIn(%q) = %q, want it to be left alone", tc.command, got)
-			}
-			if d := commandRefusal(tc.command); d != nil {
-				t.Fatalf("commandRefusal(%q) = %v", tc.command, d)
-			}
-		})
+	// An error that is not the encoder's typed refusal is still a refusal with
+	// the reason code and no text from the error.
+	_, d := moduleArgsFor("")
+	if d == nil || !strings.HasPrefix(d.Error(), ReasonCommandRefused+": ") {
+		t.Fatalf("error text = %v", d)
 	}
 }
 
-// The documents and the tool's description state the refused forms; they read
-// them from this list, so a form added to the check and not to the list fails
-// their tests, and a list entry no check refuses fails here.
-func TestRefusedSyntaxListsEveryFormTheCheckRefuses(t *testing.T) {
-	spelled := map[string]string{
-		"{{": "echo {{", "{%": "echo {%", "{#": "echo {#", "#jinja2:": "#jinja2: x",
-		`\x`: `echo \x41`, `\u`: `echo \u007b`, `\U`: `echo \U0000007b`, `\N{`: `echo \N{LEFT CURLY BRACKET}`,
-	}
-	list := RefusedSyntax()
-	for _, form := range list {
-		command, ok := spelled[form]
-		if !ok {
-			t.Errorf("RefusedSyntax lists %q, which this test has no example of", form)
-			continue
+// The Call that BeginCall returns carries the argument, and it is the only
+// form of the command the Call has: it is the encoder's output for the exact
+// text sent, whether or not that text means anything to Ansible.
+func TestRawCallHandsOutOnlyTheLiteralArgument(t *testing.T) {
+	r := newRig(t)
+	g := r.mustStart(sessionA)
+	for _, command := range carriedCommands {
+		c, err := r.call(g, "web-1", command)
+		if err != nil {
+			t.Fatalf("BeginCall(%q) = %v", command, err)
 		}
-		if TemplateSyntaxIn(command) == "" {
-			t.Errorf("RefusedSyntax lists %q but TemplateSyntaxIn lets %q through", form, command)
+		want, _ := diagnose.LiteralCommandArgs(command)
+		if c.ModuleArgs != want || c.ModuleArgs == "" {
+			t.Fatalf("ModuleArgs for %q = %q, want %q", command, c.ModuleArgs, want)
 		}
-	}
-	for form := range spelled {
-		if !slices.Contains(list, form) {
-			t.Errorf("TemplateSyntaxIn refuses %q but RefusedSyntax does not list it", form)
-		}
-	}
-	// RefusedSyntax hands out a copy.
-	list[0] = "changed"
-	if RefusedSyntax()[0] == "changed" {
-		t.Error("RefusedSyntax returns the package's own slice")
+		endCall(t, c, CallResult{Outcome: OutcomeCompleted, RCKnown: true})
 	}
 }
 
-// The gate refuses the command before it records a start: the trail shows the
-// refusal as call_denied (with the target the grant allowed and the command's
-// redacted summary), a call_start never exists, and the session goes on.
-func TestRawCallRefusesACommandWithTemplateSyntaxBeforeRecordingAStart(t *testing.T) {
-	commands := []string{
-		"echo {{ 6 * 7 }}",
-		"echo {% if 1 %}x{% endif %}",
-		"echo {# c #}",
-		"#jinja2: variable_start_string:\"[[\", variable_end_string:\"]]\"\necho [[ 6 * 7 ]]",
-		`chdir="\x7b\x7b 6*7 \x7d\x7d" echo hi`,
-		`echo \x7b\x7b6*7\x7d\x7d\=x`,
-	}
+// The gate refuses a command that cannot be carried before it records a start:
+// the trail shows the refusal as call_denied (with the target the grant allowed
+// and the command's redacted summary), a call_start never exists for it, no
+// Call and so no argument comes out, and the session goes on.
+func TestRawCallRefusesACommandThatCannotBeCarriedBeforeRecordingAStart(t *testing.T) {
 	r := newRig(t)
 	g := r.mustStart(sessionA)
 	dir := r.auditDir(sessionA)
 
-	// The control: the same session, an ordinary command, begins.
-	control, err := r.call(g, "web-1", "echo ${x} { } {} { {")
+	// The control: the same session, a command that holds what the earlier check
+	// refused, begins, and has a start in the trail.
+	control, err := r.call(g, "web-1", "echo {{ 6 * 7 }}")
 	if err != nil {
 		t.Fatalf("the control command was refused: %v", err)
 	}
 	endCall(t, control, CallResult{Outcome: OutcomeCompleted, RCKnown: true})
 
-	for _, command := range commands {
+	for _, tc := range refusedCommands {
 		before := len(eventsOf(t, dir))
-		c, err := r.call(g, "web-1", command)
+		c, err := r.call(g, "web-1", tc.command)
 		if c != nil || ReasonOf(err) != ReasonCommandRefused {
-			t.Fatalf("BeginCall(%q) = %v, %v, want a %s refusal and no call", command, c, err, ReasonCommandRefused)
+			t.Fatalf("%s: BeginCall = %v, %v, want a %s refusal and no call", tc.name, c, err, ReasonCommandRefused)
 		}
 		d := denyOf(t, err, ReasonCommandRefused)
-		if !strings.HasPrefix(d.Error(), ReasonCommandRefused+": ") || !strings.Contains(d.Detail, "deploy node") {
-			t.Errorf("the refusal does not say why: %q", d.Error())
+		if !strings.HasPrefix(d.Error(), ReasonCommandRefused+": "+string(tc.kind)+": ") || !strings.Contains(d.Detail, (&diagnose.LiteralCommandError{Kind: tc.kind}).Error()) {
+			t.Errorf("%s: the refusal does not say why: %q", tc.name, d.Error())
 		}
 		events := eventsOf(t, dir)
 		if len(events) != before+1 {
-			t.Fatalf("%d events were written for one refusal", len(events)-before)
+			t.Fatalf("%s: %d events were written for one refusal", tc.name, len(events)-before)
 		}
 		ev := lastEvent(t, events)
 		if ev.Event != EventCallDenied || ev.Reason != ReasonCommandRefused || ev.CallID == "" {
-			t.Fatalf("event = %+v, want call_denied for %s", ev, ReasonCommandRefused)
+			t.Fatalf("%s: event = %+v, want call_denied for %s", tc.name, ev, ReasonCommandRefused)
 		}
 		if ev.Target == nil || ev.Target.Host != "web-1" || ev.Target.Connection != "ssh" || ev.Target.ResolvedAddr != "192.0.2.10" {
-			t.Fatalf("target = %+v: the refusal records the host the grant allowed", ev.Target)
+			t.Fatalf("%s: target = %+v: the refusal records the host the grant allowed", tc.name, ev.Target)
 		}
-		if ev.Command == nil || ev.Command.Bytes != len(command) {
-			t.Fatalf("command = %+v", ev.Command)
+		if ev.Command == nil || ev.Command.Bytes != len(tc.command) {
+			t.Fatalf("%s: command = %+v", tc.name, ev.Command)
 		}
 	}
-	// None of the refused commands was started, in the trail or in the gate.
+	// Only the control was started, in the trail and in the gate.
 	starts := 0
 	for _, ev := range eventsOf(t, dir) {
 		if ev.Event == EventCallStart {
@@ -222,7 +194,7 @@ func TestRawCallRefusesACommandWithTemplateSyntaxBeforeRecordingAStart(t *testin
 func TestRawCallRefusalRecordsARedactedSummaryAndNoText(t *testing.T) {
 	r := newRig(t)
 	g := r.mustStart(sessionA)
-	_, err := r.call(g, "web-1", "curl -H 'Authorization: Bearer hunter2hunter2' --data password=hunter3hunter3 {{ x }}")
+	_, err := r.call(g, "web-1", "curl -H 'Authorization: Bearer hunter2hunter2' --data password=hunter3hunter3 \x00")
 	wantDeny(t, err, ReasonCommandRefused)
 	ev := lastEvent(t, eventsOf(t, r.auditDir(sessionA)))
 	if ev.Command == nil || !ev.Command.Redacted || strings.Contains(ev.Command.Summary, "hunter") {
@@ -241,7 +213,7 @@ func TestRawCallRefusalRecordsARedactedSummaryAndNoText(t *testing.T) {
 // refusal never tells a caller about a host or a grant it may not use, and a
 // command check cannot hide a revoked grant.
 func TestRawCallAuthorizationComesBeforeTheCommandCheck(t *testing.T) {
-	const template = "echo {{ 6 * 7 }}"
+	const unusable = "echo a\x00b"
 	cases := []struct {
 		name   string
 		host   string
@@ -266,7 +238,7 @@ func TestRawCallAuthorizationComesBeforeTheCommandCheck(t *testing.T) {
 			r := newRig(t)
 			g := r.mustStart(sessionA)
 			tc.change(r)
-			c, err := r.call(g, tc.host, template)
+			c, err := r.call(g, tc.host, unusable)
 			if c != nil || ReasonOf(err) != tc.reason {
 				t.Fatalf("BeginCall = %v, %v, want a %s refusal", c, err, tc.reason)
 			}
@@ -284,7 +256,7 @@ func TestRawCallRefusalDoesNotChangeWhatTheSessionAllows(t *testing.T) {
 	r := newRig(t)
 	g := r.mustStart(sessionA)
 	for i := 0; i < 3; i++ {
-		_, err := r.call(g, "web-1", "echo {{ x }}")
+		_, err := r.call(g, "web-1", "echo a\x00b")
 		wantDeny(t, err, ReasonCommandRefused)
 		c, err := r.call(g, "web-1", "echo ok")
 		if err != nil {
@@ -322,7 +294,7 @@ func TestRawCallCommandRefusalStandsWhenItCannotBeRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = g.End("shutdown") })
-	c, err := r.call(g, "web-1", "echo {{ x }}")
+	c, err := r.call(g, "web-1", "echo a\x00b")
 	d := denyOf(t, err, ReasonCommandRefused)
 	var audit *AuditError
 	if c != nil || d.AuditErr == nil || !errors.As(d.AuditErr, &audit) {

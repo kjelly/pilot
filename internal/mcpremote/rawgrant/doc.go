@@ -21,12 +21,15 @@
 // writes call_start before it returns, so a command whose start could not be
 // recorded never runs, and Call.End writes call_end.
 //
-// The command is untrusted data. Ansible reads the text it is given on the
-// deploy node before the command module sees it (it evaluates Jinja in it), so
-// BeginCall refuses, with ReasonCommandRefused and before any call_start, a
-// command that holds such text (TemplateSyntaxIn). The refusal list is known
-// to be complete for ansible.SupportedSeries only, which is why a session on
-// another series does not start (ReasonAnsibleUnsupported).
+// The command is untrusted data. Ansible reads the argument it is given on the
+// deploy node before the command module sees anything (key=value options, a
+// JSON object, Jinja, escapes), so the client's text is never that argument:
+// BeginCall turns it into the literal argument diagnose.LiteralCommandArgs
+// builds (Call.ModuleArgs), which Ansible decodes as data, and refuses, with
+// ReasonCommandRefused and before any call_start, a command that cannot be
+// carried that way (empty, too long, a NUL, not UTF-8). That Ansible leaves the
+// literal argument alone was verified for ansible.SupportedSeries only, which
+// is why a session on another series does not start (ReasonAnsibleUnsupported).
 //
 // The audit trail is one file per event under
 // <data>/mcp/audit/raw/<session id>/. It holds a redacted summary of each
