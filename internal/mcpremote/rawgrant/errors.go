@@ -28,6 +28,16 @@ const (
 	// ReasonClaimFailed is a claim that could not be made for a reason other
 	// than the grant being used: the claims directory is not writable.
 	ReasonClaimFailed = "claim_failed"
+	// ReasonCommandRefused is a command that holds text Ansible would evaluate
+	// on the deploy node before it ever reaches the managed host (see
+	// TemplateSyntaxIn). It is a call refusal: the grant and the host were
+	// fine, the command was not run.
+	ReasonCommandRefused = "command_refused"
+	// ReasonAnsibleUnsupported is a session that cannot start because the
+	// deploy node's ansible-core is not one of ansible.SupportedSeries, or its
+	// version could not be read: what raw refuses in a command is only known
+	// to be complete for the supported series.
+	ReasonAnsibleUnsupported = "ansible_unsupported"
 )
 
 // Reasons lists every reason code, for documentation and tests.
@@ -36,7 +46,7 @@ var Reasons = []string{
 	ReasonPrincipalNotListed, ReasonNotYetValid, ReasonExpired, ReasonWindowTooLong,
 	ReasonEnvMismatch, ReasonDigestMismatch, ReasonHostNotInInventory, ReasonAlreadyUsed,
 	ReasonClaimMismatch, ReasonHostNotGranted, ReasonConnectionNotSSH, ReasonVerifierUnavailable,
-	ReasonClaimFailed,
+	ReasonClaimFailed, ReasonCommandRefused, ReasonAnsibleUnsupported,
 }
 
 // DenyError is a refusal: the grant, the host or the time is not what the

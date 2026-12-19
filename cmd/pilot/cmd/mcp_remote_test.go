@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/mcpremote"
 	"github.com/kjelly/pilot/internal/mcpremote/rawgrant"
 	"github.com/kjelly/pilot/internal/mcpremote/rawgrant/rawgranttest"
@@ -419,6 +420,15 @@ func TestMCPRemoteRawSessionOverTheRealBinary(t *testing.T) {
 	if !res.IsError || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, mcpErrRawNotAuthorized) || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, rawgrant.ReasonHostNotGranted) {
 		t.Fatalf("a host outside the grant: %+v", res)
 	}
+	// A granted host, a command Ansible would evaluate on the deploy node: the
+	// real process refuses it (no ssh is attempted, no host is reached).
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "pilot_diagnose_run", Arguments: map[string]any{"host": "web-1", "command": "echo {{ 6 * 7 }}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := res.Content[0].(*mcp.TextContent).Text; !res.IsError || !strings.Contains(text, mcpErrRawNotAuthorized) || !strings.Contains(text, rawgrant.ReasonCommandRefused) || strings.Contains(text, `"42"`) {
+		t.Fatalf("a command with template syntax on a granted host: %+v", res)
+	}
 	session.Close() //nolint:errcheck
 	if err := p.cmd.Wait(); err != nil {
 		t.Fatalf("remote exit: %v\nstderr: %s", err, p.stderr.String())
@@ -433,8 +443,18 @@ func TestMCPRemoteRawSessionOverTheRealBinary(t *testing.T) {
 	for _, e := range entries {
 		events = append(events, strings.TrimSuffix(strings.SplitN(e.Name(), "-", 2)[1], ".json"))
 	}
-	if want := []string{rawgrant.EventSessionStart, rawgrant.EventGrantClaimed, rawgrant.EventCallDenied, rawgrant.EventSessionEnd}; !slices.Equal(events, want) {
+	if want := []string{rawgrant.EventSessionStart, rawgrant.EventGrantClaimed, rawgrant.EventCallDenied, rawgrant.EventCallDenied, rawgrant.EventSessionEnd}; !slices.Equal(events, want) {
 		t.Fatalf("trail = %v, want %v", events, want)
+	}
+	for i, wantReason := range map[int]string{2: rawgrant.ReasonHostNotGranted, 3: rawgrant.ReasonCommandRefused} {
+		data, err := os.ReadFile(filepath.Join(trail, entries[i].Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev rawgrant.Event
+		if err := json.Unmarshal(data, &ev); err != nil || ev.Reason != wantReason {
+			t.Fatalf("%s: reason = %q (%v), want %s", entries[i].Name(), ev.Reason, err, wantReason)
+		}
 	}
 
 	// One grant, one session.
@@ -452,5 +472,62 @@ func TestMCPRemoteRawSessionOverTheRealBinary(t *testing.T) {
 	}
 	if extra, _ := os.ReadDir(filepath.Join(data, "mcp", "audit", "raw")); len(extra) != 2 {
 		t.Fatalf("%d session trails, want the first session and the refused one", len(extra))
+	}
+}
+
+// A raw session on an ansible-core that raw does not support does not start:
+// over the real binary, the error line is RAW_NOT_AUTHORIZED with the reason
+// code first, no ready line is sent, the grant is not claimed, and the trail
+// says session_denied. The `ansible` on PATH is a stand-in that reports a
+// series outside ansible.SupportedSeries; the check happens before anything
+// else runs, so no real ansible is needed.
+func TestMCPRemoteRawSessionOnAnUnsupportedAnsibleDoesNotStart(t *testing.T) {
+	rawgranttest.SSHKeygen(t)
+	files := map[string]string{"hosts.yml": remoteTestHosts, "group_vars/all.yml": "a: 1\n"}
+	vault, data := t.TempDir(), t.TempDir()
+	ap := rawgranttest.NewApprover(t)
+	ap.InstallSigners(t, vault)
+	grant := ap.InstallGrant(t, vault, rawgranttest.GrantSpec{Env: "prod", Hosts: []string{"web-1"}, ContentDigest: remoteTestDigest(t, files), NotAfter: time.Now().Add(time.Hour)}).ID
+	if ansible.SeriesSupported("2.9") {
+		t.Fatal("2.9 is supported now: pick another series for this test")
+	}
+	fakeAnsibleOnPath(t, "printf 'ansible [core 2.9.27]\\n'\n")
+
+	p := startRemoteRaw(t, vault, data, grant)
+	if _, err := p.stdin.Write(remoteTestSnapshot(t, "prod", files)); err != nil {
+		t.Fatal(err)
+	}
+	// A session that does start would sit waiting for MCP bytes: bound the wait
+	// so that failure is a failed test, not a hung one.
+	waited := make(chan error, 1)
+	go func() { waited <- p.cmd.Wait() }()
+	var waitErr error
+	select {
+	case waitErr = <-waited:
+	case <-time.After(60 * time.Second):
+		_ = p.cmd.Process.Kill()
+		t.Fatalf("the session did not end: it started on an ansible-core that raw does not support\nstderr: %s", p.stderr.String())
+	}
+	if waitErr == nil {
+		t.Fatal("a session on an unsupported ansible-core exited 0")
+	} else if exit := new(exec.ExitError); !errors.As(waitErr, &exit) || exit.ExitCode() != 65 {
+		t.Fatalf("exit: %v\nstderr: %s", waitErr, p.stderr.String())
+	}
+	if code, msg, ok := mcpwire.ParseErrorLine(p.stderr.String()); !ok || code != mcpwire.CodeRawNotAuthorized || !strings.HasPrefix(msg, rawgrant.ReasonAnsibleUnsupported) {
+		t.Fatalf("error line: %q", p.stderr.String())
+	}
+	if rest, _ := io.ReadAll(p.stdout); len(rest) != 0 {
+		t.Fatalf("a refused session wrote %q to stdout", rest)
+	}
+	if _, err := os.Stat(filepath.Join(data, "mcp", "raw-claims", grant+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused session claimed the grant: %v", err)
+	}
+	dirs, err := os.ReadDir(filepath.Join(data, "mcp", "audit", "raw"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("audit directories = %v, %v", dirs, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(data, "mcp", "audit", "raw", dirs[0].Name()))
+	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), "-"+rawgrant.EventSessionDenied+".json") {
+		t.Fatalf("trail = %v, %v, want one session_denied", entries, err)
 	}
 }

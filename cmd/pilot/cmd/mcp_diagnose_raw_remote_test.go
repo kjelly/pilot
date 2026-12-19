@@ -100,6 +100,9 @@ func newRawCmdRig(t *testing.T) *rawCmdRig {
 		Env: "prod", SessionID: rawCmdSession, GrantID: r.grantID, ContentDigest: strings.Repeat("a", 64),
 		CommitSHA: strings.Repeat("c", 40), PilotBinarySHA256: strings.Repeat("d", 64), ClientUser: "bob",
 		VaultDir: r.vault, DataDir: r.data, Hosts: r.hosts, Now: r.clk.Now,
+		AnsibleVersion: func(context.Context) (string, error) {
+			return "ansible [core " + ansible.DefaultSeries + ".0]", nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("rawgrant.Start: %v", err)

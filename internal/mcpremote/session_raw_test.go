@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/mcpremote/rawgrant"
 	"github.com/kjelly/pilot/internal/mcpremote/rawgrant/rawgranttest"
 	"github.com/kjelly/pilot/internal/mcpwire"
@@ -63,6 +64,8 @@ type rawRig struct {
 	files    map[string]string
 	digest   string
 	hosts    *rawHosts
+	// ansible is what the deploy node's `ansible --version` probe answers.
+	ansible func(context.Context) (string, error)
 }
 
 func newRawRig(t *testing.T) *rawRig {
@@ -73,6 +76,9 @@ func newRawRig(t *testing.T) *rawRig {
 		t: t, vault: t.TempDir(), data: t.TempDir(), approver: rawgranttest.NewApprover(t), files: files,
 		digest: manifestFor("prod", files).ContentDigest,
 		hosts:  &rawHosts{hosts: map[string]rawgrant.HostInfo{"web-1": {ResolvedAddr: "192.0.2.10", RemoteUser: "ops", Become: true}}},
+		ansible: func(context.Context) (string, error) {
+			return "ansible [core " + ansible.DefaultSeries + ".0]", nil
+		},
 	}
 	r.approver.InstallSigners(t, r.vault)
 	return r
@@ -101,6 +107,7 @@ func (r *rawRig) session(id string) *fakeSession {
 	fs.cfg.VaultDir, fs.cfg.DataDir = r.vault, r.data
 	fs.cfg.RawGrant = id
 	fs.cfg.NewHostResolver = func(string) (rawgrant.HostResolver, error) { return r.hosts, nil }
+	fs.cfg.AnsibleVersion = r.ansible
 	fs.cfg.Stdin = bytes.NewReader(snapshot(r.t, "prod", r.files))
 	return fs
 }
@@ -277,6 +284,14 @@ func TestRunSessionRawRefusalsSendNoReadyAndClaimNothing(t *testing.T) {
 			r.hosts.hosts["web-1"] = rawgrant.HostInfo{Connection: "local"}
 			return r.grant(rawgranttest.GrantSpec{})
 		}, rawgrant.ReasonConnectionNotSSH},
+		{"the deploy node runs an ansible-core series that is not supported", func(r *rawRig) string {
+			r.ansible = func(context.Context) (string, error) { return "ansible [core 2.9.27]", nil }
+			return r.grant(rawgranttest.GrantSpec{})
+		}, rawgrant.ReasonAnsibleUnsupported},
+		{"the deploy node's ansible version cannot be read", func(r *rawRig) string {
+			r.ansible = func(context.Context) (string, error) { return "", errors.New("exec: ansible: not found") }
+			return r.grant(rawgranttest.GrantSpec{})
+		}, rawgrant.ReasonAnsibleUnsupported},
 		{"the grant was signed by a key nobody approved", func(r *rawRig) string {
 			stranger := rawgranttest.Approver{Key: rawgranttest.NewSigner(r.t, "stranger"), Principal: r.approver.Principal}
 			return stranger.InstallGrant(r.t, r.vault, rawgranttest.GrantSpec{Env: "prod", Hosts: []string{"web-1"}, ContentDigest: r.digest}).ID
@@ -346,6 +361,14 @@ func TestRunSessionRawFlagAndModeMustAgree(t *testing.T) {
 	noResolver.cfg.NewHostResolver = nil
 	if err := RunSession(context.Background(), noResolver.cfg); CodeOf(err) != mcpwire.CodeRuntimeError {
 		t.Fatalf("raw without an inventory resolver: %v", err)
+	}
+	// A session that cannot tell which ansible-core it runs does not start:
+	// the guard that keeps a command from being evaluated is only known to
+	// hold on the supported series.
+	noProbe := r.session(id)
+	noProbe.cfg.AnsibleVersion = nil
+	if err := RunSession(context.Background(), noProbe.cfg); CodeOf(err) != mcpwire.CodeRuntimeError || !strings.Contains(err.Error(), "ansible version") {
+		t.Fatalf("raw without an ansible version probe: %v", err)
 	}
 	for _, mode := range []string{mcpwire.ModeObserve, mcpwire.ModeEdit} {
 		other := r.session(id)

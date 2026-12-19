@@ -56,8 +56,18 @@ func rawGateIsNil(g diagnoseRawGate) bool {
 func registerDiagnoseRunToolGated(server *mcp.Server, opts diagnoseMCPToolsOptions, gate diagnoseRawGate) {
 	addRecoveredTool(server, &mcp.Tool{
 		Name:        "pilot_diagnose_run",
-		Description: "run a caller-supplied command against one real inventory host via ansible's `command` module (argv is exec'd directly — no shell, so pipes/redirects/chaining/expansion are not interpreted). UNLIKE pilot_diagnose_sudo/pilot_diagnose_dns this is NOT a fixed read-only allow-list: it runs anything the connecting ansible_user (and become, if the inventory configures it) is permitted to run, including commands that mutate the target. Only available in a raw pilot-mcp session, which a signed one-use grant authorized for specific hosts and a limited time. Every call is checked against that grant again and recorded on the deploy node before it runs (a redacted summary of the command and its outcome, never its output); a call that cannot be recorded does not run. Do not put secrets on the command line. Prefer pilot_diagnose_sudo/pilot_diagnose_dns when they already answer the question.",
+		Description: "run a caller-supplied command against one real inventory host via ansible's `command` module (the command is exec'd as an argument vector on the host — no shell, so pipes/redirects/chaining/variable expansion are not interpreted there). Ansible reads the command on the deploy node first and evaluates Jinja in it, so this tool REFUSES (command_refused, nothing is run) any command that holds {{, {% or {#, a #jinja2: line, or a \\x, \\u, \\U or \\N{...} escape: for example `docker ... --format '{{.Names}}'` cannot be used here. UNLIKE pilot_diagnose_sudo/pilot_diagnose_dns this is NOT a fixed read-only allow-list: it runs anything the connecting ansible_user (and become, if the inventory configures it) is permitted to run, including commands that mutate the target. Only available in a raw pilot-mcp session, which a signed one-use grant authorized for specific hosts and a limited time. Every call is checked against that grant again and recorded on the deploy node before it runs (a redacted summary of the command and its outcome, never its output); a call that cannot be recorded does not run. Do not put secrets on the command line. Prefer pilot_diagnose_sudo/pilot_diagnose_dns when they already answer the question.",
 	}, diagnoseRunRawHandler(opts, gate))
+}
+
+// diagnoseRawRunInput is the controlled tool's input. It is not
+// diagnoseRunInput, the local tool's, because what the command field says
+// differs: the controlled tool refuses what Ansible would evaluate on the
+// deploy node (rawgrant.TemplateSyntaxIn), and the schema is where an agent
+// reads that.
+type diagnoseRawRunInput struct {
+	Host    string `json:"host" jsonschema:"exact inventory hostname — must be an exact ansible-inventory key, never a pattern/group/wildcard, and one of the hosts the session's grant names"`
+	Command string `json:"command" jsonschema:"command and its arguments, run by ansible's command module — no shell, so pipes/redirects/chaining are not interpreted. Refused, and not run: any command holding {{, {% or {#, a #jinja2: line, or a \\x, \\u, \\U or \\N{...} escape (Ansible evaluates those on the deploy node)"`
 }
 
 // diagnoseRawRunOutput is the response of a controlled call. It has no
@@ -137,8 +147,8 @@ func rawCallResult(res diagnose.AdHocResult, requestErr error) rawgrant.CallResu
 	}
 }
 
-func diagnoseRunRawHandler(opts diagnoseMCPToolsOptions, gate diagnoseRawGate) mcp.ToolHandlerFor[diagnoseRunInput, diagnoseRawRunOutput] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, in diagnoseRunInput) (*mcp.CallToolResult, diagnoseRawRunOutput, error) {
+func diagnoseRunRawHandler(opts diagnoseMCPToolsOptions, gate diagnoseRawGate) mcp.ToolHandlerFor[diagnoseRawRunInput, diagnoseRawRunOutput] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in diagnoseRawRunInput) (*mcp.CallToolResult, diagnoseRawRunOutput, error) {
 		if strings.TrimSpace(in.Command) == "" {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: "command must not be empty"}), diagnoseRawRunOutput{}, nil
 		}
@@ -202,6 +212,26 @@ func diagnoseRunRawHandler(opts diagnoseMCPToolsOptions, gate diagnoseRawGate) m
 		}
 		return nil, safe, nil
 	}
+}
+
+// rawAnsibleVersion is mcpremote.Config.AnsibleVersion: the first line
+// `ansible --version` prints on this deploy node, run with the same Ansible
+// runtime the session's commands use. The gate refuses a series that raw does
+// not support (rawgrant.Config.AnsibleVersion), so a failure here is returned
+// as it is and refuses the session as well.
+func rawAnsibleVersion(ctx context.Context) (string, error) {
+	runtime, err := prepareDeployAnsibleRuntime(resolvePilotDataDir())
+	if err != nil {
+		return "", fmt.Errorf("prepare ansible runtime: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(withDeployAnsibleRuntime(ctx, runtime), remoteDiagnoseStepTimeout)
+	defer cancel()
+	out, err := deployAnsibleCommand(ctx, "ansible", "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("run ansible --version: %w", err)
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	return line, nil
 }
 
 // rawInventoryResolver answers the raw gate's questions about a host from the

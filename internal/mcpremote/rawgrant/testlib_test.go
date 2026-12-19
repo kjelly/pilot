@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kjelly/pilot/internal/ansible"
 )
 
 // sshKeygen returns the ssh-keygen the tests use. A machine without one skips
@@ -204,11 +206,20 @@ func (r *rig) install(grant, sig []byte) {
 	r.writeFile("mcp-raw/grants/"+r.grantID+".json.sig", sig)
 }
 
+// ansibleReports is an AnsibleVersion probe that reports the first line of
+// `ansible --version` for ansible-core version.
+func ansibleReports(version string) func(context.Context) (string, error) {
+	return func(context.Context) (string, error) { return "ansible [core " + version + "]", nil }
+}
+
+// supportedAnsible is the probe of a deploy node on the default series.
+var supportedAnsible = ansibleReports(ansible.DefaultSeries + ".0")
+
 func (r *rig) config(session string) Config {
 	return Config{
 		Env: "prod", SessionID: session, GrantID: r.grantID, ContentDigest: testDigest,
 		CommitSHA: strings.Repeat("c", 40), PilotBinarySHA256: strings.Repeat("d", 64), ClientUser: "bob",
-		VaultDir: r.vault, DataDir: r.data, Hosts: r.inv, Now: r.clk.Now,
+		VaultDir: r.vault, DataDir: r.data, Hosts: r.inv, AnsibleVersion: supportedAnsible, Now: r.clk.Now,
 	}
 }
 

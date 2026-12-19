@@ -12,13 +12,21 @@
 //	mcp-raw/grants/<id>.json           the grant (see Grant)
 //	mcp-raw/grants/<id>.json.sig       its signature
 //
-// Start verifies the grant, records session_start, claims the grant (a
+// Start verifies the grant, checks that the deploy node's ansible-core is a
+// series raw supports, records session_start, claims the grant (a
 // create-exclusive file under the data dir, so one grant is one session) and
 // records grant_claimed. Every call then re-reads and re-verifies all of it
 // (BeginCall): a grant that was revoked, replaced, expired or whose host
 // left the inventory stops the next call, not the next session. BeginCall
 // writes call_start before it returns, so a command whose start could not be
 // recorded never runs, and Call.End writes call_end.
+//
+// The command is untrusted data. Ansible reads the text it is given on the
+// deploy node before the command module sees it (it evaluates Jinja in it), so
+// BeginCall refuses, with ReasonCommandRefused and before any call_start, a
+// command that holds such text (TemplateSyntaxIn). The refusal list is known
+// to be complete for ansible.SupportedSeries only, which is why a session on
+// another series does not start (ReasonAnsibleUnsupported).
 //
 // The audit trail is one file per event under
 // <data>/mcp/audit/raw/<session id>/. It holds a redacted summary of each
@@ -27,7 +35,8 @@
 // replay a grant until it expires) or edit the trail. The trust boundary
 // is the deploy node, not this package (spec D5, D9-D11).
 //
-// The package is the part of raw mode that is not tied to MCP or Ansible:
-// the host it is told about (HostResolver) and the command it is told to
-// summarize come from the caller.
+// The package is the part of raw mode that is not tied to MCP or to running
+// Ansible: the host it is told about (HostResolver), the ansible version
+// (Config.AnsibleVersion) and the command it is told to summarize come from
+// the caller.
 package rawgrant

@@ -88,6 +88,9 @@ func RunSession(ctx context.Context, cfg *Config) error {
 		if cfg.NewHostResolver == nil {
 			return errorf(mcpwire.CodeRuntimeError, "raw mode is not configured: no inventory resolver")
 		}
+		if cfg.AnsibleVersion == nil {
+			return errorf(mcpwire.CodeRuntimeError, "raw mode is not configured: no ansible version probe")
+		}
 	} else if cfg.RawGrant != "" {
 		return errorf(mcpwire.CodeCommandInvalid, "--raw-grant is only valid with --mode %s", mcpwire.ModeRaw)
 	}
@@ -272,7 +275,7 @@ func startRawGate(ctx context.Context, cfg *Config, id string, manifest *mcpwire
 		Env: cfg.Env, SessionID: id, GrantID: cfg.RawGrant,
 		ContentDigest: manifest.ContentDigest, CommitSHA: manifest.Source.CommitSHA,
 		PilotBinarySHA256: binarySum, ClientUser: manifest.ClientUser,
-		VaultDir: cfg.VaultDir, DataDir: cfg.DataDir, Hosts: hosts, Now: cfg.Now,
+		VaultDir: cfg.VaultDir, DataDir: cfg.DataDir, Hosts: hosts, AnsibleVersion: cfg.AnsibleVersion, Now: cfg.Now,
 	})
 	if err == nil {
 		return gate, nil

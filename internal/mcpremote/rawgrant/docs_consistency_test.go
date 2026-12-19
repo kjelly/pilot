@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/mcpwire"
 )
 
@@ -396,11 +397,11 @@ func TestDocsNameOnlyTestsThatExist(t *testing.T) {
 	table := section(t, specText, "### 13.4 ", "### ", "## ")
 	named := regexp.MustCompile("`(Test[A-Za-z0-9_]+)`").FindAllStringSubmatch(table, -1)
 	if len(named) < 50 {
-		t.Fatalf("the spec's raw test table names only %d tests, it covers R01 to R11", len(named))
+		t.Fatalf("the spec's raw test table names only %d tests, it covers R01 to R13", len(named))
 	}
 	cases := regexp.MustCompile(`(?m)^\| R(\d\d) `).FindAllStringSubmatch(table, -1)
-	if len(cases) != 11 {
-		t.Errorf("the spec's raw test table has %d cases, want R01 to R11", len(cases))
+	if len(cases) != 13 {
+		t.Errorf("the spec's raw test table has %d cases, want R01 to R13", len(cases))
 	}
 
 	root := repoRootFromPackage(t)
@@ -431,5 +432,52 @@ func TestDocsNameOnlyTestsThatExist(t *testing.T) {
 		if !declared[m[1]] {
 			t.Errorf("the spec's raw test table names %s, which no _test.go file declares", m[1])
 		}
+	}
+}
+
+// TestDocsStateTheCommandGuardAndTheSupportedSeries locks what the spec and
+// the runbook tell an operator about the command check (section 8.5 of the
+// spec, 5.1 of the runbook) to what the code refuses and supports: a form
+// added to the check and not to the documents, or a series added to
+// ansible.SupportedSeries and not stated, fails here (AGENTS.md section 5.7).
+func TestDocsStateTheCommandGuardAndTheSupportedSeries(t *testing.T) {
+	specText := readDocLines(t, specRelPath)
+	runbookText := readDocLines(t, runbookRelPath)
+	sections := map[string]string{
+		"the spec's section 8.5":    section(t, specText, "### 8.5 ", "### ", "## "),
+		"the runbook's section 5.1": section(t, runbookText, "### 5.1 ", "### ", "## "),
+	}
+	var wantSeries []string
+	for _, s := range ansible.SupportedSeries {
+		wantSeries = append(wantSeries, "`"+s+"`")
+	}
+	series := "支援的 ansible-core series（`internal/ansible.SupportedSeries`）：" + strings.Join(wantSeries, "、")
+	for name, text := range sections {
+		flat := whitespace.ReplaceAllString(text, " ")
+		for _, form := range RefusedSyntax() {
+			if !strings.Contains(flat, form) {
+				t.Errorf("%s does not name the refused form %q", name, form)
+			}
+		}
+		for _, code := range []string{ReasonCommandRefused, ReasonAnsibleUnsupported} {
+			if !strings.Contains(flat, code) {
+				t.Errorf("%s does not name the reason %s", name, code)
+			}
+		}
+		if !strings.Contains(flat, series) {
+			t.Errorf("%s does not state the supported series as %q", name, series)
+		}
+	}
+	// The wire code of both refusals is the one the documents already state.
+	for _, rel := range []string{specRelPath, runbookRelPath} {
+		doc := readDoc(t, rel)
+		if !strings.Contains(doc, "ansible_unsupported") || !strings.Contains(doc, "command_refused") {
+			t.Errorf("%s does not mention both new reason codes", rel)
+		}
+	}
+	// The local tool's text is not the controlled tool's: the spec says the
+	// check is not applied there (section 8.5, "範圍").
+	if !strings.Contains(sections["the spec's section 8.5"], "--enable-diagnose-raw") {
+		t.Error("the spec's section 8.5 does not say the local --enable-diagnose-raw path is outside the check")
 	}
 }

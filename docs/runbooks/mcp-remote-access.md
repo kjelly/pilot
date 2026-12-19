@@ -141,7 +141,7 @@ roster 直接在設定 repo 送 PR。
 ## 5. raw 模式（opt-in，預設關閉）
 
 raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的受管主機上，以 inventory 設定的 Ansible 帳號
-（有設 `ansible_become` 時以 become 執行）執行一條指令（Ansible `command` 模組，argv 直接 exec，沒有 shell）。
+（有設 `ansible_become` 時以 become 執行）執行一條指令（Ansible `command` 模組：在受管主機上 argv 直接 exec，沒有 shell；deploy node 上的 Ansible 會先處理指令字串，所以含範本語法的指令會被拒絕，見 §5.1）。
 **這個指令可以改變目標主機。** 沒有 grant 就沒有這個工具；observe 與 edit 的行為不受影響。設計見規格 D3、D9–D11、§8。
 
 ### 5.1 先讀這些限制
@@ -154,6 +154,15 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
 - 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：只以位置參數
   出現的秘密認不出來，會留在摘要裡。
 - 稽核與 claim 不會被程式刪除。可寫 `<env-root>/<env>/.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant。
+- **指令字串不能含 Jinja 範本語法**：Ansible 在 deploy node 上會先處理指令字串，才交給受管主機，所以 raw 在寫 `call_start` 之前就拒絕含 `{{`、
+  `{%`、`{#`、`#jinja2:`（不分大小寫），或 `\x`、`\u`、`\U`、`\N{` 跳脫序列的指令：原因碼 `command_refused`（agent 看到工具錯誤
+  `raw_not_authorized`，訊息以 `command_refused` 開頭並註明指令沒有執行；稽核寫 `call_denied`，沒有 `call_start`）。因此
+  `docker … --format '{{.Names}}'` 這類指令不能用；改用不需要這些字元的寫法（例如整份 `docker inspect <name>` 輸出），
+  或由你在 deploy node 上自己執行。單獨的 `{`、`}`、`${x}`、`{}` 不受影響。
+- **只支援實測過的 ansible-core series**：上面這個檢查是 deny-list，只對規格 §8.5 列的 series 成立。
+  支援的 ansible-core series（`internal/ansible.SupportedSeries`）：`2.19`、`2.22`。session 啟動時以 deploy node 的 `ansible --version` 確認；不在清單內
+  或讀不到版本就拒絕啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不會被用掉）。
+- 本機的 `pilot mcp serve --enable-diagnose-raw`（不經 `pilot-mcp`）不在這個保護內，行為不變；raw session 才有上述檢查。
 - 不拒絕 `ansible_host` 指向 deploy node 本身的 ssh 主機（例如 `127.0.0.1`）：簽 grant 前請核對 inventory 的主機位址。
 
 ### 5.2 一次性設定：核准者的 key 與 deploy node 上的目錄
@@ -351,6 +360,8 @@ stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` �
 | `host_not_granted` | 被呼叫的主機不在 grant 的 `hosts`（精確比對，包括大小寫） | 呼叫 grant 裡的主機，或核准包含它的新 grant |
 | `connection_not_ssh` | 該主機的 `ansible_connection` 不是 ssh（`local`、`docker`、模板等） | raw 只用於 ssh 連線的受管主機 |
 | `verifier_unavailable` | deploy node 的 image 內 `ssh-keygen` 不存在、無法執行、逾時（10 秒）或被中止，答案未知所以拒絕 | 確認 image 內有 `/usr/bin/ssh-keygen`；稍後重試（新的 grant 不需要，因為 claim 尚未建立）；換有 `openssh-client` 的 image |
+| `ansible_unsupported` | deploy node 的 `ansible --version` 讀不到、沒有 ansible-core 版本，或 series 不在支援清單內（`2.19`、`2.22`）。只在啟動時出現；claim 尚未建立，grant 不會被用掉 | 在 deploy node 上確認 image 內的 ansible-core：`docker run --rm --pull never --log-driver none --entrypoint ansible <repo>:<tag> --version`（第一行是 `ansible [core X.Y.Z]`）；換用支援 series 的 image，不要改 grant |
+| `command_refused` | 呼叫的指令字串含 `{{`、`{%`、`{#`、`#jinja2:`，或 `\x`、`\u`、`\U`、`\N{` 跳脫序列（Ansible 在 deploy node 上會先處理它們）。只出現在呼叫的工具錯誤與稽核的 `call_denied`；指令沒有執行 | 改寫指令，不要含這些字元（例如不要用 `--format '{{…}}'`）；不需要新的 grant |
 | `claim_failed` | claim 建立失敗，而且不是因為已被使用（例如 `.pilot-data/mcp/raw-claims/` 寫不進去）。只出現在稽核的 `session_denied`；終端機上是 `RUNTIME_ERROR` | 修好 `.pilot-data` 的權限或空間；grant 在 claim 建立前不會被用掉 |
 
 另外兩個工具錯誤不是 grant 的問題：`recording_failed`（`call_start` 寫不進稽核，指令**沒有**執行）與回應裡的 `audit_status: incomplete`
@@ -399,6 +410,8 @@ docker run --rm --pull never --log-driver none --entrypoint /usr/local/bin/pilot
 | `REMOTE_REJECTED: PATH_OUT_OF_SCOPE` | 設定裡有字面路徑指向 `/pilot/vault`、`/pilot/data` 或 `/tmp/pilot-mcp`；改用 `/pilot/config/...` |
 | `PROFILE_INVALID`（raw） | `mode: raw` 的 profile 沒有 `--raw-grant`、其他 mode 的 profile 帶了 `--raw-grant`，或 grant id 不是 32 個小寫 hex；在 Git 與 SSH 之前就拒絕 |
 | `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: <原因碼>` | deploy node 不授權這個 raw session；原因碼與處理方式見 §5.8 |
+| `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: ansible_unsupported` | deploy node 的 ansible-core 不是支援的 series，或讀不到版本；見 §5.8。grant 沒有被用掉，換 image 後可以用同一個 grant |
+| 工具錯誤 `raw_not_authorized`，訊息以 `command_refused` 開頭（指令沒有執行） | 指令含 `{{`、`{%`、`{#`、`#jinja2:` 或 `\x`、`\u`、`\U`、`\N{`（例如 `docker ps --format '{{.Names}}'`）；Ansible 會在 deploy node 上先處理它們，所以 raw 拒絕。改寫成不含這些字元的指令；見 §5.1 |
 | `REMOTE_REJECTED: COMMAND_INVALID`（raw，提示跑 doctor） | deploy node 的 image 不認得 raw 模式；見 §5.10 |
 | `CHANGESET_CONFLICT` | `--into` 不是乾淨的最上層 clone、origin 不同、HEAD 在 base 之後改過同一個檔案，或新增的路徑在 clone 裡已經存在（目錄，或 macOS 上大小寫／Unicode 拼法不同的同名檔） |
 | `CHANGESET_INVALID`（`changes`） | 修改後的設定會被下一個 session 拒絕（訊息列出 import 的 code 與檔案，包含沒被修改、但 image 升級後才被拒絕的檔案），或修改含只改大小寫的改名、目錄與檔案互換。這類修改帶不回：在設定 repo 修正或直接做，再用新的 edit session 重做 |

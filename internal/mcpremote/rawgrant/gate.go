@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/kjelly/pilot/internal/ansible"
 	"github.com/kjelly/pilot/internal/mcpwire"
 )
 
@@ -62,6 +64,13 @@ type Config struct {
 	DataDir  string
 
 	Hosts HostResolver
+	// AnsibleVersion returns the first line `ansible --version` prints on this
+	// deploy node ("ansible [core 2.19.2]"). Start refuses a session whose
+	// series is not one of ansible.SupportedSeries, or whose version cannot be
+	// read (ReasonAnsibleUnsupported): what raw refuses in a command is only
+	// known to be complete for the supported series. Required: a gate without
+	// it does not start.
+	AnsibleVersion func(ctx context.Context) (string, error)
 	// Verifier is ssh-keygen; nil uses the default Verifier.
 	Verifier *Verifier
 	// Audit replaces the directory writer, so that a test can fail the disk.
@@ -102,8 +111,10 @@ type Authorization struct {
 
 // Start verifies and claims the grant. It writes nothing outside the audit
 // directory and the claim file, and it does so in this order: verify the
-// grant, record session_start (a session that cannot be recorded never
-// claims), claim the grant exclusively, record grant_claimed. It returns a
+// grant, check that the deploy node's ansible-core is a supported series,
+// check every host of the grant, record session_start (a session that cannot
+// be recorded never claims), claim the grant exclusively, record
+// grant_claimed. It returns a
 // *DenyError for a grant that is not good (after recording session_denied),
 // an *AuditError when the trail cannot be written, or another error for
 // anything else; in each case no session exists and the caller sends no
@@ -114,6 +125,9 @@ func Start(ctx context.Context, cfg Config) (*Gate, error) {
 		return nil, err
 	}
 	v, derr := g.verify(ctx, g.now(), false)
+	if derr == nil {
+		derr = g.checkAnsible(ctx)
+	}
 	if derr == nil {
 		derr = g.checkAllHosts(ctx, v.grant)
 	}
@@ -159,6 +173,8 @@ func newGate(cfg Config) (*Gate, error) {
 		return nil, deny(ReasonGrantInvalid, "the grant id must be 32 lowercase hexadecimal characters")
 	case cfg.Hosts == nil:
 		return nil, errors.New("rawgrant: no host resolver")
+	case cfg.AnsibleVersion == nil:
+		return nil, errors.New("rawgrant: no ansible version probe")
 	}
 	layout, err := NewLayout(cfg.VaultDir, cfg.DataDir)
 	if err != nil {
@@ -275,6 +291,27 @@ func (g *Gate) checkAllHosts(ctx context.Context, grant Grant) *DenyError {
 	return nil
 }
 
+// checkAnsible refuses a deploy node whose ansible-core is not a series raw
+// supports. The command guard (TemplateSyntaxIn) says what text Ansible
+// evaluates on the controller; that was verified for ansible.SupportedSeries
+// only, so another series, or an answer that cannot be read, is a refusal and
+// never a guess. It is asked once, when the session starts: the image does not
+// change under a running session.
+func (g *Gate) checkAnsible(ctx context.Context) *DenyError {
+	line, err := g.cfg.AnsibleVersion(ctx)
+	if err != nil {
+		return deny(ReasonAnsibleUnsupported, "the ansible-core version of this deploy node could not be read: %s", clip(err.Error(), 200))
+	}
+	series, ok := ansible.SeriesOfVersionLine(line)
+	switch {
+	case !ok:
+		return deny(ReasonAnsibleUnsupported, "ansible --version did not report an ansible-core version (first line %s)", quoteShort(line))
+	case !ansible.SeriesSupported(series):
+		return deny(ReasonAnsibleUnsupported, "ansible-core %s is not a series raw supports (supported: %s)", series, strings.Join(ansible.SupportedSeries, ", "))
+	}
+	return nil
+}
+
 // Authorize re-reads allowed_signers, the grant, its signature and the claim,
 // verifies them again and checks the clock and the host. It writes nothing.
 // A call must not use an Authorization from before: BeginCall is the way to
@@ -337,7 +374,9 @@ type Call struct {
 var callEndWait = 10 * time.Second
 
 // BeginCall decides whether one command may run now. It re-verifies
-// everything (Authorize), and only then records call_start, synced to disk,
+// everything (Authorize), refuses a command that holds text Ansible would
+// evaluate on the deploy node (command_refused; TemplateSyntaxIn), and only
+// then records call_start, synced to disk,
 // before it returns: when the start cannot be recorded it returns an
 // *AuditError and the command must not run. A refusal is a *DenyError,
 // recorded as call_denied. Every Call that is returned must be ended
@@ -371,13 +410,22 @@ func (g *Gate) BeginCall(ctx context.Context, req CallRequest) (*Call, error) {
 		g.recordDenial(EventCallDenied, ref, &TargetRef{Host: clip(req.Host, maxHostBytes)}, &summary, id, d)
 		return nil, d
 	}
+	target := TargetRef{
+		Host: req.Host, ResolvedAddr: auth.Host.ResolvedAddr, Connection: "ssh",
+		RemoteUser: auth.Host.RemoteUser, Become: auth.Host.Become,
+	}
+	// The command is untrusted data and is checked after the grant and the
+	// host, so that a call the grant does not allow gets its authorization
+	// reason, and before call_start, so that a command that must not run has no
+	// start in the trail. The check reads the command exactly as sent.
+	if d := commandRefusal(req.Command); d != nil {
+		g.recordDenial(EventCallDenied, ref, &target, &summary, id, d)
+		return nil, d
+	}
 	c := &Call{
 		ID: id, Host: req.Host, Authorized: auth, g: g, ref: auth.Grant, summary: summary, mcpClient: req.MCPClient,
-		target: TargetRef{
-			Host: req.Host, ResolvedAddr: auth.Host.ResolvedAddr, Connection: "ssh",
-			RemoteUser: auth.Host.RemoteUser, Become: auth.Host.Become,
-		},
-		start: g.now(),
+		target: target,
+		start:  g.now(),
 	}
 	if err := g.record(Event{Event: EventCallStart, CallID: id, Grant: c.ref, Target: &c.target, Command: &c.summary, Client: ClientRef{MCPClient: clip(req.MCPClient, 200)}}); err != nil {
 		return nil, err

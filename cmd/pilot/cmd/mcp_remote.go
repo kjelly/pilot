@@ -108,7 +108,13 @@ sets it) and can change that host. It starts only when this deploy node verifies
 the signed grant named by --raw-grant (a one-use, time-limited file under the
 environment's .vault/mcp-raw/); once the session is claimed the grant is used
 up, whatever happens next. Every call re-verifies the grant and is audited under the
-environment's .pilot-data/mcp/audit/raw/ before it runs.`,
+environment's .pilot-data/mcp/audit/raw/ before it runs.
+
+Ansible evaluates a command string on this deploy node before the managed host
+sees it, so the controlled tool refuses (command_refused, nothing is run) a
+command that holds template syntax, and a raw session starts only when this
+node's ansible-core is a supported series (ansible_unsupported otherwise; the
+grant is not used up). See spec section 8.5.`,
 	Args:          mcpRemoteNoArgs,
 	SilenceErrors: true,
 	SilenceUsage:  true,
@@ -217,6 +223,7 @@ func mcpRemoteConfig(cmd *cobra.Command) (*mcpremote.Config, error) {
 		Serve:              mcpRemoteServe,
 		RawGrant:           mcpRemoteRawGrant,
 		NewHostResolver:    newRawInventoryResolver,
+		AnsibleVersion:     rawAnsibleVersion,
 	}, nil
 }
 

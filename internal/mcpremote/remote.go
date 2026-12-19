@@ -86,6 +86,10 @@ type Config struct {
 	// reading the inventory file at the given path (the workspace's
 	// generated inventory.yml). Required for a raw session.
 	NewHostResolver func(inventory string) (rawgrant.HostResolver, error)
+	// AnsibleVersion returns the first line `ansible --version` prints on
+	// this deploy node. Required for a raw session, which does not start on an
+	// ansible-core series outside ansible.SupportedSeries (rawgrant.Config).
+	AnsibleVersion func(ctx context.Context) (string, error)
 
 	Stdin  io.Reader
 	Stdout io.Writer

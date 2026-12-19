@@ -428,7 +428,7 @@ func TestReasonCodesAreTheDocumentedSet(t *testing.T) {
 		"raw_not_configured", "grant_not_found", "grant_invalid", "signature_invalid", "principal_not_listed",
 		"grant_not_yet_valid", "grant_expired", "grant_window_too_long", "env_mismatch", "content_digest_mismatch",
 		"host_not_in_inventory", "grant_already_used", "claim_mismatch", "host_not_granted", "connection_not_ssh",
-		"verifier_unavailable", "claim_failed",
+		"verifier_unavailable", "claim_failed", "command_refused", "ansible_unsupported",
 	}
 	if len(Reasons) != len(want) {
 		t.Fatalf("Reasons = %v", Reasons)
