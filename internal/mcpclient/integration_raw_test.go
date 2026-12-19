@@ -785,6 +785,12 @@ func TestE2ERawSessionOnTheRealImage(t *testing.T) {
 	if slow["rc_known"] == true {
 		t.Fatalf("sleep 60 = %v, want a step that ran out of time and has no exit status", slow)
 	}
+	// Ansible would evaluate this text on the deploy node before the command ran,
+	// so the gate refuses it; the arithmetic is a harmless probe.
+	templated := runTool(t, ls.mcp, "mcp-vm", "echo {{ 6 * 7 }}")
+	if !templated.IsError || !strings.Contains(resultText(templated), rawgrant.ReasonCommandRefused) || strings.Contains(resultText(templated), "42") {
+		t.Fatalf("a command with template syntax: %s", resultText(templated))
+	}
 	outside := runTool(t, ls.mcp, "mcp-vm-not-granted", "id -un")
 	if !outside.IsError {
 		t.Fatalf("a host outside the grant: %s", resultText(outside))
@@ -801,12 +807,12 @@ func TestE2ERawSessionOnTheRealImage(t *testing.T) {
 	}
 	want := []string{rawgrant.EventSessionStart, rawgrant.EventGrantClaimed,
 		rawgrant.EventCallStart, rawgrant.EventCallEnd, rawgrant.EventCallStart, rawgrant.EventCallEnd, rawgrant.EventCallStart, rawgrant.EventCallEnd,
-		rawgrant.EventCallDenied, rawgrant.EventSessionEnd}
+		rawgrant.EventCallDenied, rawgrant.EventCallDenied, rawgrant.EventSessionEnd}
 	if !slices.Equal(kinds, want) {
 		t.Fatalf("trail on the node = %v, want %v", kinds, want)
 	}
 	var timeoutEnd rawgrant.Event
-	if err := json.Unmarshal([]byte(e.admin(t, "cat "+trailDir+"/"+names[6])), &timeoutEnd); err != nil {
+	if err := json.Unmarshal([]byte(e.admin(t, "cat "+trailDir+"/"+names[7])), &timeoutEnd); err != nil {
 		t.Fatal(err)
 	}
 	if timeoutEnd.Result == nil || timeoutEnd.Result.Outcome != rawgrant.OutcomeTimeout {
