@@ -14,7 +14,7 @@
 | 驗證 target | 拋棄式 vm-target（Ubuntu 24.04 golden），已刪除；inventory 只有 `all` 一台 host |
 | 結果 | fixture `--check --diff` 對全新 VM 通過；fixture 冪等（第二次 `changed=0`）；E2E 4/4 PASS；`pilot-mcp doctor` 全部 pass；Claude Code `claude mcp get` 為 `✔ Connected` |
 | 真實 deploy node | 尚未依本 runbook 設定（由操作者決定時機，規格 §16） |
-| raw 模式（§5） | 預設關閉的 opt-in 模式（規格 D3、D9–D11）。上面的驗證紀錄涵蓋 observe 與 edit；raw 的 vm-target 實跑紀錄在凍結 candidate 之後才產生，在那之前 §5 的指令尚未對 vm-target 實跑，本表不引用任何 raw 的紀錄 |
+| raw 模式（§5） | 預設關閉的 opt-in 模式（規格 D3、D9–D12）。2026-12-19，tested commit `5fe24cd`（tree `98a193c8`），[evidence](../evidence/mcp-remote-access/2026-12-19-5fe24cd.md)：拋棄式 vm-target（Ubuntu 24.04），image 內 ansible-core 2.19.15；E2E 5/5 PASS、`make mcp-remote-test` PASS、raw doctor 與最小 raw session 通過。撤銷、到期、`docker kill`／`docker stop`、啟動拒絕矩陣、舊 image 提示等失敗路徑是在前一個 candidate `b44a2b6d` 上實跑（兩者的差異只有文件、說明文字、註解與測試）。未涵蓋：image 內的 ansible-core 2.22、`ansible_unsupported` 在真實 image 上、AlmaLinux 與 become、真實 GitHub 設定來源、macOS 與 Codex 連線 |
 | 外部 state | 每個環境的 `<env-root>/<env>/.vault/`：Ansible 用的 SSH key 與 `main.yaml` 等；MCP 以唯讀掛載，不讀寫 secret 值 |
 | 對齊決定 | 不適用：本功能不是 Ansible 元件，沒有 spec §1 Targets table |
 
