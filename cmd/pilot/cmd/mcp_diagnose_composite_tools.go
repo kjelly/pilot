@@ -31,7 +31,7 @@ func registerDiagnoseCompositeTools(server *mcp.Server, opts diagnoseMCPToolsOpt
 	}, diagnoseHostHealthHandler(opts))
 	addRecoveredTool(server, &mcp.Tool{
 		Name:        "pilot_diagnose_component",
-		Description: "one-call composite component health check driven by a component's own contracts/*.yaml `diagnostics` block (never an arbitrary command): runtime present/running state (docker container or systemd unit), readiness endpoint status, bounded recent error log tail, TCP reachability to this component's own providerEndpoint dependencies (resolved from the target host's actual configured hostvar, never a caller-supplied host:port), and the verification spec this component's contract declares. Components without a `diagnostics` block return an error naming which components currently have one.",
+		Description: "one-call composite component health check driven by a component's own contracts/*.yaml `diagnostics` block (never an arbitrary command): runtime present/running state (docker container or systemd unit; a docker container's last exit code or an explicit `no exit record`, restart count and restart policy), readiness endpoint status, bounded recent log tail (time window, line and byte limits, redacted, truncation flagged), for components that declare them the host TCP LISTEN state of the component's port (reported separately from docker's published-port mapping) and the NVIDIA driver / nvidia-smi state, each in its own section with a status and a reason (a part that cannot be observed is `unknown` without hiding the others), TCP reachability to this component's own providerEndpoint dependencies (resolved from the target host's actual configured hostvar, never a caller-supplied host:port), and the verification spec this component's contract declares. Components without a `diagnostics` block return an error naming which components currently have one.",
 	}, diagnoseComponentHandler(opts))
 	addRecoveredTool(server, &mcp.Tool{
 		Name:        "pilot_diagnose_network_path",
@@ -223,11 +223,19 @@ type diagnoseComponentOutput struct {
 	ReadinessOK         bool                                `json:"readiness_ok"`
 	RecentErrorLines    []string                            `json:"recent_error_lines,omitempty"`
 	DependencyResults   []diagnose.DependencyEndpointResult `json:"dependency_results,omitempty"`
-	VerifySpec          string                              `json:"verify_spec,omitempty"`
-	Verdict             string                              `json:"verdict"`
-	Steps               []diagnoseStepEvidence              `json:"steps"`
-	AuditDirectory      string                              `json:"audit_directory"`
-	Artifacts           []diagnosticArtifactOutput          `json:"artifacts,omitempty"`
+	// Container, Accelerator, Listen and Logs are present when the component's
+	// contract declares that part of its diagnostics (runtime.kind docker,
+	// accelerator, listen, logs.source docker). Each has its own status and
+	// reason; a part that could not be observed says so without hiding the rest.
+	Container      *diagnose.ContainerSection   `json:"container,omitempty"`
+	Accelerator    *diagnose.AcceleratorSection `json:"accelerator,omitempty"`
+	Listen         *diagnose.ListenSection      `json:"listen,omitempty"`
+	Logs           *diagnose.LogsSection        `json:"logs,omitempty"`
+	VerifySpec     string                       `json:"verify_spec,omitempty"`
+	Verdict        string                       `json:"verdict"`
+	Steps          []diagnoseStepEvidence       `json:"steps"`
+	AuditDirectory string                       `json:"audit_directory"`
+	Artifacts      []diagnosticArtifactOutput   `json:"artifacts,omitempty"`
 }
 
 type diagnosticArtifactOutput struct {
@@ -312,19 +320,13 @@ func diagnoseComponentHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[d
 		if !ok {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: fmt.Sprintf("unknown component %q", in.Component)}), diagnoseComponentOutput{}, nil
 		}
-		if comp.Diagnostics.Runtime.Kind == "" && len(comp.Diagnostics.Artifacts) == 0 {
+		if !comp.Diagnostics.Configured() {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: fmt.Sprintf("component %q has no diagnostics block configured", in.Component)}), diagnoseComponentOutput{}, nil
 		}
 
-		readinessURL := ""
-		if comp.Diagnostics.Readiness.Endpoint != "" {
-			for _, e := range comp.Endpoints {
-				if e.Name == comp.Diagnostics.Readiness.Endpoint {
-					readinessURL = fmt.Sprintf("%s://127.0.0.1:%d%s", e.Scheme, e.Port, comp.Diagnostics.Readiness.Path)
-				}
-			}
-		}
-
+		// Everything the steps are built from comes from the contract and from
+		// this host's own inventory values; nothing comes from the caller.
+		spec := diagnose.NewComponentSpec(comp, resolved.HostVars[in.Host], opts.StepTimeout)
 		depChecks := diagnose.ResolveDependencyChecks(catalog, resolved, in.Host, comp)
 
 		sessionID, err := newID()
@@ -341,22 +343,16 @@ func diagnoseComponentHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[d
 		if runner == nil {
 			runner = realDiagnoseAdHocRunner()
 		}
-		steps := diagnose.ComponentSteps(comp.Diagnostics.Runtime.Kind, comp.Diagnostics.Runtime.Name, readinessURL,
-			comp.Diagnostics.Logs.Source, comp.Diagnostics.Runtime.Name, depChecks)
-		results := diagnose.RunSteps(ctx, runner, opts.Inventory, in.Host, steps, opts.StepTimeout)
+		results := diagnose.RunComponentSteps(ctx, runner, opts.Inventory, in.Host, spec, depChecks, opts.StepTimeout)
 		artifactStart := len(results)
 		if len(comp.Diagnostics.Artifacts) > 0 {
 			artifactResults := diagnose.RunSteps(ctx, runner, opts.Inventory, in.Host, diagnose.ArtifactSteps(artifactPaths(comp.Diagnostics.Artifacts)), opts.StepTimeout)
 			results = append(results, artifactResults...)
 		}
 
-		reachable := true
-		for _, r := range results {
-			if r.Result.Unreachable {
-				reachable = false
-			}
-		}
-		compOut := diagnose.BuildComponentOutput(comp.Diagnostics.Runtime.Kind, comp.Diagnostics.VerifySpec, depChecks, reachable, results)
+		// A step that could not reach the host only makes its own part
+		// unknown; the verdict is "unreachable" when none of them could.
+		compOut := diagnose.BuildComponentOutput(spec, comp.Diagnostics.VerifySpec, depChecks, results)
 
 		rec := diagnoseAuditRecord{
 			SessionID: sessionID, Check: "component", PilotVersion: rootCmd.Version,
@@ -372,6 +368,7 @@ func diagnoseComponentHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[d
 			RuntimeConfigured: compOut.RuntimeConfigured, RuntimePresent: compOut.RuntimePresent, RuntimeRunning: compOut.RuntimeRunning,
 			ReadinessConfigured: compOut.ReadinessConfigured, ReadinessHTTPStatus: compOut.ReadinessHTTPStatus, ReadinessOK: compOut.ReadinessOK,
 			RecentErrorLines: compOut.RecentErrorLines, DependencyResults: compOut.DependencyResults,
+			Container: compOut.Container, Accelerator: compOut.Accelerator, Listen: compOut.Listen, Logs: compOut.Logs,
 			VerifySpec: compOut.VerifySpec, Verdict: compOut.Verdict, Steps: stepEvidenceList(results), AuditDirectory: auditDir,
 		}
 		if len(comp.Diagnostics.Artifacts) > 0 {

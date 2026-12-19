@@ -1,0 +1,4 @@
+2026-12-17T06:57:16.806277000Z ts=2026-12-17T06:57:16.806Z caller=main.go:1133 level=info msg="Server is ready to receive web requests."
+2026-12-17T06:57:16.806283052Z ts=2026-12-17T06:57:16.806Z caller=manager.go:164 level=info component="rule manager" msg="Starting rule manager..."
+2026-12-17T06:57:18.876604796Z ts=2026-12-17T06:57:18.876Z caller=main.go:1354 level=info msg="Loading configuration file" filename=/etc/prometheus/prometheus.yml
+2026-12-17T06:57:18.882814713Z ts=2026-12-17T06:57:18.882Z caller=main.go:1402 level=info msg="Completed loading of configuration file" filename=/etc/prometheus/prometheus.yml totalDuration=6.232672ms db_storage=1.735µs remote_storage=1.697µs web_handler=576ns query_engine=1.085µs scrape=44.002µs scrape_sd=1.257µs notify=640ns notify_sd=618ns rules=5.909995ms tracing=33.985µs

@@ -1,0 +1,41 @@
+[
+  {
+    "Name": "/pilot-dcgm-exporter",
+    "RestartCount": 0,
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-12-17T06:57:16.607154748Z",
+      "FinishedAt": "2026-12-17T06:57:16.475085629Z"
+    },
+    "HostConfig": {
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      },
+      "PortBindings": {
+        "9090/tcp": [
+          {
+            "HostIp": "127.0.0.1",
+            "HostPort": "46815"
+          }
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "9090/tcp": [
+          {
+            "HostIp": "127.0.0.1",
+            "HostPort": "46815"
+          }
+        ]
+      }
+    }
+  }
+]
