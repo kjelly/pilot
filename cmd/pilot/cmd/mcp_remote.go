@@ -110,11 +110,14 @@ environment's .vault/mcp-raw/); once the session is claimed the grant is used
 up, whatever happens next. Every call re-verifies the grant and is audited under the
 environment's .pilot-data/mcp/audit/raw/ before it runs.
 
-Ansible evaluates a command string on this deploy node before the managed host
-sees it, so the controlled tool refuses (command_refused, nothing is run) a
-command that holds template syntax, and a raw session starts only when this
-node's ansible-core is a supported series (ansible_unsupported otherwise; the
-grant is not used up). See spec section 8.5.`,
+The controlled tool hands the command to Ansible as data, so nothing in it is
+evaluated on this deploy node (Jinja, key=value options and a JSON object are
+not interpreted; the managed host's command module still expands $NAME,
+${NAME} and a leading ~). It refuses (command_refused, nothing is run) only a
+command that cannot be carried that way: empty, over 16384 bytes, a NUL byte or
+not UTF-8. A raw session starts only when this node's ansible-core is a
+supported series (ansible_unsupported otherwise; the grant is not used up).
+See spec section 8.5.`,
 	Args:          mcpRemoteNoArgs,
 	SilenceErrors: true,
 	SilenceUsage:  true,

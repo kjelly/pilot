@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/diagnose"
 	"github.com/kjelly/pilot/internal/mcpwire"
 )
 
@@ -435,12 +436,15 @@ func TestDocsNameOnlyTestsThatExist(t *testing.T) {
 	}
 }
 
-// TestDocsStateTheCommandGuardAndTheSupportedSeries locks what the spec and
-// the runbook tell an operator about the command check (section 8.5 of the
-// spec, 5.1 of the runbook) to what the code refuses and supports: a form
-// added to the check and not to the documents, or a series added to
-// ansible.SupportedSeries and not stated, fails here (AGENTS.md section 5.7).
-func TestDocsStateTheCommandGuardAndTheSupportedSeries(t *testing.T) {
+// TestDocsStateTheCommandContractAndTheSupportedSeries locks what the spec and
+// the runbook tell an operator about how a raw command reaches Ansible (section
+// 8.5 of the spec, 5.1 of the runbook) to what the code does: the literal
+// argument, the one limit, the kinds it refuses, the host-side expansion that
+// is still there, and the series it was verified on. A statement added to the
+// code and not to the documents, a limit that changes in one place, or a series
+// added to ansible.SupportedSeries and not stated, fails here (AGENTS.md
+// section 5.7).
+func TestDocsStateTheCommandContractAndTheSupportedSeries(t *testing.T) {
 	specText := readDocLines(t, specRelPath)
 	runbookText := readDocLines(t, runbookRelPath)
 	sections := map[string]string{
@@ -452,6 +456,12 @@ func TestDocsStateTheCommandGuardAndTheSupportedSeries(t *testing.T) {
 		wantSeries = append(wantSeries, "`"+s+"`")
 	}
 	series := "支援的 ansible-core series（`internal/ansible.SupportedSeries`）：" + strings.Join(wantSeries, "、")
+	limit := regexp.MustCompile(`長度大於 (\d+) 位元組`)
+	// The kinds the encoder refuses, as the documents spell them.
+	var kinds []string
+	for _, k := range diagnose.LiteralCommandKinds() {
+		kinds = append(kinds, string(k))
+	}
 	for name, text := range sections {
 		flat := whitespace.ReplaceAllString(text, " ")
 		for _, code := range []string{ReasonCommandRefused, ReasonAnsibleUnsupported} {
@@ -462,17 +472,44 @@ func TestDocsStateTheCommandGuardAndTheSupportedSeries(t *testing.T) {
 		if !strings.Contains(flat, series) {
 			t.Errorf("%s does not state the supported series as %q", name, series)
 		}
+		// The command is data, through the one encoder, and the gate's field is
+		// the only way out.
+		for _, want := range []string{"LiteralCommandArgs", "__ansible_unsafe", "shlex.split", "`$NAME`", "`${NAME}`", "`~`", "`key=value`", "env -C", "NUL", "UTF-8"} {
+			if !strings.Contains(flat, want) {
+				t.Errorf("%s does not state %s", name, want)
+			}
+		}
+		for _, got := range numbersAfter(t, name, flat, limit) {
+			if got != diagnose.MaxLiteralCommandBytes {
+				t.Errorf("%s states the longest command as %d bytes, the code enforces %d", name, got, diagnose.MaxLiteralCommandBytes)
+			}
+		}
+		for _, k := range kinds {
+			if k == string(diagnose.LiteralCommandEncoding) {
+				continue // an internal failure of the encoder, not a refusal of the client
+			}
+			if !strings.Contains(flat, "`"+k+"`") && !strings.Contains(flat, "<"+k+"|") && !strings.Contains(flat, "|"+k+"|") && !strings.Contains(flat, "|"+k+">") {
+				t.Errorf("%s does not name the refusal kind %s", name, k)
+			}
+		}
+		// The deny-list is gone: no document may still say a command is refused for
+		// holding template syntax.
+		for _, stale := range []string{"TemplateSyntaxIn", "RefusedSyntax", "含範本語法的指令會被拒絕", "拒絕含範本語法"} {
+			if strings.Contains(flat, stale) {
+				t.Errorf("%s still describes the removed deny-list (%q)", name, stale)
+			}
+		}
 	}
 	// The wire code of both refusals is the one the documents already state.
 	for _, rel := range []string{specRelPath, runbookRelPath} {
 		doc := readDoc(t, rel)
 		if !strings.Contains(doc, "ansible_unsupported") || !strings.Contains(doc, "command_refused") {
-			t.Errorf("%s does not mention both new reason codes", rel)
+			t.Errorf("%s does not mention both reason codes", rel)
 		}
 	}
-	// The local tool's text is not the controlled tool's: the spec says the
-	// check is not applied there (section 8.5, "範圍").
+	// The local tool is not the controlled tool: the spec says the encoding is
+	// not applied there (section 8.5, "範圍").
 	if !strings.Contains(sections["the spec's section 8.5"], "--enable-diagnose-raw") {
-		t.Error("the spec's section 8.5 does not say the local --enable-diagnose-raw path is outside the check")
+		t.Error("the spec's section 8.5 does not say the local --enable-diagnose-raw path is outside the encoding")
 	}
 }

@@ -86,10 +86,12 @@ host as the Ansible account (with become, when the inventory sets it) and can
 change that host. It is off unless the deploy node itself verifies a signed
 grant, and each grant starts exactly one session: --raw-grant names it, the
 first session the deploy node accepts uses it up, and the agent's retries,
-health checks and reconnects then fail with grant_already_used. Every call is audited on the deploy node. Ansible
-evaluates a command string on the deploy node before the managed host sees it, so a command that holds template
-syntax is refused (command_refused, nothing is run), and a deploy node whose ansible-core is not a supported
-series does not start a raw session (ansible_unsupported; the grant is not used up). See the
+health checks and reconnects then fail with grant_already_used. Every call is audited on the deploy node. The command
+is handed to Ansible as data and is not evaluated on the deploy node (Jinja, key=value options and JSON are not
+interpreted; the managed host's command module still expands $NAME, ${NAME} and a leading ~); only a command that
+cannot be carried that way is refused (empty, over 16384 bytes, a NUL byte or not UTF-8: command_refused, nothing is
+run), and a deploy node whose ansible-core is not a supported series does not start a raw session
+(ansible_unsupported; the grant is not used up). See the
 raw-mode section of docs/runbooks/mcp-remote-access.md before using it.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
