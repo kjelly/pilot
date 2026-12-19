@@ -106,13 +106,12 @@ func NewApprover(t testing.TB) Approver {
 
 // GrantSpec is what a test varies in a grant. A zero field takes a working
 // default: a random id, window from five minutes ago to an hour from now,
-// the commit left out, and a reason.
+// and a reason.
 type GrantSpec struct {
 	ID            string
 	Env           string
 	Hosts         []string
 	ContentDigest string
-	CommitSHA     string
 	NotBefore     time.Time
 	NotAfter      time.Time
 	Reason        string
@@ -160,9 +159,6 @@ func (a Approver) Document(t testing.TB, spec GrantSpec) map[string]any {
 		"hosts": spec.Hosts, "content_digest": spec.ContentDigest,
 		"not_before": notBefore.UTC().Format(timeLayout), "not_after": notAfter.UTC().Format(timeLayout),
 		"reason": reason,
-	}
-	if spec.CommitSHA != "" {
-		doc["commit_sha"] = spec.CommitSHA
 	}
 	if spec.Mutate != nil {
 		spec.Mutate(doc)

@@ -2,6 +2,7 @@ package rawgrant
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,14 +48,8 @@ func TestParseGrantAcceptsAValidGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	if g.ID != testGrantID || g.Env != "prod" || g.Principal != "alice@example.invalid" || len(g.Hosts) != 2 ||
-		g.NotAfter.Sub(g.NotBefore) != time.Hour || g.CommitSHA != "" {
+		g.NotAfter.Sub(g.NotBefore) != time.Hour {
 		t.Fatalf("parsed %+v", g)
-	}
-	for name, sha := range map[string]string{"sha1": strings.Repeat("a", 40), "sha256": strings.Repeat("b", 64)} {
-		g, err := ParseGrant(grantJSON(t, func(m map[string]any) { m["commit_sha"] = sha }))
-		if err != nil || g.CommitSHA != sha {
-			t.Errorf("commit_sha %s: %+v %v", name, g, err)
-		}
 	}
 	// The longest window and the largest host list are inside the limits.
 	g, err = ParseGrant(grantJSON(t, func(m map[string]any) {
@@ -92,7 +87,6 @@ func TestParseGrantRefusesWhatTheSchemaDoesNotAllow(t *testing.T) {
 		{"hosts is a string", grantJSON(t, func(m map[string]any) { m["hosts"] = "web-1" }), ReasonGrantInvalid},
 		{"hosts holds a number", grantJSON(t, func(m map[string]any) { m["hosts"] = []any{"web-1", 2} }), ReasonGrantInvalid},
 		{"hosts holds an object", grantJSON(t, func(m map[string]any) { m["hosts"] = []any{map[string]any{"a": 1}} }), ReasonGrantInvalid},
-		{"commit_sha is a number", grantJSON(t, func(m map[string]any) { m["commit_sha"] = 7 }), ReasonGrantInvalid},
 		{"wrong schema", grantJSON(t, func(m map[string]any) { m["schema"] = "pilot-mcp-raw-grant/v2" }), ReasonGrantInvalid},
 		{"id upper case", grantJSON(t, func(m map[string]any) { m["id"] = strings.ToUpper(testGrantID) }), ReasonGrantInvalid},
 		{"id short", grantJSON(t, func(m map[string]any) { m["id"] = testGrantID[:31] }), ReasonGrantInvalid},
@@ -107,8 +101,6 @@ func TestParseGrantRefusesWhatTheSchemaDoesNotAllow(t *testing.T) {
 		{"principal too long", grantJSON(t, func(m map[string]any) { m["principal"] = strings.Repeat("a", 129) }), ReasonGrantInvalid},
 		{"digest short", grantJSON(t, func(m map[string]any) { m["content_digest"] = testDigest[:63] }), ReasonGrantInvalid},
 		{"digest upper case", grantJSON(t, func(m map[string]any) { m["content_digest"] = strings.Repeat("A", 64) }), ReasonGrantInvalid},
-		{"commit_sha abbreviated", grantJSON(t, func(m map[string]any) { m["commit_sha"] = "abc1234" }), ReasonGrantInvalid},
-		{"commit_sha a ref name", grantJSON(t, func(m map[string]any) { m["commit_sha"] = "main" }), ReasonGrantInvalid},
 		{"hosts empty", grantJSON(t, func(m map[string]any) { m["hosts"] = []string{} }), ReasonGrantInvalid},
 		{"hosts 33", grantJSON(t, func(m map[string]any) {
 			hosts := make([]string, MaxHosts+1)
@@ -140,9 +132,6 @@ func TestParseGrantRefusesWhatTheSchemaDoesNotAllow(t *testing.T) {
 		{"too large", grantJSON(t, func(m map[string]any) { m["reason"] = strings.Repeat("r", MaxGrantBytes) }), ReasonGrantInvalid},
 	}
 	for _, key := range grantKeys {
-		if key == "commit_sha" {
-			continue
-		}
 		key := key
 		cases = append(cases, struct {
 			name   string
@@ -160,6 +149,45 @@ func TestParseGrantRefusesWhatTheSchemaDoesNotAllow(t *testing.T) {
 	}
 }
 
+// A grant names its snapshot by content_digest alone. commit_sha was once an
+// optional field that was only checked for its shape: nothing compared it with
+// the session's commit, so an approver who wrote one believed a binding that
+// did not exist. It is not a field of the schema now, and a grant that carries
+// one, in any shape, is refused rather than ignored.
+func TestParseGrantRefusesACommitSHAItDoesNotEnforce(t *testing.T) {
+	if _, err := ParseGrant(grantJSON(t, nil)); err != nil {
+		t.Fatalf("the control, a grant without commit_sha, is refused: %v", err)
+	}
+	for name, value := range map[string]any{
+		"a sha1":             strings.Repeat("a", 40),
+		"a sha256":           strings.Repeat("b", 64),
+		"abbreviated":        "abc1234",
+		"a ref name":         "main",
+		"empty":              "",
+		"a number":           7,
+		"null":               nil,
+		"an object":          map[string]any{"sha": strings.Repeat("a", 40)},
+		"a sentinel":         "SENTINEL-do-not-echo",
+		"upper case sha1":    strings.Repeat("A", 40),
+		"the content digest": testDigest,
+		"41 characters":      strings.Repeat("c", 41),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseGrant(grantJSON(t, func(m map[string]any) { m["commit_sha"] = value }))
+			if ReasonOf(err) != ReasonGrantInvalid {
+				t.Fatalf("ParseGrant = %v (reason %q), want %q", err, ReasonOf(err), ReasonGrantInvalid)
+			}
+			// The refusal says which field and why, and never the value.
+			if !strings.Contains(err.Error(), `unknown field "commit_sha"`) || strings.Contains(err.Error(), "SENTINEL") {
+				t.Fatalf("the refusal does not name the field, or it quotes the value: %v", err)
+			}
+		})
+	}
+	if slices.Contains(grantKeys, "commit_sha") {
+		t.Error("commit_sha is in the grant schema; Check never compares it with anything")
+	}
+}
+
 func TestGrantErrorsNeverQuoteTheirInput(t *testing.T) {
 	const marker = "SENTINEL-do-not-echo"
 	// Only a field name and a host name may be named in an error, clipped;
@@ -173,7 +201,6 @@ func TestGrantErrorsNeverQuoteTheirInput(t *testing.T) {
 		"reason":    {func(m map[string]any) { m["reason"] = marker + "\n" }, false},
 		"id":        {func(m map[string]any) { m["id"] = marker }, false},
 		"digest":    {func(m map[string]any) { m["content_digest"] = marker }, false},
-		"commit":    {func(m map[string]any) { m["commit_sha"] = marker }, false},
 		"schema":    {func(m map[string]any) { m["schema"] = marker }, false},
 		"time":      {func(m map[string]any) { m["not_before"] = marker }, false},
 		"host":      {func(m map[string]any) { m["hosts"] = []string{marker + "*"} }, true},

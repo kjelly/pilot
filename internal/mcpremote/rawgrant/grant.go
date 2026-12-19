@@ -41,6 +41,11 @@ const (
 // Grant is the approver's signed statement: this environment, this
 // configuration snapshot, these inventory hosts, this window. It is the
 // whole of the authorization; nothing in it is a client-supplied value.
+//
+// The snapshot is named by ContentDigest alone: identical content is the same
+// configuration whatever commit it came from, so a grant has no commit field.
+// One would look like a binding the session never checks; a grant that carries
+// one is refused as an unknown field (see ParseGrant).
 type Grant struct {
 	Schema        string
 	ID            string
@@ -48,7 +53,6 @@ type Grant struct {
 	Principal     string
 	Hosts         []string
 	ContentDigest string
-	CommitSHA     string
 	NotBefore     time.Time
 	NotAfter      time.Time
 	Reason        string
@@ -57,8 +61,7 @@ type Grant struct {
 var (
 	principalPattern = regexp.MustCompile(`^[A-Za-z0-9._@+-]{1,128}$`)
 	digestPattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	commitPattern    = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
-	grantKeys        = []string{"schema", "id", "env", "principal", "hosts", "content_digest", "commit_sha", "not_before", "not_after", "reason"}
+	grantKeys        = []string{"schema", "id", "env", "principal", "hosts", "content_digest", "not_before", "not_after", "reason"}
 )
 
 // ParseGrant reads a grant strictly: exactly one JSON object whose keys are
@@ -85,10 +88,10 @@ func ParseGrant(data []byte) (Grant, error) {
 	}
 	g := Grant{
 		Schema: fields["schema"], ID: fields["id"], Env: fields["env"], Principal: fields["principal"],
-		Hosts: hosts, ContentDigest: fields["content_digest"], CommitSHA: fields["commit_sha"], Reason: fields["reason"],
+		Hosts: hosts, ContentDigest: fields["content_digest"], Reason: fields["reason"],
 	}
 	for _, key := range grantKeys {
-		if _, ok := fields[key]; !ok && key != "hosts" && key != "commit_sha" {
+		if _, ok := fields[key]; !ok && key != "hosts" {
 			return Grant{}, deny(ReasonGrantInvalid, "%s is missing", key)
 		}
 	}
@@ -103,8 +106,6 @@ func ParseGrant(data []byte) (Grant, error) {
 		return Grant{}, deny(ReasonGrantInvalid, "principal must match %s and not start with '-'", principalPattern)
 	case !digestPattern.MatchString(g.ContentDigest):
 		return Grant{}, deny(ReasonGrantInvalid, "content_digest must be 64 lowercase hexadecimal characters")
-	case g.CommitSHA != "" && !commitPattern.MatchString(g.CommitSHA):
-		return Grant{}, deny(ReasonGrantInvalid, "commit_sha must be a full 40 or 64 character lowercase hexadecimal SHA")
 	}
 	if err := checkHosts(g.Hosts); err != nil {
 		return Grant{}, err

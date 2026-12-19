@@ -475,8 +475,8 @@ observe 與 edit 的六個步驟完全不變。raw 的工具名單（`RequiredTo
 `content_digest` 的定義（使用者端與 remote 必須用同一份實作，放在 `internal/mcpwire`）：
 依 path 的 byte 順序，對每個檔案依序寫入 `uint32 BE len(path)`、path bytes、
 `uint64 BE size`、32 bytes 的 raw SHA-256，對整個串流取 SHA-256。檔案順序、mtime 改變不影響
-digest；內容、路徑或大小改變一定改變 digest。raw 的 grant 以這個值綁定核准的 snapshot（§8.1）：commit 或任何
-檔案一變，舊 grant 就失效。
+digest；內容、路徑或大小改變一定改變 digest。raw 的 grant 以這個值綁定核准的 snapshot（§8.1）：任何
+檔案一變，舊 grant 就失效（commit 前進但內容沒變，不影響 digest）。
 
 ### 6.2 Remote 驗證
 
@@ -726,7 +726,7 @@ deploy node 上的檔案（host 路徑相對於 `<env-root>/<env>/.vault/`；con
 
 ```json
 {"schema":"pilot-mcp-raw-grant/v1","id":"<32 hex>","env":"prod","principal":"<allowed_signers 裡的名稱>",
- "hosts":["web-1"],"content_digest":"<64 hex>","commit_sha":"<40 或 64 hex，選填>",
+ "hosts":["web-1"],"content_digest":"<64 hex>",
  "not_before":"<RFC 3339 UTC，整秒>","not_after":"<RFC 3339 UTC，整秒>","reason":"<為什麼需要>"}
 ```
 
@@ -736,9 +736,10 @@ deploy node 上的檔案（host 路徑相對於 `<env-root>/<env>/.vault/`；con
 - `hosts`：主機至多 32 台、至少 1 台，不重複；每一個都是 inventory 裡的**精確主機名稱**（規則與
   `pilot_diagnose_run` 對 `host` 的規則相同：不是 pattern、群組或清單，大小寫須完全相同）。
 - `content_digest` 是 64 個小寫 hex：核准者核准的 snapshot（§6.1）；取自 `pilot-mcp doctor --json`。
-- `commit_sha` 選填，格式是完整的 40 或 64 位小寫 hex。它只做格式檢查，**不參與授權比對，也不進稽核**（稽核記的是
-  session 的 `commit_sha`）；授權綁定的是 `content_digest`（內容相同就是同一份設定，commit 只是來源聲明，§3）。
-  把它寫進 grant 只是讓核准者的簽章涵蓋這個說明。
+- grant **沒有 commit 欄位**：授權綁定的是 `content_digest`（內容相同就是同一份設定，commit 只是來源聲明，§3）。
+  先前草稿有選填的 `commit_sha`，只檢查格式、從未與 session 的 commit 比對，核准者會誤以為它被強制，所以移除；
+  含 `commit_sha` 的 grant 與任何未知欄位一樣，以 `grant_invalid` 拒絕（不是忽略）。稽核事件的 `commit_sha` 是
+  session 的 commit（§8.3），不來自 grant。
 - `not_before`、`not_after` 是 `2006-01-02T15:04:05Z` 形式的 UTC 整秒；`not_before` 必須早於 `not_after`；
   `not_after - not_before` 不得超過 12 小時（有效期上限 12 小時，D10）。
 - `reason` 必填，至多 200 個字元，只能是可列印字元；它被簽進 grant，稽核事件以 grant 的 `id` 與 `sha256` 指回那份檔案，
@@ -1111,7 +1112,7 @@ binary 與真實的 sshd（§13.2）；Ansible 一律是假的 runner 或測試�
 | Case | 要證明什麼 | 測試 |
 |---|---|---|
 | R01 預設拒絕 | 沒有 grant 的 server 沒有 `pilot_diagnose_run`；observe 與 edit 的工具名單不含它；遠端沒有 gate 卻要註冊 raw 工具時 server 不啟動；沒有 flag 能開 repair 與 active | `TestRemoteServeOptionsMatchTheWireToolLists`、`TestRemoteServeOptionsNeverEnableActiveRepairOrWritesInRaw`、`TestNewMCPServerRefusesRawToolsWithoutAGateWhenOneIsRequired`、`TestServeMCPRegistersTheControlledToolOnlyWithAGate`、`TestRemoteServeOptionsRawWithoutAGateDoesNotServe`、`TestRunSessionRawFlagAndModeMustAgree`、`TestRunSessionOtherModesServeWithoutAGate`、`TestIntegrationRawToolIsNotInObserveOrEditSessions`、`TestCheckToolsRaw` |
-| R02 授權只來自 deploy node | client 的旗標、profile、環境變數都不是授權；client 在 SSH 之前就拒絕不一致的 `mode` 與 `--raw-grant`；deploy node 對每個啟動前的拒絕都不送 ready、不建立 claim；啟動拒絕與 grant 格式的各種變形 | `TestConnectRawFlagAndProfileModeMustAgreeBeforeAnyWork`、`TestCLIRawGrantFlagAndProfileModeMustAgree`、`TestLoadProfileAcceptsRawModeButGrantsNothing`、`TestRawStartDenials`、`TestVerifyRefusals`、`TestVerifyWildcardLineWouldAcceptAnyNameWithoutTheFindPrincipalsCheck`、`TestRunSessionRawRefusalsSendNoReadyAndClaimNothing`、`TestIntegrationRawRefusalsSendNothingAndClaimNothing`、`TestReadSourcesRefusals`、`TestParseGrantRefusesWhatTheSchemaDoesNotAllow`、`TestRawVerificationUsesTheBytesThatWereParsed` |
+| R02 授權只來自 deploy node | client 的旗標、profile、環境變數都不是授權；client 在 SSH 之前就拒絕不一致的 `mode` 與 `--raw-grant`；deploy node 對每個啟動前的拒絕都不送 ready、不建立 claim；啟動拒絕與 grant 格式的各種變形 | `TestConnectRawFlagAndProfileModeMustAgreeBeforeAnyWork`、`TestCLIRawGrantFlagAndProfileModeMustAgree`、`TestLoadProfileAcceptsRawModeButGrantsNothing`、`TestRawStartDenials`、`TestVerifyRefusals`、`TestVerifyWildcardLineWouldAcceptAnyNameWithoutTheFindPrincipalsCheck`、`TestRunSessionRawRefusalsSendNoReadyAndClaimNothing`、`TestIntegrationRawRefusalsSendNothingAndClaimNothing`、`TestReadSourcesRefusals`、`TestParseGrantRefusesWhatTheSchemaDoesNotAllow`、`TestParseGrantRefusesACommitSHAItDoesNotEnforce`、`TestRawVerificationUsesTheBytesThatWereParsed` |
 | R03 到期與撤銷 | 到期與撤銷在下一次呼叫生效；每次呼叫重新驗證；session 在 grant 結束時結束；指令期限不超過 `not_after` | `TestRawGrantExpiredMidSessionStopsTheNextCall`、`TestRawGrantRevokedMidSessionStopsTheNextCall`、`TestRawCallReverifiesEverythingEachTime`、`TestIntegrationRawEveryCallIsCheckedAgainstTheGrantOnDisk`、`TestIntegrationRawSessionEndsWhenTheGrantEnds`、`TestRunSessionRawServesUnderTheGrantsDeadline`、`TestGrantCheckAppliesTheSessionAndTheClock` |
 | R04 跨環境與越權 | 其他環境、其他 snapshot、grant 以外的主機（含大小寫不同）、不在 inventory 的主機、非 ssh 連線的主機都被拒絕；inventory 不快取；被拒絕的呼叫不會到達 runner | `TestRawStartDenials`、`TestRawCallReverifiesEverythingEachTime`、`TestGrantHasIsAnExactMatch`、`TestRawInventoryResolverReportsHowEachHostIsReached`、`TestRawInventoryResolverIsNeverCached`、`TestRawRunRefusedCallsNeverReachTheRunner` |
 | R05 授權的執行 | 授權的呼叫真的執行，結果與 `outcome` 分類正確；輸出不進稽核、claim、`ansible.log` 與 data dir；真實 image 的端對端 | `TestRawRunOutcomesAreRecordedFromWhatTheStepReturned`、`TestRawRunCancelledCallIsRecordedAsInterrupted`、`TestRawRunKeepsOutputOutOfEveryFileOnTheDeployNode`、`TestRawRunKeepsCommandOutputOutOfTheAnsibleLog`、`TestRawNothingSecretReachesTheDataDir`、`TestClassifyOutcome`、`TestIntegrationRawAuthorizedSession`、`TestE2ERawSessionOnTheRealImage` |
@@ -1218,8 +1219,9 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
     127.0.0.1 或 deploy node 位址的 ssh 主機（例如 `network_host: true` 時從 container 連回 deploy node 的 sshd）仍是合法的
     ssh 主機：raw 指令會以 Ansible 帳號在 deploy node 上執行。核准者簽 grant 時要審查 inventory 與主機名稱；這個窗口沒有
     程式檢查，也不在本規格內修（維護者決策）。
-21. **`commit_sha` 只是 grant 的資訊欄位**：它只做格式檢查（不比對 session 的 commit、也不進稽核），授權比對的是 `content_digest`。
-    核准者要綁定「這份內容」就簽 `content_digest`；raw profile 的 `source.ref` 建議寫完整 SHA（§5.3）。
+21. **grant 不綁定 commit**：grant 沒有 `commit_sha` 欄位（含它的 grant 以 `grant_invalid` 拒絕），授權比對的是 `content_digest`；
+    內容相同、commit 不同的 session 用得到同一份 grant。核准者要綁定「這份內容」就簽 `content_digest`；raw profile 的
+    `source.ref` 建議寫完整 SHA（§5.3）。
 22. **檔案擁有者不由程式檢查**：raw 的檔案檢查權限位元（不可 group 或 other 寫入），不檢查擁有者與目錄的 mode。
     `.vault/mcp-raw/` 由 root 擁有是部署要求（runbook §5）：如果其他使用者能寫這個目錄，就能在 deploy node 上放一份
     自己簽的 grant 與 `allowed_signers`；這與 D9 的邊界一致（能寫 `.vault` 的人就是持有 key 的人）。

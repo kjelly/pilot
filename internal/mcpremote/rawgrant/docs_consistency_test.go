@@ -112,6 +112,17 @@ func firstColumnCodes(text string, shape *regexp.Regexp) []string {
 
 var snakeCode = regexp.MustCompile(`^[a-z]+(_[a-z]+)+$`)
 
+// keysMatching returns the first capture group of every match of pattern in
+// text, sorted.
+func keysMatching(text, pattern string) []string {
+	var out []string
+	for _, m := range regexp.MustCompile(pattern).FindAllStringSubmatch(text, -1) {
+		out = append(out, m[1])
+	}
+	sort.Strings(out)
+	return out
+}
+
 // numbersAfter returns every number captured by re in doc. At least one must
 // exist, or the document has stopped stating the limit and the check would
 // pass by saying nothing.
@@ -164,6 +175,38 @@ func TestDocsStateTheRawConstantsTheCodeEnforces(t *testing.T) {
 		// they must be what the design says (spec D10, D11).
 		if MaxWindow.Hours() != 12 || MaxSummaryBytes != 512 {
 			t.Errorf("MaxWindow = %v, MaxSummaryBytes = %d: the design says 12 hours and 512 bytes, change spec D10 and D11 first", MaxWindow, MaxSummaryBytes)
+		}
+	})
+
+	// The grant's fields are written in three places: the parser, the spec's
+	// schema and the runbook's example that an approver copies. An optional
+	// commit_sha lived in the first two and was never enforced; a field added
+	// or dropped in one place and not the others fails here.
+	t.Run("grant schema", func(t *testing.T) {
+		want := slices.Clone(grantKeys)
+		sort.Strings(want)
+		specText := readDocLines(t, specRelPath)
+		_, afterHeading, found := strings.Cut(specText, "**grant schema v1**")
+		if !found {
+			t.Fatal("the spec no longer has a **grant schema v1** block")
+		}
+		_, afterFence, found := strings.Cut(afterHeading, "```json\n")
+		if !found {
+			t.Fatal("the spec's grant schema has no json example")
+		}
+		example, _, _ := strings.Cut(afterFence, "```")
+		runbookText := readDoc(t, runbookRelPath)
+		jq := regexp.MustCompile(`'\{(schema:.*?)\}'`).FindStringSubmatch(runbookText)
+		if jq == nil {
+			t.Fatal("the runbook no longer shows the jq filter that writes a grant")
+		}
+		for name, got := range map[string][]string{
+			"spec's schema example":   keysMatching(example, `"([a-z_]+)":`),
+			"runbook's grant example": keysMatching(jq[1], `(?:^|[{,\s])([a-z_]+):`),
+		} {
+			if !slices.Equal(got, want) {
+				t.Errorf("the %s has the fields %v, the parser accepts %v", name, got, want)
+			}
 		}
 	})
 

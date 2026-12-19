@@ -211,7 +211,7 @@ chmod 0644 <env-root>/<env>/.vault/mcp-raw/allowed_signers
    ```
 
    時間只接受 `2006-01-02T15:04:05Z` 這種 UTC 整秒；多台主機把 `hosts:[$host]` 改成清單。grant 檔至多 16 KiB，不接受未知欄位。
-   `commit_sha`（選填）只做格式檢查，不參與授權；授權綁定的是 `content_digest`。
+   grant 沒有 commit 欄位：授權綁定的是 `content_digest`，寫了 `commit_sha` 的 grant 與其他未知欄位一樣以 `grant_invalid` 拒絕。
 
 3. 簽章（簽的是 grant 檔案的位元組，之後不能再改它）：
 
@@ -344,7 +344,7 @@ stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` �
 | `grant_expired` | 現在不早於 `not_after` | 核准新的 grant（新的 id） |
 | `grant_window_too_long` | `not_after` 減 `not_before` 超過 12 小時 | 縮短有效期（上限 12 小時）後重簽 |
 | `env_mismatch` | grant 的 `env` 不是這個 session 的環境 | 為正確的環境寫 grant |
-| `content_digest_mismatch` | grant 核准的 snapshot 與這次 session 的不同（commit 前進、設定檔被改） | 重新取得 `content_digest`（§5.3 第 1 步）並重簽；profile 的 `source.ref` 建議釘完整 SHA |
+| `content_digest_mismatch` | grant 核准的 snapshot 與這次 session 的不同（內容變了：commit 前進帶來變更、設定檔被改；只有 commit 前進、內容相同不算） | 重新取得 `content_digest`（§5.3 第 1 步）並重簽；profile 的 `source.ref` 建議釘完整 SHA |
 | `host_not_in_inventory` | grant 的主機（啟動時）或被呼叫的主機不是這個 session inventory 內的單一主機，或 inventory 無法解析 | 對照 `hosts.yml` 的主機名稱（精確、區分大小寫） |
 | `grant_already_used` | 這個 grant 已經啟動過 session（claim 已存在；訊息盡量帶原 session id）。agent 的健康檢查或重連也會造成 | 核准新的 grant；見 §5.4 的提醒 |
 | `claim_mismatch` | 呼叫時，這個 session 的 claim 不存在、讀不到、屬於別的 session，或磁碟上的 grant 不是 claim 記下的那一份 | 結束 session；查 `.pilot-data/mcp/raw-claims/` 是否被動過；核准新的 grant |

@@ -147,6 +147,13 @@ func TestRawStartDenials(t *testing.T) {
 			r.grant["hosts"] = []string{"web*"}
 			r.resign()
 		}, ReasonGrantInvalid},
+		// A signed grant that carries commit_sha: the signature is good, the
+		// digest is the session's, and the commit is even the session's own.
+		// It is refused anyway, because nothing would ever have enforced it.
+		{"the grant carries a commit_sha", func(r *rig, cfg *Config) {
+			r.grant["commit_sha"] = cfg.CommitSHA
+			r.resign()
+		}, ReasonGrantInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
