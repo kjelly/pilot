@@ -9,7 +9,7 @@
 > **raw 指令字串的處理（2026-12-19，issue #633 review F1；2026-12-20 改版）：** D12 與 §8.5：Ansible 在 deploy node 上先處理
 > `-a` 的指令字串（Jinja、`key=value` 選項、JSON 物件、跳脫序列），raw 因此**不把 client 的字串交給 `-a`**，而是交給一個固定形狀的
 > 字面引數（`internal/diagnose.LiteralCommandArgs`，gate 的 `ModuleArgs` 是唯一的出口）；只有無法這樣攜帶的指令被拒絕
-> （`command_refused`：空、長度大於 16384 位元組、含 NUL、不是 UTF-8）。啟動時仍確認 deploy node 的 ansible-core series 在支援清單內
+> （`command_refused`：長度大於 16384 位元組、含 NUL、不是 UTF-8；空或只有空白的指令在這之前就由工具以 `invalid_param` 拒絕，不進 gate、沒有稽核事件）。啟動時仍確認 deploy node 的 ansible-core series 在支援清單內
 > （`ansible_unsupported`）。早先版本的 deny-list（拒絕含範本語法的指令）已移除，原因見 §8.5。
 > **本檔位置：** `docs/superpowers/specs/2026-10-30-pilot-mcp-remote-access-spec.md`（2026-10-30 自 `docs/tmp/` 移入）。
 > **範圍：** 使用者端 Linux/macOS；deploy node 為 Linux + Docker。Windows 不在範圍內。
@@ -1186,8 +1186,8 @@ cmd/pilot/cmd/mcp_diagnose_raw_remote.go  # raw 的受控 pilot_diagnose_run（�
   都必須先在 vm-target 上實際跑過；路徑與名稱一律用佔位符。
 - 自動化測試不使用真實 GitHub repo（沒有憑證）；以本機 bare repo 代替，並在 evidence 寫明這個限制。
 - raw 的 vm-target 實跑（grant 簽章與安裝、真實 image 與真實 `ssh-keygen`、對受管 VM 的 `pilot_diagnose_run`、
-  撤銷與重放、稽核檢查）見 §13.4 的 E2E 一列與 runbook §5；它的 evidence 在凍結 candidate 之後另行產生，runbook 不連到
-  尚未存在的紀錄。
+  撤銷與重放、稽核檢查）見 §13.4 的 E2E 一列與 runbook §5；實跑紀錄見
+  `docs/evidence/mcp-remote-access/2026-12-19-5fe24cd.md`。
 
 ### 13.4 raw 模式的測試（issue #633）
 
