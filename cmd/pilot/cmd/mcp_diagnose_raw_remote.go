@@ -123,6 +123,12 @@ func rawCallRefusal(err error) *mcp.CallToolResult {
 	}
 }
 
+// rawRunErrorText is the error a controlled call reports when the ansible run
+// itself failed: the closed kind the trail records, and nothing the run said.
+func rawRunErrorText(kind string) string {
+	return fmt.Sprintf("the ansible run did not complete (%s); the deploy node's diagnostics are not returned by this tool", kind)
+}
+
 // rawCallResult maps what a step returned to what the trail records: sizes
 // and a closed set of outcomes, never text. requestErr is the request
 // context's error at the end of the call.
@@ -193,11 +199,18 @@ func diagnoseRunRawHandler(opts diagnoseMCPToolsOptions, gate diagnoseRawGate) m
 
 		ended = true
 		status := diagnoseAuditStatus{AuditStatus: "persisted"}
-		if endErr := call.End(rawCallResult(result, requestCtx.Err())); endErr != nil {
+		callResult := rawCallResult(result, requestCtx.Err())
+		if endErr := call.End(callResult); endErr != nil {
 			status = diagnoseAuditStatus{AuditStatus: "incomplete", AuditError: endErr.Error()}
 		}
 
 		ev := commandEvidence(result)
+		if result.RunErr != nil {
+			// What the run's error says is Ansible's own stderr on the deploy node
+			// (paths, its configuration, what it was started with): the tool says
+			// only how the run ended, in the closed words the trail uses.
+			ev.Error = rawRunErrorText(callResult.ErrorKind)
+		}
 		status.Redacted, status.Truncated = ev.Redacted, ev.Truncated
 		out := diagnoseRawRunOutput{
 			diagnoseAuditStatus: status,
