@@ -35,7 +35,7 @@
 | D9 | **raw 的信任錨**：授權只來自 deploy node 上的檔案。核准者以 SSH key 對 grant 做 SSHSIG 簽章（namespace `pilot-mcp-raw-grant`），操作者把 grant、簽章與 `allowed_signers` 以 root 安裝在該環境的 `.vault/mcp-raw/`，`pilot mcp remote` 以 deploy node 自己的 `ssh-keygen -Y` 驗證。client 的 profile、旗標、MCP 工具、snapshot 內容與環境變數都不是授權。這道檢查擋下 client、profile、旗標與 MCP 工具自行升權；**擋不住持有 deploy node SSH key 的人**（與 D5 一致：他本來就能 `docker run` 掛載 `.vault` 與 `.pilot-data`，可以改 grant、`allowed_signers`、claim 與稽核）。要擋 key 持有者需要 forced command 或 sudo 啟動器，另寫規格。詳見 §8.1。 | 維護者決策（issue #633 Q1、Q3、Q4） |
 | D10 | **raw 的一次性使用與綁定**：一個 grant 只能啟動一個 session（session 啟動時以 `O_EXCL` 建立 claim，之後同一個 grant 一律 `grant_already_used`）；有效期上限 12 小時；grant 綁定環境、snapshot 的 `content_digest` 與主機清單；主機必須在 session 的 inventory 內，且只能以 ssh 連線（`ansible_connection` 未設、`ssh` 或 `ansible.builtin.ssh`）；**每次呼叫**都重新讀取 allowed_signers、grant、簽章與 claim 並重新驗證，不沿用啟動時的結果，所以撤銷與到期在下一次呼叫就生效。詳見 §8.2。 | 維護者決策（issue #633 Q5、Q6、Q8） |
 | D11 | **raw 的稽核**：每個決定與每次執行都在 deploy node 上留下只新增、不改寫的事件檔。`call_start` 先寫並 fsync，寫不進去就不執行；執行後寫 `call_end`；不存任何 stdout/stderr 內容；指令只存遮蔽過、有長度上限的摘要；稽核與 claim 保留到操作者手動刪除。可寫 `.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant（限制見 §16）。詳見 §8.3。 | 維護者決策（issue #633 Q7） |
-| D12 | **raw 的指令字串不被 deploy node 上的 Ansible 讀成它自己的文法**：「沒有 shell」只描述受管主機；Ansible 在 deploy node（controller）上會先處理 `-a` 的指令字串（`key=value` 選項、以 `{` 開頭 `}` 結尾時的 JSON 物件、Jinja 範本、跳脫序列、`#jinja2:` 標頭），之後才交給主機上的模組。受控的 `pilot_diagnose_run` 因此不把 client 的字串當 `-a` 文字：gate 的 `BeginCall` 以 `diagnose.LiteralCommandArgs` 把它編成 `{"_raw_params":{"__ansible_unsafe":"<指令>"}}`（JSON 文法，沒有 `key=value` 切分；unsafe 字串，不套用 Jinja），放在 `Call.ModuleArgs`，handler 只把它交給 runner。受管主機的 `command` 模組用 `shlex.split` 切成 argv，**沒有 shell**；主機端的模組仍會展開引數裡的 `$NAME`、`${NAME}`、開頭的 `~` 與 `~user`（`expand_argument_vars`），這一點如實寫在工具說明與文件，不遮掩。拒絕只留給無法被攜帶的指令：長度大於 16384 位元組、含 NUL、不是合法的 UTF-8（原因碼 `command_refused`，稽核 `call_denied`，不呼叫 runner、不執行）；空或只有空白的指令在這之前就由工具以 `invalid_param` 拒絕，不進 gate、沒有稽核事件（§8.4 步驟 1）。`docker … --format '{{.Names}}'` 因此照寫就能用；`chdir=`、`creates=`、`removes=`、`stdin=` 變成一般引數文字（換目錄用 `env -C <目錄> <指令>`）。這個編碼只對 `internal/ansible.SupportedSeries` 內、實測過的 ansible-core series 成立：session 啟動時以 deploy node 自己的 `ansible --version` 確認 series，不在清單內就不啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不被用掉）。本機的 `pilot mcp serve --enable-diagnose-raw` 與共用的 `internal/diagnose` runner 行為不變（維護者另案處理）。詳見 §8.5。 | 獨立 review F1、F10（issue #633）；維護者決策 A、S |
+| D12 | **raw 的指令字串不被 deploy node 上的 Ansible 讀成它自己的文法**：「沒有 shell」只描述受管主機；Ansible 在 deploy node（controller）上會先處理 `-a` 的指令字串（`key=value` 選項、以 `{` 開頭 `}` 結尾時的 JSON 物件、Jinja 範本、跳脫序列、`#jinja2:` 標頭），之後才交給主機上的模組。受控的 `pilot_diagnose_run` 因此不把 client 的字串當 `-a` 文字：gate 的 `BeginCall` 以 `diagnose.LiteralCommandArgs` 把它編成 `{"_raw_params":{"__ansible_unsafe":"<指令>"}}`（JSON 文法，沒有 `key=value` 切分；unsafe 字串，不套用 Jinja），放在 `Call.ModuleArgs`，handler 只把它交給 runner。受管主機的 `command` 模組用 `shlex.split` 切成 argv，**沒有 shell**；主機端的模組仍會展開引數裡的 `$NAME`、`${NAME}`、開頭的 `~` 與 `~user`（`expand_argument_vars`），這一點如實寫在工具說明與文件，不遮掩。拒絕只留給無法被攜帶的指令：長度大於 16384 位元組、含 NUL、不是合法的 UTF-8（原因碼 `command_refused`，稽核 `call_denied`，不呼叫 runner、不執行）；空或只有空白的指令在這之前就由工具以 `invalid_param` 拒絕，不進 gate、沒有稽核事件（§8.4 步驟 1）。`docker … --format '{{.Names}}'` 因此照寫就能用；`chdir=`、`creates=`、`removes=`、`stdin=` 變成一般引數文字（換目錄用 `env -C <目錄> <指令>`）。這個編碼只對 `internal/ansible.SupportedSeries` 內、實測過的 ansible-core series 成立：session 啟動時以 deploy node 自己的 `ansible --version` 確認 series，不在清單內就不啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不被用掉）。本機的 `pilot mcp serve --enable-diagnose-raw` 與共用的 `internal/diagnose` runner 行為不變（維護者另案處理）。這個保證只涵蓋 `pilot_diagnose_run` 的 `command`：raw session 一併提供的 observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_metrics` 的 query 類參數不在內（另案，§8.5、§16 第 27 項）。詳見 §8.5。 | 獨立 review F1、F10（issue #633）；維護者決策 A、S |
 
 不變式：
 
@@ -861,6 +861,7 @@ userinfo；`Authorization:`／`Proxy-Authorization:` 後的值與 `Bearer`／`Ba
 名稱像 secret 的選項與賦值（`--password X`、`--token X`、`password=…`）。遮蔽處寫 `[REDACTED]`，`redacted` 為 true。
 摘要上限 512 位元組，超過標 `truncated`。不存原文，也不存雜湊（短秘密的雜湊可以被猜出來）。殘餘風險：只以**位置
 參數**出現的秘密與其他普通的詞無法分辨，會留在摘要裡；操作者與 agent 都不要把秘密放在指令列（runbook §5）。
+摘要的切詞只是顯示用的近似：`rawgrant.Summarize` 用 Go 實作的 POSIX shell 引號規則，受管主機的 `command` 模組用 Python 的 `shlex.split`，兩者對雙引號內的 `\$` 與 `` \` `` 的處理不同（前者去掉反斜線，後者保留），所以摘要裡的某個詞（與 `argc`）可能和主機實際收到的 argv 不完全相同；稽核不是主機收到的 argv 的精確記錄。
 
 **保留與存取**：稽核與 claim 不會被程式刪除，保留到操作者手動刪除（D11）。被拒絕的啟動也會留下一個含
 `session_denied` 的目錄。目錄與檔案由 container 內的 root 建立，host 上屬於 root；可寫 `.pilot-data` 的人能竄改或刪除
@@ -902,7 +903,7 @@ deploy node 上，在 `call_start` 與主機上的任何 argv 之前。「沒有
 列舉。deny-list 因此移除（列舉形式的檢查函式與它的常數都不存在了），改為**編碼**：不判斷字串，只改變 Ansible
 讀它的方式。
 
-**保證**：交給 Ansible 的不是 client 的字串，而是 `diagnose.LiteralCommandArgs(command)`（`internal/diagnose/literal_command.go`，唯一的
+**保證**（只涵蓋 `pilot_diagnose_run` 的 `command` 欄位，範圍見本節最後的「範圍」）：交給 Ansible 的不是 client 的字串，而是 `diagnose.LiteralCommandArgs(command)`（`internal/diagnose/literal_command.go`，唯一的
 編碼點）：
 
 ```
@@ -948,8 +949,19 @@ fail closed。支援的 ansible-core series（`internal/ansible.SupportedSeries`
 「不受信任的範本」時失敗（fail closed，回應沒有 rc），不含的照常執行；沒有設時含 `{{` 的指令照字面執行。這是本機在 2.19.2 與 2.22.1 觀察到的
 行為，不是本規格要求的保證。
 
-**範圍**：只保護 raw session 這條路徑。本機的 `pilot mcp serve --enable-diagnose-raw`（`pilot_diagnose_run` 的本機版）與兩者共用的
-`internal/diagnose` runner 沒有這個編碼，行為不變，由維護者另案處理。
+**範圍**：只保護 raw session 的 `pilot_diagnose_run`，而且只保護它的 `command` 欄位；上面的保證（client 的指令字串不被 deploy node 上的 Ansible 讀成它自己的文法）只在這個範圍內成立。
+本機的 `pilot mcp serve --enable-diagnose-raw`（`pilot_diagnose_run` 的本機版）與兩者共用的 `internal/diagnose` runner 沒有這個編碼，行為不變，由維護者另案處理。
+raw session 同時提供 observe 的全部工具（§8 模式表），其中 `pilot_diagnose_logs`、`pilot_diagnose_metrics` 的 query 類參數（query、time、start、end、step 等）仍以
+既有方式放進 `-a`（key=value 形式）交給 Ansible，不經 `LiteralCommandArgs`，不受這個編碼保護；這兩個工具不在本次變更內（`cmd/pilot/cmd/mcp_diagnose_tools.go` 與
+`internal/diagnose` 的 generator 都沒有修改），由維護者另案處理（§16 第 27 項）。
+
+**回應裡 Ansible 的訊息**：`error` 欄位在整次 Ansible 失敗時只有封閉的 kind（§8.4 步驟 3），但主機連不上或模組失敗時，回應的 `message` 欄位（模組失敗或
+指令無法啟動時，`error` 重複同一段文字）是 Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。
+client 是持有已簽 grant 的授權操作者，風險低，列為已知限制（§16 第 26 項），不在本次變更內處理。
+
+**指令沒有啟動的結局**：切出來的第一個詞在受管主機上不是可以執行的程式時（例如 `chdir=/tmp pwd`：`key=value` 不再是選項），指令沒有執行，回應是 `failed: true`、
+`command_start_failed: true`、`rc_known: false`、`outcome: "unknown"`，稽核的 `call_end` 是 `unknown`、`error_kind: module_failed`；**`rc_known` 為 `false` 時
+`rc` 欄位不可信**（工具填 0，不代表成功）。這不是拒絕，也不是成功；runbook §5.1、§6 寫給操作者與 agent。
 
 ## 9. Edit 變更流程
 
@@ -1313,3 +1325,11 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
     選項（`chdir=` 等）不再有效，改用 `env -C <目錄> <指令>`。runbook §5.1、§6 寫給操作者與 agent。
 25. **本機的 `--enable-diagnose-raw` 沒有這個編碼**：`pilot mcp serve --enable-diagnose-raw` 與共用的 `internal/diagnose` runner 不在這次變更內，
     行為不變；受控版本只保護 raw session 這條路徑。維護者另案處理。
+26. **回應裡的 `message` 是 Ansible 的原文（已知限制）**：`pilot_diagnose_run` 的回應中，`error` 欄位在整次 Ansible 失敗時只帶封閉的 kind 與一句固定說明
+    （`TestRawRunErrorFieldNeverCarriesAnsibleStderr`）；但主機連不上或模組失敗時，`message` 欄位（模組失敗或指令無法啟動時，`error` 重複同一段文字）是
+    Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。client 是持有已簽 grant 的授權
+    操作者，風險低，不在這次變更內處理；稽核不受影響（稽核只存封閉的 kind 與位元組數，§8.3）。runbook §5.1 寫給操作者。
+27. **字面保證只涵蓋 `pilot_diagnose_run` 的 `command`；observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_metrics` 的 query 類參數不在內**：raw session 提供 observe 的
+    全部工具（§8 模式表）。這兩個工具把 client 給的 query、time、start、end、step 等參數以既有方式放進 key=value 形式的 `-a` 交給 Ansible
+    （`cmd/pilot/cmd/mcp_diagnose_tools.go` 與 `internal/diagnose` 的 generator），不經 `LiteralCommandArgs`，所以 §8.5 的保證不適用於它們。這兩處在這次變更內沒有
+    修改，observe session 本來就是這個行為，不是 raw 帶來的；維護者另案處理。

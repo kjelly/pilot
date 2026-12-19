@@ -154,7 +154,7 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
 - 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：只以位置參數
   出現的秘密認不出來，會留在摘要裡。
 - 稽核與 claim 不會被程式刪除。可寫 `<env-root>/<env>/.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant。
-- **指令字串當成資料交給 Ansible，不會在 deploy node 上被評估**：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
+- **`pilot_diagnose_run` 的 `command` 當成資料交給 Ansible，不會在 deploy node 上被評估**（保證只涵蓋這個欄位，見下面「字面保證的範圍」）：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
   `{…}` 的 JSON 物件、Jinja、反斜線跳脫、`#jinja2:` 標頭），所以 raw 不把 client 的字串交給 `-a`，而是交給一個固定形狀的
   JSON 引數 `{"_raw_params":{"__ansible_unsafe":"<指令字串>"}}`（`internal/diagnose.LiteralCommandArgs`，gate 的 `ModuleArgs` 是唯一的出口）：
   Ansible 把它讀成資料，不套用上述任何一套文法。實際效果：
@@ -172,6 +172,11 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
     - 空字串或只有空白（Unicode 空白也算，例如 NBSP、U+2028、NEL）：**不是** `command_refused`。工具在進 gate 之前就以 `invalid_param`
       （訊息 `command must not be empty`）拒絕，不進 gate、不寫 `call_denied`，沒有任何稽核事件（session 的稽核目錄裡看不到這次呼叫）；
       gate 的 `empty` kind 只有直接呼叫 rawgrant 套件時才會出現，經 MCP 工具到不了。
+  - **指令沒有啟動的結局是 `unknown`，不是成功**：`command` 模組把切出來的第一個詞當成程式去啟動；找不到或不能執行時（例如沿用舊習慣寫
+    `chdir=/tmp pwd`、`stdin=… cat`，或把指令寫成 JSON 物件的形式：這些現在只是一般的引數文字，第一個詞不是程式），指令根本沒有執行。這不是
+    被拒絕（沒有工具錯誤），回應是 `failed: true`、`command_start_failed: true`、`rc_known: false`、`outcome: "unknown"`；`launcher_rc` 是啟動器回報的代碼
+    （例如 2），`message` 是 Ansible 的說明（例如 `Error executing command.`）。**`rc_known` 為 `false` 時 `rc` 欄位不可信**：工具填 0，不代表指令
+    成功；先看 `command_start_failed` 與 `outcome`。稽核的 `call_end` 是 `outcome: unknown`、`rc_known: false`、`error_kind: module_failed`。
   - 若 Ansible 的執行環境（例如自製 image 的 `ENV`）設了 `_ANSIBLE_TEMPLAR_UNTRUSTED_TEMPLATE_BEHAVIOR=error`，含 `{{` 的指令會因為
     「不受信任的範本」而失敗（fail closed：工具回應沒有 rc，不是被主機執行過的結果），不含它的指令照常執行；沒有設時含 `{{` 的指令照字面執行。
     這是在本機 ansible-core 2.19.2 與 2.22.1 觀察到的行為（`TestRawRunCommandTextIsNeverReadByTheDeployNode` 鎖住），不是在 vm-target 驗證過的。
@@ -179,11 +184,16 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   支援的 ansible-core series（`internal/ansible.SupportedSeries`）：`2.19`、`2.22`。session 啟動時以 deploy node 的 `ansible --version` 確認；不在清單內
   或讀不到版本就拒絕啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不會被用掉）。
 - 本機的 `pilot mcp serve --enable-diagnose-raw`（不經 `pilot-mcp`）不在這個保護內，行為不變（維護者另案處理）；raw session 才有上述的編碼與檢查。
+- **字面保證的範圍：只有 `pilot_diagnose_run` 的 `command`（已知限制，另案）**：raw session 同時提供 observe 的全部工具，其中
+  `pilot_diagnose_logs` 與 `pilot_diagnose_metrics` 的 query 類參數仍以既有方式交給 `-a`，不受上面的字面編碼保護。這兩個工具不在本次變更內，
+  由維護者另案處理。
+- **回應裡的 `message` 是 Ansible 的原文（已知限制）**：`error` 欄位在整次 Ansible 失敗時只帶封閉的 kind（`request_cancelled`、`timeout`、
+  `unreachable`、`run_error`、`no_result`、`module_failed`）與一句固定說明；但主機連不上或模組失敗時，`message` 欄位（模組失敗或指令無法啟動時，
+  `error` 重複同一段文字）是 Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。
+  client 是持有已簽 grant 的授權操作者，風險低，不在本次變更內處理。
 - 不拒絕 `ansible_host` 指向 deploy node 本身的 ssh 主機（例如 `127.0.0.1`）：簽 grant 前請核對 inventory 的主機位址。
 
 ### 5.2 一次性設定：核准者的 key 與 deploy node 上的目錄
-
-<!-- B6: verify each command against the vm-target run before merge -->
 
 核准者（不一定是使用 agent 的人）在自己的電腦產生一把專用的簽章 key，私鑰留在核准者手上，不放上 deploy node：
 
@@ -210,8 +220,6 @@ chmod 0644 <env-root>/<env>/.vault/mcp-raw/allowed_signers
 `allowed_signers` 不存在或是空的，raw 一律是 `raw_not_configured`。每個環境各自一份。
 
 ### 5.3 核准一個 session（每次都要做）
-
-<!-- B6: verify each command against the vm-target run before merge -->
 
 1. 取得這個 profile 現在對應的 `content_digest`（grant 綁定這個值；raw profile 建議 `source.ref` 寫完整 SHA，這樣核准的內容就是
    啟動時的內容；branch 前進之後舊 grant 會是 `content_digest_mismatch`）：
@@ -259,8 +267,6 @@ chmod 0644 <env-root>/<env>/.vault/mcp-raw/allowed_signers
 
 ### 5.4 啟用：raw profile 與 agent 設定
 
-<!-- B6: verify each command against the vm-target run before merge -->
-
 raw profile（`mode: raw`；profile 只是「要求」raw，不授權任何事）：
 
 ```yaml
@@ -299,8 +305,6 @@ claude mcp add --transport stdio --scope local <name>-raw -- <bin-dir>/pilot-mcp
 
 ### 5.5 撤銷與到期
 
-<!-- B6: verify each command against the vm-target run before merge -->
-
 每次呼叫都重新讀取 `allowed_signers`、grant、簽章與 claim，所以撤銷在**下一次呼叫**生效（已經在執行的指令不會被中止）：
 
 ```bash
@@ -317,8 +321,6 @@ ssh <admin-ssh-alias> 'rm -f <env-root>/<env>/.vault/mcp-raw/grants/<id>.json <e
 通常**沒有 `session_end`**，那個呼叫有 `call_start` 而沒有 `call_end`（指令可能已經執行，見 §5.9）。
 
 ### 5.6 查稽核
-
-<!-- B6: verify each command against the vm-target run before merge -->
 
 稽核在 deploy node：`<env-root>/<env>/.pilot-data/mcp/audit/raw/<session-id>/`，每個事件一個檔案 `<seq:06d>-<event>.json`
 （目錄 0700、檔案 0600，由 root 讀取）。claim 在 `<env-root>/<env>/.pilot-data/mcp/raw-claims/<grant-id>.json`。事件有
@@ -345,6 +347,9 @@ stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` �
 
 指令摘要會遮蔽 `password=…`、`--token …` 這類選項與賦值、Authorization/Bearer/Basic 憑證、URL 內的帳密與 PEM；遮蔽處是
 `[REDACTED]`，`redacted` 為 `true`；超過 512 位元組標 `truncated`。**位置參數的秘密不會被認出**。
+摘要的切詞只是顯示用的近似：deploy node 的 `rawgrant.Summarize` 用 Go 實作的 POSIX shell 引號規則，受管主機的 `command` 模組用 Python 的
+`shlex.split`，兩者對雙引號內的 `\$` 與 `` \` `` 的處理不同（前者去掉反斜線，後者保留），所以摘要裡的某個詞（與 `argc`）可能和主機實際收到的 argv
+不完全相同。稽核可以用來追溯「什麼時候對哪台主機執行了什麼樣的指令」，不是主機收到的 argv 的精確記錄。
 
 ### 5.7 保留與存取權限
 
@@ -354,8 +359,6 @@ stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` �
   （§5.5）；只刪 claim 不刪 grant 等於重新核准。
 
 ### 5.8 原因碼
-
-<!-- B6: verify each command against the vm-target run before merge -->
 
 拒絕有穩定的原因碼：啟動時在 stderr 是 `pilot-mcp: REMOTE_REJECTED: RAW_NOT_AUTHORIZED: <原因碼>: <說明>`（結束碼 6）；session 之後每次呼叫
 被拒絕是 agent 看到的工具錯誤 `raw_not_authorized`（訊息以原因碼開頭，並註明指令沒有執行）；稽核的 `reason` 欄位是同一組。
@@ -386,8 +389,6 @@ stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` �
 （指令**已經**執行，但 `call_end` 沒寫進去，`audit_error` 說明原因）。稽核或 claim 寫不進去不會被當成授權：啟動時是 `RUNTIME_ERROR`、不送 ready。
 
 ### 5.9 session 中斷之後怎麼追溯
-
-<!-- B6: verify each command against the vm-target run before merge -->
 
 - 沒有 `session_end`：session 沒有正常結束（container 被殺、deploy node 當機、ssh 被切斷後 container 仍在等）。
 - 有 `call_start` 沒有 `call_end`：指令**可能已經在主機上執行**，結果不明。到該主機的 `journalctl`／`auth.log` 與 `last` 查那個時間點
@@ -430,6 +431,7 @@ docker run --rm --pull never --log-driver none --entrypoint /usr/local/bin/pilot
 | `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: <原因碼>` | deploy node 不授權這個 raw session；原因碼與處理方式見 §5.8 |
 | `REMOTE_REJECTED: RAW_NOT_AUTHORIZED: ansible_unsupported` | deploy node 的 ansible-core 不是支援的 series，或讀不到版本；見 §5.8。grant 沒有被用掉，換 image 後可以用同一個 grant |
 | 工具錯誤 `raw_not_authorized`，訊息以 `command_refused` 開頭（指令沒有執行） | 指令長度大於 16384 位元組、含 NUL 或不是合法的 UTF-8；訊息的第二段（`too_long`、`nul`、`not_utf8`）說是哪一種；見 §5.1 |
+| 回應 `failed: true`、`command_start_failed: true`、`rc_known: false`、`outcome: "unknown"`（不是工具錯誤） | 指令沒有啟動：切出來的第一個詞在受管主機上不是可以執行的程式（常見：沿用 `chdir=…`、`stdin=…` 這類 `key=value` 寫法，或把指令寫成 JSON 物件；它們現在是一般的引數文字）。這不是成功：`rc_known` 為 `false` 時 `rc` 欄位不可信（工具填 0），要看 `command_start_failed`、`launcher_rc` 與 `message`；要換目錄寫 `env -C <目錄> <指令>`；見 §5.1 |
 | 工具錯誤 `invalid_param`，訊息 `command must not be empty`（指令沒有執行） | 指令是空字串或只有空白：工具在進 gate 之前就拒絕（不進 gate，不是 `command_refused`），沒有 `call_denied`，也沒有任何稽核事件；見 §5.1 |
 | `REMOTE_REJECTED: COMMAND_INVALID`（raw，提示跑 doctor） | deploy node 的 image 不認得 raw 模式；見 §5.10 |
 | `CHANGESET_CONFLICT` | `--into` 不是乾淨的最上層 clone、origin 不同、HEAD 在 base 之後改過同一個檔案，或新增的路徑在 clone 裡已經存在（目錄，或 macOS 上大小寫／Unicode 拼法不同的同名檔） |
@@ -460,10 +462,11 @@ pilot vm-target down --name <vm>
 `<fixture-vars.json>` 的欄位見 fixture 檔頭（image tarball、image tag、client 與 managed-host 的公鑰、managed-host
 私鑰路徑），全部用測試值。
 
+`TestE2E*` 在同一個 deploy node 重跑之前，要先清掉 `<env-root>/<env>/.pilot-data/mcp/sessions/`：`TestE2EEditChangesAndAStrandedSession`
+刻意留下一個被切斷的 session，下一輪 observe 的測試會因為 `sessions` 目錄不為空而失敗。每次最好用全新的 node。
+
 raw 模式的端對端（同一個 vm-target 與同一組環境變數；測試機需要 `ssh-keygen`，grant 由測試簽章，並以 `<root-alias>` 安裝到
 deploy node 的 `.vault/mcp-raw/`，root 擁有、目錄 0755、檔案 0644，測試結束後移除）：
-
-<!-- B6: verify each command against the vm-target run before merge -->
 
 ```bash
 PILOT_MCP_E2E=1 PILOT_MCP_E2E_SSH_CONFIG=<ssh-config> PILOT_MCP_E2E_SSH_HOST=<alias> \
