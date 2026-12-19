@@ -1,0 +1,37 @@
+[
+  {
+    "Name": "/pilot-dcgm-exporter",
+    "RestartCount": 0,
+    "State": {
+      "Status": "exited",
+      "Running": false,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "ExitCode": 128,
+      "Error": "failed to create task for container: failed to initialize logging driver: dial tcp 127.0.0.1:1514: connect: connection refused",
+      "StartedAt": "2026-11-12T03:20:42.022650397Z",
+      "FinishedAt": "2026-12-04T01:22:51.021771571Z",
+      "Health": {
+        "Status": "unhealthy"
+      }
+    },
+    "HostConfig": {
+      "RestartPolicy": {
+        "Name": "always",
+        "MaximumRetryCount": 0
+      },
+      "PortBindings": {
+        "8080/tcp": [
+          {
+            "HostIp": "192.0.2.10",
+            "HostPort": "8081"
+          }
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {}
+    }
+  }
+]

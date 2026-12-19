@@ -132,6 +132,8 @@ var rawHostVarsReaders = map[string]listingSite{
 		reason: "the diagnose tools read ansible_become from a network-check listing (the one Ansible writes) to describe a run, not to act (issue #455)"},
 	"cmd/pilot/cmd/mcp_diagnose_tools.go::diagnoseLoginHandler": {class: listingUnmasked,
 		reason: "the diagnose tools find the roster file path in a network-check listing (the one Ansible writes) to describe a run (issue #455)"},
+	"cmd/pilot/cmd/mcp_diagnose_composite_tools.go::diagnoseComponentHandler": {class: listingUnmasked,
+		reason: "pilot_diagnose_component hands the host's variables to diagnose.NewComponentSpec, which reads one value from them to act on: the component's listen port (dcgm_exporter_port), which goes into the `ss` probe the diagnosis runs on the host. The listing is the one resolveNetworkCheckInventory has Ansible write (ansible.InventoryArgs, `--output /dev/stdout`), so the port is the real one under ansible-core 2.22 (issue #455). A value that holds the placeholder anyway (an Ansible that masks that channel too), a template or anything that is not a TCP port leaves the port unresolved: the listen section is `unknown`, its reason names the cause without echoing the value, and no `ss` step is built (TestDiagnoseComponentHandler_DCGMListen, internal/diagnose TestResolveListenPort)"},
 	"cmd/pilot/cmd/edit_actions_registry.go::validateHostVarsMap": {class: listingOther,
 		reason: "not a listing: HostVars here is the field of an edit-scenario step"},
 	"cmd/pilot/cmd/edit_automation_driver.go::(*automationDriver).resolveRoleChangeFollowUp": {class: listingOther,

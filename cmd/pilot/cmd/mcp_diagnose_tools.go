@@ -374,6 +374,16 @@ func realDiagnoseAdHocRunner() diagnose.AdHocRunner {
 			command.Env = os.Environ()
 		}
 		command.Env = append(command.Env, "ANSIBLE_LOAD_CALLBACK_PLUGINS=1", "ANSIBLE_STDOUT_CALLBACK=ansible.posix.json")
+		// The JSON callback prints the whole result of the step, and with the
+		// runtime's ANSIBLE_LOG_PATH Ansible writes that document to ansible.log
+		// verbatim. A diagnose step can read what the log's name-based redaction
+		// does not mask: `docker inspect` carries Config.Env (an SNMP community or
+		// username, kept under names that are not password-like) and `docker logs`
+		// the container's own output. The result reaches the caller through the MCP
+		// output and the audit record, which hold a projection of it; the
+		// controller log gets none (issue #632). Before HoldCommandLog, which reads
+		// the log path of the command's environment.
+		keepValuesOutOfAnsibleLog(command)
 		var stdout, stderr strings.Builder
 		command.Stdout = &stdout
 		command.Stderr = &stderr
@@ -431,7 +441,9 @@ type diagnoseStepEvidence struct {
 func stepEvidenceList(results []diagnose.StepResult) []diagnoseStepEvidence {
 	out := make([]diagnoseStepEvidence, len(results))
 	for i, r := range results {
-		ev := commandEvidence(r.Result)
+		// EvidenceView keeps a step's raw output out of evidence when it
+		// holds more than the diagnosis reports (docker inspect's Config.Env).
+		ev := commandEvidence(diagnose.EvidenceView(r))
 		ev.ID, ev.Description = r.Step.ID, r.Step.Description
 
 		out[i] = ev
@@ -456,7 +468,7 @@ type diagnoseStepAudit struct {
 func stepAuditList(results []diagnose.StepResult) []diagnoseStepAudit {
 	out := make([]diagnoseStepAudit, len(results))
 	for i, r := range results {
-		ev := commandEvidence(r.Result)
+		ev := commandEvidence(diagnose.EvidenceView(r))
 		ev.ID, ev.Description = r.Step.ID, r.Step.Description
 		if !r.Result.HasCommandResult() && ev.Error == "" {
 			var redacted, truncated bool

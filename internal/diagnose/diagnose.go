@@ -26,6 +26,14 @@ type Step struct {
 	Description string
 	Module      string
 	Command     string
+	// Evidence says how the step's output may appear in evidence (the MCP
+	// response's steps[] and the persisted audit record). The zero value is
+	// the raw output; a step whose raw output holds more than its diagnosis
+	// reports (docker inspect carries Config.Env) names a projection, applied
+	// by EvidenceView.
+	Evidence EvidenceKind
+	// Subject names what an Evidence projection is about (the container).
+	Subject string
 }
 
 // StepResult pairs a Step with what actually happened when it ran.
