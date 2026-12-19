@@ -25,11 +25,12 @@ import (
 var version = "dev"
 
 var (
-	flagProfile string
-	flagImage   string
-	flagJSON    bool
-	flagSession string
-	flagInto    string
+	flagProfile  string
+	flagImage    string
+	flagJSON     bool
+	flagSession  string
+	flagInto     string
+	flagRawGrant string
 )
 
 func main() {
@@ -90,6 +91,7 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 	connect.Flags().StringVar(&flagImage, "image", "", "pilot-cli image as <repository>:<tag> (overrides target.image)")
+	connect.Flags().StringVar(&flagRawGrant, "raw-grant", "", "id of the one-use grant a raw session claims (required with a mode: raw profile, refused otherwise); the grant itself is installed on the deploy node, not sent from here")
 
 	doctor := &cobra.Command{
 		Use:   "doctor",
@@ -177,7 +179,11 @@ func newRootCmd() *cobra.Command {
 				return err
 			}
 			for _, r := range records {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s  %-20s %-8s %-7s %s  %s\n", r.Time.Format("2006-01-02 15:04:05Z"), r.Profile, r.Env, r.Mode, r.SessionID, r.CommitSHA)
+				line := fmt.Sprintf("%s  %-20s %-8s %-7s %s  %s", r.Time.Format("2006-01-02 15:04:05Z"), r.Profile, r.Env, r.Mode, r.SessionID, r.CommitSHA)
+				if r.RawGrant != "" {
+					line += "  raw-grant " + r.RawGrant
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), line)
 			}
 			return nil
 		},
@@ -229,7 +235,7 @@ func options(cmd *cobra.Command) (*mcpclient.Options, error) {
 		return nil, &mcpclient.Error{Code: mcpclient.CodeProfileInvalid, Msg: err.Error()}
 	}
 	return &mcpclient.Options{
-		ProfileName: flagProfile, Profile: p, Image: flagImage,
+		ProfileName: flagProfile, Profile: p, Image: flagImage, RawGrant: flagRawGrant,
 		Stdin: cmd.InOrStdin(), Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr(),
 		CacheDir: cacheDir, StatePath: statePath,
 		ClientVersion: version, ClientUser: mcpclient.CurrentUser(),

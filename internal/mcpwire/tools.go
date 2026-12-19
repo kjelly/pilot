@@ -6,19 +6,33 @@ import (
 	"strings"
 )
 
-// RequiredTools lists tools every remote session of mode must expose.
+// DiagnoseRunTool is the caller-supplied command tool only a raw session
+// exposes.
+const DiagnoseRunTool = "pilot_diagnose_run"
+
+// RequiredTools lists tools every remote session of mode must expose. A raw
+// session has the observe set plus pilot_diagnose_run; it never gets
+// pilot_edit_apply.
 func RequiredTools(mode string) []string {
 	tools := []string{"pilot_edit_inspect", "pilot_edit_plan", "pilot_diagnose_sudo"}
-	if mode == ModeEdit {
+	switch mode {
+	case ModeEdit:
 		tools = append(tools, "pilot_edit_apply")
+	case ModeRaw:
+		tools = append(tools, DiagnoseRunTool)
 	}
 	return tools
 }
 
-// ForbiddenTools lists tools no remote session of mode may expose.
+// ForbiddenTools lists tools no remote session of mode may expose. Raw
+// does not open workspace writes, active probes or repair
+// (ForbiddenToolPrefix): only pilot_diagnose_run is added to observe.
 func ForbiddenTools(mode string) []string {
-	tools := []string{"pilot_diagnose_run", "pilot_diagnose_snmp_probe"}
-	if mode == ModeObserve {
+	tools := []string{"pilot_diagnose_snmp_probe"}
+	if mode != ModeRaw {
+		tools = append(tools, DiagnoseRunTool)
+	}
+	if mode == ModeObserve || mode == ModeRaw {
 		tools = append(tools, "pilot_edit_apply")
 	}
 	return tools

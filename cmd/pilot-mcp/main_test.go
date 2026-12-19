@@ -173,3 +173,100 @@ func gone(pid int) bool {
 	fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
 	return len(fields) > 0 && fields[0] == "Z"
 }
+
+// runCLI runs the pilot-mcp CLI in cliEnv's environment and returns its exit
+// status and stderr.
+func runCLI(t *testing.T, env []string, args ...string) (int, string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.Env = env
+	cmd.Dir = t.TempDir()
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	cmd.Stdin = strings.NewReader("")
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, stderr.String()
+	case errors.As(err, &exitErr):
+		return exitErr.ExitCode(), stderr.String()
+	}
+	t.Fatalf("run %v: %v", args, err)
+	return -1, ""
+}
+
+// --raw-grant is the only way a grant id reaches the deploy node, and only a
+// raw profile takes it: the flag and the profile's mode must agree, and when
+// they do not the CLI exits 2 (PROFILE_INVALID) before it runs ssh for the
+// session.
+func TestCLIRawGrantFlagAndProfileModeMustAgree(t *testing.T) {
+	grant := strings.Repeat("0a", 16)
+	cases := []struct {
+		name, mode string
+		args       []string
+		exit       int
+		sent       bool // the session command reached ssh, carrying the grant
+	}{
+		{"raw profile with a grant", "raw", []string{"--raw-grant", grant}, 7, true},
+		{"raw profile without a grant", "raw", nil, 2, false},
+		{"raw profile with a malformed grant", "raw", []string{"--raw-grant", "not-a-grant"}, 2, false},
+		{"observe profile with a grant", "observe", []string{"--raw-grant", grant}, 2, false},
+		{"edit profile with a grant", "edit", []string{"--raw-grant", grant}, 2, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The stand-in deploy node records the session command and exits as
+			// a pilot that is not there.
+			env, pidFile := cliEnv(t, tc.mode, "printf '%s\\n' \"$*\" >> \"$PID_FILE.args\"\nexit 66")
+			exit, stderr := runCLI(t, env, append([]string{"connect", "--profile", "p"}, tc.args...)...)
+			if exit != tc.exit {
+				t.Fatalf("exit = %d, want %d\nstderr: %s", exit, tc.exit, stderr)
+			}
+			argv, err := os.ReadFile(pidFile + ".args")
+			if tc.sent {
+				if err != nil || !strings.Contains(string(argv), "'--mode' 'raw'") || !strings.Contains(string(argv), "'--raw-grant' '"+grant+"'") {
+					t.Fatalf("ssh command = %q, %v", argv, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ssh ran the session for a refused request: %s", argv)
+			}
+			if !strings.Contains(stderr, "PROFILE_INVALID") {
+				t.Fatalf("stderr = %q", stderr)
+			}
+		})
+	}
+}
+
+// `pilot-mcp sessions` shows the grant a raw session claimed, and nothing
+// extra on the other modes' lines.
+func TestCLISessionsListShowsTheRawGrant(t *testing.T) {
+	grant := strings.Repeat("0a", 16)
+	env, _ := cliEnv(t, "raw", "exit 66")
+	var state string
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "XDG_STATE_HOME="); ok {
+			state = v
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(state, "pilot-mcp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	records := `{"time":"2026-12-19T01:00:00Z","profile":"p","env":"prod","image":"pilot-cli:test","mode":"raw","session_id":"` + strings.Repeat("c", 32) + `","commit_sha":"abc","content_digest":"d","raw_grant":"` + grant + `"}` + "\n" +
+		`{"time":"2026-12-19T02:00:00Z","profile":"p","env":"prod","image":"pilot-cli:test","mode":"observe","session_id":"` + strings.Repeat("d", 32) + `","commit_sha":"abc","content_digest":"d"}` + "\n"
+	if err := os.WriteFile(filepath.Join(state, "pilot-mcp", "sessions.jsonl"), []byte(records), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "sessions", "--profile", "p")
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 2 || !strings.HasSuffix(lines[0], "raw-grant "+grant) || strings.Contains(lines[1], "raw-grant") {
+		t.Fatalf("sessions output:\n%s", out)
+	}
+}

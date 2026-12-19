@@ -2,6 +2,7 @@ package mcpclient
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +34,14 @@ func TestMain(m *testing.M) {
 func fakeSSH(scenario string) int {
 	if log := os.Getenv("PILOT_MCP_FAKE_SSH_LOG"); log != "" {
 		_ = os.WriteFile(log, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
+	}
+	// One line per invocation, so a test can tell one ssh from two: a raw
+	// grant is used up by the first.
+	if count := os.Getenv("PILOT_MCP_FAKE_SSH_COUNT"); count != "" {
+		if f, err := os.OpenFile(count, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
+			fmt.Fprintln(f, scenario, os.Args[len(os.Args)-1])
+			f.Close()
+		}
 	}
 	switch scenario {
 	case "exit255":
@@ -78,7 +87,16 @@ func fakeSSH(scenario string) int {
 			}
 		}
 	case "version":
+		// An image from before raw mode: no "modes".
 		fmt.Printf(`{"protocol":%q,"pilot_binary_sha256":%q}`+"\n", mcpwire.Protocol, strings.Repeat("ab", 32))
+		return 0
+	case "version-no-raw":
+		data, _ := json.Marshal(mcpwire.Version{Protocol: mcpwire.Protocol, PilotBinarySHA256: strings.Repeat("ab", 32), Modes: []string{mcpwire.ModeObserve, mcpwire.ModeEdit}})
+		fmt.Println(string(data))
+		return 0
+	case "version-modes":
+		data, _ := json.Marshal(mcpwire.Version{Protocol: mcpwire.Protocol, PilotBinarySHA256: strings.Repeat("ab", 32), Modes: mcpwire.Modes})
+		fmt.Println(string(data))
 		return 0
 	}
 	br := bufio.NewReader(os.Stdin)
@@ -97,6 +115,13 @@ func fakeSSH(scenario string) int {
 	case "reject":
 		fmt.Fprint(os.Stderr, mcpwire.ErrorLine(mcpwire.CodeEnvMismatch, "host web-1 has env prod, this session is staging"))
 		return 65
+	case "raw-denied":
+		fmt.Fprint(os.Stderr, mcpwire.ErrorLine(mcpwire.CodeRawNotAuthorized, "grant_already_used: grant claimed by session "+strings.Repeat("e", 32)))
+		return 65
+	case "old-image":
+		// What an image from before raw mode says to --mode raw / --raw-grant.
+		fmt.Fprint(os.Stderr, mcpwire.ErrorLine(mcpwire.CodeCommandInvalid, "unknown flag: --raw-grant"))
+		return 64
 	case "noise", "echo", "wrong-mode":
 		if scenario == "noise" {
 			fmt.Println("Welcome to the deploy node")
@@ -106,7 +131,8 @@ func fakeSSH(scenario string) int {
 			mode = mcpwire.ModeEdit
 		}
 		line, _ := mcpwire.FormatReady(mcpwire.Ready{Protocol: mcpwire.Protocol, SessionID: strings.Repeat("c", 32),
-			Mode: mode, Env: os.Getenv("PILOT_MCP_FAKE_ENV"), CommitSHA: "fake", Files: 1})
+			Mode: mode, Env: os.Getenv("PILOT_MCP_FAKE_ENV"), CommitSHA: "fake", Files: 1,
+			RawGrant: os.Getenv("PILOT_MCP_FAKE_RAW_GRANT")})
 		// Write the ready line and the first MCP reply in one write, so
 		// the client must forward bytes it buffered past the ready line.
 		fmt.Print(line + "early\n")

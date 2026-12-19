@@ -40,12 +40,19 @@ func envMount(t TargetConfig, name, target string, readonly bool) []string {
 
 // sessionCommand is the container command for one MCP session. It mounts
 // only the profile's environment: its .vault read-only and its data dir.
-func sessionCommand(t TargetConfig, image, mode string) []string {
+// rawGrant is the grant id of a raw session and is passed only then: the
+// other modes never carry the flag, so an older image sees the command it
+// always saw. The grant itself is never sent; the deploy node reads it from
+// its own .vault.
+func sessionCommand(t TargetConfig, image, mode, rawGrant string) []string {
 	args := dockerBase(t, true)
 	args = append(args, envMount(t, ".vault", mcpwire.ContainerVaultDir, true)...)
 	args = append(args, envMount(t, ".pilot-data", mcpwire.ContainerDataDir, false)...)
 	args = append(args, "--entrypoint", mcpwire.ContainerPilotBinary, image,
 		"mcp", "remote", "session", "--protocol", mcpwire.ProtocolFlag, "--mode", mode, "--env", t.Env)
+	if mode == mcpwire.ModeRaw {
+		args = append(args, "--raw-grant", rawGrant)
+	}
 	return args
 }
 

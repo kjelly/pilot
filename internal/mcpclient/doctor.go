@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,6 +52,12 @@ func (readCloser) Close() error { return nil }
 
 // Doctor runs the layered checks of spec §5.5 without calling any tool.
 // Once a step fails, the rest are skipped.
+//
+// A raw profile runs profile, git, snapshot (whose detail is the
+// content_digest a grant pins), remote-version and raw-mode, which checks
+// the modes the image reports. It starts no session and lists no tools:
+// a raw session is one-use, so a health check must not spend a grant (spec
+// D10).
 func Doctor(ctx context.Context, o *Options) *Report {
 	img, _ := o.image()
 	rep := &Report{Profile: o.ProfileName, Env: o.Profile.Target.Env, Image: img, Mode: o.Profile.Mode}
@@ -102,16 +109,30 @@ func Doctor(ctx context.Context, o *Options) *Report {
 			return "", err
 		}
 		rep.ContentDigest = snap.Manifest.ContentDigest
+		if o.Profile.Mode == mcpwire.ModeRaw {
+			return fmt.Sprintf("%d files, %d bytes, content_digest %s", len(snap.Manifest.Files), len(snap.Framed), snap.Manifest.ContentDigest), nil
+		}
 		return fmt.Sprintf("%d files, %d bytes", len(snap.Manifest.Files), len(snap.Framed)), nil
 	})
+	var version mcpwire.Version
 	step("remote-version", func() (string, error) {
 		v, err := remoteVersion(ctx, o, img)
 		if err != nil {
 			return "", err
 		}
+		version = v
 		rep.PilotBinarySHA256 = v.PilotBinarySHA256
 		return "pilot " + v.PilotBinarySHA256[:12] + " speaks " + v.Protocol, nil
 	})
+	if o.Profile.Mode == mcpwire.ModeRaw {
+		step("raw-mode", func() (string, error) {
+			if !slices.Contains(version.Modes, mcpwire.ModeRaw) {
+				return "", &Error{Code: CodeRemoteRejected, Msg: fmt.Sprintf("the deploy node's image does not serve raw sessions (it reports modes %v); update the pilot-cli image there", version.Modes)}
+			}
+			return "image serves modes " + strings.Join(version.Modes, ", ") + "; no session was started", nil
+		})
+		return rep
+	}
 	var proc *sshProc
 	step("session", func() (string, error) {
 		p, ready, _, err := startSession(ctx, o)

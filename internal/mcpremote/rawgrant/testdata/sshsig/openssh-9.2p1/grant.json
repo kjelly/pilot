@@ -1,0 +1,1 @@
+{"schema":"pilot-mcp-raw-grant/v1","id":"00112233445566778899aabbccddeeff","env":"prod","principal":"alice@example.invalid","hosts":["web-1"],"content_digest":"0000000000000000000000000000000000000000000000000000000000000000","not_before":"2026-12-19T00:00:00Z","not_after":"2026-12-19T01:00:00Z","reason":"fixture"}

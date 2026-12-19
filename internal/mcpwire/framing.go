@@ -51,6 +51,10 @@ type Ready struct {
 	ContentDigest     string `json:"content_digest"`
 	Files             int    `json:"files"`
 	PilotBinarySHA256 string `json:"pilot_binary_sha256"`
+	// RawGrant and RawNotAfter are set only for a raw session: the grant id
+	// the deploy node claimed and when that grant ends (RFC 3339, UTC).
+	RawGrant    string `json:"raw_grant,omitempty"`
+	RawNotAfter string `json:"raw_not_after,omitempty"`
 }
 
 // FormatReady renders the ready line, including its newline.
@@ -82,4 +86,7 @@ func ParseReady(line string) (Ready, error) {
 type Version struct {
 	Protocol          string `json:"protocol"`
 	PilotBinarySHA256 string `json:"pilot_binary_sha256"`
+	// Modes lists the session modes the image serves. An image from before
+	// raw mode leaves it out, which is how pilot-mcp doctor tells it apart.
+	Modes []string `json:"modes,omitempty"`
 }

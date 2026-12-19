@@ -619,3 +619,30 @@ func TestCollectEditSessions(t *testing.T) {
 		t.Fatalf("stranded edited session = %+v %v %v, want ended", st, ok, err)
 	}
 }
+
+// Until a session can start a raw gate, a raw request is refused before it
+// reads the snapshot or creates anything, and with the code a client maps to
+// "this deploy node did not authorize it": it must never become a session
+// that reports mode raw and serves observe tools.
+func TestRunSessionRefusesRawUntilItHasAGate(t *testing.T) {
+	fs := newFakeSession(t, mcpwire.ModeRaw, "prod", nil)
+	fs.cfg.Stdin = bytes.NewReader(snapshot(t, "prod", sessionFiles("prod")))
+	err := RunSession(context.Background(), fs.cfg)
+	if CodeOf(err) != mcpwire.CodeRawNotAuthorized {
+		t.Fatalf("RunSession = %v", err)
+	}
+	if fs.stdout.Len() != 0 || fs.served.Transport != nil {
+		t.Fatalf("a refused raw request produced output %q or served MCP", fs.stdout.String())
+	}
+	if entries, _ := os.ReadDir(fs.cfg.TmpDir); len(entries) != 0 {
+		t.Fatalf("a refused raw request left %d entries", len(entries))
+	}
+	// Control: the other two modes still start.
+	for _, mode := range []string{mcpwire.ModeObserve, mcpwire.ModeEdit} {
+		ok := newFakeSession(t, mode, "prod", nil)
+		ok.cfg.Stdin = bytes.NewReader(snapshot(t, "prod", sessionFiles("prod")))
+		if err := RunSession(context.Background(), ok.cfg); err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+	}
+}

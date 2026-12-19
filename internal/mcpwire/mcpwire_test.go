@@ -1,6 +1,8 @@
 package mcpwire
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,7 +99,7 @@ func TestErrorLineRoundTripAndExitCodes(t *testing.T) {
 	if _, _, ok := ParseErrorLine("panic: boom\ngoroutine 1"); ok {
 		t.Error("panic text parsed as an error line")
 	}
-	cases := map[string]int{CodeCommandInvalid: 64, CodeProtocolUnsupported: 64, CodeEnvMismatch: 65, CodeChangesetInvalid: 65, CodeRuntimeError: 66}
+	cases := map[string]int{CodeCommandInvalid: 64, CodeProtocolUnsupported: 64, CodeEnvMismatch: 65, CodeChangesetInvalid: 65, CodeRuntimeError: 66, CodeRawNotAuthorized: 65}
 	for c, want := range cases {
 		if got := ExitCode(c); got != want {
 			t.Errorf("ExitCode(%s) = %d, want %d", c, got, want)
@@ -216,5 +218,110 @@ func TestCheckTools(t *testing.T) {
 	observe["pilot_edit_apply"] = true
 	if err := CheckTools(ModeObserve, observe); err == nil {
 		t.Error("observe with pilot_edit_apply accepted")
+	}
+}
+
+// Raw mode is wire-visible in four places: the mode list, the grant id
+// pattern, the ready line and the version document. Each has a case that
+// must pass and a case that must not.
+func TestRawModeAndGrantIDValidators(t *testing.T) {
+	for _, m := range []string{ModeObserve, ModeEdit, ModeRaw} {
+		if !ValidMode(m) {
+			t.Errorf("mode %q rejected", m)
+		}
+	}
+	for _, m := range []string{"", "repair", "RAW", "raw ", "Observe", "diagnose"} {
+		if ValidMode(m) {
+			t.Errorf("mode %q accepted", m)
+		}
+	}
+	if !slices.Equal(Modes, []string{"observe", "edit", "raw"}) {
+		t.Errorf("Modes = %v", Modes)
+	}
+	if !ValidGrantID(strings.Repeat("0a", 16)) {
+		t.Error("a 32-hex grant id was rejected")
+	}
+	for _, bad := range []string{"", "abc", strings.Repeat("A", 32), strings.Repeat("0a", 16) + "0", strings.Repeat("0a", 15) + "0", "../" + strings.Repeat("0", 29), strings.Repeat("0a", 15) + "0g", strings.Repeat("0a", 16) + "\n"} {
+		if ValidGrantID(bad) {
+			t.Errorf("grant id %q accepted", bad)
+		}
+	}
+}
+
+func TestCheckToolsRaw(t *testing.T) {
+	raw := func(extra ...string) map[string]bool {
+		names := map[string]bool{"pilot_edit_inspect": true, "pilot_edit_plan": true, "pilot_diagnose_sudo": true, "pilot_diagnose_run": true}
+		for _, e := range extra {
+			names[e] = true
+		}
+		return names
+	}
+	if err := CheckTools(ModeRaw, raw()); err != nil {
+		t.Fatalf("raw set rejected: %v", err)
+	}
+	// What a raw session must never gain: workspace writes, active probes, repair.
+	for _, extra := range []string{"pilot_edit_apply", "pilot_diagnose_snmp_probe", "pilot_repair_plan", "pilot_repair_apply"} {
+		if err := CheckTools(ModeRaw, raw(extra)); err == nil || !strings.Contains(err.Error(), extra) {
+			t.Errorf("raw with %s: %v", extra, err)
+		}
+	}
+	missing := raw()
+	delete(missing, "pilot_diagnose_run")
+	if err := CheckTools(ModeRaw, missing); err == nil || !strings.Contains(err.Error(), "missing pilot_diagnose_run") {
+		t.Errorf("raw without pilot_diagnose_run: %v", err)
+	}
+	// pilot_diagnose_run stays forbidden everywhere else.
+	for _, mode := range []string{ModeObserve, ModeEdit} {
+		names := map[string]bool{"pilot_edit_inspect": true, "pilot_edit_plan": true, "pilot_diagnose_sudo": true, "pilot_diagnose_run": true}
+		if mode == ModeEdit {
+			names["pilot_edit_apply"] = true
+		}
+		if err := CheckTools(mode, names); err == nil || !strings.Contains(err.Error(), "unexpected pilot_diagnose_run") {
+			t.Errorf("%s with pilot_diagnose_run: %v", mode, err)
+		}
+	}
+	// The observe and edit lists did not change.
+	if !slices.Equal(RequiredTools(ModeObserve), []string{"pilot_edit_inspect", "pilot_edit_plan", "pilot_diagnose_sudo"}) ||
+		!slices.Equal(RequiredTools(ModeEdit), []string{"pilot_edit_inspect", "pilot_edit_plan", "pilot_diagnose_sudo", "pilot_edit_apply"}) ||
+		!slices.Equal(ForbiddenTools(ModeObserve), []string{"pilot_diagnose_snmp_probe", "pilot_diagnose_run", "pilot_edit_apply"}) ||
+		!slices.Equal(ForbiddenTools(ModeEdit), []string{"pilot_diagnose_snmp_probe", "pilot_diagnose_run"}) {
+		t.Errorf("observe/edit lists changed: %v %v %v %v", RequiredTools(ModeObserve), RequiredTools(ModeEdit), ForbiddenTools(ModeObserve), ForbiddenTools(ModeEdit))
+	}
+}
+
+func TestReadyCarriesTheRawGrantOnlyForRawSessions(t *testing.T) {
+	grant := strings.Repeat("0a", 16)
+	line, err := FormatReady(Ready{Protocol: Protocol, SessionID: strings.Repeat("b", 32), Mode: ModeRaw, Env: "prod", RawGrant: grant, RawNotAfter: "2026-12-19T01:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseReady(line)
+	if err != nil || got.Mode != ModeRaw || got.RawGrant != grant || got.RawNotAfter != "2026-12-19T01:00:00Z" {
+		t.Fatalf("ParseReady = %+v, %v", got, err)
+	}
+	// An observe or edit ready line is byte-for-byte what it was before raw mode.
+	plain, err := FormatReady(Ready{Protocol: Protocol, SessionID: strings.Repeat("b", 32), Mode: ModeObserve, Env: "prod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "raw_") {
+		t.Errorf("observe ready line mentions raw: %s", plain)
+	}
+}
+
+func TestVersionModesRoundTripAndOldImagesLeaveThemOut(t *testing.T) {
+	data, err := json.Marshal(Version{Protocol: Protocol, PilotBinarySHA256: strings.Repeat("ab", 32), Modes: Modes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v Version
+	if err := json.Unmarshal(data, &v); err != nil || !slices.Contains(v.Modes, ModeRaw) {
+		t.Fatalf("version = %+v, %v (%s)", v, err, data)
+	}
+	// An image from before raw mode prints no modes: a client decoding it
+	// must see an empty list, never an error and never raw.
+	var old Version
+	if err := json.Unmarshal([]byte(`{"protocol":"`+Protocol+`","pilot_binary_sha256":"`+strings.Repeat("ab", 32)+`"}`), &old); err != nil || len(old.Modes) != 0 {
+		t.Fatalf("old version = %+v, %v", old, err)
 	}
 }

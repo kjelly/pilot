@@ -35,6 +35,9 @@ type Options struct {
 	StatePath     string
 	ClientVersion string
 	ClientUser    string
+	// RawGrant is --raw-grant: the id of the one-use grant a raw session
+	// claims. A raw profile needs it; any other profile refuses it.
+	RawGrant string
 }
 
 func (o *Options) image() (string, error) {
@@ -49,6 +52,38 @@ func (o *Options) image() (string, error) {
 		return "", &Error{Code: CodeProfileInvalid, Msg: "--image: " + err.Error()}
 	}
 	return img, nil
+}
+
+// checkRawGrant ties --raw-grant to the profile's mode: a raw profile needs
+// a well-formed grant id, and a profile of any other mode must not be given
+// one (it would be ignored, which hides a mistake). It runs before Git, SSH
+// or the snapshot, so a refusal costs nothing on the deploy node.
+func (o *Options) checkRawGrant() error {
+	if o.Profile.Mode != mcpwire.ModeRaw {
+		if o.RawGrant != "" {
+			return &Error{Code: CodeProfileInvalid, Msg: fmt.Sprintf("--raw-grant needs a profile with mode %s; this profile's mode is %s", mcpwire.ModeRaw, o.Profile.Mode)}
+		}
+		return nil
+	}
+	switch {
+	case o.RawGrant == "":
+		return &Error{Code: CodeProfileInvalid, Msg: "a raw profile needs --raw-grant <grant id>: a raw session is authorized by a one-use grant the deploy node holds, never by the profile"}
+	case !mcpwire.ValidGrantID(o.RawGrant):
+		return &Error{Code: CodeProfileInvalid, Msg: "--raw-grant must be a grant id (32 lowercase hexadecimal characters)"}
+	}
+	return nil
+}
+
+// rawStartupHint adds what to do when a raw session fails with a code an
+// image from before raw mode gives: it rejects --mode raw or --raw-grant as
+// an unknown flag or value (COMMAND_INVALID).
+func rawStartupHint(o *Options, err *Error) *Error {
+	if o.Profile.Mode != mcpwire.ModeRaw || err == nil || err.RemoteCode != mcpwire.CodeCommandInvalid {
+		return err
+	}
+	hinted := *err
+	hinted.Msg += " (the deploy node's image may not support raw mode; run pilot-mcp doctor, which reports the modes the image serves)"
+	return &hinted
 }
 
 func (o *Options) sshConfig() (string, error) {
@@ -260,6 +295,9 @@ func startSession(ctx context.Context, o *Options) (*sshProc, mcpwire.Ready, *Sn
 
 func startTracked(ctx context.Context, o *Options, trace *Startup) (*sshProc, mcpwire.Ready, *Snapshot, error) {
 	trace.step("image")
+	if err := o.checkRawGrant(); err != nil {
+		return nil, mcpwire.Ready{}, nil, err
+	}
 	image, err := o.image()
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, err
@@ -284,7 +322,10 @@ func startTracked(ctx context.Context, o *Options, trace *Startup) (*sshProc, mc
 	}
 
 	trace.step("ssh_spawn")
-	proc, err := startSSH(o, sessionCommand(o.Profile.Target, image, o.Profile.Mode), true)
+	// Nothing below retries or restarts the session: a raw grant is used up
+	// the moment the deploy node claims it, so a second ssh could never
+	// succeed and must not even be tried.
+	proc, err := startSSH(o, sessionCommand(o.Profile.Target, image, o.Profile.Mode, o.RawGrant), true)
 	if err != nil {
 		return nil, mcpwire.Ready{}, nil, err
 	}
@@ -326,7 +367,7 @@ func startTracked(ctx context.Context, o *Options, trace *Startup) (*sshProc, mc
 			return nil, mcpwire.Ready{}, nil, err
 		}
 		if exit != 0 {
-			return nil, mcpwire.Ready{}, nil, remoteFailure(exit, proc.stderr.String())
+			return nil, mcpwire.Ready{}, nil, rawStartupHint(o, remoteFailure(exit, proc.stderr.String()))
 		}
 		return nil, mcpwire.Ready{}, nil, &Error{Code: CodeRemoteRuntime, Msg: "the remote ended before the session started"}
 	}
@@ -335,9 +376,15 @@ func startTracked(ctx context.Context, o *Options, trace *Startup) (*sshProc, mc
 		proc.stop()
 		return nil, mcpwire.Ready{}, nil, &Error{Code: CodeRemoteRejected, Msg: fmt.Sprintf("deploy node started a %s session for %s, the profile asks for %s/%s", r.Mode, r.Env, o.Profile.Mode, o.Profile.Target.Env)}
 	}
+	// o.RawGrant is empty unless the profile is raw, so a session that
+	// reports a grant the client did not ask for is refused too.
+	if r.RawGrant != o.RawGrant {
+		proc.stop()
+		return nil, mcpwire.Ready{}, nil, &Error{Code: CodeRemoteRejected, Msg: fmt.Sprintf("deploy node started a session on grant %q, this connection asked for %q", r.RawGrant, o.RawGrant)}
+	}
 	if err := appendRecord(o.StatePath, Record{
 		Time: time.Now().UTC(), Profile: o.ProfileName, Env: r.Env, Image: image, Mode: r.Mode,
-		SessionID: r.SessionID, CommitSHA: r.CommitSHA, ContentDigest: r.ContentDigest,
+		SessionID: r.SessionID, CommitSHA: r.CommitSHA, ContentDigest: r.ContentDigest, RawGrant: r.RawGrant,
 	}); err != nil {
 		fmt.Fprintf(o.Stderr, "pilot-mcp: warning: could not record the session: %v\n", err)
 	}

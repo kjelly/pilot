@@ -76,6 +76,13 @@ func RunSession(ctx context.Context, cfg *Config) error {
 	if !mcpwire.ValidEnv(cfg.Env) {
 		return errorf(mcpwire.CodeCommandInvalid, "invalid --env %q", cfg.Env)
 	}
+	if cfg.Mode == mcpwire.ModeRaw {
+		// Raw sessions are authorized by a verified one-use grant
+		// (internal/mcpremote/rawgrant). Until the session starts one, a
+		// raw request must not become an ungated session that merely
+		// reports the raw mode.
+		return errorf(mcpwire.CodeRawNotAuthorized, "raw_not_configured: this pilot mcp remote does not start raw sessions yet")
+	}
 	id, err := newSessionID()
 	if err != nil {
 		return errorf(mcpwire.CodeRuntimeError, "session id: %v", err)
