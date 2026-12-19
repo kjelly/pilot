@@ -26,6 +26,17 @@ groupVars:
   - {name: dcgm_exporter_basic_auth_password, type: string, required: true, secret: true}
 endpoints:
   - {name: metrics, scheme: http, port: 9400}
+# pilot_diagnose_component (kjelly/pilot#632).  No `readiness`: the exporter
+# sits behind Basic Auth (an unauthenticated probe answers 401, which would
+# read as "not ready") and its host port is the dcgm_exporter_port variable,
+# which a fixed readiness URL cannot follow.  The host port is checked by
+# `listen` instead, from the host's own dcgm_exporter_port value.
+diagnostics:
+  runtime: {kind: docker, name: pilot-dcgm-exporter}
+  logs: {source: docker, lookback: 30m}
+  listen: {endpoint: metrics, portVar: dcgm_exporter_port}
+  accelerator: {kind: nvidia}
+  verifySpec: docs/verification/dcgm-exporter.md
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

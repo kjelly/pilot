@@ -138,15 +138,21 @@ func TestDiagnoseComponentHandler_AlertmanagerSuccessBuildsOutput(t *testing.T) 
 	requireRealAnsible(t)
 	t.Setenv("PILOT_ROOT", repoRootForTest(t))
 	inv := writeDiagnoseFixtureInventory(t)
+	// The runtime-state command is a plain `docker inspect` (no Go-template
+	// format: Ansible templates an ad-hoc string before running it, so the old
+	// `-f '{{.State.Status}}'` never reached docker) and the log read has no
+	// `2>&1` (docker's own stderr is read separately). Only these exact
+	// commands are answered, so a regression to the old strings fails here.
+	inspect := strings.ReplaceAll(dcgmFixture(t, "inspect-running.json"), "/pilot-dcgm-exporter", "/pilot-alertmanager")
 	fake := &diagnoseFakeRunner{byCommand: map[string]func() (string, int, error){
-		"docker inspect -f '{{.State.Status}}' 'pilot-alertmanager' 2>/dev/null || echo absent": func() (string, int, error) {
-			return diagnoseOKDoc(t, "web1", 0, "running"), 0, nil
+		"docker inspect --type container pilot-alertmanager": func() (string, int, error) {
+			return diagnoseOKDoc(t, "web1", 0, inspect), 0, nil
 		},
 		"curl -sS -G http://127.0.0.1:9093/-/ready -w '\\nHTTP_STATUS:%{http_code}'": func() (string, int, error) {
 			return diagnoseOKDoc(t, "web1", 0, "\nHTTP_STATUS:200"), 0, nil
 		},
-		"docker logs --tail 30 'pilot-alertmanager' 2>&1": func() (string, int, error) {
-			return diagnoseOKDoc(t, "web1", 0, ""), 0, nil
+		"docker logs --timestamps --since 1800s --tail 50 pilot-alertmanager": func() (string, int, error) {
+			return diagnoseDocWithStderr(t, "web1", 0, "", dcgmFixture(t, "docker-logs.stderr")), 0, nil
 		},
 	}}
 	handler := diagnoseComponentHandler(baseDiagnoseOpts(t, inv, fake.run))
@@ -165,6 +171,10 @@ func TestDiagnoseComponentHandler_AlertmanagerSuccessBuildsOutput(t *testing.T) 
 	}
 	if !out.RuntimePresent || !out.RuntimeRunning {
 		t.Errorf("runtime present/running = %v/%v", out.RuntimePresent, out.RuntimeRunning)
+	}
+	// A component without listen/accelerator declarations reports neither.
+	if out.Container == nil || out.Container.Status != "ok" || out.Listen != nil || out.Accelerator != nil || out.Logs == nil || len(out.RecentErrorLines) != 4 {
+		t.Errorf("sections = container %+v listen %+v accelerator %+v logs %+v", out.Container, out.Listen, out.Accelerator, out.Logs)
 	}
 }
 

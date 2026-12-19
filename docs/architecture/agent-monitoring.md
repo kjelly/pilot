@@ -161,6 +161,23 @@ point as the narrow `pilot_diagnose_*` tools from Phase 1's design (spec
   three components the design doc names as representative:
   `prometheus`, `alertmanager` (both docker), `detection-engine`
   (systemd, no HTTP readiness endpoint — it has none, spec §5 non-goal).
+  Three optional blocks extend it (kjelly/pilot#632): `logs.lookback` now
+  bounds the docker log read in time (with a line and a byte limit, redacted,
+  truncation flagged), `listen: {endpoint, portVar}` reports the host TCP
+  LISTEN state of the component's port — from the target host's own resolved
+  `portVar` value, never a caller-supplied port — next to Docker's published
+  port mapping as a separate fact, and `accelerator: {kind: nvidia}` reports
+  the kernel module and `nvidia-smi -L` (under `timeout`) separately. Every
+  part of the output carries its own closed `status`, `reason` and `step_ids`;
+  a step that could not be answered makes only its own part `unknown`.
+  `dcgm-exporter` is the first component to declare them
+  (`docs/runbooks/dcgm-exporter.md` §4b). A docker runtime is inspected with
+  `docker inspect --type container <name>` and parsed in Go: an ad-hoc `-a`
+  string is templated by Ansible first, so a `-f '{{ … }}'` format never ran
+  (`TestNoDiagnoseStepCommandHoldsAJinjaDelimiter` forbids a Jinja opener in
+  any diagnose Step command), and the raw inspect document (it holds
+  `Config.Env`) is never put in `steps[]` or the audit record — only its
+  projection is.
 - **`pilot_diagnose_recent_changes`** does NOT introduce a second
   competing change-tracking store. `internal/store`'s existing
   `DeliveryRun`/`ListRuns` (SQLite, one row per `pilot deploy` run) is

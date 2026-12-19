@@ -35,7 +35,7 @@ func TestLintContractsLoadsCanonicalDirectory(t *testing.T) {
 	if !strings.Contains(got, "contracts: 42 component(s) loaded from") {
 		t.Fatalf("output missing summary:\n%s", got)
 	}
-	if !strings.Contains(got, "diagnostics coverage: 6/42 component(s)") {
+	if !strings.Contains(got, "diagnostics coverage: 7/42 component(s)") {
 		t.Fatalf("output missing diagnostics coverage summary:\n%s", got)
 	}
 }

@@ -220,11 +220,30 @@ type RemediationVerification struct {
 // any such key outright, so a generic executor cannot be smuggled in
 // through this metadata even by a future careless edit.
 type Diagnostics struct {
-	Runtime    DiagnosticsRuntime   `yaml:"runtime"`
-	Readiness  DiagnosticsReadiness `yaml:"readiness"`
-	Logs       DiagnosticsLogs      `yaml:"logs"`
-	Artifacts  []DiagnosticArtifact `yaml:"artifacts"`
-	VerifySpec string               `yaml:"verifySpec"`
+	Runtime     DiagnosticsRuntime     `yaml:"runtime"`
+	Readiness   DiagnosticsReadiness   `yaml:"readiness"`
+	Logs        DiagnosticsLogs        `yaml:"logs"`
+	Listen      DiagnosticsListen      `yaml:"listen"`
+	Accelerator DiagnosticsAccelerator `yaml:"accelerator"`
+	Artifacts   []DiagnosticArtifact   `yaml:"artifacts"`
+	VerifySpec  string                 `yaml:"verifySpec"`
+}
+
+// Configured reports whether the contract declares a diagnostics block that
+// pilot_diagnose_component can act on: a runtime, artifacts, a listen port or
+// an accelerator. It is the only definition of that. `pilot contract lint`'s
+// coverage count and the linter's decision to check the block ask it, and so
+// does pilot_diagnose_component's refusal of a component with nothing to
+// check, so a field added to Diagnostics cannot be seen by one of them and
+// missed by the others (the three used to be three different expressions).
+//
+// A block that holds only readiness, logs or verifySpec names things to read
+// about a runtime or an artifact it does not declare; it is Configured, and
+// the linter then requires the runtime.
+func (d Diagnostics) Configured() bool {
+	return d.Runtime.Kind != "" || d.Readiness.Endpoint != "" || d.Logs.Source != "" ||
+		d.Listen.Endpoint != "" || d.Listen.PortVar != "" || d.Accelerator.Kind != "" ||
+		d.VerifySpec != "" || len(d.Artifacts) > 0
 }
 
 type DiagnosticArtifact struct {
@@ -251,11 +270,47 @@ type DiagnosticsReadiness struct {
 }
 
 // DiagnosticsLogs names where component_health's bounded recent-error
-// summary comes from.
+// summary comes from. Lookback is a Go duration in (0, 24h]: the time window
+// the log read is limited to (empty means DefaultLogLookback in
+// internal/diagnose).
 type DiagnosticsLogs struct {
 	Source   string `yaml:"source"` // docker | systemd
 	Lookback string `yaml:"lookback"`
 }
+
+// DiagnosticsListen names the host TCP port this component is expected to
+// listen on: one of this contract's own Endpoints, whose port is taken from
+// the target host's resolved value of PortVar (a declared integer groupVar
+// whose default is the endpoint's port) — never from a caller-supplied port.
+type DiagnosticsListen struct {
+	Endpoint string `yaml:"endpoint"`
+	PortVar  string `yaml:"portVar"`
+}
+
+// DiagnosticsAccelerator names the accelerator this component needs on the
+// host. Kind is a closed enum (see KnownAcceleratorKinds): each kind maps to a
+// fixed, read-only probe set in internal/diagnose, so the contract can neither
+// carry a command nor name an arbitrary one.
+type DiagnosticsAccelerator struct {
+	Kind string `yaml:"kind"` // nvidia
+}
+
+// AcceleratorNvidia is the DiagnosticsAccelerator.Kind of an NVIDIA GPU host.
+const AcceleratorNvidia = "nvidia"
+
+// KnownAcceleratorKinds returns the legal DiagnosticsAccelerator.Kind values.
+func KnownAcceleratorKinds() []string { return []string{AcceleratorNvidia} }
+
+const (
+	// MaxDiagnosticLogLookback is the longest log window a contract may declare.
+	MaxDiagnosticLogLookback = 24 * time.Hour
+)
+
+// dockerRuntimeName is what a docker container name may look like in
+// diagnostics.runtime.name. It is the character set Docker itself accepts for
+// a container name, which keeps a contract-supplied name one argv element of
+// the fixed `docker inspect`/`docker logs` commands.
+var dockerRuntimeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 // Spec selects verification rows owned by this component.
 type Spec struct {
@@ -727,7 +782,7 @@ func validateLocal(contract Contract) error {
 	if err := validateEndpoints(contract.Endpoints); err != nil {
 		return err
 	}
-	if err := validateDiagnostics(contract.Diagnostics, contract.Endpoints, contract.Specs); err != nil {
+	if err := validateDiagnostics(contract.Diagnostics, contract.Endpoints, contract.Specs, contract.GroupVars); err != nil {
 		return err
 	}
 	if err := validateRemediation(contract.Remediation, contract.Specs, contract.Playbooks); err != nil {
@@ -1005,9 +1060,9 @@ func validateEndpoints(endpoints []Endpoint) error {
 // validateDiagnostics enforces Agent Monitoring Phase 2's linter checks
 // (design doc §9 Task 3): runtime kind enum, runtime target non-empty
 // and no wildcard, endpoint reference exists, verification spec belongs
-// to this component. Runtime.Kind == "" means no diagnostics block was
-// configured — entirely optional, skip all checks.
-func validateDiagnostics(d Diagnostics, endpoints []Endpoint, specs []Spec) error {
+// to this component. A contract with no diagnostics at all
+// (Diagnostics.Configured) is entirely optional: skip every check.
+func validateDiagnostics(d Diagnostics, endpoints []Endpoint, specs []Spec, groupVars []GroupVar) error {
 	for i, artifact := range d.Artifacts {
 		if strings.TrimSpace(artifact.Path) == "" || !filepath.IsAbs(artifact.Path) {
 			return fmt.Errorf("diagnostics.artifacts[%d].path must be an absolute path", i)
@@ -1023,10 +1078,8 @@ func validateDiagnostics(d Diagnostics, endpoints []Endpoint, specs []Spec) erro
 			return fmt.Errorf("diagnostics.artifacts[%d].sensitivity must be metadata_only, non_secret, or sensitive", i)
 		}
 	}
-	if d.Runtime.Kind == "" {
-		if len(d.Artifacts) == 0 {
-			return nil
-		}
+	if !d.Configured() {
+		return nil
 	}
 	switch d.Runtime.Kind {
 	case "docker", "systemd", "none":
@@ -1041,6 +1094,9 @@ func validateDiagnostics(d Diagnostics, endpoints []Endpoint, specs []Spec) erro
 			return fmt.Errorf("diagnostics.runtime.name %q must not be a wildcard pattern", d.Runtime.Name)
 		}
 	}
+	if d.Runtime.Kind == "docker" && !dockerRuntimeName.MatchString(d.Runtime.Name) {
+		return fmt.Errorf("diagnostics.runtime.name %q must match %s for a docker runtime", d.Runtime.Name, dockerRuntimeName)
+	}
 	if d.Readiness.Endpoint != "" {
 		found := false
 		for _, e := range endpoints {
@@ -1051,6 +1107,21 @@ func validateDiagnostics(d Diagnostics, endpoints []Endpoint, specs []Spec) erro
 		}
 		if !found {
 			return fmt.Errorf("diagnostics.readiness.endpoint %q does not match any endpoints[].name", d.Readiness.Endpoint)
+		}
+	}
+	if err := validateDiagnosticsLogs(d.Logs); err != nil {
+		return err
+	}
+	if err := validateDiagnosticsListen(d.Listen, endpoints, groupVars); err != nil {
+		return err
+	}
+	if d.Accelerator.Kind != "" {
+		known := false
+		for _, kind := range KnownAcceleratorKinds() {
+			known = known || d.Accelerator.Kind == kind
+		}
+		if !known {
+			return fmt.Errorf("diagnostics.accelerator.kind must be one of %v, got %q", KnownAcceleratorKinds(), d.Accelerator.Kind)
 		}
 	}
 	if d.VerifySpec != "" {
@@ -1064,6 +1135,72 @@ func validateDiagnostics(d Diagnostics, endpoints []Endpoint, specs []Spec) erro
 		if !found {
 			return fmt.Errorf("diagnostics.verifySpec %q does not match any of this component's specs[].path", d.VerifySpec)
 		}
+	}
+	return nil
+}
+
+func validateDiagnosticsLogs(l DiagnosticsLogs) error {
+	switch l.Source {
+	case "", "docker", "systemd":
+	default:
+		return fmt.Errorf("diagnostics.logs.source must be docker or systemd, got %q", l.Source)
+	}
+	if l.Lookback == "" {
+		return nil
+	}
+	if l.Source == "" {
+		return fmt.Errorf("diagnostics.logs.lookback %q needs diagnostics.logs.source", l.Lookback)
+	}
+	lookback, err := time.ParseDuration(l.Lookback)
+	if err != nil {
+		return fmt.Errorf("diagnostics.logs.lookback %q is not a Go duration: %w", l.Lookback, err)
+	}
+	if lookback <= 0 || lookback > MaxDiagnosticLogLookback {
+		return fmt.Errorf("diagnostics.logs.lookback %q must be longer than 0 and at most %s", l.Lookback, MaxDiagnosticLogLookback)
+	}
+	return nil
+}
+
+// validateDiagnosticsListen requires the listen block to name one of this
+// contract's network endpoints and the integer groupVar that carries that
+// endpoint's host port, with the same default: the port a diagnosis checks
+// then comes from the host's resolved value of a declared input, and falls
+// back to a value the contract itself states once, rather than from a number
+// written in Go.
+func validateDiagnosticsListen(l DiagnosticsListen, endpoints []Endpoint, groupVars []GroupVar) error {
+	if l.Endpoint == "" && l.PortVar == "" {
+		return nil
+	}
+	if l.Endpoint == "" || l.PortVar == "" {
+		return fmt.Errorf("diagnostics.listen needs both endpoint and portVar")
+	}
+	var endpoint *Endpoint
+	for i := range endpoints {
+		if endpoints[i].Name == l.Endpoint {
+			endpoint = &endpoints[i]
+		}
+	}
+	if endpoint == nil {
+		return fmt.Errorf("diagnostics.listen.endpoint %q does not match any endpoints[].name", l.Endpoint)
+	}
+	if endpoint.Port <= 0 {
+		return fmt.Errorf("diagnostics.listen.endpoint %q is not a network endpoint with a port", l.Endpoint)
+	}
+	var groupVar *GroupVar
+	for i := range groupVars {
+		if groupVars[i].Name == l.PortVar {
+			groupVar = &groupVars[i]
+		}
+	}
+	if groupVar == nil {
+		return fmt.Errorf("diagnostics.listen.portVar %q is not a declared groupVars name", l.PortVar)
+	}
+	if groupVar.Type != "integer" {
+		return fmt.Errorf("diagnostics.listen.portVar %q must be an integer groupVar, got %q", l.PortVar, groupVar.Type)
+	}
+	def, ok := NormalizeInteger(groupVar.Default)
+	if !ok || def != int64(endpoint.Port) {
+		return fmt.Errorf("diagnostics.listen.portVar %q default %v must equal endpoint %q port %d", l.PortVar, groupVar.Default, l.Endpoint, endpoint.Port)
 	}
 	return nil
 }

@@ -81,8 +81,7 @@ func lintContractsWithOptions(root string, out io.Writer, requireDiagnostics boo
 }
 
 func contractHasStructuredDiagnostics(component contract.Contract) bool {
-	d := component.Diagnostics
-	return d.Runtime.Kind != "" || d.Readiness.Endpoint != "" || d.Logs.Source != "" || d.VerifySpec != "" || len(d.Artifacts) > 0
+	return component.Diagnostics.Configured()
 }
 
 func validateDeployCatalogProjection(catalog contract.Catalog) error {

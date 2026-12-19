@@ -431,7 +431,9 @@ type diagnoseStepEvidence struct {
 func stepEvidenceList(results []diagnose.StepResult) []diagnoseStepEvidence {
 	out := make([]diagnoseStepEvidence, len(results))
 	for i, r := range results {
-		ev := commandEvidence(r.Result)
+		// EvidenceView keeps a step's raw output out of evidence when it
+		// holds more than the diagnosis reports (docker inspect's Config.Env).
+		ev := commandEvidence(diagnose.EvidenceView(r))
 		ev.ID, ev.Description = r.Step.ID, r.Step.Description
 
 		out[i] = ev
@@ -456,7 +458,7 @@ type diagnoseStepAudit struct {
 func stepAuditList(results []diagnose.StepResult) []diagnoseStepAudit {
 	out := make([]diagnoseStepAudit, len(results))
 	for i, r := range results {
-		ev := commandEvidence(r.Result)
+		ev := commandEvidence(diagnose.EvidenceView(r))
 		ev.ID, ev.Description = r.Step.ID, r.Step.Description
 		if !r.Result.HasCommandResult() && ev.Error == "" {
 			var redacted, truncated bool
