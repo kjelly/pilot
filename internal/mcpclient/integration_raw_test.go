@@ -32,13 +32,8 @@ import (
 // whose "docker" execs the real pilot binary. The managed host is that same
 // sshd, so pilot_diagnose_run runs a real Ansible command module over real ssh.
 
-// rawHostsYML is a prod hosts.yml whose hosts are the test sshd itself, each
-// under its own inventory name.
-func (n *deployNode) rawHostsYML(extra string, names ...string) string {
-	return n.rawHostsYMLFor("prod", extra, names...)
-}
-
-// rawHostsYMLFor is rawHostsYML for hosts of environment env.
+// rawHostsYMLFor is a hosts.yml of environment env whose hosts are the test
+// sshd itself, each under its own inventory name.
 func (n *deployNode) rawHostsYMLFor(env, extra string, names ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "vars:\n  ansible_ssh_private_key_file: %q\n", n.clientKey)

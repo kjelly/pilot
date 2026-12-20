@@ -231,10 +231,6 @@ func CheckOptionalClientText(field, text string) error {
 	return nil
 }
 
-// expandArgumentVarsKey is the module argument that stops the command module
-// from expanding $NAME and a leading ~ in an argv element on the managed host.
-const expandArgumentVarsKey = "expand_argument_vars"
-
 // literalArgv is the shape StepModuleArgs emits for a step with an argument
 // vector: every element is unsafe, and the command module is told not to
 // expand $NAME or a leading ~ in them. The same type decodes it.

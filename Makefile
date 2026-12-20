@@ -190,7 +190,7 @@ skill-tree-test: ## Run the whole-tree invariants of the issue-to-pr suite (ever
 .PHONY: skill-repo-lint
 skill-repo-lint: ## Run the repo-wide Go lints that read .agents/.claude (CI fallback when Go shards are skipped)
 	go test -count=1 -timeout 5m ./internal/spec -run '^(TestRegression_SSHControlPathTemplatesAreBounded|TestRegression_NoArchivedYAMLImport)$$'
-	go test -count=1 -timeout 5m ./cmd/pilot/cmd -run '^TestRawCommandLimitInDocsMatchesTheControlledTool$$'
+	go test -count=1 -timeout 5m ./cmd/pilot/cmd -run '^(TestRawCommandLimitInDocsMatchesTheControlledTool|TestRawDocs)'
 	go test -count=1 -timeout 5m ./internal/mcpremote/rawgrant -run '^TestDocs'
 
 test-prereq: ## Check go / docker / ansible availability

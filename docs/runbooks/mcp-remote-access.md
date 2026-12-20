@@ -154,7 +154,7 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
 - 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：遮蔽只涵蓋少數常見的形式；只以位置參數
   出現的秘密，以及 `-u user:pw`、`-pSECRET`、`key = value`（等號兩側有空白）、cookie 這類形式都認不出來，會留在摘要裡。
 - 稽核與 claim 不會被程式刪除。可寫 `<env-root>/<env>/.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant。
-- **`pilot_diagnose_run` 的 `command` 當成資料交給 Ansible，不會在 deploy node 上被評估**（保證只涵蓋這個欄位，見下面「字面保證的範圍」）：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
+- **`pilot_diagnose_run` 的 `command` 當成資料交給 Ansible，不會在 deploy node 上被評估**（client 的其他文字欄位同樣當成資料；不在保證內的路徑見 spec §8.5 與 §16 第 28 項）：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
   `{…}` 的 JSON 物件、Jinja、反斜線跳脫、`#jinja2:` 標頭），所以 raw 不把 client 的字串交給 `-a`，而是交給一個固定形狀的
   JSON 引數 `{"_raw_params":{"__ansible_unsafe":"<指令字串>"}}`（`internal/diagnose.LiteralCommandArgs`，gate 的 `ModuleArgs` 是唯一的出口）：
   Ansible 把它讀成資料，不套用上述任何一套文法。實際效果：
