@@ -68,13 +68,15 @@ func (l *adHocLog) run(t *testing.T) diagnose.AdHocRunner {
 }
 
 // literalCallsOnly fails the test for every recorded call whose -a is not a
-// literal module argument, and returns the decoded words of the others.
+// literal module argument, and returns the decoded words of each call (empty for
+// the ones that failed), index for index.
 func literalCallsOnly(t *testing.T, calls []adHocCallRecord) []string {
 	t.Helper()
 	var words []string
 	for _, c := range calls {
 		if err := checkLiteralModuleArgs(c.args); err != nil {
 			t.Errorf("%s: the runner was handed an argument that is not literal: %v (args %q)", c.tool, err, c.args)
+			words = append(words, "")
 			continue
 		}
 		words = append(words, adHocWords(c.args))
