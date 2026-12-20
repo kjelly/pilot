@@ -153,9 +153,15 @@ func TestSynthesis_UnavailableResultNeverBecomesSuccess(t *testing.T) {
 			if result.HasCommandResult() || result.CommandSucceeded() {
 				t.Fatalf("unavailable result accepted: %+v", result)
 			}
-			component := BuildComponentOutput("systemd", "", nil, true, []StepResult{{Step: Step{ID: "runtime-state"}, Result: result}})
-			if component.RuntimePresent || component.RuntimeRunning || component.Verdict != "insufficient_evidence" {
-				t.Fatalf("component=%+v", component)
+			component := BuildComponentOutput(ComponentSpec{RuntimeKind: "systemd", RuntimeName: "demo.service"}, "", nil, []StepResult{{Step: Step{ID: "runtime-state"}, Result: result}})
+			// The only step reached nothing: "unreachable" (the host), where a
+			// module failure on a reachable host is "insufficient_evidence".
+			wantVerdict := "insufficient_evidence"
+			if name == "unreachable" {
+				wantVerdict = "unreachable"
+			}
+			if component.RuntimePresent || component.RuntimeRunning || component.Verdict != wantVerdict {
+				t.Fatalf("component=%+v want verdict %s", component, wantVerdict)
 			}
 			health := BuildHostHealthOutput(true, []StepResult{{Step: Step{ID: "node-exporter"}, Result: result}})
 			if health.NodeExporterActive || health.Verdict != "insufficient_evidence" {
@@ -194,7 +200,7 @@ func TestDecodeAdHocResult_ExecutionLayerCaptures(t *testing.T) {
 			if tc.moduleFailed && got.ModuleStderr == "" {
 				t.Fatal("module stderr lost")
 			}
-			component := BuildComponentOutput("systemd", "", nil, true, []StepResult{{Step: Step{ID: "runtime-state"}, Result: got}})
+			component := BuildComponentOutput(ComponentSpec{RuntimeKind: "systemd", RuntimeName: "demo.service"}, "", nil, []StepResult{{Step: Step{ID: "runtime-state"}, Result: got}})
 			if component.RuntimePresent || component.RuntimeRunning || component.Verdict != "insufficient_evidence" {
 				t.Fatalf("component=%+v", component)
 			}

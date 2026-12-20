@@ -477,7 +477,7 @@ func TestDiagnoseRunWire_ActualExecutionLayerFailures(t *testing.T) {
 			if out.RCKnown || out.RC != 0 || out.Outcome != "unknown" || out.LauncherRC != tc.launcherRC || !out.LauncherRCKnown || out.Error == "" || out.Stdout != "" || out.Stderr != "" {
 				t.Fatalf("launcher status mistaken for command exit=%+v", out)
 			}
-			component := diagnose.BuildComponentOutput("systemd", "", nil, true, []diagnose.StepResult{{Step: diagnose.Step{ID: "runtime-state"}, Result: decoded}})
+			component := diagnose.BuildComponentOutput(diagnose.ComponentSpec{RuntimeKind: "systemd", RuntimeName: "demo.service"}, "", nil, []diagnose.StepResult{{Step: diagnose.Step{ID: "runtime-state"}, Result: decoded}})
 			if component.RuntimePresent || component.RuntimeRunning || component.Verdict != "insufficient_evidence" {
 				t.Fatalf("live module failure became component state=%+v", component)
 			}

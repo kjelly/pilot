@@ -453,15 +453,18 @@ func systemdScanFiles(t *testing.T, root string) map[string][]byte {
 // helpers below are pinned by SHA-256 into the unfinished Wazuh version-transaction journal that an
 // already-deployed pilot wrote (kjelly/pilot#502, TestRegression_WazuhJournalPinnedHelpersKeepTheirBytes):
 // recovery refuses a journal whose pinned helper differs from the tracked source, so a one-byte
-// change strands a held host. They keep the `--timestamp=us` they shipped with (no TZ=UTC) until #502
-// gives recovery a path that accepts the old digests; the same fix then applies to them. Until then
+// change strands a held host, unless the coordinator declares the new digest the one successor of the
+// old (HELPER_SUCCESSORS, kjelly/pilot#593: a single entry, for the preview cleanup census of
+// pilot-wazuh-delivery, which did not touch the `systemctl show` of check_local). They keep the
+// `--timestamp=us` they shipped with (no TZ=UTC) until someone gives that read a successor entry too;
+// the same fix then applies to them. Until then
 // their callers carry the fix (kjelly/pilot#534): every place that starts one of them in a mode that
 // reads the start time runs it under TZ=UTC and refuses an unreadable start time itself, and
 // TestRegression_PinnedStartTimeHelpersAreCalledUnderUTC
 // (pinned_helper_callers_utc_regression_test.go) fails for a caller that does not. A new
 // violating command, or a file whose count changes (up or down), fails: run systemctl under TZ=UTC,
 // or fix the count here with a reason. Each of the three has one site.
-const systemdPinnedReason = "pinned by SHA-256 into the Wazuh transaction journal (kjelly/pilot#502): a changed byte strands a held host; kjelly/pilot#534 runs every caller of it under TZ=UTC (TestRegression_PinnedStartTimeHelpersAreCalledUnderUTC) and the caller refuses an unreadable start time, so drop this entry together with the recovery compatibility path of #502 (kjelly/pilot#408 left it)"
+const systemdPinnedReason = "pinned by SHA-256 into the Wazuh transaction journal (kjelly/pilot#502): a changed byte strands a held host; kjelly/pilot#534 runs every caller of it under TZ=UTC (TestRegression_PinnedStartTimeHelpersAreCalledUnderUTC) and the caller refuses an unreadable start time, so drop this entry together with a HELPER_SUCCESSORS entry that changes this read (kjelly/pilot#502, #593; kjelly/pilot#408 left it)"
 
 var systemdTimestampAllowlist = map[string]string{
 	"playbooks/files/pilot-siem-relp-check::1": systemdPinnedReason,
