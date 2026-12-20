@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"regexp"
+	"strconv"
 )
 
 // decimalInteger matches a quoted whole number, such as `port: "2514"`.
@@ -67,21 +68,70 @@ func ValueMatchesType(typ string, value any) bool {
 }
 
 func isInteger(value any) bool {
+	_, isInt, _ := integerValue(value)
+	return isInt
+}
+
+// NormalizeInteger returns the int64 a groupVar of type integer holds, in
+// every form ValueMatchesType accepts for it (an int, a whole float from
+// `ansible-inventory --list` JSON, a json.Number, a decimal string). It is
+// the one place that says which spellings are integers, so a reader that needs
+// the number itself (a diagnostic that builds a port into a command) cannot
+// disagree with the preflight about what an integer is. ok is false for any
+// other value and for an integer that does not fit an int64.
+func NormalizeInteger(value any) (n int64, ok bool) {
+	n, isInt, inRange := integerValue(value)
+	return n, isInt && inRange
+}
+
+// integerValue classifies value. isInt is the ValueMatchesType answer; n is
+// only meaningful when inRange is also true.
+func integerValue(value any) (n int64, isInt, inRange bool) {
 	switch v := value.(type) {
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-		return true
+	case int:
+		return int64(v), true, true
+	case int8:
+		return int64(v), true, true
+	case int16:
+		return int64(v), true, true
+	case int32:
+		return int64(v), true, true
+	case int64:
+		return v, true, true
+	case uint:
+		return int64(v), true, uint64(v) <= math.MaxInt64
+	case uint8:
+		return int64(v), true, true
+	case uint16:
+		return int64(v), true, true
+	case uint32:
+		return int64(v), true, true
+	case uint64:
+		return int64(v), true, v <= math.MaxInt64
 	case float64:
-		return wholeFloat(v)
+		return wholeFloatValue(v)
 	case float32:
-		return wholeFloat(float64(v))
+		return wholeFloatValue(float64(v))
 	case json.Number:
-		_, err := v.Int64()
-		return err == nil
+		parsed, err := v.Int64()
+		return parsed, err == nil, err == nil
 	case string:
-		return decimalInteger.MatchString(v)
+		if !decimalInteger.MatchString(v) {
+			return 0, false, false
+		}
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		// A decimal string is an integer even when it overflows int64.
+		return parsed, true, err == nil
 	default:
-		return false
+		return 0, false, false
 	}
+}
+
+func wholeFloatValue(v float64) (n int64, isInt, inRange bool) {
+	if !wholeFloat(v) {
+		return 0, false, false
+	}
+	return int64(v), true, true
 }
 
 func wholeFloat(v float64) bool {

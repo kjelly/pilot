@@ -76,9 +76,16 @@ func preflightSameHostDependency(ctx context.Context, runner diagnose.AdHocRunne
 	if !r.HasCommandResult() {
 		return DependencyStatus{Component: dep.Component, Required: dep.Required, Healthy: false, Detail: "runtime-state check did not run: " + errString(r)}
 	}
-	state := strings.TrimSpace(r.Stdout)
-	healthy := r.CommandSucceeded() && (state == "running" || state == "active")
-	return DependencyStatus{Component: dep.Component, Required: dep.Required, Healthy: healthy, Detail: "runtime state: " + state}
+	// Only an answer from the runtime itself is healthy. The observation is
+	// shared with pilot_diagnose_component and the monitoring pipeline, so a
+	// container that does not exist, a daemon that could not be asked and a
+	// runtime that is up are told apart the same way everywhere.
+	obs := diagnose.ObserveRuntime(depComp.Diagnostics.Runtime.Kind, depComp.Diagnostics.Runtime.Name, r)
+	detail := "runtime state: " + strings.TrimSpace(obs.Detail)
+	if obs.State == diagnose.RuntimeUnknown {
+		detail = "runtime state unknown: " + obs.Reason
+	}
+	return DependencyStatus{Component: dep.Component, Required: dep.Required, Healthy: obs.State == diagnose.RuntimeRunning, Detail: detail}
 }
 
 func preflightProviderEndpointDependency(ctx context.Context, runner diagnose.AdHocRunner, inventory string, catalog contract.Catalog, resolved networkcheck.ResolvedInventory, host string, comp contract.Contract, dep contract.Dependency, timeout time.Duration) []DependencyStatus {
@@ -90,7 +97,7 @@ func preflightProviderEndpointDependency(ctx context.Context, runner diagnose.Ad
 			continue
 		}
 		found = true
-		steps := diagnose.ComponentSteps("", "", "", "", "", []diagnose.DependencyEndpointCheck{c})
+		steps := diagnose.ComponentSteps(diagnose.ComponentSpec{}, []diagnose.DependencyEndpointCheck{c})
 		results := diagnose.RunSteps(ctx, runner, inventory, host, steps, timeout)
 		r := results[0].Result
 		healthy := r.CommandSucceeded() && strings.TrimSpace(r.Stdout) == "reachable"

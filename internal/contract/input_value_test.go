@@ -96,3 +96,46 @@ func TestStringOrStringListDefaults(t *testing.T) {
 		}
 	}
 }
+
+// NormalizeInteger is the number behind ValueMatchesType("integer"): it must
+// accept exactly the values the preflight accepts, so a diagnostic that builds
+// a port into a command cannot read a value the preflight would have rejected,
+// or reject one it accepts.
+func TestNormalizeIntegerAgreesWithValueMatchesType(t *testing.T) {
+	huge := "99999999999999999999" // a decimal string: an integer, but not an int64
+	values := []any{
+		0, 1, 9400, -1, int8(5), int16(9400), int32(9400), int64(9400), uint(9400), uint8(200), uint16(9400), uint32(9400), uint64(9400),
+		uint64(math.MaxUint64), uint(math.MaxUint),
+		float64(9400), float32(9400), float64(9400.5), float64(1 << 53), float64(1<<53 + 2), math.NaN(), math.Inf(1), math.Inf(-1),
+		json.Number("9400"), json.Number("9400.0"), json.Number("abc"), json.Number("9223372036854775808"),
+		"9400", "+9400", "-9400", "09400", " 9400", "9400 ", "9400.0", "0x24c8", "", "metrics", "{{ x }}", huge, "-" + huge,
+		nil, true, []any{9400}, map[string]any{"a": 1},
+	}
+	for _, value := range values {
+		n, ok := NormalizeInteger(value)
+		matches := ValueMatchesType("integer", value)
+		if ok && !matches {
+			t.Errorf("NormalizeInteger(%#v) = %d but ValueMatchesType rejects it", value, n)
+		}
+		// The two differ only for integers that do not fit an int64.
+		if matches && !ok {
+			switch value.(type) {
+			case uint, uint64:
+			case json.Number:
+			case string:
+			default:
+				t.Errorf("ValueMatchesType accepts %#v but NormalizeInteger does not", value)
+			}
+		}
+	}
+	for value, want := range map[any]int64{9400: 9400, "9400": 9400, float64(9400): 9400, json.Number("9400"): 9400, "+9400": 9400, "09400": 9400, int64(-3): -3} {
+		if n, ok := NormalizeInteger(value); !ok || n != want {
+			t.Errorf("NormalizeInteger(%#v) = %d, %v; want %d", value, n, ok, want)
+		}
+	}
+	for _, value := range []any{9400.5, "9400.0", "", " 9400", huge, uint64(math.MaxUint64), json.Number("9223372036854775808"), nil, true, "{{ x }}"} {
+		if n, ok := NormalizeInteger(value); ok {
+			t.Errorf("NormalizeInteger(%#v) = %d, want not ok", value, n)
+		}
+	}
+}

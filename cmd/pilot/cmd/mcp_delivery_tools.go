@@ -441,15 +441,15 @@ func diagnoseMonitoringPipelineHandler(opts diagnoseMCPToolsOptions) mcp.ToolHan
 			}
 			if runtimeStep := diagnose.RuntimeStateStep(exporter.Diagnostics.Runtime.Kind, exporter.Diagnostics.Runtime.Name); runtimeStep != nil {
 				runtimeResults := diagnose.RunSteps(ctx, runner, opts.Inventory, exporterHosts[0], []diagnose.Step{*runtimeStep}, minDiagnoseTimeout(opts.StepTimeout, 5*time.Second))
-				if len(runtimeResults) > 0 && runtimeResults[0].Result.RunErr == nil && !runtimeResults[0].Result.Unreachable {
-					state := strings.TrimSpace(runtimeResults[0].Result.Stdout)
-					if state == "running" || runtimeResults[0].Result.RC == 0 {
-						out.Stages["runtime"] = "running"
-					} else {
-						out.Stages["runtime"] = "down"
-					}
-				} else {
-					out.Stages["runtime"] = "unknown"
+				// Only an answer from the runtime is "running" or "down". An
+				// absent container, a daemon that could not be asked and a
+				// module that never ran are told apart by ObserveRuntime; the
+				// old reading took a missing return code for a zero one and
+				// an `|| echo absent` for a running container.
+				out.Stages["runtime"] = "unknown"
+				if len(runtimeResults) > 0 {
+					obs := diagnose.ObserveRuntime(exporter.Diagnostics.Runtime.Kind, exporter.Diagnostics.Runtime.Name, runtimeResults[0].Result)
+					out.Stages["runtime"] = string(obs.State)
 				}
 			}
 		}
