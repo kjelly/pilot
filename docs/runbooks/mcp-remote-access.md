@@ -151,8 +151,8 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   （他本來就能 `docker run` 掛載 `.vault` 與 `.pilot-data`，改 grant、改稽核、刪 claim）。要擋 key 持有者需要另一份規格。
 - grant 只能啟動**一個** session（一次性）；有效期上限 12 小時；綁定環境、snapshot 的 `content_digest` 與主機清單。
   只能連 ssh 連線的 inventory 主機。每次呼叫都重新驗證。
-- 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：只以位置參數
-  出現的秘密認不出來，會留在摘要裡。
+- 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：遮蔽只涵蓋少數常見的形式；只以位置參數
+  出現的秘密，以及 `-u user:pw`、`-pSECRET`、`key = value`（等號兩側有空白）、cookie 這類形式都認不出來，會留在摘要裡。
 - 稽核與 claim 不會被程式刪除。可寫 `<env-root>/<env>/.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant。
 - **`pilot_diagnose_run` 的 `command` 當成資料交給 Ansible，不會在 deploy node 上被評估**（保證只涵蓋這個欄位，見下面「字面保證的範圍」）：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
   `{…}` 的 JSON 物件、Jinja、反斜線跳脫、`#jinja2:` 標頭），所以 raw 不把 client 的字串交給 `-a`，而是交給一個固定形狀的
@@ -191,7 +191,8 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   `unreachable`、`run_error`、`no_result`、`module_failed`）與一句固定說明；但主機連不上或模組失敗時，`message` 欄位（模組失敗或指令無法啟動時，
   `error` 重複同一段文字）是 Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。
   client 是持有已簽 grant 的授權操作者，風險低，不在本次變更內處理。
-- 不拒絕 `ansible_host` 指向 deploy node 本身的 ssh 主機（例如 `127.0.0.1`）：簽 grant 前請核對 inventory 的主機位址。
+- 不拒絕 `ansible_host` 指向 deploy node 本身的 ssh 主機（例如 `127.0.0.1`）：簽 grant 前請核對 inventory 的主機位址。`content_digest` 只證明 snapshot 的內容沒變，不代表其中的連線設定安全：
+  請一併檢視這些主機的 `ansible_host`、`ansible_ssh_common_args`、`ansible_ssh_executable` 等連線變數（`ProxyCommand` 之類的設定會在 deploy node 上執行）。
 
 ### 5.2 一次性設定：核准者的 key 與 deploy node 上的目錄
 
@@ -302,6 +303,8 @@ claude mcp add --transport stdio --scope local <name>-raw -- <bin-dir>/pilot-mcp
 
 `pilot_diagnose_run` 的 `host` 必須是 grant 裡的精確主機名稱，而且只有 ssh 連線的 inventory 主機可用（`ansible_connection` 未設、
 `ssh` 或 `ansible.builtin.ssh`）。單次指令最多 20 秒；session 與指令都不會超過 grant 的結束時間。
+指令逾時、client 中斷或 session 結束，只代表 controller 不再等待結果：受管主機上的程序不保證被終止，稽核的 `timeout`／`interrupted` 也不代表指令已停止；
+有副作用的指令（寫檔、重啟服務）請在主機上確認實際狀態。
 
 ### 5.5 撤銷與到期
 
