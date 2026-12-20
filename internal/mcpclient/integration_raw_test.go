@@ -35,12 +35,17 @@ import (
 // rawHostsYML is a prod hosts.yml whose hosts are the test sshd itself, each
 // under its own inventory name.
 func (n *deployNode) rawHostsYML(extra string, names ...string) string {
+	return n.rawHostsYMLFor("prod", extra, names...)
+}
+
+// rawHostsYMLFor is rawHostsYML for hosts of environment env.
+func (n *deployNode) rawHostsYMLFor(env, extra string, names ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "vars:\n  ansible_ssh_private_key_file: %q\n", n.clientKey)
 	b.WriteString("  ansible_ssh_common_args: \"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes\"\n")
 	b.WriteString("  ansible_ssh_pipelining: \"true\"\n  ansible_ssh_transfer_method: piped\nhosts:\n")
 	for _, name := range names {
-		fmt.Fprintf(&b, "  %s:\n    ansible_host: \"127.0.0.1\"\n    ansible_port: \"%d\"\n    ansible_user: %s\n    roles: [docker]\n    env: prod\n%s", name, n.sshPort, n.user, extra)
+		fmt.Fprintf(&b, "  %s:\n    ansible_host: \"127.0.0.1\"\n    ansible_port: \"%d\"\n    ansible_user: %s\n    roles: [docker]\n    env: %s\n%s", name, n.sshPort, n.user, env, extra)
 	}
 	return b.String()
 }
@@ -73,7 +78,9 @@ func requireAnsible(t *testing.T) {
 // rawIT is a deploy node with a raw profile, the content digest of its
 // snapshot and an approver whose key the node trusts.
 type rawIT struct {
-	t       *testing.T
+	t *testing.T
+	// env is the environment of the session (prod unless rawOpt says so).
+	env     string
 	node    *deployNode
 	repo    string
 	profile Profile
@@ -83,6 +90,8 @@ type rawIT struct {
 }
 
 type rawOpt struct {
+	// env is the session's environment; "" is prod.
+	env         string
 	hostsExtra  string
 	hosts       []string
 	noSigners   bool
@@ -98,15 +107,19 @@ func newRawIT(t *testing.T, opt rawOpt) *rawIT {
 	if hosts == nil {
 		hosts = []string{"web-1", "web-2"}
 	}
-	files := map[string]string{"prod/hosts.yml": node.rawHostsYML(opt.hostsExtra, hosts...)}
+	env := opt.env
+	if env == "" {
+		env = "prod"
+	}
+	files := map[string]string{env + "/hosts.yml": node.rawHostsYMLFor(env, opt.hostsExtra, hosts...)}
 	for k, v := range opt.extraSource {
 		files[k] = v
 	}
-	r := &rawIT{t: t, node: node, repo: itRepo(t, files), ap: rawgranttest.NewApprover(t)}
-	r.profile = node.profileFor(r.repo, "prod", mcpwire.ModeRaw, "prod")
-	node.writableVault(t, "prod")
+	r := &rawIT{t: t, env: env, node: node, repo: itRepo(t, files), ap: rawgranttest.NewApprover(t)}
+	r.profile = node.profileFor(r.repo, env, mcpwire.ModeRaw, env)
+	node.writableVault(t, env)
 	if !opt.noSigners {
-		r.ap.InstallSigners(t, node.vault("prod"))
+		r.ap.InstallSigners(t, node.vault(env))
 	}
 	// What an operator does first: ask the deploy node's image which snapshot
 	// the grant has to pin.
@@ -125,7 +138,7 @@ func newRawIT(t *testing.T, opt rawOpt) *rawIT {
 func (r *rawIT) grant(spec rawgranttest.GrantSpec) string {
 	r.t.Helper()
 	if spec.Env == "" {
-		spec.Env = "prod"
+		spec.Env = r.env
 	}
 	if spec.Hosts == nil {
 		spec.Hosts = []string{"web-1"}
@@ -133,15 +146,15 @@ func (r *rawIT) grant(spec rawgranttest.GrantSpec) string {
 	if spec.ContentDigest == "" {
 		spec.ContentDigest = r.digest
 	}
-	return r.ap.InstallGrant(r.t, r.node.vault("prod"), spec).ID
+	return r.ap.InstallGrant(r.t, r.node.vault(r.env), spec).ID
 }
 
 func (r *rawIT) auditRoot() string {
-	return filepath.Join(r.node.dataDir("prod"), "mcp", "audit", "raw")
+	return filepath.Join(r.node.dataDir(r.env), "mcp", "audit", "raw")
 }
 
 func (r *rawIT) claim(id string) string {
-	return filepath.Join(r.node.dataDir("prod"), "mcp", "raw-claims", id+".json")
+	return filepath.Join(r.node.dataDir(r.env), "mcp", "raw-claims", id+".json")
 }
 
 // trails reads every session's trail on the deploy node, in file order.
@@ -839,5 +852,62 @@ func TestE2ERawSessionOnTheRealImage(t *testing.T) {
 	var ce *Error
 	if !errors.As(err, &ce) || ce.RemoteCode != mcpwire.CodeRawNotAuthorized || !strings.Contains(ce.Msg, rawgrant.ReasonAlreadyUsed) || stdout.Len() != 0 {
 		t.Fatalf("reusing the grant: %v (stdout %q)", err, stdout.String())
+	}
+}
+
+// Raw mode serves staging and sandbox exactly as it serves prod (issue #633):
+// the same signed, single-use grant, the same trail, real ssh to the granted
+// host. The command is the client's text and comes back as such: Jinja in it
+// is not evaluated.
+func TestIntegrationRawAuthorizedSessionInEveryEnvironment(t *testing.T) {
+	for _, env := range []string{"sandbox", "staging", "prod"} {
+		t.Run(env, func(t *testing.T) {
+			r := newRawIT(t, rawOpt{env: env})
+			id := r.grant(rawgranttest.GrantSpec{})
+			ls := connectLiveGrant(t, r.profile, env+"-raw", id)
+			if err := mcpwire.CheckTools(mcpwire.ModeRaw, toolNames(t, ls.mcp)); err != nil {
+				t.Fatal(err)
+			}
+			whoami := runTool(t, ls.mcp, "web-1", "id -un")
+			if whoami.IsError || structured(t, whoami)["stdout"] != r.node.user {
+				t.Fatalf("id -un in %s: %s\nremote stderr: %s", env, resultText(whoami), ls.stderr.String())
+			}
+			// Jinja arrives as text, not as the value of an expression.
+			literal := structured(t, runTool(t, ls.mcp, "web-1", "echo {{ 6 * 7 }}"))
+			if literal["stdout"] != "{{ 6 * 7 }}" {
+				t.Fatalf("echo {{ 6 * 7 }} printed %q, want the command's own words", literal["stdout"])
+			}
+			ls.end(t)
+			_, events := r.soleTrail()
+			if len(events) == 0 || events[0].Env != env || events[0].Event != rawgrant.EventSessionStart {
+				t.Fatalf("the trail does not record the %s session: %+v", env, events)
+			}
+			if _, err := os.Stat(r.claim(id)); err != nil {
+				t.Fatalf("the %s grant has no claim: %v", env, err)
+			}
+		})
+	}
+}
+
+// A grant of one environment never serves another, in either direction, and
+// a refusal leaves no claim and one session_denied. The grants are installed
+// in the vault of the environment the session runs in (the only one the
+// session reads), so the environment field is what stops them.
+func TestIntegrationRawGrantOfAnotherEnvironmentIsRefused(t *testing.T) {
+	for _, pair := range [][2]string{{"prod", "sandbox"}, {"sandbox", "prod"}, {"staging", "prod"}, {"prod", "staging"}} {
+		grantEnv, sessionEnv := pair[0], pair[1]
+		t.Run("a_"+grantEnv+"_grant_in_a_"+sessionEnv+"_session", func(t *testing.T) {
+			r := newRawIT(t, rawOpt{env: sessionEnv})
+			id := r.grant(rawgranttest.GrantSpec{Env: grantEnv})
+			r.wantNotAuthorized(id, rawgrant.ReasonEnvMismatch)
+			if _, err := os.Stat(r.claim(id)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused session left a claim: %v", err)
+			}
+			for _, events := range r.trails() {
+				if got := eventNames(events); !slices.Equal(got, []string{rawgrant.EventSessionDenied}) || events[0].Reason != rawgrant.ReasonEnvMismatch {
+					t.Fatalf("trail = %v (%+v), want one session_denied for %s", got, events, rawgrant.ReasonEnvMismatch)
+				}
+			}
+		})
 	}
 }

@@ -57,7 +57,10 @@ func (w *hookWriter) Write(p []byte) (int, error) {
 // rawRig is a deploy node for raw session tests: one vault and data dir that
 // successive sessions share, an approver, and a snapshot of one prod host.
 type rawRig struct {
-	t        *testing.T
+	t *testing.T
+	// env is the environment of the session and of the snapshot it is given
+	// (prod unless a test says otherwise).
+	env      string
 	vault    string
 	data     string
 	approver rawgranttest.Approver
@@ -68,13 +71,16 @@ type rawRig struct {
 	ansible func(context.Context) (string, error)
 }
 
-func newRawRig(t *testing.T) *rawRig {
+func newRawRig(t *testing.T) *rawRig { return newRawRigFor(t, "prod") }
+
+// newRawRigFor is a deploy node whose sessions and snapshot are for env.
+func newRawRigFor(t *testing.T, env string) *rawRig {
 	t.Helper()
 	rawgranttest.SSHKeygen(t)
-	files := sessionFiles("prod")
+	files := sessionFiles(env)
 	r := &rawRig{
-		t: t, vault: t.TempDir(), data: t.TempDir(), approver: rawgranttest.NewApprover(t), files: files,
-		digest: manifestFor("prod", files).ContentDigest,
+		t: t, env: env, vault: t.TempDir(), data: t.TempDir(), approver: rawgranttest.NewApprover(t), files: files,
+		digest: manifestFor(env, files).ContentDigest,
 		hosts:  &rawHosts{hosts: map[string]rawgrant.HostInfo{"web-1": {ResolvedAddr: "192.0.2.10", RemoteUser: "ops", Become: true}}},
 		ansible: func(context.Context) (string, error) {
 			return "ansible [core " + ansible.DefaultSeries + ".0]", nil
@@ -89,7 +95,7 @@ func newRawRig(t *testing.T) *rawRig {
 func (r *rawRig) grant(spec rawgranttest.GrantSpec) string {
 	r.t.Helper()
 	if spec.Env == "" {
-		spec.Env = "prod"
+		spec.Env = r.env
 	}
 	if spec.Hosts == nil {
 		spec.Hosts = []string{"web-1"}
@@ -103,12 +109,12 @@ func (r *rawRig) grant(spec rawgranttest.GrantSpec) string {
 // session is a fresh raw session on the rig's deploy node for grant id.
 func (r *rawRig) session(id string) *fakeSession {
 	r.t.Helper()
-	fs := newFakeSession(r.t, mcpwire.ModeRaw, "prod", nil)
+	fs := newFakeSession(r.t, mcpwire.ModeRaw, r.env, nil)
 	fs.cfg.VaultDir, fs.cfg.DataDir = r.vault, r.data
 	fs.cfg.RawGrant = id
 	fs.cfg.NewHostResolver = func(string) (rawgrant.HostResolver, error) { return r.hosts, nil }
 	fs.cfg.AnsibleVersion = r.ansible
-	fs.cfg.Stdin = bytes.NewReader(snapshot(r.t, "prod", r.files))
+	fs.cfg.Stdin = bytes.NewReader(snapshot(r.t, r.env, r.files))
 	return fs
 }
 
@@ -469,6 +475,76 @@ func TestRawEndReason(t *testing.T) {
 	for _, tc := range cases {
 		if got := rawEndReason(tc.parent, tc.serveErr); got != tc.want {
 			t.Errorf("%s: rawEndReason = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Raw mode is available in sandbox, staging and prod under the same signed,
+// single-use grant rules, and the environment is what binds a grant to its
+// session (issue #633): for every pair (the grant's environment, the
+// session's environment) only the diagonal serves; every other pair is
+// refused as RAW_NOT_AUTHORIZED env_mismatch before anything is sent, served
+// or claimed, and the grant is still there for the session it was meant for.
+// Everything is temporary and generated for the test: no real environment,
+// vault or key is read.
+func TestRunSessionRawEnvironmentMatrix(t *testing.T) {
+	envs := []string{"sandbox", "staging", "prod"}
+	for _, grantEnv := range envs {
+		for _, sessionEnv := range envs {
+			t.Run("grant_"+grantEnv+"/session_"+sessionEnv, func(t *testing.T) {
+				r := newRawRigFor(t, sessionEnv)
+				id := r.grant(rawgranttest.GrantSpec{Env: grantEnv})
+				fs := r.session(id)
+				err := RunSession(context.Background(), fs.cfg)
+				if grantEnv == sessionEnv {
+					if err != nil {
+						t.Fatalf("a %s grant for a %s session: %v\nstderr: %s", grantEnv, sessionEnv, err, fs.stderr.String())
+					}
+					ready := mustReadyID(t, fs.stdout.String())
+					if fs.served.Mode != mcpwire.ModeRaw || fs.served.Raw == nil || fs.served.AllowWrite {
+						t.Fatalf("served = mode %q, gate %v, AllowWrite %v", fs.served.Mode, fs.served.Raw != nil, fs.served.AllowWrite)
+					}
+					trail := r.trails()[ready]
+					if len(trail) == 0 || trail[0].Env != sessionEnv {
+						t.Fatalf("the trail does not record the environment %s: %+v", sessionEnv, trail)
+					}
+					return
+				}
+				if CodeOf(err) != mcpwire.CodeRawNotAuthorized {
+					t.Fatalf("err = %v, want RAW_NOT_AUTHORIZED", err)
+				}
+				var e *Error
+				if !errors.As(err, &e) || !strings.HasPrefix(e.Err.Error(), rawgrant.ReasonEnvMismatch) {
+					t.Fatalf("message %q does not start with %s", err, rawgrant.ReasonEnvMismatch)
+				}
+				if fs.stdout.Len() != 0 || fs.served.Transport != nil {
+					t.Fatalf("a refused raw session wrote %q or served MCP", fs.stdout.String())
+				}
+				if _, err := os.Stat(r.claim(id)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("a refused session left a claim: %v", err)
+				}
+				for _, events := range r.trails() {
+					if got := eventNamesOf(events); !slices.Equal(got, []string{rawgrant.EventSessionDenied}) {
+						t.Fatalf("trail = %v, want one session_denied", got)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A grant that is signed for prod is not a key to staging or sandbox, and the
+// other way around, including when both environments' snapshots have the same
+// content: the snapshot digest does not stand in for the environment.
+func TestRunSessionRawGrantOfOneEnvironmentNeverServesAnother(t *testing.T) {
+	for _, pair := range [][2]string{{"prod", "sandbox"}, {"sandbox", "prod"}, {"prod", "staging"}, {"staging", "prod"}} {
+		grantEnv, sessionEnv := pair[0], pair[1]
+		r := newRawRigFor(t, sessionEnv)
+		id := r.grant(rawgranttest.GrantSpec{Env: grantEnv, ContentDigest: r.digest})
+		fs := r.session(id)
+		err := RunSession(context.Background(), fs.cfg)
+		if CodeOf(err) != mcpwire.CodeRawNotAuthorized || !strings.Contains(err.Error(), rawgrant.ReasonEnvMismatch) {
+			t.Errorf("a %s grant for a %s session: %v", grantEnv, sessionEnv, err)
 		}
 	}
 }

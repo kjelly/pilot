@@ -311,7 +311,7 @@ func startDeployNode(t *testing.T, noise bool) *deployNode {
 		t.Fatal(err)
 	}
 
-	for _, env := range []string{"prod", "staging"} {
+	for _, env := range []string{"prod", "staging", "sandbox"} {
 		vault := filepath.Join(node.envRoot, env, ".vault")
 		if err := os.MkdirAll(vault, 0o700); err != nil {
 			t.Fatal(err)
