@@ -349,7 +349,7 @@ jq . <env-root>/<env>/.pilot-data/mcp/raw-claims/<grant-id>.json
 stderr 的位元組數，**沒有內容**）。`client.user` 與 `mcp_client` 是 client 的聲明（`verified` 一律 `false`）。
 
 指令摘要會遮蔽 `password=…`、`--token …` 這類選項與賦值、Authorization/Bearer/Basic 憑證、URL 內的帳密與 PEM；遮蔽處是
-`[REDACTED]`，`redacted` 為 `true`；超過 512 位元組標 `truncated`。**位置參數的秘密不會被認出**。
+`[REDACTED]`，`redacted` 為 `true`；超過 512 位元組標 `truncated`。**位置參數的秘密不會被認出**，`-u user:pw`、`-pSECRET`、`key = value`（等號兩側有空白）、cookie 這類形式也一樣。
 摘要的切詞只是顯示用的近似：deploy node 的 `rawgrant.Summarize` 用 Go 實作的 POSIX shell 引號規則，受管主機的 `command` 模組用 Python 的
 `shlex.split`，兩者對雙引號內的 `\$` 與 `` \` `` 的處理不同（前者去掉反斜線，後者保留），所以摘要裡的某個詞（與 `argc`）可能和主機實際收到的 argv
 不完全相同。稽核可以用來追溯「什麼時候對哪台主機執行了什麼樣的指令」，不是主機收到的 argv 的精確記錄。

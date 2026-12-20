@@ -1300,7 +1300,8 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
     其他版本的輸出若不符（找不到簽章者資訊），簽章者的 key 類型與指紋記為 `unknown`，不影響授權的判斷（授權只看
     `find-principals` 的字面比對與 `verify` 的結束碼）。image 沒有 `ssh-keygen` 時是 `verifier_unavailable`，fail closed。
 18. **指令摘要的殘餘風險（D11）**：遮蔽只認得標記（選項名稱、賦值、`Authorization:`、URL userinfo、PEM）。只以位置參數出現
-    的秘密（例如 `somecmd s3cr3t`，沒有任何選項名稱或賦值標示它是秘密）與其他普通的詞無法分辨，會留在稽核的摘要裡。操作者要告訴 agent 與
+    的秘密（例如 `somecmd s3cr3t`，沒有任何選項名稱或賦值標示它是秘密）與其他普通的詞無法分辨，會留在稽核的摘要裡；`-u user:pw`、`-pSECRET`、
+    `key = value`（等號兩側有空白）與 cookie 這類形式目前也不會被遮蔽。操作者要告訴 agent 與
     核准者：不要把秘密放在指令列。稽核不存輸出，也不存指令的雜湊。
 19. **授權與執行之間的 TOCTOU 窗口**：`BeginCall` 的驗證在指令啟動之前完成；驗證之後到指令真正在遠端執行之間，grant 若被撤銷，
     這個已通過驗證的指令仍會執行（它的期限是 grant 的 `not_after`，單次最多 20 秒）。窗口以秒計，不可能消除；撤銷之後的下一次
