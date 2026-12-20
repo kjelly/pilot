@@ -11,6 +11,11 @@
 > 字面引數（`internal/diagnose.LiteralCommandArgs`，gate 的 `ModuleArgs` 是唯一的出口）；只有無法這樣攜帶的指令被拒絕
 > （`command_refused`：長度大於 16384 位元組、含 NUL、不是 UTF-8；空或只有空白的指令在這之前就由工具以 `invalid_param` 拒絕，不進 gate、沒有稽核事件）。啟動時仍確認 deploy node 的 ansible-core series 在支援清單內
 > （`ansible_unsupported`）。早先版本的 deny-list（拒絕含範本語法的指令）已移除，原因見 §8.5。
+> **client 文字一律是資料（2026-12-20，issue #633 維護者條件）：** 不只 raw 的 `command`：observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_security_logs`、
+> `pilot_diagnose_metrics` 的 query 類參數與本機的 `pilot_diagnose_run` 也一律經同一個編碼點（`internal/diagnose.StepModuleArgs`，`RunSteps` 對每個 `Step` 套用）
+> 交給 Ansible，正式的 runner 在啟動 Ansible 之前斷言 `-a` 是這個編碼的輸出（§8.5）。**限制（如實）**：這個保證涵蓋「經 `diagnose.RunSteps` 送出 client 文字的 MCP 工具」；
+> edit 模式存進 workspace 的值（例如 `ansible_user`、`ansible_ssh_private_key_file`、group_vars 的值）之後仍由 Ansible 在 deploy node 上當範本處理，
+> edit 因此仍是「deploy node 的信任等級」，不在這次修正內（§16 第 28 項，待維護者決定）。
 > **本檔位置：** `docs/superpowers/specs/2026-10-30-pilot-mcp-remote-access-spec.md`（2026-10-30 自 `docs/tmp/` 移入）。
 > **範圍：** 使用者端 Linux/macOS；deploy node 為 Linux + Docker。Windows 不在範圍內。
 > **工作項目：** §14 只列 coding agent 能獨立完成的工作。需要操作者在真實環境做的事，
@@ -35,7 +40,7 @@
 | D9 | **raw 的信任錨**：授權只來自 deploy node 上的檔案。核准者以 SSH key 對 grant 做 SSHSIG 簽章（namespace `pilot-mcp-raw-grant`），操作者把 grant、簽章與 `allowed_signers` 以 root 安裝在該環境的 `.vault/mcp-raw/`，`pilot mcp remote` 以 deploy node 自己的 `ssh-keygen -Y` 驗證。client 的 profile、旗標、MCP 工具、snapshot 內容與環境變數都不是授權。這道檢查擋下 client、profile、旗標與 MCP 工具自行升權；**擋不住持有 deploy node SSH key 的人**（與 D5 一致：他本來就能 `docker run` 掛載 `.vault` 與 `.pilot-data`，可以改 grant、`allowed_signers`、claim 與稽核）。要擋 key 持有者需要 forced command 或 sudo 啟動器，另寫規格。詳見 §8.1。 | 維護者決策（issue #633 Q1、Q3、Q4） |
 | D10 | **raw 的一次性使用與綁定**：一個 grant 只能啟動一個 session（session 啟動時以 `O_EXCL` 建立 claim，之後同一個 grant 一律 `grant_already_used`）；有效期上限 12 小時；grant 綁定環境、snapshot 的 `content_digest` 與主機清單；主機必須在 session 的 inventory 內，且只能以 ssh 連線（`ansible_connection` 未設、`ssh` 或 `ansible.builtin.ssh`）；**每次呼叫**都重新讀取 allowed_signers、grant、簽章與 claim 並重新驗證，不沿用啟動時的結果，所以撤銷與到期在下一次呼叫就生效。詳見 §8.2。 | 維護者決策（issue #633 Q5、Q6、Q8） |
 | D11 | **raw 的稽核**：每個決定與每次執行都在 deploy node 上留下只新增、不改寫的事件檔。`call_start` 先寫並 fsync，寫不進去就不執行；執行後寫 `call_end`；不存任何 stdout/stderr 內容；指令只存遮蔽過、有長度上限的摘要；稽核與 claim 保留到操作者手動刪除。可寫 `.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant（限制見 §16）。詳見 §8.3。 | 維護者決策（issue #633 Q7） |
-| D12 | **raw 的指令字串不被 deploy node 上的 Ansible 讀成它自己的文法**：「沒有 shell」只描述受管主機；Ansible 在 deploy node（controller）上會先處理 `-a` 的指令字串（`key=value` 選項、以 `{` 開頭 `}` 結尾時的 JSON 物件、Jinja 範本、跳脫序列、`#jinja2:` 標頭），之後才交給主機上的模組。受控的 `pilot_diagnose_run` 因此不把 client 的字串當 `-a` 文字：gate 的 `BeginCall` 以 `diagnose.LiteralCommandArgs` 把它編成 `{"_raw_params":{"__ansible_unsafe":"<指令>"}}`（JSON 文法，沒有 `key=value` 切分；unsafe 字串，不套用 Jinja），放在 `Call.ModuleArgs`，handler 只把它交給 runner。受管主機的 `command` 模組用 `shlex.split` 切成 argv，**沒有 shell**；主機端的模組仍會展開引數裡的 `$NAME`、`${NAME}`、開頭的 `~` 與 `~user`（`expand_argument_vars`），這一點如實寫在工具說明與文件，不遮掩。拒絕只留給無法被攜帶的指令：長度大於 16384 位元組、含 NUL、不是合法的 UTF-8（原因碼 `command_refused`，稽核 `call_denied`，不呼叫 runner、不執行）；空或只有空白的指令在這之前就由工具以 `invalid_param` 拒絕，不進 gate、沒有稽核事件（§8.4 步驟 1）。`docker … --format '{{.Names}}'` 因此照寫就能用；`chdir=`、`creates=`、`removes=`、`stdin=` 變成一般引數文字（換目錄用 `env -C <目錄> <指令>`）。這個編碼只對 `internal/ansible.SupportedSeries` 內、實測過的 ansible-core series 成立：session 啟動時以 deploy node 自己的 `ansible --version` 確認 series，不在清單內就不啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不被用掉）。本機的 `pilot mcp serve --enable-diagnose-raw` 與共用的 `internal/diagnose` runner 行為不變（維護者另案處理）。這個保證只涵蓋 `pilot_diagnose_run` 的 `command`：raw session 一併提供的 observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_metrics` 的 query 類參數不在內（另案，§8.5、§16 第 27 項）。詳見 §8.5。 | 獨立 review F1、F10（issue #633）；維護者決策 A、S |
+| D12 | **raw 的指令字串不被 deploy node 上的 Ansible 讀成它自己的文法**：「沒有 shell」只描述受管主機；Ansible 在 deploy node（controller）上會先處理 `-a` 的指令字串（`key=value` 選項、以 `{` 開頭 `}` 結尾時的 JSON 物件、Jinja 範本、跳脫序列、`#jinja2:` 標頭），之後才交給主機上的模組。受控的 `pilot_diagnose_run` 因此不把 client 的字串當 `-a` 文字：gate 的 `BeginCall` 以 `diagnose.LiteralCommandArgs` 把它編成 `{"_raw_params":{"__ansible_unsafe":"<指令>"}}`（JSON 文法，沒有 `key=value` 切分；unsafe 字串，不套用 Jinja），放在 `Call.ModuleArgs`，handler 只把它交給 runner。受管主機的 `command` 模組用 `shlex.split` 切成 argv，**沒有 shell**；主機端的模組仍會展開引數裡的 `$NAME`、`${NAME}`、開頭的 `~` 與 `~user`（`expand_argument_vars`），這一點如實寫在工具說明與文件，不遮掩。拒絕只留給無法被攜帶的指令：長度大於 16384 位元組、含 NUL、不是合法的 UTF-8（原因碼 `command_refused`，稽核 `call_denied`，不呼叫 runner、不執行）；空或只有空白的指令在這之前就由工具以 `invalid_param` 拒絕，不進 gate、沒有稽核事件（§8.4 步驟 1）。`docker … --format '{{.Names}}'` 因此照寫就能用；`chdir=`、`creates=`、`removes=`、`stdin=` 變成一般引數文字（換目錄用 `env -C <目錄> <指令>`）。這個編碼只對 `internal/ansible.SupportedSeries` 內、實測過的 ansible-core series 成立：session 啟動時以 deploy node 自己的 `ansible --version` 確認 series，不在清單內就不啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不被用掉）。同一個編碼點（`diagnose.StepModuleArgs`）現在由 `diagnose.RunSteps` 對**每一個** `Step` 套用，所以本機的 `pilot mcp serve --enable-diagnose-raw`、observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_security_logs`、`pilot_diagnose_metrics` 的 query 類參數與所有 generator 產生的 step 也都以字面資料送達（curl 類的步驟用 argv 形式，查詢文字逐位元組送給 curl，不經 shell 引號）；正式的 runner 在啟動 Ansible 之前斷言 `-a` 是編碼的輸出，不是就 fail closed（固定訊息）。本機 raw 因此也不再處理 Jinja、`chdir=`、`stdin=` 與 JSON 參數，並要求 deploy node 的 ansible-core 是支援的 series（啟動時檢查，observe 工具不受限）。詳見 §8.5 與 §16 第 27、28 項。 | 獨立 review F1、F10（issue #633）；維護者決策 A、S |
 
 不變式：
 
@@ -933,8 +938,8 @@ JSON 物件文法讓 Ansible 不做 `key=value` 切分；`__ansible_unsafe` 標�
   摘要、原因 `command_refused`），回工具錯誤 `raw_not_authorized`（訊息以 `command_refused: <too_long|nul|not_utf8>` 開頭，並註明指令
   沒有執行）；runner 沒有被呼叫，也沒有 `call_start`。
 - `BeginCall` 成功時 `Call.ModuleArgs` 是編好的字面引數，是 gate 唯一交出的指令形式；handler 的 `diagnose.Step.Command` 只能是它。
-  結構守衛 `TestRegression_NoClientTextReachesADiagnoseStepCommand` 對 `cmd/pilot/cmd` 的 AST 檢查：任何 tool handler 把 client 的輸入放進
-  `diagnose.Step` 的 command（直接或經賦值、函式呼叫），除了經 gate，都讓測試失敗；allowlist 只有本機工具一項（見下「範圍」），是 ratchet。
+  舊的 taint 守衛（`TestRegression_NoClientTextReachesADiagnoseStepCommand`）已移除：前提（Step 的文字不得含 client 輸入）不再成立，改由 `RunSteps` 的編碼點、
+  runner 的執行期斷言與下面「範圍」列的 L1、L3 守衛負責。
 - 拒絕訊息只說是哪一種，不回顯指令（稽核的摘要仍是遮蔽過的摘要）。
 
 **信任模型**：這個編碼的正確性建立在「這個 ansible-core series 對 unsafe 標記與 JSON 物件文法的處理方式實測過」上（2.19 與 2.22 行為相同，以無害的
@@ -949,11 +954,37 @@ fail closed。支援的 ansible-core series（`internal/ansible.SupportedSeries`
 「不受信任的範本」時失敗（fail closed，回應沒有 rc），不含的照常執行；沒有設時含 `{{` 的指令照字面執行。這是本機在 2.19.2 與 2.22.1 觀察到的
 行為，不是本規格要求的保證。
 
-**範圍**：只保護 raw session 的 `pilot_diagnose_run`，而且只保護它的 `command` 欄位；上面的保證（client 的指令字串不被 deploy node 上的 Ansible 讀成它自己的文法）只在這個範圍內成立。
-本機的 `pilot mcp serve --enable-diagnose-raw`（`pilot_diagnose_run` 的本機版）與兩者共用的 `internal/diagnose` runner 沒有這個編碼，行為不變，由維護者另案處理。
-raw session 同時提供 observe 的全部工具（§8 模式表），其中 `pilot_diagnose_logs`、`pilot_diagnose_metrics` 的 query 類參數（query、time、start、end、step 等）仍以
-既有方式放進 `-a`（key=value 形式）交給 Ansible，不經 `LiteralCommandArgs`，不受這個編碼保護；這兩個工具不在本次變更內（`cmd/pilot/cmd/mcp_diagnose_tools.go` 與
-`internal/diagnose` 的 generator 都沒有修改），由維護者另案處理（§16 第 27 項）。
+**範圍（2026-12-20 改版）**：編碼點是 `diagnose.StepModuleArgs`，由 `diagnose.RunSteps` 對每個 `Step` 套用（`RunComponentSteps` 也經它）；`Step` 的形式有兩種：
+`Command`（文字，`command` 或 `shell` 模組：編成上面的 `_raw_params` 形狀）與 `Argv`（`ArgvStep`：只用於 `command` 模組，編成
+`{"argv":[{"__ansible_unsafe":…},…],"expand_argument_vars":false}`，主機上直接 exec 這個 argv，沒有切詞，也不展開 `$NAME`、`~`；`Command` 欄位只是顯示用的
+`ArgvText(argv)`，不一致就是編碼錯誤）。client 文字進入 Ansible 的路徑與處置：
+
+| 工具 | client 文字 | 處置 |
+|---|---|---|
+| `pilot_diagnose_logs` | `query`、`direction`、…… | curl 步驟用 `Argv`（`curlQueryStep`）：`--data-urlencode <name>=<value>` 逐位元組送給 curl；handler 在進 runner 之前以 `CheckClientText` / `PrecheckSteps` 拒絕無法攜帶的文字（空、含 NUL、不是 UTF-8、整個 argv 大於 16384 位元組），錯誤是固定文字的 `invalid_param`，不回顯內容 |
+| `pilot_diagnose_security_logs` | `host`、`search`、`direction`（host 與 search 組成 LogQL 後仍是同一個 curl 步驟） | 同上 |
+| `pilot_diagnose_metrics` | `query`、`time`、`start`、`end`、`step` | 同上 |
+| `pilot_diagnose_run`（本機） | `command` | `Command` 步驟，經 `StepModuleArgs`；空、大於 16384 位元組、含 NUL、不是 UTF-8 是 `invalid_param` |
+| `pilot_diagnose_run`（raw session） | `command` | gate 的 `BeginCall` 以 `LiteralCommandArgs` 編碼放進 `Call.ModuleArgs`；handler 重新以 `StepModuleArgs` 計算並要求相同，不同就不呼叫 runner（內部錯誤） |
+| 其餘 diagnose 工具 | `host`（`ValidateHost`）、component、閘門值 | host 必須是 inventory 內的精確主機名稱，`ValidateHost` 另外拒絕控制字元、`{`、`}`、`#`、開頭的 `-` 與 `@`（`%` 單獨不拒絕：IPv6 zone id `fe80::1%eth0` 是合法的主機名稱，Jinja 需要 `{`）；其餘值由 generator 以 `Argv` 或 `Command` 送出 |
+
+**執行期斷言**：`realDiagnoseAdHocRunner()` = `requireLiteralModuleArgs(execDiagnoseAdHoc())`：每次啟動 Ansible 之前，`-a` 必須剛好出現一次、
+能被 `diagnose.DecodeLiteralModuleArgs`（位元組逐一相同的解碼，不接受空白、其他跳脫或多餘欄位）讀回，而且 `-m` 是 `command` 或 `shell`，否則
+固定訊息的錯誤、Ansible 不啟動。沒有檢查的 `execDiagnoseAdHoc()` 只被這個 wrapper 使用（測試拿它當對照組，證明真實的 Ansible 對原文字確實會評估）。
+
+**ansible-core series**：編碼依賴 `__ansible_unsafe` 的語意（Ansible 內部的序列化標記，不是公開 API）。raw session 啟動時確認 series（上面）；本機 raw 在
+`newMCPServer` 以同一組函式確認（`--enable-diagnose-raw` 在 series 不在支援清單或讀不到版本時拒絕啟動，訊息指名原因；observe 工具不受限）；CI 的兩個 lane
+（2.19 與 2.22）都跑對真實 Ansible 的隔離測試。這個依賴由 series 檢查與測試監控，不是保證。
+
+**守衛**：(L1) `internal/diagnose/adhoc_args_guard_test.go::TestRegression_EveryAnsibleAdHocArgumentIsBuiltByStepModuleArgs`（AST：非測試 Go 中凡是同時有 `"-m"` 與
+`"-a"` 的引數列表，`-a` 的值必須來自 `StepModuleArgs`，或登記在附理由的 ratchet 清單；清單的項目過期也失敗）與
+`cmd/pilot/cmd/mcp_literal_args_guard_test.go::TestRegression_ProductionAdHocRunnerRefusesAnythingButALiteralArgument`（runner 鏈完整，`execDiagnoseAdHoc` 只被 wrapper 使用）；
+(L3) `cmd/pilot/cmd/mcp_literal_args_test.go::TestRegression_EveryToolGivesAnsibleOnlyLiteralModuleArguments`（行為：以所有 flag 啟動真實的 MCP server，列出工具，對每個工具的每個字串欄位送入敵意文字，
+記錄 runner 收到的每個 `-a` 都必須是字面形狀；工具之後新增也會被涵蓋）；隔離的真實 Ansible 迴歸測試在 `cmd/pilot/cmd/mcp_untrusted_input_ansible_test.go`
+（標記檔不得出現；對照組用同一個文字當 `-a` 原文字，標記檔必須出現）。
+
+**不在這次修正內（如實）**：(1) edit 模式存進 workspace 的值（`set_host_field` 的 `ansible_user`、`ansible_ssh_private_key_file`，`set_group_var` 的值）之後由 Ansible 當範本處理
+（實測 `ansible_connection: "{{ lookup('pipe', …) }}"` 在 2.22 的 controller 上被評估），這是 edit 模式的信任等級，§16 第 28 項；(2) `pilot_repair_*` 以 `-e stage=<值>` 的 key=value 形式傳值（P3，repair 本機專用，不在 remote 任何 mode 內）。
 
 **回應裡 Ansible 的訊息**：`error` 欄位在整次 Ansible 失敗時只有封閉的 kind（§8.4 步驟 3），但主機連不上或模組失敗時，回應的 `message` 欄位（模組失敗或
 指令無法啟動時，`error` 重複同一段文字）是 Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。
@@ -1210,7 +1241,7 @@ binary 與真實的 sshd（§13.2）；Ansible 是假的 runner 或測試用的�
 | R09 遮蔽 | 指令摘要遮蔽 secret 的各種寫法並保留稽核需要的內容；有上限；不含雜湊或原文；秘密不進 data dir | `TestSummarizeMasksWhatACommandLineCarries`、`TestSummarizeKeepsWhatAnAuditorNeeds`、`TestSummarizeKeepsAnUnmarkedPositionalWord`、`TestSummarizeIsBounded`、`TestSummaryCarriesNoHashOrOriginal`、`TestRawNothingSecretReachesTheDataDir` |
 | R10 中斷追溯 | remote 被殺掉時留下沒有 `call_end` 的 `call_start`，而 grant 已用掉；`session_end` 不無限等待一個永不結束的呼叫 | `TestIntegrationRawKilledRemoteLeavesAnOpenCallAndAUsedGrant`、`TestRawSessionEndGivesUpOnACallThatNeverEnds` |
 | R11 文件與程式一致 | 原因碼是文件記載的集合；runbook 與本規格的常數、路徑、事件、原因碼、有效期上限與結束碼都對得上程式 | `TestReasonCodesAreTheDocumentedSet`、`TestDocsStateTheRawConstantsTheCodeEnforces`、`TestDocsNameOnlyTestsThatExist`、`TestRawCommandLimitInDocsMatchesTheControlledTool`、`TestDocsStateTheCommandContractAndTheSupportedSeries` |
-| R12 指令字串不被 deploy node 讀取 | client 的指令字串不是 `ansible -a` 的參數：受控工具只把 gate 的 `ModuleArgs`（`diagnose.LiteralCommandArgs`：`{"_raw_params":{"__ansible_unsafe":…}}`）交給 runner；超過 16384 bytes、含 NUL、不是 UTF-8 的指令在 `call_start` 之前被拒絕（`command_refused`、`call_denied`、runner 0 次），空或只有空白的指令由工具以 `invalid_param` 在進 gate 之前拒絕（沒有稽核事件、runner 0 次）；原本被拒絕的範本語法與 `chdir=`、JSON 物件形式的指令現在照常執行且逐字送達（對照組在支援的每個 ansible-core series 上證明真實的 Ansible 會評估 Jinja、解碼 key=value 選項與 JSON 物件；實驗組證明經受控工具後都不會）；授權先於指令檢查；拒絕在稽核寫不進去時仍是拒絕；Ansible 整次失敗時回應的 `error` 只有封閉的 kind；工具說明如實描述；結構守衛不讓任何 tool handler 把 client 的字串放進 `diagnose.Step` 的 command | `TestLiteralCommandArgsExactShape`、`TestLiteralCommandArgsRefusals`、`TestLiteralCommandArgsStaysUnderTheArgumentLimitInTheWorstCase`、`TestRegression_NoClientTextReachesADiagnoseStepCommand`、`TestLiteralGuardFiresOnWhatItMustCatch`、`TestModuleArgsForIsTheLiteralEncodingOrAFixedRefusal`、`TestRawCallHandsOutOnlyTheLiteralArgument`、`TestRawCallRefusesACommandThatCannotBeCarriedBeforeRecordingAStart`、`TestRawCallRefusalRecordsARedactedSummaryAndNoText`、`TestRawCallAuthorizationComesBeforeTheCommandCheck`、`TestRawCallRefusalDoesNotChangeWhatTheSessionAllows`、`TestRawCallCommandRefusalStandsWhenItCannotBeRecorded`、`TestRawRunPassesTheLiteralArgumentToTheRunner`、`TestRawRunRefusesWhatCannotBeCarriedBeforeTheRunner`、`TestRawRunCommandRefusalComesAfterTheGrantAndHostChecks`、`TestRawToolStatesWhatItDoes`、`TestRawRunCommandTextIsNeverReadByTheDeployNode`、`TestRawRunErrorFieldNeverCarriesAnsibleStderr`、`TestMCPRemoteRawSessionOverTheRealBinary` |
+| R12 client 文字不被 deploy node 讀取（raw 的 command 與 observe 的 query 類參數、本機 raw）| client 的指令字串不是 `ansible -a` 的參數：受控工具只把 gate 的 `ModuleArgs`（`diagnose.LiteralCommandArgs`：`{"_raw_params":{"__ansible_unsafe":…}}`）交給 runner；超過 16384 bytes、含 NUL、不是 UTF-8 的指令在 `call_start` 之前被拒絕（`command_refused`、`call_denied`、runner 0 次），空或只有空白的指令由工具以 `invalid_param` 在進 gate 之前拒絕（沒有稽核事件、runner 0 次）；原本被拒絕的範本語法與 `chdir=`、JSON 物件形式的指令現在照常執行且逐字送達（對照組在支援的每個 ansible-core series 上證明真實的 Ansible 會評估 Jinja、解碼 key=value 選項與 JSON 物件；實驗組證明經受控工具後都不會）；授權先於指令檢查；拒絕在稽核寫不進去時仍是拒絕；Ansible 整次失敗時回應的 `error` 只有封閉的 kind；工具說明如實描述；結構守衛不讓任何 tool handler 把 client 的字串放進 `diagnose.Step` 的 command | `TestLiteralCommandArgsExactShape`、`TestLiteralCommandArgsRefusals`、`TestLiteralCommandArgsStaysUnderTheArgumentLimitInTheWorstCase`、`TestStepModuleArgsExactShapes`、`TestStepModuleArgsRefusals`、`TestDecodeLiteralModuleArgsAcceptsOnlyTheEncodersShapes`、`TestRunStepsHandsTheRunnerOnlyLiteralArguments`、`TestEveryGeneratedDiagnoseStepIsHandedToAnsibleAsLiteralData`、`TestRegression_EveryAnsibleAdHocArgumentIsBuiltByStepModuleArgs`、`TestAdHocArgumentLintFires`、`TestRegression_ProductionAdHocRunnerRefusesAnythingButALiteralArgument`、`TestRegression_EveryToolGivesAnsibleOnlyLiteralModuleArguments`、`TestRemoteSessionToolListsAreExact`、`TestLocalRawIsRefusedOnAnUnsupportedOrUnreadableAnsibleCore`、`TestUntrustedInputControlTheControllerEvaluatesAVerbatimArgument`、`TestObserveQueryFieldsAreNeverEvaluatedOnTheController`、`TestObserveQueriesReachCurlByteForByte`、`TestLocalRawCommandIsNeverEvaluatedOnTheController`、`TestRemoteRawCommandNeverCreatesTheControllerMarker`、`TestGrantCheckEnvironmentMatrix`、`TestRawStartEnvironmentMatrix`、`TestRunSessionRawEnvironmentMatrix`、`TestIntegrationRawAuthorizedSessionInEveryEnvironment`、`TestIntegrationRawGrantOfAnotherEnvironmentIsRefused`、`TestModuleArgsForIsTheLiteralEncodingOrAFixedRefusal`、`TestRawCallHandsOutOnlyTheLiteralArgument`、`TestRawCallRefusesACommandThatCannotBeCarriedBeforeRecordingAStart`、`TestRawCallRefusalRecordsARedactedSummaryAndNoText`、`TestRawCallAuthorizationComesBeforeTheCommandCheck`、`TestRawCallRefusalDoesNotChangeWhatTheSessionAllows`、`TestRawCallCommandRefusalStandsWhenItCannotBeRecorded`、`TestRawRunPassesTheLiteralArgumentToTheRunner`、`TestRawRunRefusesWhatCannotBeCarriedBeforeTheRunner`、`TestRawRunCommandRefusalComesAfterTheGrantAndHostChecks`、`TestRawToolStatesWhatItDoes`、`TestRawRunCommandTextIsNeverReadByTheDeployNode`、`TestRawRunErrorFieldNeverCarriesAnsibleStderr`、`TestMCPRemoteRawSessionOverTheRealBinary` |
 | R13 ansible-core series | 支援的 series 能啟動、不支援或讀不到的在啟動時被拒絕並寫 `session_denied`、grant 不被用掉；檢查排在 grant 驗證之後、主機檢查之前；沒有版本探測的 gate 不啟動；真實 binary 與真實 `ansible` 的路徑 | `TestRawStartRequiresASupportedAnsibleSeries`、`TestRawStartAnsibleSeriesIsCheckedAfterTheGrantAndBeforeTheInventory`、`TestRawStartWithoutAnAnsibleProbeDoesNotStart`、`TestRunSessionRawRefusalsSendNoReadyAndClaimNothing`、`TestRawAnsibleVersionReadsTheFirstLineOfTheDeployNodesAnsible`、`TestRawAnsibleVersionIsAskedOfTheRealAnsible`、`TestRawSessionStartIsDecidedByTheDeployNodesAnsible`、`TestMCPRemoteRawSessionOnAnUnsupportedAnsibleDoesNotStart` |
 
 R05 的 `TestE2ERawSessionOnTheRealImage` 不在 `make mcp-remote-test` 內（它需要真實 image 與 SSH 可連的 VM，環境變數見
@@ -1324,13 +1355,18 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
     引數裡的環境變數與家目錄；沒有 shell，所以 `$(…)`、反引號、管線、重新導向與萬用字元都不會被解讀。這是受管主機上以遠端帳號的環境發生的事，
     不是 deploy node 上的；agent 若需要字面的 `$`，沒有可用的跳脫（`$$` 不會被改寫成 `$`，但沒設定的名稱本來就不動）。另外 `key=value`
     選項（`chdir=` 等）不再有效，改用 `env -C <目錄> <指令>`。runbook §5.1、§6 寫給操作者與 agent。
-25. **本機的 `--enable-diagnose-raw` 沒有這個編碼**：`pilot mcp serve --enable-diagnose-raw` 與共用的 `internal/diagnose` runner 不在這次變更內，
-    行為不變；受控版本只保護 raw session 這條路徑。維護者另案處理。
+25. **本機的 `--enable-diagnose-raw` 現在也有這個編碼（2026-12-20 改版）**：`pilot mcp serve --enable-diagnose-raw` 的 `pilot_diagnose_run` 與其餘 diagnose 工具都經
+    `diagnose.RunSteps` 的編碼點；行為變更：本機 raw 不再評估 Jinja、不再處理 `chdir=`、`stdin=` 與 JSON 參數，大於 16384 位元組或含 NUL 的指令以 `invalid_param`
+    拒絕；啟動時要求 ansible-core 是支援的 series（讀不到版本也拒絕）。
 26. **回應裡的 `message` 是 Ansible 的原文（已知限制）**：`pilot_diagnose_run` 的回應中，`error` 欄位在整次 Ansible 失敗時只帶封閉的 kind 與一句固定說明
     （`TestRawRunErrorFieldNeverCarriesAnsibleStderr`）；但主機連不上或模組失敗時，`message` 欄位（模組失敗或指令無法啟動時，`error` 重複同一段文字）是
     Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。client 是持有已簽 grant 的授權
     操作者，風險低，不在這次變更內處理；稽核不受影響（稽核只存封閉的 kind 與位元組數，§8.3）。runbook §5.1 寫給操作者。
-27. **字面保證只涵蓋 `pilot_diagnose_run` 的 `command`；observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_metrics` 的 query 類參數不在內**：raw session 提供 observe 的
-    全部工具（§8 模式表）。這兩個工具把 client 給的 query、time、start、end、step 等參數以既有方式放進 key=value 形式的 `-a` 交給 Ansible
-    （`cmd/pilot/cmd/mcp_diagnose_tools.go` 與 `internal/diagnose` 的 generator），不經 `LiteralCommandArgs`，所以 §8.5 的保證不適用於它們。這兩處在這次變更內沒有
-    修改，observe session 本來就是這個行為，不是 raw 帶來的；維護者另案處理。
+27. **observe 工具的 query 類參數（已處理，2026-12-20）**：`pilot_diagnose_logs`、`pilot_diagnose_security_logs`、`pilot_diagnose_metrics` 的 query、time、start、end、step、direction、
+    host、search 原本以文字放進 `-a`，在 deploy node 上被當成範本或 key=value 讀（SA 在 ansible-core 2.19.15 與 2.22.1 實測）；現在是 curl 的 argv，逐位元組送達（§8.5）。
+    行為變更：logs 的 `line_format` / `label_format` 等含 `{{` 的 LogQL 現在可用；查詢文字裡的 `$VAR` 不再在主機上被展開；大於 16384 位元組的查詢以 `invalid_param` 拒絕。
+28. **edit 模式存進 workspace 的值仍由 deploy node 當範本處理（已知限制，待維護者決定）**：`pilot_edit_apply` 與 plan 的 `set_host_field`（`ansible_user`、`ansible_ssh_private_key_file` 等）、
+    `set_group_var` 的值寫進 inventory 與 group_vars，之後 Ansible 在 deploy node 上載入並當範本評估（SA 實測 `ansible_connection: "{{ lookup('pipe', …) }}"` 在 2.22 的 controller 上被評估）。
+    這條路徑不經 `RunSteps`，所以 §8.5 的保證不涵蓋它；edit 因此是「deploy node 的信任等級」，不要開放給不被信任的 client。可選的處置（需要維護者決定，這次沒有實作）：
+    (a) 遠端 edit 拒絕含 Jinja 定界符的自由文字；(b) 寫入時標成 `!unsafe`；(c) 接受並寫進信任模型。`pilot_repair_*` 以 `-e stage=<值>` 的 key=value 形式傳值（P3，本機專用，remote 不提供）。
+    另外：編碼依賴 ansible-core 的 `__ansible_unsafe` 語意（不是公開 API）；只對實測過的 series 成立，由啟動檢查與 CI 兩個 lane 監控。

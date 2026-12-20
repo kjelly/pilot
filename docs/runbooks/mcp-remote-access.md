@@ -183,10 +183,13 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
 - **只支援實測過的 ansible-core series**：上面這個編碼（unsafe 標記與 JSON 文法）只在規格 §8.5 列的 series 驗證過。
   支援的 ansible-core series（`internal/ansible.SupportedSeries`）：`2.19`、`2.22`。session 啟動時以 deploy node 的 `ansible --version` 確認；不在清單內
   或讀不到版本就拒絕啟動（`ansible_unsupported`，稽核 `session_denied`，grant 不會被用掉）。
-- 本機的 `pilot mcp serve --enable-diagnose-raw`（不經 `pilot-mcp`）不在這個保護內，行為不變（維護者另案處理）；raw session 才有上述的編碼與檢查。
-- **字面保證的範圍：只有 `pilot_diagnose_run` 的 `command`（已知限制，另案）**：raw session 同時提供 observe 的全部工具，其中
-  `pilot_diagnose_logs` 與 `pilot_diagnose_metrics` 的 query 類參數仍以既有方式交給 `-a`，不受上面的字面編碼保護。這兩個工具不在本次變更內，
-  由維護者另案處理。
+- **client 的文字一律是資料（2026-12-20）**：不只 raw 的 `command`：observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_security_logs`、`pilot_diagnose_metrics` 的 query 類參數與本機的
+  `pilot mcp serve --enable-diagnose-raw` 也都以字面資料交給 Ansible（`diagnose.StepModuleArgs`；curl 類查詢用 argv，逐位元組送給 curl），正式的 runner 在啟動 Ansible 之前斷言這一點。
+  行為變更：logs 的 `line_format`/`label_format` 等含 `{{` 的 LogQL 現在可用；查詢文字裡的 `$VAR` 不再在主機上展開；大於 16384 位元組或含 NUL 的查詢與指令以 `invalid_param` 拒絕；
+  本機 raw 不再處理 Jinja、`chdir=`、`stdin=` 與 JSON 參數，而且 `--enable-diagnose-raw` 在 deploy node 的 ansible-core 不是支援的 series（或讀不到版本）時拒絕啟動。
+- **已知限制：edit 模式不在這個保證內（待維護者決定）**：`pilot_edit_apply` 寫進 inventory 與 group_vars 的值（例如 `ansible_user`、`ansible_ssh_private_key_file`、group variable 的值）
+  之後由 Ansible 在 deploy node 上當範本處理，所以 edit 模式是「deploy node 的信任等級」：不要把 edit profile 交給不被信任的 client。處置選項見規格 §16 第 28 項。
+  編碼依賴 ansible-core 的 `__ansible_unsafe` 語意（不是公開 API），只對上面列的 series 成立；`_ANSIBLE_TEMPLAR_UNTRUSTED_TEMPLATE_BEHAVIOR=error` 之類的收緊設定會讓任何仍含範本的輸入 fail closed。
 - **回應裡的 `message` 是 Ansible 的原文（已知限制）**：`error` 欄位在整次 Ansible 失敗時只帶封閉的 kind（`request_cancelled`、`timeout`、
   `unreachable`、`run_error`、`no_result`、`module_failed`）與一句固定說明；但主機連不上或模組失敗時，`message` 欄位（模組失敗或指令無法啟動時，
   `error` 重複同一段文字）是 Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。

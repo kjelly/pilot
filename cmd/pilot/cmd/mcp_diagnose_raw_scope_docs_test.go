@@ -10,20 +10,22 @@ import (
 	"github.com/kjelly/pilot/internal/mcpwire"
 )
 
-// The literal-argument guarantee covers the command of pilot_diagnose_run and
-// nothing else a raw session offers, and the response of that tool carries what
-// Ansible said (issue #633, review F14 and F15). Both are limits the operator
-// is told about: the tests show the behavior the documents describe, so a
-// change to either has to change the documents too.
+// The literal-argument guarantee covers every step diagnose.RunSteps sends
+// (the observe tools that carry a client's text, the local raw tool and the raw
+// session's pilot_diagnose_run), not what edit mode stores in a workspace, and
+// the response of pilot_diagnose_run carries what Ansible said (issue #633,
+// review F14, and the maintainer's conditions of 2026-12-20). The limits are
+// ones the operator is told about: the tests show the behavior the documents
+// describe, so a change to either has to change the documents too.
 func TestRawDocsStateWhatTheLiteralGuaranteeDoesNotCover(t *testing.T) {
-	// F15: a raw session has the observe tools the documents name, which are not
-	// given the encoding.
+	// A raw session has the observe tools the documents name; they are given
+	// the same encoding as the raw tool (the documents say so).
 	raw := mcpremote.ServeOptions{Mode: mcpwire.ModeRaw, Dir: t.TempDir(), AuditDir: t.TempDir(), DiagnoseInventory: "unused", Raw: newRawCmdRig(t).gate}
 	names := serveMCPToolNames(t, remoteServeOptions(raw))
-	observeTools := []string{"pilot_diagnose_logs", "pilot_diagnose_metrics"}
+	observeTools := []string{"pilot_diagnose_logs", "pilot_diagnose_security_logs", "pilot_diagnose_metrics"}
 	for _, tool := range observeTools {
 		if !names[tool] {
-			t.Errorf("a raw session does not list %s: the documents name it as outside the literal guarantee", tool)
+			t.Errorf("a raw session does not list %s: the documents name it as covered by the literal guarantee", tool)
 		}
 	}
 
@@ -71,21 +73,22 @@ func TestRawDocsStateWhatTheLiteralGuaranteeDoesNotCover(t *testing.T) {
 		flat := rawFlat(text)
 		for _, tool := range observeTools {
 			if !strings.Contains(flat, tool) {
-				t.Errorf("%s does not say that %s is outside the literal guarantee", name, tool)
+				t.Errorf("%s does not name %s among the tools the literal guarantee covers", name, tool)
 			}
 		}
 		if !strings.Contains(flat, message) || !strings.Contains(flat, "msg") {
 			t.Errorf("%s does not say that the response's %s is Ansible's msg", name, message)
 		}
-		if !strings.Contains(flat, "另案") {
-			t.Errorf("%s does not say that the tools outside the guarantee are another matter", name)
+		// What the guarantee does not cover is said where the guarantee is.
+		if !strings.Contains(flat, "edit") || !strings.Contains(flat, "信任等級") {
+			t.Errorf("%s does not say that what edit mode stores is outside the guarantee", name)
 		}
 	}
 	// The guarantee is not stated without its range.
-	if flat := rawFlat(rawDocLine(t, spec, "| D12 |")); !strings.Contains(flat, "只涵蓋 `pilot_diagnose_run` 的 `command`") {
-		t.Error("the spec's decision D12 states the guarantee without saying it covers only the command of pilot_diagnose_run")
+	if flat := rawFlat(rawDocLine(t, spec, "| D12 |")); !strings.Contains(flat, "`diagnose.StepModuleArgs`") || !strings.Contains(flat, "§16 第 27、28 項") {
+		t.Error("the spec's decision D12 does not say that every step goes through StepModuleArgs, nor where its limits are")
 	}
-	if flat := rawFlat(rawDocSection(t, runbook, "### 5.1 ", "### ", "## ")); !strings.Contains(flat, "保證只涵蓋這個欄位") {
-		t.Error("the runbook states the guarantee without saying it covers only the command field")
+	if flat := rawFlat(rawDocSection(t, runbook, "### 5.1 ", "### ", "## ")); !strings.Contains(flat, "client 的文字一律是資料") || !strings.Contains(flat, "已知限制：edit 模式不在這個保證內") {
+		t.Error("the runbook states the guarantee without saying what it covers and what it does not")
 	}
 }
