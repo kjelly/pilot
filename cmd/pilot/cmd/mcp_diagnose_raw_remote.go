@@ -190,12 +190,19 @@ func diagnoseRunRawHandler(opts diagnoseMCPToolsOptions, gate diagnoseRawGate) m
 		if runner == nil {
 			runner = realDiagnoseAdHocRunner()
 		}
-		// The step's command is the gate's literal module argument, never the
-		// client's text: Ansible reads what it is given for -a on this node with
-		// grammars of its own (call.ModuleArgs is the one form the gate hands out).
-		step := diagnose.Step{ID: "run", Description: "caller-supplied command", Module: "command", Command: call.ModuleArgs}
-		results := diagnose.RunSteps(execCtx, runner, opts.Inventory, in.Host, []diagnose.Step{step}, opts.StepTimeout)
-		result := results[0].Result
+		// The step carries the command the gate approved. RunSteps turns it into
+		// the literal module argument (diagnose.StepModuleArgs, the one encoder
+		// of every step), and that argument must be the very one the gate built
+		// for this call (call.ModuleArgs): the command is encoded once, by one
+		// function, and what runs is what the gate authorized and recorded. A
+		// difference is a defect, and the call does not run.
+		step := diagnose.Step{ID: "run", Description: "caller-supplied command", Module: "command", Command: in.Command}
+		var result diagnose.AdHocResult
+		if moduleArgs, encodeErr := diagnose.StepModuleArgs(step); encodeErr != nil || moduleArgs != call.ModuleArgs {
+			result = diagnose.AdHocResult{RunErr: &diagnose.LiteralCommandError{Kind: diagnose.LiteralCommandEncoding}}
+		} else {
+			result = diagnose.RunSteps(execCtx, runner, opts.Inventory, in.Host, []diagnose.Step{step}, opts.StepTimeout)[0].Result
+		}
 
 		ended = true
 		status := diagnoseAuditStatus{AuditStatus: "persisted"}

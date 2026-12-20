@@ -28,7 +28,5 @@ func LogsSteps(query, start, end, limit, direction string) []Step {
 		{"limit", limit},
 		{"direction", direction},
 	}
-	return []Step{
-		{ID: "query", Description: "LogQL query against Loki", Module: "command", Command: curlQueryCommand(url, params)},
-	}
+	return []Step{curlQueryStep("query", "LogQL query against Loki", url, params)}
 }

@@ -122,20 +122,41 @@ func TestRealAnsible_DockerInspectStepRunsAndIsClassified(t *testing.T) {
 		})
 	}
 
-	t.Run("the old command is templated by Ansible and never runs", func(t *testing.T) {
-		tools := newFakeHostTools(t, "printf 'running\\n'\n", "")
+	// The old command string holds Jinja. Given to Ansible as the text of -a it
+	// is templated on the deploy node and never reaches Docker (the defect the
+	// step above replaced); RunSteps now hands Ansible the text as data, so the
+	// same string runs as written: split into words, no shell, the braces intact.
+	t.Run("the old command text is data now: it runs as written, and as a verbatim -a it is still templated", func(t *testing.T) {
 		old := diagnose.Step{ID: "runtime-state", Module: "command",
 			Command: "docker inspect -f '{{.State.Status}}' '" + name + "' 2>/dev/null || echo absent"}
+
+		tools := newFakeHostTools(t, "printf 'running\\n'\n", "")
 		results := runRealDiagnoseSteps(t, []diagnose.Step{old}, 20*time.Second)
-		r := results[0].Result
-		if r.HasCommandResult() {
-			t.Fatalf("the templated command produced a command result: %+v", r)
+		if r := results[0].Result; !r.HasCommandResult() || r.Failed {
+			t.Fatalf("the step did not run as data: %+v", r)
 		}
-		if calls := tools.dockerCalls(t); len(calls) != 0 {
-			t.Fatalf("docker was reached by the old command: %v", calls)
+		calls := tools.dockerCalls(t)
+		want := "inspect -f {{.State.Status}} " + name + " 2>/dev/null || echo absent"
+		if len(calls) != 1 || strings.Join(calls[0], " ") != want {
+			t.Fatalf("docker was called as %v, want the words of the command as written: %q", calls, want)
+		}
+
+		// The control: the same string as a verbatim -a is a template.
+		control := newFakeHostTools(t, "printf 'running\\n'\n", "")
+		inv := writeDiagnoseFixtureInventory(t)
+		runtime, err := prepareDeployAnsibleRuntime(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := withDeployAnsibleRuntime(context.Background(), scopedDiagnoseAnsibleRuntime(runtime))
+		r := runVerbatim(t, ctx, execDiagnoseAdHoc(), inv, "web1", old.Command)
+		if r.HasCommandResult() {
+			t.Fatalf("the verbatim command produced a command result: %+v", r)
+		}
+		if calls := control.dockerCalls(t); len(calls) != 0 {
+			t.Fatalf("docker was reached by the verbatim command: %v", calls)
 		}
 		combined := r.Message + r.ModuleStderr + fmt.Sprint(r.RunErr)
-		t.Logf("the templated command's result: %.300s", combined)
 		if !strings.Contains(combined, "Finalization of task args") && !strings.Contains(combined, "emplat") {
 			t.Fatalf("the failure does not look like a template error: %q", combined)
 		}

@@ -1,7 +1,6 @@
 package diagnose
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -79,15 +78,9 @@ func TestDNSArchScriptsHaveNoJinjaDelimiters(t *testing.T) {
 		}
 	}
 	step := DNSArchTierStep("t1", "ipa1.example.test", ".", "example.test", []string{"192.0.2.1", "192.0.2.2"})
-	var args struct {
-		Argv []string `json:"argv"`
-	}
-	if err := json.Unmarshal([]byte(step.Command), &args); err != nil {
-		t.Fatalf("step command is not JSON: %v", err)
-	}
 	want := []string{"sh", "-c", dnsArchTierScript, "pilot-dnsarch", "ipa1.example.test", ".", "example.test", "192.0.2.1", "192.0.2.2"}
-	if !reflect.DeepEqual(args.Argv, want) {
-		t.Fatalf("argv = %q, want %q", args.Argv, want)
+	if !reflect.DeepEqual(step.Argv, want) {
+		t.Fatalf("argv = %q, want %q", step.Argv, want)
 	}
 	if step.Module != "command" {
 		t.Fatalf("module = %q, want command (no shell interprets the args)", step.Module)
@@ -95,8 +88,8 @@ func TestDNSArchScriptsHaveNoJinjaDelimiters(t *testing.T) {
 	// The auth step never carries anything but the principal and keytab
 	// path: no password, no admin fallback.
 	auth := DNSArchAuthStep("ipa", "reader/ipa1.example.test@EXAMPLE.TEST", "/etc/pilot/reader.keytab")
-	if !strings.Contains(auth.Command, `"reader/ipa1.example.test@EXAMPLE.TEST","/etc/pilot/reader.keytab"]`) {
-		t.Fatalf("auth step args = %s", auth.Command)
+	if n := len(auth.Argv); n < 2 || auth.Argv[n-2] != "reader/ipa1.example.test@EXAMPLE.TEST" || auth.Argv[n-1] != "/etc/pilot/reader.keytab" {
+		t.Fatalf("auth step args = %q", auth.Argv)
 	}
 	for _, forbidden := range []string{"admin", "password", "KRB5CCNAME=KCM", "kinit admin"} {
 		if strings.Contains(dnsArchAuthScript, forbidden) {

@@ -9,7 +9,7 @@ import (
 // testShlexSplit is a minimal, self-contained POSIX-word-splitting
 // tokenizer (whitespace separates tokens; single- and double-quoted runs
 // are literal and can concatenate with adjacent runs into the same
-// token) — enough to verify shlexQuote/curlQueryCommand round-trip the
+// token) — enough to verify shlexQuote round-trip the
 // way ansible's own shlex-based command-module tokenizer would, without
 // depending on python/ansible being installed in the test environment.
 // Double-quote handling matters here even though shlexQuote only ever
@@ -78,14 +78,13 @@ func TestShlexQuote_RoundTripsTrickyValues(t *testing.T) {
 	}
 }
 
-func TestCurlQueryCommand_BuildsExpectedTokensAndSkipsEmptyParams(t *testing.T) {
-	cmd := curlQueryCommand("http://127.0.0.1:3100/loki/api/v1/query_range", [][2]string{
+func TestCurlQueryArgv_BuildsExpectedTokensAndSkipsEmptyParams(t *testing.T) {
+	got := curlQueryArgv("http://127.0.0.1:3100/loki/api/v1/query_range", [][2]string{
 		{"query", `{job="pilot-siem"} |= "error"`},
 		{"start", ""},
 		{"end", "now"},
 		{"limit", ""},
 	})
-	got := testShlexSplit(cmd)
 	want := []string{
 		"curl", "-sS", "-G", "http://127.0.0.1:3100/loki/api/v1/query_range",
 		"--data-urlencode", `query={job="pilot-siem"} |= "error"`,
@@ -93,18 +92,17 @@ func TestCurlQueryCommand_BuildsExpectedTokensAndSkipsEmptyParams(t *testing.T) 
 		"-w", `\nHTTP_STATUS:%{http_code}`,
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("curlQueryCommand tokens = %#v, want %#v", got, want)
+		t.Fatalf("curlQueryArgv = %#v, want %#v", got, want)
 	}
 }
 
-func TestCurlQueryCommand_AllParamsPresent(t *testing.T) {
-	cmd := curlQueryCommand("http://127.0.0.1:10912/api/v1/query_range", [][2]string{
+func TestCurlQueryArgv_AllParamsPresent(t *testing.T) {
+	got := curlQueryArgv("http://127.0.0.1:10912/api/v1/query_range", [][2]string{
 		{"query", "up"},
 		{"start", "2026-01-01T00:00:00Z"},
 		{"end", "2026-01-01T01:00:00Z"},
 		{"step", "30s"},
 	})
-	got := testShlexSplit(cmd)
 	want := []string{
 		"curl", "-sS", "-G", "http://127.0.0.1:10912/api/v1/query_range",
 		"--data-urlencode", "query=up",
@@ -114,7 +112,7 @@ func TestCurlQueryCommand_AllParamsPresent(t *testing.T) {
 		"-w", `\nHTTP_STATUS:%{http_code}`,
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("curlQueryCommand tokens = %#v, want %#v", got, want)
+		t.Fatalf("curlQueryArgv = %#v, want %#v", got, want)
 	}
 }
 

@@ -40,8 +40,7 @@ func NetworkPathSteps(destHost string, destPort int, scheme, readinessPath strin
 	}
 	if readinessPath != "" {
 		url := fmt.Sprintf("%s://%s:%d%s", scheme, destHost, destPort, readinessPath)
-		steps = append(steps, Step{ID: "application_readiness", Description: "readiness call to the declared HTTP endpoint/path", Module: "command",
-			Command: curlQueryCommand(url, nil)})
+		steps = append(steps, curlQueryStep("application_readiness", "readiness call to the declared HTTP endpoint/path", url, nil))
 	}
 	return steps
 }

@@ -24,7 +24,7 @@ func TestRunStepsPassesPerStepTimeoutToAnsible(t *testing.T) {
 	}
 
 	RunSteps(context.Background(), runner, "inv.yml", "web1", []Step{{ID: "C1", Module: "command", Command: "true"}}, 7*time.Second)
-	want := []string{"web1", "-i", "inv.yml", "-T", "7", "-m", "command", "-a", "true"}
+	want := []string{"web1", "-i", "inv.yml", "-T", "7", "-m", "command", "-a", `{"_raw_params":{"__ansible_unsafe":"true"}}`}
 	if !reflect.DeepEqual(gotArgs, want) {
 		t.Fatalf("ansible args = %q, want %q", gotArgs, want)
 	}
@@ -32,10 +32,13 @@ func TestRunStepsPassesPerStepTimeoutToAnsible(t *testing.T) {
 
 func (f *fakeRunner) run(_ context.Context, args []string, _ int) (string, int, error) {
 	// args = [host, "-i", inventory, "-m", module, "-a", command]
-	command := args[len(args)-1]
-	f.calls = append(f.calls, command)
-	fn, ok := f.byCommand[command]
+	command, ok := LiteralModuleArgsText(args[len(args)-1])
 	if !ok {
+		return "", 0, fmt.Errorf("the -a argument %q is not a literal module argument", args[len(args)-1])
+	}
+	f.calls = append(f.calls, command)
+	fn, known := f.byCommand[command]
+	if !known {
 		return "", 0, fmt.Errorf("no fake response configured for command %q", command)
 	}
 	return fn()

@@ -85,7 +85,7 @@ func healthyDCGMHost(t *testing.T, port int) *dcgmHost {
 
 func (h *dcgmHost) run(t *testing.T) diagnose.AdHocRunner {
 	return func(_ context.Context, args []string, _ int) (string, int, error) {
-		command := args[len(args)-1]
+		command := adHocWords(args)
 		h.calls = append(h.calls, command)
 		var a answer
 		switch {
@@ -571,7 +571,7 @@ func TestMonitoringPipelineRuntimeStageReadsTheContainerState(t *testing.T) {
 				t.Fatal(err)
 			}
 			runner := func(_ context.Context, args []string, _ int) (string, int, error) {
-				command := args[len(args)-1]
+				command := adHocWords(args)
 				if strings.HasPrefix(command, "docker inspect") {
 					if command != "docker inspect --type container 'pilot-snmp-exporter'" {
 						t.Errorf("runtime command = %q", command)

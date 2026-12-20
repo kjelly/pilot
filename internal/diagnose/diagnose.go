@@ -5,27 +5,50 @@
 // (never a client-suppliable module/args pair), so the blast radius of
 // exposing this over MCP is bounded to a small, auditable allow-list
 // instead of "run anything as root on any host."
+//
+// Some of those commands do carry text a client chose (a LogQL or PromQL
+// query, a search term, the command of the raw tool). That text is data, never
+// something the deploy node's Ansible may read as a template, as key=value
+// options or as a JSON object of module arguments (issue #633): RunSteps hands
+// Ansible only what StepModuleArgs makes of a Step, in which every string is
+// marked __ansible_unsafe, and the production runner refuses an -a that is not
+// such a value. The encoding relies on how ansible-core treats that marker (an
+// internal serialization format, not a public API), so it is only known to hold
+// on the series in internal/ansible.SupportedSeries. It covers the steps that
+// RunSteps sends; it does not cover what edit mode stores in a workspace for
+// Ansible to template later.
 package diagnose
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 )
 
-// Step is one fixed, read-only ad-hoc command. Command is either copied
-// verbatim from a docs/verification/*.md Checklist row (ID cites that row)
-// or is a %s-templated variant of one, with the %s already substituted by
-// *validated* input before the Step is constructed — Step itself never
-// carries raw, unvalidated caller input. Module is "command" for every
-// templated Step (never "shell"), so ansible execs argv directly with no
-// shell-metacharacter interpretation at any point — defense in depth on
-// top of input validation.
+// Step is one ad-hoc command. Command is either copied verbatim from a
+// docs/verification/*.md Checklist row (ID cites that row) or is a
+// %s-templated variant of one, with the %s already substituted by input that
+// was validated, or that was only checked for what a literal argument can
+// carry (CheckClientText), before the Step is constructed. A Step may carry
+// text a client sent (a LogQL query, a raw command), so nothing about a Step is
+// trusted by the deploy node: RunSteps gives Ansible the argument
+// StepModuleArgs makes of it, in which every string is data (marked
+// __ansible_unsafe), never the text of Command itself. Module is "command" for
+// every templated Step, so the managed host execs an argument vector directly
+// with no shell-metacharacter interpretation.
 type Step struct {
 	ID          string
 	Description string
 	Module      string
-	Command     string
+	// Command is the command text, split by the command module on the managed
+	// host like Python's shlex.split. When Argv is set it is only its display
+	// (ArgvText), and is not what runs.
+	Command string
+	// Argv, when set (use ArgvStep), is the exact argument vector the command
+	// module execs: no splitting, no expansion of $NAME or a leading ~ on the
+	// host. Module must be "command".
+	Argv []string
 	// Evidence says how the step's output may appear in evidence (the MCP
 	// response's steps[] and the persisted audit record). The zero value is
 	// the raw output; a step whose raw output holds more than its diagnosis
@@ -82,8 +105,15 @@ func RunSteps(ctx context.Context, run AdHocRunner, inventory, host string, step
 		// outer context. Without -T, a TCP black hole can leave an ssh child
 		// alive after cancellation and make an MCP diagnose request appear to
 		// hang instead of returning evidence.
-		args := []string{host, "-i", inventory, "-T", strconv.Itoa(int(perStepTimeout.Seconds())), "-m", step.Module, "-a", step.Command}
 		startedAt := time.Now().UTC()
+		// The one place a Step becomes the argument of ansible -a. A step that
+		// cannot be carried as data never reaches the runner.
+		moduleArgs, encodeErr := StepModuleArgs(step)
+		if encodeErr != nil {
+			results[i] = StepResult{Step: step, Result: AdHocResult{RunErr: encodeErr}, Host: host, StartedAt: startedAt, FinishedAt: time.Now().UTC()}
+			continue
+		}
+		args := []string{host, "-i", inventory, "-T", strconv.Itoa(int(perStepTimeout.Seconds())), "-m", step.Module, "-a", moduleArgs}
 		rawJSON, _, err := run(ctx, args, int(perStepTimeout.Seconds()))
 		// A timed-out runner may still have produced a complete callback. Keep
 		// those facts alongside its failure instead of replacing them with zeroes.
@@ -100,4 +130,29 @@ func RunSteps(ctx context.Context, run AdHocRunner, inventory, host string, step
 		observer(results)
 	}
 	return results
+}
+
+// ArgvStep is a step that runs argv exactly, through the command module, with
+// nothing split or expanded on the managed host. Its Command is the display of
+// argv (ArgvText), which is what an audit record shows.
+func ArgvStep(id, description string, argv ...string) Step {
+	return Step{ID: id, Description: description, Module: "command", Command: ArgvText(argv), Argv: argv}
+}
+
+// PrecheckSteps says whether every step could be carried to Ansible as data
+// (StepModuleArgs), before a handler does anything with them: the refusal is a
+// *LiteralCommandError whose Field is field (a fixed word of the handler) and
+// whose text never holds any of the step. RunSteps checks again; this is for a
+// handler that wants to answer invalid_param instead of a run error.
+func PrecheckSteps(field string, steps []Step) error {
+	for _, step := range steps {
+		if _, err := StepModuleArgs(step); err != nil {
+			var refusal *LiteralCommandError
+			if errors.As(err, &refusal) {
+				return &LiteralCommandError{Kind: refusal.Kind, Field: field}
+			}
+			return &LiteralCommandError{Kind: LiteralCommandEncoding, Field: field}
+		}
+	}
+	return nil
 }

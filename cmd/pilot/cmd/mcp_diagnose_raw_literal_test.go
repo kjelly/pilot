@@ -298,6 +298,22 @@ func requireSupportedAnsible(t *testing.T) string {
 	return line
 }
 
+// runVerbatim runs one ad-hoc call with argument as the value of -a, exactly,
+// through run, and decodes the answer as RunSteps would. It is the control of
+// the tests that show what Ansible does with a text it was not given encoded.
+func runVerbatim(t *testing.T, ctx context.Context, run diagnose.AdHocRunner, inventory, host, argument string) diagnose.AdHocResult {
+	t.Helper()
+	args := []string{host, "-i", inventory, "-T", "20", "-m", "command", "-a", argument}
+	raw, _, err := run(ctx, args, 20)
+	result, decodeErr := diagnose.DecodeAdHocResult(raw, host)
+	if err != nil {
+		result.RunErr = err
+	} else if decodeErr != nil {
+		result.RunErr = decodeErr
+	}
+	return result
+}
+
 // literalProbe is one command, with what the deploy node's Ansible does with it
 // when the client's own text is the -a argument (the control: what the
 // controlled tool no longer does) and what must happen when it goes through the
@@ -350,10 +366,17 @@ func TestRawRunCommandTextIsNeverReadByTheDeployNode(t *testing.T) {
 	inventory := writeDiagnoseFixtureInventory(t)
 
 	control := baseDiagnoseOpts(t, inventory, nil)
+	// runWith is the control: it gives the deploy node's Ansible the text as the
+	// -a argument, verbatim, which is what no step does any more (RunSteps
+	// encodes every step), by calling the unchecked runner directly. The
+	// production runner refuses such an argument (the first assertion below), so
+	// only this control can show what the deploy node's Ansible would do.
 	runWith := func(argument string) diagnose.AdHocResult {
 		ctx := withDeployAnsibleRuntime(context.Background(), scopedDiagnoseAnsibleRuntime(control.AnsibleRuntime))
-		step := diagnose.Step{ID: "probe", Module: "command", Command: argument}
-		return diagnose.RunSteps(ctx, realDiagnoseAdHocRunner(), inventory, "web1", []diagnose.Step{step}, 20*time.Second)[0].Result
+		return runVerbatim(t, ctx, execDiagnoseAdHoc(), inventory, "web1", argument)
+	}
+	if refused := runVerbatim(t, withDeployAnsibleRuntime(context.Background(), scopedDiagnoseAnsibleRuntime(control.AnsibleRuntime)), realDiagnoseAdHocRunner(), inventory, "web1", "echo {{ 6 * 7 }}"); refused.RunErr == nil || refused.Stdout != "" {
+		t.Fatalf("the production runner ran a verbatim -a argument: %+v", refused)
 	}
 
 	for _, probe := range literalProbes {

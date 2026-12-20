@@ -108,8 +108,7 @@ func ComponentSteps(spec ComponentSpec, dependencyChecks []DependencyEndpointChe
 	}
 
 	if spec.ReadinessURL != "" {
-		steps = append(steps, Step{ID: "readiness", Description: "readiness endpoint status", Module: "command",
-			Command: curlQueryCommand(spec.ReadinessURL, nil)})
+		steps = append(steps, curlQueryStep("readiness", "readiness endpoint status", spec.ReadinessURL, nil))
 	}
 
 	if spec.LogsSource == "systemd" {

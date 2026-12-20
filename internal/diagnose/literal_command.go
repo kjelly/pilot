@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -77,27 +78,39 @@ func LiteralCommandKinds() []LiteralCommandKind {
 	return []LiteralCommandKind{LiteralCommandEmpty, LiteralCommandNUL, LiteralCommandNotUTF8, LiteralCommandTooLong, LiteralCommandEncoding}
 }
 
-// LiteralCommandError is the refusal of LiteralCommandArgs. Its text is fixed
-// for each kind and never holds any of the command.
+// LiteralCommandError is the refusal of LiteralCommandArgs and StepModuleArgs.
+// Its text is fixed for each kind (and for each Field, which only code names)
+// and never holds any of the text that was refused.
 type LiteralCommandError struct {
 	Kind LiteralCommandKind
+	// Field names which client field the text came from ("query"), when a
+	// handler checked a field before building a step. It is a fixed word of
+	// the handler, never the client's.
+	Field string
 }
 
 // Error returns the fixed text of the kind.
 func (e *LiteralCommandError) Error() string {
+	if e.Field != "" {
+		return e.Field + " is not accepted: " + e.reason("the value")
+	}
+	return e.reason("the command")
+}
+
+func (e *LiteralCommandError) reason(subject string) string {
 	switch e.Kind {
 	case LiteralCommandEmpty:
-		return "the command is empty"
+		return subject + " is empty"
 	case LiteralCommandNUL:
-		return "the command holds a NUL byte"
+		return subject + " holds a NUL byte"
 	case LiteralCommandNotUTF8:
-		return "the command is not valid UTF-8"
+		return subject + " is not valid UTF-8"
 	case LiteralCommandTooLong:
-		return fmt.Sprintf("the command is longer than %d bytes", MaxLiteralCommandBytes)
+		return fmt.Sprintf("%s is longer than %d bytes", subject, MaxLiteralCommandBytes)
 	case LiteralCommandEncoding:
-		return "the command could not be encoded as a literal module argument"
+		return subject + " could not be encoded as a literal module argument"
 	}
-	return "the command could not be used as a literal module argument"
+	return subject + " could not be used as a literal module argument"
 }
 
 // literalUnsafe and literalArgs are the shape LiteralCommandArgs emits. The same
@@ -123,15 +136,8 @@ type literalArgs struct {
 // with unknown fields refused and compared with the command; a mismatch is a
 // LiteralCommandEncoding refusal.
 func LiteralCommandArgs(command string) (string, error) {
-	switch {
-	case strings.TrimSpace(command) == "":
-		return "", &LiteralCommandError{Kind: LiteralCommandEmpty}
-	case len(command) > MaxLiteralCommandBytes:
-		return "", &LiteralCommandError{Kind: LiteralCommandTooLong}
-	case strings.IndexByte(command, 0) >= 0:
-		return "", &LiteralCommandError{Kind: LiteralCommandNUL}
-	case !utf8.ValidString(command):
-		return "", &LiteralCommandError{Kind: LiteralCommandNotUTF8}
+	if refusal := checkLiteralText("", command, false); refusal != nil {
+		return "", refusal
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -183,4 +189,234 @@ func literalArgsRoundTrip(encoded, command string) bool {
 		return false
 	}
 	return back.RawParams.Value == command
+}
+
+// checkLiteralText is the one judgment of what text can be carried as a
+// literal argument: not empty (unless allowEmpty), at most
+// MaxLiteralCommandBytes, no NUL and valid UTF-8. Nothing else about text is
+// judged. A nil result is acceptance.
+func checkLiteralText(field, text string, allowEmpty bool) *LiteralCommandError {
+	switch {
+	case !allowEmpty && strings.TrimSpace(text) == "":
+		return &LiteralCommandError{Kind: LiteralCommandEmpty, Field: field}
+	case len(text) > MaxLiteralCommandBytes:
+		return &LiteralCommandError{Kind: LiteralCommandTooLong, Field: field}
+	case strings.IndexByte(text, 0) >= 0:
+		return &LiteralCommandError{Kind: LiteralCommandNUL, Field: field}
+	case !utf8.ValidString(text):
+		return &LiteralCommandError{Kind: LiteralCommandNotUTF8, Field: field}
+	}
+	return nil
+}
+
+// CheckClientText is what a tool handler asks of one free-text field of its
+// input before it builds a step from it: the text is refused (a
+// *LiteralCommandError whose text names only field, a fixed word the handler
+// writes, and the kind, never the text) when it is empty, longer than
+// MaxLiteralCommandBytes, holds a NUL or is not valid UTF-8. An optional field
+// that the client left empty is accepted by CheckOptionalClientText.
+func CheckClientText(field, text string) error {
+	if refusal := checkLiteralText(field, text, false); refusal != nil {
+		return refusal
+	}
+	return nil
+}
+
+// CheckOptionalClientText is CheckClientText for a field that may be left
+// empty.
+func CheckOptionalClientText(field, text string) error {
+	if refusal := checkLiteralText(field, text, true); refusal != nil {
+		return refusal
+	}
+	return nil
+}
+
+// expandArgumentVarsKey is the module argument that stops the command module
+// from expanding $NAME and a leading ~ in an argv element on the managed host.
+const expandArgumentVarsKey = "expand_argument_vars"
+
+// literalArgv is the shape StepModuleArgs emits for a step with an argument
+// vector: every element is unsafe, and the command module is told not to
+// expand $NAME or a leading ~ in them. The same type decodes it.
+type literalArgv struct {
+	Argv               []literalUnsafe `json:"argv"`
+	ExpandArgumentVars bool            `json:"expand_argument_vars"`
+}
+
+// StepModuleArgs is the value of ansible's -a for step, and the only place
+// that makes one. Every step RunSteps runs goes through it, so no text of any
+// step is ever read by Ansible on the deploy node: the argument is JSON whose
+// strings are all marked unsafe, so there is no key=value splitting and no
+// Jinja evaluation (see the top of this file).
+//
+// A step with Argv is run as exactly that argument vector, with
+// expand_argument_vars false (nothing is expanded on the host either); its
+// module must be "command". Any other step is Command, as LiteralCommandArgs
+// encodes it, for module "command" or "shell". Any other module is refused. The
+// refusal is a *LiteralCommandError with a fixed text.
+func StepModuleArgs(step Step) (string, error) {
+	switch step.Module {
+	case "command", "shell":
+	default:
+		return "", &LiteralCommandError{Kind: LiteralCommandEncoding}
+	}
+	if step.Argv == nil {
+		return LiteralCommandArgs(step.Command)
+	}
+	// Command of an Argv step is the display of the vector (ArgvStep): it is
+	// never run, and a step whose display says something else is not built by
+	// ArgvStep, so it is not run.
+	if step.Module != "command" || len(step.Argv) == 0 || (step.Command != "" && step.Command != ArgvText(step.Argv)) {
+		return "", &LiteralCommandError{Kind: LiteralCommandEncoding}
+	}
+	total := 0
+	elems := make([]literalUnsafe, 0, len(step.Argv))
+	for _, a := range step.Argv {
+		total += len(a)
+		if refusal := checkLiteralText("", a, true); refusal != nil && refusal.Kind != LiteralCommandTooLong {
+			return "", &LiteralCommandError{Kind: refusal.Kind}
+		}
+		elems = append(elems, literalUnsafe{Value: a})
+	}
+	if total > MaxLiteralCommandBytes {
+		return "", &LiteralCommandError{Kind: LiteralCommandTooLong}
+	}
+	if strings.TrimSpace(step.Argv[0]) == "" {
+		return "", &LiteralCommandError{Kind: LiteralCommandEmpty}
+	}
+	out, err := encodeLiteral(literalArgv{Argv: elems, ExpandArgumentVars: false})
+	if err != nil {
+		return "", &LiteralCommandError{Kind: LiteralCommandEncoding}
+	}
+	back, ok := decodeLiteralArgv(out)
+	if !ok || !slices.Equal(back, step.Argv) {
+		return "", &LiteralCommandError{Kind: LiteralCommandEncoding}
+	}
+	return out, nil
+}
+
+// encodeLiteral is the JSON encoding every literal argument uses: no HTML
+// escaping (an escape would only make the argument longer) and no trailing
+// newline.
+func encodeLiteral(v any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+// decodeLiteralArgv reads what StepModuleArgs emits for an argument vector:
+// exactly the two expected keys, every element unsafe-marked, nothing after
+// the value, and the bytes equal to what the encoder would write for what was
+// read (so a repeated key, another order, an extra space or an escape the
+// encoder would not write is not the encoder's output).
+func decodeLiteralArgv(arg string) ([]string, bool) {
+	if !utf8.ValidString(arg) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(arg))
+	dec.DisallowUnknownFields()
+	var back literalArgv
+	if err := dec.Decode(&back); err != nil || back.ExpandArgumentVars {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	argv := make([]string, len(back.Argv))
+	for i, e := range back.Argv {
+		argv[i] = e.Value
+	}
+	again, err := encodeLiteral(literalArgv{Argv: back.Argv})
+	if err != nil || again != arg || len(back.Argv) == 0 {
+		return nil, false
+	}
+	return argv, true
+}
+
+// LiteralModuleArgs is a literal argument read back: the command text of the
+// -a value LiteralCommandArgs made, or the argument vector of the one
+// StepModuleArgs made for a step with Argv.
+type LiteralModuleArgs struct {
+	// Command is the command text of a Command step ("" for Argv).
+	Command string
+	// Argv is the argument vector of an Argv step (nil for a Command step).
+	Argv []string
+}
+
+// Text is the one-line text a person (or an audit record, or a test that
+// stands in for a host) reads for the argument: the command itself, or the
+// argument vector with the words that need it quoted the way a shell would.
+func (l LiteralModuleArgs) Text() string {
+	if l.Argv == nil {
+		return l.Command
+	}
+	return ArgvText(l.Argv)
+}
+
+// DecodeLiteralModuleArgs reads an -a value back and says whether it is a
+// literal argument of StepModuleArgs: nothing else is (the text of a
+// command, a JSON object of another shape, a value that was altered). It is
+// the single decoder: the production runner's assertion, the tests and the
+// lints all use it.
+func DecodeLiteralModuleArgs(arg string) (LiteralModuleArgs, bool) {
+	if argv, ok := decodeLiteralArgv(arg); ok {
+		return LiteralModuleArgs{Argv: argv}, true
+	}
+	if !utf8.ValidString(arg) {
+		return LiteralModuleArgs{}, false
+	}
+	dec := json.NewDecoder(strings.NewReader(arg))
+	dec.DisallowUnknownFields()
+	var back literalArgs
+	if err := dec.Decode(&back); err != nil || !literalArgsRoundTrip(arg, back.RawParams.Value) {
+		return LiteralModuleArgs{}, false
+	}
+	// Byte for byte what the encoder writes: no white space around it, no
+	// other spelling of a character (what Ansible reads first is the first
+	// byte of the value).
+	if again, err := LiteralCommandArgs(back.RawParams.Value); err != nil || again != arg {
+		return LiteralModuleArgs{}, false
+	}
+	return LiteralModuleArgs{Command: back.RawParams.Value}, true
+}
+
+// LiteralModuleArgsText is DecodeLiteralModuleArgs(arg).Text(), for a caller
+// that wants only the words (a fake runner keyed by command text, a log).
+func LiteralModuleArgsText(arg string) (string, bool) {
+	l, ok := DecodeLiteralModuleArgs(arg)
+	if !ok {
+		return "", false
+	}
+	return l.Text(), true
+}
+
+// argvBare is what a word may hold and be written without quotes in ArgvText.
+func argvBare(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./:@%+,-", r)
+}
+
+// ArgvText writes an argument vector as one line: a word that holds only
+// letters, digits and _./:@%+,- is bare, any other word is single-quoted
+// (shlexQuote). It is a display; nothing is run from it.
+func ArgvText(argv []string) string {
+	words := make([]string, len(argv))
+	for i, a := range argv {
+		bare := a != ""
+		for _, r := range a {
+			if !argvBare(r) {
+				bare = false
+				break
+			}
+		}
+		if bare {
+			words[i] = a
+		} else {
+			words[i] = shlexQuote(a)
+		}
+	}
+	return strings.Join(words, " ")
 }

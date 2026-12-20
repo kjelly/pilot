@@ -355,6 +355,55 @@ func scopedDiagnoseAnsibleRuntime(base deployAnsibleRuntime) deployAnsibleRuntim
 // itself exit nonzero — that's expected and informative here (e.g.
 // "systemctl is-active sssd" on a stopped service), not a run failure.
 func realDiagnoseAdHocRunner() diagnose.AdHocRunner {
+	return requireLiteralModuleArgs(execDiagnoseAdHoc())
+}
+
+// errAdHocArgsNotLiteral is what the production runner answers when it is
+// handed anything but the literal argument diagnose.StepModuleArgs makes. Its
+// text is fixed: it never holds the argument.
+var errAdHocArgsNotLiteral = errors.New("refusing to run ansible: the -a argument is not a literal module argument built by diagnose.StepModuleArgs")
+
+// requireLiteralModuleArgs wraps a runner of `ansible <args...>` so that it
+// starts nothing unless args holds exactly one -a whose value decodes as a
+// literal module argument (diagnose.DecodeLiteralModuleArgs) for -m command or
+// -m shell. Ansible reads a plain -a text on the deploy node with grammars of
+// its own (Jinja, key=value options, JSON), so a text that reaches this runner
+// any other way is a defect that must fail closed, not run (issue #633).
+func requireLiteralModuleArgs(next diagnose.AdHocRunner) diagnose.AdHocRunner {
+	return func(ctx context.Context, args []string, timeoutSeconds int) (string, int, error) {
+		if err := checkLiteralModuleArgs(args); err != nil {
+			return "", 0, err
+		}
+		return next(ctx, args, timeoutSeconds)
+	}
+}
+
+// checkLiteralModuleArgs is the assertion requireLiteralModuleArgs makes.
+func checkLiteralModuleArgs(args []string) error {
+	var module string
+	literal := 0
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "-m":
+			module = args[i+1]
+		case "-a":
+			if _, ok := diagnose.DecodeLiteralModuleArgs(args[i+1]); !ok {
+				return errAdHocArgsNotLiteral
+			}
+			literal++
+		}
+	}
+	if literal != 1 || (module != "command" && module != "shell") {
+		return errAdHocArgsNotLiteral
+	}
+	return nil
+}
+
+// execDiagnoseAdHoc is the runner itself: it starts ansible with the arguments
+// it is given and trusts them. It is only reached through
+// requireLiteralModuleArgs (realDiagnoseAdHocRunner); a test that needs to show
+// what Ansible does with a text that was not encoded calls it directly.
+func execDiagnoseAdHoc() diagnose.AdHocRunner {
 	return func(ctx context.Context, args []string, timeoutSeconds int) (stdoutText string, exitCode int, runErr error) {
 		logPath := deployAnsibleRuntimeFromContext(ctx).LogPath
 		defer func() {
@@ -410,6 +459,40 @@ func realDiagnoseAdHocRunner() diagnose.AdHocRunner {
 		}
 		return stdout.String(), exitCode, nil
 	}
+}
+
+// clientField is one free-text field of a tool's input that ends up in a step.
+type clientField struct {
+	name     string
+	text     string
+	optional bool
+}
+
+// refuseClientText is the invalid_param answer for a free-text field that
+// cannot be carried to Ansible as a literal argument (empty, longer than
+// diagnose.MaxLiteralCommandBytes, a NUL, not UTF-8), or nil. The answer names
+// the field and the reason and never holds the text.
+func refuseClientText(fields ...clientField) *mcp.CallToolResult {
+	for _, f := range fields {
+		check := diagnose.CheckClientText
+		if f.optional {
+			check = diagnose.CheckOptionalClientText
+		}
+		if err := check(f.name, f.text); err != nil {
+			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()})
+		}
+	}
+	return nil
+}
+
+// refuseUnrunnableSteps is the invalid_param answer for steps built from a
+// client's input that cannot be carried as literal arguments together (the
+// fields are each short enough, their total is not), or nil.
+func refuseUnrunnableSteps(field string, steps []diagnose.Step) *mcp.CallToolResult {
+	if err := diagnose.PrecheckSteps(field, steps); err != nil {
+		return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()})
+	}
+	return nil
 }
 
 // diagnoseStepEvidence is one Step's evidence, surfaced alongside the
@@ -771,6 +854,9 @@ func diagnoseLogsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[diagno
 		if strings.TrimSpace(in.Query) == "" {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: "query must not be empty"}), diagnoseLogsOutput{}, nil
 		}
+		if refusal := refuseClientText(clientField{name: "query", text: in.Query}, clientField{name: "direction", text: in.Direction, optional: true}); refusal != nil {
+			return refusal, diagnoseLogsOutput{}, nil
+		}
 		queryStart, queryEnd, err := normalizeLokiRange(in.Start, in.End, time.Now())
 		if err != nil {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()}), diagnoseLogsOutput{}, nil
@@ -793,16 +879,6 @@ func diagnoseLogsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[diagno
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()}), diagnoseLogsOutput{}, nil
 		}
 
-		sessionID, err := newID()
-		if err != nil {
-			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseLogsOutput{}, nil
-		}
-		start := time.Now()
-		auditDir, err := prepareDiagnoseAuditDir(opts, "logs", sessionID, start)
-		if err != nil {
-			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseLogsOutput{}, nil
-		}
-
 		query := in.Query
 		if !in.IncludeAnsibleNoise {
 			query = diagnose.ExcludeAnsibleNoise(query, diagnose.AnsibleAutomationUsers(resolved))
@@ -813,6 +889,19 @@ func diagnoseLogsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[diagno
 			runner = realDiagnoseAdHocRunner()
 		}
 		steps := diagnose.LogsSteps(query, queryStart, queryEnd, limit, in.Direction)
+		if refusal := refuseUnrunnableSteps("query", steps); refusal != nil {
+			return refusal, diagnoseLogsOutput{}, nil
+		}
+
+		sessionID, err := newID()
+		if err != nil {
+			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseLogsOutput{}, nil
+		}
+		start := time.Now()
+		auditDir, err := prepareDiagnoseAuditDir(opts, "logs", sessionID, start)
+		if err != nil {
+			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseLogsOutput{}, nil
+		}
 		results := diagnose.RunSteps(ctx, runner, opts.Inventory, host, steps, opts.StepTimeout)
 
 		rec := diagnoseAuditRecord{
@@ -883,6 +972,9 @@ type diagnoseSecurityLogsOutput struct {
 // required/non-empty input to validate: every field is optional.
 func diagnoseSecurityLogsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[diagnoseSecurityLogsInput, diagnoseSecurityLogsOutput] {
 	return withDiagnoseEvidence(opts, "SecurityLogs", func(ctx context.Context, req *mcp.CallToolRequest, in diagnoseSecurityLogsInput) (*mcp.CallToolResult, diagnoseSecurityLogsOutput, error) {
+		if refusal := refuseClientText(clientField{"host", in.Host, true}, clientField{"search", in.Search, true}, clientField{"direction", in.Direction, true}); refusal != nil {
+			return refusal, diagnoseSecurityLogsOutput{}, nil
+		}
 		queryStart, queryEnd, err := normalizeLokiRange(in.Start, in.End, time.Now())
 		if err != nil {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()}), diagnoseSecurityLogsOutput{}, nil
@@ -904,16 +996,6 @@ func diagnoseSecurityLogsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFo
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()}), diagnoseSecurityLogsOutput{}, nil
 		}
 
-		sessionID, err := newID()
-		if err != nil {
-			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseSecurityLogsOutput{}, nil
-		}
-		start := time.Now()
-		auditDir, err := prepareDiagnoseAuditDir(opts, "security_logs", sessionID, start)
-		if err != nil {
-			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseSecurityLogsOutput{}, nil
-		}
-
 		query := diagnose.SecurityLogsQuery(in.Host, in.Search)
 		if !in.IncludeAnsibleNoise {
 			query = diagnose.ExcludeAnsibleNoise(query, diagnose.AnsibleAutomationUsers(resolved))
@@ -924,6 +1006,19 @@ func diagnoseSecurityLogsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFo
 			runner = realDiagnoseAdHocRunner()
 		}
 		steps := diagnose.LogsSteps(query, queryStart, queryEnd, limit, in.Direction)
+		if refusal := refuseUnrunnableSteps("query", steps); refusal != nil {
+			return refusal, diagnoseSecurityLogsOutput{}, nil
+		}
+
+		sessionID, err := newID()
+		if err != nil {
+			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseSecurityLogsOutput{}, nil
+		}
+		start := time.Now()
+		auditDir, err := prepareDiagnoseAuditDir(opts, "security_logs", sessionID, start)
+		if err != nil {
+			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseSecurityLogsOutput{}, nil
+		}
 		results := diagnose.RunSteps(ctx, runner, opts.Inventory, host, steps, opts.StepTimeout)
 
 		rec := diagnoseAuditRecord{
@@ -1256,6 +1351,9 @@ func diagnoseMetricsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[dia
 		if strings.TrimSpace(in.Query) == "" {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: "query must not be empty"}), diagnoseMetricsOutput{}, nil
 		}
+		if refusal := refuseClientText(clientField{name: "query", text: in.Query}, clientField{"time", in.Time, true}, clientField{"start", in.Start, true}, clientField{"end", in.End, true}, clientField{"step", in.Step, true}); refusal != nil {
+			return refusal, diagnoseMetricsOutput{}, nil
+		}
 		if (in.Start == "") != (in.End == "") {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: "start and end must both be set together, or both omitted"}), diagnoseMetricsOutput{}, nil
 		}
@@ -1273,6 +1371,15 @@ func diagnoseMetricsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[dia
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: err.Error()}), diagnoseMetricsOutput{}, nil
 		}
 
+		runner := opts.AdHocRunner
+		if runner == nil {
+			runner = realDiagnoseAdHocRunner()
+		}
+		steps := diagnose.MetricsSteps(in.Query, in.Time, in.Start, in.End, in.Step)
+		if refusal := refuseUnrunnableSteps("query", steps); refusal != nil {
+			return refusal, diagnoseMetricsOutput{}, nil
+		}
+
 		sessionID, err := newID()
 		if err != nil {
 			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseMetricsOutput{}, nil
@@ -1282,12 +1389,6 @@ func diagnoseMetricsHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[dia
 		if err != nil {
 			return toolErrorResult(mcpToolError{Code: mcpErrRecordingFailed, Message: err.Error()}), diagnoseMetricsOutput{}, nil
 		}
-
-		runner := opts.AdHocRunner
-		if runner == nil {
-			runner = realDiagnoseAdHocRunner()
-		}
-		steps := diagnose.MetricsSteps(in.Query, in.Time, in.Start, in.End, in.Step)
 		results := diagnose.RunSteps(ctx, runner, opts.Inventory, host, steps, opts.StepTimeout)
 
 		rec := diagnoseAuditRecord{
@@ -1676,13 +1777,13 @@ func registerDiagnoseRunTool(server *mcp.Server, opts diagnoseMCPToolsOptions) {
 	registerDiagnoseEvidenceTool(server, opts)
 	addRecoveredTool(server, &mcp.Tool{
 		Name:        "pilot_diagnose_run",
-		Description: "run a caller-supplied command against one real inventory host via ansible's `command` module (argv is exec'd directly — no shell, so pipes/redirects/chaining/expansion are not interpreted). UNLIKE pilot_diagnose_sudo/pilot_diagnose_dns this is NOT a fixed read-only allow-list: it runs anything the connecting ansible_user (and become, if the inventory configures it) is permitted to run, including commands that mutate the target. Only registered when the server was started with --enable-diagnose-raw. Every call is logged to the audit directory. Prefer pilot_diagnose_sudo/pilot_diagnose_dns when they already answer the question.",
+		Description: "run a caller-supplied command against one real inventory host via ansible's `command` module, as the Ansible account (and with become, if the inventory configures it). The command is passed to Ansible as data, exactly as written: the host's command module splits it into an argument vector the way Python's shlex.split does (quotes group words) and execs it — there is no shell, so pipes, redirects, `;`/`&&`, `$(...)`, backquotes and globs do nothing, and key=value words such as chdir= or stdin= are ordinary arguments, not options (use `env -C <dir> cmd` to change directory). Nothing in the command is evaluated on the deploy node, so `docker ps --format '{{.Names}}'` works as written. The command module on the host still expands `$NAME`, `${NAME}`, a leading `~` and a leading `~user` in an argument from the remote account's environment and user database. A command is refused (invalid_param, nothing is run) when it is empty or all whitespace, longer than 16384 bytes, holds a NUL byte or is not valid UTF-8. UNLIKE pilot_diagnose_sudo/pilot_diagnose_dns this is NOT a fixed read-only allow-list: it runs anything the connecting ansible_user (and become, if the inventory configures it) is permitted to run, including commands that mutate the target. Only registered when the server was started with --enable-diagnose-raw, and only on a deploy node whose ansible-core is a supported series. Every call is logged to the audit directory. Do not put secrets on the command line. Prefer pilot_diagnose_sudo/pilot_diagnose_dns when they already answer the question.",
 	}, diagnoseRunHandler(opts))
 }
 
 type diagnoseRunInput struct {
 	Host    string `json:"host" jsonschema:"exact inventory hostname — must be an exact ansible-inventory key, never a pattern/group/wildcard"`
-	Command string `json:"command" jsonschema:"command and its arguments to run via ansible's command module — no shell interpretation, so pipes/redirects/chaining/expansion are not supported"`
+	Command string `json:"command" jsonschema:"command and its arguments, run by ansible's command module and passed as data, exactly as written: split like Python's shlex.split and exec'd on the host with no shell, so pipes, redirects, chaining, $(...) and globs do nothing, key=value words such as chdir= are ordinary arguments, and {{ }} or backslash escapes are not evaluated on the deploy node; the host expands $NAME, ${NAME}, a leading ~ and a leading ~user in an argument. Not run: an empty or all-whitespace command, more than 16384 bytes, a NUL byte, or text that is not valid UTF-8 (all invalid_param)"`
 }
 
 type diagnoseRunOutput struct {
@@ -1712,6 +1813,9 @@ func diagnoseRunHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[diagnos
 	return withDiagnoseEvidence(opts, "Run", func(ctx context.Context, req *mcp.CallToolRequest, in diagnoseRunInput) (*mcp.CallToolResult, diagnoseRunOutput, error) {
 		if strings.TrimSpace(in.Command) == "" {
 			return toolErrorResult(mcpToolError{Code: mcpErrInvalidParam, Message: "command must not be empty"}), diagnoseRunOutput{}, nil
+		}
+		if refusal := refuseClientText(clientField{name: "command", text: in.Command}); refusal != nil {
+			return refusal, diagnoseRunOutput{}, nil
 		}
 
 		ctx = withDeployAnsibleRuntime(ctx, scopedDiagnoseAnsibleRuntime(opts.AnsibleRuntime))
