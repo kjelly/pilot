@@ -93,10 +93,8 @@ all:
           hosts:
             web-1:
             web-2:
-        freeipa-dns-client:      # DNS resolver 指向 FreeIPA DNS;與 freeipa-client 互不相依;site.yml 依主機角色套用
-          hosts:                 # 見 docs/verification/freeipa-dns-client.md;FreeIPA server/replica 自己也可加進來(自動優先指向自己)
-            web-1:
-            web-2:
+        freeipa-dns-client:      # DNS resolver 指向 FreeIPA DNS;與 freeipa-client 互不相依;site.yml 依主機角色套用(預設不啟用)
+          hosts: {}              # 見 docs/verification/freeipa-dns-client.md;例:hosts: { web-1: , web-2: };FreeIPA server/replica 自己也可加進來(自動優先指向自己)
 
     # -- Nginx reverse proxy 基礎安裝(reverse-proxy-apply.yml)---------------
     #    只裝 nginx、關掉 distro default site、建立 Pilot config namespace；
