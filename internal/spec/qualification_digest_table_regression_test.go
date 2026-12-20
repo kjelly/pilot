@@ -42,9 +42,23 @@ import (
 
 // qualificationTableAllowlist lists the literals that are allowed to carry an exact digest or build
 // string, keyed by "<file under playbooks/>::<literal text>", with the reason each is not a
-// qualification table of a native build. Empty today: a new entry needs a reviewer to accept the
-// reason, and the entry is deleted as soon as the literal goes away.
-var qualificationTableAllowlist = map[string]string{}
+// qualification table of a native build. A new entry needs a reviewer to accept the reason, and the
+// entry is deleted as soon as the literal goes away. Today the only entries are the two digests of
+// HELPER_SUCCESSORS (kjelly/pilot#593, the mechanism of #502), see helperSuccessorsNotAQualificationTable.
+var qualificationTableAllowlist = map[string]string{
+	"apply/files/wazuh-transaction.py::87513f32efdbbde496c518ea34807814b7b5a418d1f800b6f83373c22030a4f0": helperSuccessorsNotAQualificationTable,
+	"apply/files/wazuh-transaction.py::715c7702bfb89ba9f07f80571e666fd85fbc00491ca1418ac6eddfe918c6c3f7": helperSuccessorsNotAQualificationTable,
+}
+
+// helperSuccessorsNotAQualificationTable is why the two digests of HELPER_SUCCESSORS in wazuh-transaction.py are
+// not a qualification table: they are not the digest of a native package or build that the host happens to have, they
+// are the SHA-256 of one of this repository's own helper files (playbooks/files/pilot-wazuh-delivery) as a released
+// pilot pinned it into a journal or replay receipt (#502), and the digest of the tracked file that stands for it, one
+// to one. A routine security update of the host cannot make them wrong; changing the helper's bytes is what changes
+// them, on purpose and together with the table. The coordinator reads them in one place (helper_pin_accepts), and
+// wazuh_journal_pinned_helpers_regression_test.go keeps the table equal to the tracked files; this guard still
+// refuses any other exact digest or build in a Python source, and an entry here that stops matching fails it.
+const helperSuccessorsNotAQualificationTable = "the digest of the repository's own pilot-wazuh-delivery helper as a released pilot pinned it into the Wazuh transaction journal (kjelly/pilot#502) and of the tracked helper that replaces it, one to one (HELPER_SUCCESSORS, kjelly/pilot#593): a pin of one of our own files, not a qualification of a native build; judged only by helper_pin_accepts and kept equal to the tracked files by wazuh_journal_pinned_helpers_regression_test.go"
 
 var (
 	// A 64-digit hexadecimal run that is not part of a longer one (RE2 has no lookbehind).

@@ -24,8 +24,11 @@ import (
 //	playbooks/files/pilot-wazuh-heartbeat   (inspect_reader: mode inspect-reader)
 //
 // and they are pinned by SHA-256 into the Wazuh version-transaction journal (kjelly/pilot#502,
-// TestRegression_WazuhJournalPinnedHelpersKeepTheirBytes), so their bytes cannot change: the
-// systemctl calls inside them stay without TZ=UTC. They inherit the environment of whoever starts
+// TestRegression_WazuhJournalPinnedHelpersKeepTheirBytes). pilot-siem-relp-check and
+// pilot-wazuh-heartbeat cannot change at all; pilot-wazuh-delivery changes only together with a
+// HELPER_SUCCESSORS entry of the coordinator (kjelly/pilot#593 added the first one, for its preview
+// cleanup census, and did not touch check_local): the systemctl calls inside all three stay without
+// TZ=UTC. They inherit the environment of whoever starts
 // them, so the fix is in the callers: every invocation of one of them in a mode that reads the start
 // time runs under TZ=UTC. This lint is that rule, repo-wide, for the callers it can see:
 // playbooks/**, scripts/**, the markdown specs of docs/verification/ and the non-test Go code
@@ -224,7 +227,7 @@ var pinnedCallerSkip = map[string]string{
 }
 
 // pinnedCallerAllowlist is a ratchet: key "<file>::<number of violating invocations>".
-const pinnedDeliveryReason = "pilot-wazuh-delivery runs pilot-siem-relp-check sender-config itself (check_local) and inherits its environment: it runs under the TZ=UTC that this lint demands of the callers of `pilot-wazuh-delivery local`; its bytes are pinned by SHA-256 into the Wazuh transaction journal (kjelly/pilot#502), so the call cannot carry its own TZ=UTC (kjelly/pilot#534)"
+const pinnedDeliveryReason = "pilot-wazuh-delivery runs pilot-siem-relp-check sender-config itself (check_local) and inherits its environment: it runs under the TZ=UTC that this lint demands of the callers of `pilot-wazuh-delivery local`; the helper's digest is pinned into the Wazuh transaction journal (kjelly/pilot#502) and changes only through a coordinator HELPER_SUCCESSORS entry (kjelly/pilot#593 added one for the preview cleanup census, not for check_local), so the call does not carry its own TZ=UTC (kjelly/pilot#534, the helper-side option stays out of scope)"
 
 var pinnedCallerAllowlist = map[string]string{
 	"playbooks/files/pilot-wazuh-delivery::1": pinnedDeliveryReason,
