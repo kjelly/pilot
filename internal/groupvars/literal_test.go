@@ -100,7 +100,7 @@ func TestListItemsKeepTheirTagThroughSetList(t *testing.T) {
 	if got := strings.Join(le.Values, "|"); got != "/etc|{{ a }}, b|{{ operator }}" {
 		t.Fatalf("values = %q", got)
 	}
-	if !(len(le.Literal) == 3 && !le.Literal[0] && le.Literal[1] && !le.Literal[2]) {
+	if len(le.Literal) != 3 || le.Literal[0] || !le.Literal[1] || le.Literal[2] {
 		t.Fatalf("literal bits = %v", le.Literal)
 	}
 	// Nothing changed: the same list is written, and the line is left alone.

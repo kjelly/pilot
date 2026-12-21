@@ -469,15 +469,9 @@ func formatScalar(v string, literal bool) string {
 	return formatValue(v)
 }
 
-// parseFlowList splits a bare "[a, b, ...]" flow-sequence body into its
+// parseFlowListLiteral splits a bare "[a, b, ...]" flow-sequence body into its
 // element strings, respecting quoted commas (e.g. "a, b") so an element
-// value containing a comma isn't split apart.
-func parseFlowList(raw string) []string {
-	values, _ := parseFlowListLiteral(raw)
-	return values
-}
-
-// parseFlowListLiteral is parseFlowList that also reports, per element,
+// value containing a comma isn't split apart, and reports, per element,
 // whether it is an `!unsafe` literal.
 func parseFlowListLiteral(raw string) ([]string, []bool) {
 	inner := strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")

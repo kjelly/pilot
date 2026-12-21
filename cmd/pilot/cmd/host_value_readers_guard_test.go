@@ -294,11 +294,10 @@ func calleeName(x *ast.CallExpr) string {
 func hostValueReadersIn(t *testing.T, root string, src map[string]string) map[string]*readerFacts {
 	t.Helper()
 	type fnInfo struct {
-		rel, name, short  string
-		facts             *readerFacts
-		decodes, hasLit   bool
-		readsFile         bool
-		resultsAreStrings bool
+		rel, name, short string
+		facts            *readerFacts
+		decodes, hasLit  bool
+		readsFile        bool
 	}
 	var fns []*fnInfo
 	scan := func(rel string, f *ast.File) {

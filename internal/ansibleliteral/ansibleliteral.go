@@ -56,11 +56,6 @@ func (t Trust) String() string {
 	return "operator"
 }
 
-// jinja2Header is the prefix that makes Ansible read the start of a string as
-// template overrides (`#jinja2:variable_start_string:'[%'`...), so a `{{`-only
-// check is not enough.
-const jinja2Header = "#jinja2:"
-
 // PossiblyTemplate reports whether Ansible could treat s as a template: a
 // deliberate superset of ansible-core's own is_possibly_template (a string that
 // starts with `#jinja2:` or contains `{{`, `{%` or `{#`; the same in 2.19 and
@@ -174,7 +169,7 @@ func (p Policy) Literalized(what string) {
 // a literal because of a Client write.
 func (p Policy) Decide(what, value string, hadOld bool, oldValue string, oldLiteral bool) bool {
 	lit := Decide(p.Trust, value, hadOld, oldValue, oldLiteral)
-	if lit && !(hadOld && oldValue == value) {
+	if lit && (!hadOld || oldValue != value) {
 		p.Literalized(what)
 	}
 	return lit

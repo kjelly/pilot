@@ -538,6 +538,30 @@ var approvedWriters = map[string]string{
 	"vtRunViaContainer":                     writerNotManaged,
 }
 
+// parseNonTestFiles parses every non-test .go file directly in dir, regardless of build
+// tags and package name, which is the file set the deprecated parser.ParseDir returned
+// with a "not a _test.go file" filter. Subdirectories are skipped.
+func parseNonTestFiles(t *testing.T, fset *token.FileSet, dir string) []*ast.File {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []*ast.File
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	return files
+}
+
 // fileWriters returns the functions of dir that call os.WriteFile, os.Create or os.Rename.
 func fileWriters(t *testing.T, dir string, src map[string]string) map[string]bool {
 	t.Helper()
@@ -553,15 +577,7 @@ func fileWriters(t *testing.T, dir string, src map[string]string) map[string]boo
 			files = append(files, f)
 		}
 	} else {
-		pkgs, err := parser.ParseDir(fset, dir, func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, pkg := range pkgs {
-			for _, f := range pkg.Files {
-				files = append(files, f)
-			}
-		}
+		files = parseNonTestFiles(t, fset, dir)
 	}
 	for _, f := range files {
 		for _, decl := range f.Decls {
@@ -646,15 +662,9 @@ func TestRegression_ManagedFilesAreWrittenOnlyByClassifiedWriters(t *testing.T) 
 			}
 		}
 		fset := token.NewFileSet()
-		pkgs, err := parser.ParseDir(fset, filepath.Join(root, dir), func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, pkg := range pkgs {
-			for _, f := range pkg.Files {
-				for _, pos := range handRolledQuoting(t, fset, f) {
-					t.Errorf("%s builds a quoted scalar by hand: use ansibleliteral.Scalar or LiteralNode", pos)
-				}
+		for _, f := range parseNonTestFiles(t, fset, filepath.Join(root, dir)) {
+			for _, pos := range handRolledQuoting(t, fset, f) {
+				t.Errorf("%s builds a quoted scalar by hand: use ansibleliteral.Scalar or LiteralNode", pos)
 			}
 		}
 	}
@@ -737,7 +747,7 @@ func TestRegression_FilesReadWithFromYAMLAreNeverTagged(t *testing.T) {
 	fromYAML, included := map[string]int{}, map[string]bool{}
 	var all strings.Builder
 	err := filepath.Walk(pbRoot, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !(strings.HasSuffix(path, ".yml") || strings.HasSuffix(path, ".yaml") || strings.HasSuffix(path, ".j2")) {
+		if err != nil || info.IsDir() || (!strings.HasSuffix(path, ".yml") && !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".j2")) {
 			return err
 		}
 		rel, _ := filepath.Rel(pbRoot, path)
