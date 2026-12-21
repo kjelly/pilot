@@ -147,7 +147,9 @@ func CheckStructure(kind NameKind, s string) error {
 // when s is a plain scalar (the name is written exactly as it always was),
 // double-quoted otherwise (a space, a `:`, a `@`, a non-ASCII letter, a leading
 // `*` or `-`...), after CheckStructure. The encoded text parses back to s as a
-// string in every YAML loader pilot and Ansible use.
+// string in the YAML loaders pilot uses, except for a plain name that is itself
+// date-shaped (`2001-01-01`): it is written bare exactly as before, and Ansible's
+// loader reads it as a date (spec §16 item 28, residual limit 0b).
 func EncodeKey(kind NameKind, s string) (string, error) {
 	if err := CheckStructure(kind, s); err != nil {
 		return "", err

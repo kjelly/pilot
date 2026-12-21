@@ -1416,6 +1416,12 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
     **merge key**：`<<: *common` 現在把標記一起帶給主機（`literalBits` 沿用 YAML 解碼器的 merge 與 alias 語意，明確的 key 蓋過 merge 的；`TestLiteralTagSurvivesAMergeKey`、
     真實 Ansible 的 `TestRegression_ATaggedValueSharedByAMergeKeyIsNotEvaluatedAfterTheInventoryIsRegenerated`）。
     **殘留的限制（如實）**：(0) 沒有 typed provenance（D-a）：新增一個讀 host 值的函式，只靠上面的來源原語掃描與分類表被抓到；經由「呼叫另一個已分類的 reader 再把結果交出去」的間接路徑，掃描只看函式本身，不追蹤呼叫鏈；
+    機械檢查「宣稱不交出值的類別（fail-closed、names-only、not-a-value、display、dial、snapshot、path）卻拼 `-e`」的偵測條件比分類宣稱窄：只在函式同時含字面 `-e`（或字面前綴 `key=` 的連接）並讀 Host 欄位選擇器或 `.Extra`／`.Annotations`／`.Vars` 索引時才算，另外偵測四個具名的 evaluated-sink 呼叫；
+    以變數連接（例如 `binding.Input + "=" + address`）、經 map 索引讀 hostvars、經 helper、reflect 或串接組出 key 的形式看不到（獨立 review 把三個真正的 evaluated-sink 誤標成 display／path／lint／dial／names-only，守衛都沒有抓到）。
+    反方向（標 evaluated-sink 卻沒呼叫 choke point）與未分類、過期的項目有效。所以「現存 tree 收斂」有逐一審查的證據，「新增的 reader 一定被擋」沒有；(0b) 日期形狀的主機名稱（例如 `2001-01-01`）與 base 一樣以未加引號的純量寫出，
+    Ansible 的 YAML loader 把它讀成日期，整份 inventory 載入失敗（`ansible-inventory` 回空清單）；`EncodeKey` 對「單純名稱」維持與 base 逐 byte 相同，所以沒有處理這個形狀，entry 層白名單也接受它。
+    這不是範本評估（沒有 marker），但「寫出的文字在每個 YAML loader 都讀回同一個字串」的說法不成立；追蹤在 follow-up；(0c) hosts.yml 含 error 類舊名稱（`host:22`、`*.example.com`、`web-[01:02]`）時，`pilot host decommission plan` 對每一台主機都被
+    `inventory: refusing to generate, fix these first:` 拒絕（訊息指名主機並提示改名），要先在 hosts.yml 改名才能 plan 或退役任何主機；
     `ansible.builtin.include_vars` 載入的、由 `freeipa_roster_file`／`*_manifest_file` 指到的、從未被標記的檔案（例如 monitoring 的檔案）不在這個保證內；`-e` JSON 的 `__ansible_unsafe` 寫法沒有採用（D-b）；
     (1) snapshot 是 client 產生的（第 5 項）：client 在 snapshot 裡放什麼，deploy node 就讀到什麼，這個修正只涵蓋 session 內由 edit 寫入的值；
     (2) 連線變數本身的語意（`ansible_ssh_common_args` 的 ProxyCommand 是 ssh 執行的指令，不是範本）不在這次；key 位置的結構注入已處理（上面）。tag 之外的 YAML 結構（anchor 本身的內容、`x-common` 這類頂層 key）只在 merge 到 `hosts` 與 `vars` 時被讀；
