@@ -187,7 +187,7 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   `pilot mcp serve --enable-diagnose-raw` 也都以字面資料交給 Ansible（`diagnose.StepModuleArgs`；curl 類查詢用 argv，逐位元組送給 curl），正式的 runner 在啟動 Ansible 之前斷言這一點。
   行為變更：logs 的 `line_format`/`label_format` 等含 `{{` 的 LogQL 現在可用；查詢文字裡的 `$VAR` 不再在主機上展開；大於 16384 位元組或含 NUL 的查詢與指令以 `invalid_param` 拒絕；
   本機 raw 不再處理 Jinja、`chdir=`、`stdin=` 與 JSON 參數，而且 `--enable-diagnose-raw` 在 deploy node 的 ansible-core 不是支援的 series（或讀不到版本）時拒絕啟動。
-- **edit 模式存進 workspace 的值是資料，不是範本（issue #633；決定由 Root 代為採保守預設，待維護者確認）**：遠端 edit session 經 `pilot_edit_apply` 寫進 `hosts.yml`、group_vars、host_vars、
+- **edit 模式存進 workspace 的值是資料，不是範本（issue #633；決定由 Root 先採保守預設，D-a～D-d 已由維護者於 PR #638 留言確認，2026-12-21；typed provenance 的 follow-up 是 issue #644）**：遠端 edit session 經 `pilot_edit_apply` 寫進 `hosts.yml`、group_vars、host_vars、
   `internal-endpoints.yaml`、`freeipa-dns.yaml` 的自由文字，只要可能是範本（含 `{`，或以 `#` 開頭），就存成 `!unsafe` 字面值，deploy node 的 Ansible 不會評估它；
   合法的值（位址、使用者、路徑、布林、數字、清單）逐 byte 與以前相同、沒有標記。plan 與 apply 的 `warnings` 會說哪個檔案的哪個欄位被存成字面值。
   你會看到的：(1) `pilot deploy` 的 preflight 讀到範本形狀的字面值時，訊息說它是 `!unsafe` 字面值、Ansible 當文字、不評估；真的需要範本引用（例如 `{{ vault_x }}`）的值請在本機用 `pilot edit` 寫，
