@@ -167,6 +167,14 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 			if errors.Is(err, inventory.ErrRosterEncrypted) {
 				continue // can't verify without a vault password — not our call to block on
 			}
+			var refused *ansibleliteral.RefusedLiteral
+			if errors.As(err, &refused) || errors.Is(err, inventory.ErrInvalidFreeIPAValue) {
+				violations = append(violations, completenessViolation{
+					Host:   host,
+					Detail: fmt.Sprintf("has role freeipa-nfs-server but the FreeIPA domain pilot would build its nfs principal from cannot be used (%v)", err),
+				})
+				continue
+			}
 			violations = append(violations, completenessViolation{
 				Host:   host,
 				Detail: fmt.Sprintf("has role freeipa-nfs-server but its roster %s could not be read (%v)", rosterPath, err),
@@ -188,7 +196,14 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 			}
 		}
 
-		fqdn := inventory.RosterHostFQDN(host, domain)
+		fqdn, err := inventory.RosterHostFQDN(host, domain)
+		if err != nil {
+			violations = append(violations, completenessViolation{
+				Host:   host,
+				Detail: fmt.Sprintf("has role freeipa-nfs-server but %v", err),
+			})
+			continue
+		}
 		has, err := inventory.RosterHasNFSServer(rosterPath, fqdn)
 		if err != nil {
 			if errors.Is(err, inventory.ErrRosterEncrypted) {

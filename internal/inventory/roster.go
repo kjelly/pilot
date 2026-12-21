@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -33,34 +34,90 @@ type rosterHead struct {
 	} `yaml:"nfs"`
 }
 
-// freeIPAGroupVars loads group_vars/freeipa.yml once so FreeIPADomain and
-// FreeIPAServerFQDN don't each duplicate the read/parse error handling.
-func freeIPAGroupVars(workspaceDir string) (map[string]any, error) {
+// freeIPAGroupVarsFile is the workspace file FreeIPADomain and FreeIPAServerFQDN
+// read, named in a refusal.
+const freeIPAGroupVarsFile = "group_vars/freeipa.yml"
+
+// ErrFreeIPADomainMissing is returned by FreeIPADomain when group_vars/freeipa.yml
+// has no (non-blank) freeipa_domain.
+var ErrFreeIPADomainMissing = errors.New("freeipa_domain is missing from group_vars/freeipa.yml")
+
+// ErrInvalidFreeIPAValue is the refusal of a freeipa_domain or freeipa_server_fqdn
+// that is not a DNS name: a name pilot would build a roster host or a service
+// principal from has to be one (ansibleliteral.CanonicalDomain), so text that is
+// not -- a template, a quote, a space -- is never put into a file Ansible loads.
+// It never carries the text.
+var ErrInvalidFreeIPAValue = errors.New("inventory: a FreeIPA name in group_vars/freeipa.yml is not a DNS name")
+
+// freeIPAGroupVarString reads key of group_vars/freeipa.yml as a string with its
+// tag: yaml.Unmarshal into a map would strip `!unsafe`, and the text of a value a
+// remote edit session stored as a literal (a template shaped freeipa_domain) would
+// then be built into a roster host name that include_vars evaluates (issue #633).
+// ok=false when the key is absent or not a string.
+func freeIPAGroupVarString(workspaceDir, key string) (text string, literal, ok bool, err error) {
 	data, err := os.ReadFile(filepath.Join(workspaceDir, "group_vars", "freeipa.yml"))
 	if err != nil {
-		return nil, err
+		return "", false, false, err
 	}
-	var vars map[string]any
-	if err := yaml.Unmarshal(data, &vars); err != nil {
-		return nil, fmt.Errorf("parse FreeIPA group vars: %w", err)
+	doc, err := parseYAMLDocument(data)
+	if err != nil {
+		return "", false, false, fmt.Errorf("parse FreeIPA group vars: %w", err)
 	}
-	return vars, nil
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", false, false, nil
+	}
+	node, _ := mappingValue(doc.Content[0], key)
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", false, false, nil
+	}
+	if ansibleliteral.IsTagged(node) {
+		return node.Value, true, true, nil
+	}
+	if node.ShortTag() != "!!str" {
+		return "", false, false, nil
+	}
+	return node.Value, false, true, nil
+}
+
+// freeIPAName is the checked text of a FreeIPA name: refused when it is stored as
+// a template shaped `!unsafe` literal (ansibleliteral.RefusedLiteral naming the
+// file and the key), refused when it is not a DNS name (ErrInvalidFreeIPAValue,
+// the one definition of ansibleliteral.CanonicalDomain/CanonicalFQDN), and the
+// trimmed text otherwise.
+func freeIPAName(key, text string, literal bool, fqdn bool) (string, error) {
+	text, err := ansibleliteral.ForEvaluation(freeIPAGroupVarsFile, key, strings.TrimSpace(text), literal)
+	if err != nil {
+		return "", err
+	}
+	check := ansibleliteral.CanonicalDomain
+	if fqdn {
+		check = ansibleliteral.CanonicalFQDN
+	}
+	if _, err := check(text); err != nil {
+		return "", fmt.Errorf("%w: %s %s (the text is not repeated)", ErrInvalidFreeIPAValue, freeIPAGroupVarsFile, key)
+	}
+	return text, nil
 }
 
 // FreeIPADomain reads the deployment domain from group_vars/freeipa.yml.
 // The domain is inventory configuration, not roster data; keeping this
 // lookup here lets controller-side helpers derive FQDNs without duplicating
 // the value in .vault/ipa-identity.yaml.
+//
+// The domain becomes part of a roster host name and an nfs service principal
+// that include_vars evaluates, so it is read with its tag and held to the one
+// definition of a DNS name: a freeipa_domain stored as a template shaped `!unsafe`
+// literal is a *ansibleliteral.RefusedLiteral, and any other text that is not a DNS
+// name is ErrInvalidFreeIPAValue (issue #633, review of b640cd2c).
 func FreeIPADomain(workspaceDir string) (string, error) {
-	vars, err := freeIPAGroupVars(workspaceDir)
+	text, literal, ok, err := freeIPAGroupVarString(workspaceDir, "freeipa_domain")
 	if err != nil {
 		return "", err
 	}
-	domain, _ := vars["freeipa_domain"].(string)
-	if strings.TrimSpace(domain) == "" {
-		return "", fmt.Errorf("freeipa_domain is missing from group_vars/freeipa.yml")
+	if !ok || strings.TrimSpace(text) == "" {
+		return "", ErrFreeIPADomainMissing
 	}
-	return strings.TrimSpace(domain), nil
+	return freeIPAName("freeipa_domain", text, literal, false)
 }
 
 // FreeIPAServerFQDN reads the deployment's FreeIPA server FQDN from
@@ -68,19 +125,20 @@ func FreeIPADomain(workspaceDir string) (string, error) {
 // use ("{{ freeipa_server_fqdn | default('ipa1.' ~ ipa_domain) }}" in
 // playbooks/apply/freeipa-{server,client,dns}-apply.yml) so the edit
 // wizard never asks the user to hand-copy a value pilot can derive itself.
+// Read with its tag and checked like FreeIPADomain.
 func FreeIPAServerFQDN(workspaceDir string) (string, error) {
-	vars, err := freeIPAGroupVars(workspaceDir)
+	text, literal, ok, err := freeIPAGroupVarString(workspaceDir, "freeipa_server_fqdn")
 	if err != nil {
 		return "", err
 	}
-	if fqdn, _ := vars["freeipa_server_fqdn"].(string); strings.TrimSpace(fqdn) != "" {
-		return strings.TrimSpace(fqdn), nil
+	if ok && strings.TrimSpace(text) != "" {
+		return freeIPAName("freeipa_server_fqdn", text, literal, true)
 	}
-	domain, _ := vars["freeipa_domain"].(string)
-	if strings.TrimSpace(domain) == "" {
-		return "", fmt.Errorf("freeipa_domain is missing from group_vars/freeipa.yml")
+	domain, err := FreeIPADomain(workspaceDir)
+	if err != nil {
+		return "", err
 	}
-	return "ipa1." + strings.TrimSpace(domain), nil
+	return "ipa1." + domain, nil
 }
 
 func readRosterHead(path string) (rosterHead, error) {
@@ -111,8 +169,21 @@ func RosterDomain(path string) (string, error) {
 // host: <inventory hostname>.<roster's freeipa.domain>. This matches every
 // case seen in this codebase's fixtures but is an assumption — if a host's
 // real ansible_fqdn differs, an auto-generated stub needs manual correction.
-func RosterHostFQDN(hostName, domain string) string {
-	return hostName + "." + domain
+//
+// It is also the second line of defence of every writer that puts the result
+// into a roster (a roster is loaded with include_vars, where Ansible evaluates a
+// template): the result must be a canonical DNS name
+// (ansibleliteral.CanonicalFQDN, the definition a decommission holds an FQDN to),
+// so a domain or a host name that carries a template, a quote or a space is an
+// error, never a roster entry. The text is not repeated.
+func RosterHostFQDN(hostName, domain string) (string, error) {
+	domain = strings.TrimSpace(domain)
+	fqdn := hostName + "." + domain
+	_, domainErr := ansibleliteral.CanonicalDomain(domain)
+	if _, err := ansibleliteral.CanonicalFQDN(fqdn); err != nil || domainErr != nil {
+		return "", fmt.Errorf("%w: the host name and the FreeIPA domain do not make a DNS name for a roster host (the text is not repeated)", ErrInvalidFreeIPAValue)
+	}
+	return fqdn, nil
 }
 
 // RosterHasNFSServer reports whether the roster at path already has an
@@ -163,7 +234,10 @@ func AppendMissingNFSServerStub(path, hostName, domain string) (appended bool, e
 	if domain == "" {
 		return false, fmt.Errorf("FreeIPA domain is required from group_vars/freeipa.yml")
 	}
-	fqdn := RosterHostFQDN(hostName, domain)
+	fqdn, err := RosterHostFQDN(hostName, domain)
+	if err != nil {
+		return false, err
+	}
 	// A first look without the lock, so a roster that already has the
 	// entry gets no lock files; the same check decides under the lock.
 	has, err := RosterHasNFSServer(path, fqdn)

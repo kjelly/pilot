@@ -149,6 +149,13 @@ func PlanHost(ctx context.Context, in PlanInput) (*Plan, error) {
 		return plan, nil
 	}
 
+	// The roster path becomes `-e freeipa_roster_file=<path>` of the playbooks a
+	// provider runs: a value stored as a template shaped `!unsafe` literal is
+	// refused here, before any provider or scan reads it (issue #633).
+	if _, err := rosterPathFor(in.WorkspaceDir, hf.Hosts, *target); err != nil {
+		return nil, newError(ErrWorkspaceMalformed, "%v", err)
+	}
+
 	sortedRoles := append([]string(nil), target.Roles...)
 	sort.Strings(sortedRoles)
 
@@ -272,6 +279,13 @@ func planComponent(ctx context.Context, role string, catalog contract.Catalog, d
 
 	if provider, ok := provs[matched.ID]; ok && provider != nil {
 		cp.ProviderRegistered = true
+		rosterPath, rosterErr := rosterPathFor(workspaceDir, hosts, host)
+		if rosterErr != nil {
+			// PlanHost refuses before it gets here; this keeps a caller that did not
+			// from handing a template shaped roster path to a provider.
+			cp.Blockers = append(cp.Blockers, Blocker{Code: ErrWorkspaceMalformed, Detail: rosterErr.Error()})
+			return cp
+		}
 		var identity *providers.RetirementIdentity
 		if matched.ID == providers.FreeIPAClientProviderID {
 			identity = retirement
@@ -280,7 +294,7 @@ func planComponent(ctx context.Context, role string, catalog contract.Catalog, d
 			HostName:           host.Name,
 			FQDN:               providerFQDN(host),
 			OfflineDisposition: string(offline),
-			RosterPath:         rosterPathFor(workspaceDir, hosts, host),
+			RosterPath:         rosterPath,
 			RetirementIdentity: identity,
 		})
 		if err != nil {

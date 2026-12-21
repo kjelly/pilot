@@ -78,7 +78,10 @@ func writeRosterSkeleton(path string, roster map[string]any) error {
 // it for production. shares is intentionally empty: an external provider
 // such as NetApp must not be represented as a Linux-managed share here.
 func WriteMinimalNFSServerRoster(path, hostName, domain, adminPrincipal, adminPassword string) error {
-	fqdn := RosterHostFQDN(hostName, domain)
+	fqdn, err := RosterHostFQDN(hostName, domain)
+	if err != nil {
+		return err
+	}
 	roster := minimalRosterBase(adminPrincipal, adminPassword)
 	roster["nfs"] = map[string]any{
 		"servers": []any{map[string]any{

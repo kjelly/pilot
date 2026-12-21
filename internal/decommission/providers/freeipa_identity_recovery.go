@@ -2,9 +2,8 @@ package providers
 
 import (
 	"fmt"
-	"net"
-	"regexp"
-	"strings"
+
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 )
 
 // RetirementIdentity is supplied only after the lifecycle planner binds a
@@ -16,19 +15,12 @@ type RetirementIdentity struct {
 	FQDN           string
 }
 
-var canonicalHostLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-
 // CanonicalFreeIPAFQDN follows the native lifecycle helper's identity boundary.
 // A short alias, transport IP or malformed successful query cannot establish it.
 func CanonicalFreeIPAFQDN(value string) (string, error) {
-	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
-	if len(name) > 253 || !strings.Contains(name, ".") || net.ParseIP(name) != nil {
+	name, err := ansibleliteral.CanonicalFQDN(value)
+	if err != nil {
 		return "", fmt.Errorf("an explicit canonical retirement FQDN is required")
-	}
-	for _, label := range strings.Split(name, ".") {
-		if !canonicalHostLabel.MatchString(label) {
-			return "", fmt.Errorf("an explicit canonical retirement FQDN is required")
-		}
 	}
 	return name, nil
 }

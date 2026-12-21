@@ -176,7 +176,7 @@ hostgroups:
 	server := inventory.Host{Name: "ipa1", AnsibleHost: "10.0.0.1", Extra: map[string]string{"freeipa_roster_file": "roster.yaml"}}
 	target := inventory.Host{Name: "client1", AnsibleHost: "10.0.0.5"} // no freeipa_roster_file of its own
 
-	if got := RosterPathFor(dir, []inventory.Host{server, target}, target); got != rosterPath {
+	if got, err := RosterPathFor(dir, []inventory.Host{server, target}, target); err != nil || got != rosterPath {
 		t.Fatalf("RosterPathFor = %q, want %q (fallback to the server host's declared roster)", got, rosterPath)
 	}
 

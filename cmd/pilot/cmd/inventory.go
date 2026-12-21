@@ -9,7 +9,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/inventory"
 )
@@ -359,18 +358,21 @@ func resolveRosterPath(dir, rosterPath string) string {
 // encrypted) is reported and skipped, never treated as an error worth
 // failing generation over.
 func writeMissingNFSRosterEntries(w io.Writer, dir string, hf *inventory.HostsFile) {
-	domain := nfsBootstrapDomain(dir)
 	for _, h := range hf.Hosts {
 		if !hasRole(h.Roles, "freeipa-nfs-server") {
 			continue
 		}
-		if err := ansibleliteral.CheckHostName(h.Name); err != nil {
-			// The name becomes a principal in the roster: only a plain name does.
-			fmt.Fprintf(w, "nfs roster: skip a host: %v\n", err)
-			continue
-		}
 		rosterPath := resolveRosterPath(dir, h.Extra["freeipa_roster_file"])
 		if rosterPath == "" {
+			continue
+		}
+		// The host name and freeipa_domain become a principal in the roster, which
+		// include_vars evaluates: they must make a DNS name, a domain stored as a
+		// template shaped literal is refused (D-d), and the check comes before the
+		// roster is opened or upgraded so a refusal leaves it untouched (#633).
+		domain, _, nameErr := nfsRosterFQDN(dir, h.Name)
+		if nameErr != nil {
+			fmt.Fprintf(w, "nfs roster: skip %s for %s (%v)\n", rosterPath, h.Name, nameErr)
 			continue
 		}
 

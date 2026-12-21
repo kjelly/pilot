@@ -203,6 +203,24 @@ func (p *FreeIPAClientProvider) Inspect(ctx context.Context, in InspectInput) (I
 
 // ---- Plan --------------------------------------------------------------
 
+// requireCanonicalInventoryFQDN is the check every entry point of the provider
+// makes before it uses cfg.InventoryFQDN (the explicit ipa_client_fqdn of the
+// workspace) in an `-e` extra var, a roster mutation or a FreeIPA query: when it
+// is set it must be a canonical FQDN, the same definition the persisted
+// retirement identity is held to (CanonicalFreeIPAFQDN). The cmd layer reads the
+// value through Host.ExtraForEvaluation, which refuses a template-shaped
+// `!unsafe` literal; this is the second line, for a caller that did not. The
+// refusal does not repeat the text.
+func (p *FreeIPAClientProvider) requireCanonicalInventoryFQDN() error {
+	if p.cfg.InventoryFQDN == "" {
+		return nil
+	}
+	if _, err := CanonicalFreeIPAFQDN(p.cfg.InventoryFQDN); err != nil {
+		return fmt.Errorf("freeipa-client: the inventory's ipa_client_fqdn is not a canonical FQDN (a dotted DNS name made of letters, digits and '-'); fix the value in hosts.yml (the text is not repeated)")
+	}
+	return nil
+}
+
 // Plan returns the ordered steps this provider would execute (spec.md
 // §16.2/§16.3): local client uninstall, then the two central-cleanup
 // steps that converge the canonical roster host to absent. It performs
@@ -215,6 +233,9 @@ func (p *FreeIPAClientProvider) Inspect(ctx context.Context, in InspectInput) (I
 // (internal/decommission's planner) turns that into a hard plan blocker,
 // never a step that later fails.
 func (p *FreeIPAClientProvider) Plan(ctx context.Context, in PlanInput) ([]Step, error) {
+	if err := p.requireCanonicalInventoryFQDN(); err != nil {
+		return nil, err
+	}
 	if p.RosterPathSet(in) {
 		if err := validateDecommissionRosterSource(in.RosterPath, p.cfg.ClientInventory, p.cfg.ServerInventory); err != nil {
 			return nil, err
@@ -338,6 +359,9 @@ func (e *freeipaUninstallStep) Inspect(ctx context.Context) (bool, error) {
 // Execute runs the real client-side uninstall playbook (no --tags
 // inspect this time — the mutating tasks are what we want).
 func (e *freeipaUninstallStep) Execute(ctx context.Context) error {
+	if err := e.provider.requireCanonicalInventoryFQDN(); err != nil {
+		return err
+	}
 	// Plans can be resumed after live ownership changes. Revalidate before
 	// uninstall so an unknown independent gateway membership cannot strand
 	// an already-unenrolled client behind the central deletion gate.
@@ -486,6 +510,9 @@ func (e *freeipaIdentityConvergeStep) Inspect(ctx context.Context) (bool, error)
 // cmd/pilot/cmd/identity_lock_funnel_test.go names. A context that carries no
 // lock, or one that is already lost, stops the step before the playbook.
 func (e *freeipaIdentityConvergeStep) Execute(ctx context.Context) error {
+	if err := e.provider.requireCanonicalInventoryFQDN(); err != nil {
+		return err
+	}
 	held, err := identitylock.Require(ctx)
 	if err != nil {
 		return fmt.Errorf("freeipa-client identity-apply-converge %s: %w", e.fqdn, err)
@@ -953,6 +980,12 @@ func (p *FreeIPAClientProvider) query(ctx context.Context, kind, fqdn string) (*
 }
 
 func (p *FreeIPAClientProvider) queryWithAlias(ctx context.Context, kind, fqdn, alias string) (*ansible.Result, error) {
+	// The explicit inventory FQDN is the only identity that reaches the -e JSON
+	// below without a live answer behind it. A value that is not a canonical FQDN
+	// (a template shaped text in particular, issue #633) never gets that far.
+	if err := p.requireCanonicalInventoryFQDN(); err != nil {
+		return nil, err
+	}
 	args := []string{p.cfg.IdentityApplyPlaybook}
 	if p.cfg.ServerInventory != "" {
 		args = append(args, "-i", p.cfg.ServerInventory)

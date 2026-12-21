@@ -183,7 +183,7 @@ func Finalize(ctx context.Context, in FinalizeInput) (*FinalizeResult, error) {
 		// condition — fail closed rather than silently "succeeding".
 		return nil, newError(ErrFinalizationFailed, "host %q vanished from hosts.yml between freshness check and mutation", fresh.Host.Name)
 	}
-	hostVarsRemoved := removeHostVarsFileIfPresent(dir, fresh.Host.Name)
+	hostVarsRemoved, hostVarsWarning := removeHostVarsFileIfPresent(dir, fresh.Host.Name)
 
 	mutateErr := writeFinalizedWorkspace(dir, hf)
 	if mutateErr != nil {
@@ -214,6 +214,9 @@ func Finalize(ctx context.Context, in FinalizeInput) (*FinalizeResult, error) {
 	}
 	if hostVarsRemoved {
 		receipt.Warnings = append(receipt.Warnings, "host_vars/<host>.yml removed as exclusively host-owned")
+	}
+	if hostVarsWarning != "" {
+		receipt.Warnings = append(receipt.Warnings, hostVarsWarning)
 	}
 
 	completed := *fresh
@@ -248,23 +251,26 @@ func loadHostsFile(path string) (*inventory.HostsFile, error) {
 // removeHostVarsFileIfPresent removes host_vars/<hostName>.yml when
 // present. Every host_vars file names exactly one host by construction
 // (spec.md §23 step 5's "exclusively host-owned" is always true for this
-// path), so its presence alone is enough to remove it.
-func removeHostVarsFileIfPresent(dir, hostName string) bool {
+// path), so its presence alone is enough to remove it. A file that could not be
+// looked for or removed is reported in the returned warning (it lands in the
+// receipt) and is never left behind in silence: a host whose name is not one
+// file name has no host_vars file pilot wrote, but the receipt says it was not
+// looked for.
+func removeHostVarsFileIfPresent(dir, hostName string) (removed bool, warning string) {
 	file, nameErr := inventory.HostVarsFileName(hostName)
 	if nameErr != nil {
-		// Not a plain host name, so not a file name pilot ever wrote.
-		return false
+		return false, "host_vars/<host>.yml was not looked for: the host name is not a single file name (" + nameErr.Error() + ")"
 	}
 	path := filepath.Join(dir, "host_vars", file)
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return false
+		return false, ""
 	} else if err != nil {
-		return false
+		return false, "host_vars/<host>.yml could not be inspected and may remain: " + err.Error()
 	}
 	if err := os.Remove(path); err != nil {
-		return false
+		return false, "host_vars/<host>.yml could not be removed and remains: " + err.Error()
 	}
-	return true
+	return true, ""
 }
 
 // writeFinalizedWorkspace lints hf, writes hosts.yml, then regenerates and

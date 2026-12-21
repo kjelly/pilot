@@ -1049,7 +1049,11 @@ func pushNFSRoleBootstrapWithPassword(r *editRouterModel, dir, path string, hf *
 	if h == nil {
 		return pushHostList(r, dir, path, hf, "")
 	}
-	domain := nfsBootstrapDomain(dir)
+	domain, _, err := nfsRosterFQDN(dir, h.Name)
+	if err != nil {
+		r.err = err
+		return nil
+	}
 	if err := mutateRosterSource(r.writeScope(dir), rosterPath, func(rosterPath string) error {
 		return inventory.WriteMinimalNFSServerRoster(rosterPath, h.Name, domain, "admin", password)
 	}); err != nil {
@@ -1089,14 +1093,36 @@ func pushNFSRoleBootstrapWithPassword(r *editRouterModel, dir, path string, hf *
 	return pushRolesMenuBanner(r, dir, path, hf, name, fmt.Sprintf("✅ 已建立最小 NFS roster %s（shares: []）%s；demo 可直接套用，production 請改用 NetApp 外部 provider。%s", rosterPath, vaultNote, extraNote))
 }
 
-func nfsBootstrapDomain(dir string) string {
-	values, err := readYAMLMap(filepath.Join(dir, "group_vars", "freeipa.yml"))
-	if err == nil {
-		if domain, ok := values["freeipa_domain"].(string); ok && strings.TrimSpace(domain) != "" {
-			return strings.TrimSpace(domain)
-		}
+// defaultNFSRosterDomain is the domain every apply playbook assumes when
+// group_vars/freeipa.yml does not set freeipa_domain
+// (freeipa-client-apply.yml's `freeipa_domain | default('ipa.pilot.internal')`).
+const defaultNFSRosterDomain = "ipa.pilot.internal"
+
+// nfsRosterFQDN is the FQDN of host's nfs service principal, the one place every
+// writer that puts a host name derived from freeipa_domain into a roster
+// (writeMissingNFSRosterEntries, autofixNFSRosterEntry, the NFS bootstrap) gets
+// it, and it is called BEFORE the roster is opened, upgraded or locked so a
+// refusal leaves the roster untouched. The domain is read with its tag by
+// inventory.FreeIPADomain: a freeipa_domain a remote session stored as a
+// template shaped `!unsafe` literal is a *ansibleliteral.RefusedLiteral, text that
+// is not a DNS name is inventory.ErrInvalidFreeIPAValue, and neither falls back
+// to the default (the roster is loaded with include_vars, which evaluates a
+// template in a host name; issue #633, review of b640cd2c). A domain that is
+// simply not set is the playbooks' default.
+func nfsRosterFQDN(dir, hostName string) (domain, fqdn string, err error) {
+	domain, err = inventory.FreeIPADomain(dir)
+	switch {
+	case err == nil:
+	case errors.Is(err, inventory.ErrFreeIPADomainMissing) || errors.Is(err, os.ErrNotExist):
+		domain = defaultNFSRosterDomain
+	default:
+		return "", "", err
 	}
-	return "ipa.pilot.internal"
+	fqdn, err = inventory.RosterHostFQDN(hostName, domain)
+	if err != nil {
+		return "", "", err
+	}
+	return domain, fqdn, nil
 }
 
 // autofixNFSRosterEntry appends a missing nfs.servers entry for h to its
@@ -1111,6 +1137,12 @@ func autofixNFSRosterEntry(r *editRouterModel, dir string, h inventory.Host) str
 	rosterPath := r.rosterWritePath(dir, h.Extra["freeipa_roster_file"])
 	if rosterPath == "" {
 		return ""
+	}
+	// A host name or domain that does not make a DNS name is refused before the
+	// roster is touched in any way, the schema upgrade included.
+	domain, _, nameErr := nfsRosterFQDN(dir, h.Name)
+	if nameErr != nil {
+		return fmt.Sprintf("⚠️  已勾選 freeipa-nfs-server，但不會補 roster %s 的 nfs.servers 項目：%v", rosterPath, nameErr)
 	}
 	// Auto-upgrade before mutating — same "roster-open/mutation boundary"
 	// posture as pushRosterManager (edit_tui_roster.go). Best-effort: an
@@ -1129,7 +1161,6 @@ func autofixNFSRosterEntry(r *editRouterModel, dir string, h inventory.Host) str
 		}
 		return migrateNote + "\n" + s
 	}
-	domain := nfsBootstrapDomain(dir)
 	appended, err := mutateRosterSourceValue(r.writeScope(dir), rosterPath, func(rosterPath string) (bool, error) {
 		return inventory.AppendMissingNFSServerStub(rosterPath, h.Name, domain)
 	})
