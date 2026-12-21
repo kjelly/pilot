@@ -192,10 +192,13 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   合法的值（位址、使用者、路徑、布林、數字、清單）逐 byte 與以前相同、沒有標記。plan 與 apply 的 `warnings` 會說哪個檔案的哪個欄位被存成字面值。
   你會看到的：(1) `pilot deploy` 的 preflight 讀到範本形狀的字面值時，訊息說它是 `!unsafe` 字面值、Ansible 當文字、不評估；真的需要範本引用（例如 `{{ vault_x }}`）的值請在本機用 `pilot edit` 寫，
   遠端 session 寫不出範本引用；(2) `pilot deploy` 以 `-e key=value` 傳 provider 位址、或自動把位址補進 FreeIPA roster 時，範本形狀的 `ansible_host` 字面值會被拒絕（訊息指名主機與欄位，不印值），不會被洗回範本；
-  (2a) 主機名稱、變數名稱、annotation key、role 名稱與 group_vars 檔名只接受純 ASCII 的英數字與 `_`、`-`、`.`（新變數名稱是 Ansible 識別字），其餘在 plan 與 apply 一律被拒絕、訊息不重複輸入的內容；
+  (2a) 遠端 session 新增的主機名稱、變數名稱、annotation key、role 名稱與 group_vars 檔名只接受純 ASCII 的英數字與 `_`、`-`、`.`（新變數名稱是 Ansible 識別字），其餘在 plan 與 apply 一律被拒絕、訊息不重複輸入的內容；
+  workspace 裡**既有**的舊名稱（例如 `web 1`、`web@1`、`fe80::1`）不受影響，仍可由 `pilot inventory generate` 寫出，`pilot inventory lint` 對 Ansible 會讀錯的名稱（`*`、`?`、`[ ]`、單一個 `:`）報 error、對其他不單純的名稱報 warning 並說怎麼改；
+  (2b) `pilot host decommission` 與 NFS roster 自動補項目：`ipa_client_fqdn`、`freeipa_roster_file`、`group_vars/freeipa.yml` 的 `freeipa_domain` 若是範本形狀的 `!unsafe` 字面值，plan／apply 被拒絕並指名檔案與欄位（不印值），roster 不被寫；
+  明確設定的 `ipa_client_fqdn` 不是 canonical FQDN 時也被拒絕；
 (3) `pilot_edit_inspect` 的 group_vars 照常顯示這類值（遮蔽規則與一般字串相同）；
   (4) `changes --into` 的 git diff 會顯示 `!unsafe`，審核時看得到：把標記拿掉再合併等於授權那個範本（標記不是簽章）。
-  **這個保證不涵蓋**：client 自己產生的 snapshot（規格 §16 第 5 項）、連線變數本身的語意（例如 `ansible_ssh_common_args` 的 ProxyCommand 是 ssh 會執行的指令，不是範本）、
+  **這個保證不涵蓋**：沒有 typed provenance（每個值帶來源標記，另開 follow-up）所以新增的讀值程式靠掃描與分類表被抓到、被 `freeipa_roster_file`／`*_manifest_file` 指到的從未標記的檔案（例如 monitoring 的）、`-e` JSON 的 `__ansible_unsafe` 寫法（沒有採用）、審核者把標記拿掉再合併、client 自己產生的 snapshot（規格 §16 第 5 項）、連線變數本身的語意（例如 `ansible_ssh_common_args` 的 ProxyCommand 是 ssh 會執行的指令，不是範本）、
   `value_env` 讀 deploy node container 的環境變數（相鄰問題）；deploy node 與遠端 session 的 pilot image 必須同版，舊版 image 產生 `inventory.yml` 時會丟掉標記。
   `monitoring/targets.yml` 與 `scrape-profiles.yml` 由 playbook 以 `from_yaml` 讀，不標記。本機 `pilot edit` 與本機 `pilot mcp serve --allow-write` 寫操作者自己的值，不標記，但不會解除已經存在的標記。
   完整的決定（D1–D4）與限制見規格 §16 第 28 項。

@@ -1391,17 +1391,32 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
     **key 位置（F1，review of d3557493）**：主機名稱、extra var／fleet var／annotation 的 key、role 名稱、group_vars 檔名在檔案裡是不加引號的 YAML key，
     不能用 `!unsafe` 保護（review 以 `add_extra_var` 的 Key `adv_x: "{{ lookup('pipe','touch M') }}" #` 在真實 Ansible 2.19.2 與 2.22.1 重現：hosts.yml 與 `inventory.yml` 出現沒有標記的範本）。
     唯一的處理是在兩層各自檢查、任何一層單獨就夠：(a) action registry 與 TUI 的 validator（`ansibleliteral.CheckHostName`／`CheckVarName`／`CheckKey`／`CheckFileName`）以固定文字拒絕、
-    不重複輸入的內容；(b) 寫入層 `inventory.Render`、`inventory.Generate`、`HostVarsFileName`（host_vars 骨架、decommission 清理）在輸出前呼叫 `inventory.CheckNames`，不是單純 key 的主機一律 `ErrUnsafeName`。
-    白名單：主機名稱 `[A-Za-z0-9_][A-Za-z0-9_.-]*`、新變數名稱是 Ansible 的變數識別字 `[A-Za-z_][A-Za-z0-9_]*`、既有檔案裡的 key 與 role 名稱用較寬的純 ASCII 字元集（讓舊檔仍能存），長度皆以 253 字元為上限；
+    不重複輸入的內容；(b) 寫入層 `inventory.Render`、`inventory.Generate`、`HostVarsFileName`（host_vars 骨架、decommission 清理）在輸出前呼叫 `inventory.CheckNames`（`ansibleliteral.CheckStructure`：結構上寫不出來或範本形狀的名稱 `ErrUnsafeName`），其餘名稱用 YAML 安全的 key 編碼寫出（見下面「名稱的兩層政策」）。
+    白名單（entry 層，只用於**新**名稱）：主機名稱 `[A-Za-z0-9_][A-Za-z0-9_.-]*`、新變數名稱是 Ansible 的變數識別字 `[A-Za-z_][A-Za-z0-9_]*`、既有檔案裡的 key 與 role 名稱用較寬的純 ASCII 字元集（讓舊檔仍能存），長度皆以 253 字元為上限；
     合法名稱的輸出逐 byte 不變。`TestRegression_ANameThatIsNotAPlainNameIsNeverWritten`（15 個 action × 每個 key 位置的 payload 語料，Render→Parse 結構不變、payload 不在任何檔案裡）、
     `TestRegression_AKeyPositionPayloadIsNotEvaluatedByAnsible`（真實 Ansible 的標記檔 oracle，對照組為手寫的未標記 key）、`TestRegression_EveryKeyPositionParameterIsHeldToAPlainName`（G2 的 key-position 參數每個都要有一列）。
     **F2／F4（同一類，§5.10）**：`pilot deploy` 的自動帶值（`resolveGroupHost`、`promptAutoHostVar`、全站精靈、`completeDependencyBindingVars`）與 roster 自動補 `ip_address`
     （`AutoFillFreeIPAClientRosterHosts`）原本把 `!unsafe` 字面值的文字取出再交給會評估的地方（`-e key=value`、`include_vars` 的 roster），等於洗回範本；現在一律經 `ansibleliteral` 的 choke point
     （`ForEvaluation`／`VarForEvaluation`、`Host.AnsibleHostForEvaluation` 等），範本形狀的字面值以 `RefusedLiteral` 拒絕（固定文字，指名主機與欄位，不印值），roster 與 `-e` 不被寫。
-    每個讀這些 host 值的函式（104 個）都在 `hostValueReaders` 分類（`TestRegression_EveryReaderOfAHostValueIsClassified`；未分類、過期、宣稱 evaluated-sink 卻沒呼叫 choke point 都失敗）。
+    每個讀 host 值的函式都在 `hostValueReaders` 分類（`TestRegression_EveryReaderOfAHostValueIsClassified`）。掃描的觸發是**值的來源原語**，不是某一輪 review 剛好找到的地方：Host 欄位與 `Extra`／`Annotations`／`Vars` 的索引、
+    `groupvars` 的 `Entries()`、`networkcheck.ResolvedInventory.HostVar`、`ansible-inventory` hostvars 的連線 key，以及任何「解碼 workspace 的 hosts.yml／group_vars／host_vars／manifest 檔」的函式；函式的集合由測試從原始碼推導，這份文件不寫總數。
+    分類要被機械檢查：宣稱 evaluated-sink／choke-point 卻沒呼叫 choke point、宣稱 validated 卻沒呼叫 DNS 名稱的驗證（`CanonicalFQDN`／`CanonicalDomain` 一族）、宣稱 fail-closed／names-only／not-a-value 卻讀 raw 的 Host 值、
+    宣稱不把值交出去（display／dial／path／lint／snapshot 等）卻在同一個函式拼出 `-e` 參數或呼叫會把值交給 Ansible 的函式、path 類回傳 raw 字串卻沒有說明，都失敗；過期的項目也失敗（`TestHostValueReaderGuardFires` 自測每一種）。
+    **D-a**：不做 typed provenance 的重構（每個值帶「來源是否為字面值」進整條程式；另開 follow-up Issue），這一輪修 sink，並把守衛從 Host 欄位選擇器擴到來源原語。
+    **D-b**：不改變 pilot 為操作者的值建 `-e` 的方式；操作者自己寫的（未標記的）範本照舊可用，只有標記為字面值的範本形狀文字被拒絕。
+    **D-d**：從別的檔案推導出的 domain（`group_vars/freeipa.yml` 的 `freeipa_domain`／`freeipa_server_fqdn`）若是範本形狀的字面值，拒絕（`ansibleliteral.RefusedLiteral`，指名檔案與欄位），不是略過、也不是換成預設值；
+    推導出的名稱還要是 DNS 名稱（與 decommission provider 共用 `ansibleliteral.CanonicalFQDN`／`CanonicalDomain` 的同一個定義）。被拒絕時 roster 的 bytes 不變、不留 lock 檔。
+    **decommission（#633 第三輪）**：`ipa_client_fqdn`（進 provider 的 `-e` JSON）與 `freeipa_roster_file`（進 `-e freeipa_roster_file=`）改經 `Host.ExtraForEvaluation`，字面值被拒絕（`RosterPathFor` 回傳 error，其他主機的值不會被換進來）；
+    明確設定的 `ipa_client_fqdn` 不是 canonical FQDN 時也拒絕（訊息不重複值），provider 在 `Plan`、`Execute`、查詢入口各再檢查一次。`host_vars` 檔案無法尋找或移除時，plan 與 receipt 都有 warning，不再靜默略過。
+    **名稱的兩層政策（D-c）**：(a) action registry、MCP 與 TUI 的 validator 對**新**名稱維持嚴格白名單；(b) 寫入層（`Render`、`Generate`、host_vars 骨架）對既有的舊名稱（`fe80::1`、`web@1`、`web 1`、`資料庫1`）仍可寫：
+    `ansibleliteral.EncodeKey` 對單純的名稱原樣輸出（逐 byte 不變）、其餘加引號，只拒絕結構上寫不出來的輸入（換行、控制字元、U+2028／2029／0085、BOM、空字串、超長、範本形狀）與不是單一檔名的 host_vars 檔名。
+    `inventory lint` 對 Ansible 會讀錯的名稱（glob、`[ ]` 範圍、`host:port`）報 error（`Generate` 與 decommission 的 finalize 拒絕它們），對只是不單純的名稱報 warning 並附修法。
+    Render→Parse 結構不變由屬性測試（hostile 語料加隨機）與真實 Ansible 的標記檔 oracle 鎖住（`TestRegression_AWriterWrittenHostNameIsNeverEvaluatedAndKeepsItsMeaning`，含對照組）。
+    行為變更（請維護者確認）：範本形狀的名稱在寫入層一律拒絕（實測 Ansible 2.19.2 不評估加引號的範本名稱，但沒有理由讓它進檔案）；error 類的舊名稱（`*`、`?`、`[ ]`、單一個 `:`）本來就無法正常運作，現在由 lint 與 Generate 明確拒絕。
     **merge key**：`<<: *common` 現在把標記一起帶給主機（`literalBits` 沿用 YAML 解碼器的 merge 與 alias 語意，明確的 key 蓋過 merge 的；`TestLiteralTagSurvivesAMergeKey`、
     真實 Ansible 的 `TestRegression_ATaggedValueSharedByAMergeKeyIsNotEvaluatedAfterTheInventoryIsRegenerated`）。
-    **殘留的限制（如實）**：
+    **殘留的限制（如實）**：(0) 沒有 typed provenance（D-a）：新增一個讀 host 值的函式，只靠上面的來源原語掃描與分類表被抓到；經由「呼叫另一個已分類的 reader 再把結果交出去」的間接路徑，掃描只看函式本身，不追蹤呼叫鏈；
+    `ansible.builtin.include_vars` 載入的、由 `freeipa_roster_file`／`*_manifest_file` 指到的、從未被標記的檔案（例如 monitoring 的檔案）不在這個保證內；`-e` JSON 的 `__ansible_unsafe` 寫法沒有採用（D-b）；
     (1) snapshot 是 client 產生的（第 5 項）：client 在 snapshot 裡放什麼，deploy node 就讀到什麼，這個修正只涵蓋 session 內由 edit 寫入的值；
     (2) 連線變數本身的語意（`ansible_ssh_common_args` 的 ProxyCommand 是 ssh 執行的指令，不是範本）不在這次；key 位置的結構注入已處理（上面）。tag 之外的 YAML 結構（anchor 本身的內容、`x-common` 這類頂層 key）只在 merge 到 `hosts` 與 `vars` 時被讀；
     手寫在別處、再由別的機制載入的值不在這個保證內；
