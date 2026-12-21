@@ -154,7 +154,7 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
 - 稽核留在 deploy node，不存指令的輸出；指令只存遮蔽過、至多 512 位元組的摘要。**不要把秘密放在指令列**：遮蔽只涵蓋少數常見的形式；只以位置參數
   出現的秘密，以及 `-u user:pw`、`-pSECRET`、`key = value`（等號兩側有空白）、cookie 這類形式都認不出來，會留在摘要裡。
 - 稽核與 claim 不會被程式刪除。可寫 `<env-root>/<env>/.pilot-data` 的人能竄改稽核，或刪掉 claim 在有效期內重放 grant。
-- **`pilot_diagnose_run` 的 `command` 當成資料交給 Ansible，不會在 deploy node 上被評估**（client 的其他文字欄位同樣當成資料；不在保證內的路徑見 spec §8.5 與 §16 第 28 項）：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
+- **`pilot_diagnose_run` 的 `command` 當成資料交給 Ansible，不會在 deploy node 上被評估**（client 的其他文字欄位同樣當成資料，edit 模式寫進 workspace 的值也是；不在保證內的部分見 spec §8.5 與 §16 第 28 項）：`ansible -a` 在 deploy node 上有自己的幾套文法（`key=value` 選項、
   `{…}` 的 JSON 物件、Jinja、反斜線跳脫、`#jinja2:` 標頭），所以 raw 不把 client 的字串交給 `-a`，而是交給一個固定形狀的
   JSON 引數 `{"_raw_params":{"__ansible_unsafe":"<指令字串>"}}`（`internal/diagnose.LiteralCommandArgs`，gate 的 `ModuleArgs` 是唯一的出口）：
   Ansible 把它讀成資料，不套用上述任何一套文法。實際效果：
@@ -187,8 +187,16 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   `pilot mcp serve --enable-diagnose-raw` 也都以字面資料交給 Ansible（`diagnose.StepModuleArgs`；curl 類查詢用 argv，逐位元組送給 curl），正式的 runner 在啟動 Ansible 之前斷言這一點。
   行為變更：logs 的 `line_format`/`label_format` 等含 `{{` 的 LogQL 現在可用；查詢文字裡的 `$VAR` 不再在主機上展開；大於 16384 位元組或含 NUL 的查詢與指令以 `invalid_param` 拒絕；
   本機 raw 不再處理 Jinja、`chdir=`、`stdin=` 與 JSON 參數，而且 `--enable-diagnose-raw` 在 deploy node 的 ansible-core 不是支援的 series（或讀不到版本）時拒絕啟動。
-- **已知限制：edit 模式不在這個保證內（待維護者決定）**：`pilot_edit_apply` 寫進 inventory 與 group_vars 的值（例如 `ansible_user`、`ansible_ssh_private_key_file`、group variable 的值）
-  之後由 Ansible 在 deploy node 上當範本處理，所以 edit 模式是「deploy node 的信任等級」：不要把 edit profile 交給不被信任的 client。處置選項見規格 §16 第 28 項。
+- **edit 模式存進 workspace 的值是資料，不是範本（issue #633；決定由 Root 代為採保守預設，待維護者確認）**：遠端 edit session 經 `pilot_edit_apply` 寫進 `hosts.yml`、group_vars、host_vars、
+  `internal-endpoints.yaml`、`freeipa-dns.yaml` 的自由文字，只要可能是範本（含 `{`，或以 `#` 開頭），就存成 `!unsafe` 字面值，deploy node 的 Ansible 不會評估它；
+  合法的值（位址、使用者、路徑、布林、數字、清單）逐 byte 與以前相同、沒有標記。plan 與 apply 的 `warnings` 會說哪個檔案的哪個欄位被存成字面值。
+  你會看到的：(1) `pilot deploy` 的 preflight 讀到範本形狀的字面值時，訊息說它是 `!unsafe` 字面值、Ansible 當文字、不評估；真的需要範本引用（例如 `{{ vault_x }}`）的值請在本機用 `pilot edit` 寫，
+  遠端 session 寫不出範本引用；(2) `pilot deploy` 以 `-e key=value` 傳 provider 位址時，範本形狀的 `ansible_host` 字面值會被拒絕，不會被洗回範本；(3) `pilot_edit_inspect` 的 group_vars 照常顯示這類值（遮蔽規則與一般字串相同）；
+  (4) `changes --into` 的 git diff 會顯示 `!unsafe`，審核時看得到：把標記拿掉再合併等於授權那個範本（標記不是簽章）。
+  **這個保證不涵蓋**：client 自己產生的 snapshot（規格 §16 第 5 項）、key 位置的文字（主機名稱、extra var 的名稱）、連線變數本身的語意（例如 `ansible_ssh_common_args` 的 ProxyCommand 是 ssh 會執行的指令，不是範本）、
+  `value_env` 讀 deploy node container 的環境變數（相鄰問題）；deploy node 與遠端 session 的 pilot image 必須同版，舊版 image 產生 `inventory.yml` 時會丟掉標記。
+  `monitoring/targets.yml` 與 `scrape-profiles.yml` 由 playbook 以 `from_yaml` 讀，不標記。本機 `pilot edit` 與本機 `pilot mcp serve --allow-write` 寫操作者自己的值，不標記，但不會解除已經存在的標記。
+  完整的決定（D1–D4）與限制見規格 §16 第 28 項。
   編碼依賴 ansible-core 的 `__ansible_unsafe` 語意（不是公開 API），只對上面列的 series 成立；`_ANSIBLE_TEMPLAR_UNTRUSTED_TEMPLATE_BEHAVIOR=error` 之類的收緊設定會讓任何仍含範本的輸入 fail closed。
 - **回應裡的 `message` 是 Ansible 的原文（已知限制）**：`error` 欄位在整次 Ansible 失敗時只帶封閉的 kind（`request_cancelled`、`timeout`、
   `unreachable`、`run_error`、`no_result`、`module_failed`）與一句固定說明；但主機連不上或模組失敗時，`message` 欄位（模組失敗或指令無法啟動時，

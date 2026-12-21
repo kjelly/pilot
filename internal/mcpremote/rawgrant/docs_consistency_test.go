@@ -398,11 +398,12 @@ func TestDocsNameOnlyTestsThatExist(t *testing.T) {
 	table := section(t, specText, "### 13.4 ", "### ", "## ")
 	named := regexp.MustCompile("`(Test[A-Za-z0-9_]+)`").FindAllStringSubmatch(table, -1)
 	if len(named) < 50 {
-		t.Fatalf("the spec's raw test table names only %d tests, it covers R01 to R13", len(named))
+		t.Fatalf("the spec's raw test table names only %d tests, it covers R01 to R14", len(named))
 	}
 	cases := regexp.MustCompile(`(?m)^\| R(\d\d) `).FindAllStringSubmatch(table, -1)
-	if len(cases) != 13 {
-		t.Errorf("the spec's raw test table has %d cases, want R01 to R13", len(cases))
+	// R01 to R13 are the raw tool; R14 is what edit mode stores (issue #633).
+	if len(cases) != 14 {
+		t.Errorf("the spec's raw test table has %d cases, want R01 to R14", len(cases))
 	}
 
 	root := repoRootFromPackage(t)

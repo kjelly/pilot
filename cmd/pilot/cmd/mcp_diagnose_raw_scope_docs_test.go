@@ -12,8 +12,9 @@ import (
 
 // The literal-argument guarantee covers every step diagnose.RunSteps sends
 // (the observe tools that carry a client's text, the local raw tool and the raw
-// session's pilot_diagnose_run), not what edit mode stores in a workspace, and
-// the response of pilot_diagnose_run carries what Ansible said (issue #633,
+// session's pilot_diagnose_run). What edit mode stores in a workspace is data by a
+// different mechanism (`!unsafe`, edit_literal.go), and the documents state what that
+// does not cover. The response of pilot_diagnose_run carries what Ansible said (issue #633,
 // review F14, and the maintainer's conditions of 2026-12-20). The limits are
 // ones the operator is told about: the tests show the behavior the documents
 // describe, so a change to either has to change the documents too.
@@ -79,16 +80,22 @@ func TestRawDocsStateWhatTheLiteralGuaranteeDoesNotCover(t *testing.T) {
 		if !strings.Contains(flat, message) || !strings.Contains(flat, "msg") {
 			t.Errorf("%s does not say that the response's %s is Ansible's msg", name, message)
 		}
-		// What the guarantee does not cover is said where the guarantee is.
-		if !strings.Contains(flat, "edit") || !strings.Contains(flat, "信任等級") {
-			t.Errorf("%s does not say that what edit mode stores is outside the guarantee", name)
+		// What edit mode stores is data too since the second part of the maintainer's
+		// conditions (issue #633): the documents say how (an `!unsafe` literal) and, where the
+		// guarantee is, what that does not cover. They no longer call edit "the deploy node's
+		// trust level".
+		if !strings.Contains(flat, "edit") || !strings.Contains(flat, "`!unsafe`") {
+			t.Errorf("%s does not say that what edit mode stores is kept as an `!unsafe` literal", name)
+		}
+		if strings.Contains(flat, "信任等級") {
+			t.Errorf("%s still calls edit mode the deploy node's trust level", name)
 		}
 	}
 	// The guarantee is not stated without its range.
 	if flat := rawFlat(rawDocLine(t, spec, "| D12 |")); !strings.Contains(flat, "`diagnose.StepModuleArgs`") || !strings.Contains(flat, "§16 第 27、28 項") {
 		t.Error("the spec's decision D12 does not say that every step goes through StepModuleArgs, nor where its limits are")
 	}
-	if flat := rawFlat(rawDocSection(t, runbook, "### 5.1 ", "### ", "## ")); !strings.Contains(flat, "client 的文字一律是資料") || !strings.Contains(flat, "已知限制：edit 模式不在這個保證內") {
+	if flat := rawFlat(rawDocSection(t, runbook, "### 5.1 ", "### ", "## ")); !strings.Contains(flat, "client 的文字一律是資料") || !strings.Contains(flat, "這個保證不涵蓋") {
 		t.Error("the runbook states the guarantee without saying what it covers and what it does not")
 	}
 }

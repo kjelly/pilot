@@ -13,9 +13,12 @@
 > （`ansible_unsupported`）。早先版本的 deny-list（拒絕含範本語法的指令）已移除，原因見 §8.5。
 > **client 文字一律是資料（2026-12-20，issue #633 維護者條件）：** 不只 raw 的 `command`：observe 工具 `pilot_diagnose_logs`、`pilot_diagnose_security_logs`、
 > `pilot_diagnose_metrics` 的 query 類參數與本機的 `pilot_diagnose_run` 也一律經同一個編碼點（`internal/diagnose.StepModuleArgs`，`RunSteps` 對每個 `Step` 套用）
-> 交給 Ansible，正式的 runner 在啟動 Ansible 之前斷言 `-a` 是這個編碼的輸出（§8.5）。**限制（如實）**：這個保證涵蓋「經 `diagnose.RunSteps` 送出 client 文字的 MCP 工具」；
-> edit 模式存進 workspace 的值（例如 `ansible_user`、`ansible_ssh_private_key_file`、group_vars 的值）之後仍由 Ansible 在 deploy node 上當範本處理，
-> edit 因此仍是「deploy node 的信任等級」，不在這次修正內（§16 第 28 項，待維護者決定）。
+> 交給 Ansible，正式的 runner 在啟動 Ansible 之前斷言 `-a` 是這個編碼的輸出（§8.5）。
+> **edit 模式存進 workspace 的值同樣是資料（2026-12-21，issue #633 維護者條件的第二部分；決定由 Root 代為採保守預設，待維護者確認，見 §16 第 28 項）：**
+> 遠端 edit session（只有 `remoteServeOptions` 這個決定點）寫進 `hosts.yml`、group_vars、host_vars、`internal-endpoints.yaml`、`freeipa-dns.yaml` 的自由文字，
+> 只要它在 Ansible 看來可能是範本（含 `{` 或以 `#` 開頭），就存成 `!unsafe` 字面值，deploy node 的 Ansible 不會評估它；合法的值（位址、使用者、路徑、布林、數字、清單）逐 byte 與以前相同、沒有標記。
+> 這個保證**不涵蓋**的部分（如實）：client 自己產生的 snapshot（§16 第 5 項）、位在 key 位置的文字（主機名稱、extra var 的名稱）、`ansible_ssh_common_args` 這類連線變數本身的語意（例如 ProxyCommand）、
+> 以及 `value_env` 讀取 deploy node container 的環境變數（相鄰問題，另案）；完整清單與處理見 §16 第 28 項。
 > **本檔位置：** `docs/superpowers/specs/2026-10-30-pilot-mcp-remote-access-spec.md`（2026-10-30 自 `docs/tmp/` 移入）。
 > **範圍：** 使用者端 Linux/macOS；deploy node 為 Linux + Docker。Windows 不在範圍內。
 > **工作項目：** §14 只列 coding agent 能獨立完成的工作。需要操作者在真實環境做的事，
@@ -983,8 +986,8 @@ fail closed。支援的 ansible-core series（`internal/ansible.SupportedSeries`
 記錄 runner 收到的每個 `-a` 都必須是字面形狀；工具之後新增也會被涵蓋）；隔離的真實 Ansible 迴歸測試在 `cmd/pilot/cmd/mcp_untrusted_input_ansible_test.go`
 （標記檔不得出現；對照組用同一個文字當 `-a` 原文字，標記檔必須出現）。
 
-**不在這次修正內（如實）**：(1) edit 模式存進 workspace 的值（`set_host_field` 的 `ansible_user`、`ansible_ssh_private_key_file`，`set_group_var` 的值）之後由 Ansible 當範本處理
-（實測 `ansible_connection: "{{ lookup('pipe', …) }}"` 在 2.22 的 controller 上被評估），這是 edit 模式的信任等級，§16 第 28 項；(2) `pilot_repair_*` 以 `-e stage=<值>` 的 key=value 形式傳值（P3，repair 本機專用，不在 remote 任何 mode 內）。
+**不在這次修正內（如實）**：(1) edit 模式存進 workspace 的值已另行處理：遠端 session 把可能是範本的自由文字存成 `!unsafe` 字面值（§16 第 28 項、§13.4 R14），
+但那不是 `RunSteps` 的編碼，§8.5 的「`-a` 是編碼的輸出」斷言不涵蓋它；(2) `pilot_repair_*` 以 `-e stage=<值>` 的 key=value 形式傳值（P3，repair 本機專用，不在 remote 任何 mode 內）。
 
 **回應裡 Ansible 的訊息**：`error` 欄位在整次 Ansible 失敗時只有封閉的 kind（§8.4 步驟 3），但主機連不上或模組失敗時，回應的 `message` 欄位（模組失敗或
 指令無法啟動時，`error` 重複同一段文字）是 Ansible 回報的 `msg` 原文，可能含 ssh 傳輸層的錯誤文字，其中可能有 deploy node 上的路徑（例如 known_hosts 或金鑰檔的路徑）。
@@ -1243,6 +1246,7 @@ binary 與真實的 sshd（§13.2）；Ansible 是假的 runner 或測試用的�
 | R11 文件與程式一致 | 原因碼是文件記載的集合；runbook 與本規格的常數、路徑、事件、原因碼、有效期上限與結束碼都對得上程式 | `TestReasonCodesAreTheDocumentedSet`、`TestDocsStateTheRawConstantsTheCodeEnforces`、`TestDocsNameOnlyTestsThatExist`、`TestRawCommandLimitInDocsMatchesTheControlledTool`、`TestDocsStateTheCommandContractAndTheSupportedSeries` |
 | R12 client 文字不被 deploy node 讀取（raw 的 command 與 observe 的 query 類參數、本機 raw）| client 的指令字串不是 `ansible -a` 的參數：受控工具只把 gate 的 `ModuleArgs`（`diagnose.LiteralCommandArgs`：`{"_raw_params":{"__ansible_unsafe":…}}`）交給 runner；超過 16384 bytes、含 NUL、不是 UTF-8 的指令在 `call_start` 之前被拒絕（`command_refused`、`call_denied`、runner 0 次），空或只有空白的指令由工具以 `invalid_param` 在進 gate 之前拒絕（沒有稽核事件、runner 0 次）；原本被拒絕的範本語法與 `chdir=`、JSON 物件形式的指令現在照常執行且逐字送達（對照組在支援的每個 ansible-core series 上證明真實的 Ansible 會評估 Jinja、解碼 key=value 選項與 JSON 物件；實驗組證明經受控工具後都不會）；授權先於指令檢查；拒絕在稽核寫不進去時仍是拒絕；Ansible 整次失敗時回應的 `error` 只有封閉的 kind；工具說明如實描述；結構守衛不讓任何 tool handler 把 client 的字串放進 `diagnose.Step` 的 command | `TestLiteralCommandArgsExactShape`、`TestLiteralCommandArgsRefusals`、`TestLiteralCommandArgsStaysUnderTheArgumentLimitInTheWorstCase`、`TestStepModuleArgsExactShapes`、`TestStepModuleArgsRefusals`、`TestDecodeLiteralModuleArgsAcceptsOnlyTheEncodersShapes`、`TestRunStepsHandsTheRunnerOnlyLiteralArguments`、`TestEveryGeneratedDiagnoseStepIsHandedToAnsibleAsLiteralData`、`TestRegression_EveryAnsibleAdHocArgumentIsBuiltByStepModuleArgs`、`TestAdHocArgumentLintFires`、`TestRegression_ProductionAdHocRunnerRefusesAnythingButALiteralArgument`、`TestRegression_EveryToolGivesAnsibleOnlyLiteralModuleArguments`、`TestRemoteSessionToolListsAreExact`、`TestLocalRawIsRefusedOnAnUnsupportedOrUnreadableAnsibleCore`、`TestUntrustedInputControlTheControllerEvaluatesAVerbatimArgument`、`TestObserveQueryFieldsAreNeverEvaluatedOnTheController`、`TestObserveQueriesReachCurlByteForByte`、`TestLocalRawCommandIsNeverEvaluatedOnTheController`、`TestRemoteRawCommandNeverCreatesTheControllerMarker`、`TestGrantCheckEnvironmentMatrix`、`TestRawStartEnvironmentMatrix`、`TestRunSessionRawEnvironmentMatrix`、`TestIntegrationRawAuthorizedSessionInEveryEnvironment`、`TestIntegrationRawGrantOfAnotherEnvironmentIsRefused`、`TestModuleArgsForIsTheLiteralEncodingOrAFixedRefusal`、`TestRawCallHandsOutOnlyTheLiteralArgument`、`TestRawCallRefusesACommandThatCannotBeCarriedBeforeRecordingAStart`、`TestRawCallRefusalRecordsARedactedSummaryAndNoText`、`TestRawCallAuthorizationComesBeforeTheCommandCheck`、`TestRawCallRefusalDoesNotChangeWhatTheSessionAllows`、`TestRawCallCommandRefusalStandsWhenItCannotBeRecorded`、`TestRawRunPassesTheLiteralArgumentToTheRunner`、`TestRawRunRefusesWhatCannotBeCarriedBeforeTheRunner`、`TestRawRunCommandRefusalComesAfterTheGrantAndHostChecks`、`TestRawToolStatesWhatItDoes`、`TestRawRunCommandTextIsNeverReadByTheDeployNode`、`TestRawRunErrorFieldNeverCarriesAnsibleStderr`、`TestMCPRemoteRawSessionOverTheRealBinary` |
 | R13 ansible-core series | 支援的 series 能啟動、不支援或讀不到的在啟動時被拒絕並寫 `session_denied`、grant 不被用掉；檢查排在 grant 驗證之後、主機檢查之前；沒有版本探測的 gate 不啟動；真實 binary 與真實 `ansible` 的路徑 | `TestRawStartRequiresASupportedAnsibleSeries`、`TestRawStartAnsibleSeriesIsCheckedAfterTheGrantAndBeforeTheInventory`、`TestRawStartWithoutAnAnsibleProbeDoesNotStart`、`TestRunSessionRawRefusalsSendNoReadyAndClaimNothing`、`TestRawAnsibleVersionReadsTheFirstLineOfTheDeployNodesAnsible`、`TestRawAnsibleVersionIsAskedOfTheRealAnsible`、`TestRawSessionStartIsDecidedByTheDeployNodesAnsible`、`TestMCPRemoteRawSessionOnAnUnsupportedAnsibleDoesNotStart` |
+| R14 edit 存進 workspace 的值是資料（遠端 policy；issue #633；D1–D4 待維護者確認）| 遠端 edit session 寫的、可能是範本的自由文字在檔案裡是 `!unsafe` 字面值，deploy node 的 Ansible 不評估（對每個 client-literal 參數用 `lookup('pipe','touch <標記>')`，標記檔必須不存在；對照組一：同一個 scenario 用本機（操作者）policy，標記必須存在；對照組二：同樣的檔案拿掉標記，標記必須存在）；合法的值本機與遠端 policy 寫出逐 byte 相同的檔案、沒有標記、`ansible-inventory --list` 沒有 `__ansible_unsafe`；標記在別的欄位被編輯後仍在、只有同一個值被改掉才換成操作者打的值、寫入相同值不改 byte；session 內 apply 之後的 `pilot_diagnose_*` 不評估它；每個 action 的每個字串參數、每個寫檔的函式、每個 playbook 讀檔的方式都被分類；`from_yaml` 讀的檔案（monitoring）從不標記；plan 與 apply 的 `warnings` 說出哪個欄位被存成字面值 | `TestRegression_RemoteEditStoresClientTextAsData`、`TestRegression_EveryTemplateShapeIsStoredAsData`、`TestRegression_LegitimateValuesAreWrittenIdenticallyByBothPolicies`、`TestRegression_ATagSurvivesLaterEditsAndOnlyAnEditOfThatValueClearsIt`、`TestRegression_ARemoteEditIsDataToTheNextDiagnoseCall`、`TestRemoteSessionEditToolsCarryTheClientTrustToTheWriters`、`TestRegression_EveryEditActionParameterIsClassified`、`TestClassificationCheckFires`、`TestRegression_AllowlistedEditParametersRefuseATemplate`、`TestRegression_ManagedFilesAreWrittenOnlyByClassifiedWriters`、`TestWriterGuardFires`、`TestRegression_FilesReadWithFromYAMLAreNeverTagged`、`TestPossiblyTemplateCoversAnsible`、`TestPossiblyTemplateTable`、`TestDecideTable`、`TestScalarKeepsTheLegacyQuotingAndTagsLiterals`、`TestUnwrapAndStringVar`、`TestRenderOfLegitimateValuesKeepsTheLegacyBytes`、`TestGenerateOfLegitimateValuesHasNoTag`、`TestParseReadsTheLiteralTagOfEverySlot`、`TestRenderAndGenerateKeepEveryTag`、`TestApplyLiteralPolicyDecisions`、`TestApplyLiteralPolicyReportsWhatItTurnedIntoALiteral`、`TestManifestWritersTagOnlyWhatTheWriteChanged`、`TestEntriesReadAnUnsafeTag`、`TestSetValueWithTable`、`TestWritingTheValueAThatLineAlreadyHoldsLeavesTheBytes`、`TestListItemsKeepTheirTagThroughSetList`、`TestEscapedQuoteInAListItemDoesNotSplitIt`、`TestLegitimateValuesAreWrittenAsTheyAlwaysWere`、`TestHostAddrAndHostVarReadAnUnsafeLiteral`、`TestTargetFromHostVarsReadsUnsafeLiterals`、`TestValidateInputTypeReadsAnUnsafeLiteral`、`TestManagedProviderBindingReadsAnUnsafeLiteralAndRefusesATemplateOne`、`TestInspectGroupVars_UnsafeTaggedScalarsAreClassifiedLikeStrings` |
 
 R05 的 `TestE2ERawSessionOnTheRealImage` 不在 `make mcp-remote-test` 內（它需要真實 image 與 SSH 可連的 VM，環境變數見
 runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 root 擁有安裝（目錄 0755、檔案 0644）。
@@ -1365,8 +1369,31 @@ runbook §7）；其餘都是一般的 `go test`。raw 的 E2E 所用 grant 以 
 27. **observe 工具的 query 類參數（已處理，2026-12-20）**：`pilot_diagnose_logs`、`pilot_diagnose_security_logs`、`pilot_diagnose_metrics` 的 query、time、start、end、step、direction、
     host、search 原本以文字放進 `-a`，在 deploy node 上被當成範本或 key=value 讀（SA 在 ansible-core 2.19.15 與 2.22.1 實測）；現在是 curl 的 argv，逐位元組送達（§8.5）。
     行為變更：logs 的 `line_format` / `label_format` 等含 `{{` 的 LogQL 現在可用；查詢文字裡的 `$VAR` 不再在主機上被展開；大於 16384 位元組的查詢以 `invalid_param` 拒絕。
-28. **edit 模式存進 workspace 的值仍由 deploy node 當範本處理（已知限制，待維護者決定）**：`pilot_edit_apply` 與 plan 的 `set_host_field`（`ansible_user`、`ansible_ssh_private_key_file` 等）、
-    `set_group_var` 的值寫進 inventory 與 group_vars，之後 Ansible 在 deploy node 上載入並當範本評估（SA 實測 `ansible_connection: "{{ lookup('pipe', …) }}"` 在 2.22 的 controller 上被評估）。
-    這條路徑不經 `RunSteps`，所以 §8.5 的保證不涵蓋它；edit 因此是「deploy node 的信任等級」，不要開放給不被信任的 client。可選的處置（需要維護者決定，這次沒有實作）：
-    (a) 遠端 edit 拒絕含 Jinja 定界符的自由文字；(b) 寫入時標成 `!unsafe`；(c) 接受並寫進信任模型。`pilot_repair_*` 以 `-e stage=<值>` 的 key=value 形式傳值（P3，本機專用，remote 不提供）。
-    另外：編碼依賴 ansible-core 的 `__ansible_unsafe` 語意（不是公開 API）；只對實測過的 series 成立，由啟動檢查與 CI 兩個 lane 監控。
+28. **edit 模式存進 workspace 的值不被 deploy node 當範本評估（issue #633；決定由 Root 代為採保守預設，待維護者確認）**：
+    `pilot_edit_apply` 與 plan 寫進 `hosts.yml`、group_vars、host_vars、`internal-endpoints.yaml`、`freeipa-dns.yaml` 的值，之後由 Ansible 在 deploy node 上載入；沒有處理時，
+    `set_host_field` 的 `ansible_user`、`set_group_var` 的值等會被當範本評估（SA 實測 `ansible_connection: "{{ lookup('pipe', …) }}"` 在 2.22 的 controller 上被評估）。這條路徑不經 `RunSteps`。
+    **決定**（D1–D4，不是維護者的決定，請維護者確認或改）：
+    - **D1 只標可能是範本的字串。** 「可能是範本」是 Ansible 自己的 `is_possibly_template` 的上位集合：含 `{` 或以 `#` 開頭（`internal/ansibleliteral.PossiblyTemplate`）；
+      `TestPossiblyTemplateCoversAnsible` 以語料與固定亂數 fuzz 對真實 Ansible（2.19 與 2.22）證明它不漏。其他值（位址、使用者、`~/.ssh/id`、`true`、`300`、清單、Unicode）逐 byte 與以前相同、不帶標記。
+    - **D2 範本引用被遠端 edit 寫入時，存成字面值，並說出來。** 例如 client 寫 `{{ vault_x }}`，結果是 `!unsafe "{{ vault_x }}"`，Ansible 把它當文字；plan 與 apply 的 `warnings` 各有一行
+      `stored as a literal (!unsafe), so Ansible will not evaluate template syntax in it: <檔案>: <欄位>`；`pilot deploy` 的 preflight 讀到這類字面值時訊息點名 `!unsafe`，
+      並說明這不是範本引用（要範本引用的值由操作者在本機寫）。
+    - **D3 只有遠端 policy。** 唯一的決定點是 `remoteServeOptions`（`LiteralTrust: ansibleliteral.Client`）；本機 `pilot edit` 與本機 `pilot mcp serve --allow-write` 寫的是操作者自己的值，維持不標。
+      已存在的 `!unsafe` 在任何模式下做 read-modify-write 時都保留：改別的欄位不會解除標記，只有把**同一個值**改掉才換成操作者打的值（不帶標記）；寫入檔案已有的相同值不改任何 byte。
+    - **D4 不在範圍：** 不做連線變數的 denylist（例如 `ansible_ssh_common_args` 的 ProxyCommand）；key 位置的結構注入（主機名稱、extra var 名稱、檔名）是後續；
+      `monitoring/targets.yml` 與 `scrape-profiles.yml` 由 playbook 以 `from_yaml` 讀，標記會讓解析失敗，所以**從不**標記（`TestRegression_FilesReadWithFromYAMLAreNeverTagged`）。
+    **單一決定點，不是逐 action 標記**：hosts.yml 由 `saveHostsWith` 在寫檔前對每個欄位呼叫 `inventory.ApplyLiteralPolicy`（比對磁碟上的基準），group_vars 由 `groupvars.SetValueWith`/`SetListWith`，
+    manifest 由 `encodeManifestEntry`；`inventory.Render`/`Generate` 把每個欄位的標記原樣寫回，所以 `inventory.yml` 與 `pilot inventory generate` 也保留它。每個 action 的每個字串參數都被分類
+    （`TestRegression_EveryEditActionParameterIsClassified`：client-literal 要有真實 Ansible 的證明列、allowlisted 要有「validator 拒絕範本」的證明列、key-position、remote-unreachable〔`.vault` 與 roster〕、
+    pilot-only、untrusted-consumer 各有理由）；寫檔的函式也被分類（`TestRegression_ManagedFilesAreWrittenOnlyByClassifiedWriters`，並禁止手刻雙引號跳脫）；
+    playbook 讀檔的方式被掃描（`from_yaml` 的檔案不標、`include_vars` 的檔案是 client-literal 或 roster）。讀 `ansible-inventory --list` 的 pilot 程式把 `{"__ansible_unsafe": …}` 讀成它包的文字
+    （`networkcheck`、`sshdial`、`pilot deploy`、`inspect`）；`pilot deploy` 以 `-e key=value` 把 provider 的位址交給 Ansible 時，拒絕範本形狀的字面值，不把它洗回範本。
+    **殘留的限制（如實）**：
+    (1) snapshot 是 client 產生的（第 5 項）：client 在 snapshot 裡放什麼，deploy node 就讀到什麼，這個修正只涵蓋 session 內由 edit 寫入的值；
+    (2) key 位置的結構注入（`create_host` 的主機名稱、`add_extra_var` 的 key 名稱，實測 `{{ x }}` 被接受為 key）與連線變數本身的語意（`ansible_ssh_common_args` 的 ProxyCommand 是 ssh 執行的指令，不是範本）不在這次；
+    (3) `changes --into` 的 git diff 會顯示 `!unsafe`，審核者看得到；審核者把標記拿掉再合併，就是授權那個範本（標記不是簽章）；
+    (4) 舊版 pilot image 產生 `inventory.yml` 時會丟掉標記（它不認得 `!unsafe` 的 hosts.yml 欄位）：deploy node 的 pilot 與遠端 session 的 pilot 必須同版；
+    (5) `value_env` 讀的是 deploy node container 的環境變數，值再經同一個 policy 存進檔案（標記），但「client 能指名讀哪個環境變數」是相鄰問題，另案；
+    (6) 自動帶值（`autofillCrossRoleHostVars`、`persistAutoHostVarToGroupVars`）把 inventory 的值複製到 group_vars 時，以 Client trust 決定，所以字面的 `ansible_host` 不會被洗回未標記的範本。
+    編碼依賴 ansible-core 的 `__ansible_unsafe` 與 `!unsafe` 語意（不是公開 API）；只對實測過的 series 成立，由啟動檢查與 CI 兩個 lane 監控。
+    `pilot_repair_*` 以 `-e stage=<值>` 的 key=value 形式傳值（P3，本機專用，remote 不提供）。
