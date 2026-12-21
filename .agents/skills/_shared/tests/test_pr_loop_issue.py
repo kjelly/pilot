@@ -797,6 +797,28 @@ class CompletionTests(IssueCase):
         self.assertEqual(["Issue #11: stopped: timed out after 300 seconds waiting for the Issue agent's result"],
                          self.summary())
 
+    def test_an_idle_issue_agent_is_said_once_and_the_wait_still_ends_at_the_issue_timeout(self):
+        # SYNTHETIC screen: the prompt, unchanged, and no result. The runner says so after IDLE_NOTICE seconds and keeps waiting.
+        self.stops(r"timed out after 900 seconds waiting for the Issue agent's result", issue_timeout=900)
+        said = [line for line in self.told if "input prompt" in line]
+        self.assertEqual(1, len(said), said)
+        self.assertRegex(said[0], r"^Issue #11: the agent in %1 \(window 11-issue of tmux session \S+\) has been at its input "
+                                  r"prompt, its screen unchanged, for 600 seconds while the runner waits for the result it has "
+                                  r"not published; look at it if it lost its task or waits for you \(the runner keeps waiting\)$")
+        sent = [call[0] for call in self.calls() if call[0] in ("load-buffer", "paste-buffer", "send-keys")]
+        self.assertEqual(["load-buffer", "paste-buffer", "send-keys"], sent, "nothing but the task and its Enter reached the pane")
+
+    def test_an_issue_agent_idle_for_less_than_the_notice_time_is_not_mentioned(self):
+        self.stops(r"timed out after 300 seconds waiting for the Issue agent's result", issue_timeout=300)
+        self.assertEqual([], [line for line in self.told if "input prompt" in line])
+
+    def test_an_issue_agent_that_asks_is_said_once(self):
+        self.env.set_pane("%1", screens=["❯", "synthetic: approve?\n❯ 1. Yes\n  2. No"])
+        self.stops(r"timed out after 300 seconds waiting for the Issue agent's result", issue_timeout=300)
+        said = [line for line in self.told if "numbered choice" in line]
+        self.assertEqual(1, len(said), said)
+        self.assertTrue(said[0].startswith("Issue #11: the agent in %1 (window 11-issue of tmux session "))
+
     def test_an_agent_that_exited_without_a_result_stops_the_run_after_two_reads_in_a_row(self):
         for status in ("1|0|claude", "0|0|bash"):
             with self.subTest(status=status):

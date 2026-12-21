@@ -297,8 +297,60 @@ is for the agent, which re-runs it (the Ready signal it ends with is bound to th
 and verified by the gate).
 
 The runner acts on a state only after reading it twice in a row, and retries a
-failed GitHub read twice before it stops, so one lagging or failing read neither
-dispatches an agent nor ends the run. An agent that is still working when
+failed GitHub read, so one lagging or failing read neither dispatches an agent
+nor ends the run. How long it retries depends on what `gh` said (the texts are
+those of gh 2.104.0):
+
+- **GitHub was not reached**: no connection (`error connecting to <host>`, `dial
+  tcp ...: connection refused`), a `gh` call that outlived its limit, or a 5xx
+  answer (`HTTP 502`; this form was not captured, it is read by analogy with the
+  4xx ones). The read is repeated for as long as the phase lasts
+  (`--phase-timeout`, or what is left of it), `--poll-interval` seconds apart at
+  first and twice as long each time, up to 60 seconds (or `--poll-interval`, when
+  that is longer); the wait starts again at `--poll-interval` after a read that
+  worked. Each retry prints `PR #N: GitHub read failed, GitHub was not reached;
+  reading again in <s> seconds: <error>`. An outage therefore does not end a run
+  whose agents are still working. When the phase's time runs out first, the run
+  stops with `GitHub read failed (GitHub could not be reached until the phase's
+  time ran out); no command sent: <error>`.
+- **GitHub refused the read**: HTTP 401, 403 or 404 (`gh: Bad credentials (HTTP
+  401)`, `gh: Not Found (HTTP 404)`). It is not retried: the run stops at once
+  with `GitHub read failed (GitHub refused it, which a retry does not change); no
+  command sent: <error>`. A rate limit that GitHub answers with 403 is such a
+  stop.
+- **Anything else** (a response that cannot be parsed, a PR number GitHub does
+  not know): retried twice, `--poll-interval` apart, and then `GitHub read failed
+  3 consecutive times; no command sent: <error>`, as before.
+
+Only the read is repeated. Nothing is sent to an agent and nothing is written
+while GitHub cannot be read, and what the runner does next rests on the answer it
+gets then, never on one from before the outage. The reads of the PR's checks
+after a `DRAFT-BLOCKED` report follow the same rule.
+
+**What the runner says about an agent it waits for.** Once per poll, while a
+Draft, Ready or Issue agent has a task, the runner reads that agent's screen (one
+`capture-pane`, with the strict read of `--clean`, below) and prints, once each:
+
+- `<PR #N|Issue #N>: the agent in %<id> (window <w> of tmux session <s>) shows a
+  numbered choice and may be waiting for an answer; the runner does not answer
+  it`: the agent asks something (an approval, a trust or an update dialog). It is
+  said again only after the choice went away and another one came.
+- `... has been at its input prompt, its screen unchanged, for 600 seconds while
+  the runner waits for <what>; look at it if it lost its task or waits for you
+  (the runner keeps waiting)`: a task that never reached the agent looks like
+  this (the paste went into a dialog), and so does an agent that waits for its
+  own background work, which a screen cannot tell apart. It is said once per
+  spell: an agent that worked in between is timed afresh.
+
+These lines are all it does: it types nothing into the pane, sends no reminder,
+and waits to the same timeout as before. A pane in copy mode is not read. An
+agent that never reaches its prompt at startup because it shows a numbered choice
+stops the run as before, and the stop now ends in `; its screen shows a numbered
+choice, which the runner does not answer`. The screens are told by their text, as
+for `--clean`: the tests use synthetic screens, and an agent whose dialog is not
+a numbered list is not recognised as asking.
+
+An agent that is still working when
 GitHub shows the next phase is given the phase timeout to return to its prompt;
 a PR can therefore take up to about twice `--phase-timeout` in one phase. Every
 exhausted wait stops the runner without sending a command and keeps the
