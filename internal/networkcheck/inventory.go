@@ -11,6 +11,8 @@ import (
 	"maps"
 	"slices"
 	"sort"
+
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 )
 
 // ResolvedInventory is the subset of `ansible-inventory --list` output the
@@ -59,7 +61,7 @@ func (ri ResolvedInventory) OrderedGroupHosts(group string) []string {
 // hostname itself — the same fallback ansible uses when connecting.
 func (ri ResolvedInventory) HostAddr(host string) string {
 	if hv, ok := ri.HostVars[host]; ok {
-		if addr, ok := hv["ansible_host"].(string); ok && addr != "" {
+		if addr, _, ok := ansibleliteral.StringVar(hv["ansible_host"]); ok && addr != "" {
 			return addr
 		}
 	}
@@ -76,7 +78,7 @@ func (ri ResolvedInventory) HostVar(host, name string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	str, ok := value.(string)
+	str, _, ok := ansibleliteral.StringVar(value)
 	if !ok || str == "" {
 		return "", false
 	}

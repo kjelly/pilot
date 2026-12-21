@@ -191,3 +191,20 @@ func TestDiskPathsByHost(t *testing.T) {
 		t.Fatalf("DiskPathsByHost = %v, want %v", got, want)
 	}
 }
+
+// A value a remote edit session stored as an `!unsafe` literal is checked as the text it
+// is. A template-shaped one gets its own message: it would never be evaluated, so it
+// cannot be the value the operator meant by a template reference.
+func TestValidateInputTypeReadsAnUnsafeLiteral(t *testing.T) {
+	input := contract.GroupVar{Name: "endpoint", Type: "string"}
+	if err := validateInputType(input, map[string]any{"__ansible_unsafe": "http://x.example"}); err != nil {
+		t.Fatalf("a literal that is plain text is a string: %v", err)
+	}
+	err := validateInputType(input, map[string]any{"__ansible_unsafe": "{{ vault_value }}"})
+	if err == nil || !strings.Contains(err.Error(), "!unsafe") || !strings.Contains(err.Error(), "does not evaluate") {
+		t.Fatalf("a template-shaped literal must be refused with a message that names !unsafe: %v", err)
+	}
+	if err := validateInputType(contract.GroupVar{Name: "n", Type: "integer"}, map[string]any{"__ansible_unsafe": "300"}); err != nil {
+		t.Fatalf("an integer written as a literal reads as the number it spells: %v", err)
+	}
+}

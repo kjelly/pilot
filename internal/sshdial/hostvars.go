@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 )
 
 // Host variables that change the SSH connection and that pilot's own ssh
@@ -81,7 +82,9 @@ func TargetFromHostVars(host string, vars map[string]any) (Target, error) {
 		if !ok || v == nil {
 			continue
 		}
-		s, isString := v.(string)
+		// A value stored as an `!unsafe` literal is the string it wraps: Ansible
+		// reads it as that text, and so does this dial.
+		s, _, isString := ansibleliteral.StringVar(v)
 		if !isString {
 			return t, fmt.Errorf("%s 的 %s 是 %T，不是字串；不猜測它的意思", host, field.key, v) // gate: ssh-var-type
 		}

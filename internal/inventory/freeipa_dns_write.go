@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -19,10 +20,20 @@ type dnsManifestStub struct {
 	DNS           dnsManifestDNS     `yaml:"dns"`
 }
 
+// dnsManifestFreeIPA holds each value as a string, or as an `!unsafe` scalar node when
+// the value is a literal (ansibleliteral): the two kinds encode the same text the same
+// way, so a value that needs no tag is written as it always was.
 type dnsManifestFreeIPA struct {
-	Domain string `yaml:"domain"`
-	Realm  string `yaml:"realm"`
-	Server string `yaml:"server"`
+	Domain any `yaml:"domain"`
+	Realm  any `yaml:"realm"`
+	Server any `yaml:"server"`
+}
+
+func stubScalar(label, value string, policy ansibleliteral.Policy) any {
+	if policy.Decide(label, value, false, "", false) {
+		return ansibleliteral.LiteralNode(value)
+	}
+	return value
 }
 
 type dnsManifestDNS struct {
@@ -46,6 +57,13 @@ type dnsManifestSafety struct {
 // manifest with no zones declared yet. Refuses to overwrite an existing
 // file — same create-only posture as WriteMinimalRosterSkeleton.
 func CreateMinimalDNSManifest(path, domain, realm, server string) error {
+	return CreateMinimalDNSManifestWith(path, domain, realm, server, ansibleliteral.Policy{})
+}
+
+// CreateMinimalDNSManifestWith is CreateMinimalDNSManifest for a writer that is not the
+// operator: the value policy decides whether a template-capable text is stored as an `!unsafe`
+// literal (the manifest is loaded by Ansible's include_vars).
+func CreateMinimalDNSManifestWith(path, domain, realm, server string, policy ansibleliteral.Policy) error {
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("freeipa-dns manifest %s already exists", path)
 	} else if !os.IsNotExist(err) {
@@ -53,7 +71,11 @@ func CreateMinimalDNSManifest(path, domain, realm, server string) error {
 	}
 	stub := dnsManifestStub{
 		SchemaVersion: 1,
-		FreeIPA:       dnsManifestFreeIPA{Domain: domain, Realm: realm, Server: server},
+		FreeIPA: dnsManifestFreeIPA{
+			Domain: stubScalar("freeipa.domain", domain, policy),
+			Realm:  stubScalar("freeipa.realm", realm, policy),
+			Server: stubScalar("freeipa.server", server, policy),
+		},
 		DNS: dnsManifestDNS{
 			Defaults: dnsManifestDefaults{TTL: 300, RecordsMode: "merge"},
 			Zones:    []any{},
@@ -250,17 +272,24 @@ func SimulateSetDNSRecord(path, zoneName, recordName, recordType string, updated
 // SimulateAddDNSZone first and only call this once it reports no
 // violations.
 func AppendDNSZone(path string, zone map[string]any) error {
+	return AppendDNSZoneWith(path, zone, ansibleliteral.Policy{})
+}
+
+// AppendDNSZoneWith is AppendDNSZone for a writer with a trust policy: a
+// string in zone that Ansible could treat as a template is written as an
+// `!unsafe` literal when the policy is Client (internal/ansibleliteral).
+func AppendDNSZoneWith(path string, zone map[string]any, policy ansibleliteral.Policy) error {
 	root, top, err := loadDNSYAMLDoc(path)
 	if err != nil {
 		return err
 	}
 	dnsNode := mappingChild(top, "dns", yaml.MappingNode, "!!map")
 	zonesNode := mappingChild(dnsNode, "zones", yaml.SequenceNode, "!!seq")
-	var entryNode yaml.Node
-	if err := entryNode.Encode(zone); err != nil {
+	entryNode, err := encodeManifestEntry(zone, nil, policy, "freeipa-dns zone")
+	if err != nil {
 		return fmt.Errorf("encode freeipa-dns manifest zone: %w", err)
 	}
-	zonesNode.Content = append(zonesNode.Content, &entryNode)
+	zonesNode.Content = append(zonesNode.Content, entryNode)
 	return writeDNSYAMLDoc(path, root)
 }
 
@@ -270,6 +299,13 @@ func AppendDNSZone(path string, zone map[string]any) error {
 // yaml.v3 alphabetizes the replaced entry's fields, and any inline
 // comment/anchor specific to that entry is lost.
 func SetDNSZone(path, name string, updated map[string]any) error {
+	return SetDNSZoneWith(path, name, updated, ansibleliteral.Policy{})
+}
+
+// SetDNSZoneWith is SetDNSZone for a writer with a trust policy: a value of
+// the zone the write did not change keeps the tag it had, and a changed one is
+// a literal when the policy says so.
+func SetDNSZoneWith(path, name string, updated map[string]any, policy ansibleliteral.Policy) error {
 	root, top, err := loadDNSYAMLDoc(path)
 	if err != nil {
 		return err
@@ -289,11 +325,11 @@ func SetDNSZone(path, name string, updated map[string]any) error {
 	if idx < 0 {
 		return fmt.Errorf("freeipa-dns manifest %s: no zone named %q", path, name)
 	}
-	var entryNode yaml.Node
-	if err := entryNode.Encode(updated); err != nil {
+	entryNode, err := encodeManifestEntry(updated, zonesNode.Content[idx], policy, "freeipa-dns zone")
+	if err != nil {
 		return fmt.Errorf("encode freeipa-dns manifest zone: %w", err)
 	}
-	zonesNode.Content[idx] = &entryNode
+	zonesNode.Content[idx] = entryNode
 	return writeDNSYAMLDoc(path, root)
 }
 
@@ -301,6 +337,11 @@ func SetDNSZone(path, name string, updated map[string]any) error {
 // surgery. Errors (rather than silently no-oping) if zoneName doesn't
 // exist or is ambiguous — callers should run SimulateAddDNSRecord first.
 func AppendDNSRecord(path, zoneName string, record map[string]any) error {
+	return AppendDNSRecordWith(path, zoneName, record, ansibleliteral.Policy{})
+}
+
+// AppendDNSRecordWith is AppendDNSRecord for a writer with a trust policy.
+func AppendDNSRecordWith(path, zoneName string, record map[string]any, policy ansibleliteral.Policy) error {
 	root, top, err := loadDNSYAMLDoc(path)
 	if err != nil {
 		return err
@@ -318,11 +359,11 @@ func AppendDNSRecord(path, zoneName string, record map[string]any) error {
 		return fmt.Errorf("freeipa-dns manifest %s: no zone named %q", path, zoneName)
 	}
 	recordsNode := mappingChild(zoneNode, "records", yaml.SequenceNode, "!!seq")
-	var entryNode yaml.Node
-	if err := entryNode.Encode(record); err != nil {
+	entryNode, err := encodeManifestEntry(record, nil, policy, "freeipa-dns record")
+	if err != nil {
 		return fmt.Errorf("encode freeipa-dns manifest record: %w", err)
 	}
-	recordsNode.Content = append(recordsNode.Content, &entryNode)
+	recordsNode.Content = append(recordsNode.Content, entryNode)
 	return writeDNSYAMLDoc(path, root)
 }
 
@@ -330,6 +371,11 @@ func AppendDNSRecord(path, zoneName string, record map[string]any) error {
 // DNSManifestRecord) within zoneName via yaml.Node surgery. Callers should
 // run SimulateSetDNSRecord first.
 func SetDNSRecord(path, zoneName, recordName, recordType string, updated map[string]any) error {
+	return SetDNSRecordWith(path, zoneName, recordName, recordType, updated, ansibleliteral.Policy{})
+}
+
+// SetDNSRecordWith is SetDNSRecord for a writer with a trust policy.
+func SetDNSRecordWith(path, zoneName, recordName, recordType string, updated map[string]any, policy ansibleliteral.Policy) error {
 	root, top, err := loadDNSYAMLDoc(path)
 	if err != nil {
 		return err
@@ -360,11 +406,11 @@ func SetDNSRecord(path, zoneName, recordName, recordType string, updated map[str
 	if idx < 0 {
 		return fmt.Errorf("freeipa-dns manifest %s: zone %q has no record (name=%q, type=%q)", path, zoneName, recordName, recordType)
 	}
-	var entryNode yaml.Node
-	if err := entryNode.Encode(updated); err != nil {
+	entryNode, err := encodeManifestEntry(updated, recordsNode.Content[idx], policy, "freeipa-dns record")
+	if err != nil {
 		return fmt.Errorf("encode freeipa-dns manifest record: %w", err)
 	}
-	recordsNode.Content[idx] = &entryNode
+	recordsNode.Content[idx] = entryNode
 	return writeDNSYAMLDoc(path, root)
 }
 

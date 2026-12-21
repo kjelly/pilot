@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -134,16 +135,24 @@ func SimulateSetInternalEndpoint(path, fqdn string, updated map[string]any, opts
 // SimulateAddInternalEndpoint first and only call this once it reports no
 // violations.
 func AppendInternalEndpoint(path string, endpoint map[string]any) error {
+	return AppendInternalEndpointWith(path, endpoint, ansibleliteral.Policy{})
+}
+
+// AppendInternalEndpointWith is AppendInternalEndpoint for a writer with a
+// trust policy: a string in endpoint that Ansible could treat as a template is
+// written as an `!unsafe` literal when the policy is Client
+// (internal/ansibleliteral).
+func AppendInternalEndpointWith(path string, endpoint map[string]any, policy ansibleliteral.Policy) error {
 	root, top, err := loadInternalEndpointYAMLDoc(path)
 	if err != nil {
 		return err
 	}
 	endpointsNode := mappingChild(top, "endpoints", yaml.SequenceNode, "!!seq")
-	var entryNode yaml.Node
-	if err := entryNode.Encode(endpoint); err != nil {
+	entryNode, err := encodeManifestEntry(endpoint, nil, policy, "internal-endpoints endpoint")
+	if err != nil {
 		return fmt.Errorf("encode internal-endpoints manifest endpoint: %w", err)
 	}
-	endpointsNode.Content = append(endpointsNode.Content, &entryNode)
+	endpointsNode.Content = append(endpointsNode.Content, entryNode)
 	return writeInternalEndpointYAMLDoc(path, root)
 }
 
@@ -154,6 +163,13 @@ func AppendInternalEndpoint(path string, endpoint map[string]any) error {
 // yaml.v3 alphabetizes the replaced entry's fields, and any inline
 // comment/anchor specific to that entry is lost.
 func SetInternalEndpoint(path, fqdn string, updated map[string]any) error {
+	return SetInternalEndpointWith(path, fqdn, updated, ansibleliteral.Policy{})
+}
+
+// SetInternalEndpointWith is SetInternalEndpoint for a writer with a trust
+// policy: a value of the endpoint the write did not change keeps the tag it
+// had, and a changed one is a literal when the policy says so.
+func SetInternalEndpointWith(path, fqdn string, updated map[string]any, policy ansibleliteral.Policy) error {
 	root, top, err := loadInternalEndpointYAMLDoc(path)
 	if err != nil {
 		return err
@@ -169,11 +185,11 @@ func SetInternalEndpoint(path, fqdn string, updated map[string]any) error {
 	if idx < 0 {
 		return fmt.Errorf("internal-endpoints manifest %s: no endpoint with fqdn %q", path, fqdn)
 	}
-	var entryNode yaml.Node
-	if err := entryNode.Encode(updated); err != nil {
+	entryNode, err := encodeManifestEntry(updated, endpointsNode.Content[idx], policy, "internal-endpoints endpoint")
+	if err != nil {
 		return fmt.Errorf("encode internal-endpoints manifest endpoint: %w", err)
 	}
-	endpointsNode.Content[idx] = &entryNode
+	endpointsNode.Content[idx] = entryNode
 	return writeInternalEndpointYAMLDoc(path, root)
 }
 

@@ -16,6 +16,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/kjelly/pilot/internal/ansibleliteral"
+	"go.yaml.in/yaml/v3"
 )
 
 // keyLineRe matches a (possibly comment-prefixed) "key: value" line:
@@ -57,6 +60,9 @@ type Entry struct {
 	Active      bool
 	Description string // the free-text comment paragraph immediately above, if any
 	Line        int    // index into the Doc's lines; pass back to SetValue/CommentOut
+	// Literal reports that the value is stored as an `!unsafe` literal, which
+	// Value already has unwrapped: Ansible reads it as data, never as a template.
+	Literal bool
 }
 
 // ListEntry is one editable "key: [a, b, ...]" flow-list line — the
@@ -67,6 +73,9 @@ type ListEntry struct {
 	Active      bool
 	Description string
 	Line        int // pass back to SetList/CommentOut
+	// Literal has one entry per value: whether that item is stored as an
+	// `!unsafe` literal (Values holds the unwrapped string).
+	Literal []bool
 }
 
 // Doc is a group_vars file loaded for editing.
@@ -140,12 +149,14 @@ func (d *Doc) Entries() []Entry {
 			}
 		}
 		seen[m[3]] = true
+		value, literal := parseScalar(m[4])
 		out = append(out, Entry{
 			Key:         m[3],
-			Value:       unquote(m[4]),
+			Value:       value,
 			Active:      active,
 			Description: precedingComment(d.lines, i),
 			Line:        i,
+			Literal:     literal,
 		})
 	}
 	return out
@@ -239,12 +250,14 @@ func (d *Doc) ListEntries() []ListEntry {
 			}
 		}
 		seen[m[3]] = true
+		values, literal := parseFlowListLiteral(m[4])
 		out = append(out, ListEntry{
 			Key:         m[3],
-			Values:      parseFlowList(m[4]),
+			Values:      values,
 			Active:      active,
 			Description: precedingComment(d.lines, i),
 			Line:        i,
+			Literal:     literal,
 		})
 	}
 	return out
@@ -252,26 +265,82 @@ func (d *Doc) ListEntries() []ListEntry {
 
 // SetValue rewrites the line at lineIdx to "<key>: <value>" (activating
 // it if it was previously commented out), preserving its original
-// indent and key.
+// indent and key. It is SetValueWith for an operator writer.
 func (d *Doc) SetValue(lineIdx int, newValue string) error {
-	indent, _, key, err := d.splitKeyLine(lineIdx)
+	return d.SetValueWith(lineIdx, newValue, ansibleliteral.Policy{})
+}
+
+// SetValueWith is SetValue for a writer with a trust policy
+// (internal/ansibleliteral). An active line that already holds newValue is left
+// byte for byte as it is (so a tag it carries survives, and an operator's own
+// untagged `{{ ... }}` is not turned into a literal by a client that wrote the
+// same text). A value that changed is written as an `!unsafe` literal when the
+// policy is Client and Ansible could treat it as a template, and as it always
+// was otherwise.
+func (d *Doc) SetValueWith(lineIdx int, newValue string, policy ansibleliteral.Policy) error {
+	indent, hash, key, err := d.splitKeyLine(lineIdx)
 	if err != nil {
 		return err
 	}
-	d.lines[lineIdx] = fmt.Sprintf("%s%s: %s", indent, key, formatValue(newValue))
+	oldValue, oldLiteral := parseScalar(keyLineRe.FindStringSubmatch(d.lines[lineIdx])[4])
+	if hash == "" && oldValue == newValue {
+		return nil
+	}
+	literal := policy.Decide("group var "+key, newValue, oldValue == newValue, oldValue, oldLiteral)
+	d.lines[lineIdx] = fmt.Sprintf("%s%s: %s", indent, key, formatScalar(newValue, literal))
 	return nil
 }
 
 // SetList rewrites the line at lineIdx to "<key>: [v1, v2, ...]"
 // (activating it if it was previously commented out), preserving its
-// original indent and key — the flow-list counterpart to SetValue.
+// original indent and key — the flow-list counterpart to SetValue. It is
+// SetListWith for an operator writer.
 func (d *Doc) SetList(lineIdx int, values []string) error {
-	indent, _, key, err := d.splitKeyLine(lineIdx)
+	return d.SetListWith(lineIdx, values, ansibleliteral.Policy{})
+}
+
+// SetListWith is SetList for a writer with a trust policy, item by item as
+// SetValueWith decides for one value: an item the line already held keeps its
+// tag, a changed item is a literal when the policy says so, and a line whose
+// items did not change is left byte for byte as it is.
+func (d *Doc) SetListWith(lineIdx int, values []string, policy ansibleliteral.Policy) error {
+	indent, hash, key, err := d.splitKeyLine(lineIdx)
 	if err != nil {
 		return err
 	}
-	d.lines[lineIdx] = fmt.Sprintf("%s%s: %s", indent, key, formatList(values))
+	var oldValues []string
+	var oldLiteral []bool
+	if raw := keyLineRe.FindStringSubmatch(d.lines[lineIdx])[4]; flowListRe.MatchString(raw) {
+		oldValues, oldLiteral = parseFlowListLiteral(raw)
+	}
+	if hash == "" && flowListRe.MatchString(keyLineRe.FindStringSubmatch(d.lines[lineIdx])[4]) && equalStrings(oldValues, values) {
+		return nil
+	}
+	literalOf := map[string]bool{}
+	for i, v := range oldValues {
+		if _, seen := literalOf[v]; !seen {
+			literalOf[v] = oldLiteral[i]
+		}
+	}
+	items := make([]string, len(values))
+	for i, v := range values {
+		old, had := literalOf[v]
+		items[i] = formatScalar(v, policy.Decide(fmt.Sprintf("group var %s item %d", key, i+1), v, had, v, old))
+	}
+	d.lines[lineIdx] = fmt.Sprintf("%s%s: [%s]", indent, key, strings.Join(items, ", "))
 	return nil
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // CommentOut turns an active line back into a "# key: value" comment
@@ -341,6 +410,34 @@ func isBannerLine(s string) bool {
 	return true
 }
 
+// parseScalar reads the value token of a "key: value" line (or one item of a
+// flow list): the string it holds, and whether it is an `!unsafe` literal.
+func parseScalar(raw string) (value string, literal bool) {
+	if rest, ok := cutTag(raw); ok {
+		return decodeTagged(rest), true
+	}
+	return unquote(raw), false
+}
+
+// cutTag returns what follows the `!unsafe` tag at the start of raw.
+func cutTag(raw string) (string, bool) {
+	rest, ok := strings.CutPrefix(raw, ansibleliteral.Tag)
+	if !ok || rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
+}
+
+// decodeTagged is the string the scalar token rest holds, read the way a YAML
+// parser reads it (escapes, a trailing comment); the raw text if it does not parse.
+func decodeTagged(rest string) string {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(rest), &doc); err == nil && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.ScalarNode {
+		return doc.Content[0].Value
+	}
+	return unquote(rest)
+}
+
 func unquote(raw string) string {
 	if len(raw) >= 2 {
 		if raw[0] == '"' && raw[len(raw)-1] == '"' {
@@ -359,36 +456,54 @@ func unquote(raw string) string {
 // bare when it's an unambiguous plain scalar, double-quoted otherwise.
 func formatValue(v string) string {
 	if v == "" || !looksLikePlainScalar(v) {
-		return `"` + strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`) + `"`
+		return ansibleliteral.Scalar(v, false)
 	}
 	return v
 }
 
-// formatList renders values as a single-line YAML flow sequence, quoting
-// each element the same way formatValue quotes a lone scalar.
-func formatList(values []string) string {
-	quoted := make([]string, len(values))
-	for i, v := range values {
-		quoted[i] = formatValue(v)
+// formatScalar is formatValue, or the `!unsafe` literal form when literal.
+func formatScalar(v string, literal bool) string {
+	if literal {
+		return ansibleliteral.Scalar(v, true)
 	}
-	return "[" + strings.Join(quoted, ", ") + "]"
+	return formatValue(v)
 }
 
 // parseFlowList splits a bare "[a, b, ...]" flow-sequence body into its
 // element strings, respecting quoted commas (e.g. "a, b") so an element
 // value containing a comma isn't split apart.
 func parseFlowList(raw string) []string {
+	values, _ := parseFlowListLiteral(raw)
+	return values
+}
+
+// parseFlowListLiteral is parseFlowList that also reports, per element,
+// whether it is an `!unsafe` literal.
+func parseFlowListLiteral(raw string) ([]string, []bool) {
 	inner := strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
 	inner = strings.TrimSpace(inner)
 	if inner == "" {
-		return nil
+		return nil, nil
 	}
 	var out []string
+	var literal []bool
 	var buf strings.Builder
 	var inQuote byte
+	flush := func() {
+		value, lit := parseScalar(strings.TrimSpace(buf.String()))
+		out = append(out, value)
+		literal = append(literal, lit)
+		buf.Reset()
+	}
 	for i := 0; i < len(inner); i++ {
 		c := inner[i]
 		switch {
+		case inQuote == '"' && c == '\\' && i+1 < len(inner):
+			// An escaped character inside a double-quoted item (`\"` in a value
+			// that holds a quote) does not end the item.
+			buf.WriteByte(c)
+			i++
+			buf.WriteByte(inner[i])
 		case inQuote != 0:
 			buf.WriteByte(c)
 			if c == inQuote {
@@ -398,14 +513,13 @@ func parseFlowList(raw string) []string {
 			inQuote = c
 			buf.WriteByte(c)
 		case c == ',':
-			out = append(out, unquote(strings.TrimSpace(buf.String())))
-			buf.Reset()
+			flush()
 		default:
 			buf.WriteByte(c)
 		}
 	}
-	out = append(out, unquote(strings.TrimSpace(buf.String())))
-	return out
+	flush()
+	return out, literal
 }
 
 func looksLikePlainScalar(v string) bool {
