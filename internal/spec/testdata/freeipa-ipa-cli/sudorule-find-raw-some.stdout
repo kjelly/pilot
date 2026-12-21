@@ -1,0 +1,11 @@
+-------------------
+1 Sudo Rule matched
+-------------------
+  cn: developer-sudo
+  ipaenabledflag: TRUE
+  hostcategory: all
+  ipasudorunasextuser: root
+  ipasudoopt: !authenticate
+----------------------------
+Number of entries returned 1
+----------------------------

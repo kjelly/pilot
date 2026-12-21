@@ -80,6 +80,17 @@ reads only GitHub for that: after the report it keeps waiting while a check of t
 merge train or merged; when nothing runs for `--blocked-quiet` seconds, the agent has exited or GitHub cannot be read, it
 stops on the agent's report as before. `--no-blocked-wait` stops at once. It writes nothing to GitHub either way.
 
+A GitHub read that fails is retried by the kind of the failure, and only the read is repeated: nothing is sent to an agent and
+nothing is written until GitHub has answered again. A read that did not reach GitHub (no connection, a 5xx answer, a `gh` that
+timed out) is retried for as long as the phase lasts, `--poll-interval` apart at first and twice as long each time, up to 60
+seconds: an outage does not end a run whose agents are still working. A read GitHub refused (HTTP 401, 403 or 404) is not
+retried. Any other failure is retried twice, as before.
+
+While it waits for an agent, the runner reads the agent's screen once per poll and says, once each, what an operator would
+want to know: that the agent shows a numbered choice (it asks something, and the runner never answers), and that it has sat at
+its input prompt with an unchanged screen for 600 seconds (a task that never reached it looks like that, and so does an agent
+waiting for its own background work). It only says so: it types nothing into the pane and keeps waiting to the timeout.
+
 A run is given PR numbers, or Issues (`--issue N`, repeated; the two do not mix). For an Issue the runner starts its skill
 (issue-to-pr, `--issue-command`, in a window `<N>-issue`) with a task and waits for the one result the skill publishes
 (`--issue-timeout`), and the PR the skill hands over (if it does) is driven to merge exactly as a PR given on the command
@@ -135,6 +146,22 @@ import ready_signal  # only LABEL, assess and SignalError: this runner reads the
 # the run. Module constants, not flags.
 STABLE_POLLS = 2
 READ_ATTEMPTS = 3
+# A failed GitHub read is one of three kinds (`read_failure`), told by what `gh` printed. The texts are those of gh 2.104.0,
+# captured 2026-12-21 (tests/test_pr_loop.py::ReadFailureTests holds the captures):
+#   refused    GitHub answered and said no: `gh: Not Found (HTTP 404)`, `gh: Bad credentials (HTTP 401)`,
+#              `HTTP 401: Bad credentials (https://api.github.com/graphql)`. Waiting does not change the answer: not retried.
+#   transient  GitHub was not reached, or did not answer in time: `error connecting to <host>`, `... dial tcp <addr>: connect:
+#              connection refused`, a `gh` that outlived its limit (`timed out after N seconds`, bounded_run.Timeout) and a
+#              5xx answer (`HTTP 502`: NOT captured, it is read by analogy with the 4xx forms above). Retried for as long as
+#              the phase lasts, RETRY_CAP seconds apart at most: an outage must not end a run whose agents are still working.
+#   other      anything else (a response that cannot be parsed, a PR number GitHub does not know): READ_ATTEMPTS in a row.
+# Module constants, not flags.
+REFUSED = re.compile(r"\bHTTP 40[134]\b")
+TRANSIENT = re.compile(r"\btimed out after [0-9.]+ seconds|\berror connecting to |\bdial tcp |\bHTTP 5[0-9]{2}\b")
+RETRY_CAP = 60
+# How long the agent of a dispatch may sit at its input prompt, its screen unchanged, before the runner says so (once per
+# spell; it says so and keeps waiting, it never types into the pane and never stops because of it). Module constant.
+IDLE_NOTICE = 600
 # What `--phase-timeout` defaults to, in seconds: the wait per phase. Four hours, because a Draft phase that fixes a review
 # finding, runs the checks and waits for CI took about two and a half hours in a real run, and 7200 seconds gave up on an agent
 # that was still working.
@@ -206,17 +233,32 @@ class Blocked(Stop):
         self.head, self.reason = head, reason
 
 
+class Watch:
+    """What `Batch.watch` remembers of one agent between two polls, so that each thing is told once: `asking` (the numbered
+    choice was told), and the screen the agent was last seen at its prompt on, since when, and whether that was told."""
+    __slots__ = ("asking", "screen", "since", "idle")
+
+    def __init__(self):
+        self.asking, self.screen, self.since, self.idle = False, None, None, False
+
+
+class Foreground(NamedTuple):
+    """What `look` reads of a pane besides its screen, for a pane that `Agent.glance` reads instead of a listing row."""
+    in_mode: bool
+    command: str
+
+
 class Dispatch:
     """One task given to one agent, from the moment it is submitted until the run hands over from that phase or the runner
     takes the PR back (`Batch.run_pr`). What belongs to a dispatch lives here and nowhere else, so that it ends with it: the
-    task (`task_path`, `task`), how many polls found the agent gone (`exited`) and the state of `Batch.blocked_wait`
+    task (`task_path`, `task`), how many polls found the agent gone (`exited`), the state of `Batch.blocked_wait`
     (`idle_since`: when the checks were first seen idle, None while one runs; `said`: the last thing told, so a change is
-    told once)."""
-    __slots__ = ("role", "agent", "task_path", "task", "exited", "idle_since", "said")
+    told once) and what `Batch.watch` told of the agent's screen (`watch`)."""
+    __slots__ = ("role", "agent", "task_path", "task", "exited", "idle_since", "said", "watch")
 
     def __init__(self, role, agent, task_path, task):
         self.role, self.agent, self.task_path, self.task = role, agent, task_path, task
-        self.exited, self.idle_since, self.said = 0, None, None
+        self.exited, self.idle_since, self.said, self.watch = 0, None, None, Watch()
 
 
 class ForwardInterrupted(KeyboardInterrupt):
@@ -283,6 +325,16 @@ def git(cwd, *args, ok=(0,), env=None):
     if ok is not None and proc.returncode not in ok:
         raise Stop(f"git {args[0]} failed ({proc.returncode}): {proc.stderr.strip()[:500]}")
     return proc
+
+
+def read_failure(exc):
+    """`refused`, `transient` or `other`: the kind of a failed GitHub read, from the text of its GitHubError (the constants
+    above say which texts, and where they were captured). A refusal is looked for first: `HTTP 401` in a line that also
+    names a host is a refusal, not a connection failure."""
+    text = str(exc)
+    if REFUSED.search(text):
+        return "refused"
+    return "transient" if TRANSIENT.search(text) else "other"
 
 
 def state_of(view):
@@ -1461,6 +1513,7 @@ class Agent:
 
     def wait_for_prompt(self, timeout, *, allow_exit=False):
         end = time.monotonic() + timeout
+        seen = None  # what the screen said the last time it was read
         while time.monotonic() < end:
             dead, in_mode, process = self.status()
             if dead:
@@ -1468,11 +1521,26 @@ class Agent:
                     return False
                 raise Stop(f"agent exited during startup in {self.pane}")
             if process and process not in SHELLS and not in_mode:
-                if screen_state(command("tmux", "capture-pane", "-p", "-J", "-t", self.pane)) == "prompt":
+                seen = screen_state(command("tmux", "capture-pane", "-p", "-J", "-t", self.pane))
+                if seen == "prompt":
                     return True
             time.sleep(0.25)
+        # A numbered choice is a dialog of the agent's own (trust this folder, update now, approve a command): the runner
+        # never answers one, and saying which it was saves the operator a look at a pane that "did not return".
+        asking = "; its screen shows a numbered choice, which the runner does not answer" if seen == "asking" else ""
         raise Stop(f"agent did not return to its input prompt in {self.pane}; inspect window {self.window} of tmux "
-                   f"session {self.session}")
+                   f"session {self.session}{asking}")
+
+    def glance(self, foreground):
+        """`(state, screen)` of a live agent's pane for `Batch.watch`, `foreground` being the command `status` just read in it:
+        `prompt` when `look` (the strict read `--clean` and reuse share: `to interrupt` anywhere is working) finds nothing
+        busy on the screen, else its reason (`asking`, `working`, `unknown: ...`), and the text that was read; `(None, None)`
+        when the pane or its tmux server is gone. Read-only: one `capture-pane`, nothing is sent to the pane."""
+        screen = capture_pane(self.pane)
+        if screen is None:
+            return None, None
+        busy = look(Foreground(False, foreground), screen)
+        return ("prompt" if busy is None else busy.reason), screen
 
     def submit(self, text, expect=None):
         """Paste `text` into the pane and press Enter. The pane is read first (`gate_pane`): still this pane on the same tmux
@@ -2477,20 +2545,54 @@ class Batch:
             raise Stop(f"{pending}; the runner ran the guarded actor on the agent's evidence and it reported {actor_said(report)}")
         tell(f"PR #{number}: converted to Draft by the guarded actor")
 
-    def checks_running(self, number):
-        """True when a check of the PR's HEAD is queued or running (`gh pr checks` bucket `pending`), False when none is, None
-        when GitHub cannot be read (the reads are retried like `read`)."""
-        for attempt in range(1, READ_ATTEMPTS + 1):
+    def github(self, number, what, read, deadline=None):
+        """The answer of `read()`, one GitHub read, or the GitHubError it ends on with why the retrying ended (`.gave_up`).
+        THE one retry rule of the runner (`read` and `checks_running` both go through here), by the kind of the failure
+        (`read_failure`): a refusal (HTTP 401, 403, 404) is not retried; a transient failure (GitHub not reached, a 5xx, a
+        `gh` that timed out) is retried until `deadline` (the phase's, so that an outage does not end a run whose agents are
+        still working; `--phase-timeout` from the first failure when the caller has none), waiting `--poll-interval` at
+        first and twice as long each time, up to RETRY_CAP seconds (or `--poll-interval`, when that is longer); anything else
+        is retried READ_ATTEMPTS times in a row, `--poll-interval` apart, as it always was. Only the read is repeated:
+        nothing is sent to an agent and nothing is written meanwhile, and the caller acts on the fresh answer alone."""
+        others, wait, cap = 0, self.args.poll_interval, max(RETRY_CAP, self.args.poll_interval)
+        while True:
             try:
-                return any(check.get("bucket") == "pending" for check in pr_checks(self.repo, number))
+                return read()
             except GitHubError as exc:
-                if attempt == READ_ATTEMPTS:
-                    tell(f"PR #{number}: cannot read the PR's checks ({exc})")
-                    return None
-                tell(f"PR #{number}: GitHub read of the checks failed ({attempt}/{READ_ATTEMPTS}): {exc}")
+                kind = read_failure(exc)
+                if kind == "refused":
+                    exc.gave_up = "GitHub refused it, which a retry does not change"
+                    raise
+                if kind == "transient":
+                    if deadline is None:
+                        deadline = time.monotonic() + self.args.phase_timeout
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        exc.gave_up = "GitHub could not be reached until the phase's time ran out"
+                        raise
+                    pause = min(wait, remaining)
+                    tell(f"PR #{number}: {what} failed, GitHub was not reached; reading again in {pause:g} seconds: {exc}")
+                    time.sleep(pause)
+                    wait = min(wait * 2, cap)
+                    continue
+                others += 1
+                if others == READ_ATTEMPTS:
+                    exc.gave_up = f"{READ_ATTEMPTS} consecutive times"
+                    raise
+                tell(f"PR #{number}: {what} failed ({others}/{READ_ATTEMPTS}): {exc}")
                 time.sleep(self.args.poll_interval)
 
-    def blocked_wait(self, number, blocked, dispatch):
+    def checks_running(self, number, deadline=None):
+        """True when a check of the PR's HEAD is queued or running (`gh pr checks` bucket `pending`), False when none is, None
+        when GitHub cannot be read (the reads are retried like `read`: `github`)."""
+        try:
+            return self.github(number, "GitHub read of the checks",
+                               lambda: any(check.get("bucket") == "pending" for check in pr_checks(self.repo, number)), deadline)
+        except GitHubError as exc:
+            tell(f"PR #{number}: cannot read the PR's checks ({exc})")
+            return None
+
+    def blocked_wait(self, number, blocked, dispatch, deadline=None):
         """The Draft agent reported `DRAFT-BLOCKED` at the PR's current HEAD (`Blocked`), and the PR may still recover without
         it: the agent can be re-running a check that timed out (an infrastructure failure, not the PR's), with a gate waiting
         to mark the PR Ready once it passes, and a result is written once and cannot say so. A PR whose HEAD has a check
@@ -2499,7 +2601,7 @@ class Batch:
         is dispatched. When nothing runs for `--blocked-quiet` seconds, or GitHub cannot be read, this raises `blocked` itself:
         the run stops on the agent's report, as it did before. The state it keeps (when the checks were first seen idle, and the
         last thing said) lives on the `dispatch`: every Draft dispatch starts its own quiet window and tells its own news."""
-        running = self.checks_running(number)
+        running = self.checks_running(number, deadline)
         if running is None:
             raise blocked
         now = time.monotonic()
@@ -2518,17 +2620,45 @@ class Batch:
             tell(f"PR #{number}: nothing changed in {self.args.blocked_quiet:g} seconds; stopping on the Draft agent's report")
             raise blocked
 
-    def read(self, number):
-        """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried; a Stop (a PR that
-        cannot be driven) is a verdict, never retried."""
-        for attempt in range(1, READ_ATTEMPTS + 1):
-            try:
-                return observe(self.repo, number, self.account)
-            except GitHubError as exc:
-                if attempt == READ_ATTEMPTS:
-                    raise Stop(f"GitHub read failed {READ_ATTEMPTS} consecutive times; no command sent: {exc}") from exc
-                tell(f"PR #{number}: GitHub read failed ({attempt}/{READ_ATTEMPTS}): {exc}")
-                time.sleep(self.args.poll_interval)
+    def read(self, number, deadline=None):
+        """One observation of the PR, `(view, phase, detail)`. A failed GitHub read is retried by its kind (`github`: until
+        `deadline` when GitHub was not reached); a Stop (a PR that cannot be driven) is a verdict, never retried."""
+        try:
+            return self.github(number, "GitHub read", lambda: observe(self.repo, number, self.account), deadline)
+        except GitHubError as exc:
+            if exc.gave_up.endswith("consecutive times"):
+                raise Stop(f"GitHub read failed {exc.gave_up}; no command sent: {exc}") from exc
+            raise Stop(f"GitHub read failed ({exc.gave_up}); no command sent: {exc}") from exc
+
+    def watch(self, subject, agent, foreground, watch, waiting):
+        """Say, once each, what the screen of a working `agent` shows that an operator would want to know and the runner
+        cannot act on: a numbered choice (the agent asks something: an approval, a trust or an update dialog), and an agent
+        that has sat at its input prompt with the same screen for IDLE_NOTICE seconds while the runner still waits for it
+        (`waiting` says for what). The second is what a task that never reached the agent looks like (the paste went into a
+        dialog), and also what an agent that waits for its own background work looks like, which the screen cannot tell
+        apart: so the runner says it and keeps waiting, to the timeout the caller has. It types nothing into the pane, and
+        a pane that is gone, dead or in copy mode is the caller's to judge. An agent that works again is watched afresh."""
+        state, screen = agent.glance(foreground)
+        where = f"{agent.pane} (window {agent.window} of tmux session {agent.session})"
+        if state == "asking":
+            if not watch.asking:
+                watch.asking = True
+                tell(f"{subject}: the agent in {where} shows a numbered choice and may be waiting for an answer; the runner "
+                     "does not answer it")
+            watch.screen = watch.since = None
+            return
+        watch.asking = False
+        if state != "prompt":
+            watch.screen, watch.since, watch.idle = None, None, False
+            return
+        now = time.monotonic()
+        if screen != watch.screen:
+            watch.screen, watch.since, watch.idle = screen, now, False
+        elif not watch.idle and now - watch.since >= IDLE_NOTICE:
+            watch.idle = True
+            tell(f"{subject}: the agent in {where} has been at its input prompt, its screen unchanged, for {IDLE_NOTICE} "
+                 f"seconds while the runner waits for {waiting}; look at it if it lost its task or waits for you (the runner "
+                 "keeps waiting)")
 
     def run_pr(self, number):
         """Drive one PR to merge. Returns the view GitHub answered in the observation that said MERGED (None for `--dry-run`,
@@ -2542,7 +2672,7 @@ class Batch:
         deadline = time.monotonic() + self.args.phase_timeout
         while True:
             stuck = None  # the DRAFT-BLOCKED report this poll is waiting past, if it is
-            view, phase, detail = self.read(number)
+            view, phase, detail = self.read(number, deadline)
             if active is None and current != "queued":
                 # With no dispatch running no phase is occupied (the merge train is the one phase that has no agent). A PR
                 # the runner took back from an agent (`draft_pending`, `draft_conflict`) is then read like a new one: its
@@ -2570,7 +2700,7 @@ class Batch:
                         if not self.args.blocked_wait:
                             raise
                         stuck = blocked
-                        self.blocked_wait(number, blocked, active)
+                        self.blocked_wait(number, blocked, active, deadline)
                     except DraftPending as pending:
                         if not self.args.auto_draft:
                             raise
@@ -2583,12 +2713,14 @@ class Batch:
                         self.draft_pending(number, pending)
                         deadline = time.monotonic() + self.args.phase_timeout
                         continue
-                    dead, _, foreground = active.agent.status()
+                    dead, in_mode, foreground = active.agent.status()
                     active.exited = active.exited + 1 if dead or foreground in SHELLS else 0
                     if active.exited >= 2:
                         if stuck is not None:
                             raise stuck  # nobody is left to mark the PR Ready: stop on what the agent reported
                         raise Stop(f"{phase} agent exited before GitHub confirmed a state change{unsigned}")
+                    if not active.exited and not in_mode:
+                        self.watch(f"PR #{number}", active.agent, foreground, active.watch, f"GitHub to show the PR past {phase}")
             else:
                 seen = seen + 1 if phase == candidate else 1
                 candidate = phase
@@ -2786,15 +2918,17 @@ class Batch:
         runs in it) on two reads in a row without a result is a Stop."""
         args = self.args
         deadline = time.monotonic() + args.issue_timeout
-        exited = 0
+        exited, watch = 0, Watch()
         while True:
             result = check_issue_result(task_path, task)
             if result is not None:
                 break
-            dead, _, foreground = agent.status()
+            dead, in_mode, foreground = agent.status()
             exited = exited + 1 if dead or foreground in SHELLS else 0
             if exited >= 2:
                 raise Stop("the Issue agent exited before publishing a result")
+            if not exited and not in_mode:
+                self.watch(f"Issue #{number}", agent, foreground, watch, "the result it has not published")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise Stop(f"timed out after {args.issue_timeout:g} seconds waiting for the Issue agent's result")

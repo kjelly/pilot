@@ -222,11 +222,29 @@
           run_once: true
           tags: [identity, drift]
 
+        # `ipa *-find` exits 1 when nothing matches (issue #75): FreeIPA 4.13.4
+        # prints `Number of entries returned 0` on stdout and nothing on
+        # stderr, and a realm without sudo rules is a normal state. Only that
+        # exact shape (rc 1, the footer on its own stdout line, no `ipa: ERROR`
+        # on stderr) is an empty list; every other non-zero exit, such as a
+        # missing Kerberos ticket (rc 1, `ipa: ERROR` on stderr), still fails
+        # the probe, so an error is never read as "no rules". A listing cut
+        # short by the size limit exits 0 with a stderr warning, so
+        # --sizelimit=0 --timelimit=0 ask for everything and a truncated
+        # answer fails too. LC_ALL=C keeps the footer and the warning in
+        # English. The same classification is required of every `ipa *-find`
+        # task in playbooks/** (TestRegression_IPAFindTasksClassifyZeroResults).
         - name: "List live HBAC rule names"
           ansible.builtin.command:
-            argv: [ipa, hbacrule-find, --raw]
+            argv: [ipa, hbacrule-find, --raw, --sizelimit=0, --timelimit=0]
           register: pilot_drift_hbac_find
           changed_when: false
+          failed_when: >-
+            (pilot_drift_hbac_find.rc != 0
+             and not (pilot_drift_hbac_find.rc == 1
+                      and (pilot_drift_hbac_find.stdout | default('')) is search('(?m)^Number of entries returned 0$')
+                      and not ((pilot_drift_hbac_find.stderr | default('')) is search('(?m)^ipa: ERROR'))))
+            or 'Search result has been truncated' in (pilot_drift_hbac_find.stderr | default(''))
           environment:
             LC_ALL: C
           run_once: true
@@ -234,9 +252,15 @@
 
         - name: "List live sudo rule names"
           ansible.builtin.command:
-            argv: [ipa, sudorule-find, --raw]
+            argv: [ipa, sudorule-find, --raw, --sizelimit=0, --timelimit=0]
           register: pilot_drift_sudo_find
           changed_when: false
+          failed_when: >-
+            (pilot_drift_sudo_find.rc != 0
+             and not (pilot_drift_sudo_find.rc == 1
+                      and (pilot_drift_sudo_find.stdout | default('')) is search('(?m)^Number of entries returned 0$')
+                      and not ((pilot_drift_sudo_find.stderr | default('')) is search('(?m)^ipa: ERROR'))))
+            or 'Search result has been truncated' in (pilot_drift_sudo_find.stderr | default(''))
           environment:
             LC_ALL: C
           run_once: true
