@@ -617,6 +617,8 @@ class Fleet:
         self.statuses = {}  # role -> the (dead, in_mode, foreground) answers; the last one repeats
         self.on_submit = {}  # role -> callable run right after that role's agent is given a task
         self.on_handoff = {}  # role -> callable run when the runner waits for that role's agent to hand over
+        self.glances = {}   # role -> the (state, screen) answers of `Agent.glance`; the last one repeats (default: working)
+        self.glanced = []   # (role, foreground) of every glance
 
     def new_agent(self, executable, _checkout, number, phase):
         return FakeAgent(self, executable, number, phase)
@@ -631,9 +633,10 @@ class Fleet:
 class FakeAgent:
     def __init__(self, fleet, executable, number, phase):
         self.fleet, self.executable, self.role = fleet, executable, phase
-        self.window = f"{number}-{phase}"
+        self.window, self.session = f"{number}-{phase}", "pilot-pr-fake"
         self.pane = f"%{len(fleet.agents) + 1}"
         self.statuses = list(fleet.statuses.get(phase, []))
+        self.glances = list(fleet.glances.get(phase, []))
         self.busy = 0
         fleet.agents.append(self)
         fleet.events.append(f"start {self.window}")
@@ -642,6 +645,12 @@ class FakeAgent:
         if not self.statuses:
             return False, False, "agent"
         return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+
+    def glance(self, foreground):
+        self.fleet.glanced.append((self.role, foreground))
+        if not self.glances:
+            return "working", "synthetic: working"
+        return self.glances.pop(0) if len(self.glances) > 1 else self.glances[0]
 
     def wait_for_prompt(self, timeout, *, allow_exit=False):
         self.fleet.waits.append((self.role, timeout, allow_exit))
@@ -3710,9 +3719,9 @@ class WaitForPromptTests(TmuxCase):
         self.env.set_pane(agent.pane, status=[status], screens=list(screens))
         return agent.wait_for_prompt(timeout, allow_exit=allow_exit)
 
-    def never_ready(self, **kwargs):
+    def never_ready(self, asking="", **kwargs):
         with self.assertRaisesRegex(pr_loop.Stop, r"agent did not return to its input prompt in %\d+; inspect window "
-                                                  rf"7-draft of tmux session {re.escape(self.checkout.session)}$"):
+                                                  rf"7-draft of tmux session {re.escape(self.checkout.session)}{asking}$"):
             self.wait(**kwargs)
 
     def test_an_agent_at_its_prompt_is_ready_at_once(self):
@@ -3741,7 +3750,8 @@ class WaitForPromptTests(TmuxCase):
 
     def test_a_trust_prompt_that_looks_like_an_input_prompt_is_not_ready(self):
         trust = "synthetic: Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit"
-        self.never_ready(screens=[trust])
+        # The stop says what the screen showed, and only for a numbered choice (every other `never_ready` here ends at the session).
+        self.never_ready("; its screen shows a numbered choice, which the runner does not answer", screens=[trust])
         self.setUp()
         self.assertTrue(self.wait(screens=["synthetic: Do you trust the files in this folder?\n❯ yes, proceed"]),
                         "control: the same line without a numbered choice is a prompt")
@@ -9714,7 +9724,9 @@ class ReuseSharesTheProofTests(ReuseCase):
         self.assertGreaterEqual(self.users("runners_own"), {"unfit", "still_listed", "report", "left"})
         self.assertGreaterEqual(self.users("blocking_panes"), {"check_panes", "reserve_panes", "left"})
         self.assertEqual({"reserve_panes", "prove_idle", "report"}, self.users("read_states"))
-        self.assertEqual({"read_states", "close"}, self.users("look"))
+        # `glance` is the third reader: `Batch.watch` only SAYS what it reads (it closes and pastes nothing on it), with the same
+        # strict rule, so that what it calls a prompt is what `--clean` would call idle on a second read.
+        self.assertEqual({"read_states", "close", "glance"}, self.users("look"))
         self.assertEqual({"reserve_panes", "plan"}, self.users("holds_the_command"))
         self.assertEqual({"close", "relist"}, self.users("still_listed"))
         self.assertEqual({"close", "prove_idle"}, self.users("decided"))
@@ -9830,7 +9842,7 @@ class ReuseSharesTheProofTests(ReuseCase):
         calls = [(inside(node), any(keyword.arg == "strict" for keyword in node.keywords)) for node in ast.walk(source)
                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "screen_state"]
         self.assertEqual([("look", True), ("wait_for_prompt", False)], sorted(calls, key=lambda call: call[0]),
-                         "the strict read is called from `look`, the one reader that `--clean` and reuse share")
+                         "the strict read is called from `look`, the one reader that `--clean`, reuse and `Batch.watch` share")
 
 
 class ReuseIdleAgentsTests(RunPRCase):
@@ -10231,3 +10243,259 @@ class ReuseProgramTests(unittest.TestCase):
                        "a pane that is not used stays open (--clean closes it)", "not with --issue (an Issue run starts its own agents)",
                        "not with --clean, and no effect with --dry-run"):
             self.assertIn(phrase, text)
+
+
+# ---- A failed GitHub read: its kind, and how long each kind is retried -------------------------------------------------
+
+def gh_failed(stderr, args="pr view 7 -R"):
+    """The GitHubError `gh_runtime.run_gh` raises for a `gh` that exited 1 with `stderr`, in its own words."""
+    return pr_loop.GitHubError(f"gh {args} failed (1): {stderr}")
+
+
+# What gh 2.104.0 printed on stderr, captured 2026-12-21 against github.com (exit status 1 each): a PR number that does not
+# exist through the REST API, a token GitHub does not know through REST and through GraphQL, a proxy that refuses the
+# connection (HTTPS_PROXY=http://127.0.0.1:9), a proxy whose name does not resolve, and a PR number that does not exist
+# through `gh pr view` (GraphQL).
+GH_NOT_FOUND = "gh: Not Found (HTTP 404)"
+GH_BAD_TOKEN_REST = "gh: Bad credentials (HTTP 401)"
+GH_BAD_TOKEN_GRAPHQL = "HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login -h github.com"
+GH_REFUSED_CONNECTION = 'Post "https://api.github.com/graphql": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused'
+GH_NO_HOST = "error connecting to no-such-host.invalid\ncheck your internet connection or https://githubstatus.com"
+GH_NO_SUCH_PR = "GraphQL: Could not resolve to a PullRequest with the number of 99999999. (repository.pullRequest)"
+# NOT captured: the forms of a 403 and of a 5xx answer, written by analogy with GH_NOT_FOUND and GH_BAD_TOKEN_GRAPHQL.
+GH_FORBIDDEN = "gh: Forbidden (HTTP 403)"
+GH_BAD_GATEWAY = "HTTP 502: Bad Gateway (https://api.github.com/graphql)"
+
+
+def gh_timed_out():
+    """What `run_gh` raises for a `gh` that outlived its limit: the text of the real `bounded_run.Timeout`."""
+    timeout = pr_loop.bounded_run.Timeout(["gh", "pr", "view", "7"], 120, "SIGTERM")
+    return pr_loop.GitHubError(f"gh unavailable or timed out: {timeout}")
+
+
+class ReadFailureTests(unittest.TestCase):
+    def test_every_captured_failure_has_its_kind(self):
+        cases = (("refused", gh_failed(GH_NOT_FOUND, "api repos/acme/demo/pulls/7")), ("refused", gh_failed(GH_BAD_TOKEN_REST)),
+                 ("refused", gh_failed(GH_BAD_TOKEN_GRAPHQL)), ("refused", gh_failed(GH_FORBIDDEN)),
+                 ("transient", gh_failed(GH_REFUSED_CONNECTION)), ("transient", gh_failed(GH_NO_HOST)),
+                 ("transient", gh_timed_out()), ("transient", gh_failed(GH_BAD_GATEWAY)),
+                 ("other", gh_failed(GH_NO_SUCH_PR)), ("other", pr_loop.GitHubError("Could not parse gh response JSON")),
+                 ("other", pr_loop.GitHubError("gh unavailable or timed out: [Errno 2] No such file or directory: 'gh'")),
+                 ("other", pr_loop.GitHubError("gh pr view returned invalid PR/number")), ("other", pr_loop.GitHubError("boom")))
+        for kind, exc in cases:
+            with self.subTest(text=str(exc)):
+                self.assertEqual(kind, pr_loop.read_failure(exc))
+
+    def test_a_refusal_that_also_names_a_host_is_a_refusal(self):
+        # `HTTP 401: ... (https://api.github.com/graphql)`: GitHub answered. A line that says both is not retried.
+        both = gh_failed("HTTP 401: Bad credentials (https://api.github.com/graphql): error connecting to api.github.com")
+        self.assertEqual("refused", pr_loop.read_failure(both))
+
+    def test_the_timeout_text_is_the_one_bounded_run_really_writes(self):
+        self.assertRegex(str(gh_timed_out()), r"timed out after 120 seconds$")
+
+
+class ReadBackoffTests(RunPRCase):
+    """A read that fails because GitHub was not reached is retried for as long as the phase lasts, with a growing wait; a
+    refusal is not retried; anything else keeps the READ_ATTEMPTS rule (`ReadRetryTests`)."""
+
+    def down(self):
+        return gh_failed(GH_NO_HOST)
+
+    def pauses(self):
+        return [float(re.search(r"reading again in ([0-9.]+) seconds", line)[1]) for line in self.told
+                if "GitHub was not reached" in line]
+
+    def test_an_outage_longer_than_the_attempts_is_waited_out_and_the_run_goes_on(self):
+        self.run_batch([self.down() for _ in range(7)] + ["ready"] * 3 + ["merged"] * 2, phase_timeout=1000)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual([10, 20, 40, 60, 60, 60, 60], self.pauses(), "twice as long each time, up to RETRY_CAP")
+        self.assertEqual([10, 20, 40, 60, 60, 60, 60], self.clock.sleeps[:7])
+        self.assertIn("PR #7: merged", self.told)
+
+    def test_the_same_number_of_failures_of_another_kind_stops(self):
+        # The control: seven reads that fail with something that is not an outage stop at the third, as they always did.
+        self.stops("GitHub read failed 3 consecutive times", [pr_loop.GitHubError("boom") for _ in range(7)], phase_timeout=1000)
+        self.assertEqual(3, self.world.reads)
+
+    def test_an_outage_ends_with_the_phase_and_sends_nothing(self):
+        message = self.stops("GitHub could not be reached", [self.down() for _ in range(50)])
+        self.assertEqual("PR #7: GitHub read failed (GitHub could not be reached until the phase's time ran out); no command "
+                         f"sent: gh pr view 7 -R failed (1): {GH_NO_HOST}", message)
+        self.assertEqual([10, 20, 40, 30], self.clock.sleeps, "the last wait is what was left of the 100 seconds")
+        self.assertEqual(([], []), (self.fleet.submits, self.fleet.agents))
+
+    def test_a_refusal_stops_at_the_first_read(self):
+        for stderr in (GH_NOT_FOUND, GH_BAD_TOKEN_REST, GH_BAD_TOKEN_GRAPHQL):
+            with self.subTest(stderr=stderr):
+                self.setUp()
+                message = self.stops("GitHub refused it", [gh_failed(stderr), "ready", "ready"])
+                self.assertEqual("PR #7: GitHub read failed (GitHub refused it, which a retry does not change); no command sent: "
+                                 f"gh pr view 7 -R failed (1): {stderr}", message)
+                self.assertEqual((1, []), (self.world.reads, self.clock.sleeps))
+
+    def test_the_wait_starts_again_after_a_read_that_worked(self):
+        self.run_batch([self.down(), self.down(), "ready", self.down(), "ready", "ready"] + ["merged"] * 2, phase_timeout=1000)
+        self.assertEqual([10, 20, 10], self.pauses())
+        self.assertEqual(["ready"], self.roles())
+
+    def test_a_poll_interval_above_the_cap_is_the_wait(self):
+        self.run_batch([self.down(), self.down(), self.down()] + ["ready"] * 3 + ["merged"] * 2, phase_timeout=10000,
+                       poll_interval=90)
+        self.assertEqual([90, 90, 90], self.pauses())
+
+    def test_an_outage_after_a_dispatch_dispatches_nothing_again(self):
+        self.run_batch(["ready"] * 3 + [self.down() for _ in range(5)] + ["merged"] * 2, phase_timeout=1000)
+        self.assertEqual(["ready"], self.roles())
+        self.assertEqual(1, len(self.fleet.tasks))
+
+    def test_an_outage_during_the_confirming_read_is_waited_out_before_the_task_is_written(self):
+        self.run_batch(["ready", "ready", self.down(), self.down(), ("ready", NEW)] + [("merged", NEW)] * 2, phase_timeout=1000)
+        self.assertEqual([("ready", NEW)], [(task.phase, task.head) for task in self.fleet.tasks],
+                         "the task is bound to the HEAD of the read that answered, not to one from before the outage")
+
+    def test_an_outage_does_not_count_as_one_of_the_consecutive_failures_and_does_not_forgive_them(self):
+        def boom():
+            return pr_loop.GitHubError("boom")
+        self.run_batch([boom(), boom(), self.down(), self.down()] + ["ready"] * 3 + ["merged"] * 2, phase_timeout=1000)
+        self.assertEqual(["ready"], self.roles())
+        self.setUp()
+        self.stops("GitHub read failed 3 consecutive times", [boom(), boom(), self.down(), boom(), "ready"], phase_timeout=1000)
+
+
+class ChecksBackoffTests(BlockedWaitTests):
+    """`gh pr checks` goes through the same rule as the PR's view (`Batch.github`)."""
+
+    def test_an_outage_of_the_checks_is_waited_out(self):
+        self.agent_reports()
+        self.answers = [gh_failed(GH_NO_HOST, "pr checks 7 -R") for _ in range(5)] + [self.PENDING]
+        self.run_batch(["draft"] * 4 + ["ready"] * 4 + ["merged"] * 2, blocked_wait=True, phase_timeout=1000)
+        self.assertEqual(["draft", "ready"], self.roles())
+        waits = [line for line in self.told if "GitHub read of the checks failed, GitHub was not reached" in line]
+        self.assertEqual(5, len(waits))
+        self.assertNotIn("cannot read the PR's checks", " ".join(self.told))
+
+    def test_checks_that_github_refuses_stop_on_the_agents_report_at_once(self):
+        self.agent_reports()
+        self.answers = [gh_failed(GH_BAD_TOKEN_REST, "pr checks 7 -R")]
+        message = self.stops(re.escape(self.REPORT), ["draft"] * 3, phase="draft", blocked_wait=True)
+        self.assertEqual(f"PR #7: {self.REPORT}", message)
+        self.assertEqual(1, self.check_calls, "a refusal is not read again")
+
+
+# ---- Batch.watch: what the screen of a working agent shows, said once -------------------------------------------------
+
+class WatchTests(RunPRCase):
+    """The agent of a dispatch is glanced at once per poll while its phase lasts (SYNTHETIC states and screens: `Agent.glance`
+    is the fleet's here; `GlanceTests` reads the fake tmux). The runner only says what it sees: every run below ends the way it
+    would without the watch, and nothing but the task is ever given to an agent."""
+
+    ASKING = "shows a numbered choice and may be waiting for an answer; the runner does not answer it"
+    IDLE = "has been at its input prompt, its screen unchanged, for 600 seconds"
+
+    def said(self, words):
+        return [line for line in self.told if words in line]
+
+    def polls(self, count):
+        return ["draft"] * (3 + count) + ["merged"] * 2
+
+    def test_a_numbered_choice_is_said_once_while_it_stays(self):
+        self.fleet.glances["draft"] = [("asking", "synthetic\n❯ 1. Yes\n  2. No")]
+        self.run_batch(self.polls(8), phase_timeout=1000)
+        self.assertEqual(["PR #7: the agent in %1 (window 7-draft of tmux session pilot-pr-fake) " + self.ASKING],
+                         self.said("numbered choice"))
+        self.assertEqual(["draft"], self.roles(), "nothing but the task was given to the agent")
+        self.assertEqual(8, len(self.fleet.glanced), "one glance per poll of the phase")
+
+    def test_a_choice_that_was_answered_and_asked_again_is_said_again(self):
+        self.fleet.glances["draft"] = [("asking", "a"), ("asking", "a"), ("working", "b"), ("asking", "c"), ("working", "d")]
+        self.run_batch(self.polls(8), phase_timeout=1000)
+        self.assertEqual(2, len(self.said("numbered choice")))
+
+    def test_an_agent_that_works_is_never_mentioned(self):
+        # The control of every test here: the default glance is `working`.
+        self.run_batch(self.polls(80), phase_timeout=2000)
+        self.assertEqual(80, len(self.fleet.glanced))
+        self.assertEqual(([], []), (self.said("numbered choice"), self.said("input prompt")))
+
+    def test_an_agent_at_its_prompt_with_the_same_screen_is_said_once_after_the_idle_time(self):
+        self.fleet.glances["draft"] = [("prompt", "synthetic\n❯")]
+        start = self.clock.now
+        self.run_batch(self.polls(100), phase_timeout=2000)
+        (line,) = self.said("input prompt")
+        self.assertEqual("PR #7: the agent in %1 (window 7-draft of tmux session pilot-pr-fake) " + self.IDLE + " while the "
+                         "runner waits for GitHub to show the PR past draft; look at it if it lost its task or waits for you "
+                         "(the runner keeps waiting)", line)
+        self.assertEqual(["draft"], self.roles(), "no reminder is typed into the pane")
+        self.assertIn("PR #7: merged", self.told, "and the run went on to the end it would have had")
+        self.assertGreaterEqual(self.clock.now - start, pr_loop.IDLE_NOTICE)
+
+    def test_an_agent_at_its_prompt_for_less_than_the_idle_time_is_not_mentioned(self):
+        self.fleet.glances["draft"] = [("prompt", "synthetic\n❯")]
+        self.run_batch(self.polls(50), phase_timeout=2000)   # 50 polls, 10 seconds apart: 490 seconds between first and last
+        self.assertEqual([], self.said("input prompt"))
+
+    def test_a_prompt_whose_screen_keeps_changing_is_not_idle(self):
+        self.fleet.glances["draft"] = [("prompt", f"synthetic line {n}\n❯") for n in range(200)]
+        self.run_batch(self.polls(100), phase_timeout=2000)
+        self.assertEqual([], self.said("input prompt"))
+
+    def test_an_agent_that_worked_in_between_starts_a_new_idle_time(self):
+        idle, work = ("prompt", "synthetic\n❯"), ("working", "synthetic: working")
+        self.fleet.glances["draft"] = [idle] * 40 + [work] + [idle] * 40 + [work]
+        self.run_batch(self.polls(100), phase_timeout=2000)
+        self.assertEqual([], self.said("input prompt"), "two spells of 390 seconds are not one of 600")
+        self.setUp()
+        self.fleet.glances["draft"] = [idle] * 70 + [work] + [idle] * 70 + [work]
+        self.run_batch(self.polls(160), phase_timeout=3000)
+        self.assertEqual(2, len(self.said("input prompt")), "control: two spells that each reach 600 seconds are said twice")
+
+    def test_a_pane_in_copy_mode_or_gone_is_not_glanced_at_or_not_judged(self):
+        self.fleet.statuses["draft"] = [(False, True, "agent")]
+        self.fleet.glances["draft"] = [("asking", "a")]
+        self.run_batch(self.polls(8), phase_timeout=1000)
+        self.assertEqual([], self.fleet.glanced, "copy mode: the operator is reading the pane")
+        self.setUp()
+        self.fleet.glances["draft"] = [(None, None)]
+        self.run_batch(self.polls(8), phase_timeout=1000)
+        self.assertEqual(([], []), (self.said("numbered choice"), self.said("input prompt")))
+
+    def test_the_foreground_command_of_the_status_read_is_what_the_glance_is_given(self):
+        self.fleet.statuses["draft"] = [(False, False, "claude")]
+        self.run_batch(self.polls(2), phase_timeout=1000)
+        self.assertEqual([("draft", "claude")] * 2, self.fleet.glanced)
+
+    def test_the_merge_train_has_no_agent_to_glance_at(self):
+        self.run_batch(["ready"] * 3 + ["queued"] * 6 + ["merged"] * 2, phase_timeout=1000)
+        self.assertEqual([], self.fleet.glanced)
+
+
+class GlanceTests(TmuxCase):
+    """`Agent.glance` over the fake tmux: one `capture-pane`, read by `look`, the strict reader of `--clean`. SYNTHETIC screens."""
+
+    def glance(self, screen, foreground="claude"):
+        agent = self.agent()
+        self.env.set_pane(agent.pane, screens=[screen])
+        before = len(self.env.tmux()["log"])
+        answer = agent.glance(foreground)
+        self.assertEqual(["capture-pane"], [call["argv"][0] for call in self.env.tmux()["log"][before:]], "it reads, and only reads")
+        return answer
+
+    def test_what_each_screen_is(self):
+        for expected, screen in (("prompt", "synthetic\n❯"), ("asking", "synthetic: trust?\n❯ 1. Yes\n  2. No"),
+                                 ("working", "synthetic\n❯\nWorking (12s • esc to interrupt)"),
+                                 ("working", "synthetic\n❯\nWorking (12s • esc to interrupt) · 3 background tasks"),
+                                 ("unknown: no input prompt on the screen", "synthetic: loading")):
+            with self.subTest(screen=screen):
+                self.setUp()
+                state, read = self.glance(screen)
+                self.assertEqual((expected, screen), (state, read.rstrip("\n")))
+
+    def test_a_shell_in_the_foreground_is_not_an_agent_at_its_prompt(self):
+        state, _ = self.glance("synthetic\n❯", foreground="bash")
+        self.assertEqual("unknown: no agent in the foreground", state)
+
+    def test_a_pane_that_is_gone_is_nothing(self):
+        agent = self.agent()
+        with patch.object(pr_loop, "capture_pane", return_value=None):
+            self.assertEqual((None, None), agent.glance("claude"))
