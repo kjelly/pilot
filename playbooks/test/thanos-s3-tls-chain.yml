@@ -1,0 +1,76 @@
+---
+# Apply chain for kjelly/pilot#575 / #611 (disposable vm-target only, test side of AGENTS.md
+# section 4.0): Thanos reaches an S3 that serves TLS only, with a private CA, through a name that
+# is the certificate's only SAN. One node carries prometheus (Sidecar) and thanos-query (Store
+# Gateway, Compactor), so both roles share /etc/pilot/thanos, which is the layout where a rotated
+# CA is copied by the first playbook of a site run and missed by the second.
+#
+# Roles, in dependency order (each import keeps the role's own default group; do NOT pass
+# -e target_group=, the fixture defaults to `all`):
+#   docker        -> the container runtime (pilot-metrics network)
+#   (fixture)     -> fixtures/thanos-s3-tls-fixtures.yml: a second SeaweedFS that serves HTTPS
+#                    only (host port 8443), a private PKI (the server sends the leaf only, so the
+#                    bundle must carry the intermediate), the bucket, an /etc/hosts line
+#   prometheus    -> the Sidecar writes through TLS: thanos_s3_insecure=false, thanos_s3_ca_file
+#   thanos-query  -> Store Gateway and Compactor read through TLS, same two values
+# There is no seaweedfs-s3 group on the node on purpose: the S3 here is the fixture's.
+#
+# The endpoint is a NAME, never an IP: the certificate has no IP SAN, so an IP endpoint fails the
+# handshake (the arm that proves it is run by hand, see below). The name resolves inside the
+# containers without DNS through the alias path of kjelly/pilot#506: thanos_s3_alias is the SAN
+# name and thanos_s3_target_host is this node's address, which the playbooks put in the host's
+# /etc/hosts and in each container's etc_hosts.
+#
+# Required variables (no secrets in the repository; the pair below comes from a private file):
+#   thanos_aws_access_key_id, thanos_aws_secret_access_key   -e @~/.vault/thanos-s3-tls-test.yaml
+#     (any non-empty pair: the fixture S3 has no s3.json, so it does not check them)
+#   prometheus_site_label                                     -e prometheus_site_label=site-a
+#
+#   pilot vm-target topology test --ephemeral \
+#       --topology docs/topologies/thanos-s3-tls-topology.yaml \
+#       --playbook playbooks/test/thanos-s3-tls-chain.yml \
+#       --verify docs/verification/docker.md=docker \
+#       -- -e prometheus_site_label=site-a \
+#          -e 'thanos_s3_target_host={{ ansible_host }}' \
+#          -e thanos_s3_alias=s3-tls.pilot.test \
+#          -e thanos_s3_port=8443 \
+#          -e thanos_s3_endpoint=s3-tls.pilot.test:8443 \
+#          -e thanos_s3_insecure=false \
+#          -e thanos_s3_ca_file=/etc/pilot-test/thanos-s3-tls/ca-bundle.pem \
+#          -e @~/.vault/thanos-s3-tls-test.yaml
+#
+# Why --verify names only docker.md: prometheus.md and thanos-query.md each have rows that their own
+# specs (section 5, "expected to fail" tables) document as failing on a single fresh node, and
+# `pilot verify` has no row filter (prometheus C13-C19 need host-monitoring and dcgm-exporter hosts,
+# C22 and thanos-query C13 wait about three hours for the first block). Those two specs are run
+# by hand with `pilot verify` on the same VM after the topology test, and their rows are recorded
+# in the evidence record; the rows that matter here are prometheus C9 (the Sidecar container reads
+# the bucket through TLS), thanos-query C8 (Store Gateway container) and C14 (Compactor container).
+# Their Expected values are not changed for this chain.
+#
+# Arms that are NOT the normal chain and are run separately, each against this same node (the
+# normal chain's apply and its second-apply idempotency check come first):
+#   rotation     -e tls_s3_fixture_ca=ca2 on the fixture alone (vm-target run), then prometheus and
+#                thanos-query again with the unchanged -e above: the three containers must restart
+#                and C9/C8/C14 pass against the second PKI's bundle (same ca-bundle.pem path).
+#   wrong CA     -e thanos_s3_ca_file=/etc/pilot-test/thanos-s3-tls/wrong-bundle.pem: the gates
+#                pass, the handshake does not (C9 fails with "unknown authority").
+#   IP endpoint  -e thanos_s3_alias=<this node's IP> -e thanos_s3_endpoint=<IP>:8443: C9 fails with
+#                "cannot validate certificate for <IP> because it doesn't contain any IP SANs".
+#   plain HTTP   thanos_s3_insecure unset against the fixture: "Client sent an HTTP request to an
+#                HTTPS server".
+#   skipped run  rotate the CA, apply with `--tags C2` (or `--skip-tags C9`), then a full apply: the
+#                Sidecar must restart in the full run although its own render reports ok.
+#   check mode   `--check --diff` on the fresh node, before the fixture ran: the CA file does not
+#                exist yet and the preview says so instead of failing.
+- name: Docker Engine
+  ansible.builtin.import_playbook: ../apply/docker-apply.yml
+
+- name: "Fixture: an S3 endpoint that serves TLS only (private CA chain, SAN is a name)"
+  ansible.builtin.import_playbook: fixtures/thanos-s3-tls-fixtures.yml
+
+- name: Prometheus and Thanos sidecar (TLS object store)
+  ansible.builtin.import_playbook: ../apply/prometheus-apply.yml
+
+- name: Thanos Query, Store Gateway and Compactor (TLS object store)
+  ansible.builtin.import_playbook: ../apply/thanos-query-apply.yml

@@ -49,7 +49,9 @@ groupVars:
   - {name: thanos_aws_secret_access_key, type: string, required: true, secret: true}
   - {name: thanos_s3_alias, type: string, required: false}
   - {name: thanos_s3_bucket, type: string, required: false}
+  - {name: thanos_s3_ca_file, type: string, required: false}
   - {name: thanos_s3_endpoint, type: string, required: false}
+  - {name: thanos_s3_insecure, type: boolean, required: false}
   - {name: alertmanager_port, type: integer, required: false}
   - {name: thanos_s3_port, type: integer, required: false}
   - {name: thanos_s3_target_host, type: string, required: true, secret: false}
