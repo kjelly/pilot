@@ -157,6 +157,171 @@ gpu-1                       : ok=8    changed=0    unreachable=0    failed=0    
 `PASS (pass=9 fail=0 skip=0)`，確認偵測邏輯只在真的被別人佔用時才跳過，
 不會誤判自己剛裝好的容器。
 
+## 4b. 診斷（pilot_diagnose_component）
+
+`pilot_diagnose_component`（MCP，`--enable-diagnose`，observe 模式即可呼叫，
+不需要寫入權限）對 `dcgm-exporter` 回報四個彼此獨立的部分，資料全部來自
+`contracts/dcgm-exporter.yaml` 的 `diagnostics` 區塊與目標主機**自己**的
+inventory 值，呼叫端不能指定指令、容器名稱或 port：
+
+```
+pilot_diagnose_component {host: <inventory 主機名>, component: dcgm-exporter}
+```
+
+目標主機端全程唯讀（只執行 `docker inspect`/`docker logs`、`cat
+/sys/module/nvidia/version`、`timeout … nvidia-smi -L`、`ss -Htln`）；
+pilot 在 controller 端照既有行為重寫 inventory，這不是目標主機上的寫入。
+
+### 輸出欄位
+
+每個部分都有 `status`（封閉集合，見下）、`reason`（為什麼是這個狀態）與
+`step_ids`（結論是從哪幾個 `steps[]` 推出來的）：
+
+| 區段 | 內容 |
+|------|------|
+| `container` | 容器存在與否、`state`（Docker 的 `State.Status` 原值）、`running`/`restarting`/`paused`/`oom_killed`、**最後一次結束碼** `exit_code`（Docker 回報「從未結束」時 `exit_recorded=false`，此時**沒有** `exit_code`——`State.ExitCode` 的 0 不是任何程式的結束碼，不會被當成「結束碼 0」）、`started_at`/`finished_at`、`restart_count`、`restart_policy{name,maximum_retry_count}`、`docker_error`（`State.Error`，已遮蔽並限長）、`health`（只有狀態字，不含 health check 的輸出） |
+| `accelerator` | `driver`（kernel module 是否載入、版本）與 `nvidia_smi`（`nvidia-smi -L` 的結果、GPU 數）兩個子項分開回報，外層 `status` 由兩者推導 |
+| `listen` | 檢查的 `port`、`port_source`、`port_basis` 或 `port_note`（見下）、`host_socket`（主機 `ss` 看到的 LISTEN socket 與位址）與 `docker_mapping`（Docker 說它發布的 port 對應）**分開**回報 |
+| `logs` | 有界、已遮蔽的容器日誌尾端：`window`、`line_limit`、`byte_limit`、`line_byte_limit`、`lines`、`redacted`、`truncated`、`truncated_by` |
+
+`status` 只會是：`ok`、`absent`、`exited`、`restarting`、`not_running`、
+`not_listening`、`not_loaded`、`tool_missing`、`failed`、`timeout`、`no_gpu`、
+`driver_unavailable`、`permission_denied`、`unknown`、`not_applicable`。
+
+- `absent` 只在 Docker 明確回答 `No such container`（rc 1、stdout `[]`、stderr
+  含該字樣）時才出現。**Docker 29 在 daemon 連不上、socket 沒權限時一樣回 rc 1
+  與 stdout `[]`**（`internal/diagnose/testdata/dcgm` 的真實擷取），所以這兩種
+  情況是 `unknown`/`permission_denied`，不會被讀成「容器不存在」。
+- 任何一個 step 沒有拿到指令結果（連不上主機、模組失敗、逾時），**只有**
+  它自己負責的那個部分變成 `unknown`/`timeout`，其他部分照實回報；只有
+  所有 step 都連不上主機時 `verdict` 才是 `unreachable`。
+- 容器不存在時，`accelerator` 與 `listen` 仍然會檢查（容器沒了不代表驅動與
+  port 沒有狀況），`logs` 為 `not_applicable`。
+
+### nvidia-smi 的失敗模式
+
+`nvidia-smi -L` 一律包在 `timeout -k 2 <N>`（N 由 step 逾時推出，2–10 秒）裡，
+驅動卡死時由 `timeout` 回 124/137，結果是 `timeout` 而不是整個 step 沒有回應：
+
+| 狀態 | 條件 |
+|------|------|
+| `tool_missing` | `timeout` 回 127，**且** stderr 有它自己的「找不到指令」訊息（行首是 `timeout:`、含 `No such file or directory`；GNU coreutils、uutils、busybox 的實際訊息見 `internal/diagnose/testdata/dcgm/timeout-command-not-found.*`） |
+| `unknown`（`timeout` 找不到） | Ansible 無法啟動 `timeout` 本身（launcher 的 ENOENT）：`nvidia-smi` 根本沒有被執行，**不是** `tool_missing`，`reason` 指名 `timeout` |
+| `timeout` | `timeout` 回 124/137（驅動卡住） |
+| `no_gpu` | rc 6 或輸出 `No devices were found` |
+| `driver_unavailable` | rc 9，或輸出 `couldn't communicate with the NVIDIA driver`、`Driver/library version mismatch`、`Failed to initialize NVML` |
+| `permission_denied` | rc 4 |
+| `failed` | 其他非 0（含 `timeout` 的 125/126）；**沒有** `timeout` 自己的訊息的 127（例如 `nvidia-smi` 缺少它載入的函式庫，動態載入器以 127 結束）也是 `failed`，`reason` 說明無法分辨是 `nvidia-smi` 不存在還是它自己回 127，不下「工具不存在」的結論 |
+| `not_loaded`（`accelerator` 外層） | `/sys/module/nvidia/version` 不存在（kernel module 沒載入）；比 `nvidia-smi` 找不到更優先，因為模組沒載入就解釋了後者 |
+
+rc 6/9 與上面的訊息來自 NVIDIA 文件，**不是**目標主機的擷取（這批 VM 沒有
+GPU，見 `internal/diagnose/testdata/dcgm/README.md`）。
+
+### Port 與 NAT（`listen`）
+
+- port 取自目標主機 inventory 解析後的 `dcgm_exporter_port`（`port_source:
+  inventory`），主機沒有值時用 contract 的預設 9400（`contract_default`）。
+  值若是未渲染的 Jinja 樣板、含有 ansible-core 2.22 對 vault 值印出的遮蔽
+  placeholder（整個或一部分）、非整數或超出 1–65535，`port_source` 是
+  `unresolved`、整個 `listen` 是 `unknown`，且**不會**執行任何 socket 探測——
+  port 只會以驗證過的整數進入指令。被遮蔽的值不是真正的 port，`port_note` 只說
+  原因，不重印該值（部分遮蔽的值含有秘密的真實片段）。pilot 讀 inventory 用的是
+  Ansible 以 `--output` 寫出的 listing，ansible-core 2.22.0/2.22.1 不遮蔽它，所以
+  正常情況下讀到的是真值；這是對遮蔽那個 channel 的 Ansible 的第二道防線
+  （kjelly/pilot#455）。
+- `port_basis` 與 `port_note` 互斥：port 解析成功時 `port_basis` 說明來源與看不到
+  的東西（見下），**沒有** `port_note`；解析不出來時才有 `port_note`（原因，與
+  `listen.reason` 相同）。兩者名稱不同是刻意的：audit 紀錄把任何非空的 `*_note`
+  欄位視為「診斷回報缺少 evidence」，所以 `port_note` 只在 port 真的無法解析（本來
+  就缺 evidence）時出現，一個健康、完整觀察的診斷不會因為說明 port 來源而被標成
+  `evidence_completeness: incomplete`。
+- **看不到的**：部署時用 `-e dcgm_exporter_port=…` 或放在 vault 的值不會出現在
+  解析後的 inventory，所以 `port_basis` 會提醒：那種部署以後，診斷檢查的是
+  inventory 的值而不是實際發布的 port，請以 `docker_mapping` 對照。
+- `host_socket` 是主機 `ss -Htln "sport = :<port>"` 看到的 LISTEN socket；
+  `docker_mapping` 是 Docker 回報的發布規則（容器在跑時用 `NetworkSettings.Ports`，
+  否則用設定的 `HostConfig.PortBindings`，`source` 欄位會標明）。兩者是不同的事
+  實：停用 userland proxy 時 Docker 以 NAT 發布 port，**沒有**主機 socket，
+  所以「Docker 有發布、主機沒有 socket」只是並列顯示，不單獨把 `verdict` 判成
+  `degraded`；兩者都沒有才是 `degraded`。Docker 對應無法判斷（daemon 連不上、
+  沒權限）而主機也沒有 socket 時是 `insufficient_evidence`。
+
+### 日誌的界限與遮蔽
+
+- 時間：contract 的 `logs.lookback`（`dcgm-exporter` 是 `30m`，沒寫時預設 30 分鐘，
+  上限 24 小時）。執行中的容器讀最近這段時間；已停止的容器讀**最後一次結束之前**
+  的這段時間（不然停了一小時的容器會讀到一段空的、看起來很健康的日誌）。
+- 行數：`docker logs --tail 50`。回來剛好 50 行代表視窗內可能還有更舊的，標
+  `truncated`（`truncated_by: line_limit`）。
+- 位元組：保留的日誌最多 16 KiB（超過時丟最舊的行，`byte_limit`）、單行最多 1024
+  位元組（`line_length`）。位元組上限是 pilot 收到輸出後才套用，`docker logs`
+  本身只有行數上限，沒有主機端的位元組上限。`logs.lines`、`steps[]` 裡日誌步驟
+  的 evidence 與 audit 紀錄都由同一個選擇（最新的 50 行、其中放得進 16 KiB 的最新
+  幾行）產生，所以 evidence 不會比診斷回報的更多；位元組上限丟掉較舊的行時，
+  evidence 的第一行是 `[pilot omitted N older log lines …]`。一份回應裡的日誌文字
+  有明確上限：`logs.lines`、舊的平面欄位 `recent_error_lines`（為既有讀取者保留，
+  內容與 `logs.lines` 相同）與 evidence 各一份，各至多 16 KiB（evidence 多一行說明），
+  合計至多約 48 KiB。
+- 遮蔽：每一行先用 repo 既有的 `ansible.RedactSecrets` 遮蔽再截斷，`redacted`
+  標示有行被遮蔽；`State.Error` 同樣處理。`RedactSecrets` 有已知的限制，本功能
+  沒有擴充它：不處理 `Authorization` 標頭裡 Bearer 這個字之後的 token（只遮蔽標頭名稱
+  後面的那個字，token 本身留著）、URL 內的 `user:password@`、AWS access key id、
+  文字敘述中的密碼與跨多行的私鑰。日誌裡可能出現這些形狀的程式不應依賴這個
+  遮蔽。
+- `docker inspect` 的完整輸出含 `Config.Env`，所以 `steps[]` 與持久化的 audit
+  紀錄只放投影（`container` 區段），不放原始 JSON。
+- **控制端的 Ansible log 不記錄診斷步驟的結果。** 每個診斷步驟都是一次真實的
+  `ansible` ad-hoc 執行，JSON callback 會印出該步驟的**完整**結果：完整的
+  `docker inspect` JSON（含 `Config.Env` 與 labels）和**未截斷**的 `docker logs`
+  stdout/stderr。controller 的 `ANSIBLE_LOG_PATH`（`<data-dir>/ansible/ansible.log`）
+  只經 `ansible.MaintainLog` 的遮蔽，那是逐行 assignment 樣式：名稱像 `PASSWORD`、
+  `TOKEN` 的環境變數會被遮蔽，名稱看不出是秘密的值（例如 snmp-exporter 的 env_file
+  注入的 `SNMP_<REF>_COMMUNITY`、`SNMP_<REF>_USERNAME`）與 labels 不會。所以
+  `realDiagnoseAdHocRunner` 對它啟動的每個 ad-hoc 指令都把 `ANSIBLE_LOG_PATH` 設成
+  `/dev/null`（`keepValuesOutOfAnsibleLog`，在 `ansible.HoldCommandLog` 之前）：步驟的
+  結果只經 MCP 輸出與 audit 紀錄，兩者都是投影或已遮蔽的內容（`EvidenceView`、
+  上面的遮蔽與位元組上限）。MCP 的 diagnose 工具、`pilot_diagnose_monitoring_pipeline`
+  的 runtime 階段、`pilot_diagnose_drift` 與 `pilot repair` 的 dependency preflight
+  都走這個 runner，共用的 `RuntimeStateStep` 取回的 docker runtime 元件（contracts
+  目前宣告 docker runtime 的有 alertmanager、dcgm-exporter、prometheus、
+  snmp-exporter）因此同樣不進 log。代價：diagnose 的 ad-hoc 步驟不再出現在
+  `ansible.log`，要看某一步實際跑了什麼，看該次呼叫的 audit 紀錄。這只涵蓋
+  diagnose 的 runner；`pilot verify` 等其他會執行 spec 指令的路徑不在內，spec row
+  不應讀出含 secret 的 `docker inspect`。測試：
+  `TestDiagnoseStepsKeepContainerEnvironmentOutOfTheAnsibleLog`（對照組是沒有關掉
+  log 的 runner，會把 community、username、label 與日誌行寫進 log）、
+  `TestDiagnoseComponentSNMPKeepsContainerEnvironmentOutOfOutputAuditAndAnsibleLog`、
+  `TestRepairDependencyPreflightKeepsContainerEnvironmentOutOfTheAnsibleLog`。
+- docker 的 logging driver 若不支援 `docker logs`（例如 `syslog`），日誌區段是
+  `unknown` 並附 docker 的訊息，不影響其他區段。
+
+### 需要的權限
+
+連線使用者必須能使用 Docker daemon socket（在 `docker` group，或 inventory
+設定 `ansible_become`）。沒有權限時 `container` 是 `permission_denied`，其他部分
+照常。`ss`、`cat /sys/module/nvidia/version`、`nvidia-smi` 不需要 root。
+
+### verdict
+
+沿用 `pilot_diagnose_component` 既有規則：任何一個部分無法判斷（`unknown`、
+`timeout`、`tool_missing`、`failed`、`permission_denied`）→ `insufficient_evidence`；
+否則有確定的負面證據（容器 `absent`/`exited`/`restarting`/`not_running`、
+`nvidia` 模組 `not_loaded`、`no_gpu`、`driver_unavailable`、port 沒有 socket 也
+沒有 Docker 發布）→ `degraded`；其餘 `healthy`。
+
+### 驗證範圍與限制
+
+- 容器、日誌、port 的解析與分類由 `internal/diagnose` 以真實擷取的 fixture
+  （`internal/diagnose/testdata/dcgm`）測試；Ansible 對這些指令的行為由
+  `cmd/pilot/cmd/mcp_diagnose_component_real_test.go` 以真實 ansible-core 與真實
+  `timeout`/`ss` 驗證（`docker`/`nvidia-smi` 是印出擷取內容的替身）。
+- **GPU 健康路徑沒有在任何 target 上跑過**：vm-target 沒有 GPU，所以
+  `nvidia-smi -L` 成功、模組已載入的組合只由上面的 fixture 與替身驗證。
+- `logs.lookback` **只有 docker 來源讀它**（`docker logs --since`）。systemd 來源
+  固定讀 `journalctl -u <unit> --no-pager -n 30`，contract 裡寫了 `lookback` 也沒有
+  作用（`detection-engine`、`login-probe` 目前就是這樣寫的）；`pilot contract lint`
+  不擋這個組合，因為擋它要先改既有的兩份 contract。
+
 ## 5. 已知留白
 
 - 這份 spec 只驗證 exporter 本身；把 `dcgm-exporter` group 接進
@@ -202,3 +367,4 @@ rm -f /etc/apt/sources.list.d/nvidia-container-toolkit.list
 | 日期 | 版本 | 變更 | 變更者 |
 |------|------|------|--------|
 | 2026-08-24 | v1.0 | 初版：`dcgm-exporter` 元件落地，真實 GPU 主機（Ubuntu 24.04 + NVIDIA RTX PRO 6000 Blackwell）實跑 apply/verify/idempotency/port-occupied 情境全 PASS；修好 2 個 check-mode 真 bug + 1 個 spec 層 Jinja finalization/digest-vs-tag 真 bug | sre |
+| 2026-12-19 | v1.1 | 新增 §4b：`pilot_diagnose_component` 對 `dcgm-exporter` 回報容器（存在、狀態、最後結束碼或「沒有結束紀錄」、重啟次數與政策）、有界已遮蔽日誌、NVIDIA 驅動與 `nvidia-smi`、主機 TCP LISTEN 與 Docker port 對應（kjelly/pilot#632）；`contracts/dcgm-exporter.yaml` 新增 `diagnostics`。同一個變更修正共用的 docker runtime-state 指令（原本含 `{{ }}`，被 Ansible 當成樣板，從未到達 Docker）；行為變更：`pilot_diagnose_drift` 對 docker 元件原本回 `missing_live_evidence`（runtime 狀態取不到），修正後會真的查容器，可能回 `IN_SYNC` 或 `DRIFTED`；diagnose 的 ad-hoc 步驟不再寫 controller 的 `ansible.log`（見 §4b） | pilot |

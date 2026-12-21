@@ -250,16 +250,23 @@ coordinator 在 admission、預覽與套用時，逐一檢查主機上每個 pro
 
 - `pid`、`comm`、`exe` 是被拒絕的那個 process（comm 與 exe 經過字元縮減，讀不到時是 `?`）。`kind=classified` 是歸類的上限（`bound=16384`），`kind=table` 是表的上限（`bound=262144`）。
 - `count` 是掃描**停下來**的值，一律是上限加一，**不是**那個 process 真正的 FD 數：coordinator 一超過上限就停，不再數下去。
-- 常見原因是 Indexer 的開啟 shard 數遠超過預期（歸類的 16384 約等於 1,700 個 shard 的量；留有餘裕的估算，推導在 `ReaderSource.FD_EXPENSIVE_BOUND` 的註解）。**在 #593 解決之前，端到端的實際上限是單一 process 8192 個 FD（約 860 個 shard，以每個 shard 約 9.5 個 FD 估）**：CLI 一律先跑預覽，預覽清理 helper 在 8192 之上拒絕（見下面的限制 (1)）；8193 到 16384 這一段沒有在 target 上演練過。
-  先確認那個 process 是不是 Indexer、它為什麼開了這麼多檔案（shard 數、保留政策）；**不需要為了舊的 4096 而改 Indexer 的保留設定**，計入歸類額度的 FD 在 16384 個以內就不會被這個上限拒絕（預覽清理 helper 的 8192 另計，見上）。
+- 常見原因是 Indexer 的開啟 shard 數遠超過預期（歸類的 16384 約等於 1,700 個 shard 的量；留有餘裕的估算，推導在 `ReaderSource.FD_EXPENSIVE_BOUND` 的註解）。預覽清理 helper 不再有自己的 FD 上限（#593，見下面的限制 (1)），所以端到端的上限就是這個歸類上限與表的上限；#593 之前 8193 到 16384 這一段被預覽清理 helper 的 8192 擋下，沒有在 target 上演練過。
+  先確認那個 process 是不是 Indexer、它為什麼開了這麼多檔案（shard 數、保留政策）；**不需要為了舊的 4096 而改 Indexer 的保留設定**，計入歸類額度的 FD 在 16384 個以內就不會被這個上限拒絕。
   **確實超過 16384 時，唯一的出路是讓那個 process 開著的 shard 變少**（原則：減少 Indexer 同時開啟的 shard，例如關閉或依保留策略刪除舊的 index；這是 Indexer 的維運，pilot 不替你做，本文也沒有演練過任何一種做法），之後重跑 `--preview-only`。
   這個上限是固定常數，沒有旗標或變數可以調整：更大的 stack 仍然會被拒絕並指名 process，請把拒絕文字回報（kjelly/pilot#589）。
-  在 admission 與預覽（還沒停機）時被拒絕，沒有改動任何東西（**例外**：FD 超過 8192 的 process 會讓預覽清理 helper 也拒絕並留下 host writer 與預覽 scope，見下面的限制 (1)）。同一個掃描在 pause、cold_ready 與 resume 時也會執行，那時是套用階段、Indexer 已經停止；
+  在 admission 與預覽（還沒停機）時被拒絕，沒有改動任何東西，預覽用的 scope 與 host writer 由預覽清理 helper 移除（見下面的限制 (1)）。同一個掃描在 pause、cold_ready 與 resume 時也會執行，那時是套用階段、Indexer 已經停止；
   admission 通過之後才有某個 process 長到超過上限的情況沒有演練過，那種拒絕發生在停機之後，依 §5.6 處理。
 - 同一個 process 的 FD 在掃描期間一直新增或關閉、整輪都沒穩定時，拒絕的是另一句 `source FD set changed during bounded classification`（#326；#604 起只算可能與 source 有關的 FD，見上一節），不是這一句。
 
-**限制**（記的是現狀）：(1) 預覽用的 helper（`playbooks/files/pilot-wazuh-delivery` 的預覽清理，位元組被 #502 釘住）有自己另一組固定的上限（8192 個 process、一個 process 8192 個 FD、一個 cmdline 65536 位元組），
-這一次沒有改；一台 FD 數超過 8192 的 process 仍可能讓那個 helper 的預覽清理拒絕，而且那個拒絕可能讓 host writer 留在主機上（追蹤：kjelly/pilot#593）。這一點已在 target 上用一個 17,000 個 FD 的 process 觀察到（修正前與修正後的結果相同）：預覽拒絕之後主機留著 `writer-active.json` 與一個預覽 scope，之後的 hotfix 在唯讀偵測就被 `active Wazuh writer prevents a stable external read` 拒絕；CLI 仍印「沒有變更任何東西」，那一句在這種情況不成立。復原這個狀態沒有演練過。
+**限制**（記的是現狀）：(1) 預覽用的 helper（`playbooks/files/pilot-wazuh-delivery` 的預覽清理 `PreviewTools.remove`）原本有自己另一組固定的上限（8192 個 process、一個 process 8192 個 FD、一個 cmdline 65536 位元組），
+從 #593 起移除：`/proc`、每個 cmdline 與每個 FD 表都逐項串流讀取，沒有任何數量或長度會讓清理拒絕，所以沒有 holder 的主機不再因為 process 或 FD 很多，而留下 host writer 與預覽 scope（修正前，一台有 17,000 個 FD 的 process 就會這樣，target 上觀察到）。
+讀取時間隨 process 與 FD 的總數線性成長，沒有上限：process 很多的主機上清理會比以前久，而不是被拒絕（這一段時間在 target 上沒有量測）。清理仍然拒絕真正的 holder（名稱或工作目錄在預覽 scope 內、或開著 scope 的成員）、讀不到的 process 與 foreign replacement，
+拒絕時保留預覽 scope 與 host writer（不確定就保留，設計如此），文字是 `preview child has not exited`、`preview child retains its scope`、`preview child retains an open member` 或 `preview process is unreadable`，後面接 `: pid=<pid> [fd=<n>] processes=<已讀的 process 數>`
+（只有整數，不含 command line、路徑或 comm）；只有讀取途中消失的 process 才被略過。被這樣拒絕之後，host writer 與預覽 scope 仍在，之後的 hotfix 在唯讀偵測會被 `active Wazuh writer prevents a stable external read` 拒絕，CLI 說「沒有變更任何東西」的那一句在這種情況不成立；
+文字裡的 pid 指出是哪個 process。清除這個狀態沒有設計過的做法，也不建議手動刪除 `writer-active.json` 或預覽 scope。在 target 上觀察過一次（Issue #593 的 evidence，單次、單一狀態）：先結束持有預覽 scope 的 process，再用 §5.1 的 break-glass 指令（`wazuh_writer_resume_owner` 是 `writer-active.json` 裡的 `owner`，`wazuh_confirm_previous_operation_stopped=true`、`wazuh_recover=true`）執行一次：指令以 `central refused: no active central transaction to recover` 結束（退出碼 2），但它的收尾步驟釋放了 host writer，之後的 `--preview-only` 恢復通過；預覽 scope 目錄仍留在 `/run` 底下（沒有 process 持有它，沒有擋住之後的預覽）。這是對一個狀態的觀察，不是保證；持有者仍在執行時執行這個指令的結果沒有試過。
+這段拒絕文字（含 pid）目前只出現在 Ansible 輸出的 `Preview cleanup retained … reason=…` 那一行；CLI 不顯示它（CLI 的呈現不在 #593 的範圍）。
+**跨版本方向**：舊版 pilot 寫下、釘住舊 delivery helper digest 的 journal 與 replay receipt，由這一版接受（coordinator 的 `HELPER_SUCCESSORS` 宣告「舊 digest 對應目前 digest」的一對一 successor，原 fingerprints 不被改寫）；
+反過來，這一版寫下的 journal 若用**舊版 pilot 的 checkout** 做 break-glass 回復，舊版 coordinator 逐位元比對 digest，會（journal 帶 reader 時）以 `reader proof tool differs from tracked source` 拒絕，所以 break-glass 一律用寫下那份 journal 的同一版或更新版的 checkout。這個方向是讀舊版原始碼得出的，沒有在舊版 checkout 或 target 上實跑；正向（舊 journal、新 checkout）在 target 上實跑過：BASE 的升級在 `switching` 被殺，journal 釘舊 digest，用這一版的 checkout 以 §5.1 的指令回復，退出碼 0、stack 回到 4.14.1、已安裝的 helper 換成新 digest；同一份 journal 配「第三種位元組」的 helper 則以 `reader proof tool differs from tracked source` 拒絕並保留 journal 與 writer；這一版自己對「已部署的 helper 與 journal 釘住的 digest 不符」的拒絕有本機測試鎖住。
 (2) 已被輪替刪除的 alerts 檔仍被 `wazuh-csyslogd` 握著時，由 `orphan or unknown protected source FD` 拒絕，這是刻意不放寬的規則，不在這次範圍（追蹤：kjelly/pilot#592）。
 Issue #589 的回報者在這個上限之外還遇到這第二個拒絕：被輪替刪除的 alerts 檔被落後的 producer（例如 `wazuh-csyslogd`）持有時，admission 拒絕；
 回報者的主機是重啟 manager container，讓 csyslogd 改持有現行檔案之後通過。這是 pilot **沒有驗證過**的人工處置，而且重啟可能讓 csyslogd 對舊檔尚未轉送的尾段遺失，所以本文不把它當成建議做法。

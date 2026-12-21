@@ -10,7 +10,8 @@ import (
 )
 
 // Behaviour of the callers of the pinned start-time helpers (kjelly/pilot#534; the lint is
-// pinned_helper_callers_utc_regression_test.go). The helpers' bytes are pinned (#502) and read when
+// pinned_helper_callers_utc_regression_test.go). The helpers' digests are pinned (#502; only the delivery helper has a
+// declared successor, #593, and its start-time read is unchanged) and read when
 // rsyslog started from `systemctl show --timestamp=us -p ActiveEnterTimestamp --value rsyslog` and
 // `date -d`, in whatever zone the caller runs in. Here the real pilot-siem-relp-check runs (its bytes
 // unchanged, its one path constant moved under the host directory) behind the callers' production
@@ -124,7 +125,7 @@ func tsCheckUnreadableSetup(t *testing.T, zone string, mtime time.Time) {
 
 // pinnedHelperModels are the systemd models the helper-backed cases run against. `reject` (systemd
 // 239) is not among them: the pinned helper itself asks for --timestamp=us without a fallback, so on
-// such a host it fails whatever the caller does (a limit of the pinned bytes, #502).
+// such a host it fails whatever the caller does (a limit of the pinned bytes, #502: relp-check has no successor).
 func pinnedHelperModels(t *testing.T) []tsModel {
 	t.Helper()
 	return []tsModel{tsModelNamed(t, "honour"), tsModelNamed(t, "backport"), tsModelNamed(t, "ignore")}
@@ -231,7 +232,7 @@ func TestPinnedRelpCheckProfileBranchIsReached(t *testing.T) {
 
 // TestPinnedRelpCheckHelperLimitsAreWhatTheCallersGuardAgainst records what the pinned helper does
 // when it is not given a UTC start time, which is why its callers set TZ=UTC and refuse an unreadable
-// start time themselves (the bytes cannot change: #502). If this test fails because the helper now
+// start time themselves (the relp-check bytes cannot change: #502). If this test fails because the helper now
 // does better, revisit pinned_helper_callers_utc_regression_test.go and the callers' pre-checks
 // together with #502.
 func TestPinnedRelpCheckHelperLimitsAreWhatTheCallersGuardAgainst(t *testing.T) {
