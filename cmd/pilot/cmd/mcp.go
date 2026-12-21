@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/diagnose"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -132,6 +133,12 @@ type mcpServeOptions struct {
 	// through realDiagnoseAdHocRunner); only a test injects one, to see every
 	// `ansible` ad-hoc call the server's tools make.
 	AdHocRunner diagnose.AdHocRunner
+	// LiteralTrust is who the edit sessions write for: the zero value is
+	// Operator (local `pilot mcp serve`, which writes the operator's values as
+	// it always did); remoteServeOptions sets Client, which stores a changed
+	// value that Ansible could treat as a template as an `!unsafe` literal
+	// (edit_literal.go, issue #633).
+	LiteralTrust ansibleliteral.Trust
 }
 
 // checkRawAnsibleSeries refuses to enable the local pilot_diagnose_run on an
@@ -211,6 +218,7 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 		Dir:          canonicalDir,
 		AuditDir:     canonicalAuditDir,
 		WriteEnabled: opts.AllowWrite,
+		LiteralTrust: opts.LiteralTrust,
 	})
 
 	if err := validateFreeIPAReader(opts.FreeIPAReader); err != nil {

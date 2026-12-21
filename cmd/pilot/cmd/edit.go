@@ -24,7 +24,7 @@ import (
 
 // ---- hosts.yml -------------------------------------------------------------
 
-func saveHosts(out io.Writer, path string, hf *inventory.HostsFile) error {
+func writeHostsFile(out io.Writer, path string, hf *inventory.HostsFile) error {
 	if issues := inventory.Lint(hf); len(issues) > 0 {
 		fmt.Fprintln(out, "ℹ️  存檔前的檢查結果(不會擋存檔，但套用前建議先解決 error)：")
 		for _, i := range issues {

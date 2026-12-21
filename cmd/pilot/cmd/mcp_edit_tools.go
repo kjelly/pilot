@@ -19,6 +19,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/inventory"
 	"github.com/kjelly/pilot/internal/vaultfile"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -108,6 +109,11 @@ type editMCPToolsOptions struct {
 	Dir          string
 	AuditDir     string
 	WriteEnabled bool
+	// LiteralTrust is who this server's edit sessions write for: Operator for
+	// the local server, Client for a remote session (remoteServeOptions), which
+	// stores a changed value that Ansible could treat as a template as an
+	// `!unsafe` literal (edit_literal.go).
+	LiteralTrust ansibleliteral.Trust
 }
 
 // registerEditTools adds the read-only tools to server, plus
@@ -591,8 +597,9 @@ func planHandler(opts editMCPToolsOptions) mcp.ToolHandlerFor[planInput, planOut
 		defer func() { _ = sink.close() }()
 
 		sessionOpts := editAgentSessionOptions{
-			Trace:    func(event automationTraceEvent) { sink.add(event) },
-			Recorder: recorder,
+			Trace:        func(event automationTraceEvent) { sink.add(event) },
+			Recorder:     recorder,
+			LiteralTrust: opts.LiteralTrust,
 		}
 		result, err := planEditScenario(opts.Dir, in.Scenario, sessionOpts)
 
@@ -758,8 +765,9 @@ func applyHandler(opts editMCPToolsOptions) mcp.ToolHandlerFor[applyInput, apply
 		defer func() { _ = sink.close() }()
 
 		sessionOpts := editAgentSessionOptions{
-			Trace:    func(event automationTraceEvent) { sink.add(event) },
-			Recorder: recorder,
+			Trace:        func(event automationTraceEvent) { sink.add(event) },
+			Recorder:     recorder,
+			LiteralTrust: opts.LiteralTrust,
 		}
 		result, err := applyEditScenario(opts.Dir, sessionID, scenario, sessionOpts)
 

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 	"go.yaml.in/yaml/v3"
 )
@@ -148,13 +149,19 @@ func inspectGroupVarRedaction(p inspectGroupVarPolicy, node *yaml.Node) string {
 	if node.Kind != yaml.ScalarNode || node.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
 		return "unclassified_structure"
 	}
-	if node.Tag == "!!str" && inspectGroupVarContainsURICredentials(node.Value) {
+	// A value stored as an `!unsafe` literal is classified by its text, like the
+	// string it is: the tag only says Ansible does not evaluate it.
+	tag := node.Tag
+	if tag == ansibleliteral.Tag {
+		tag = "!!str"
+	}
+	if tag == "!!str" && inspectGroupVarContainsURICredentials(node.Value) {
 		return "uri_credentials"
 	}
-	if node.Tag == "!!str" && inspectGroupVarContainsConfiguration(node.Value) {
+	if tag == "!!str" && inspectGroupVarContainsConfiguration(node.Value) {
 		return "unclassified_structure"
 	}
-	if node.Tag != "!!str" && node.Tag != "!!int" && node.Tag != "!!bool" && node.Tag != "!!null" {
+	if tag != "!!str" && tag != "!!int" && tag != "!!bool" && tag != "!!null" {
 		return "unclassified_type"
 	}
 	var value any

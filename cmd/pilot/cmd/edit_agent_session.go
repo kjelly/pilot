@@ -11,6 +11,8 @@ package cmd
 import (
 	"io"
 	"time"
+
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 )
 
 // editAgentSessionOptions configures the automationDriver behind an
@@ -34,6 +36,9 @@ type editAgentSessionOptions struct {
 	Transaction bool
 	// BeforeStep runs before each step, as Trace runs after it.
 	BeforeStep func()
+	// LiteralTrust is who the session writes for (edit_literal.go): the zero
+	// value is Operator, a remote MCP session sets Client.
+	LiteralTrust ansibleliteral.Trust
 }
 
 // editAgentSession is a single pilot-edit automation run against dir.
@@ -50,6 +55,7 @@ func newEditAgentSession(dir string, opts editAgentSessionOptions) *editAgentSes
 	router := newEditRouterModel(dir)
 	router.planSource = opts.PlanSource
 	router.transaction = opts.Transaction
+	router.literalTrust = opts.LiteralTrust
 	return &editAgentSession{
 		dir:    dir,
 		router: router,
@@ -99,5 +105,6 @@ func (s *editAgentSession) Run(scenario editScenario) (editRunResult, error) {
 	}
 	err := s.driver.run(&s.router, scenario)
 	warnings := append([]string(nil), s.router.rosterSyncWarnings...)
-	return editRunResult{Warnings: append(warnings, s.router.planWarnings...)}, err
+	warnings = append(warnings, s.router.planWarnings...)
+	return editRunResult{Warnings: append(warnings, s.router.literalWarningTexts()...)}, err
 }

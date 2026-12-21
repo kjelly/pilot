@@ -170,7 +170,7 @@ func pushForcedHostVarsPromptChain(r *editRouterModel, dir, path string, hf *inv
 		return r.transitionTo(r.uiFactory().Input(spec), prompt, func(r *editRouterModel, s screen) tea.Cmd {
 			m := s.(tui.InputScreen)
 			if !m.Canceled() {
-				if err := doc.SetValue(e.Line, m.Value()); err != nil {
+				if err := doc.SetValueWith(e.Line, m.Value(), r.literalPolicy(hvPath)); err != nil {
 					r.err = err
 					return nil
 				}
@@ -311,7 +311,7 @@ func pushHostVarsEditValue(r *editRouterModel, dir, path string, hf *inventory.H
 		if m.Canceled() {
 			return pushHostVarsEntryMenu(r, dir, path, hf, name, hvPath, doc, e, dirty)
 		}
-		if err := doc.SetValue(e.Line, m.Value()); err != nil {
+		if err := doc.SetValueWith(e.Line, m.Value(), r.literalPolicy(hvPath)); err != nil {
 			r.err = err
 			return nil
 		}

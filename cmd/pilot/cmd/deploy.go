@@ -30,6 +30,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/childproc"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/delivery"
@@ -980,7 +981,7 @@ func parseGroupHostFromInventoryList(listJSON, group string) (host string, ok bo
 	}
 	if err := json.Unmarshal(raw["_meta"], &meta); err == nil {
 		if hv, ok := meta.HostVars[groupData.Hosts[0]]; ok {
-			if ah, ok := hv["ansible_host"].(string); ok && ah != "" {
+			if ah, _, ok := ansibleliteral.StringVar(hv["ansible_host"]); ok && ah != "" {
 				return ah, true
 			}
 		}

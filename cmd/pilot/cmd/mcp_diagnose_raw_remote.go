@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/diagnose"
 	"github.com/kjelly/pilot/internal/mcpremote/rawgrant"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -327,7 +328,7 @@ func rawConnectionOf(vars map[string]any) string {
 }
 
 func rawStringVar(vars map[string]any, name string) string {
-	s, _ := vars[name].(string)
+	s, _, _ := ansibleliteral.StringVar(vars[name])
 	return s
 }
 

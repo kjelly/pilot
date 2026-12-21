@@ -32,6 +32,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/inventory"
 	"github.com/kjelly/pilot/internal/tui"
 )
@@ -152,7 +153,7 @@ func pushDNSManifestCreateServerPrompt(r *editRouterModel, dir, path, domain, re
 			return pushTopMenu(r, dir, "")
 		}
 		server := strings.TrimSpace(m.Value())
-		if err := inventory.CreateMinimalDNSManifest(path, domain, realm, server); err != nil {
+		if err := inventory.CreateMinimalDNSManifestWith(path, domain, realm, server, r.literalPolicy(path)); err != nil {
 			r.err = err
 			return nil
 		}
@@ -232,7 +233,7 @@ func pushDNSZoneAddName(r *editRouterModel, dir, path string) tea.Cmd {
 		if len(violations) > 0 {
 			return pushDNSZonesMenu(r, dir, path, formatDNSViolations(violations))
 		}
-		if err := inventory.AppendDNSZone(path, zone); err != nil {
+		if err := inventory.AppendDNSZoneWith(path, zone, r.literalPolicy(path)); err != nil {
 			r.err = fmt.Errorf("write %s: %w", path, err)
 			return nil
 		}
@@ -293,7 +294,7 @@ func pushDNSZoneDetail(r *editRouterModel, dir, path, name, banner string) tea.C
 // dnsApplyZoneEdit re-reads name's current fields, applies mutate to a
 // clone, and simulates-then-writes exactly like pushDNSZoneAddName's own
 // gate chain (Simulate first, only write once it reports no violations).
-func dnsApplyZoneEdit(dir, path, name string, mutate func(map[string]any)) (banner string, err error) {
+func dnsApplyZoneEdit(dir, path, name string, policy ansibleliteral.Policy, mutate func(map[string]any)) (banner string, err error) {
 	fields, found, err := inventory.DNSManifestZone(path, name)
 	if err != nil {
 		return "", err
@@ -314,14 +315,14 @@ func dnsApplyZoneEdit(dir, path, name string, mutate func(map[string]any)) (bann
 	if len(violations) > 0 {
 		return formatDNSViolations(violations), nil
 	}
-	if err := inventory.SetDNSZone(path, name, updated); err != nil {
+	if err := inventory.SetDNSZoneWith(path, name, updated, policy); err != nil {
 		return "", err
 	}
 	return "✅ 已更新", nil
 }
 
 func pushDNSEditZone(r *editRouterModel, dir, path, name string, mutate func(map[string]any)) tea.Cmd {
-	banner, err := dnsApplyZoneEdit(dir, path, name, mutate)
+	banner, err := dnsApplyZoneEdit(dir, path, name, r.literalPolicy(path), mutate)
 	if err != nil {
 		r.err = err
 		return nil
@@ -562,7 +563,7 @@ func pushDNSRecordCommitAdd(r *editRouterModel, dir, path, zoneName string, reco
 	if len(violations) > 0 {
 		return pushDNSRecordsMenu(r, dir, path, zoneName, formatDNSViolations(violations))
 	}
-	if err := inventory.AppendDNSRecord(path, zoneName, record); err != nil {
+	if err := inventory.AppendDNSRecordWith(path, zoneName, record, r.literalPolicy(path)); err != nil {
 		r.err = fmt.Errorf("write %s: %w", path, err)
 		return nil
 	}
@@ -625,7 +626,7 @@ func pushDNSRecordDetail(r *editRouterModel, dir, path, zoneName, recordName, re
 }
 
 // dnsApplyRecordEdit is dnsApplyZoneEdit's per-record counterpart.
-func dnsApplyRecordEdit(dir, path, zoneName, recordName, recordType string, mutate func(map[string]any)) (banner string, err error) {
+func dnsApplyRecordEdit(dir, path, zoneName, recordName, recordType string, policy ansibleliteral.Policy, mutate func(map[string]any)) (banner string, err error) {
 	fields, found, err := inventory.DNSManifestRecord(path, zoneName, recordName, recordType)
 	if err != nil {
 		return "", err
@@ -646,14 +647,14 @@ func dnsApplyRecordEdit(dir, path, zoneName, recordName, recordType string, muta
 	if len(violations) > 0 {
 		return formatDNSViolations(violations), nil
 	}
-	if err := inventory.SetDNSRecord(path, zoneName, recordName, recordType, updated); err != nil {
+	if err := inventory.SetDNSRecordWith(path, zoneName, recordName, recordType, updated, policy); err != nil {
 		return "", err
 	}
 	return "✅ 已更新", nil
 }
 
 func pushDNSEditRecord(r *editRouterModel, dir, path, zoneName, recordName, recordType string, mutate func(map[string]any)) tea.Cmd {
-	banner, err := dnsApplyRecordEdit(dir, path, zoneName, recordName, recordType, mutate)
+	banner, err := dnsApplyRecordEdit(dir, path, zoneName, recordName, recordType, r.literalPolicy(path), mutate)
 	if err != nil {
 		r.err = err
 		return nil

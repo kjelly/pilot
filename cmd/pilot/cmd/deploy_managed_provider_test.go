@@ -111,6 +111,25 @@ func TestManagedProviderBindingDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+// A provider whose ansible_host a remote edit session stored as an `!unsafe` literal
+// (issue #633): plain text is its address; a template-shaped one would be handed to Ansible
+// as an extra var, which it evaluates, so it is refused instead of laundered back into a
+// template.
+func TestManagedProviderBindingReadsAnUnsafeLiteralAndRefusesATemplateOne(t *testing.T) {
+	catalog := managedProviderCatalog(t)
+	provider, _ := catalog.Component("provider")
+	scope := delivery.Scope{HostsByRole: map[string][]string{"provider": {"query-b"}, "storage": {"s3-c"}}}
+	lit := func(s string) map[string]any { return map[string]any{"__ansible_unsafe": s} }
+	vars, err := completeDependencyBindingVars(catalog, provider, scope, map[string]map[string]any{"query-b": {}, "s3-c": {"ansible_host": lit("s3.example.internal")}}, nil)
+	if err != nil || extraVarValue(vars, "storage_host") != "s3.example.internal" {
+		t.Fatalf("a plain literal address: vars=%v err=%v", vars, err)
+	}
+	_, err = completeDependencyBindingVars(catalog, provider, scope, map[string]map[string]any{"query-b": {}, "s3-c": {"ansible_host": lit("{{ lookup('pipe','id') }}")}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "!unsafe") || !strings.Contains(err.Error(), "extra var") {
+		t.Fatalf("a template-shaped literal address must be refused, naming !unsafe and the extra var: %v", err)
+	}
+}
+
 func TestManagedProviderActualDashboardPlan(t *testing.T) {
 	t.Setenv("ANSIBLE_LOCAL_TEMP", t.TempDir())
 	t.Setenv("ANSIBLE_CACHE_PLUGIN", "memory")

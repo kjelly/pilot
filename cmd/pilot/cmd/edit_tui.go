@@ -49,6 +49,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/inventory"
 	"github.com/kjelly/pilot/internal/tui"
 )
@@ -101,6 +102,12 @@ type editRouterModel struct {
 	// operator (rosterSyncLine.manual), which a plan or apply returns as
 	// warnings: an MCP caller sees no banner.
 	rosterSyncWarnings []string
+	// literalTrust is who the session writes for (see edit_literal.go): Operator
+	// at a terminal and for a local MCP server, Client for a remote session.
+	literalTrust ansibleliteral.Trust
+	// literalWarnings are the values the session stored as `!unsafe` literals
+	// because a Client wrote them; a plan or apply reports them.
+	literalWarnings []string
 
 	lastWidth, lastHeight int
 
@@ -601,7 +608,7 @@ func pushEditFleetVarValue(r *editRouterModel, dir, path string, hf *inventory.H
 
 func pushSaveHostsAndReturnTop(r *editRouterModel, dir, path string, hf *inventory.HostsFile) tea.Cmd {
 	var buf strings.Builder
-	if err := saveHosts(&buf, path, hf); err != nil {
+	if err := saveHostsWith(&buf, path, hf, r.literalPolicy(path)); err != nil {
 		r.err = err
 		return nil
 	}

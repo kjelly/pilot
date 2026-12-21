@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/mcpremote"
 	"github.com/kjelly/pilot/internal/mcpwire"
 	"github.com/spf13/cobra"
@@ -248,6 +249,7 @@ func remoteServeOptions(o mcpremote.ServeOptions) mcpServeOptions {
 		Dir:                 o.Dir,
 		AuditDir:            o.AuditDir,
 		AllowWrite:          o.AllowWrite && o.Mode != mcpwire.ModeRaw,
+		LiteralTrust:        ansibleliteral.Client,
 		EnableDiagnose:      true,
 		EnableDiagnoseRaw:   o.Mode == mcpwire.ModeRaw,
 		RequireRawGate:      true,

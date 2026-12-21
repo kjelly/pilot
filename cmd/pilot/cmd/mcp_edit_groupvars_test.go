@@ -229,3 +229,31 @@ func TestInspectGroupVars_PublicURICredentials(t *testing.T) {
 		})
 	}
 }
+
+// An `!unsafe` scalar is a string to Ansible and to this inspection: the tag is not an
+// unknown type that hides the value from classification, and it does not let a URL with
+// credentials through (issue #633: a remote edit stores a template-shaped value that way).
+func TestInspectGroupVars_UnsafeTaggedScalarsAreClassifiedLikeStrings(t *testing.T) {
+	t.Setenv("PILOT_ROOT", repoRootForTest(t))
+	for _, tc := range []struct {
+		name, line string
+		redacted   bool
+		reason     string
+	}{
+		{"credentials in a literal", `restic_repository: !unsafe "rest:https://backup:DUMMY_REST_PASSWORD@storage.example:8000/repo/"`, true, "uri_credentials"},
+		{"public literal", `restic_repository: !unsafe "rest:https://storage.example:8000/repo/{{ not_evaluated }}"`, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTestFile(t, filepath.Join(dir, "group_vars", "all.yml"), tc.line+"\n")
+			_, out, err := inspectHandler(editMCPToolsOptions{Dir: dir})(context.Background(), &mcp.CallToolRequest{}, inspectInput{IncludeGroupVars: true, GroupVarsFile: "all.yml", GroupVarsKey: "restic_repository"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := out.GroupVarsMetadata["all.yml"]["restic_repository"]
+			if !meta.Present || !meta.IsSet || meta.Redacted != tc.redacted || meta.Reason != tc.reason {
+				t.Fatalf("metadata = %+v, want redacted=%v reason=%q", meta, tc.redacted, tc.reason)
+			}
+		})
+	}
+}
