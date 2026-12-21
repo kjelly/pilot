@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/inventory"
 )
@@ -306,7 +307,12 @@ func writeMissingHostVarsSkeleton(w io.Writer, dir string, hf *inventory.HostsFi
 		if !ok {
 			continue
 		}
-		dst := filepath.Join(dir, "host_vars", h.Name+".yml")
+		hvFile, nameErr := inventory.HostVarsFileName(h.Name)
+		if nameErr != nil {
+			fmt.Fprintf(w, "host_vars: skip a host: %v\n", nameErr)
+			continue
+		}
+		dst := filepath.Join(dir, "host_vars", hvFile)
 
 		if _, err := os.Stat(dst); err == nil {
 			fmt.Fprintf(w, "host_vars: %s already exists, left untouched\n", dst)
@@ -356,6 +362,11 @@ func writeMissingNFSRosterEntries(w io.Writer, dir string, hf *inventory.HostsFi
 	domain := nfsBootstrapDomain(dir)
 	for _, h := range hf.Hosts {
 		if !hasRole(h.Roles, "freeipa-nfs-server") {
+			continue
+		}
+		if err := ansibleliteral.CheckHostName(h.Name); err != nil {
+			// The name becomes a principal in the roster: only a plain name does.
+			fmt.Fprintf(w, "nfs roster: skip a host: %v\n", err)
 			continue
 		}
 		rosterPath := resolveRosterPath(dir, h.Extra["freeipa_roster_file"])

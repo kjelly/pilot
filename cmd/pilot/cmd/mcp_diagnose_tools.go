@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/diagnose"
 	"github.com/kjelly/pilot/internal/inventory"
 	"github.com/kjelly/pilot/internal/monitoring"
@@ -1139,6 +1140,23 @@ func discoverRosterFilePath(hostVars map[string]map[string]any) string {
 	return ""
 }
 
+// rosterTemplateLiteralNote says, when some host does declare freeipa_roster_file
+// but as an `!unsafe` literal that looks like a template (which
+// discoverRosterFilePath does not use), why the roster comparison was skipped.
+func rosterTemplateLiteralNote(hostVars map[string]map[string]any) string {
+	names := make([]string, 0, len(hostVars))
+	for name := range hostVars {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if note := ansibleliteral.MissingNote(hostVars[name]["freeipa_roster_file"]); note != "" {
+			return fmt.Sprintf("; host %q declares freeipa_roster_file%s", name, note)
+		}
+	}
+	return ""
+}
+
 // rosterRuleNamesFor filters already-resolved HBAC/sudo rules (group and
 // hostgroup membership already expanded into Users/Hosts by
 // EffectiveHBACAccessList/EffectiveSudoAccessList) down to the names of
@@ -1241,7 +1259,7 @@ func diagnoseLoginHandler(opts diagnoseMCPToolsOptions) mcp.ToolHandlerFor[diagn
 				hbacRules, sudoRules, rosterAvailable = hbac, sudo, true
 			}
 		} else {
-			rosterNote = "no host in this inventory declares freeipa_roster_file — roster HBAC/sudo comparison skipped"
+			rosterNote = "no host in this inventory declares freeipa_roster_file — roster HBAC/sudo comparison skipped" + rosterTemplateLiteralNote(resolved.HostVars)
 		}
 
 		users := make([]diagnoseLoginUserOutput, len(in.Users))

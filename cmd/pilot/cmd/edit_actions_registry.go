@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/inventory"
 )
 
@@ -2258,7 +2259,9 @@ func validateCreateHost(step editAction) error {
 	if hasSecretName(step.Host) {
 		return fmt.Errorf("secret-like host names are not allowed")
 	}
-	return nil
+	// The name is written as a YAML key and is the file name of host_vars/<host>.yml:
+	// only a plain name, which no value policy could make safe if it were not.
+	return ansibleliteral.CheckHostName(step.Host)
 }
 
 func validateSetHostField(step editAction) error {
@@ -2996,6 +2999,16 @@ func validateAddOrEditExtraVar(name string) func(editAction) error {
 		if hasSecretName(step.Key) {
 			return fmt.Errorf("secret-like extra var keys are not allowed")
 		}
+		// The key is written as a YAML key with no quoting: add_extra_var creates a
+		// new variable (an Ansible identifier); edit_extra_var names one that
+		// exists, which may be any plain key the file already holds.
+		check := ansibleliteral.CheckKey
+		if name == "add_extra_var" {
+			check = ansibleliteral.CheckVarName
+		}
+		if err := check(step.Key); err != nil {
+			return err
+		}
 		return validateValueOrEnv(step, name)
 	}
 }
@@ -3007,7 +3020,7 @@ func validateDeleteExtraVar(step editAction) error {
 	if strings.TrimSpace(step.Key) == "" {
 		return fmt.Errorf("delete_extra_var requires key")
 	}
-	return nil
+	return ansibleliteral.CheckKey(step.Key)
 }
 
 // validateAddOrEditAnnotation covers add_annotation/edit_annotation.
@@ -3050,7 +3063,7 @@ func validateDeleteAnnotation(step editAction) error {
 	if strings.TrimSpace(step.Key) == "" {
 		return fmt.Errorf("delete_annotation requires key")
 	}
-	return nil
+	return ansibleliteral.CheckKey(step.Key)
 }
 
 // validateHostVarsMap is validateEnableRole's host_vars check, shared with
@@ -3063,6 +3076,9 @@ func validateHostVarsMap(step editAction) error {
 		}
 		if hasSecretName(key) {
 			return fmt.Errorf("secret-like host_vars keys are not allowed")
+		}
+		if err := ansibleliteral.CheckVarName(key); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -3145,10 +3161,20 @@ func validateRestoreRolePresets(step editAction) error {
 	return nil
 }
 
+// checkGroupVarsFile refuses a group_vars file that is not a plain file name, with or
+// without the group_vars/ prefix: the driver looks the file up by its base name, so a
+// path would not name a file but still be accepted as one.
+func checkGroupVarsFile(file string) error {
+	return ansibleliteral.CheckFileName(strings.TrimPrefix(file, "group_vars/"))
+}
+
 func validateGroupVarsFileKeyAction(name string) func(editAction) error {
 	return func(step editAction) error {
 		if strings.TrimSpace(step.File) == "" {
 			return fmt.Errorf("%s requires file", name)
+		}
+		if err := checkGroupVarsFile(step.File); err != nil {
+			return err
 		}
 		if strings.TrimSpace(step.Key) == "" {
 			return fmt.Errorf("%s requires key", name)
@@ -3158,6 +3184,9 @@ func validateGroupVarsFileKeyAction(name string) func(editAction) error {
 }
 
 func validateSetGroupVar(step editAction) error {
+	if err := checkGroupVarsFile(step.File); err != nil {
+		return err
+	}
 	if err := validateVarsValue("group_vars/"+filepath.Base(step.File), step.Key, step.Value); err != nil {
 		return err
 	}
@@ -3174,6 +3203,9 @@ func validateSetGroupVar(step editAction) error {
 }
 
 func validateSetGroupVarList(step editAction) error {
+	if err := checkGroupVarsFile(step.File); err != nil {
+		return err
+	}
 	if err := validateVarsValue("group_vars/"+filepath.Base(step.File), step.Key, step.Values); err != nil {
 		return err
 	}
@@ -3213,7 +3245,7 @@ func validateFileOnlyAction(name string) func(editAction) error {
 		if strings.TrimSpace(step.File) == "" {
 			return fmt.Errorf("%s requires file", name)
 		}
-		return nil
+		return checkGroupVarsFile(step.File)
 	}
 }
 

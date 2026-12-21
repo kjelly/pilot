@@ -33,7 +33,9 @@ const (
 	// it is never stored. Every pair needs a row in refusalRows.
 	classAllowlisted paramClass = "allowlisted"
 	// classKeyPosition: names a host, a key or a file; it is a YAML key or part of a
-	// path, not a value. Not covered by this change (issue #633 follow-up, spec §16 28).
+	// path, not a value. A value tag cannot protect it, so it is held to a plain-name
+	// allowlist by the action's validator and by the writer (ansibleliteral.CheckHostName
+	// and friends); every pair needs a row in nameRows (edit_literal_names_test.go).
 	classKeyPosition paramClass = "key-position"
 	// classRemoteUnreachable: the action writes a file a remote session cannot write
 	// (the .vault of the environment is mounted read-only, and a roster outside .vault/
@@ -272,6 +274,32 @@ func TestRegression_EveryEditActionParameterIsClassified(t *testing.T) {
 // TestClassificationCheckFires proves the table check above can fail: a fake registry
 // with an action that has no sink, one parameter that has no class, and a stale entry of
 // each kind.
+// TestRegression_EveryKeyPositionParameterIsHeldToAPlainName (F1): each parameter classified
+// key-position has a row that puts the review's payloads through it
+// (TestRegression_ANameThatIsNotAPlainNameIsNeverWritten and the Ansible oracle), and each
+// row's claim names a pair that is key-position in the table.
+func TestRegression_EveryKeyPositionParameterIsHeldToAPlainName(t *testing.T) {
+	registry := registryParams()
+	want := pairsOf(editClassification, registry, classKeyPosition)
+	if len(want) < 5 {
+		t.Fatalf("only %d key-position pairs: %v", len(want), want)
+	}
+	covered := map[string]bool{}
+	for _, row := range nameRows {
+		for _, pair := range row.covers {
+			if !want[pair] {
+				t.Errorf("name row %q claims %s, which is not a key-position pair of the classification", row.name, pair)
+			}
+			covered[pair] = true
+		}
+	}
+	for pair := range want {
+		if !covered[pair] {
+			t.Errorf("key-position pair %s has no row in nameRows: put a hostile name through it", pair)
+		}
+	}
+}
+
 func TestClassificationCheckFires(t *testing.T) {
 	good := classification{
 		sinks:   map[string][]string{"s": {"a"}},

@@ -191,9 +191,11 @@ raw 讓 coding agent 多一個工具 `pilot_diagnose_run`：在 grant 指定的�
   `internal-endpoints.yaml`、`freeipa-dns.yaml` 的自由文字，只要可能是範本（含 `{`，或以 `#` 開頭），就存成 `!unsafe` 字面值，deploy node 的 Ansible 不會評估它；
   合法的值（位址、使用者、路徑、布林、數字、清單）逐 byte 與以前相同、沒有標記。plan 與 apply 的 `warnings` 會說哪個檔案的哪個欄位被存成字面值。
   你會看到的：(1) `pilot deploy` 的 preflight 讀到範本形狀的字面值時，訊息說它是 `!unsafe` 字面值、Ansible 當文字、不評估；真的需要範本引用（例如 `{{ vault_x }}`）的值請在本機用 `pilot edit` 寫，
-  遠端 session 寫不出範本引用；(2) `pilot deploy` 以 `-e key=value` 傳 provider 位址時，範本形狀的 `ansible_host` 字面值會被拒絕，不會被洗回範本；(3) `pilot_edit_inspect` 的 group_vars 照常顯示這類值（遮蔽規則與一般字串相同）；
+  遠端 session 寫不出範本引用；(2) `pilot deploy` 以 `-e key=value` 傳 provider 位址、或自動把位址補進 FreeIPA roster 時，範本形狀的 `ansible_host` 字面值會被拒絕（訊息指名主機與欄位，不印值），不會被洗回範本；
+  (2a) 主機名稱、變數名稱、annotation key、role 名稱與 group_vars 檔名只接受純 ASCII 的英數字與 `_`、`-`、`.`（新變數名稱是 Ansible 識別字），其餘在 plan 與 apply 一律被拒絕、訊息不重複輸入的內容；
+(3) `pilot_edit_inspect` 的 group_vars 照常顯示這類值（遮蔽規則與一般字串相同）；
   (4) `changes --into` 的 git diff 會顯示 `!unsafe`，審核時看得到：把標記拿掉再合併等於授權那個範本（標記不是簽章）。
-  **這個保證不涵蓋**：client 自己產生的 snapshot（規格 §16 第 5 項）、key 位置的文字（主機名稱、extra var 的名稱）、連線變數本身的語意（例如 `ansible_ssh_common_args` 的 ProxyCommand 是 ssh 會執行的指令，不是範本）、
+  **這個保證不涵蓋**：client 自己產生的 snapshot（規格 §16 第 5 項）、連線變數本身的語意（例如 `ansible_ssh_common_args` 的 ProxyCommand 是 ssh 會執行的指令，不是範本）、
   `value_env` 讀 deploy node container 的環境變數（相鄰問題）；deploy node 與遠端 session 的 pilot image 必須同版，舊版 image 產生 `inventory.yml` 時會丟掉標記。
   `monitoring/targets.yml` 與 `scrape-profiles.yml` 由 playbook 以 `from_yaml` 讀，不標記。本機 `pilot edit` 與本機 `pilot mcp serve --allow-write` 寫操作者自己的值，不標記，但不會解除已經存在的標記。
   完整的決定（D1–D4）與限制見規格 §16 第 28 項。

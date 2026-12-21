@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/inventory"
 )
@@ -126,7 +127,7 @@ func precheckRosterReferences(ctx context.Context, out io.Writer, catalog contra
 			rosterVar, present := hostVars["freeipa_roster_file"]
 			rosterRef, isString := rosterVar.(string)
 			if present && rosterVar != nil && !isString {
-				notes.add(fmt.Sprintf("%s 的 freeipa_roster_file 不是字串，沒有檢查它的 roster", host))
+				notes.add(fmt.Sprintf("%s 的 freeipa_roster_file 不是字串，沒有檢查它的 roster%s", host, ansibleliteral.MissingNote(rosterVar)))
 				continue
 			}
 			rosterRef = strings.TrimSpace(rosterRef)

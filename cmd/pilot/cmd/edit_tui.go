@@ -537,6 +537,9 @@ func pushAddFleetVar(r *editRouterModel, dir, path string, hf *inventory.HostsFi
 		if s == "" {
 			return fmt.Errorf("不能留空")
 		}
+		if err := ansibleliteral.CheckVarName(s); err != nil {
+			return err
+		}
 		if _, ok := hf.Vars[s]; ok {
 			return fmt.Errorf("變數 %q 已存在，請從清單選它來修改", s)
 		}
@@ -635,6 +638,9 @@ func pushAddHost(r *editRouterModel, dir, path string, hf *inventory.HostsFile) 
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return fmt.Errorf("不能留空")
+		}
+		if err := ansibleliteral.CheckHostName(s); err != nil {
+			return err
 		}
 		if findHost(hf, s) != nil {
 			return fmt.Errorf("主機 %q 已存在", s)
@@ -1304,6 +1310,9 @@ func pushAddExtraVar(r *editRouterModel, dir, path string, hf *inventory.HostsFi
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return fmt.Errorf("不能留空")
+		}
+		if err := ansibleliteral.CheckVarName(s); err != nil {
+			return err
 		}
 		if h != nil {
 			if _, ok := h.Extra[s]; ok {

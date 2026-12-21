@@ -302,13 +302,14 @@ func completeDependencyBindingVars(catalog contract.Catalog, component contract.
 			return nil, fmt.Errorf("binding %q needs exactly one inventory provider host; got %d", binding.Input, len(hosts))
 		}
 		address := hosts[0]
-		if v, literal, ok := ansibleliteral.StringVar(hostVars[hosts[0]]["ansible_host"]); ok && v != "" {
-			if literal && ansibleliteral.PossiblyTemplate(v) {
-				// The address goes into an -e key=value, which Ansible reads as a
-				// template: a literal stored to keep a template from being
-				// evaluated must not be handed to it as text it will evaluate.
-				return nil, fmt.Errorf("binding %q: the ansible_host of %s is stored as an !unsafe literal that looks like a template; it would be passed as an extra var, which Ansible evaluates. Write the address itself", binding.Input, hosts[0])
-			}
+		// The address goes into an -e key=value, which Ansible evaluates: a literal
+		// stored to keep a template from being evaluated must not be handed to it
+		// as text it will evaluate.
+		v, found, refusal := ansibleliteral.VarForEvaluation(hosts[0], "ansible_host", hostVars[hosts[0]]["ansible_host"])
+		if refusal != nil {
+			return nil, fmt.Errorf("binding %q: %w", binding.Input, refusal)
+		}
+		if found && v != "" {
 			address = v
 		}
 		vars = append(vars, binding.Input+"="+address)
