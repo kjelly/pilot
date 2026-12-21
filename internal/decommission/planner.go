@@ -569,5 +569,15 @@ func firstNonEmpty(a, b string) string {
 // Name is somehow empty (should not happen for a matched host, but keeps
 // this total rather than ever returning "").
 func providerFQDN(host inventory.Host) string {
-	return firstNonEmpty(host.Name, host.AnsibleHost)
+	if host.Name != "" {
+		return host.Name
+	}
+	// The connection address is a fallback identity that providers hand to
+	// playbooks as an extra var: an `!unsafe` literal that looks like a template
+	// is not an identity (inventory.Host.AnsibleHostForEvaluation).
+	address, err := host.AnsibleHostForEvaluation()
+	if err != nil {
+		return ""
+	}
+	return address
 }

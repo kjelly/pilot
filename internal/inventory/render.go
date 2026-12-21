@@ -10,10 +10,12 @@ import (
 
 // Render serializes hf back into the simple "host → roles" source
 // format Parse reads (see hosts.example.yml) — the inverse of Parse,
-// used by `pilot edit` to save a session's changes. It always
-// succeeds; validation is Lint's job, not Render's, so a draft with
-// lint errors (e.g. a still-empty ansible_host) can still be saved
-// and edited further.
+// used by `pilot edit` to save a session's changes. Validation of the
+// catalog is Lint's job, not Render's, so a draft with lint errors (e.g. a
+// still-empty ansible_host) can still be saved and edited further; the one
+// thing Render does refuse is a name that cannot be written as a plain YAML key
+// (CheckNames), because it would end the key and make the rest of the text
+// structure of the file.
 //
 // Render does not preserve comments — any hand-written commentary in
 // the original file (like hosts.example.yml's onboarding banner) is
@@ -21,6 +23,9 @@ import (
 func Render(hf *HostsFile) (string, error) {
 	if hf == nil {
 		return "", fmt.Errorf("inventory: nil source file")
+	}
+	if err := CheckNames(hf); err != nil {
+		return "", err
 	}
 
 	var sb strings.Builder

@@ -53,7 +53,11 @@ func ScanReferences(workspaceDir string, hosts []inventory.Host, host inventory.
 }
 
 func scanHostVars(workspaceDir, hostName string) *Reference {
-	rel := filepath.Join("host_vars", hostName+".yml")
+	file, nameErr := inventory.HostVarsFileName(hostName)
+	if nameErr != nil {
+		return nil
+	}
+	rel := filepath.Join("host_vars", file)
 	path := filepath.Join(workspaceDir, rel)
 	if _, err := os.Stat(path); err != nil {
 		return nil

@@ -111,7 +111,14 @@ func missingFreeIPAClientRosterHosts(dir, path string) ([]rosterHostStub, error)
 		if existing[fqdn] {
 			continue
 		}
-		ip := strings.TrimSpace(h.AnsibleHost)
+		// The address is written into a roster that include_vars loads, where an
+		// untagged `{{ ... }}` is evaluated: a literal that looks like a template is
+		// refused (naming the host), never copied into the roster as plain text.
+		address, err := h.AnsibleHostForEvaluation()
+		if err != nil {
+			return nil, err
+		}
+		ip := strings.TrimSpace(address)
 		if ip == "" {
 			continue
 		}

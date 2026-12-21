@@ -31,7 +31,12 @@ func (h Host) scalar(key, value string) string {
 // literalBits reads which string values of a hosts.yml are tagged `!unsafe`:
 // the fleet vars by name and each host's slots by Host.Literal key. Parse reads
 // values through the ordinary decoder, which drops the tag, so the tag is read
-// from the YAML node tree.
+// from the YAML node tree. The tree is read the way the decoder reads it: an
+// alias and a `<<` merge key give a host the values (and the tags) of the
+// mapping they name, and an explicit key wins over a merged one, so a tagged
+// value that reaches a host through `<<: *common` is still a literal when Render
+// and Generate write it out as that host's own (issue #633, review of
+// d3557493: the tag used to be lost on that path).
 func literalBits(data []byte) (vars map[string]bool, hosts map[string]map[string]bool, err error) {
 	doc, err := parseYAMLDocument(data)
 	if err != nil {
@@ -42,35 +47,61 @@ func literalBits(data []byte) (vars map[string]bool, hosts map[string]map[string
 		return nil, hosts, nil
 	}
 	top := doc.Content[0]
-	for i := 0; i+1 < len(top.Content); i += 2 {
-		switch top.Content[i].Value {
-		case "vars":
-			m := resolveAlias(top.Content[i+1])
-			if m == nil || m.Kind != yaml.MappingNode {
-				continue
-			}
-			for j := 0; j+1 < len(m.Content); j += 2 {
-				if ansibleliteral.IsTagged(resolveAlias(m.Content[j+1])) {
-					if vars == nil {
-						vars = map[string]bool{}
-					}
-					vars[m.Content[j].Value] = true
+	if m, _ := mappingValue(top, "vars"); m != nil && m.Kind == yaml.MappingNode {
+		for _, name := range mappingKeys(m) {
+			if v, _ := mappingValue(m, name); ansibleliteral.IsTagged(v) {
+				if vars == nil {
+					vars = map[string]bool{}
 				}
+				vars[name] = true
 			}
-		case "hosts":
-			m := resolveAlias(top.Content[i+1])
-			if m == nil || m.Kind != yaml.MappingNode {
-				continue
-			}
-			for j := 0; j+1 < len(m.Content); j += 2 {
-				bits := hostLiteralBits(resolveAlias(m.Content[j+1]))
-				if len(bits) > 0 {
-					hosts[m.Content[j].Value] = bits
-				}
+		}
+	}
+	if m, _ := mappingValue(top, "hosts"); m != nil && m.Kind == yaml.MappingNode {
+		for _, name := range mappingKeys(m) {
+			fields, _ := mappingValue(m, name)
+			if bits := hostLiteralBits(fields); len(bits) > 0 {
+				hosts[name] = bits
 			}
 		}
 	}
 	return vars, hosts, nil
+}
+
+// mappingKeys is every key of mapping as the YAML decoder sees them: its own
+// keys and the keys of every mapping merged in with `<<` (through aliases and
+// sequences of them), each once. The value of a key is mappingValue's.
+func mappingKeys(mapping *yaml.Node) []string {
+	var out []string
+	seen := map[string]bool{}
+	visited := map[*yaml.Node]bool{}
+	var walk func(m *yaml.Node)
+	walk = func(m *yaml.Node) {
+		m = resolveAlias(m)
+		if m == nil || m.Kind != yaml.MappingNode || visited[m] {
+			return
+		}
+		visited[m] = true
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			key := m.Content[i]
+			if key.ShortTag() == "!!merge" {
+				sources := []*yaml.Node{resolveAlias(m.Content[i+1])}
+				if sources[0] != nil && sources[0].Kind == yaml.SequenceNode {
+					sources = sources[0].Content
+				}
+				for _, source := range sources {
+					walk(source)
+				}
+				continue
+			}
+			if !seen[key.Value] {
+				seen[key.Value] = true
+				out = append(out, key.Value)
+			}
+		}
+	}
+	walk(mapping)
+	return out
 }
 
 func hostLiteralBits(fields *yaml.Node) map[string]bool {
@@ -84,9 +115,8 @@ func hostLiteralBits(fields *yaml.Node) map[string]bool {
 		}
 		bits[key] = true
 	}
-	for i := 0; i+1 < len(fields.Content); i += 2 {
-		name := fields.Content[i].Value
-		v := resolveAlias(fields.Content[i+1])
+	for _, name := range mappingKeys(fields) {
+		v, _ := mappingValue(fields, name)
 		switch name {
 		case "roles":
 			// A role name is checked against the catalog (Lint), never a
@@ -95,9 +125,9 @@ func hostLiteralBits(fields *yaml.Node) map[string]bool {
 			if v == nil || v.Kind != yaml.MappingNode {
 				continue
 			}
-			for j := 0; j+1 < len(v.Content); j += 2 {
-				if ansibleliteral.IsTagged(resolveAlias(v.Content[j+1])) {
-					set(annotationKey(v.Content[j].Value))
+			for _, key := range mappingKeys(v) {
+				if av, _ := mappingValue(v, key); ansibleliteral.IsTagged(av) {
+					set(annotationKey(key))
 				}
 			}
 		case keyAnsibleHost, keyAnsibleUser, keySSHKeyFile, keyEnv, keyDeploymentAvailability, keySSHRecording:
@@ -210,4 +240,92 @@ func ApplyLiteralPolicy(hf, baseline *HostsFile, policy ansibleliteral.Policy) {
 		prev, had := old[k]
 		hf.setLiteral(s.host, s.key, policy.Decide(s.label, s.value, had, prev.value, oldLit[k]))
 	}
+}
+
+// AnsibleHostForEvaluation is the host's ansible_host for a sink Ansible
+// evaluates (an `-e key=value`, a roster, a file written without the tag): the
+// text, or a *ansibleliteral.RefusedLiteral when it is stored as an `!unsafe`
+// literal that looks like a template.
+func (h Host) AnsibleHostForEvaluation() (string, error) {
+	return ansibleliteral.ForEvaluation(h.Name, keyAnsibleHost, h.AnsibleHost, h.Literal[keyAnsibleHost])
+}
+
+// AnsibleUserForEvaluation is AnsibleHostForEvaluation for ansible_user.
+func (h Host) AnsibleUserForEvaluation() (string, error) {
+	return ansibleliteral.ForEvaluation(h.Name, keyAnsibleUser, h.AnsibleUser, h.Literal[keyAnsibleUser])
+}
+
+// SSHKeyFileForEvaluation is AnsibleHostForEvaluation for
+// ansible_ssh_private_key_file.
+func (h Host) SSHKeyFileForEvaluation() (string, error) {
+	return ansibleliteral.ForEvaluation(h.Name, keySSHKeyFile, h.SSHKeyFile, h.Literal[keySSHKeyFile])
+}
+
+// ExtraForEvaluation is AnsibleHostForEvaluation for the extra var key.
+func (h Host) ExtraForEvaluation(key string) (string, error) {
+	return ansibleliteral.ForEvaluation(h.Name, key, h.Extra[key], h.Literal[extraKey(key)])
+}
+
+// reservedExtraKeys are the keys Parse reads into a typed field of a host, never
+// into Extra, so an Extra entry with one of these names is a second, competing
+// definition of the same key in the written file.
+var reservedExtraKeys = map[string]bool{
+	keyAnsibleHost: true, keyAnsibleUser: true, keySSHKeyFile: true, keyEnv: true,
+	keyDeploymentAvailability: true, keySSHRecording: true, "roles": true, "annotations": true,
+}
+
+// ErrUnsafeName is the refusal of a hosts file whose names cannot be written as
+// YAML keys without ending the key. It never repeats the text.
+var ErrUnsafeName = fmt.Errorf("inventory: refusing to write a name that is not a plain YAML key")
+
+// CheckNames is the one check of every name Render and Generate write as a YAML
+// key or a list item: the host names, the fleet var keys, each host's extra var
+// and annotation keys and its role names. A name that is not a plain-scalar name
+// (ansibleliteral.CheckHostName, CheckKey, CheckRoleName) ends its key in the
+// file and turns the rest of the text into structure, which no value tag can
+// undo; the error names the kind and the host's position, not the text.
+func CheckNames(hf *HostsFile) error {
+	if hf == nil {
+		return nil
+	}
+	for _, k := range sortedKeys(hf.Vars) {
+		if err := ansibleliteral.CheckKey(k); err != nil {
+			return fmt.Errorf("%w: a fleet var key: %v", ErrUnsafeName, err)
+		}
+	}
+	for i, h := range hf.Hosts {
+		where := fmt.Sprintf("host #%d", i+1)
+		if err := ansibleliteral.CheckHostName(h.Name); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrUnsafeName, where, err)
+		}
+		for _, k := range sortedKeys(h.Extra) {
+			if err := ansibleliteral.CheckKey(k); err != nil || reservedExtraKeys[k] {
+				if err == nil {
+					err = &ansibleliteral.NameError{Kind: "reserved variable key"}
+				}
+				return fmt.Errorf("%w: %s: an extra var key: %v", ErrUnsafeName, where, err)
+			}
+		}
+		for _, k := range sortedKeys(h.Annotations) {
+			if err := ansibleliteral.CheckKey(k); err != nil {
+				return fmt.Errorf("%w: %s: an annotation key: %v", ErrUnsafeName, where, err)
+			}
+		}
+		for _, r := range h.Roles {
+			if err := ansibleliteral.CheckRoleName(r); err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrUnsafeName, where, err)
+			}
+		}
+	}
+	return nil
+}
+
+// HostVarsFileName is the one way a host's host_vars file name is built: the
+// name (checked first, so it can be neither a path nor a comment-ending newline
+// in a generated skeleton) plus ".yml".
+func HostVarsFileName(hostName string) (string, error) {
+	if err := ansibleliteral.CheckHostName(hostName); err != nil {
+		return "", fmt.Errorf("host_vars: %w", err)
+	}
+	return hostName + ".yml", nil
 }

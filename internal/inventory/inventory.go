@@ -369,6 +369,9 @@ func Generate(hf *HostsFile) (string, error) {
 	if hf == nil {
 		return "", fmt.Errorf("inventory: nil source file")
 	}
+	if err := CheckNames(hf); err != nil {
+		return "", err
+	}
 	if issues := Lint(hf); HasErrors(issues) {
 		var b strings.Builder
 		b.WriteString("inventory: refusing to generate, fix these first:\n")

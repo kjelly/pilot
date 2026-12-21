@@ -250,7 +250,12 @@ func loadHostsFile(path string) (*inventory.HostsFile, error) {
 // (spec.md §23 step 5's "exclusively host-owned" is always true for this
 // path), so its presence alone is enough to remove it.
 func removeHostVarsFileIfPresent(dir, hostName string) bool {
-	path := filepath.Join(dir, "host_vars", hostName+".yml")
+	file, nameErr := inventory.HostVarsFileName(hostName)
+	if nameErr != nil {
+		// Not a plain host name, so not a file name pilot ever wrote.
+		return false
+	}
+	path := filepath.Join(dir, "host_vars", file)
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return false
 	} else if err != nil {

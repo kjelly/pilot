@@ -444,3 +444,106 @@ func TestManifestKeepsTheTagOfAValueThatLooksLikeAnotherType(t *testing.T) {
 		t.Fatalf("tags = %v: a value the file does not tag must keep its type", tags)
 	}
 }
+
+// mergedHostsYML hands every host its `!unsafe` values through a merge key and an anchor,
+// the way a hand-written hosts.yml shares settings (issue #633, review of d3557493: the
+// tag was read from the host's own keys only, so the shared value came out the other side
+// of Render and Generate as a live template).
+const mergedHostsYML = `x-common: &common
+  ansible_user: !unsafe "{{ lookup('pipe','touch M') }}"
+  note: !unsafe "{{ common_note }}"
+  annotations:
+    owner: !unsafe "{{ common_owner }}"
+
+vars: &fleet
+  region: !unsafe "{{ region_name }}"
+
+hosts:
+  shared:
+    <<: *common
+    ansible_host: "192.0.2.50"
+    roles: [host-monitoring]
+  override:
+    <<: *common
+    ansible_user: "deploy"
+    ansible_host: "192.0.2.51"
+    roles: [host-monitoring]
+  second:
+    <<: [*common]
+    ansible_host: "192.0.2.52"
+    roles: [host-monitoring]
+`
+
+// TestLiteralTagSurvivesAMergeKey: a tagged value a host gets from `<<: *anchor` is read as
+// a literal, an explicit key of the host overrides it (and is then plain), and Render and
+// Generate write it out tagged. Control: the same document with the tags removed has no bits.
+func TestLiteralTagSurvivesAMergeKey(t *testing.T) {
+	hf, err := Parse([]byte(mergedHostsYML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]Host{}
+	for _, h := range hf.Hosts {
+		byName[h.Name] = h
+	}
+	for _, name := range []string{"shared", "second"} {
+		h := byName[name]
+		for _, key := range []string{keyAnsibleUser, extraKey("note"), annotationKey("owner")} {
+			if !h.Literal[key] {
+				t.Errorf("%s: slot %s lost its tag through the merge key (bits %v)", name, key, h.Literal)
+			}
+		}
+		if h.Literal[keyAnsibleHost] {
+			t.Errorf("%s: ansible_host gained a tag", name)
+		}
+	}
+	if h := byName["override"]; h.Literal[keyAnsibleUser] || h.AnsibleUser != "deploy" {
+		t.Errorf("override: an explicit key must win over the merged one and be plain: %q bits %v", h.AnsibleUser, h.Literal)
+	}
+	if h := byName["override"]; !h.Literal[extraKey("note")] {
+		t.Errorf("override: the merged note lost its tag (bits %v)", h.Literal)
+	}
+
+	rendered, err := Render(hf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := Parse([]byte(rendered))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range back.Hosts {
+		if h.Name == "override" {
+			continue
+		}
+		if !h.Literal[keyAnsibleUser] || !h.Literal[extraKey("note")] {
+			t.Errorf("%s: Render dropped the tag of a merged value:\n%s", h.Name, rendered)
+		}
+	}
+	if strings.Contains(rendered, "<<") {
+		t.Logf("Render keeps the merge key; the tags above are what matter")
+	}
+	inv, err := Generate(hf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(inv, "!unsafe"); n < 5 {
+		t.Errorf("Generate wrote only %d tagged values for the merged hosts:\n%s", n, inv)
+	}
+	for _, line := range strings.Split(inv, "\n") {
+		if strings.Contains(line, "{{") && !strings.Contains(line, "!unsafe") {
+			t.Errorf("Generate wrote an untagged template: %q", line)
+		}
+	}
+
+	// Control: the same document without a tag has no bits, so the checks above can fail.
+	plain, err := Parse([]byte(strings.ReplaceAll(mergedHostsYML, "!unsafe ", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range plain.Hosts {
+		if len(h.Literal) != 0 {
+			t.Errorf("control: %s has bits %v without any tag", h.Name, h.Literal)
+		}
+	}
+}

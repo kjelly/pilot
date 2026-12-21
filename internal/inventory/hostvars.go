@@ -93,6 +93,11 @@ func GenerateHostVarsSkeleton(h Host) (rendered string, ok bool) {
 	if len(keys) == 0 {
 		return "", false
 	}
+	if _, err := HostVarsFileName(h.Name); err != nil {
+		// The name goes into a comment line of the skeleton: a name that is not a
+		// plain name could end the comment.
+		return "", false
+	}
 
 	var sb strings.Builder
 	sb.WriteString("# =============================================================================\n")
