@@ -69,6 +69,14 @@ func (ri ResolvedInventory) HostAddr(host string) string {
 }
 
 // HostVar returns a host's fully rendered string var, if set and non-empty.
+//
+// The text is for DISPLAY and for an address pilot itself dials: a `!unsafe` literal reads
+// as the plain text it was stored as (ansibleliteral.StringVar keeps no tag here), so the
+// result must never be spelled into an `-e key=value` argument, a generated vars file or a
+// roster. A caller that needs a value for an evaluated sink takes it with
+// ansibleliteral.VarForEvaluation from the raw HostVars entry instead.
+// TestRegression_EveryReaderOfAHostValueIsClassified lists every caller of HostVar and
+// refuses one that classifies itself as not handing a value on yet spells an `-e` argument.
 func (ri ResolvedInventory) HostVar(host, name string) (string, bool) {
 	hv, ok := ri.HostVars[host]
 	if !ok {
