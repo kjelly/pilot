@@ -13,9 +13,10 @@ import (
 // used by `pilot edit` to save a session's changes. Validation of the
 // catalog is Lint's job, not Render's, so a draft with lint errors (e.g. a
 // still-empty ansible_host) can still be saved and edited further; the one
-// thing Render does refuse is a name that cannot be written as a plain YAML key
-// (CheckNames), because it would end the key and make the rest of the text
-// structure of the file.
+// thing Render does refuse is a name that cannot be written as a YAML key at all
+// (CheckNames: a line break, a control character, a template); every other name
+// is written through nameKey, quoted when it is not a plain scalar, so the rest
+// of the text can never become structure of the file.
 //
 // Render does not preserve comments — any hand-written commentary in
 // the original file (like hosts.example.yml's onboarding banner) is
@@ -32,7 +33,7 @@ func Render(hf *HostsFile) (string, error) {
 	if len(hf.Vars) > 0 {
 		sb.WriteString("vars:\n")
 		for _, k := range sortedKeys(hf.Vars) {
-			fmt.Fprintf(&sb, "  %s: %s\n", k, ansibleliteral.Scalar(hf.Vars[k], hf.VarsLiteral[k]))
+			fmt.Fprintf(&sb, "  %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), ansibleliteral.Scalar(hf.Vars[k], hf.VarsLiteral[k]))
 		}
 		sb.WriteString("\n")
 	}
@@ -48,7 +49,7 @@ func Render(hf *HostsFile) (string, error) {
 
 	for _, name := range names {
 		h := byName[name]
-		fmt.Fprintf(&sb, "  %s:\n", h.Name)
+		fmt.Fprintf(&sb, "  %s:\n", nameKey(ansibleliteral.KindHostName, h.Name))
 		if h.AnsibleHost != "" {
 			fmt.Fprintf(&sb, "    ansible_host: %s\n", h.scalar(keyAnsibleHost, h.AnsibleHost))
 		}
@@ -65,16 +66,20 @@ func Render(hf *HostsFile) (string, error) {
 			fmt.Fprintf(&sb, "    ssh_recording: %s\n", h.scalar(keySSHRecording, string(h.SSHRecording)))
 		}
 		for _, k := range sortedKeys(h.Extra) {
-			fmt.Fprintf(&sb, "    %s: %s\n", k, h.scalar(extraKey(k), h.Extra[k]))
+			fmt.Fprintf(&sb, "    %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), h.scalar(extraKey(k), h.Extra[k]))
 		}
 		if len(h.Annotations) > 0 {
 			sb.WriteString("    annotations:\n")
 			for _, k := range sortedKeys(h.Annotations) {
-				fmt.Fprintf(&sb, "      %s: %s\n", k, h.scalar(annotationKey(k), h.Annotations[k]))
+				fmt.Fprintf(&sb, "      %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), h.scalar(annotationKey(k), h.Annotations[k]))
 			}
 		}
 		if len(h.Roles) > 0 {
-			fmt.Fprintf(&sb, "    roles: [%s]\n", strings.Join(h.Roles, ", "))
+			roles := make([]string, len(h.Roles))
+			for i, r := range h.Roles {
+				roles[i] = nameKey(ansibleliteral.KindRoleName, r)
+			}
+			fmt.Fprintf(&sb, "    roles: [%s]\n", strings.Join(roles, ", "))
 		} else {
 			sb.WriteString("    roles: []\n")
 		}

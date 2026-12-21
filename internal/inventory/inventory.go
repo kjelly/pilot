@@ -221,6 +221,10 @@ func Lint(hf *HostsFile) []Issue {
 		}
 		seen[h.Name] = true
 
+		if level, msg := ansibleliteral.HostNameFinding(h.Name); level != ansibleliteral.LevelOK {
+			issues = append(issues, Issue{h.Name, string(level), msg})
+		}
+
 		if h.AnsibleHost == "" {
 			issues = append(issues, Issue{h.Name, "error", "ansible_host is empty"})
 		} else if strings.Contains(h.AnsibleHost, "<FILL-ME>") {
@@ -409,7 +413,7 @@ func Generate(hf *HostsFile) (string, error) {
 
 	sb.WriteString("  hosts:\n")
 	for _, h := range hf.Hosts {
-		fmt.Fprintf(&sb, "    %s:\n", h.Name)
+		fmt.Fprintf(&sb, "    %s:\n", nameKey(ansibleliteral.KindHostName, h.Name))
 		if h.AnsibleHost != "" {
 			fmt.Fprintf(&sb, "      ansible_host: %s\n", h.scalar(keyAnsibleHost, h.AnsibleHost))
 		}
@@ -433,7 +437,7 @@ func Generate(hf *HostsFile) (string, error) {
 		}
 		sort.Strings(extraKeys)
 		for _, k := range extraKeys {
-			fmt.Fprintf(&sb, "      %s: %s\n", k, h.scalar(extraKey(k), h.Extra[k]))
+			fmt.Fprintf(&sb, "      %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), h.scalar(extraKey(k), h.Extra[k]))
 		}
 		if v, ok := derivedRoster[h.Name]; ok {
 			fmt.Fprintf(&sb, "      freeipa_roster_file: %s\n", ansibleliteral.Scalar(v, derivedRosterLiteral))
@@ -446,7 +450,7 @@ func Generate(hf *HostsFile) (string, error) {
 		if len(h.Annotations) > 0 {
 			sb.WriteString("      pilot_annotations:\n")
 			for _, k := range sortedKeys(h.Annotations) {
-				fmt.Fprintf(&sb, "        %s: %s\n", k, h.scalar(annotationKey(k), h.Annotations[k]))
+				fmt.Fprintf(&sb, "        %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), h.scalar(annotationKey(k), h.Annotations[k]))
 			}
 		}
 	}
@@ -459,7 +463,7 @@ func Generate(hf *HostsFile) (string, error) {
 		}
 		sort.Strings(varKeys)
 		for _, k := range varKeys {
-			fmt.Fprintf(&sb, "    %s: %s\n", k, ansibleliteral.Scalar(hf.Vars[k], hf.VarsLiteral[k]))
+			fmt.Fprintf(&sb, "    %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), ansibleliteral.Scalar(hf.Vars[k], hf.VarsLiteral[k]))
 		}
 	}
 
@@ -499,6 +503,6 @@ func writeGroupHosts(sb *strings.Builder, name string, hosts []string, indent in
 	}
 	fmt.Fprintf(sb, "%s  hosts:\n", pad)
 	for _, h := range hosts {
-		fmt.Fprintf(sb, "%s    %s:\n", pad, h)
+		fmt.Fprintf(sb, "%s    %s:\n", pad, nameKey(ansibleliteral.KindHostName, h))
 	}
 }

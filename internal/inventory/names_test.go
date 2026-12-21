@@ -60,13 +60,25 @@ var nameSlots = []struct {
 	}},
 }
 
-// TestRenderAndGenerateRefuseANameThatIsNotAPlainKey (F1, writer layer): whatever
-// the caller validated or forgot to, Render and Generate write nothing for a name
-// that could end its key. The refusal is the sentinel, names the slot kind and
-// does not repeat the text.
-func TestRenderAndGenerateRefuseANameThatIsNotAPlainKey(t *testing.T) {
+// unwritable is what the writer layer refuses: the text no encoding can write into a
+// key, a list item or a comment (ansibleliteral.CheckStructure).
+func unwritable(name string) bool {
+	return ansibleliteral.CheckStructure(ansibleliteral.KindHostName, name) != nil
+}
+
+// TestRenderAndGenerateRefuseAnUnwritableName (F1, writer layer): a name no encoding can
+// write (a line break, a control character, a template, an empty or over-long name) is
+// refused by Render and Generate in every slot, writes nothing, names the slot kind and
+// does not repeat the text. Every other name of the hostile corpus is written, quoted
+// where it is not a plain scalar (TestRenderThenParseKeepsTheStructure).
+func TestRenderAndGenerateRefuseAnUnwritableName(t *testing.T) {
+	refusedSome := false
 	for _, slot := range nameSlots {
 		for _, name := range hostileNames(t) {
+			if !unwritable(name) {
+				continue
+			}
+			refusedSome = true
 			hf := slot.build(name)
 			for what, write := range map[string]func(*HostsFile) (string, error){"Render": Render, "Generate": Generate} {
 				out, err := write(hf)
@@ -81,6 +93,88 @@ func TestRenderAndGenerateRefuseANameThatIsNotAPlainKey(t *testing.T) {
 					t.Errorf("%s: the refusal of %q repeats it: %v", slot.slot, name, err)
 				}
 			}
+		}
+	}
+	if !refusedSome {
+		t.Fatal("the corpus has no unwritable name")
+	}
+}
+
+// legacyHostNames are names base wrote and Ansible loads: they must still be written
+// (quoted where they are not plain scalars), generated, and read back as given.
+var legacyHostNames = []string{"fe80::1", "web@1", "web 1", "資料庫1", "host-1_a.example.com", "10.0.0.1", "1web"}
+
+func TestRenderAndGenerateWriteALegacyHostName(t *testing.T) {
+	for _, name := range legacyHostNames {
+		hf := &HostsFile{Hosts: []Host{{Name: name, AnsibleHost: "192.0.2.1", Roles: []string{"dns"}, Extra: map[string]string{"k": "v"}}}}
+		rendered, err := Render(hf)
+		if err != nil {
+			t.Fatalf("Render refused the legacy name %q: %v", name, err)
+		}
+		back, err := Parse([]byte(rendered))
+		if err != nil || len(back.Hosts) != 1 || back.Hosts[0].Name != name || back.Hosts[0].Extra["k"] != "v" {
+			t.Fatalf("%q: Render then Parse = %+v, %v\n%s", name, back, err, rendered)
+		}
+		generated, err := Generate(hf)
+		if err != nil {
+			t.Fatalf("Generate refused the legacy name %q: %v", name, err)
+		}
+		var doc struct {
+			All struct {
+				Hosts    map[string]map[string]any `yaml:"hosts"`
+				Children map[string]struct {
+					Hosts map[string]any `yaml:"hosts"`
+				} `yaml:"children"`
+			} `yaml:"all"`
+		}
+		if err := yaml.Unmarshal([]byte(generated), &doc); err != nil {
+			t.Fatalf("%q: Generate wrote YAML that does not parse: %v\n%s", name, err, generated)
+		}
+		if _, ok := doc.All.Hosts[name]; !ok || len(doc.All.Hosts) != 1 {
+			t.Errorf("%q: all.hosts = %v", name, doc.All.Hosts)
+		}
+		if _, ok := doc.All.Children["dns"].Hosts[name]; !ok {
+			t.Errorf("%q: not a member of dns: %v", name, doc.All.Children["dns"])
+		}
+	}
+	// The plain names are byte for byte what they always were.
+	rendered, _ := Render(&HostsFile{Hosts: []Host{{Name: "web-1.example.com", AnsibleHost: "192.0.2.1"}}})
+	if !strings.Contains(rendered, "\n  web-1.example.com:\n") {
+		t.Errorf("a plain name is not written bare:\n%s", rendered)
+	}
+}
+
+// A name Ansible does not read as the host name pilot has (a glob, a range, host:port) is a
+// lint error, so Generate refuses it with the fix hint and Render keeps the draft; a name
+// that is merely not plain is a warning that does not block anything.
+func TestLintAndTheWritersAgreeAboutHostNames(t *testing.T) {
+	cases := []struct {
+		name  string
+		level string
+	}{
+		{"web1", ""}, {"web-1.example.com", ""}, {"fe80::1", "warning"}, {"web@1", "warning"}, {"web 1", "warning"}, {"資料庫1", "warning"},
+		{"*.example.com", "error"}, {"web?", "error"}, {"web[1:3]", "error"}, {"web[1]", "error"}, {"host:22", "error"},
+	}
+	for _, tc := range cases {
+		hf := &HostsFile{Hosts: []Host{{Name: tc.name, AnsibleHost: "192.0.2.1", Roles: []string{"dns"}}}}
+		var got string
+		for _, issue := range Lint(hf) {
+			if issue.Severity != "" && strings.Contains(issue.Message, "host name") {
+				got = issue.Severity
+				if !strings.Contains(issue.Message, "rename") && !strings.Contains(issue.Message, "prefer a plain name") {
+					t.Errorf("%q: the lint message has no fix hint: %s", tc.name, issue.Message)
+				}
+			}
+		}
+		if got != tc.level {
+			t.Errorf("Lint(%q) host-name severity = %q, want %q", tc.name, got, tc.level)
+		}
+		if _, err := Render(hf); err != nil {
+			t.Errorf("Render(%q) refused a draft: %v", tc.name, err)
+		}
+		_, err := Generate(hf)
+		if (err != nil) != (tc.level == "error") {
+			t.Errorf("Generate(%q): err=%v, want a refusal exactly when lint says error", tc.name, err)
 		}
 	}
 }
@@ -125,9 +219,11 @@ func TestRenderRefusesAnExtraKeyThatIsATypedField(t *testing.T) {
 }
 
 // TestRenderThenParseKeepsTheStructure is the property the writer exists for: for
-// ANY names the writer accepts, what Parse reads back is exactly what was written,
-// and for any it refuses nothing is written. The names are the hostile corpus plus
-// random strings over the characters that matter to YAML.
+// ANY names the writer accepts, what a YAML loader reads back is exactly what was
+// written (the same keys in the same places, nothing more), and for any it refuses
+// nothing is written. The names are the hostile corpus plus random strings over the
+// characters that matter to YAML. The structure is read with a generic decoder so a
+// key position that became structure shows up as an extra or a missing key.
 func TestRenderThenParseKeepsTheStructure(t *testing.T) {
 	rng := rand.New(rand.NewSource(633))
 	alphabet := []rune("ab_-. :#\"'{}[],|>*&!%@`\\/\n\t?-<=~0é")
@@ -143,6 +239,14 @@ func TestRenderThenParseKeepsTheStructure(t *testing.T) {
 	for i := 0; i < 3000; i++ {
 		candidates = append(candidates, random())
 	}
+	keys := func(m map[string]any) []string {
+		var out []string
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
 	accepted, refused := 0, 0
 	for _, name := range candidates {
 		hf := &HostsFile{
@@ -155,23 +259,46 @@ func TestRenderThenParseKeepsTheStructure(t *testing.T) {
 		rendered, err := Render(hf)
 		if err != nil {
 			refused++
-			if rendered != "" {
-				t.Fatalf("%q: Render refused but wrote text", name)
+			if rendered != "" || !unwritable(name) && !reservedExtraKeys[name] {
+				t.Fatalf("%q: Render refused a writable name (%v) or wrote text", name, err)
 			}
 			continue
 		}
 		accepted++
-		back, perr := Parse([]byte(rendered))
-		if perr != nil {
-			t.Fatalf("%q: Render wrote a file Parse cannot read: %v\n%s", name, perr, rendered)
+		if unwritable(name) {
+			t.Fatalf("%q: Render wrote a name CheckStructure refuses", name)
 		}
-		if len(back.Hosts) != 1 || back.Hosts[0].Name != name || back.Vars[name] != "fleet" ||
-			back.Hosts[0].Extra[name] != "extra" || back.Hosts[0].Annotations[name] != "ann" || len(back.Hosts[0].Extra) != 1 ||
-			len(back.Hosts[0].Annotations) != 1 || len(back.Vars) != 1 || !reflect.DeepEqual(back.Hosts[0].Roles, []string{"dns"}) {
-			t.Fatalf("%q: Render then Parse changed the structure:\n%s\n%+v", name, rendered, back)
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(rendered), &doc); err != nil {
+			t.Fatalf("%q: Render wrote YAML that does not parse: %v\n%s", name, err, rendered)
+		}
+		vars, _ := doc["vars"].(map[string]any)
+		hosts, _ := doc["hosts"].(map[string]any)
+		if !reflect.DeepEqual(keys(doc), []string{"hosts", "vars"}) || !reflect.DeepEqual(keys(vars), []string{name}) || vars[name] != "fleet" || !reflect.DeepEqual(keys(hosts), []string{name}) {
+			t.Fatalf("%q: Render changed the top-level structure:\n%s", name, rendered)
+		}
+		host, _ := hosts[name].(map[string]any)
+		ann, _ := host["annotations"].(map[string]any)
+		wantKeys := []string{"annotations", "ansible_host", name, "roles"}
+		sort.Strings(wantKeys)
+		if !reflect.DeepEqual(keys(host), wantKeys) {
+			t.Fatalf("%q: Render changed the host's keys %v:\n%s", name, keys(host), rendered)
+		}
+		if !reflect.DeepEqual(keys(ann), []string{name}) || ann[name] != "ann" || host[name] != "extra" {
+			t.Fatalf("%q: Render changed the host's values:\n%s", name, rendered)
+		}
+		if roles, _ := host["roles"].([]any); len(roles) != 1 || roles[0] != "dns" {
+			t.Fatalf("%q: Render changed the roles: %v\n%s", name, host["roles"], rendered)
+		}
+		// Parse reads the same file back when the name is also a valid annotation key; the
+		// annotation contract is Parse's own (annotations.go), not the writer's.
+		if back, perr := Parse([]byte(rendered)); perr == nil {
+			if len(back.Hosts) != 1 || back.Hosts[0].Name != name || back.Vars[name] != "fleet" || back.Hosts[0].Extra[name] != "extra" || !reflect.DeepEqual(back.Hosts[0].Roles, []string{"dns"}) {
+				t.Fatalf("%q: Render then Parse changed the structure:\n%s\n%+v", name, rendered, back)
+			}
 		}
 	}
-	if accepted == 0 || refused == 0 {
+	if accepted < 100 || refused == 0 {
 		t.Fatalf("the property test needs both outcomes: accepted=%d refused=%d", accepted, refused)
 	}
 }
@@ -216,19 +343,33 @@ func TestGenerateKeepsTheStructureOfALegitimateFile(t *testing.T) {
 	_ = ansibleliteral.Tag
 }
 
-func TestHostVarsFileNameAndSkeletonRefuseAHostileName(t *testing.T) {
+func TestHostVarsFileNameAndSkeletonRefuseAnUnwritableName(t *testing.T) {
 	if f, err := HostVarsFileName("web1"); err != nil || f != "web1.yml" {
 		t.Fatalf("HostVarsFileName(web1) = %q, %v", f, err)
 	}
-	for _, name := range hostileNames(t) {
-		if f, err := HostVarsFileName(name); err == nil {
-			t.Errorf("HostVarsFileName(%q) = %q, want a refusal", name, f)
+	// A legacy name is one file name: it is written, not refused (a decommission has to
+	// be able to find and remove its host_vars file).
+	for _, name := range legacyHostNames {
+		if f, err := HostVarsFileName(name); err != nil || f != name+".yml" {
+			t.Errorf("HostVarsFileName(%q) = %q, %v", name, f, err)
 		}
-		if rendered, ok := GenerateHostVarsSkeleton(Host{Name: name, Roles: []string{"prometheus"}}); ok || rendered != "" {
-			t.Errorf("GenerateHostVarsSkeleton wrote a skeleton for %q", name)
+		if rendered, ok := GenerateHostVarsSkeleton(Host{Name: name, Roles: []string{"prometheus"}}); !ok || !strings.Contains(rendered, "prometheus_site_label") {
+			t.Errorf("GenerateHostVarsSkeleton refused the legacy name %q", name)
 		}
 	}
-	if _, ok := GenerateHostVarsSkeleton(Host{Name: "web1", Roles: []string{"prometheus"}}); !ok {
-		t.Error("GenerateHostVarsSkeleton refused a legitimate host")
+	// What is not one file name, or would end the comment line the name is written in.
+	for _, name := range append(hostileNames(t), ".", "..", "a/b", `a\b`, "../x", "/etc", "a\u2028b", "a\u0085b") {
+		bad := unwritable(name) || name == "." || name == ".." || strings.ContainsAny(name, `/\`)
+		f, err := HostVarsFileName(name)
+		rendered, ok := GenerateHostVarsSkeleton(Host{Name: name, Roles: []string{"prometheus"}})
+		if bad && (err == nil || ok || rendered != "") {
+			t.Errorf("HostVarsFileName(%q) = %q, %v; skeleton ok=%v: want a refusal", name, f, err, ok)
+		}
+		if !bad && (err != nil || !ok) {
+			t.Errorf("HostVarsFileName(%q) refused a name that is one file name: %v", name, err)
+		}
+		if err == nil && strings.ContainsAny(f, "/\n\r") {
+			t.Errorf("HostVarsFileName(%q) = %q is not one file name", name, f)
+		}
 	}
 }

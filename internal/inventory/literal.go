@@ -275,44 +275,51 @@ var reservedExtraKeys = map[string]bool{
 }
 
 // ErrUnsafeName is the refusal of a hosts file whose names cannot be written as
-// YAML keys without ending the key. It never repeats the text.
-var ErrUnsafeName = fmt.Errorf("inventory: refusing to write a name that is not a plain YAML key")
+// YAML keys at all (a line break, a control character, a template, an empty or
+// over-long name). It never repeats the text.
+var ErrUnsafeName = fmt.Errorf("inventory: refusing to write a name that cannot be written as a YAML key")
 
 // CheckNames is the one check of every name Render and Generate write as a YAML
 // key or a list item: the host names, the fleet var keys, each host's extra var
-// and annotation keys and its role names. A name that is not a plain-scalar name
-// (ansibleliteral.CheckHostName, CheckKey, CheckRoleName) ends its key in the
-// file and turns the rest of the text into structure, which no value tag can
-// undo; the error names the kind and the host's position, not the text.
+// and annotation keys and its role names. It is the WRITER layer of the name
+// policy (see ansibleliteral/names.go): it refuses only what no encoding can make
+// safe (ansibleliteral.CheckStructure), because a name an existing hosts.yml
+// already holds -- `fe80::1`, `web 1`, `web@1`, `資料庫1` -- must stay writable,
+// deployable and decommissionable; the strict allowlist applies to NEW names at
+// the action, prompt and MCP entry points. A name that passes is written through
+// nameKey, which quotes it unless it is a plain scalar, so the rest of the text
+// can never become structure of the file. The error names the kind and the
+// host's position, not the text.
 func CheckNames(hf *HostsFile) error {
 	if hf == nil {
 		return nil
 	}
 	for _, k := range sortedKeys(hf.Vars) {
-		if err := ansibleliteral.CheckKey(k); err != nil {
+		if err := ansibleliteral.CheckStructure(ansibleliteral.KindVarKey, k); err != nil {
 			return fmt.Errorf("%w: a fleet var key: %v", ErrUnsafeName, err)
 		}
 	}
 	for i, h := range hf.Hosts {
 		where := fmt.Sprintf("host #%d", i+1)
-		if err := ansibleliteral.CheckHostName(h.Name); err != nil {
+		if err := ansibleliteral.CheckStructure(ansibleliteral.KindHostName, h.Name); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrUnsafeName, where, err)
 		}
 		for _, k := range sortedKeys(h.Extra) {
-			if err := ansibleliteral.CheckKey(k); err != nil || reservedExtraKeys[k] {
-				if err == nil {
-					err = &ansibleliteral.NameError{Kind: "reserved variable key"}
-				}
+			err := ansibleliteral.CheckStructure(ansibleliteral.KindVarKey, k)
+			if err == nil && reservedExtraKeys[k] {
+				err = &ansibleliteral.NameError{Kind: "reserved variable key"}
+			}
+			if err != nil {
 				return fmt.Errorf("%w: %s: an extra var key: %v", ErrUnsafeName, where, err)
 			}
 		}
 		for _, k := range sortedKeys(h.Annotations) {
-			if err := ansibleliteral.CheckKey(k); err != nil {
+			if err := ansibleliteral.CheckStructure(ansibleliteral.KindVarKey, k); err != nil {
 				return fmt.Errorf("%w: %s: an annotation key: %v", ErrUnsafeName, where, err)
 			}
 		}
 		for _, r := range h.Roles {
-			if err := ansibleliteral.CheckRoleName(r); err != nil {
+			if err := ansibleliteral.CheckStructure(ansibleliteral.KindRoleName, r); err != nil {
 				return fmt.Errorf("%w: %s: %v", ErrUnsafeName, where, err)
 			}
 		}
@@ -320,11 +327,24 @@ func CheckNames(hf *HostsFile) error {
 	return nil
 }
 
+// nameKey is a name as the text of a key or list item of a file Render or
+// Generate writes: the encoding of ansibleliteral.EncodeKey, which CheckNames
+// has already shown cannot fail. The fallback is a quoted string, never bare
+// text.
+func nameKey(kind ansibleliteral.NameKind, name string) string {
+	if out, err := ansibleliteral.EncodeKey(kind, name); err == nil {
+		return out
+	}
+	return ansibleliteral.Scalar(name, false)
+}
+
 // HostVarsFileName is the one way a host's host_vars file name is built: the
-// name (checked first, so it can be neither a path nor a comment-ending newline
-// in a generated skeleton) plus ".yml".
+// name (checked first, so it can be neither a path nor a comment-ending line
+// break in a generated skeleton) plus ".yml". A name that is not a plain name
+// but is one file name (`fe80::1`, `web 1`, `資料庫1`) is a valid host_vars file
+// name: only a path separator, `.`, `..` or text CheckStructure refuses is not.
 func HostVarsFileName(hostName string) (string, error) {
-	if err := ansibleliteral.CheckHostName(hostName); err != nil {
+	if err := ansibleliteral.CheckPathComponent(ansibleliteral.KindFileName, hostName); err != nil {
 		return "", fmt.Errorf("host_vars: %w", err)
 	}
 	return hostName + ".yml", nil
