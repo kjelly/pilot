@@ -197,7 +197,7 @@ func TestDiagnoseRunWire_CapturedAndUnknownOutcomes(t *testing.T) {
 		captures[name] = strings.ReplaceAll(string(data), `"localhost"`, `"web1"`)
 	}
 	runner := func(_ context.Context, args []string, _ int) (string, int, error) {
-		key := args[len(args)-1]
+		key := adHocWords(args)
 		if key == "timeout" {
 			return captures["both"], 2, context.DeadlineExceeded
 		}
@@ -252,7 +252,7 @@ func TestDiagnoseSynthesizedFailures_Captured(t *testing.T) {
 				}
 				raw := strings.ReplaceAll(string(data), `"localhost"`, `"web1"`)
 				runner := func(_ context.Context, args []string, _ int) (string, int, error) {
-					if keepKnownSSSD && args[len(args)-1] == "systemctl is-active sssd" {
+					if keepKnownSSSD && adHocWords(args) == "systemctl is-active sssd" {
 						return diagnoseOKDoc(t, "web1", 0, "active"), 0, nil
 					}
 					return raw, 2, nil

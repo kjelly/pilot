@@ -104,7 +104,12 @@ func rosterHostChoices(dir, path string, current []string) ([]tui.MultiSelectCho
 				continue
 			}
 			if strings.TrimSpace(domain) != "" {
-				add(inventory.RosterHostFQDN(host.Name, strings.TrimSpace(domain)))
+				// A choice for a roster entry: a name that does not make a DNS name
+				// with the domain is not offered (RosterHostFQDN holds the result to
+				// the one DNS-name definition).
+				if fqdn, err := inventory.RosterHostFQDN(host.Name, strings.TrimSpace(domain)); err == nil {
+					add(fqdn)
+				}
 			}
 		}
 	}

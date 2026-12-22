@@ -38,7 +38,7 @@ var rosterWriterExemptions = map[string]string{
 	"acquireMutationLock":                   "creates a roster's lock file, never the roster; only lockRosterFile calls it (rule 1)",
 	"WriteMinimalFreeIPAVault":              "writes the vault vars file (.vault/main.yaml), not a roster",
 	"FillFreeIPAAdminPassword":              "writes the vault vars file (.vault/main.yaml), not a roster",
-	"CreateMinimalDNSManifest":              "writes the freeipa-dns manifest, not a roster",
+	"CreateMinimalDNSManifestWith":          "writes the freeipa-dns manifest, not a roster",
 	"writeDNSYAMLDoc":                       "writes the freeipa-dns manifest, not a roster",
 	"CreateMinimalInternalEndpointManifest": "writes the internal-endpoints manifest, not a roster",
 	"writeInternalEndpointYAMLDoc":          "writes the internal-endpoints manifest, not a roster",

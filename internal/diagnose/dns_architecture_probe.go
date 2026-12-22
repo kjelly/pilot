@@ -1,7 +1,6 @@
 package diagnose
 
 import (
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -157,16 +156,11 @@ sec lookup getent hosts "$iname"
 exit 0
 `
 
-// dnsArchStep builds one script step. The JSON form keeps every arg one
-// argv element.
+// dnsArchStep builds one script step. Every arg is one argv element, run
+// exactly (ArgvStep): neither the deploy node nor the host reads the script or
+// an argument as anything but data.
 func dnsArchStep(id, description, script string, args ...string) Step {
-	argv := append([]string{"sh", "-c", script, "pilot-dnsarch"}, args...)
-	raw, err := json.Marshal(map[string]any{"argv": argv})
-	if err != nil {
-		// json.Marshal of a map of string slices cannot fail.
-		panic(err)
-	}
-	return Step{ID: id, Description: description, Module: "command", Command: string(raw)}
+	return ArgvStep(id, description, append([]string{"sh", "-c", script, "pilot-dnsarch"}, args...)...)
 }
 
 // DNSArchProviderStep probes one FreeIPA DNS provider's authoritative data.

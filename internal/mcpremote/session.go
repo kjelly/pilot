@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/kjelly/pilot/internal/mcpremote/rawgrant"
 	"github.com/kjelly/pilot/internal/mcpwire"
 	"github.com/kjelly/pilot/internal/statefile"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -75,6 +76,23 @@ func RunSession(ctx context.Context, cfg *Config) error {
 	}
 	if !mcpwire.ValidEnv(cfg.Env) {
 		return errorf(mcpwire.CodeCommandInvalid, "invalid --env %q", cfg.Env)
+	}
+	// A grant belongs to a raw session and to nothing else: pilot mcp remote
+	// repeats the check the flags already made, so that no other caller of
+	// RunSession can hand a grant to a session that will not use it, or start
+	// a raw session without one.
+	if cfg.Mode == mcpwire.ModeRaw {
+		if !mcpwire.ValidGrantID(cfg.RawGrant) {
+			return errorf(mcpwire.CodeCommandInvalid, "--mode raw needs --raw-grant <id> (32 lowercase hexadecimal characters)")
+		}
+		if cfg.NewHostResolver == nil {
+			return errorf(mcpwire.CodeRuntimeError, "raw mode is not configured: no inventory resolver")
+		}
+		if cfg.AnsibleVersion == nil {
+			return errorf(mcpwire.CodeRuntimeError, "raw mode is not configured: no ansible version probe")
+		}
+	} else if cfg.RawGrant != "" {
+		return errorf(mcpwire.CodeCommandInvalid, "--raw-grant is only valid with --mode %s", mcpwire.ModeRaw)
 	}
 	id, err := newSessionID()
 	if err != nil {
@@ -163,24 +181,62 @@ func RunSession(ctx context.Context, cfg *Config) error {
 		return errorf(mcpwire.CodeRuntimeError, "create audit directory: %v", err)
 	}
 
-	line, err := mcpwire.FormatReady(mcpwire.Ready{
+	// A raw session is authorized here, after the snapshot (the grant names
+	// its digest) and before the ready line: the grant is verified, the
+	// start recorded and the grant claimed, or the session does not exist and
+	// the client never sees a ready line. Verification reads only files on
+	// the deploy node and the inventory generated from the snapshot, never
+	// anything the client sent besides the snapshot the grant must match.
+	var gate *rawgrant.Gate
+	if cfg.Mode == mcpwire.ModeRaw {
+		if gate, err = startRawGate(ctx, cfg, id, manifest, binarySum, filepath.Join(configDir, "inventory.yml")); err != nil {
+			return err
+		}
+	}
+	endGate := func(why string) {
+		if gate == nil {
+			return
+		}
+		if err := gate.End(why); err != nil {
+			fmt.Fprintf(cfg.Stderr, "pilot mcp remote: session %s: the audit trail is incomplete: %v\n", id, err)
+		}
+	}
+
+	hello := mcpwire.Ready{
 		Protocol: mcpwire.Protocol, SessionID: id, Mode: cfg.Mode, Env: cfg.Env,
 		CommitSHA: manifest.Source.CommitSHA, ContentDigest: manifest.ContentDigest,
 		Files: len(manifest.Files), PilotBinarySHA256: binarySum,
-	})
+	}
+	if gate != nil {
+		hello.RawGrant, hello.RawNotAfter = gate.GrantID(), gate.NotAfter().UTC().Format(time.RFC3339)
+	}
+	line, err := mcpwire.FormatReady(hello)
 	if err != nil {
+		endGate("error")
 		return errorf(mcpwire.CodeRuntimeError, "ready line: %v", err)
 	}
 	if _, err := io.WriteString(cfg.Stdout, line); err != nil {
+		endGate("error")
 		return errorf(mcpwire.CodeRuntimeError, "write ready line: %v", err)
 	}
 	ready = true
-	fmt.Fprintf(cfg.Stderr, "pilot mcp remote: session %s ready (%s, %s, commit %s)\n", id, cfg.Mode, cfg.Env, manifest.Source.CommitSHA)
+	if gate != nil {
+		fmt.Fprintf(cfg.Stderr, "pilot mcp remote: session %s ready (%s, %s, commit %s, grant %s until %s)\n", id, cfg.Mode, cfg.Env, manifest.Source.CommitSHA, hello.RawGrant, hello.RawNotAfter)
+	} else {
+		fmt.Fprintf(cfg.Stderr, "pilot mcp remote: session %s ready (%s, %s, commit %s)\n", id, cfg.Mode, cfg.Env, manifest.Source.CommitSHA)
+	}
 
 	serveCtx := ctx
 	if cfg.MaxSessionDuration > 0 {
 		var cancel context.CancelFunc
 		serveCtx, cancel = context.WithTimeout(ctx, cfg.MaxSessionDuration)
+		defer cancel()
+	}
+	if gate != nil {
+		// A raw session ends when its grant does, whatever the maximum
+		// session duration is.
+		var cancel context.CancelFunc
+		serveCtx, cancel = context.WithDeadline(serveCtx, gate.NotAfter())
 		defer cancel()
 	}
 	serveErr := cfg.Serve(serveCtx, ServeOptions{
@@ -189,8 +245,11 @@ func RunSession(ctx context.Context, cfg *Config) error {
 		AuditDir:          cfg.auditDir(),
 		DiagnoseInventory: filepath.Join(configDir, "inventory.yml"),
 		AllowWrite:        cfg.Mode == mcpwire.ModeEdit,
+		Mode:              cfg.Mode,
+		Raw:               gate,
 		Transport:         &mcp.IOTransport{Reader: io.NopCloser(br), Writer: nopWriteCloser{cfg.Stdout}},
 	})
+	endGate(rawEndReason(ctx, serveErr))
 	finishSession(cfg, dir, state)
 	if serveErr != nil && !errors.Is(serveErr, io.EOF) && !errors.Is(serveErr, context.Canceled) {
 		if errors.Is(serveErr, context.DeadlineExceeded) {
@@ -200,6 +259,55 @@ func RunSession(ctx context.Context, cfg *Config) error {
 		return errorf(mcpwire.CodeRuntimeError, "serve: %v", serveErr)
 	}
 	return nil
+}
+
+// startRawGate verifies and claims the session's grant (rawgrant.Start) and
+// maps a refusal to the wire error a client reads as "the deploy node did not
+// authorize this": RAW_NOT_AUTHORIZED with the reason code first. A failure to
+// record the trail or to claim is not a refusal of the grant, but the session
+// does not start either.
+func startRawGate(ctx context.Context, cfg *Config, id string, manifest *mcpwire.Manifest, binarySum, inventory string) (*rawgrant.Gate, error) {
+	hosts, err := cfg.NewHostResolver(inventory)
+	if err != nil {
+		return nil, errorf(mcpwire.CodeRuntimeError, "raw session not started: inventory resolver: %v", err)
+	}
+	gate, err := rawgrant.Start(ctx, rawgrant.Config{
+		Env: cfg.Env, SessionID: id, GrantID: cfg.RawGrant,
+		ContentDigest: manifest.ContentDigest, CommitSHA: manifest.Source.CommitSHA,
+		PilotBinarySHA256: binarySum, ClientUser: manifest.ClientUser,
+		VaultDir: cfg.VaultDir, DataDir: cfg.DataDir, Hosts: hosts, AnsibleVersion: cfg.AnsibleVersion, Now: cfg.Now,
+	})
+	if err == nil {
+		return gate, nil
+	}
+	var deny *rawgrant.DenyError
+	if errors.As(err, &deny) {
+		msg := deny.Error()
+		if deny.AuditErr != nil {
+			msg += " (the refusal could not be recorded: " + deny.AuditErr.Error() + ")"
+		}
+		return nil, errorf(mcpwire.CodeRawNotAuthorized, "%s", msg)
+	}
+	return nil, errorf(mcpwire.CodeRuntimeError, "raw session not started: %v", err)
+}
+
+// rawEndReason is why a raw session's trail says it ended: the agent
+// disconnected, the session ran out of time (the maximum duration or the
+// grant's end), this process was told to stop, or the server failed.
+func rawEndReason(parent context.Context, serveErr error) string {
+	switch {
+	case serveErr == nil, errors.Is(serveErr, io.EOF):
+		return "client_disconnect"
+	case errors.Is(serveErr, context.DeadlineExceeded):
+		return "max_duration"
+	case errors.Is(serveErr, context.Canceled):
+		if parent.Err() != nil {
+			return "shutdown"
+		}
+		return "client_disconnect"
+	default:
+		return "error"
+	}
 }
 
 // checkSnapshotContent runs the checks on a snapshot's files once they are

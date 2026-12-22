@@ -30,6 +30,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/childproc"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/delivery"
@@ -941,27 +942,35 @@ func promptSeaweedfsS3Config(out io.Writer, stage string) ([]string, error) {
 // fqdnForGroupHost finds it safe to (target enrolled as freeipa-client,
 // every one of consumerGroups already resolving via freeipa-dns-client) —
 // see that function's doc comment for the exact eligibility rule.
-func resolveGroupHost(snapshot deployInventorySnapshot, group, varName string, consumerGroups []string) (host string, ok bool) {
-	ip, ipOK := parseGroupHostFromInventoryList(snapshot.Raw, group)
+//
+// The value goes into an `-e key=value` extra var, which Ansible evaluates, so a
+// host whose ansible_host is stored as an `!unsafe` literal that looks like a
+// template is refused with a *ansibleliteral.RefusedLiteral (issue #633: the
+// literal must not be washed back into a template); err is nil otherwise.
+func resolveGroupHost(snapshot deployInventorySnapshot, group, varName string, consumerGroups []string) (host string, ok bool, err error) {
+	ip, ipOK, err := parseGroupHostFromInventoryList(snapshot.Raw, group)
+	if err != nil {
+		return "", false, err
+	}
 	if !ipOK {
-		return "", false
+		return "", false, nil
 	}
 	if !noFQDNUpgradeVars[varName] {
 		if fqdn, fqdnOK := fqdnForGroupHost(snapshot.Raw, group, consumerGroups); fqdnOK {
-			return fqdn, true
+			return fqdn, true, nil
 		}
 	}
-	return ip, true
+	return ip, true, nil
 }
 
 // parseGroupHostFromInventoryList pulls the first host of the named group
 // (and its ansible_host, if set) out of `ansible-inventory --list`'s JSON.
 // Split out from resolveGroupHost so the parsing logic is testable without
 // shelling out to ansible-inventory.
-func parseGroupHostFromInventoryList(listJSON, group string) (host string, ok bool) {
+func parseGroupHostFromInventoryList(listJSON, group string) (host string, ok bool, err error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(listJSON), &raw); err != nil {
-		return "", false
+		return "", false, nil
 	}
 
 	var groupData struct {
@@ -969,10 +978,10 @@ func parseGroupHostFromInventoryList(listJSON, group string) (host string, ok bo
 	}
 	groupJSON, present := raw[group]
 	if !present {
-		return "", false
+		return "", false, nil
 	}
 	if err := json.Unmarshal(groupJSON, &groupData); err != nil || len(groupData.Hosts) == 0 {
-		return "", false
+		return "", false, nil
 	}
 
 	var meta struct {
@@ -980,12 +989,16 @@ func parseGroupHostFromInventoryList(listJSON, group string) (host string, ok bo
 	}
 	if err := json.Unmarshal(raw["_meta"], &meta); err == nil {
 		if hv, ok := meta.HostVars[groupData.Hosts[0]]; ok {
-			if ah, ok := hv["ansible_host"].(string); ok && ah != "" {
-				return ah, true
+			ah, found, refusal := ansibleliteral.VarForEvaluation(groupData.Hosts[0], "ansible_host", hv["ansible_host"])
+			if refusal != nil {
+				return "", false, refusal
+			}
+			if found && ah != "" {
+				return ah, true, nil
 			}
 		}
 	}
-	return groupData.Hosts[0], true
+	return groupData.Hosts[0], true, nil
 }
 
 // freeipaClientGroup / freeipaDNSClientGroup name the two independent
@@ -1046,8 +1059,10 @@ func fqdnForGroupHost(listJSON, targetGroup string, consumerGroups []string) (fq
 	if err := json.Unmarshal(raw["_meta"], &meta); err != nil {
 		return "", false
 	}
-	domain, _ := meta.HostVars[targetHost]["freeipa_domain"].(string)
-	if domain == "" {
+	// A template-shaped literal domain is not used (the address stays the plain
+	// ansible_host): the FQDN would be passed on as an evaluated extra var.
+	domain, _, domainErr := ansibleliteral.VarForEvaluation(targetHost, "freeipa_domain", meta.HostVars[targetHost]["freeipa_domain"])
+	if domainErr != nil || domain == "" {
 		return "", false
 	}
 	return targetHost + "." + domain, true
@@ -1142,6 +1157,21 @@ func autoHostVarConsumerGroups(varName string) []string {
 // single-component wizard has — before 2026-07-17 only the latter offered
 // it, and a site-wide deploy silently relied on the user hand-typing every
 // cross-role -e.
+// siteAutoHostVarCandidate is what the site-wide wizard offers for av: the host
+// the inventory names for it, unless group_vars already holds a real value. A
+// host whose address is a template-shaped `!unsafe` literal is an error
+// (resolveGroupHost), not a candidate: the offer becomes an `-e key=value`.
+func siteAutoHostVarCandidate(snapshot deployInventorySnapshot, workspaceDir string, av autoHostVar) (host string, ok bool, err error) {
+	host, ok, err = resolveGroupHost(snapshot, av.Group, av.Var, autoHostVarConsumerGroups(av.Var))
+	if err != nil || !ok {
+		return "", false, err
+	}
+	if configured, cfgErr := groupVarsKeyAlreadyConfigured(workspaceDir, av.Var); cfgErr == nil && configured {
+		return "", false, nil
+	}
+	return host, true, nil
+}
+
 func siteAutoHostVars() []autoHostVar {
 	seen := make(map[string]bool)
 	var out []autoHostVar
@@ -1171,7 +1201,11 @@ func promptAutoHostVar(out io.Writer, snapshot deployInventorySnapshot, workspac
 	if configured, err := groupVarsKeyAlreadyConfigured(workspaceDir, av.Var); err == nil && configured {
 		return nil, nil
 	}
-	if host, ok := resolveGroupHost(snapshot, av.Group, av.Var, consumerGroups); ok {
+	host, ok, resolveErr := resolveGroupHost(snapshot, av.Group, av.Var, consumerGroups)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	if ok {
 		q := fmt.Sprintf("偵測到這份 inventory 的 %s：%s，這次要用它嗎？(-e %s=%s)", av.Label, host, av.Var, host)
 		if runConfirmPrompt("auto_host_var."+av.Var+".use_detected", q, true) {
 			return []string{av.Var + "=" + host}, nil
@@ -3194,6 +3228,12 @@ func autoFillFreeIPAClientHostsIntoRoster(ctx context.Context, out io.Writer, se
 		return inventory.AutoFillFreeIPAClientRosterHosts(filepath.Dir(inv), rosterPath)
 	})
 	if err != nil {
+		var refused *ansibleliteral.RefusedLiteral
+		if errors.As(err, &refused) {
+			// Not a failure to be waved through: the roster would have received a
+			// template-shaped literal as plain text. Nothing was written.
+			return err
+		}
 		fmt.Fprintf(out, "⚠ roster 自動補完主機失敗（不影響本次部署）: %v\n", err)
 		return nil
 	}
@@ -3720,11 +3760,11 @@ func runSiteDeploy(ctx context.Context, runner *ansible.Runner, out io.Writer, i
 	workspaceDir := filepath.Dir(inv)
 	var acceptedAutoHostVars []acceptedAutoHostVar
 	for _, av := range siteAutoHostVars() {
-		host, ok := resolveGroupHost(snapshot, av.Group, av.Var, autoHostVarConsumerGroups(av.Var))
-		if !ok {
-			continue
+		host, ok, resolveErr := siteAutoHostVarCandidate(snapshot, workspaceDir, av)
+		if resolveErr != nil {
+			return resolveErr
 		}
-		if configured, cfgErr := groupVarsKeyAlreadyConfigured(workspaceDir, av.Var); cfgErr == nil && configured {
+		if !ok {
 			continue
 		}
 		q := fmt.Sprintf("偵測到這份 inventory 的 %s：%s，這次要用它嗎？(-e %s=%s)", av.Label, host, av.Var, host)

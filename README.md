@@ -333,15 +333,27 @@ lets a coding agent use the MCP server above on a deploy node. It fetches the
 configuration from GitHub with the user's own Git credentials, runs one
 `docker run <repo>:<tag> pilot mcp remote session …` on the deploy node over
 SSH, sends the snapshot, then relays MCP over stdio. Secrets stay in the
-deploy node's `.vault`, mounted read-only; sessions are `observe` or `edit`,
-never raw, active or repair. Spec:
-`docs/superpowers/specs/2026-10-30-pilot-mcp-remote-access-spec.md`; setup and
-troubleshooting: `docs/runbooks/mcp-remote-access.md`.
+deploy node's `.vault`, mounted read-only. The default sessions are `observe`
+and `edit`, which never offer raw, active or repair tools. `raw` is a third,
+opt-in mode: it is off unless the deploy node itself verifies a signed,
+one-use, time-limited grant for that session, and it adds a tool that runs a
+caller-supplied command on a managed host (it can change the host); active and
+repair tools are never offered. The command is handed to Ansible as data, never
+as `-a` text that Ansible would read on the deploy node (Jinja, `key=value`
+options and a JSON object are not evaluated; `$NAME`, `${NAME}`, a leading `~`
+and a leading `~user` are still expanded by the managed host's command module),
+and raw refuses only a command that cannot be carried that way (over 16384
+bytes, a NUL byte or not UTF-8: `command_refused`, nothing is run; an empty
+command is `invalid_param`, also not run and not recorded) and starts only on a
+supported ansible-core series. See the runbook before using it. Spec:
+`docs/superpowers/specs/2026-10-30-pilot-mcp-remote-access-spec.md`; setup,
+raw-mode authorization and troubleshooting:
+`docs/runbooks/mcp-remote-access.md`.
 
 | Command | Appropriate use |
 |---|---|
-| `pilot-mcp connect --profile <name> [--image <repo>:<tag>]` | Run by the coding agent as its MCP server command. |
-| `pilot-mcp doctor --profile <name>` | Check the profile, Git, SSH, the image and an MCP handshake. |
+| `pilot-mcp connect --profile <name> [--image <repo>:<tag>] [--raw-grant <id>]` | Run by the coding agent as its MCP server command. `--raw-grant` is required by a `mode: raw` profile and refused by the others; each grant starts one session. |
+| `pilot-mcp doctor --profile <name>` | Check the profile, Git, SSH, the image and an MCP handshake (a raw profile checks the image's modes instead, and spends no grant). |
 | `pilot-mcp changes --profile <name> --into <clone>` | Write an ended edit session's changes into a clean clone for review; it never commits or pushes. |
 | `pilot mcp remote …` | Runs inside the container; started by `pilot-mcp`, not by hand. |
 

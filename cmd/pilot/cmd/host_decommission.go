@@ -677,6 +677,23 @@ func buildHostDecommissionProviders(dir, hostName string, catalog contract.Catal
 		return empty, nil
 	}
 
+	// Both the roster path and ipa_client_fqdn become `-e` extra vars of the
+	// playbooks below, which Ansible evaluates: they are read through the choke
+	// point that refuses a template-shaped `!unsafe` literal (issue #633).
+	rosterPath, err := decommission.RosterPathFor(dir, hf.Hosts, *host)
+	if err != nil {
+		return nil, err
+	}
+	retirementFQDN, err := host.ExtraForEvaluation("ipa_client_fqdn")
+	if err != nil {
+		return nil, err
+	}
+	if retirementFQDN != "" {
+		if _, err := providers.CanonicalFreeIPAFQDN(retirementFQDN); err != nil {
+			return nil, fmt.Errorf("host %q: ipa_client_fqdn is not a canonical FQDN (a dotted DNS name made of letters, digits and '-'); fix the value in hosts.yml (the text is not repeated)", host.Name)
+		}
+	}
+
 	invPath := filepath.Join(dir, "inventory.yml")
 	if _, err := autoRegenerateInventoryFromHosts(out, invPath); err != nil {
 		return nil, fmt.Errorf("regenerate inventory.yml for host decommission: %w", err)
@@ -684,8 +701,6 @@ func buildHostDecommissionProviders(dir, hostName string, catalog contract.Catal
 	if _, statErr := os.Stat(invPath); statErr != nil {
 		return empty, nil
 	}
-
-	rosterPath := decommission.RosterPathFor(dir, hf.Hosts, *host)
 
 	// Every other ansible.Runner caller (pilot deploy/reconcile/edit/mcp)
 	// goes through prepareDeployAnsibleRuntime first, which MkdirAlls a
@@ -721,13 +736,6 @@ func buildHostDecommissionProviders(dir, hostName string, catalog contract.Catal
 	retirementStage, err := scope.Stage([]string{hostName})
 	if err != nil {
 		return nil, err
-	}
-	var retirementFQDN string
-	for _, host := range hf.Hosts {
-		if host.Name == hostName {
-			retirementFQDN = host.Extra["ipa_client_fqdn"]
-			break
-		}
 	}
 
 	freeipaClient := providers.NewFreeIPAClientProvider(providers.FreeIPAClientProviderConfig{

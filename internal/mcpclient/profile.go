@@ -22,7 +22,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Profile is one entry of profiles.yaml.
+// Profile is one entry of profiles.yaml. Mode raw only says this profile
+// asks for a raw session; it grants nothing. The deploy node starts one
+// only for a grant it verified itself, and the grant id comes from
+// `pilot-mcp connect --raw-grant`, never from the profile.
 type Profile struct {
 	Source   SourceConfig  `yaml:"source"`
 	Target   TargetConfig  `yaml:"target"`
@@ -176,7 +179,7 @@ func (p Profile) Validate() error {
 		}
 	}
 	if !mcpwire.ValidMode(p.Mode) {
-		return fmt.Errorf("mode must be %s or %s", mcpwire.ModeObserve, mcpwire.ModeEdit)
+		return fmt.Errorf("mode must be %s, %s or %s", mcpwire.ModeObserve, mcpwire.ModeEdit, mcpwire.ModeRaw)
 	}
 	for name, v := range map[string]int{"git_seconds": p.Timeouts.GitSeconds, "ssh_seconds": p.Timeouts.SSHSeconds, "startup_seconds": p.Timeouts.StartupSeconds} {
 		if v < 1 || v > 3600 {

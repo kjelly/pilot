@@ -75,12 +75,7 @@ func MonitoringTargetDiagnosisSteps(profile DiagnosticProfile, target, window st
 			"__TOPN__", fmt.Sprintf("%d", topN),
 		).Replace(q.PromQL)
 		url := fmt.Sprintf("http://127.0.0.1:%d/api/v1/query", thanosQueryPort)
-		steps = append(steps, Step{
-			ID:          q.Name,
-			Description: q.Description,
-			Module:      "command",
-			Command:     curlQueryCommand(url, [][2]string{{"query", query}}),
-		})
+		steps = append(steps, curlQueryStep(q.Name, q.Description, url, [][2]string{{"query", query}}))
 	}
 	return steps
 }

@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kjelly/pilot/internal/networkcheck"
 )
@@ -22,7 +24,13 @@ func ValidateHost(resolved networkcheck.ResolvedInventory, host string) error {
 	// collision expands to the group's hosts, and pattern syntax can fan out.
 	_, group := resolved.GroupHosts[host]
 	_, ipErr := netip.ParseAddr(host)
-	if host == "" || host == "all" || host == "ungrouped" || group || strings.ContainsAny(host, "*?[]!,&~ \t\r\n") || (strings.Contains(host, ":") && ipErr != nil) {
+	// `ansible <host> ...` reads its host argument as a pattern and, on this
+	// node, templates it: Jinja delimiters ({ and }, so no {{, {% or {#; # is
+	// refused with them), a leading - (an option) and a leading @ (a host list
+	// file) are refused along with the pattern characters. A % on its own is
+	// not a delimiter and stays (an IPv6 zone id: fe80::1%eth0).
+	hasControl := strings.IndexFunc(host, unicode.IsControl) >= 0 || !utf8.ValidString(host)
+	if hasControl || host == "" || host == "all" || host == "ungrouped" || group || strings.ContainsAny(host, "*?[]!,&~{}# \t\r\n") || strings.HasPrefix(host, "-") || strings.HasPrefix(host, "@") || (strings.Contains(host, ":") && ipErr != nil) {
 		return fmt.Errorf("host %q is not an unambiguous inventory host", host)
 	}
 	if !slices.Contains(resolved.Hosts(), host) {

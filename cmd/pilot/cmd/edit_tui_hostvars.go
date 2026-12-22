@@ -29,8 +29,15 @@ import (
 	"github.com/kjelly/pilot/internal/tui"
 )
 
-func hostVarsPath(dir, name string) string {
-	return filepath.Join(dir, "host_vars", name+".yml")
+// hostVarsPath is the path of host_vars/<name>.yml: the file name is built by
+// inventory.HostVarsFileName, which refuses a host name that is not a plain name
+// (so it can never be a path or end a line of a generated skeleton).
+func hostVarsPath(dir, name string) (string, error) {
+	file, err := inventory.HostVarsFileName(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "host_vars", file), nil
 }
 
 // loadOrScaffoldHostVarsDoc loads host_vars/<h.Name>.yml, scaffolding it from
@@ -38,7 +45,10 @@ func hostVarsPath(dir, name string) string {
 // with a nil error means h's current roles need no host_vars key at all —
 // callers decide their own fallback for that case.
 func loadOrScaffoldHostVarsDoc(dir string, h *inventory.Host) (path string, doc *groupvars.Doc, banner string, err error) {
-	dst := hostVarsPath(dir, h.Name)
+	dst, perr := hostVarsPath(dir, h.Name)
+	if perr != nil {
+		return "", nil, "", perr
+	}
 	if _, statErr := os.Stat(dst); statErr != nil {
 		if !os.IsNotExist(statErr) {
 			return "", nil, "", fmt.Errorf("stat %s: %w", dst, statErr)
@@ -84,7 +94,10 @@ func newHostVarsKeys(before, after []string) []string {
 // completeness.go) reads a value from: hosts.yml's per-host extra vars, or
 // host_vars/<h.Name>.yml.
 func missingHostVarsKeys(dir string, h inventory.Host, keys []string) []string {
-	fileValues, _ := readYAMLMap(hostVarsPath(dir, h.Name))
+	var fileValues map[string]any
+	if hvPath, err := hostVarsPath(dir, h.Name); err == nil {
+		fileValues, _ = readYAMLMap(hvPath)
+	}
 	var missing []string
 	for _, k := range keys {
 		if strings.TrimSpace(h.Extra[k]) != "" {
@@ -170,7 +183,7 @@ func pushForcedHostVarsPromptChain(r *editRouterModel, dir, path string, hf *inv
 		return r.transitionTo(r.uiFactory().Input(spec), prompt, func(r *editRouterModel, s screen) tea.Cmd {
 			m := s.(tui.InputScreen)
 			if !m.Canceled() {
-				if err := doc.SetValue(e.Line, m.Value()); err != nil {
+				if err := doc.SetValueWith(e.Line, m.Value(), r.literalPolicy(hvPath)); err != nil {
 					r.err = err
 					return nil
 				}
@@ -311,7 +324,7 @@ func pushHostVarsEditValue(r *editRouterModel, dir, path string, hf *inventory.H
 		if m.Canceled() {
 			return pushHostVarsEntryMenu(r, dir, path, hf, name, hvPath, doc, e, dirty)
 		}
-		if err := doc.SetValue(e.Line, m.Value()); err != nil {
+		if err := doc.SetValueWith(e.Line, m.Value(), r.literalPolicy(hvPath)); err != nil {
 			r.err = err
 			return nil
 		}

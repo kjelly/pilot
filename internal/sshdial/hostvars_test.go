@@ -420,3 +420,19 @@ func TestThePlaceholderTheseRowsUseIsTheOneTheCodeReads(t *testing.T) {
 		t.Fatalf("the test rows use %q but ansible.MaskPlaceholder is %q", printed, ansible.MaskPlaceholder)
 	}
 }
+
+// An ansible_user stored as an `!unsafe` literal is printed as {"__ansible_unsafe": ...};
+// the dial reads the user, address and key it names, as it did before the tag.
+func TestTargetFromHostVarsReadsUnsafeLiterals(t *testing.T) {
+	lit := func(s string) map[string]any { return map[string]any{"__ansible_unsafe": s} }
+	got, err := TargetFromHostVars("h", map[string]any{
+		"ansible_connection": "ssh", "ansible_host": lit("192.0.2.9"), "ansible_user": lit("ops"), "ansible_port": 22,
+		"ansible_ssh_private_key_file": lit("/keys/id"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Host != "192.0.2.9" || got.User != "ops" || got.IdentityFile != "/keys/id" {
+		t.Fatalf("target = %+v", got)
+	}
+}

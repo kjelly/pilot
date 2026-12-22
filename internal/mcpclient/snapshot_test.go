@@ -299,7 +299,7 @@ func TestBuildSnapshotRefusesOversizedFilesAndSubmodules(t *testing.T) {
 
 func TestDockerCommands(t *testing.T) {
 	tgt := TargetConfig{Docker: "docker", Env: "prod", EnvRoot: "/srv/env"}
-	session := strings.Join(sessionCommand(tgt, "pilot-cli:latest", "observe"), " ")
+	session := strings.Join(sessionCommand(tgt, "pilot-cli:latest", "observe", ""), " ")
 	want := "docker run --rm -i --init --pull never --log-driver none --cap-drop ALL --security-opt no-new-privileges " +
 		"--mount type=bind,source=/srv/env/prod/.vault,target=/pilot/vault,readonly " +
 		"--mount type=bind,source=/srv/env/prod/.pilot-data,target=/pilot/data " +
@@ -315,12 +315,27 @@ func TestDockerCommands(t *testing.T) {
 	if !strings.Contains(strings.Join(versionCommand(tgt, "pilot-cli:v2"), " "), "--network host --entrypoint /usr/local/bin/pilot pilot-cli:v2 mcp remote version") {
 		t.Fatal("version command missing --network host")
 	}
-	for _, argv := range [][]string{sessionCommand(tgt, "pilot-cli:latest", "edit"), changesCommand(tgt, "pilot-cli:latest", "x")} {
+	for _, argv := range [][]string{sessionCommand(tgt, "pilot-cli:latest", "edit", ""), changesCommand(tgt, "pilot-cli:latest", "x")} {
 		for _, a := range argv {
 			if a == "-e" || a == "--env-file" || strings.HasPrefix(a, "-e=") {
 				t.Fatalf("docker command passes environment: %v", argv)
 			}
 		}
+	}
+	// Only a raw session carries --raw-grant, and the docker command still
+	// passes no environment and mounts nothing new for it.
+	grant := strings.Repeat("0a", 16)
+	raw := strings.Join(sessionCommand(tgt, "pilot-cli:latest", "raw", grant), " ")
+	if !strings.HasSuffix(raw, "mcp remote session --protocol v1 --mode raw --env prod --raw-grant "+grant) {
+		t.Fatalf("raw session command = %s", raw)
+	}
+	for _, mode := range []string{"observe", "edit"} {
+		if strings.Contains(strings.Join(sessionCommand(tgt, "pilot-cli:latest", mode, grant), " "), "--raw-grant") {
+			t.Fatalf("a %s session carries --raw-grant", mode)
+		}
+	}
+	if strings.Count(raw, "--mount") != 2 || strings.Contains(raw, " -e ") || strings.Contains(raw, "--env-file") {
+		t.Fatalf("raw session command changed what the container gets: %s", raw)
 	}
 	quoted, err := shellJoin([]string{"docker", "run", "--mount", "type=bind,source=/a,target=/b,readonly"})
 	if err != nil || quoted != "'docker' 'run' '--mount' 'type=bind,source=/a,target=/b,readonly'" {

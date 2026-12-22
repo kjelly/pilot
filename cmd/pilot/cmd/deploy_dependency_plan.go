@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/delivery"
 )
@@ -301,7 +302,14 @@ func completeDependencyBindingVars(catalog contract.Catalog, component contract.
 			return nil, fmt.Errorf("binding %q needs exactly one inventory provider host; got %d", binding.Input, len(hosts))
 		}
 		address := hosts[0]
-		if v, ok := hostVars[hosts[0]]["ansible_host"].(string); ok && v != "" {
+		// The address goes into an -e key=value, which Ansible evaluates: a literal
+		// stored to keep a template from being evaluated must not be handed to it
+		// as text it will evaluate.
+		v, found, refusal := ansibleliteral.VarForEvaluation(hosts[0], "ansible_host", hostVars[hosts[0]]["ansible_host"])
+		if refusal != nil {
+			return nil, fmt.Errorf("binding %q: %w", binding.Input, refusal)
+		}
+		if found && v != "" {
 			address = v
 		}
 		vars = append(vars, binding.Input+"="+address)

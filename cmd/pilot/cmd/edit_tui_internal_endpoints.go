@@ -38,6 +38,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 	"github.com/kjelly/pilot/internal/inventory"
 	"github.com/kjelly/pilot/internal/tui"
@@ -267,7 +268,7 @@ func pushInternalEndpointSuggestMenu(r *editRouterModel, dir, path string) tea.C
 				rejected = append(rejected, fmt.Sprintf("%s：%s", c.FQDN, formatIEPViolations(violations)))
 				continue
 			}
-			if err := inventory.AppendInternalEndpoint(path, c.Manifest); err != nil {
+			if err := inventory.AppendInternalEndpointWith(path, c.Manifest, r.literalPolicy(path)); err != nil {
 				r.err = fmt.Errorf("write %s: %w", path, err)
 				return nil
 			}
@@ -380,7 +381,7 @@ func pushInternalEndpointAddTargetHost(r *editRouterModel, dir, path, fqdn, zone
 		if len(violations) > 0 {
 			return pushInternalEndpointsMenu(r, dir, path, formatIEPViolations(violations))
 		}
-		if err := inventory.AppendInternalEndpoint(path, endpoint); err != nil {
+		if err := inventory.AppendInternalEndpointWith(path, endpoint, r.literalPolicy(path)); err != nil {
 			r.err = fmt.Errorf("write %s: %w", path, err)
 			return nil
 		}
@@ -443,7 +444,7 @@ func pushInternalEndpointDetail(r *editRouterModel, dir, path, fqdn, banner stri
 // and simulates-then-writes exactly like pushInternalEndpointAddTargetHost's
 // own gate chain (Simulate first, only write once it reports no
 // violations) — the internal-endpoint counterpart of dnsApplyZoneEdit.
-func iepApplyEdit(dir, path, fqdn string, mutate func(map[string]any)) (banner string, err error) {
+func iepApplyEdit(dir, path, fqdn string, policy ansibleliteral.Policy, mutate func(map[string]any)) (banner string, err error) {
 	fields, found, err := inventory.InternalEndpointManifestEndpoint(path, fqdn)
 	if err != nil {
 		return "", err
@@ -460,14 +461,14 @@ func iepApplyEdit(dir, path, fqdn string, mutate func(map[string]any)) (banner s
 	if len(violations) > 0 {
 		return formatIEPViolations(violations), nil
 	}
-	if err := inventory.SetInternalEndpoint(path, fqdn, updated); err != nil {
+	if err := inventory.SetInternalEndpointWith(path, fqdn, updated, policy); err != nil {
 		return "", err
 	}
 	return "✅ 已更新", nil
 }
 
 func pushInternalEndpointEditDetail(r *editRouterModel, dir, path, fqdn string, mutate func(map[string]any)) tea.Cmd {
-	banner, err := iepApplyEdit(dir, path, fqdn, mutate)
+	banner, err := iepApplyEdit(dir, path, fqdn, r.literalPolicy(path), mutate)
 	if err != nil {
 		r.err = err
 		return nil
@@ -854,7 +855,7 @@ func pushInternalEndpointTLSModeField(r *editRouterModel, dir, path, fqdn string
 			return pushInternalEndpointTLSMenu(r, dir, path, fqdn, "")
 		}
 		value := iepTLSModeChoices[m.Selected()]
-		banner, err := iepApplyEdit(dir, path, fqdn, func(f map[string]any) {
+		banner, err := iepApplyEdit(dir, path, fqdn, r.literalPolicy(path), func(f map[string]any) {
 			if value == "disabled" {
 				f["tls"] = map[string]any{"mode": "disabled"}
 				return

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -45,6 +46,15 @@ type Host struct {
 	// only reaches generated inventory as `pilot_annotations` and,
 	// post-enrollment, FreeIPA `userClass`/`nshostlocation` (spec.md §6-8).
 	Annotations map[string]string
+	// Literal records which of the host's string values are stored as `!unsafe`
+	// literals (data Ansible never evaluates as a template). The keys are the
+	// source-file field names ("ansible_host", "ansible_user",
+	// "ansible_ssh_private_key_file", "env", "deployment_availability",
+	// "ssh_recording"), "extra:<key>" and "annotation:<key>". Parse fills it
+	// from the file, Render and Generate write it back, and nothing but
+	// ApplyLiteralPolicy changes what it holds when a value changes
+	// (internal/ansibleliteral, issue #633).
+	Literal map[string]bool
 }
 
 // EffectiveDeploymentAvailability returns h's deployment availability
@@ -86,6 +96,9 @@ func (d DeploymentAvailability) Valid() bool {
 type HostsFile struct {
 	Vars  map[string]string
 	Hosts []Host
+	// VarsLiteral records which Vars values are stored as `!unsafe` literals
+	// (see Host.Literal).
+	VarsLiteral map[string]bool
 }
 
 // rawHostsFile mirrors the YAML shape before typed extraction —
@@ -104,6 +117,11 @@ func Parse(data []byte) (*HostsFile, error) {
 		return nil, fmt.Errorf("inventory: parse source file: %w", err)
 	}
 	hf := &HostsFile{Vars: raw.Vars}
+	varsLiteral, hostsLiteral, err := literalBits(data)
+	if err != nil {
+		return nil, fmt.Errorf("inventory: parse source file: %w", err)
+	}
+	hf.VarsLiteral = varsLiteral
 	names := make([]string, 0, len(raw.Hosts))
 	for name := range raw.Hosts {
 		names = append(names, name)
@@ -111,7 +129,7 @@ func Parse(data []byte) (*HostsFile, error) {
 	sort.Strings(names)
 	for _, name := range names {
 		fields := raw.Hosts[name]
-		h := Host{Name: name, Extra: map[string]string{}, Annotations: map[string]string{}}
+		h := Host{Name: name, Extra: map[string]string{}, Annotations: map[string]string{}, Literal: hostsLiteral[name]}
 		for k, v := range fields {
 			switch k {
 			case "ansible_host":
@@ -203,6 +221,10 @@ func Lint(hf *HostsFile) []Issue {
 		}
 		seen[h.Name] = true
 
+		if level, msg := ansibleliteral.HostNameFinding(h.Name); level != ansibleliteral.LevelOK {
+			issues = append(issues, Issue{h.Name, string(level), msg})
+		}
+
 		if h.AnsibleHost == "" {
 			issues = append(issues, Issue{h.Name, "error", "ansible_host is empty"})
 		} else if strings.Contains(h.AnsibleHost, "<FILL-ME>") {
@@ -282,7 +304,21 @@ func hasRole(roles []string, role string) bool {
 // Picks the first freeipa-server host in sorted name order for determinism
 // if more than one somehow carries a value.
 func deriveFreeIPAReplicaRoster(hosts []Host) map[string]string {
+	roster, _ := deriveFreeIPAReplicaRosterSource(hosts)
+	return roster
+}
+
+// derivedRosterIsLiteral reports whether the freeipa_roster_file value
+// deriveFreeIPAReplicaRoster copies onto the replicas is a `!unsafe` literal on
+// the host it was copied from: a copy of a literal is a literal.
+func derivedRosterIsLiteral(hosts []Host) bool {
+	_, literal := deriveFreeIPAReplicaRosterSource(hosts)
+	return literal
+}
+
+func deriveFreeIPAReplicaRosterSource(hosts []Host) (map[string]string, bool) {
 	var primaryRoster string
+	var primaryLiteral bool
 	names := make([]string, 0, len(hosts))
 	byName := make(map[string]Host, len(hosts))
 	for _, h := range hosts {
@@ -297,11 +333,12 @@ func deriveFreeIPAReplicaRoster(hosts []Host) map[string]string {
 		}
 		if v := strings.TrimSpace(h.Extra["freeipa_roster_file"]); v != "" && !strings.Contains(v, "<FILL-ME>") {
 			primaryRoster = v
+			primaryLiteral = h.Literal[extraKey("freeipa_roster_file")]
 			break
 		}
 	}
 	if primaryRoster == "" {
-		return nil
+		return nil, false
 	}
 
 	derived := map[string]string{}
@@ -314,7 +351,7 @@ func deriveFreeIPAReplicaRoster(hosts []Host) map[string]string {
 		}
 		derived[h.Name] = primaryRoster
 	}
-	return derived
+	return derived, primaryLiteral
 }
 
 // HasErrors reports whether any issue is severity "error".
@@ -336,6 +373,9 @@ func Generate(hf *HostsFile) (string, error) {
 	if hf == nil {
 		return "", fmt.Errorf("inventory: nil source file")
 	}
+	if err := CheckNames(hf); err != nil {
+		return "", err
+	}
 	if issues := Lint(hf); HasErrors(issues) {
 		var b strings.Builder
 		b.WriteString("inventory: refusing to generate, fix these first:\n")
@@ -348,6 +388,7 @@ func Generate(hf *HostsFile) (string, error) {
 	}
 
 	derivedRoster := deriveFreeIPAReplicaRoster(hf.Hosts)
+	derivedRosterLiteral := derivedRosterIsLiteral(hf.Hosts)
 
 	byRole := map[string][]string{}
 	byEnv := map[string][]string{}
@@ -372,23 +413,23 @@ func Generate(hf *HostsFile) (string, error) {
 
 	sb.WriteString("  hosts:\n")
 	for _, h := range hf.Hosts {
-		fmt.Fprintf(&sb, "    %s:\n", h.Name)
+		fmt.Fprintf(&sb, "    %s:\n", nameKey(ansibleliteral.KindHostName, h.Name))
 		if h.AnsibleHost != "" {
-			fmt.Fprintf(&sb, "      ansible_host: %s\n", quoteScalar(h.AnsibleHost))
+			fmt.Fprintf(&sb, "      ansible_host: %s\n", h.scalar(keyAnsibleHost, h.AnsibleHost))
 		}
 		if h.AnsibleUser != "" {
-			fmt.Fprintf(&sb, "      ansible_user: %s\n", quoteScalar(h.AnsibleUser))
+			fmt.Fprintf(&sb, "      ansible_user: %s\n", h.scalar(keyAnsibleUser, h.AnsibleUser))
 		}
 		if h.SSHKeyFile != "" {
-			fmt.Fprintf(&sb, "      ansible_ssh_private_key_file: %s\n", quoteScalar(h.SSHKeyFile))
+			fmt.Fprintf(&sb, "      ansible_ssh_private_key_file: %s\n", h.scalar(keySSHKeyFile, h.SSHKeyFile))
 		}
 		if h.DeploymentAvailability != "" {
-			fmt.Fprintf(&sb, "      deployment_availability: %s\n", quoteScalar(string(h.DeploymentAvailability)))
+			fmt.Fprintf(&sb, "      deployment_availability: %s\n", h.scalar(keyDeploymentAvailability, string(h.DeploymentAvailability)))
 		}
 		// Always quoted: Ansible parses inventory as YAML 1.1, where a bare
 		// `off` would become boolean false (per-host recording spec §5).
 		if h.SSHRecording != "" {
-			fmt.Fprintf(&sb, "      pilot_ssh_recording: %s\n", quoteScalar(string(h.SSHRecording)))
+			fmt.Fprintf(&sb, "      pilot_ssh_recording: %s\n", h.scalar(keySSHRecording, string(h.SSHRecording)))
 		}
 		extraKeys := make([]string, 0, len(h.Extra))
 		for k := range h.Extra {
@@ -396,10 +437,10 @@ func Generate(hf *HostsFile) (string, error) {
 		}
 		sort.Strings(extraKeys)
 		for _, k := range extraKeys {
-			fmt.Fprintf(&sb, "      %s: %s\n", k, quoteScalar(h.Extra[k]))
+			fmt.Fprintf(&sb, "      %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), h.scalar(extraKey(k), h.Extra[k]))
 		}
 		if v, ok := derivedRoster[h.Name]; ok {
-			fmt.Fprintf(&sb, "      freeipa_roster_file: %s\n", quoteScalar(v))
+			fmt.Fprintf(&sb, "      freeipa_roster_file: %s\n", ansibleliteral.Scalar(v, derivedRosterLiteral))
 		}
 		// Annotations project into their own namespaced host var
 		// (spec.md §6.1/§6.2) rather than flattening into top-level
@@ -409,7 +450,7 @@ func Generate(hf *HostsFile) (string, error) {
 		if len(h.Annotations) > 0 {
 			sb.WriteString("      pilot_annotations:\n")
 			for _, k := range sortedKeys(h.Annotations) {
-				fmt.Fprintf(&sb, "        %s: %s\n", k, quoteScalar(h.Annotations[k]))
+				fmt.Fprintf(&sb, "        %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), h.scalar(annotationKey(k), h.Annotations[k]))
 			}
 		}
 	}
@@ -422,7 +463,7 @@ func Generate(hf *HostsFile) (string, error) {
 		}
 		sort.Strings(varKeys)
 		for _, k := range varKeys {
-			fmt.Fprintf(&sb, "    %s: %s\n", k, quoteScalar(hf.Vars[k]))
+			fmt.Fprintf(&sb, "    %s: %s\n", nameKey(ansibleliteral.KindVarKey, k), ansibleliteral.Scalar(hf.Vars[k], hf.VarsLiteral[k]))
 		}
 	}
 
@@ -462,10 +503,6 @@ func writeGroupHosts(sb *strings.Builder, name string, hosts []string, indent in
 	}
 	fmt.Fprintf(sb, "%s  hosts:\n", pad)
 	for _, h := range hosts {
-		fmt.Fprintf(sb, "%s    %s:\n", pad, h)
+		fmt.Fprintf(sb, "%s    %s:\n", pad, nameKey(ansibleliteral.KindHostName, h))
 	}
-}
-
-func quoteScalar(s string) string {
-	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
 }

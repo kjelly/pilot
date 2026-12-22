@@ -69,6 +69,9 @@ func TestLoadProfileRejects(t *testing.T) {
 		"digest image":         mutate("image: pilot-cli:latest", "image: pilot-cli@sha256:abcd"),
 		"image without tag":    mutate("image: pilot-cli:latest", "image: pilot-cli"),
 		"bad mode":             mutate("mode: observe", "mode: repair"),
+		"raw upper case":       mutate("mode: observe", "mode: RAW"),
+		"raw_grant profile":    mutate("    mode: observe\n", "    mode: raw\n    raw_grant: "+strings.Repeat("0a", 16)+"\n"),
+		"raw_grant target":     mutate("      env: prod\n", "      env: prod\n      raw_grant: "+strings.Repeat("0a", 16)+"\n"),
 		"timeout out of range": mutate("git_seconds: 60", "git_seconds: 99999"),
 		"wrong version":        mutate("version: 1", "version: 2"),
 	}
@@ -87,6 +90,25 @@ func TestLoadProfileRejects(t *testing.T) {
 	}
 	if _, err := LoadProfile(writeProfiles(t, validProfiles, 0o600), "Bad Name"); err == nil {
 		t.Fatal("invalid profile name accepted")
+	}
+}
+
+// The grant id never lives in the profile (the two raw_grant cases above are
+// rejected like any unknown field), so editing the profile file cannot
+// authorize a raw session. Mode raw only asks for one.
+func TestLoadProfileAcceptsRawModeButGrantsNothing(t *testing.T) {
+	raw := strings.Replace(validProfiles, "    mode: observe\n", "    mode: raw\n", 1)
+	p, err := LoadProfile(writeProfiles(t, raw, 0o600), "prod-observe")
+	if err != nil {
+		t.Fatalf("mode raw rejected: %v", err)
+	}
+	if p.Mode != "raw" {
+		t.Fatalf("mode = %q", p.Mode)
+	}
+	// With no --raw-grant no session starts and no ssh runs.
+	o := &Options{ProfileName: "prod-observe", Profile: p}
+	if err := o.checkRawGrant(); !hasCode(err, CodeProfileInvalid) {
+		t.Fatalf("raw profile without a grant: %v", err)
 	}
 }
 

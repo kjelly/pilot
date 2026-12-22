@@ -120,7 +120,7 @@ func TestRunSteps_TimeoutRetainsDecodedFacts(t *testing.T) {
 	runner := func(context.Context, []string, int) (string, int, error) {
 		return string(raw), 2, context.DeadlineExceeded
 	}
-	got := RunSteps(context.Background(), runner, "unused", "localhost", []Step{{ID: "partial"}}, time.Second)[0].Result
+	got := RunSteps(context.Background(), runner, "unused", "localhost", []Step{{ID: "partial", Module: "command", Command: "true"}}, time.Second)[0].Result
 	if !errors.Is(got.RunErr, context.DeadlineExceeded) || got.Stdout != "out" || got.Stderr != "err" || got.RC != 7 || !got.RCKnown {
 		t.Fatalf("timeout facts = %+v", got)
 	}

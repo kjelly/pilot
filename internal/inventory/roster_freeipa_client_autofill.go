@@ -12,6 +12,8 @@
 package inventory
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -67,7 +69,16 @@ func missingFreeIPAClientRosterHosts(dir, path string) ([]rosterHostStub, error)
 
 	domain, _ := RosterDomain(path)
 	if strings.TrimSpace(domain) == "" {
-		domain, _ = FreeIPADomain(dir)
+		// group_vars/freeipa.yml is another file than the roster this writes
+		// into: a freeipa_domain that is a template shaped literal (or not a DNS
+		// name) is refused, because the roster host name built from it is loaded
+		// with include_vars and evaluated (issue #633). A domain that is simply not
+		// there is "no domain": a host whose name is not already an FQDN is skipped.
+		var domainErr error
+		domain, domainErr = FreeIPADomain(dir)
+		if domainErr != nil && !errors.Is(domainErr, ErrFreeIPADomainMissing) && !os.IsNotExist(domainErr) {
+			return nil, domainErr
+		}
 	}
 	domain = strings.TrimSpace(domain)
 
@@ -100,7 +111,10 @@ func missingFreeIPAClientRosterHosts(dir, path string) ([]rosterHostStub, error)
 			if domain == "" {
 				continue
 			}
-			fqdn = RosterHostFQDN(h.Name, domain)
+			var fqdnErr error
+			if fqdn, fqdnErr = RosterHostFQDN(h.Name, domain); fqdnErr != nil {
+				return nil, fmt.Errorf("host %q: %w", h.Name, fqdnErr)
+			}
 		}
 		// FQDNs are case-insensitive (and this roster's own convention is
 		// lowercase, e.g. dt-port6000.linker.internal) — lowercasing here
@@ -111,7 +125,14 @@ func missingFreeIPAClientRosterHosts(dir, path string) ([]rosterHostStub, error)
 		if existing[fqdn] {
 			continue
 		}
-		ip := strings.TrimSpace(h.AnsibleHost)
+		// The address is written into a roster that include_vars loads, where an
+		// untagged `{{ ... }}` is evaluated: a literal that looks like a template is
+		// refused (naming the host), never copied into the roster as plain text.
+		address, err := h.AnsibleHostForEvaluation()
+		if err != nil {
+			return nil, err
+		}
+		ip := strings.TrimSpace(address)
 		if ip == "" {
 			continue
 		}

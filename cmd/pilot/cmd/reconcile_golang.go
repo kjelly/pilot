@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/freeiparpc"
 	"github.com/kjelly/pilot/internal/identityreconcile"
 	"github.com/kjelly/pilot/internal/inventory"
@@ -352,7 +353,7 @@ func golangPreflightFor(ctx context.Context, runtime deployAnsibleRuntime, in go
 
 	rosterPath, _ := hostVars["freeipa_roster_file"].(string)
 	if strings.TrimSpace(rosterPath) == "" {
-		return nil, fmt.Errorf("%s 沒有設定 freeipa_roster_file", host) // gate: roster-file-unset
+		return nil, fmt.Errorf("%s 沒有設定 freeipa_roster_file%s", host, ansibleliteral.MissingNote(hostVars["freeipa_roster_file"])) // gate: roster-file-unset
 	}
 	rosterPath = resolveRosterPath(filepath.Dir(inv), rosterPath)
 	rosterData, err := readSecretVarsFile(ctx, rosterPath, runtime.Env)

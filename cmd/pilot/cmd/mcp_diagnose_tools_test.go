@@ -56,7 +56,7 @@ type diagnoseFakeRunner struct {
 }
 
 func (f *diagnoseFakeRunner) run(_ context.Context, args []string, _ int) (string, int, error) {
-	command := args[len(args)-1]
+	command := adHocWords(args)
 	f.mu.Lock()
 	f.calls = append(f.calls, command)
 	f.mu.Unlock()
@@ -254,8 +254,12 @@ func TestRealDiagnoseAdHocRunner_TimeoutReturnsWhenSSHChildKeepsPipesOpen(t *tes
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	literal, err := diagnose.StepModuleArgs(diagnose.Step{ID: "x", Module: "command", Command: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
-	_, _, err := realDiagnoseAdHocRunner()(context.Background(), []string{"web1"}, 1)
+	_, _, err = realDiagnoseAdHocRunner()(context.Background(), []string{"web1", "-m", "command", "-a", literal}, 1)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("runner error = %v, want context deadline exceeded", err)
 	}
@@ -810,7 +814,7 @@ type diagnosePrefixRunner struct {
 }
 
 func (f *diagnosePrefixRunner) run(_ context.Context, args []string, _ int) (string, int, error) {
-	command := args[len(args)-1]
+	command := adHocWords(args)
 	f.calls = append(f.calls, command)
 	if fn, ok := f.byCommand[command]; ok {
 		return fn()
@@ -1497,4 +1501,17 @@ func TestDiagnoseMonitoringTargetHandler_SuccessReturnsStructuredEvidence(t *tes
 	if out.AuditDirectory == "" {
 		t.Error("AuditDirectory must not be empty")
 	}
+}
+
+// adHocWords is what a runner that stands in for a managed host reads of the -a
+// argument of one ad-hoc call: the command text, or the argument vector as one
+// line (diagnose.ArgvText). The production runner refuses any -a that is not the
+// literal argument diagnose.StepModuleArgs makes, so a fake keyed by command
+// asserts the same, and a plain or altered argument reads as a marked text no
+// key matches.
+func adHocWords(args []string) string {
+	if text, ok := diagnose.LiteralModuleArgsText(args[len(args)-1]); ok {
+		return text
+	}
+	return "\x00not a literal module argument: " + args[len(args)-1]
 }

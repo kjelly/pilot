@@ -1,6 +1,7 @@
 package decommission
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,8 +32,12 @@ func ScanReferences(workspaceDir string, hosts []inventory.Host, host inventory.
 	var refs []Reference
 	var warnings []Warning
 
-	if hv := scanHostVars(workspaceDir, host.Name); hv != nil {
+	hv, hvWarning := scanHostVars(workspaceDir, host.Name)
+	if hv != nil {
 		refs = append(refs, *hv)
+	}
+	if hvWarning != nil {
+		warnings = append(warnings, *hvWarning)
 	}
 
 	rosterRefs, rosterWarnings := scanFreeIPARoster(workspaceDir, hosts, host)
@@ -52,11 +57,24 @@ func ScanReferences(workspaceDir string, hosts []inventory.Host, host inventory.
 	return refs, warnings
 }
 
-func scanHostVars(workspaceDir, hostName string) *Reference {
-	rel := filepath.Join("host_vars", hostName+".yml")
+// scanHostVars finds the host's host_vars file. A host whose name is not one file
+// name (a path separator, `.`, `..`, a line break) has no host_vars file pilot
+// could have written; that is reported as a warning rather than skipped in
+// silence, so a decommission does not look clean about a file it never looked
+// for. A name that is merely not a plain name (`fe80::1`, `web 1`) is one file
+// name and is scanned like any other.
+func scanHostVars(workspaceDir, hostName string) (*Reference, *Warning) {
+	file, nameErr := inventory.HostVarsFileName(hostName)
+	if nameErr != nil {
+		return nil, &Warning{Code: "host_vars_unscannable", Detail: "the host name is not a single file name, so no host_vars file for it was looked for: " + nameErr.Error()}
+	}
+	rel := filepath.Join("host_vars", file)
 	path := filepath.Join(workspaceDir, rel)
 	if _, err := os.Stat(path); err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, &Warning{Code: "host_vars_unscannable", Detail: "could not look for " + rel + ": " + err.Error()}
 	}
 	return &Reference{
 		Source:         "host_vars",
@@ -64,7 +82,7 @@ func scanHostVars(workspaceDir, hostName string) *Reference {
 		Identity:       rel,
 		Classification: classifyOwnership(OwnershipCanonicalRosterExact, true),
 		Detail:         "host-owned file, exclusively about this host — archived/removed at finalization",
-	}
+	}, nil
 }
 
 // rosterPathFor resolves the workspace's canonical FreeIPA roster path.
@@ -93,41 +111,67 @@ func scanHostVars(workspaceDir, hostName string) *Reference {
 // "-e freeipa_roster_file=<path>" pointing at exactly the file Plan's
 // RosterPath/step Params referenced (spec.md §16.4) — never a
 // independently-guessed path.
-func RosterPathFor(workspaceDir string, hosts []inventory.Host, host inventory.Host) string {
+//
+// The path becomes `-e freeipa_roster_file=<path>` of the playbooks a decommission
+// runs, an extra var Ansible evaluates, so it is read through
+// Host.ExtraForEvaluation: a value stored as an `!unsafe` literal that looks like
+// a template is a *ansibleliteral.RefusedLiteral naming the host and the key, never
+// handed on (issue #633).
+func RosterPathFor(workspaceDir string, hosts []inventory.Host, host inventory.Host) (string, error) {
 	return rosterPathFor(workspaceDir, hosts, host)
 }
 
-func rosterPathFor(workspaceDir string, hosts []inventory.Host, host inventory.Host) string {
-	p := strings.TrimSpace(host.Extra["freeipa_roster_file"])
+func rosterPathFor(workspaceDir string, hosts []inventory.Host, host inventory.Host) (string, error) {
+	p, err := host.ExtraForEvaluation("freeipa_roster_file")
+	if err != nil {
+		return "", err
+	}
+	p = strings.TrimSpace(p)
 	if p == "" {
-		p = discoverRosterFileFromHosts(hosts)
+		if p, err = discoverRosterFileFromHosts(hosts); err != nil {
+			return "", err
+		}
 	}
 	if p == "" {
-		return ""
+		return "", nil
 	}
 	if filepath.IsAbs(p) {
-		return p
+		return p, nil
 	}
-	return filepath.Join(workspaceDir, p)
+	return filepath.Join(workspaceDir, p), nil
 }
 
 // discoverRosterFileFromHosts finds the first (sorted by name, for
 // determinism) freeipa_roster_file value declared by any host in hosts —
 // mirrors cmd/pilot/cmd's discoverRosterFilePath, operating on
-// inventory.Host.Extra instead of an already-resolved ansible hostvars map.
-func discoverRosterFileFromHosts(hosts []inventory.Host) string {
+// inventory.Host.Extra instead of an already-resolved ansible hostvars map. The
+// first host that declares a value decides, and a value that is a template-shaped
+// `!unsafe` literal is refused (the same choke point as rosterPathFor), never
+// skipped in favour of the next host: skipping would put a different roster than
+// the operator's into the playbook run.
+func discoverRosterFileFromHosts(hosts []inventory.Host) (string, error) {
 	sorted := append([]inventory.Host(nil), hosts...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	for _, h := range sorted {
-		if p := strings.TrimSpace(h.Extra["freeipa_roster_file"]); p != "" {
-			return p
+		if h.Extra["freeipa_roster_file"] == "" {
+			continue
+		}
+		p, err := h.ExtraForEvaluation("freeipa_roster_file")
+		if err != nil {
+			return "", err
+		}
+		if p = strings.TrimSpace(p); p != "" {
+			return p, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func scanFreeIPARoster(workspaceDir string, hosts []inventory.Host, host inventory.Host) ([]Reference, []Warning) {
-	path := rosterPathFor(workspaceDir, hosts, host)
+	path, err := rosterPathFor(workspaceDir, hosts, host)
+	if err != nil {
+		return nil, []Warning{{Code: "roster_path_refused", Detail: "the FreeIPA roster was not scanned: " + err.Error()}}
+	}
 	if path == "" {
 		return nil, nil
 	}

@@ -290,7 +290,10 @@ printf '%s\n' '{"_meta":{"hostvars":{"log-1":{"ansible_host":"10.0.0.10"}}},"all
 		t.Fatalf("snapshot all hosts = %v, want %v", got, want)
 	}
 	for _, variable := range []string{"siem_forward_host", "restic_s3_target_host", "loki_target_host"} {
-		host, ok := resolveGroupHost(snapshot, "log-server", variable, []string{"audit-log-forwarding"})
+		host, ok, err := resolveGroupHost(snapshot, "log-server", variable, []string{"audit-log-forwarding"})
+		if err != nil {
+			t.Fatalf("resolveGroupHost(%s): %v", variable, err)
+		}
 		if !ok || host != "10.0.0.10" {
 			t.Fatalf("resolveGroupHost(%s) = (%q, %v), want (10.0.0.10, true)", variable, host, ok)
 		}
@@ -1063,7 +1066,10 @@ func TestParseGroupHostFromInventoryList(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			host, ok := parseGroupHostFromInventoryList(c.json, c.group)
+			host, ok, err := parseGroupHostFromInventoryList(c.json, c.group)
+			if err != nil {
+				t.Fatalf("parseGroupHostFromInventoryList: %v", err)
+			}
 			if host != c.wantHost || ok != c.wantOK {
 				t.Errorf("got (%q, %v), want (%q, %v)", host, ok, c.wantHost, c.wantOK)
 			}

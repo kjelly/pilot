@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/inventory"
 )
 
@@ -95,8 +96,8 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 				violations = append(violations, completenessViolation{
 					Host: host,
 					Detail: fmt.Sprintf(
-						"has role prometheus but host_vars/%s.yml is missing %s (no safe default — see docs/verification/prometheus.md §1.5)",
-						host, key),
+						"has role prometheus but host_vars/%s.yml is missing %s (no safe default — see docs/verification/prometheus.md §1.5)%s",
+						host, key, ansibleliteral.MissingNote(hostVars[host][key])),
 				})
 			}
 		}
@@ -124,8 +125,9 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 			violations = append(violations, completenessViolation{
 				Host: host,
 				Detail: fmt.Sprintf(
-					"has role %s but neither %s nor an overridden %s (still defaults to the shared %q alias) is set",
-					req.Stem, req.TargetHostKey, req.EndpointKey, req.Alias),
+					"has role %s but neither %s nor an overridden %s (still defaults to the shared %q alias) is set%s",
+					req.Stem, req.TargetHostKey, req.EndpointKey, req.Alias,
+					ansibleliteral.MissingNote(hostVars[host][req.TargetHostKey])+ansibleliteral.MissingNote(hostVars[host][req.EndpointKey])),
 			})
 		}
 	}
@@ -140,7 +142,7 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 			if strings.TrimSpace(rosterPath) == "" {
 				violations = append(violations, completenessViolation{
 					Host:   host,
-					Detail: fmt.Sprintf("has role %s but no freeipa_roster_file is set on the effective target host", role),
+					Detail: fmt.Sprintf("has role %s but no freeipa_roster_file is set on the effective target host%s", role, ansibleliteral.MissingNote(hostVars[host]["freeipa_roster_file"])),
 				})
 			}
 		}
@@ -151,7 +153,7 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 		if rosterPath == "" {
 			violations = append(violations, completenessViolation{
 				Host:   host,
-				Detail: "has role freeipa-nfs-server but no freeipa_roster_file is set",
+				Detail: "has role freeipa-nfs-server but no freeipa_roster_file is set" + ansibleliteral.MissingNote(hostVars[host]["freeipa_roster_file"]),
 			})
 			continue
 		}
@@ -164,6 +166,14 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 		if err != nil {
 			if errors.Is(err, inventory.ErrRosterEncrypted) {
 				continue // can't verify without a vault password — not our call to block on
+			}
+			var refused *ansibleliteral.RefusedLiteral
+			if errors.As(err, &refused) || errors.Is(err, inventory.ErrInvalidFreeIPAValue) {
+				violations = append(violations, completenessViolation{
+					Host:   host,
+					Detail: fmt.Sprintf("has role freeipa-nfs-server but the FreeIPA domain pilot would build its nfs principal from cannot be used (%v)", err),
+				})
+				continue
 			}
 			violations = append(violations, completenessViolation{
 				Host:   host,
@@ -186,7 +196,14 @@ func validateDeploymentCompletenessSnapshot(inv string, snapshot deployInventory
 			}
 		}
 
-		fqdn := inventory.RosterHostFQDN(host, domain)
+		fqdn, err := inventory.RosterHostFQDN(host, domain)
+		if err != nil {
+			violations = append(violations, completenessViolation{
+				Host:   host,
+				Detail: fmt.Sprintf("has role freeipa-nfs-server but %v", err),
+			})
+			continue
+		}
 		has, err := inventory.RosterHasNFSServer(rosterPath, fqdn)
 		if err != nil {
 			if errors.Is(err, inventory.ErrRosterEncrypted) {

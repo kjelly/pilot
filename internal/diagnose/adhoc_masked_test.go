@@ -114,7 +114,7 @@ func healthStepRunner(t *testing.T, failedUnits string) AdHocRunner {
 	}
 	base := maskedCallback(t, "json-key-stdout-a219.json")
 	return func(_ context.Context, args []string, _ int) (string, int, error) {
-		command := args[len(args)-1]
+		command := stepWords(t, args)
 		if command == "systemctl list-units --state=failed --no-legend --plain --no-pager" {
 			return failedUnits, 0, nil
 		}

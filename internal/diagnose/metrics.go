@@ -34,7 +34,5 @@ func MetricsSteps(query, evalTime, start, end, step string) []Step {
 		url = base + "/query"
 		params = [][2]string{{"query", query}, {"time", evalTime}}
 	}
-	return []Step{
-		{ID: "query", Description: "PromQL query against Thanos Query", Module: "command", Command: curlQueryCommand(url, params)},
-	}
+	return []Step{curlQueryStep("query", "PromQL query against Thanos Query", url, params)}
 }

@@ -1,0 +1,65 @@
+{
+ "cases": {
+  "fp-empty": {
+   "rc": 255,
+   "stderr": "No principal matched.\n",
+   "stdout": ""
+  },
+  "fp-garbage": {
+   "rc": 255,
+   "stderr": "Couldn't parse signature: missing header\r\nsig_find_principals: sshsig_armor: incomplete message\r\nNo principal matched.\n",
+   "stdout": ""
+  },
+  "fp-good": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": "alice@example.invalid\n"
+  },
+  "fp-multi": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": "alice@example.invalid\nbob@example.invalid\n"
+  },
+  "fp-nsrestricted": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": "alice@example.invalid\n"
+  },
+  "fp-otherkey": {
+   "rc": 255,
+   "stderr": "No principal matched.\n",
+   "stdout": ""
+  },
+  "fp-wild": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": "*\n"
+  },
+  "verify-good": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": "Good \"pilot-mcp-raw-grant\" signature for alice@example.invalid with ED25519 key SHA256:vHh9XhUr79H6dFZ8G37TPujMW1HvsDTshCHES3ON9pc\n"
+  },
+  "verify-nsrestricted": {
+   "rc": 255,
+   "stderr": "nsr_signers:1: key is not permitted for use in signature namespace \"pilot-mcp-raw-grant\"\r\n",
+   "stdout": "Could not verify signature.\n"
+  },
+  "verify-tampered": {
+   "rc": 255,
+   "stderr": "Signature verification failed: incorrect signature\r\n",
+   "stdout": "Could not verify signature.\n"
+  },
+  "verify-wild": {
+   "rc": 0,
+   "stderr": "",
+   "stdout": "Good \"pilot-mcp-raw-grant\" signature for anything-at-all with ED25519 key SHA256:vHh9XhUr79H6dFZ8G37TPujMW1HvsDTshCHES3ON9pc\n"
+  },
+  "verify-wrongns": {
+   "rc": 255,
+   "stderr": "Couldn't verify signature: namespace does not match\r\n",
+   "stdout": "Could not verify signature.\n"
+  }
+ },
+ "ssh_version": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026"
+}

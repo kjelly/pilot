@@ -60,9 +60,20 @@ const (
 
 // Modes and environments.
 const (
+	// ModeObserve is the read-only diagnostic session.
 	ModeObserve = "observe"
-	ModeEdit    = "edit"
+	// ModeEdit adds pilot_edit_apply on the session's private workspace.
+	ModeEdit = "edit"
+	// ModeRaw adds pilot_diagnose_run (a caller-supplied command on one
+	// inventory host). It is never the default: pilot mcp remote starts it
+	// only for a one-use, signed grant the deploy node verifies itself
+	// (spec D3, D9-D11).
+	ModeRaw = "raw"
 )
+
+// Modes lists every session mode in the order `pilot mcp remote version`
+// reports them.
+var Modes = []string{ModeObserve, ModeEdit, ModeRaw}
 
 // Envs lists the environment names pilot's inventory accepts.
 var Envs = []string{"sandbox", "staging", "prod"}
@@ -77,13 +88,19 @@ func ValidEnv(env string) bool {
 	return false
 }
 
-// ValidMode reports whether mode is observe or edit.
-func ValidMode(mode string) bool { return mode == ModeObserve || mode == ModeEdit }
+// ValidMode reports whether mode is one of Modes.
+func ValidMode(mode string) bool { return slices.Contains(Modes, mode) }
 
 var sessionIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // ValidSessionID reports whether id is 32 lowercase hex characters.
 func ValidSessionID(id string) bool { return sessionIDPattern.MatchString(id) }
+
+// ValidGrantID reports whether id is a raw grant id: 32 lowercase hex
+// characters. It is checked before an id is ever joined into a path.
+func ValidGrantID(id string) bool { return grantIDPattern.MatchString(id) }
+
+var grantIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // ReservedPaths are directories a snapshot never carries: secrets and
 // pilot state come from the deploy node; contracts and the verification

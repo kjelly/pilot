@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kjelly/pilot/internal/contract"
+	"github.com/kjelly/pilot/internal/diagnose"
 	"github.com/kjelly/pilot/internal/networkcheck"
 )
 
@@ -17,7 +18,7 @@ func fakeStdoutRunner(byModuleArgs map[string]string) func(ctx context.Context, 
 	return func(ctx context.Context, args []string, timeoutSeconds int) (string, int, error) {
 		host := args[0]
 		// args = [host, -i, inv, -T, timeout, -m, module, -a, command]
-		command := args[len(args)-1]
+		command := adHocWords(args)
 		stdout := byModuleArgs[command]
 		doc := map[string]any{"plays": []any{map[string]any{"tasks": []any{map[string]any{"hosts": map[string]any{
 			host: map[string]any{"stdout": stdout, "rc": 0, "failed": false, "unreachable": false},
@@ -57,7 +58,7 @@ func TestPreflightDependencies_AllHealthy(t *testing.T) {
 	})
 	// wrap to match dependency-N's dynamic /dev/tcp command by substring
 	runner := func(ctx context.Context, args []string, timeoutSeconds int) (string, int, error) {
-		cmd := args[len(args)-1]
+		cmd := adHocWords(args)
 		if cmd == "systemctl is-active docker.service" {
 			return fake(ctx, args, timeoutSeconds)
 		}
@@ -89,7 +90,7 @@ func TestPreflightDependencies_SameHostUnhealthyBlocks(t *testing.T) {
 	}}
 	runner := func(ctx context.Context, args []string, timeoutSeconds int) (string, int, error) {
 		host := args[0]
-		cmd := args[len(args)-1]
+		cmd := adHocWords(args)
 		stdout := "reachable"
 		if cmd == "systemctl is-active docker.service" {
 			stdout = "inactive"
@@ -191,7 +192,7 @@ func TestPreflightDependencies_DockerRuntimeSameHost(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			runner := func(_ context.Context, args []string, _ int) (string, int, error) {
-				if got := args[len(args)-1]; got != wantCommand {
+				if got := adHocWords(args); got != wantCommand {
 					t.Errorf("runtime-state command = %q, want %q", got, wantCommand)
 				}
 				result := map[string]any{"stdout": tc.reply.stdout, "stderr": tc.reply.stderr, "rc": tc.reply.rc, "failed": tc.reply.rc != 0, "unreachable": tc.reply.unreachable}
@@ -217,4 +218,17 @@ func TestPreflightDependencies_DockerRuntimeSameHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// adHocWords is what a runner that stands in for a managed host reads of the -a
+// argument of one ad-hoc call: the command text, or the argument vector as one
+// line (diagnose.ArgvText). The production runner refuses any -a that is not the
+// literal argument diagnose.StepModuleArgs makes, so a fake keyed by command
+// asserts the same, and a plain or altered argument reads as a marked text no
+// key matches.
+func adHocWords(args []string) string {
+	if text, ok := diagnose.LiteralModuleArgsText(args[len(args)-1]); ok {
+		return text
+	}
+	return "\x00not a literal module argument: " + args[len(args)-1]
 }

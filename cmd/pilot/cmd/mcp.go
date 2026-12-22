@@ -12,9 +12,15 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/kjelly/pilot/internal/ansible"
+	"github.com/kjelly/pilot/internal/ansibleliteral"
+	"github.com/kjelly/pilot/internal/diagnose"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
@@ -110,6 +116,52 @@ type mcpServeOptions struct {
 	DiagnoseInventory           string
 	DiagnoseStepTimeout         time.Duration
 	FreeIPAReader               diagnoseFreeIPAReader
+	// RawGate is the deploy node's raw gate of a raw pilot-mcp session. With
+	// it, pilot_diagnose_run is the controlled tool: every call is
+	// re-authorized and recorded by the gate before the command runs
+	// (mcp_diagnose_raw_remote.go). Without it, EnableDiagnoseRaw registers
+	// the local tool `pilot mcp serve --enable-diagnose-raw` has always had.
+	RawGate diagnoseRawGate
+	// RequireRawGate is set by every remote session: raw tools without a
+	// gate are an error there, never the ungated local tool.
+	RequireRawGate bool
+	// RawAnsibleVersion returns the first line `ansible --version` prints on
+	// this node; the local pilot_diagnose_run asks it at start (nil is
+	// rawAnsibleVersion, the real ansible). A test sets it.
+	RawAnsibleVersion func(ctx context.Context) (string, error)
+	// AdHocRunner is nil in production (every tool then runs the real ansible
+	// through realDiagnoseAdHocRunner); only a test injects one, to see every
+	// `ansible` ad-hoc call the server's tools make.
+	AdHocRunner diagnose.AdHocRunner
+	// LiteralTrust is who the edit sessions write for: the zero value is
+	// Operator (local `pilot mcp serve`, which writes the operator's values as
+	// it always did); remoteServeOptions sets Client, which stores a changed
+	// value that Ansible could treat as a template as an `!unsafe` literal
+	// (edit_literal.go, issue #633).
+	LiteralTrust ansibleliteral.Trust
+}
+
+// checkRawAnsibleSeries refuses to enable the local pilot_diagnose_run on an
+// ansible-core that is not one of ansible.SupportedSeries, or whose version
+// cannot be read: the same decision rawgrant.Gate makes for a remote raw
+// session. The observe tools have no such restriction.
+func checkRawAnsibleSeries(opts mcpServeOptions) error {
+	version := opts.RawAnsibleVersion
+	if version == nil {
+		version = rawAnsibleVersion
+	}
+	line, err := version(context.Background())
+	if err != nil {
+		return fmt.Errorf("refusing to enable pilot_diagnose_run: the ansible-core version of this deploy node could not be read: %w", err)
+	}
+	series, ok := ansible.SeriesOfVersionLine(line)
+	switch {
+	case !ok:
+		return fmt.Errorf("refusing to enable pilot_diagnose_run: ansible --version did not report an ansible-core version (first line %q)", line)
+	case !ansible.SeriesSupported(series):
+		return fmt.Errorf("refusing to enable pilot_diagnose_run: ansible-core %s is not a series raw supports (supported: %s)", series, strings.Join(ansible.SupportedSeries, ", "))
+	}
+	return nil
 }
 
 // serveMCP builds the MCP server for opts and serves it on transport
@@ -140,11 +192,33 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 		return nil, fmt.Errorf("resolve --audit-dir: %w", err)
 	}
 
+	// A typed nil pointer in the interface is no gate.
+	if rawGateIsNil(opts.RawGate) {
+		opts.RawGate = nil
+	}
+	// A remote session never serves the ungated pilot_diagnose_run: the
+	// refusal comes before anything is registered.
+	if opts.EnableDiagnoseRaw && opts.RequireRawGate && opts.RawGate == nil {
+		return nil, errors.New("raw diagnose tools are enabled but there is no raw gate: refusing to serve pilot_diagnose_run ungated")
+	}
+
+	// The local pilot_diagnose_run hands Ansible the command as a literal module
+	// argument, which was verified for ansible.SupportedSeries only (a remote
+	// raw session asks the same question of the gate): another series, or an
+	// answer that cannot be read, refuses to enable it, before anything is
+	// registered.
+	if opts.EnableDiagnoseRaw && opts.RawGate == nil {
+		if err := checkRawAnsibleSeries(opts); err != nil {
+			return nil, err
+		}
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{Name: "pilot-edit", Version: rootCmd.Version}, nil)
 	registerEditTools(server, editMCPToolsOptions{
 		Dir:          canonicalDir,
 		AuditDir:     canonicalAuditDir,
 		WriteEnabled: opts.AllowWrite,
+		LiteralTrust: opts.LiteralTrust,
 	})
 
 	if err := validateFreeIPAReader(opts.FreeIPAReader); err != nil {
@@ -177,6 +251,7 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 			StepTimeout:    opts.DiagnoseStepTimeout,
 			AnsibleRuntime: runtime,
 			FreeIPAReader:  opts.FreeIPAReader,
+			AdHocRunner:    opts.AdHocRunner,
 		}
 		if opts.EnableDiagnose {
 			registerDiagnoseTools(server, diagnoseOpts)
@@ -185,7 +260,11 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 			registerActiveDiagnoseTools(server, diagnoseOpts)
 		}
 		if opts.EnableDiagnoseRaw {
-			registerDiagnoseRunTool(server, diagnoseOpts)
+			if opts.RawGate != nil {
+				registerDiagnoseRunToolGated(server, diagnoseOpts, opts.RawGate)
+			} else {
+				registerDiagnoseRunTool(server, diagnoseOpts)
+			}
 		}
 		if opts.EnableRepair {
 			// A SEPARATE tool family and options struct from diagnose's
@@ -199,6 +278,7 @@ func newMCPServer(opts mcpServeOptions) (*mcp.Server, error) {
 				AuditDir:       canonicalAuditDir,
 				StepTimeout:    opts.DiagnoseStepTimeout,
 				AnsibleRuntime: runtime,
+				AdHocRunner:    opts.AdHocRunner,
 			})
 		}
 	}

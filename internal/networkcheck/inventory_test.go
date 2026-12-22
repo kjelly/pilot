@@ -126,3 +126,26 @@ func TestParseInventoryList_GroupOrderFollowsAnsible(t *testing.T) {
 		t.Fatalf("OrderedGroupHosts without GroupOrder = %s, want the GroupHosts fallback", got)
 	}
 }
+
+// A value a remote edit session stored as an `!unsafe` literal is printed by
+// ansible-inventory as {"__ansible_unsafe": "<text>"}: the address and the variable are
+// that text (issue #633), not "no address", which would send a diagnostic to the host's
+// name instead of the address it was given.
+func TestHostAddrAndHostVarReadAnUnsafeLiteral(t *testing.T) {
+	ri := ResolvedInventory{HostVars: map[string]map[string]any{
+		"h1": {"ansible_host": map[string]any{"__ansible_unsafe": "192.0.2.7"}, "site": map[string]any{"__ansible_unsafe": "{{ not_evaluated }}"}},
+		"h2": {"ansible_host": map[string]any{"__ansible_unsafe": 7}, "other": map[string]any{"x": "y"}},
+	}}
+	if got := ri.HostAddr("h1"); got != "192.0.2.7" {
+		t.Fatalf("HostAddr(h1) = %q, want the literal's text", got)
+	}
+	if v, ok := ri.HostVar("h1", "site"); !ok || v != "{{ not_evaluated }}" {
+		t.Fatalf("HostVar(h1, site) = %q, %v", v, ok)
+	}
+	if got := ri.HostAddr("h2"); got != "h2" {
+		t.Fatalf("a wrapper that does not hold text must not become an address; HostAddr(h2) = %q", got)
+	}
+	if _, ok := ri.HostVar("h2", "other"); ok {
+		t.Fatal("an object that is not an unsafe wrapper must not be read as a string")
+	}
+}

@@ -280,12 +280,12 @@ func autofillCrossRoleHostVars(baseDir string, hf *inventory.HostsFile, data []b
 			}
 			if !noFQDNUpgradeVars[av.Var] {
 				if fqdn, ok := fqdnForRoleHost(hf, av.Group, baseDir); ok {
-					_ = doc.SetValue(entry.Line, fqdn)
+					_ = doc.SetValueWith(entry.Line, fqdn, derivedValuePolicy)
 					continue
 				}
 			}
 			if host, ok := resolveSingleRoleHost(hf, av.Group); ok {
-				_ = doc.SetValue(entry.Line, host)
+				_ = doc.SetValueWith(entry.Line, host, derivedValuePolicy)
 			}
 		}
 	}
@@ -366,7 +366,7 @@ func persistAutoHostVarToGroupVars(out io.Writer, dir, key, value string) error 
 			if entry.Key != key || (entry.Active && entry.Value == value) {
 				continue
 			}
-			if err := doc.SetValue(entry.Line, value); err != nil {
+			if err := doc.SetValueWith(entry.Line, value, derivedValuePolicy); err != nil {
 				return fmt.Errorf("set %s in %s: %w", key, f, err)
 			}
 			changed = true
@@ -595,7 +595,7 @@ func pushGroupVarsEditValue(r *editRouterModel, dir, path string, doc *groupvars
 		if m.Canceled() {
 			return pushGroupVarsEntryMenu(r, dir, path, doc, e, dirty)
 		}
-		if err := doc.SetValue(e.Line, m.Value()); err != nil {
+		if err := doc.SetValueWith(e.Line, m.Value(), r.literalPolicy(path)); err != nil {
 			r.err = err
 			return nil
 		}
@@ -688,7 +688,7 @@ func pushGroupVarsAddListItem(r *editRouterModel, dir, path string, doc *groupva
 			return pushGroupVarsListItemsMenu(r, dir, path, doc, e, dirty)
 		}
 		newValues := append(append([]string{}, e.Values...), m.Value())
-		if err := doc.SetList(e.Line, newValues); err != nil {
+		if err := doc.SetListWith(e.Line, newValues, r.literalPolicy(path)); err != nil {
 			r.err = err
 			return nil
 		}
@@ -715,7 +715,7 @@ func pushGroupVarsListItemAction(r *editRouterModel, dir, path string, doc *grou
 			return pushGroupVarsEditListItemValue(r, dir, path, doc, e, itemIdx, dirty)
 		case 1:
 			newValues := append(append([]string{}, e.Values[:itemIdx]...), e.Values[itemIdx+1:]...)
-			if err := doc.SetList(e.Line, newValues); err != nil {
+			if err := doc.SetListWith(e.Line, newValues, r.literalPolicy(path)); err != nil {
 				r.err = err
 				return nil
 			}
@@ -737,7 +737,7 @@ func pushGroupVarsEditListItemValue(r *editRouterModel, dir, path string, doc *g
 		}
 		newValues := append([]string{}, e.Values...)
 		newValues[itemIdx] = m.Value()
-		if err := doc.SetList(e.Line, newValues); err != nil {
+		if err := doc.SetListWith(e.Line, newValues, r.literalPolicy(path)); err != nil {
 			r.err = err
 			return nil
 		}

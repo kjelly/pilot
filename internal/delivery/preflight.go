@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kjelly/pilot/internal/ansibleliteral"
 	"github.com/kjelly/pilot/internal/contract"
 )
 
@@ -185,6 +186,14 @@ func validateInputs(component contract.Contract, values map[string]any) error {
 }
 
 func validateInputType(input contract.GroupVar, value any) error {
+	if text, literal := ansibleliteral.Unwrap(value); literal {
+		// A value stored as an `!unsafe` literal (a remote edit session stores a
+		// template reference it was given that way): Ansible reads it as the text.
+		if ansibleliteral.PossiblyTemplate(text) {
+			return fmt.Errorf("is stored as an !unsafe literal that looks like a template, which Ansible reads as text and does not evaluate (a remote edit stores a changed value like that as a literal); write the value itself, or have the operator set the template reference locally")
+		}
+		value = text
+	}
 	if !contract.ValueMatchesType(input.Type, value) {
 		return fmt.Errorf("must be %s", input.Type)
 	}

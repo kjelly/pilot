@@ -21,30 +21,37 @@ func shlexQuote(s string) string {
 // out from the response body.
 const httpStatusMarker = "HTTP_STATUS:"
 
-// curlQueryCommand builds a command-module Command string: curl -sS -G
-// url, one --data-urlencode token per non-empty (key, value) pair in
-// params (order preserved), plus a trailing -w that appends the HTTP
-// status on its own line. Deliberately no -f: a 4xx/5xx response's body
-// (often the most useful part of a bad LogQL/PromQL query) is preserved
-// instead of being swallowed by curl's own failure handling. The -w
-// format's "\n" is a literal two-character escape curl itself substitutes
-// for a newline when writing output (see curl(1) -w/--write-out) — not a
-// raw newline byte in this command string — so the ad-hoc argument stays
-// a single, ordinary line of text.
-func curlQueryCommand(url string, params [][2]string) string {
-	var b strings.Builder
-	b.WriteString("curl -sS -G ")
-	b.WriteString(url)
+// curlQueryArgv builds the argument vector of a curl query: curl -sS -G url,
+// one --data-urlencode word per non-empty (key, value) pair in params (order
+// preserved), plus a trailing -w that appends the HTTP status on its own
+// line. Deliberately no -f: a 4xx/5xx response's body (often the most useful
+// part of a bad LogQL/PromQL query) is preserved instead of being swallowed
+// by curl's own failure handling. The -w format's "\n" is a literal
+// two-character escape curl itself substitutes for a newline when writing
+// output (see curl(1) -w/--write-out) — not a raw newline byte in this
+// element.
+//
+// The values of params may be text a client sent (a LogQL or PromQL query).
+// They are one element each of an argument vector, which the step runs as it
+// is (ArgvStep): no quoting is needed, nothing is split, and neither the
+// deploy node nor the managed host reads them as anything but data, so a
+// query reaches curl byte for byte. curlOptions come before -sS.
+func curlQueryArgv(url string, params [][2]string, curlOptions ...string) []string {
+	argv := []string{"curl"}
+	argv = append(argv, curlOptions...)
+	argv = append(argv, "-sS", "-G", url)
 	for _, kv := range params {
 		if kv[1] == "" {
 			continue
 		}
-		b.WriteString(" --data-urlencode ")
-		b.WriteString(shlexQuote(kv[0] + "=" + kv[1]))
+		argv = append(argv, "--data-urlencode", kv[0]+"="+kv[1])
 	}
-	b.WriteString(" -w ")
-	b.WriteString(shlexQuote("\\n" + httpStatusMarker + "%{http_code}"))
-	return b.String()
+	return append(argv, "-w", "\\n"+httpStatusMarker+"%{http_code}")
+}
+
+// curlQueryStep is the step of curlQueryArgv.
+func curlQueryStep(id, description, url string, params [][2]string, curlOptions ...string) Step {
+	return ArgvStep(id, description, curlQueryArgv(url, params, curlOptions...)...)
 }
 
 // SNMPExporterProbeSteps is the only active network probe exposed by the
@@ -52,12 +59,8 @@ func curlQueryCommand(url string, params [][2]string) string {
 // resolved from the workspace registry by the caller; the exporter resolves
 // credentials from its server-side configuration.
 func SNMPExporterProbeSteps(target, module string) []Step {
-	return []Step{{
-		ID:          "snmp_probe",
-		Description: "bounded SNMP exporter probe using the registered target and module",
-		Module:      "command",
-		Command:     "curl --max-time 5 -sS -G http://127.0.0.1:9116/snmp --data-urlencode " + shlexQuote("target="+target) + " --data-urlencode " + shlexQuote("module="+module) + " -w " + shlexQuote("\\n"+httpStatusMarker+"%{http_code}"),
-	}}
+	return []Step{curlQueryStep("snmp_probe", "bounded SNMP exporter probe using the registered target and module",
+		"http://127.0.0.1:9116/snmp", [][2]string{{"target", target}, {"module", module}}, "--max-time", "5")}
 }
 
 // ArtifactSteps returns fixed metadata-only commands for contract-declared

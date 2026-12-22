@@ -130,6 +130,8 @@ var rawHostVarsReaders = map[string]listingSite{
 		reason: "reads the one host `localhost` of the extra-vars-only listing from the snapshot of the one parser; the target group goes through targetGroupFromExtraVars, which refuses a masked value and a masked variable name", calls: []string{"parseDeployInventorySnapshot", "targetGroupFromExtraVars"}},
 	"cmd/pilot/cmd/mcp_diagnose_evidence.go::collectDiagnoseIdentities": {class: listingUnmasked,
 		reason: "the diagnose tools read ansible_become from a network-check listing (the one Ansible writes) to describe a run, not to act (issue #455)"},
+	"cmd/pilot/cmd/mcp_diagnose_raw_remote.go::(*rawInventoryResolver).ResolveHost": {class: listingUnmasked,
+		reason: "the raw gate asks, for every call, how the inventory reaches the host: whether it is exactly one inventory host (diagnose.ValidateHost), its ansible_connection, ansible_user, ansible_become and address, from the listing resolveNetworkCheckInventory has Ansible write (ansible.InventoryArgs), so the values are the real ones under ansible-core 2.22 (issue #455). It decides, and it fails closed: the gate accepts a connection that is unset or exactly ssh, so a value that is set, empty, not a string or holds a placeholder (an Ansible that masked that channel too) reads as not ssh and the call is refused; ansible_user, ansible_become and the address are only reported back to the agent and recorded"},
 	"cmd/pilot/cmd/mcp_diagnose_tools.go::diagnoseLoginHandler": {class: listingUnmasked,
 		reason: "the diagnose tools find the roster file path in a network-check listing (the one Ansible writes) to describe a run (issue #455)"},
 	"cmd/pilot/cmd/mcp_diagnose_composite_tools.go::diagnoseComponentHandler": {class: listingUnmasked,

@@ -37,6 +37,16 @@ func fakeDocker() int {
 		fmt.Fprintln(os.Stderr, "fake docker: only run is supported")
 		return 125
 	}
+	// An image from before raw mode: its pilot does not know --raw-grant,
+	// and rejects it the way cobra does for any unknown flag.
+	if flag := os.Getenv("PILOT_MCP_FAKE_DOCKER_OLD_IMAGE"); flag != "" && fileExists(flag) {
+		for _, a := range args {
+			if a == "--raw-grant" {
+				fmt.Fprintln(os.Stderr, "pilot-mcp-remote: "+mcpwire.CodeCommandInvalid+": unknown flag: --raw-grant")
+				return 64
+			}
+		}
+	}
 	withValue := map[string]bool{"--pull": true, "--log-driver": true, "--cap-drop": true, "--cap-add": true, "--security-opt": true, "--network": true, "--mount": true, "--entrypoint": true}
 	mounts := map[string]string{}
 	i := 1
@@ -93,6 +103,11 @@ func fakeDocker() int {
 		return 126
 	}
 	return 0
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // runConnectChild runs Connect in its own process so a test can SIGKILL it.
@@ -179,6 +194,11 @@ type deployNode struct {
 	envRoot   string
 	dockerLog string
 	pidFile   string
+	// sshPort, clientKey and user are how a test reaches the same sshd as a
+	// managed host: the raw tests point their inventory at it.
+	sshPort   int
+	clientKey string
+	user      string
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -256,7 +276,8 @@ func startDeployNode(t *testing.T, noise bool) *deployNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node := &deployNode{host: "test-deploy", envRoot: filepath.Join(dir, "env"), dockerLog: filepath.Join(dir, "docker.log"), pidFile: filepath.Join(dir, "remote.pid")}
+	node := &deployNode{host: "test-deploy", envRoot: filepath.Join(dir, "env"), dockerLog: filepath.Join(dir, "docker.log"), pidFile: filepath.Join(dir, "remote.pid"),
+		sshPort: port, clientKey: filepath.Join(dir, "client_key"), user: u.Username}
 	node.sshConfig = filepath.Join(dir, "ssh_config")
 	sshCfg := fmt.Sprintf("Host test-deploy\n  HostName 127.0.0.1\n  Port %d\n  User %s\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n  GlobalKnownHostsFile /dev/null\n",
 		port, u.Username, filepath.Join(dir, "client_key"), filepath.Join(dir, "known_hosts"))
@@ -281,15 +302,16 @@ func startDeployNode(t *testing.T, noise bool) *deployNode {
 		"PILOT_MCP_FAKE_DOCKER_LOG=" + shellQuote(node.dockerLog),
 		"PILOT_MCP_FAKE_DOCKER_PIDFILE=" + shellQuote(node.pidFile),
 		"PILOT_MCP_FAKE_DOCKER_NOISE=" + noiseFlag,
+		"PILOT_MCP_FAKE_DOCKER_OLD_IMAGE=" + shellQuote(filepath.Join(dir, "old-image")),
 		"PATH=" + shellQuote(os.Getenv("PATH")),
-		"export PILOT_MCP_FAKE_DOCKER PILOT_MCP_FAKE_DOCKER_PILOT PILOT_MCP_FAKE_DOCKER_ROOT PILOT_MCP_FAKE_DOCKER_TMP PILOT_MCP_FAKE_DOCKER_LOG PILOT_MCP_FAKE_DOCKER_PIDFILE PILOT_MCP_FAKE_DOCKER_NOISE PATH",
+		"export PILOT_MCP_FAKE_DOCKER PILOT_MCP_FAKE_DOCKER_PILOT PILOT_MCP_FAKE_DOCKER_ROOT PILOT_MCP_FAKE_DOCKER_TMP PILOT_MCP_FAKE_DOCKER_LOG PILOT_MCP_FAKE_DOCKER_PIDFILE PILOT_MCP_FAKE_DOCKER_NOISE PILOT_MCP_FAKE_DOCKER_OLD_IMAGE PATH",
 		"exec " + shellQuote(os.Args[0]) + ` "$@"`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(node.docker, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	for _, env := range []string{"prod", "staging"} {
+	for _, env := range []string{"prod", "staging", "sandbox"} {
 		vault := filepath.Join(node.envRoot, env, ".vault")
 		if err := os.MkdirAll(vault, 0o700); err != nil {
 			t.Fatal(err)

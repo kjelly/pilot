@@ -18,6 +18,8 @@ type Record struct {
 	SessionID     string    `json:"session_id"`
 	CommitSHA     string    `json:"commit_sha"`
 	ContentDigest string    `json:"content_digest"`
+	// RawGrant is the grant id of a raw session; empty for the other modes.
+	RawGrant string `json:"raw_grant,omitempty"`
 }
 
 // DefaultStatePath is $XDG_STATE_HOME/pilot-mcp/sessions.jsonl, falling

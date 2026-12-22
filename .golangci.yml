@@ -17,6 +17,7 @@ linters:
         # Deferred / best-effort Close on things we are finished with.
         - (io.Closer).Close
         - (*os.File).Close
+        - (*os.Root).Close
         - (*database/sql.DB).Close
         - (*github.com/kjelly/pilot/internal/store.Store).Close
         - (*github.com/kjelly/pilot/internal/docs.ModuleIndex).Close

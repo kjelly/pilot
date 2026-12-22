@@ -19,6 +19,10 @@ const (
 	CodeSessionNotFound       = "SESSION_NOT_FOUND"
 	CodeChangesetInvalid      = "CHANGESET_INVALID"
 	CodeRuntimeError          = "RUNTIME_ERROR"
+	// CodeRawNotAuthorized refuses a raw session: the grant is missing,
+	// invalid, expired, already used, or outside this environment, snapshot
+	// or host set. It exits with ExitRejected.
+	CodeRawNotAuthorized = "RAW_NOT_AUTHORIZED"
 )
 
 // Exit codes. They avoid 1 (generic), 2 (Go panic), 125-127 (docker and

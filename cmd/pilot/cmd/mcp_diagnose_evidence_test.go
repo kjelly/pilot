@@ -26,8 +26,8 @@ import (
 func evidenceIdentityRunner(t *testing.T) diagnose.AdHocRunner {
 	t.Helper()
 	return func(_ context.Context, args []string, _ int) (string, int, error) {
-		if args[len(args)-1] != "id -un" {
-			t.Errorf("identity command = %q", args[len(args)-1])
+		if adHocWords(args) != "id -un" {
+			t.Errorf("identity command = %q", adHocWords(args))
 		}
 		return diagnoseOKDoc(t, args[0], 0, "evidence-operator\n"), 0, nil
 	}

@@ -25,11 +25,12 @@ import (
 var version = "dev"
 
 var (
-	flagProfile string
-	flagImage   string
-	flagJSON    bool
-	flagSession string
-	flagInto    string
+	flagProfile  string
+	flagImage    string
+	flagJSON     bool
+	flagSession  string
+	flagInto     string
+	flagRawGrant string
 )
 
 func main() {
@@ -76,7 +77,23 @@ func newRootCmd() *cobra.Command {
 	connect := &cobra.Command{
 		Use:   "connect",
 		Short: "Start a session and relay MCP over stdio (run by the coding agent, not by hand)",
-		Args:  cobra.NoArgs,
+		Long: `Start a session on the deploy node and relay MCP over stdio. This is the command a
+coding agent runs as its MCP server; it is not meant to be run by hand.
+
+observe and edit profiles need nothing else. A profile with mode: raw starts a
+raw session, which adds a tool that runs a caller-supplied command on a managed
+host as the Ansible account (with become, when the inventory sets it) and can
+change that host. It is off unless the deploy node itself verifies a signed
+grant, and each grant starts exactly one session: --raw-grant names it, the
+first session the deploy node accepts uses it up, and the agent's retries,
+health checks and reconnects then fail with grant_already_used. Every call is audited on the deploy node. The command
+is handed to Ansible as data and is not evaluated on the deploy node (Jinja, key=value options and JSON are not
+interpreted; the managed host's command module still expands $NAME, ${NAME}, a leading ~ and a leading ~user); only a
+command that cannot be carried that way is refused (over 16384 bytes, a NUL byte or not UTF-8: command_refused, nothing
+is run; an empty command is invalid_param, also not run), and a deploy node whose ansible-core is not a supported series does not start a raw session
+(ansible_unsupported; the grant is not used up). See the
+raw-mode section of docs/runbooks/mcp-remote-access.md before using it.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			started := time.Now()
 			o, err := options(cmd)
@@ -90,6 +107,7 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 	connect.Flags().StringVar(&flagImage, "image", "", "pilot-cli image as <repository>:<tag> (overrides target.image)")
+	connect.Flags().StringVar(&flagRawGrant, "raw-grant", "", "id of the signed grant a raw session claims: required with a mode: raw profile, refused with any other; the session can run commands that change a managed host, and the first session the deploy node accepts uses the grant up (it cannot be reused); the grant itself is installed on the deploy node, not sent from here")
 
 	doctor := &cobra.Command{
 		Use:   "doctor",
@@ -177,7 +195,11 @@ func newRootCmd() *cobra.Command {
 				return err
 			}
 			for _, r := range records {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s  %-20s %-8s %-7s %s  %s\n", r.Time.Format("2006-01-02 15:04:05Z"), r.Profile, r.Env, r.Mode, r.SessionID, r.CommitSHA)
+				line := fmt.Sprintf("%s  %-20s %-8s %-7s %s  %s", r.Time.Format("2006-01-02 15:04:05Z"), r.Profile, r.Env, r.Mode, r.SessionID, r.CommitSHA)
+				if r.RawGrant != "" {
+					line += "  raw-grant " + r.RawGrant
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), line)
 			}
 			return nil
 		},
@@ -229,7 +251,7 @@ func options(cmd *cobra.Command) (*mcpclient.Options, error) {
 		return nil, &mcpclient.Error{Code: mcpclient.CodeProfileInvalid, Msg: err.Error()}
 	}
 	return &mcpclient.Options{
-		ProfileName: flagProfile, Profile: p, Image: flagImage,
+		ProfileName: flagProfile, Profile: p, Image: flagImage, RawGrant: flagRawGrant,
 		Stdin: cmd.InOrStdin(), Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr(),
 		CacheDir: cacheDir, StatePath: statePath,
 		ClientVersion: version, ClientUser: mcpclient.CurrentUser(),
