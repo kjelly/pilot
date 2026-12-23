@@ -356,7 +356,7 @@ def write_text(name, text):
 
 def discard_pending():
     discard('pending.json')
-    discard('pending.token')
+    discard('pending.id')
 
 
 def discard(name):
@@ -473,20 +473,20 @@ def apply(request):
     if not result['changed']:
         return result
     ruleset, committed = desired(request)[0], load('committed.json')
-    token = os.urandom(8).hex()
+    change_id = os.urandom(8).hex()
     way_back = replay_script(snapshot())
     write_text('rollback.sh', "\n".join([
         '#!/bin/sh',
         'exec 9>%s' % path('lock'),
         'flock 9',
-        '[ "$(cat %s 2>/dev/null)" = %s ] || exit 0' % (path('pending.token'), token),
-        way_back + 'rm -f %s %s' % (path('pending.json'), path('pending.token')),
+        '[ "$(cat %s 2>/dev/null)" = %s ] || exit 0' % (path('pending.id'), change_id),
+        way_back + 'rm -f %s %s' % (path('pending.json'), path('pending.id')),
         'exit $status', '']))
     # A stale unit from an earlier rollback would make systemd-run refuse.
     probe('systemctl', 'reset-failed', TIMER_UNIT + '.service')
     try:
-        store('pending.json', {'token': token, 'ruleset': ruleset, 'applied': now_ticks()})
-        write_text('pending.token', token + '\n')
+        store('pending.json', {'change_id': change_id, 'ruleset': ruleset, 'applied': now_ticks()})
+        write_text('pending.id', change_id + '\n')
         # Armed before the first change: recovery does not need the controller.
         run('systemd-run', '--unit=' + TIMER_UNIT, '--on-active=%d' % seconds,
             '--timer-property=AccuracySec=1s', '/bin/sh', path('rollback.sh'))
@@ -500,7 +500,7 @@ def apply(request):
         disarm()
         discard_pending()
         raise
-    result.update(token=token)
+    result.update(change_id=change_id)
     return result
 
 
@@ -508,9 +508,9 @@ def disarm():
     probe('systemctl', 'stop', TIMER_UNIT + '.timer')
 
 
-def confirm(token):
+def confirm(change_id):
     pending = load('pending.json')
-    require(pending is not None and pending['token'] == token,
+    require(pending is not None and pending['change_id'] == change_id,
             'there is no pending change to confirm: it was already rolled back')
     client, server, port, started = ssh_session()
     require(started > pending['applied'],
@@ -556,7 +556,7 @@ def main(argv):
             if action == 'apply':
                 result = apply(json.load(sys.stdin))
             elif action == 'confirm':
-                result = confirm(argv[2])
+                result = confirm(sys.stdin.read().strip())
             elif action == 'restore':
                 result = restore()
             else:

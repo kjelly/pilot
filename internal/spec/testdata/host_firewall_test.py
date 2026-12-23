@@ -151,12 +151,12 @@ class Lockout(unittest.TestCase):
                 mock.patch.object(hfw, 'STATE_DIR', state), \
                 mock.patch.object(hfw, 'snapshot', return_value={}), \
                 mock.patch.object(hfw, 'disarm'):
-            hfw.store('pending.json', {'token': 't', 'ruleset': compiled(), 'applied': 100})
-            for started, token in ((99, 't'), (100, 't'), (101, 'other')):
+            hfw.store('pending.json', {'change_id': 't', 'ruleset': compiled(), 'applied': 100})
+            for started, change_id in ((99, 't'), (100, 't'), (101, 'other')):
                 with mock.patch.object(hfw, 'ssh_session',
                                        return_value=('10.0.0.7', '192.0.2.5', 22, started)), \
                         self.assertRaises(hfw.Refused):
-                    hfw.confirm(token)
+                    hfw.confirm(change_id)
             self.assertIsNone(hfw.load('committed.json'))
             self.assertFalse(pathlib.Path(state, 'boot.sh').exists())
             with mock.patch.object(hfw, 'ssh_session',

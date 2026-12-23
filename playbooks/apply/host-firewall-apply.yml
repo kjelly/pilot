@@ -167,7 +167,7 @@
             argv: [/usr/local/sbin/pilot-host-firewall, apply]
             stdin: "{{ host_firewall_request | to_json }}"
           register: host_firewall_applied
-          changed_when: true
+          changed_when: (host_firewall_applied.stdout | from_json).changed
 
         - name: "Drop the existing SSH connection"
           ansible.builtin.meta: reset_connection
@@ -175,11 +175,10 @@
         - name: "Confirm over a new SSH connection (otherwise the host rolls back)"
           tags: [always]
           ansible.builtin.command:
-            argv:
-              - /usr/local/sbin/pilot-host-firewall
-              - confirm
-              - "{{ (host_firewall_applied.stdout | from_json).token }}"
-          changed_when: true
+            argv: [/usr/local/sbin/pilot-host-firewall, confirm]
+            stdin: "{{ (host_firewall_applied.stdout | from_json).change_id }}"
+          register: host_firewall_confirmed
+          changed_when: (host_firewall_confirmed.stdout | from_json).confirmed
 
     - name: "Remove everything pilot installed (state=absent)"
       tags: [always]
