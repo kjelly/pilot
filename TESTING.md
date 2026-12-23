@@ -214,8 +214,8 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
   失敗、`image` 被略過，正是這個 job 最該跑的時候；而它自己失敗（例如 `gh` 沒回應）
   不會擋 `image` 與必要檢查，但這個 job 會是紅的。它只讀 `go-test-results` 上傳的
   summary：`go-test-results` 成功時 summary 一定已經上傳，所以下載不到是錯誤（job 變
-  紅，訊息說要用 `Re-run all jobs`），不是「沒事」；只有 `go-test-results` 本身沒成功
-  （shard 驗證失敗，沒有已驗證的 summary）時，才只印 notice。
+  紅），不是「沒事」；只有 `go-test-results` 本身沒成功（shard 驗證失敗，沒有已驗證的
+  summary）時，才只印 notice。
 - 內容：`scripts/ci-go-test-shards.py alert-stale-weights` 重新檢查 summary 的型別與
   數值、測試名稱必須符合 `Test*`/`Example*`/`Fuzz*`、summary 裡所有 sample 的
   run/attempt/commit 要一致（Issue 內的 run 連結就由它組成，只有這一個來源）；上表三個
@@ -243,9 +243,14 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
   alert job 失敗會讓那次 main run 的結論變成 failure（不改變 `image`、`promote` 與
   `CI required checks`），而 `scripts/ci-validation-reuse.py` 對 release tag 與每晚排程
   run 只沿用結論為 success 的 run，所以送不出 Issue 的那次 run 不會被沿用，要重跑才行。
-  重跑這個 job 只能用 `Re-run all jobs`：summary 的 artifact 名稱含 attempt
-  （`go-shards-summary-<attempt>`），`Re-run failed jobs` 只重跑這個 job 時 attempt 已加一，
-  新的 attempt 沒有人上傳過那個 artifact，下載會失敗，job 再度以「summary 遺失」變紅。
+  重跑：summary 的 artifact 名稱含上傳當時的 attempt（`go-shards-summary-<attempt>`），
+  而 `Re-run failed jobs`（例如 flaky 的 `lint` 或 `image`）會在新的 attempt 重跑這個
+  job，`go-test-results` 卻保持原本的成功。所以 artifact 名稱由 `go-test-results` 以
+  job output `summary_artifact` 交給這個 job（job output 在部分重跑時仍保留），下載用它，
+  只有 output 是空的才退回目前 attempt 的名稱；部分重跑因此讀到當初真正上傳的 summary，
+  `Re-run all jobs` 則讀新 attempt 的。artifact 只保留 7 天（`retention-days: 7`），
+  過期後重跑找不到它，job 會再度以「summary 遺失」變紅，那一次 run 的檢查補不回來，
+  下一次 main push 或每晚排程 run 會再檢查。
 
 PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
 是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的

@@ -218,6 +218,11 @@ jobs:
     if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The name of the summary artifact this job uploads, named by the attempt it ran in. A job's
+    # outputs survive a partial re-run, so `go-weights-alert` reads the summary this job really
+    # uploaded even when it runs in a later attempt without this job (TestCIGoWeightsAlertJob).
+    outputs:
+      summary_artifact: go-shards-summary-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -863,14 +868,17 @@ jobs:
       # the enforce step. So when `go-test-results` succeeded the summary must be there, and a
       # download that failed is an error that turns this job red, not a run that was fine; only
       # when `go-test-results` itself did not succeed (the shard verification failed, so there
-      # is nothing verified to report) is a missing summary a notice. The summary is named by
-      # the attempt, so this job can be retried only with "Re-run all jobs" (TESTING.md 1.1).
+      # is nothing verified to report) is a missing summary a notice. The artifact is named by
+      # the attempt that uploaded it, which a re-run of this job (alone, or with the failed jobs
+      # of a later attempt) is not in: the name comes from the job output of `go-test-results`,
+      # which survives a partial re-run, and only falls back to this attempt's name when that
+      # output is empty. The artifact is kept for 7 days (TESTING.md 1.1).
       - name: Download the verified shard summary
         id: summary
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: go-shards-summary-${{ github.run_attempt }}
+          name: ${{ needs.go-test-results.outputs.summary_artifact || format('go-shards-summary-{0}', github.run_attempt) }}
           path: .verification/go-shards-summary
       - name: Open or update the stale-weights Issue
         if: steps.summary.outcome == 'success'
@@ -880,7 +888,7 @@ jobs:
       - name: The verified shard summary of a successful go-test-results is missing
         if: steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'
         run: |
-          echo "::error title=Go shard weights alert not considered::go-test-results succeeded but its shard summary go-shards-summary-${GITHUB_RUN_ATTEMPT} could not be downloaded, so whether the weights are stale was not checked. Use Re-run all jobs (a re-run of this job alone looks for the summary of the new attempt)."
+          echo "::error title=Go shard weights alert not considered::go-test-results succeeded but its shard summary artifact could not be downloaded (artifacts are kept for 7 days), so whether the weights are stale was not checked. The next push to main or nightly run checks again."
           exit 1
       - name: No verified shard summary to read
         if: steps.summary.outcome != 'success' && needs.go-test-results.result != 'success'

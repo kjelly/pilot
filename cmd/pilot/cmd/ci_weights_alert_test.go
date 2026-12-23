@@ -38,6 +38,10 @@ const (
 	ciWeightsAlertIf = "always() && (github.event_name == 'push' || github.event_name == 'schedule') && " +
 		"github.ref == 'refs/heads/main' && github.repository == 'kjelly/pilot' && needs.go-test-results.result != 'skipped'"
 	ciWeightsAlertSummaryOK = "steps.summary.outcome == 'success'"
+	// The artifact to download is named by what the producer says it uploaded (a job output survives a partial re-run, in which
+	// this job runs in a later attempt than go-test-results did), not by this job's own run_attempt; only an empty output falls
+	// back to the name of the current attempt.
+	ciWeightsAlertSummaryName = "${{ needs.go-test-results.outputs.summary_artifact || format('go-shards-summary-{0}', github.run_attempt) }}"
 	// A summary that is missing after a successful go-test-results is an error: it is uploaded before the job ends.
 	// Only when go-test-results did not succeed is a missing one a notice.
 	ciWeightsAlertMissingError  = "steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'"
@@ -56,6 +60,7 @@ type ciWeightsAlertStep struct {
 }
 
 type ciWeightsAlertJobSpec struct {
+	Outputs         map[string]string
 	Needs           any
 	If              string `yaml:"if"`
 	ContinueOnError any    `yaml:"continue-on-error"`
@@ -148,11 +153,16 @@ func checkCIGoWeightsAlert(ci string) string {
 			return "the checkout step must have persist-credentials: false: the job's token may write Issues"
 		}
 	}
+	// go-test-results says which artifact it uploaded; the alert downloads that one (a partial re-run runs the alert in a
+	// later attempt than the one that uploaded it), and it is the name of the upload step (locked in ci_shards_test.go).
+	if got := wf.Jobs["go-test-results"].Outputs["summary_artifact"]; got != goShardSummaryUpload {
+		return fmt.Sprintf("go-test-results must have the job output summary_artifact: %s (the name of the artifact it uploads), got %q", goShardSummaryUpload, got)
+	}
 	// The summary: downloaded from the artifact go-test-results uploads, into the directory the alert reads from.
 	downloads := ciWeightsAlertSteps(job, func(step ciWeightsAlertStep) bool { return strings.HasPrefix(step.Uses, "actions/download-artifact@") })
 	if len(downloads) != 1 || downloads[0].ID != "summary" || fmt.Sprint(downloads[0].ContinueOnError) != "true" ||
-		downloads[0].With["name"] != goShardSummaryUpload || downloads[0].If != "" {
-		return fmt.Sprintf("the job must have one unconditional actions/download-artifact step with id summary, continue-on-error: true and name %q (the artifact go-test-results uploads); the outcome decides what the next steps do", goShardSummaryUpload)
+		downloads[0].With["name"] != ciWeightsAlertSummaryName || downloads[0].If != "" {
+		return fmt.Sprintf("the job must have one unconditional actions/download-artifact step with id summary, continue-on-error: true and name %q (the artifact go-test-results says it uploaded, not this job's own attempt); the outcome decides what the next steps do", ciWeightsAlertSummaryName)
 	}
 	// The file name inside the artifact is the one verify-run writes: the alert reads the same file back.
 	file := ""
@@ -277,7 +287,13 @@ func TestCIGoWeightsAlertJobCatchesDrift(t *testing.T) {
 		{"the queue is the default", inJob("      queue: max\n", ""), "concurrency must be"},
 		{"another group", inJob("group: ci-go-weights-alert", "group: ghcr-pilot-cli-latest"), "concurrency must be"},
 		// Where the summary comes from, and the one command.
-		{"another summary artifact", inJob("name: go-shards-summary-${{ github.run_attempt }}", "name: go-shards-summary"), "download-artifact step"},
+		{"another summary artifact", inJob("name: "+ciWeightsAlertSummaryName, "name: go-shards-summary"), "download-artifact step"},
+		// A partial re-run runs this job in attempt 2 while go-test-results keeps the attempt-1 success and its artifact.
+		{"the download uses this job's own attempt, not the producer's output", inJob("name: "+ciWeightsAlertSummaryName, "name: go-shards-summary-${{ github.run_attempt }}"), "download-artifact step"},
+		{"the download has no fallback", inJob("name: "+ciWeightsAlertSummaryName, "name: ${{ needs.go-test-results.outputs.summary_artifact }}"), "download-artifact step"},
+		{"the download reads another output", inJob("name: "+ciWeightsAlertSummaryName, "name: ${{ needs.go-test-results.outputs.artifact || format('go-shards-summary-{0}', github.run_attempt) }}"), "download-artifact step"},
+		{"the producer does not say what it uploaded", replace("    outputs:\n      summary_artifact: go-shards-summary-${{ github.run_attempt }}\n", ""), "must have the job output summary_artifact"},
+		{"the producer says another name than the one it uploads", replace("      summary_artifact: go-shards-summary-${{ github.run_attempt }}\n", "      summary_artifact: go-shards-summary\n"), "must have the job output summary_artifact"},
 		{"the download is a failure when the artifact is gone", inJob("        continue-on-error: true\n        uses: actions/download-artifact@v4", "        uses: actions/download-artifact@v4"), "download-artifact step"},
 		{"the download goes somewhere else", inJob("path: .verification/go-shards-summary\n", "path: .verification/summary\n"), "alert step running exactly"},
 		{"the alert reads another file", inJob("go-shards-summary/go-shards-summary.json", "go-shards-summary/other.json"), "alert step running exactly"},
@@ -315,9 +331,8 @@ func TestCIGoWeightsAlertJobCatchesDrift(t *testing.T) {
 	}
 }
 
-// TESTING.md says how a failed alert job is retried: its summary is the artifact of its own attempt, so only
-// "Re-run all jobs" finds one (a re-run of the job alone looks for the artifact of the new attempt, which nothing
-// uploaded), and where a fix may already be waiting (the weekly refresh workflow's branch).
+// TESTING.md says how the alert job finds its summary when it is re-run (the artifact name comes from the job output of
+// go-test-results, kept for 7 days) and where a fix may already be waiting (the weekly refresh workflow's branch).
 func TestTestingMDSaysHowToRetryTheAlertJob(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(repoRootForTest(t), "TESTING.md"))
 	if err != nil {
@@ -330,7 +345,7 @@ func TestTestingMDSaysHowToRetryTheAlertJob(t *testing.T) {
 		t.Fatal("TESTING.md section 1.1 lost its description of the go-weights-alert job")
 	}
 	section := text[start:end]
-	for _, want := range []string{"Re-run all jobs", "Re-run failed jobs", "ci/go-weights-*", "Refresh Go shard weights"} {
+	for _, want := range []string{"Re-run failed jobs", "summary_artifact", "7 天", "ci/go-weights-*", "Refresh Go shard weights"} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("the go-weights-alert description of TESTING.md section 1.1 does not mention %q:\n%s", want, section)
 		}
@@ -561,11 +576,11 @@ else:
 			t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errText)
 		}
 	})
-	t.Run("a go-test-results that succeeded but has no summary is an error: the step fails and says how to retry", func(t *testing.T) {
+	t.Run("a go-test-results that succeeded but has no summary is an error: the step fails", func(t *testing.T) {
 		reset()
 		code, out, errText := run(t, missingRun, "", "ok")
-		if code != 1 || !strings.HasPrefix(out, "::error title=Go shard weights alert not considered::go-test-results succeeded but its shard summary go-shards-summary-3 could not be downloaded") ||
-			!strings.Contains(out, "Re-run all jobs") || out[len(out)-1] != '\n' || strings.Count(out, "\n") != 1 || calls() != "" {
+		if code != 1 || !strings.HasPrefix(out, "::error title=Go shard weights alert not considered::go-test-results succeeded but its shard summary artifact could not be downloaded") ||
+			!strings.Contains(out, "kept for 7 days") || out[len(out)-1] != '\n' || strings.Count(out, "\n") != 1 || calls() != "" {
 			t.Fatalf("exit %d\nstdout: %s\nstderr: %s\ngh calls: %s", code, out, errText, calls())
 		}
 	})
