@@ -20,7 +20,9 @@ import (
 
 func TestServicesCLIConstructorHonorsCommandCancellation(t *testing.T) {
 	t.Setenv("PILOT_SERVICES_DIR", t.TempDir())
-	file, err := os.OpenFile(fmt.Sprintf("/tmp/pilot-services-compose-%d.lock", os.Getuid()), os.O_RDWR, 0600)
+	// The lock is the one internal/services creates on first use (lockOperationContext: O_CREAT, 0600). Create it here too:
+	// opening an existing file only works on a machine where an earlier test or run already made it.
+	file, err := os.OpenFile(fmt.Sprintf("/tmp/pilot-services-compose-%d.lock", os.Getuid()), os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}

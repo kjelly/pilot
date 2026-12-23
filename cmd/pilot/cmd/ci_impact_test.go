@@ -36,7 +36,7 @@ func checkCIImpactWorkflow(body string) string {
 	}
 	var want []string
 	for name := range wf.Jobs {
-		if name != "ci-results" && name != "promote" {
+		if _, exempt := ciResultGateExempt[name]; !exempt {
 			want = append(want, name)
 		}
 	}
@@ -112,6 +112,16 @@ func checkCIImpactWorkflow(body string) string {
 	return ""
 }
 
+// ciResultGateExempt lists the jobs "CI required checks" does not wait for, each with the reason it must not.
+var ciResultGateExempt = map[string]string{
+	"ci-results": "it is the gate itself",
+	"promote":    "it moves :latest after the gate, not before it",
+	// Filing the stale-weights Issue is a notification, not validation: the weights that are stale already failed
+	// go-test-results (the enforce step), so the alert adds no verdict. A failed delivery (GitHub down, a missing label)
+	// must not block the image or a required check, which is also why image does not need it (TestCIGoWeightsAlertJob).
+	"go-weights-alert": "a notification, never a verdict: its failure must block neither the image nor a required check",
+}
+
 func TestCIImpactWorkflowContract(t *testing.T) {
 	if problem := checkCIImpactWorkflow(readCIYAML(t)); problem != "" {
 		t.Fatal(problem)
@@ -123,6 +133,7 @@ func TestCIImpactWorkflowContractCatchesDrift(t *testing.T) {
 	for _, tc := range []struct{ old, new, want string }{
 		{"    name: CI required checks\n    if: always()", "    name: CI required checks\n    if: success()", "must always run"},
 		{"mcp-remote, skills, image, ci-receipt]", "mcp-remote, skills, image]", "result gate dependencies"},
+		{"mcp-remote, skills, image, ci-receipt]", "mcp-remote, skills, image, ci-receipt, go-weights-alert]", "result gate dependencies"},
 		{"python3 scripts/ci-impact.py --check-results", "echo success", "execute the result checker"},
 		{"NEEDS_JSON: ${{ toJSON(needs) }}", "NEEDS_JSON: '{}'", "input drift"},
 		{"TESTS_REUSED: ${{ needs.changes.outputs.tests_reused }}", "TESTS_REUSED: 'false'", "input drift"},

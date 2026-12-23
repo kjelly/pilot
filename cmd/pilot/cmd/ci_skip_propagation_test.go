@@ -406,18 +406,22 @@ func TestCISkipSimulationMatchesTheKnownRuns(t *testing.T) {
 	ci := readCIYAML(t)
 	type want map[string]bool
 	cases := map[string]want{
-		"pull_request from this repository": {"test": true, "test-ansible-22": false, "go-test-results-ansible-22": false, "image": true, "ci-receipt": true, "promote": false, "ci-results": true},
-		"pull_request from a fork":          {"test": true, "test-ansible-22": false, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
-		"push to main":                      {"test": true, "skills": true, "test-ansible-22": false, "go-test-results-ansible-22": false, "image": true, "ci-receipt": false, "promote": true, "ci-results": true},
+		"pull_request from this repository": {"test": true, "test-ansible-22": false, "go-test-results-ansible-22": false, "image": true, "ci-receipt": true, "promote": false, "go-weights-alert": false, "ci-results": true},
+		"pull_request from a fork":          {"test": true, "test-ansible-22": false, "image": true, "ci-receipt": false, "promote": false, "go-weights-alert": false, "ci-results": true},
+		// The stale-weights alert runs on main whatever happened to the jobs above it, in particular after the stale weights
+		// that made go-test-results fail and image skip it: it is the run in which the alert matters (kjelly/pilot#553).
+		"push to main": {"test": true, "skills": true, "test-ansible-22": false, "go-test-results-ansible-22": false, "image": true, "ci-receipt": false, "promote": true, "go-weights-alert": true, "ci-results": true},
 		// The repository validation is the pull request run's; the image is still built and :latest moved.
-		"push to main that reuses its pull request's run": {"test": false, "go-test-results": false, "skills": false, "lint": false, "test-ansible-22": false, "image": true, "ci-receipt": false, "promote": true, "ci-results": true},
-		"push of a release tag":                           {"test": true, "test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
+		// It has no verified summary of its own to read, and the run it reused alerted for the tree already.
+		"push to main that reuses its pull request's run": {"test": false, "go-test-results": false, "skills": false, "lint": false, "test-ansible-22": false, "image": true, "ci-receipt": false, "promote": true, "go-weights-alert": false, "ci-results": true},
+		"push of a release tag":                           {"test": true, "test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "go-weights-alert": false, "ci-results": true},
 		// A release still waits for the 2.22 lane, not for a second run of the default series.
-		"push of a release tag that reuses main's run": {"test": false, "skills": false, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
+		"push of a release tag that reuses main's run": {"test": false, "skills": false, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "go-weights-alert": false, "ci-results": true},
 		// The nightly run validates and runs the lane; it publishes nothing.
 		// promote requires image's success; the simulation reads image as skipped here, not as a success.
-		"nightly run on main": {"test": true, "go-test-results": true, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": false, "ci-receipt": false, "promote": false, "ci-results": true},
-		"workflow_dispatch":   {"test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "ci-results": true},
+		// The nightly run builds no image, so image is skipped and the alert (which needs it only to sit below it) still runs.
+		"nightly run on main": {"test": true, "go-test-results": true, "test-ansible-22": true, "go-test-results-ansible-22": true, "image": false, "ci-receipt": false, "promote": false, "go-weights-alert": true, "ci-results": true},
+		"workflow_dispatch":   {"test-ansible-22": true, "image": true, "ci-receipt": false, "promote": false, "go-weights-alert": false, "ci-results": true},
 	}
 	for _, sc := range ciSkipScenarios() {
 		w, ok := cases[sc.name]
@@ -465,6 +469,9 @@ func TestCISkippedAncestorsCheckCatchesDrift(t *testing.T) {
 		{"ci-receipt without a status function", strings.Replace(ci, fixed, broken, 1), "on pull_request from this repository, job ci-receipt is enabled but would be skipped because go-test-results-ansible-22, test-ansible-22 are skipped"},
 		// promote as it was before the 2.22 lane left the push to main: GitHub would skip it with the lane.
 		{"promote without a status function", strings.Replace(ci, "    if: >-\n      !failure() && !cancelled() && needs.image.result == 'success' &&\n      github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", "    if: github.repository == 'kjelly/pilot' && github.ref == 'refs/heads/main'\n", 1), "on push to main, job promote is enabled but would be skipped because go-test-results-ansible-22, test-ansible-22 are skipped"},
+		// The alert opts out of the implicit success(): without always() it is skipped with the image that stale weights skip,
+		// on exactly the run it exists for (the push to main whose go-test-results failed, and the nightly run, which builds no image).
+		{"the alert without always()", strings.Replace(ci, "      always() && (github.event_name == 'push' || github.event_name == 'schedule') &&\n", "      (github.event_name == 'push' || github.event_name == 'schedule') &&\n", 1), "job go-weights-alert is enabled but would be skipped because"},
 		{"a job below a healed job that has no status function", synth(healed + "  tail:\n    needs: mid\n    runs-on: ubuntu-latest\n"), "on pull_request from this repository, job tail is enabled but would be skipped because lane is skipped"},
 		{"the same job on events that run the lane is fine", synth(healed + "  tail:\n    needs: mid\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n"), ""},
 		{"a job below a healed job with its own status function", synth(healed + "  tail:\n    needs: mid\n    if: '!failure() && !cancelled() && needs.mid.result == ''success'''\n    runs-on: ubuntu-latest\n"), ""},

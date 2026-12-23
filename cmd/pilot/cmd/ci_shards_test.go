@@ -249,7 +249,7 @@ const (
 	goShardExplainStepName = "Explain a rejected Go shard set (diagnosis only)"
 	goShardEnforceStepName = "Enforce fresh Go shard weights (main only)"
 	// The stale-weights check (TESTING.md section 1.1): it only reads the summary verify-run wrote, fails the job when
-	// a group ran with a fifth or more of its measured time unweighted, and runs on main only, on a push that ran the tests and on the nightly run (a pull request that
+	// a group ran with 15% or more of its measured time unweighted (kjelly/pilot#553 D4; it was a fifth), and runs on main only, on a push that ran the tests and on the nightly run (a pull request that
 	// does not touch the Go tests cannot be asked to refresh weights).
 	goShardEnforceRun    = `python3 scripts/ci-go-test-shards.py enforce-freshness .verification/go-shards-summary.json`
 	goShardEnforceIf     = `(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'`
@@ -648,8 +648,10 @@ func TestCIGoShardEnforceStepFailsOnStaleWeights(t *testing.T) {
 		stderr  string
 	}{
 		{"fresh weights", summary(map[string]any{"spec": group(1000, 0), "cmd": group(800, 5)}), 0, "", ""},
-		{"just under the limit", summary(map[string]any{"spec": group(1000, 199.9)}), 0, "", ""},
-		{"exactly at the limit", summary(map[string]any{"spec": group(1000, 200)}), 1, "::error title=Go shard weights are stale::", "spec 20.0%"},
+		{"just under the limit", summary(map[string]any{"spec": group(1000, 149.9)}), 0, "", ""},
+		{"exactly at the limit", summary(map[string]any{"spec": group(1000, 150)}), 1, "::error title=Go shard weights are stale::", "spec 15.0%"},
+		// What the old limit of 20% let through (a planned shard of up to 79% of the go test timeout in spec).
+		{"between the old and the new limit", summary(map[string]any{"spec": group(1000, 175)}), 1, "::error title=Go shard weights are stale::", "spec 17.5%"},
 		{"the stale group is named", summary(map[string]any{"spec": group(1000, 100), "cmd": group(1000, 640)}), 1, "cmd 64.0%", "make ci-go-weights-refresh"},
 		{"both groups stale", summary(map[string]any{"spec": group(1000, 630), "cmd": group(1000, 610)}), 1, "spec 63.0%, cmd 61.0%", "TESTING.md section 1.1"},
 		{"a single-shard group has no number", summary(map[string]any{}), 0, "", ""},
