@@ -6,8 +6,8 @@
 
 ## 0.5 目前有效的事實快照
 
-開發期間在拋棄式 vm-target(Ubuntu 24.04)手動演練過 §3 的情境。這是未凍結工作樹上的演練,
-不是 §1.5 的正式 evidence;正式紀錄尚未產生。
+目標是拋棄式 vm-target(Ubuntu 24.04),inventory 為單一主機。測試版本、verify 數字、失敗情境與
+未涵蓋範圍見 [最新驗證](../evidence/host-firewall/LATEST.md)。尚未在任何實體主機執行。
 
 ## 1. 使用
 

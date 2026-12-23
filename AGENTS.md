@@ -621,7 +621,8 @@ textfile 目錄不在;不是 Ubuntu 24.04 amd64)不滿足時在任何變更之�
 共用)、`freeipa-realm-replacement`(一次性、不可逆)、`pilot-gateway-scope`(`pilot gateway-scope` CLI 的後端)、
 `pilot-access-target-policy`(刻意收緊 transport target 的 sshd,要由人主動觸發,見
 `docs/superpowers/specs/2026-09-23-pilot-access-gateway-captive-ssh-transport-spec.md` §13)、
-`freeipa-ca-trust`(role 是 `all`,沒有可指定的主機)。
+`freeipa-ca-trust`(role 是 `all`,沒有可指定的主機)、`host-firewall`(第 4 點:預設拒絕的政策要先由人以
+`--check` 確認主機需要的服務都已列出,見 `docs/verification/host-firewall.md`)。
 
 `cmd/pilot/cmd/site_yml_consistency_test.go::TestSiteYMLHostRolesAreImportedOrStandalone` 把這份歸類鎖住:
 role 不是 `all` 的 contract,apply playbook 要嘛在 `site.yml`,要嘛列在 `siteYMLStandaloneComponents` 並寫明
