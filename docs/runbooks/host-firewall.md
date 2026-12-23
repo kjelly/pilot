@@ -16,6 +16,8 @@
 3. 先預覽,檢查 `management`、`rules`、`warnings`、`removed_but_still_allowed`:
    `ansible-playbook -i <inventory> playbooks/apply/host-firewall-apply.yml --check`
 4. 確認主機上所有需要的服務都列在政策裡(預設拒絕),再套用。一次先做一台(`--limit`)。
+   ufw 啟用中的主機會被拒絕:停用 ufw,或在政策列齊服務後設 `host_firewall_allow_ufw: true`
+   (之後 `ufw status` 列出的放行不再代表實際可連)。
 5. production 加 `-e stage=prod -e confirm_prod=true`。
 
 ## 2. 出事時

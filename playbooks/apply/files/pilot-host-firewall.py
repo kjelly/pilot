@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -233,7 +234,8 @@ def chain_rules(ruleset, chain):
     if docker:
         out.append('-m conntrack --ctstate DNAT -j DROP')
     else:
-        out += ['-p icmp -j ACCEPT', '-p udp -m udp --sport 67 --dport 68 -j ACCEPT', '-j DROP']
+        # Only ping: ICMP errors about live connections are already RELATED.
+        out += ['-p icmp -m icmp --icmp-type 8 -j ACCEPT', '-p udp -m udp --sport 67 --dport 68 -j ACCEPT', '-j DROP']
     return out
 
 
@@ -439,6 +441,20 @@ def docker_bridges():
             if re.fullmatch(r'docker0|br-[0-9a-f]{12}', link.get('ifname', ''))]
 
 
+def ufw_active():
+    if not shutil.which('ufw'):
+        return False
+    return 'Status: active' in run('ufw', 'status', env=dict(os.environ, LC_ALL='C')).splitlines()
+
+
+def check_ufw(request):
+    """Pilot's chain drops before ufw's allows are reached: make that a decision."""
+    if request['state'] == 'present' and request.get('allow_ufw') is not True and ufw_active():
+        raise Refused('ufw is active: its allow rules would stop taking effect while ufw status '
+                      'still lists them; disable ufw, or set host_firewall_allow_ufw=true '
+                      'after putting every needed service in the policy')
+
+
 def desired(request):
     """(ruleset or None when absent, lint warnings)."""
     if request['state'] == 'absent':
@@ -449,6 +465,7 @@ def desired(request):
 
 def plan(request):
     client, server, port, _ = ssh_session()
+    check_ufw(request)
     ruleset, warnings = desired(request)
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)

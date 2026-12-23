@@ -21,6 +21,7 @@
 | `host_firewall_policy_file` | controller 上政策 YAML 的絕對路徑 | `present` 時必填 |
 | `host_firewall_state` | `present`(預設)或 `absent` | 否 |
 | `host_firewall_rollback_seconds` | 未確認時自動還原的秒數(30–900,預設 120) | 否 |
+| `host_firewall_allow_ufw` | ufw 啟用中仍要套用(預設 `false`) | 否 |
 
 ## 1.6 政策格式與語意
 
@@ -39,10 +40,11 @@
 - 整數必須是一般十進位(`022` 會被拒絕)。
 
 政策無法表達、固定放行的例外:已建立/相關連線、`lo`、套用當下存在的 Docker bridge
-(`docker0`、`br-<12 位 hex>`)、ICMP、DHCP client 回應(udp 67→68)。
+(`docker0`、`br-<12 位 hex>`)、ICMP echo-request(其他 ICMP 只放行與既有連線相關的)、DHCP client 回應(udp 67→68)。
 
 pilot 的 chain 在 INPUT 第一位並以 DROP 結尾,因此政策是**完整的** inbound 清單:
 ufw 或手動 iptables 的放行規則不會生效。
+所以 ufw 啟用中的主機預設拒絕套用,設 `host_firewall_allow_ufw: true` 才繼續;`absent` 不受此限。
 
 ## 1.7 不把自己鎖在外面
 

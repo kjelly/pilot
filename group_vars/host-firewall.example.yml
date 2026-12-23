@@ -8,3 +8,7 @@
 
 # Seconds the host waits for confirmation before restoring the previous rules.
 # host_firewall_rollback_seconds: 120
+
+# Apply is refused while ufw is active, because pilot's chain drops traffic
+# before ufw's allow rules are reached. true accepts that.
+# host_firewall_allow_ufw: false

@@ -59,6 +59,7 @@
       ansible.builtin.set_fact:
         host_firewall_state: "{{ host_firewall_state | default('present') }}"
         host_firewall_rollback_seconds: "{{ host_firewall_rollback_seconds | default(120) }}"
+        host_firewall_allow_ufw: "{{ host_firewall_allow_ufw | default(false) }}"
 
     - name: "Gate: inputs are valid"
       tags: [always]
@@ -76,6 +77,7 @@
         host_firewall_request:
           state: "{{ host_firewall_state }}"
           rollback_seconds: "{{ host_firewall_rollback_seconds | int }}"
+          allow_ufw: "{{ host_firewall_allow_ufw | bool }}"
           policy_b64: >-
             {{ (lookup('file', host_firewall_policy_file) | b64encode)
                if host_firewall_state == 'present' else '' }}

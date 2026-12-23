@@ -17,6 +17,7 @@ groupVars:
   - {name: host_firewall_policy_file, type: string, required: false, default: "", secret: false}
   - {name: host_firewall_state, type: string, required: false, default: "present", secret: false}
   - {name: host_firewall_rollback_seconds, type: integer, required: false, default: 120, secret: false}
+  - {name: host_firewall_allow_ufw, type: boolean, required: false, default: false, secret: false}
 stagePolicy: {variable: stage, default: sandbox}
 experimental: true
 evidenceRequirement: {targetTest: vm, idempotency: required}

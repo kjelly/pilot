@@ -131,6 +131,28 @@ class Policy(unittest.TestCase):
             self.assertNotIn('8000', '\n'.join(hfw.chain_rules(without_web, chain)))
 
 
+class Exceptions(unittest.TestCase):
+    def test_only_echo_request_is_accepted_without_a_rule(self):
+        lines = [r for r in hfw.chain_rules(compiled(), 'PILOT-FW-IN') if 'icmp' in r]
+        self.assertEqual(['-p icmp -m icmp --icmp-type 8 -j ACCEPT'], lines)
+
+    def test_active_ufw_needs_an_explicit_decision(self):
+        with mock.patch.object(hfw.shutil, 'which', return_value='/usr/sbin/ufw'):
+            for status, request, refused in (
+                    ('Status: active\n', {'state': 'present'}, True),
+                    ('Status: active\n', {'state': 'present', 'allow_ufw': 'true'}, True),
+                    ('Status: active\n', {'state': 'present', 'allow_ufw': True}, False),
+                    ('Status: active\n', {'state': 'absent'}, False),
+                    ('Status: inactive\n', {'state': 'present'}, False)):
+                with self.subTest(status=status, request=request), \
+                        mock.patch.object(hfw, 'run', return_value=status):
+                    if refused:
+                        with self.assertRaises(hfw.Refused):
+                            hfw.check_ufw(request)
+                    else:
+                        hfw.check_ufw(request)
+
+
 class Lockout(unittest.TestCase):
     def test_management_session_needs_an_explicit_allow(self):
         self.assertEqual('ssh', hfw.check_management_path(compiled(), '10.0.0.7', '192.0.2.5', 22))
