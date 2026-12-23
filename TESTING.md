@@ -213,22 +213,27 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
   `image` 或 `CI required checks` 的 needs 內：權重過期的 U 達 15% 時 `go-test-results`
   失敗、`image` 被略過，正是這個 job 最該跑的時候；而它自己失敗（例如 `gh` 沒回應）
   不會擋 `image` 與必要檢查，但這個 job 會是紅的。它只讀 `go-test-results` 上傳的
-  summary（下載失敗只印 notice）。
+  summary：`go-test-results` 成功時 summary 一定已經上傳，所以下載不到是錯誤（job 變
+  紅，訊息說要用 `Re-run all jobs`），不是「沒事」；只有 `go-test-results` 本身沒成功
+  （shard 驗證失敗，沒有已驗證的 summary）時，才只印 notice。
 - 內容：`scripts/ci-go-test-shards.py alert-stale-weights` 重新檢查 summary 的型別與
-  數值、測試名稱必須符合 `Test*`/`Example*`/`Fuzz*`、summary 的 run/attempt/commit 要
-  等於 `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT`/`GITHUB_SHA`；上表三個條件都不成立就
-  只印 notice、完全不呼叫 `gh`。「planned shard」是用本次 run 自己的 top-level 實測時間
-  （與 `weights()` 同一個換算）、依 run 當時的片數與真正的 `partition()` 重排後最大的
-  那一片，`verify-run` 把它寫在 summary 的 `freshness.planned_budget`，與 Makefile 的
-  `-timeout` 比（超過 75% 才算，剛好 75% 不算）。本機可用 `--dry-run`（需要設好那四個
-  環境變數）只印出會寫的標題與內文，不呼叫 `gh`。
+  數值、測試名稱必須符合 `Test*`/`Example*`/`Fuzz*`、summary 裡所有 sample 的
+  run/attempt/commit 要一致（Issue 內的 run 連結就由它組成，只有這一個來源）；上表三個
+  條件都不成立就只印 notice、完全不呼叫 `gh`。「planned shard」是用本次 run 自己的
+  top-level 實測時間（與 `weights()` 同一個換算）、依 run 當時的片數與真正的
+  `partition()` 重排後最大的那一片，`verify-run` 把它寫在 summary 的
+  `freshness.planned_budget`，與 Makefile 的 `-timeout` 比（超過 75% 才算，剛好 75% 不算）。
+  Issue 內文只有這些已驗證的數字，並說明兩件事：下一次 run 會覆寫內文，要補充請留言；
+  修正可能已經在每週的 `Refresh Go shard weights` workflow 發佈的 `ci/go-weights-*` branch
+  上，可以直接從那個 branch 開 PR。
 - 去重：先確認 `tests-ci` 與 `P3` 兩個 label 都存在（缺任何一個就什麼都不寫），再用
   分頁的 REST 列出所有 open issue（不用 search），只認「不是 PR、open、標題完全相同、
   作者是 `github-actions[bot]`」的 Issue；有的話更新編號最小的那一張內文（多於一張時
-  印警告），沒有就建立並帶兩個 label。建立後會讀回 URL、標題與 label，更新後讀回內文；
-  讀回不符、`gh` 失敗或逾時（每次呼叫都有時間上限）都是失敗（exit 1），不會被當成已送
-  達。CI 不會關閉 Issue，也不會移除任何 label（人工改過的 label 不會被改回去）；Issue
-  關閉後，下一次還有問題的 run 會開新的一張。
+  印警告），沒有就建立並帶兩個 label。建立或更新的回應就是整張 Issue，會與寫入的內容
+  逐項比對（URL、狀態、標題、作者、內文，建立時還有兩個 label）；不符、`gh` 失敗或逾時
+  （每次呼叫都有時間上限）都是失敗（exit 1），不會被當成已送達。CI 不會關閉 Issue，也
+  不會移除任何 label（人工改過的 label 不會被改回去）；Issue 關閉後，下一次還有問題的
+  run 會開新的一張。
 - 權限：只有這個 job 有 `issues: write`（job 層級的 `permissions`，另有 `contents:
   read`）；workflow 層級的 `permissions` 維持唯讀。同一時間只有一個 alert job
   （`concurrency` 的 `queue: max`，等待中的不會被取消），避免兩個 run 同時各建一張。
@@ -238,6 +243,9 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
   alert job 失敗會讓那次 main run 的結論變成 failure（不改變 `image`、`promote` 與
   `CI required checks`），而 `scripts/ci-validation-reuse.py` 對 release tag 與每晚排程
   run 只沿用結論為 success 的 run，所以送不出 Issue 的那次 run 不會被沿用，要重跑才行。
+  重跑這個 job 只能用 `Re-run all jobs`：summary 的 artifact 名稱含 attempt
+  （`go-shards-summary-<attempt>`），`Re-run failed jobs` 只重跑這個 job 時 attempt 已加一，
+  新的 attempt 沒有人上傳過那個 artifact，下載會失敗，job 再度以「summary 遺失」變紅。
 
 PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
 是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的

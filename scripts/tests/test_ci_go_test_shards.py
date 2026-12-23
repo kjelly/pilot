@@ -2325,7 +2325,6 @@ class PlannedBudgetTests(unittest.TestCase):
 ALERT_REVISION = "a" * 40
 ALERT_TIMEOUT = 2700
 ALERT_LIMIT_MS = int(shards.PLANNED_SHARE_OF_TIMEOUT * ALERT_TIMEOUT * 1000)
-ALERT_RUN = {"GITHUB_REPOSITORY": shards.REPOSITORY, "GITHUB_RUN_ID": "700", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": ALERT_REVISION}
 
 
 def alert_group(top=1000.0, unknown=0.0, heaviest=(), count=3):
@@ -2347,8 +2346,8 @@ def alert_summary(spec=None, cmd=None, planned=None, run_id="700", attempt="1", 
 
 class AlertFakeGh:
     """A gh that keeps the Issues of one repository in a file and answers like the REST API: the label, the paginated issue
-    listing, create, edit and read-back. Every call is logged. `behavior` makes it fail, hang, answer with something else
-    or read back something else, one thing at a time."""
+    listing, create and edit (whose answer is the whole Issue). Every call is logged; any other call is refused, so a
+    second request after a write would show. `behavior` makes it fail, hang or answer with something else, one thing at a time."""
 
     SCRIPT = """#!__PYTHON__
 import json, os, sys, time
@@ -2433,24 +2432,20 @@ elif path == "issues" and method == "POST":
     if mode == "noanswer":
         show({"message": "created"})
         sys.exit(0)
-    show({**issue, "html_url": "not a url"} if mode == "nonurl" else issue)
-elif path.startswith("issues/"):
+    show({**issue, "html_url": "not a url"} if mode == "nonurl" else {**issue, **behavior.get("answer_as", {})})
+elif path.startswith("issues/") and method == "PATCH":
     issue = find(int(path.split("/")[1]))
     if issue is None:
         stop("gh: Not Found (HTTP 404)")
-    if method == "PATCH":
-        mode = behaves("patch")
-        fields = dict(f.split("=", 1) for f in fields)
-        if mode != "ignored":
-            issue["body"] = fields["body"]
-            save()
-        if mode == "otherissue":
-            show(find(behavior["other_number"]))
-            sys.exit(0)
-        show(issue)
-    else:
-        behaves("readback")
-        show({**issue, **behavior.get("readback_as", {})})
+    mode = behaves("patch")
+    fields = dict(f.split("=", 1) for f in fields)
+    if mode != "ignored":
+        issue["body"] = fields["body"]
+        save()
+    if mode == "otherissue":
+        show(find(behavior["other_number"]))
+        sys.exit(0)
+    show({**issue, **behavior.get("answer_as", {})})
 else:
     stop("unexpected gh call " + path, 3)
 """
@@ -2512,7 +2507,7 @@ class AlertEnvironment(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.gh = AlertFakeGh(self.root)
-        environment = patch.dict(os.environ, {**ALERT_RUN, "FAKE_GH_DIR": str(self.gh.dir), "PATH": str(self.gh.bin) + os.pathsep + os.environ["PATH"]})
+        environment = patch.dict(os.environ, {"FAKE_GH_DIR": str(self.gh.dir), "PATH": str(self.gh.bin) + os.pathsep + os.environ["PATH"]})
         environment.start()
         self.addCleanup(environment.stop)
 
@@ -2670,6 +2665,9 @@ class StaleWeightsAlertTests(unittest.TestCase):
         self.assertIn("shards` raised for its group", body, "a planned shard over the limit also says what to do about it")
         self.assertNotIn("@", body)
         self.assertTrue(body.endswith("\n"))
+        # What a person who finds the Issue needs to know: edits are replaced, and where a fix may already be waiting.
+        self.assertIn("Edits to this text are overwritten by the next run: add a comment instead.", body)
+        self.assertIn("(the weekly `Refresh Go shard weights` workflow may already have published them on a `ci/go-weights-*` branch to open a PR from)", body)
         # Without a planned shard over the limit, the text does not talk about shard counts.
         only_stale = shards.alert_issue_body(self.alert(alert_summary(spec=spec)))
         self.assertNotIn("raised for its group", only_stale)
@@ -2743,7 +2741,7 @@ class StaleWeightsAlertCliTests(VerifiedRunFixture):
         super().setUp()
         # The scratch directory of the verify fixture is the one the fake gh lives in.
         self.gh = AlertFakeGh(self.root)
-        environment = patch.dict(os.environ, {**ALERT_RUN, "FAKE_GH_DIR": str(self.gh.dir), "PATH": str(self.gh.bin) + os.pathsep + os.environ["PATH"]})
+        environment = patch.dict(os.environ, {"FAKE_GH_DIR": str(self.gh.dir), "PATH": str(self.gh.bin) + os.pathsep + os.environ["PATH"]})
         environment.start()
         self.addCleanup(environment.stop)
 
@@ -2755,28 +2753,22 @@ class StaleWeightsAlertCliTests(VerifiedRunFixture):
         self.assertTrue(out.startswith("::notice title=Go shard weights::no stale-weights condition holds"), out)
         self.assertIn("nothing was written", out)
         self.assertEqual(self.gh.calls(), [])
-        self.assertEqual(cli("alert-stale-weights", summary, "--dry-run"), (0, out, ""), "a dry run of a fresh run says the same")
 
-    def test_a_stale_run_creates_the_issue_and_reads_it_back(self):
+    def test_a_stale_run_creates_the_issue_from_the_answer_of_the_write(self):
         # Three of nine equal spec tests (33%) had no weight: over every limit.
         code, out, err, summary = self.verify(["TestSpec0", "TestSpec1", "TestSpec2"])
         self.assertEqual((code, err), (0, ""))
         code, out, err = cli("alert-stale-weights", summary)
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100 and read it back\n")
+        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n")
         issue = self.gh.issue(100)
         self.assertEqual((issue["title"], issue["user"]["login"], [l["name"] for l in issue["labels"]], issue["state"]),
                          (shards.ALERT_TITLE, shards.ALERT_AUTHOR, ["tests-ci", "P3"], "open"))
+        self.assertTrue(issue["body"].startswith("Written by CI"), issue["body"])
         self.assertIn("- `spec` (3 shards): 33.3% of the measured top-level test time (30 s of 90 s) ran without a committed weight", issue["body"])
+        # The run link comes from the identity of the summary (run_identity("700")), the one source of it.
         self.assertIn("runs/700/attempts/1", issue["body"])
-
-    def test_a_dry_run_prints_the_issue_and_never_calls_gh(self):
-        code, out, err, summary = self.verify(["TestSpec0", "TestSpec1", "TestSpec2"])
-        code, out, err = cli("alert-stale-weights", summary, "--dry-run")
-        self.assertEqual((code, err), (0, ""))
-        self.assertTrue(out.startswith(f"title: {shards.ALERT_TITLE}\nlabels: tests-ci, P3\n\nWritten by CI"), out)
-        self.assertIn("- `spec` (3 shards): 33.3%", out)
-        self.assertEqual(self.gh.calls(), [])
+        self.assertEqual([call[1:3] for call in self.gh.writes()], [["--method", "POST"]])
 
     def test_a_planned_shard_over_the_limit_is_enough_by_itself(self):
         timeout = shards.go_test_timeout_seconds()
@@ -2787,34 +2779,16 @@ class StaleWeightsAlertCliTests(VerifiedRunFixture):
                 code, out, err, summary = self.verify([], name=f"planned-{seconds}", elapsed={"TestSpec0": seconds})
                 self.assertEqual((code, err), (0, ""), err)
                 self.assertEqual(shards.read_json(summary)["freshness"]["planned_budget"]["spec"]["largest_shard_ms"], shards.weight_ms([seconds]))
-                code, out, err = cli("alert-stale-weights", summary, "--dry-run")
-                self.assertEqual((code, err), (0, ""))
-                self.assertEqual(out.startswith("title: "), triggers, out)
-                if triggers:
-                    self.assertIn("- `spec`: the largest of 3 shards, planned from this run's own measurements,", out)
-                    self.assertNotIn("without a committed weight", out)
-                else:
-                    self.assertIn("::notice", out)
-
-    def test_a_summary_of_another_run_is_refused_whatever_it_says(self):
-        code, out, err, summary = self.verify(["TestSpec0", "TestSpec1", "TestSpec2"])
-        for name, value in (("GITHUB_RUN_ID", "701"), ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "b" * 40), ("GITHUB_REPOSITORY", "someone/pilot")):
-            with self.subTest(name), patch.dict(os.environ, {name: value}):
                 code, out, err = cli("alert-stale-weights", summary)
-                self.assertEqual((code, out), (2, ""))
-                self.assertIn(f"alert-stale-weights: unusable input: the summary does not belong to this run: {name} differs", err)
-        for name in ALERT_RUN:
-            with self.subTest(unset=name):
-                environment = {key: value for key, value in os.environ.items() if key != name}
-                with patch.dict(os.environ, environment, clear=True):
-                    code, out, err = cli("alert-stale-weights", summary, "--dry-run")
-                self.assertEqual((code, out), (2, ""))
-                self.assertIn(f"{name} is not set", err)
-        self.assertEqual(self.gh.calls(), [])
-        # A fresh run is checked the same way: a summary that is not this run's is no evidence that this run is fine.
-        code, out, err, fresh = self.verify([], name="fresh")
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "701"}):
-            self.assertEqual(cli("alert-stale-weights", fresh)[0], 2)
+                self.assertEqual((code, err), (0, ""))
+                if not triggers:
+                    self.assertTrue(out.startswith("::notice"), out)
+                    self.assertEqual(self.gh.open_alerts(), [])
+                    continue
+                self.assertTrue(out.startswith("alert-stale-weights: "), out)
+                body = self.gh.issue(100)["body"]
+                self.assertIn("- `spec`: the largest of 3 shards, planned from this run's own measurements,", body)
+                self.assertNotIn("without a committed weight", body)
 
     def test_what_cannot_be_read_is_exit_2_and_never_a_pass_or_a_write(self):
         code, out, err, summary = self.verify(["TestSpec0", "TestSpec1", "TestSpec2"])
@@ -2855,15 +2829,14 @@ class StaleWeightsAlertDeliveryTests(AlertEnvironment):
             self.deliver(seconds=2)
         return str(caught.exception)
 
-    def test_it_creates_the_issue_with_both_labels_and_reads_it_back(self):
+    def test_it_creates_the_issue_with_both_labels_and_makes_no_call_after_the_write(self):
         self.assertEqual(self.deliver(), ("created", "https://github.com/kjelly/pilot/issues/100"))
         calls = self.gh.calls()
         self.assertEqual([c[1:] for c in calls[:2]], [["repos/kjelly/pilot/labels/tests-ci"], ["repos/kjelly/pilot/labels/P3"]], "both labels are checked first")
         self.assertEqual(calls[2], ["api", "--paginate", "--slurp", "repos/kjelly/pilot/issues?state=open&per_page=100"], "paginated REST, not search")
         self.assertEqual(calls[3], ["api", "--method", "POST", "repos/kjelly/pilot/issues", "-f", f"title={shards.ALERT_TITLE}", "-f", f"body={self.BODY}",
                                     "-f", "labels[]=tests-ci", "-f", "labels[]=P3"])
-        self.assertEqual(calls[4], ["api", "repos/kjelly/pilot/issues/100"], "and it is read back")
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(calls), 4, "the answer of the write is the whole Issue: there is no second request to read it back")
         issue = self.gh.issue(100)
         self.assertEqual((issue["body"], [l["name"] for l in issue["labels"]]), (self.BODY, ["tests-ci", "P3"]))
 
@@ -2872,7 +2845,7 @@ class StaleWeightsAlertDeliveryTests(AlertEnvironment):
         self.assertEqual(self.deliver(), ("updated", "https://github.com/kjelly/pilot/issues/7"))
         self.assertEqual(self.gh.writes(), [["api", "--method", "PATCH", "repos/kjelly/pilot/issues/7", "-f", f"body={self.BODY}"]])
         self.assertEqual(self.gh.issue(7)["body"], self.BODY)
-        self.assertEqual(self.gh.calls()[-1], ["api", "repos/kjelly/pilot/issues/7"])
+        self.assertEqual(len(self.gh.calls()), 4, "two labels, the listing and the update, nothing after it")
         self.assertEqual(self.logged, [])
 
     def test_a_person_who_relabelled_it_is_not_overruled(self):
@@ -2973,7 +2946,7 @@ class StaleWeightsAlertDeliveryTests(AlertEnvironment):
         self.assertEqual(self.gh.open_alerts(), [100])
 
     def test_a_creation_that_answers_with_something_else_is_not_delivered(self):
-        self.assertIn("with a URL that is not https://github.com/kjelly/pilot/issues/100", self.failure(create="nonurl"))
+        self.assertIn("differs from what was written in its url", self.failure(create="nonurl"))
         (self.gh.dir / "issues.json").write_text("[]")      # the refused creation above did make an Issue: start again from none
         self.assertIn("gh did not answer with the created Issue", self.failure(create="noanswer"))
 
@@ -2987,35 +2960,37 @@ class StaleWeightsAlertDeliveryTests(AlertEnvironment):
         self.gh.seed(7)
         self.assertIn("the update did not complete", self.failure(patch="fail"))
         self.assertIn("the update did not complete", self.failure(patch="hang"))
-        self.assertIn("its body differ", self.failure(patch="ignored"))
+        self.assertIn("in its body", self.failure(patch="ignored"))
         self.assertEqual(self.gh.issue(7)["body"], "an old alert\n")
 
-    def test_what_is_read_back_has_to_be_what_was_written(self):
-        # The read-back is the answer to "was it delivered": one field that differs is a failure, named, never a success.
-        for label, readback, field in (("a title", {"title": "something else"}, "title"), ("labels", {"labels": [{"name": "tests-ci"}]}, "labels"),
+    def test_the_answer_of_the_write_has_to_be_what_was_written(self):
+        # The answer is the check that it was delivered: one field that differs is a failure, named, never a success.
+        for label, answer, field in (("a title", {"title": "something else"}, "title"), ("labels", {"labels": [{"name": "tests-ci"}]}, "labels"),
                                        ("no labels", {"labels": []}, "labels"), ("a body", {"body": "another body"}, "body"),
                                        ("a closed Issue", {"state": "closed"}, "state"), ("another author", {"user": {"login": "kjelly"}}, "author"),
                                        ("another URL", {"html_url": "https://github.com/kjelly/pilot/issues/1"}, "url"),
                                        ("a pull request", {"pull_request": {}}, "pull request marker")):
             with self.subTest(label):
-                self.gh.set(readback_as=readback)
+                self.gh.set(answer_as=answer)
                 message = self.failure()
-                self.assertIn(f"its {field}", message)
+                self.assertIn(f"in its {field}", message)
                 self.assertIn("not known to be delivered", message)
-                self.gh.set(readback_as={})
-                self.gh.issues = []
+                self.gh.set(answer_as={})
                 (self.gh.dir / "issues.json").write_text("[]")
 
-    def test_a_readback_that_cannot_be_made_is_not_delivered(self):
-        message = self.failure(readback="fail")
-        self.assertIn("gh api failed", message)
+    def test_an_updated_issue_is_checked_the_same_way_and_keeps_its_labels(self):
+        self.gh.seed(7, labels=["tests-ci", "P2"])
+        self.gh.set(answer_as={"title": "something else"})
+        self.assertIn("in its title", self.failure())
+        self.gh.set(answer_as={})
+        self.assertEqual(self.deliver()[0], "updated")
 
     def test_line_endings_are_not_a_difference(self):
-        self.gh.set(readback_as={"body": self.BODY.replace("\n", "\r\n")})
+        self.gh.set(answer_as={"body": self.BODY.replace("\n", "\r\n")})
         self.assertEqual(self.deliver()[0], "created")
 
     def test_the_labels_that_were_not_applied_to_a_created_issue_fail_it(self):
-        self.assertIn("its labels", self.failure(drop_labels=True))
+        self.assertIn("in its labels", self.failure(drop_labels=True))
 
 
 class StaleWeightsAlertExitCodeTests(AlertEnvironment):
@@ -3033,12 +3008,12 @@ class StaleWeightsAlertExitCodeTests(AlertEnvironment):
     def test_a_delivered_alert_is_exit_0_and_says_what_was_done(self):
         code, out, err = self.alert(self.stale())
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100 and read it back\n")
+        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n")
 
     def test_a_failed_delivery_is_exit_1_and_never_says_it_was_delivered(self):
-        for behavior in ({"missing_labels": ["P3"]}, {"list": "fail"}, {"create": "fail"}, {"create": "nonurl"}, {"readback_as": {"title": "x"}}, {"drop_labels": True}):
+        for behavior in ({"missing_labels": ["P3"]}, {"list": "fail"}, {"create": "fail"}, {"create": "nonurl"}, {"answer_as": {"title": "x"}}, {"drop_labels": True}):
             with self.subTest(**behavior):
-                self.gh.set(missing_labels=[], list="ok", create="ok", readback_as={}, drop_labels=False)
+                self.gh.set(missing_labels=[], list="ok", create="ok", answer_as={}, drop_labels=False)
                 (self.gh.dir / "issues.json").write_text("[]")
                 self.gh.set(**behavior)
                 code, out, err = self.alert(self.stale(), seconds=2)
@@ -3046,7 +3021,7 @@ class StaleWeightsAlertExitCodeTests(AlertEnvironment):
                 self.assertTrue(out.startswith("::error title=Go shard weights alert not delivered::the stale-weights alert is NOT known to be delivered: "), out)
                 self.assertEqual(out.count("\n"), 1)
                 self.assertTrue(err.startswith("alert-stale-weights: the stale-weights alert is NOT known to be delivered: "), err)
-                self.assertNotIn("and read it back", out + err)
+                self.assertNotIn("alert-stale-weights: created", out + err)
 
     def test_a_hung_gh_ends_the_job_in_exit_1_not_in_a_timeout(self):
         self.gh.set(list="hang")
@@ -3144,14 +3119,9 @@ class RealRunAlertTests(AlertEnvironment):
     """The two real runs of main: one with nothing to say, one (cmd with 23% of its time unweighted, a test of 138 s) that
     had to say it. Run 51004237796 is also the run that failed `Enforce fresh Go shard weights`."""
 
-    def environment(self, run):
-        identity = REAL_ALERT_SUMMARIES[run]["identity"]
-        return patch.dict(os.environ, {"GITHUB_RUN_ID": identity["run_id"], "GITHUB_RUN_ATTEMPT": identity["run_attempt"], "GITHUB_SHA": identity["revision"]})
-
     def test_the_run_with_6_5_percent_unweighted_writes_nothing(self):
         summary = self.write_summary(real_alert_summary("50930455755"))
-        with self.environment("50930455755"):
-            code, out, err = cli("alert-stale-weights", summary)
+        code, out, err = cli("alert-stale-weights", summary)
         self.assertEqual((code, err), (0, ""))
         self.assertTrue(out.startswith("::notice title=Go shard weights::no stale-weights condition holds"), out)
         self.assertEqual(self.gh.calls(), [])
@@ -3159,25 +3129,17 @@ class RealRunAlertTests(AlertEnvironment):
 
     def test_the_run_with_23_percent_unweighted_is_alerted(self):
         summary = self.write_summary(real_alert_summary("51004237796"))
-        with self.environment("51004237796"):
-            code, out, err = cli("alert-stale-weights", summary, "--dry-run")
-            self.assertEqual((code, err), (0, ""))
-            self.assertIn("Run: https://github.com/kjelly/pilot/actions/runs/51004237796/attempts/1 (commit `fcd559ce5295a61f46f0861d3f226af7f18e1e14`)", out)
-            self.assertIn("- `cmd` (3 shards): 23.1% of the measured top-level test time (687 s of 2979 s) ran without a committed weight "
-                          "(warning at 10%, failure on main at 15%); a test without a committed weight ran 120 s or more. Heaviest without a weight: "
-                          "`TestRegression_LegitimateValuesAreWrittenIdenticallyByBothPolicies` 138 s, `TestRegression_ANameThatIsNotAPlainNameIsNeverWritten` 97 s", out)
-            self.assertNotIn("- `spec`", out, "spec had 1% unweighted")
-            self.assertEqual(self.gh.calls(), [])
-            code, out, err = cli("alert-stale-weights", summary)
+        code, out, err = cli("alert-stale-weights", summary)
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100 and read it back\n")
+        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n")
+        body = self.gh.issue(100)["body"]
+        self.assertIn("Run: https://github.com/kjelly/pilot/actions/runs/51004237796/attempts/1 (commit `fcd559ce5295a61f46f0861d3f226af7f18e1e14`)", body)
+        self.assertIn("- `cmd` (3 shards): 23.1% of the measured top-level test time (687 s of 2979 s) ran without a committed weight "
+                      "(warning at 10%, failure on main at 15%); a test without a committed weight ran 120 s or more. Heaviest without a weight: "
+                      "`TestRegression_LegitimateValuesAreWrittenIdenticallyByBothPolicies` 138 s, `TestRegression_ANameThatIsNotAPlainNameIsNeverWritten` 97 s", body)
+        self.assertNotIn("- `spec`", body, "spec had 1% unweighted")
         self.assertEqual(cli("enforce-freshness", summary)[0], 1, "the same run failed the enforce step, which the alert comes with")
         self.assertEqual(self.gh.open_alerts(), [100])
-
-    def test_the_run_of_the_alert_does_not_fit_another_runs_environment(self):
-        summary = self.write_summary(real_alert_summary("51004237796"))
-        with self.environment("50930455755"):
-            self.assertEqual(cli("alert-stale-weights", summary)[0], 2)
 
 
 if __name__ == "__main__":

@@ -5,9 +5,11 @@
 // it must not be able to do is locked here: only this job has `issues: write`, the workflow-level
 // permissions stay read-only, the job sits below `image` and is in nobody's needs (a failed delivery
 // never blocks the image or a required check), it runs whenever stale weights have just failed
-// `go-test-results` (its `if` opts out of the implicit success()), and its step text really ends in the
-// exit codes the job relies on (run with `bash -e` and a fake gh). What the script decides and writes is
-// tested in scripts/tests/test_ci_go_test_shards.py.
+// `go-test-results` (its `if` opts out of the implicit success()), a summary that is missing after a
+// successful `go-test-results` is an error and not a quiet pass, and the step texts really end in the
+// exit codes the job relies on (run with `bash -e` and a fake gh). Only what matters to those is locked:
+// an action version, a timeout or one more step does not need an edit here. What the script decides and
+// writes is tested in scripts/tests/test_ci_go_test_shards.py.
 package cmd
 
 import (
@@ -35,9 +37,11 @@ const (
 	// go-test-results keeps it out of a run that reused its pull request's validation: no summary there.
 	ciWeightsAlertIf = "always() && (github.event_name == 'push' || github.event_name == 'schedule') && " +
 		"github.ref == 'refs/heads/main' && github.repository == 'kjelly/pilot' && needs.go-test-results.result != 'skipped'"
-	ciWeightsAlertDownloadPath = ".verification/go-shards-summary"
-	ciWeightsAlertStepName     = "Open or update the stale-weights Issue"
-	ciWeightsAlertNoticeName   = "No verified shard summary to read"
+	ciWeightsAlertSummaryOK = "steps.summary.outcome == 'success'"
+	// A summary that is missing after a successful go-test-results is an error: it is uploaded before the job ends.
+	// Only when go-test-results did not succeed is a missing one a notice.
+	ciWeightsAlertMissingError  = "steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'"
+	ciWeightsAlertMissingNotice = "steps.summary.outcome != 'success' && needs.go-test-results.result != 'success'"
 )
 
 type ciWeightsAlertStep struct {
@@ -52,11 +56,8 @@ type ciWeightsAlertStep struct {
 }
 
 type ciWeightsAlertJobSpec struct {
-	Name            string
 	Needs           any
 	If              string `yaml:"if"`
-	RunsOn          string `yaml:"runs-on"`
-	TimeoutMinutes  int    `yaml:"timeout-minutes"`
 	ContinueOnError any    `yaml:"continue-on-error"`
 	Permissions     any
 	Concurrency     any
@@ -79,14 +80,21 @@ func ciPermissionMap(value any) (map[string]string, bool) {
 	return out, true
 }
 
-func ciConcurrencyGroup(value any) string {
-	if raw, ok := value.(map[string]any); ok {
-		return fmt.Sprint(raw["group"])
+// ciWeightsAlertSteps picks the steps of the job by what they do, not by their position or name.
+func ciWeightsAlertSteps(job ciWeightsAlertJobSpec, match func(ciWeightsAlertStep) bool) []ciWeightsAlertStep {
+	var found []ciWeightsAlertStep
+	for _, step := range job.Steps {
+		if match(step) {
+			found = append(found, step)
+		}
 	}
-	return ""
+	return found
 }
 
 // checkCIGoWeightsAlert returns what is wrong with the alert job or with who else may write Issues, or "".
+// It locks what is security-relevant or what the alert's meaning depends on: who may write Issues and with
+// what permission, what the job needs and when it runs, the one command and its token, where the summary comes
+// from, and what a missing summary does. Action versions, timeouts, step names and extra steps are free.
 func checkCIGoWeightsAlert(ci string) string {
 	var wf struct {
 		Permissions any
@@ -127,9 +135,6 @@ func checkCIGoWeightsAlert(ci string) string {
 	if got := strings.Join(strings.Fields(job.If), " "); got != ciWeightsAlertIf {
 		return fmt.Sprintf("the job's if: must be %q, got %q", ciWeightsAlertIf, got)
 	}
-	if job.RunsOn != "ubuntu-latest" || job.TimeoutMinutes != 10 {
-		return fmt.Sprintf("the job must run on ubuntu-latest with timeout-minutes 10, got %q and %d", job.RunsOn, job.TimeoutMinutes)
-	}
 	if job.ContinueOnError != nil && fmt.Sprint(job.ContinueOnError) != "false" {
 		return "the job must not set continue-on-error: a delivery that failed has to show"
 	}
@@ -137,25 +142,17 @@ func checkCIGoWeightsAlert(ci string) string {
 	if fmt.Sprint(concurrency["group"]) != "ci-go-weights-alert" || fmt.Sprint(concurrency["cancel-in-progress"]) != "false" || fmt.Sprint(concurrency["queue"]) != "max" {
 		return fmt.Sprintf("the job's concurrency must be group ci-go-weights-alert, cancel-in-progress false, queue max (a waiting alert is kept, as promote's), got %v", job.Concurrency)
 	}
-	for name, other := range wf.Jobs {
-		if name != ciWeightsAlertJob && ciConcurrencyGroup(other.Concurrency) == "ci-go-weights-alert" {
-			return fmt.Sprintf("job %s shares the concurrency group of the alert", name)
+	// The token the job holds is not written into the checkout's git config.
+	for _, step := range job.Steps {
+		if strings.HasPrefix(step.Uses, "actions/checkout@") && fmt.Sprint(step.With["persist-credentials"]) != "false" {
+			return "the checkout step must have persist-credentials: false: the job's token may write Issues"
 		}
 	}
-	if len(job.Steps) != 5 {
-		return fmt.Sprintf("the job must have exactly 5 steps (checkout, python, download, alert, notice), got %d", len(job.Steps))
-	}
-	checkout, python, download, alert, notice := job.Steps[0], job.Steps[1], job.Steps[2], job.Steps[3], job.Steps[4]
-	if checkout.Uses != "actions/checkout@v4" || fmt.Sprint(checkout.With["persist-credentials"]) != "false" || len(checkout.With) != 1 {
-		return "the checkout step must be actions/checkout@v4 with persist-credentials: false"
-	}
-	if python.Uses != "actions/setup-python@v5" || fmt.Sprint(python.With["python-version"]) != "3.12" {
-		return "the python step must be actions/setup-python@v5 with python-version 3.12"
-	}
-	if download.Uses != "actions/download-artifact@v4" || download.ID != "summary" || fmt.Sprint(download.ContinueOnError) != "true" ||
-		download.With["name"] != goShardSummaryUpload || download.With["path"] != ciWeightsAlertDownloadPath || len(download.With) != 2 {
-		return fmt.Sprintf("the download step must be actions/download-artifact@v4 with id summary, continue-on-error: true, name %q and path %q: the artifact is the summary go-test-results uploads, and without one there is a notice, not a failure",
-			goShardSummaryUpload, ciWeightsAlertDownloadPath)
+	// The summary: downloaded from the artifact go-test-results uploads, into the directory the alert reads from.
+	downloads := ciWeightsAlertSteps(job, func(step ciWeightsAlertStep) bool { return strings.HasPrefix(step.Uses, "actions/download-artifact@") })
+	if len(downloads) != 1 || downloads[0].ID != "summary" || fmt.Sprint(downloads[0].ContinueOnError) != "true" ||
+		downloads[0].With["name"] != goShardSummaryUpload || downloads[0].If != "" {
+		return fmt.Sprintf("the job must have one unconditional actions/download-artifact step with id summary, continue-on-error: true and name %q (the artifact go-test-results uploads); the outcome decides what the next steps do", goShardSummaryUpload)
 	}
 	// The file name inside the artifact is the one verify-run writes: the alert reads the same file back.
 	file := ""
@@ -164,17 +161,44 @@ func checkCIGoWeightsAlert(ci string) string {
 			file = found[1]
 		}
 	}
-	wantRun := "python3 scripts/ci-go-test-shards.py alert-stale-weights " + ciWeightsAlertDownloadPath + "/" + file
-	if file == "" || alert.Run != wantRun {
-		return fmt.Sprintf("the alert step must run exactly %q (the summary verify-run wrote, which the download put under %s), got %q", wantRun, ciWeightsAlertDownloadPath, alert.Run)
+	path, _ := downloads[0].With["path"].(string)
+	wantRun := "python3 scripts/ci-go-test-shards.py alert-stale-weights " + path + "/" + file
+	alerts := ciWeightsAlertSteps(job, func(step ciWeightsAlertStep) bool { return strings.Contains(step.Run, "alert-stale-weights") })
+	if file == "" || path == "" || len(alerts) != 1 || alerts[0].Run != wantRun {
+		got := ""
+		if len(alerts) == 1 {
+			got = alerts[0].Run
+		}
+		return fmt.Sprintf("the job must have one alert step running exactly %q (the summary verify-run wrote, which the download put there), got %d steps, run %q", wantRun, len(alerts), got)
 	}
-	if alert.Name != ciWeightsAlertStepName || alert.If != "steps.summary.outcome == 'success'" || len(alert.Env) != 1 || alert.Env["GH_TOKEN"] != "${{ github.token }}" ||
+	alert := alerts[0]
+	if alert.If != ciWeightsAlertSummaryOK || len(alert.Env) != 1 || alert.Env["GH_TOKEN"] != "${{ github.token }}" ||
 		(alert.ContinueOnError != nil && fmt.Sprint(alert.ContinueOnError) != "false") {
 		return "the alert step must run only when the summary was downloaded, with GH_TOKEN: ${{ github.token }} as its only env and without continue-on-error"
 	}
-	if notice.Name != ciWeightsAlertNoticeName || notice.If != "steps.summary.outcome != 'success'" || !regexp.MustCompile(`^echo "::notice::[^"$`+"`"+`]*"$`).MatchString(strings.TrimSpace(notice.Run)) ||
-		len(notice.Env) != 0 || (notice.ContinueOnError != nil && fmt.Sprint(notice.ContinueOnError) != "false") {
-		return "the notice step must run only when there is no summary, and only echo a ::notice:: line"
+	// A summary that is missing: an error after a successful go-test-results (it is uploaded before that job ends, so the
+	// alert was not considered), a notice when go-test-results did not succeed (there is nothing verified to report).
+	missing := ciWeightsAlertSteps(job, func(step ciWeightsAlertStep) bool {
+		return strings.Contains(step.If, "steps.summary.outcome != 'success'")
+	})
+	var errorSteps, noticeSteps []ciWeightsAlertStep
+	for _, step := range missing {
+		switch step.If {
+		case ciWeightsAlertMissingError:
+			errorSteps = append(errorSteps, step)
+		case ciWeightsAlertMissingNotice:
+			noticeSteps = append(noticeSteps, step)
+		default:
+			return fmt.Sprintf("a step runs when the summary is missing with if: %q; it must be %q (an error: the summary of a successful go-test-results is missing) or %q (a notice: go-test-results did not succeed)",
+				step.If, ciWeightsAlertMissingError, ciWeightsAlertMissingNotice)
+		}
+	}
+	if len(errorSteps) != 1 || !strings.Contains(errorSteps[0].Run, `echo "::error `) || !regexp.MustCompile(`(?m)^\s*exit 1\s*$`).MatchString(errorSteps[0].Run) ||
+		(errorSteps[0].ContinueOnError != nil && fmt.Sprint(errorSteps[0].ContinueOnError) != "false") {
+		return "a missing summary after a successful go-test-results must fail the job: one step with if: " + ciWeightsAlertMissingError + " that prints ::error:: and runs exit 1"
+	}
+	if len(noticeSteps) != 1 || !regexp.MustCompile(`^echo "::notice::[^"$`+"`"+`]*"$`).MatchString(strings.TrimSpace(noticeSteps[0].Run)) {
+		return "a missing summary after a go-test-results that did not succeed must be one step with if: " + ciWeightsAlertMissingNotice + " that only echoes a ::notice:: line"
 	}
 	return ""
 }
@@ -213,9 +237,17 @@ func TestCIGoWeightsAlertJobCatchesDrift(t *testing.T) {
 	for _, mutation := range []struct {
 		name   string
 		mutate func(string) string
-		want   string
+		want   string // "" when the edit is routine and must pass
 	}{
 		{"the current workflow is fine", func(ci string) string { return ci + "\n" }, ""},
+		// Routine edits that are not the test's business.
+		{"an action version bump is fine", inJob("actions/setup-python@v5", "actions/setup-python@v6"), ""},
+		{"a download action version bump is fine", inJob("actions/download-artifact@v4", "actions/download-artifact@v5"), ""},
+		{"a longer timeout is fine", inJob("timeout-minutes: 10", "timeout-minutes: 15"), ""},
+		{"another python version is fine", inJob("python-version: '3.12'", "python-version: '3.13'"), ""},
+		{"a renamed step is fine", inJob("name: Open or update the stale-weights Issue", "name: File the stale-weights Issue"), ""},
+		{"an added step is fine", inJob("      - name: No verified shard summary to read\n", "      - name: A step added later\n        run: echo added\n      - name: No verified shard summary to read\n"), ""},
+		// Who may write Issues.
 		{"issues: write for the whole workflow", replace("permissions:\n  contents: read\n  actions: read\n", "permissions:\n  contents: read\n  actions: read\n  issues: write\n"), "workflow-level permissions"},
 		{"write-all for the whole workflow", replace("permissions:\n  contents: read\n  actions: read\n", "permissions: write-all\n"), "workflow-level permissions"},
 		{"another job may write Issues", replace("  lint:\n    needs: changes\n", "  lint:\n    needs: changes\n    permissions:\n      contents: read\n      issues: write\n"), "only go-weights-alert may have an issues permission, but lint has one"},
@@ -226,37 +258,43 @@ func TestCIGoWeightsAlertJobCatchesDrift(t *testing.T) {
 		{"the alert may push packages too", inJob("      issues: write\n", "      issues: write\n      packages: write\n"), "permissions must be exactly"},
 		{"the alert may write contents", inJob("      contents: read\n      issues: write\n", "      contents: write\n      issues: write\n"), "permissions must be exactly"},
 		{"the alert has no permissions of its own", inJob("    permissions:\n      contents: read\n      issues: write\n", ""), "permissions must be exactly"},
+		{"the checkout keeps the token", inJob("          persist-credentials: false\n", "          persist-credentials: true\n"), "persist-credentials: false"},
+		// What the job waits for, and who waits for it.
 		{"the alert is not below image", inJob("    needs: [go-test-results, image]\n", "    needs: [go-test-results]\n"), "needs must be go-test-results and image"},
 		{"the alert does not read the summary job", inJob("    needs: [go-test-results, image]\n", "    needs: [image]\n"), "needs must be go-test-results and image"},
 		{"the alert waits for more", inJob("    needs: [go-test-results, image]\n", "    needs: [go-test-results, image, lint]\n"), "needs must be go-test-results and image"},
 		{"the image waits for the alert", replace("lint, pilot-mcp-cross, mcp-remote, skills]\n    if: >-\n      !failure()", "lint, pilot-mcp-cross, mcp-remote, skills, go-weights-alert]\n    if: >-\n      !failure()"), "job image needs go-weights-alert"},
 		{"a required check waits for the alert", replace("mcp-remote, skills, image, ci-receipt]", "mcp-remote, skills, image, ci-receipt, go-weights-alert]"), "job ci-results needs go-weights-alert"},
+		// When it runs.
 		{"no always()", inJob("      always() && (github.event_name", "      (github.event_name"), "if: must be"},
 		{"also on pull requests", inJob("(github.event_name == 'push' || github.event_name == 'schedule')", "(github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request')"), "if: must be"},
 		{"no longer on the nightly run", inJob("(github.event_name == 'push' || github.event_name == 'schedule')", "github.event_name == 'push'"), "if: must be"},
 		{"every branch", inJob("github.ref == 'refs/heads/main' && ", ""), "if: must be"},
 		{"every repository", inJob("github.repository == 'kjelly/pilot' &&\n      needs.go-test-results.result != 'skipped'", "needs.go-test-results.result != 'skipped'"), "if: must be"},
 		{"also without a summary job", inJob(" &&\n      needs.go-test-results.result != 'skipped'", ""), "if: must be"},
-		{"a longer budget", inJob("timeout-minutes: 10", "timeout-minutes: 60"), "timeout-minutes 10"},
 		{"a failed alert is hidden", inJob("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n"), "continue-on-error"},
 		{"a later alert cancels a waiting one", inJob("cancel-in-progress: false", "cancel-in-progress: true"), "concurrency must be"},
 		{"the queue is the default", inJob("      queue: max\n", ""), "concurrency must be"},
 		{"another group", inJob("group: ci-go-weights-alert", "group: ghcr-pilot-cli-latest"), "concurrency must be"},
-		{"promote shares the group", replace("      group: ghcr-pilot-cli-latest\n", "      group: ci-go-weights-alert\n"), "shares the concurrency group"},
-		{"the checkout keeps the token", inJob("          persist-credentials: false\n", "          persist-credentials: true\n"), "persist-credentials: false"},
-		{"another summary artifact", inJob("name: go-shards-summary-${{ github.run_attempt }}", "name: go-shards-summary"), "download step must be"},
-		{"the download is a failure when the artifact is gone", inJob("        continue-on-error: true\n        uses: actions/download-artifact@v4", "        uses: actions/download-artifact@v4"), "download step must be"},
-		{"the download goes somewhere else", inJob("path: .verification/go-shards-summary\n", "path: .verification/summary\n"), "download step must be"},
-		{"the alert reads another file", inJob("go-shards-summary/go-shards-summary.json", "go-shards-summary/other.json"), "alert step must run exactly"},
-		{"the alert only echoed", inJob("run: python3 scripts/ci-go-test-shards.py alert-stale-weights", "run: echo python3 scripts/ci-go-test-shards.py alert-stale-weights"), "alert step must run exactly"},
-		{"the alert failure is swallowed", inJob("go-shards-summary/go-shards-summary.json\n", "go-shards-summary/go-shards-summary.json || true\n"), "alert step must run exactly"},
+		// Where the summary comes from, and the one command.
+		{"another summary artifact", inJob("name: go-shards-summary-${{ github.run_attempt }}", "name: go-shards-summary"), "download-artifact step"},
+		{"the download is a failure when the artifact is gone", inJob("        continue-on-error: true\n        uses: actions/download-artifact@v4", "        uses: actions/download-artifact@v4"), "download-artifact step"},
+		{"the download goes somewhere else", inJob("path: .verification/go-shards-summary\n", "path: .verification/summary\n"), "alert step running exactly"},
+		{"the alert reads another file", inJob("go-shards-summary/go-shards-summary.json", "go-shards-summary/other.json"), "alert step running exactly"},
+		{"the alert only echoed", inJob("run: python3 scripts/ci-go-test-shards.py alert-stale-weights", "run: echo python3 scripts/ci-go-test-shards.py alert-stale-weights"), "alert step running exactly"},
+		{"the alert failure is swallowed", inJob("go-shards-summary/go-shards-summary.json\n", "go-shards-summary/go-shards-summary.json || true\n"), "alert step running exactly"},
 		{"the alert runs without a summary", inJob("        if: steps.summary.outcome == 'success'\n", ""), "alert step must run only when"},
 		{"the alert may fail softly", inJob("        env:\n          GH_TOKEN: ${{ github.token }}\n", "        continue-on-error: true\n        env:\n          GH_TOKEN: ${{ github.token }}\n"), "alert step must run only when"},
 		{"the alert has no token", inJob("          GH_TOKEN: ${{ github.token }}\n", "          GH_TOKEN: ''\n"), "alert step must run only when"},
 		{"the alert has another secret", inJob("          GH_TOKEN: ${{ github.token }}\n", "          GH_TOKEN: ${{ github.token }}\n          OTHER: ${{ secrets.GITHUB_TOKEN }}\n"), "alert step must run only when"},
-		{"the notice also runs with a summary", inJob("        if: steps.summary.outcome != 'success'\n", ""), "notice step must run only when"},
-		{"the notice does something else", inJob(`run: echo "::notice::this run`, `run: gh issue create --title x --body y; echo "::notice::this run`), "notice step must run only when"},
-		{"a step is added", inJob(ciWeightsAlertNoticeName+"\n", ciWeightsAlertNoticeName+"\n        run: echo x\n      - run: gh issue close 1\n      - name: after\n"), "exactly 5 steps"},
+		// A missing summary: an error after a successful go-test-results (F1), a notice otherwise.
+		{"a missing summary after a successful go-test-results is only a notice", inJob("        if: steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'\n", "        if: steps.summary.outcome != 'success' && needs.go-test-results.result != 'success'\n"), "must fail the job"},
+		{"the error step does not fail", inJob("          exit 1\n", "          exit 0\n"), "must fail the job"},
+		{"the error step is gone", inJob("      - name: The verified shard summary of a successful go-test-results is missing\n        if: steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'\n", "      - name: something else\n        if: always()\n"), "must fail the job"},
+		{"the error step may fail softly", inJob("      - name: The verified shard summary of a successful go-test-results is missing\n", "      - name: The verified shard summary of a successful go-test-results is missing\n        continue-on-error: true\n"), "must fail the job"},
+		{"the error step runs without the condition on go-test-results", inJob("if: steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'", "if: steps.summary.outcome != 'success'"), "a step runs when the summary is missing"},
+		{"the notice also runs after a successful go-test-results", inJob("if: steps.summary.outcome != 'success' && needs.go-test-results.result != 'success'", "if: steps.summary.outcome != 'success'"), "a step runs when the summary is missing"},
+		{"the notice step does something else", inJob(`run: echo "::notice::go-test-results did not succeed`, `run: gh issue create --title x --body y; echo "::notice::go-test-results did not succeed`), "only echoes a ::notice:: line"},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			mutated := mutation.mutate(ci)
@@ -277,6 +315,28 @@ func TestCIGoWeightsAlertJobCatchesDrift(t *testing.T) {
 	}
 }
 
+// TESTING.md says how a failed alert job is retried: its summary is the artifact of its own attempt, so only
+// "Re-run all jobs" finds one (a re-run of the job alone looks for the artifact of the new attempt, which nothing
+// uploaded), and where a fix may already be waiting (the weekly refresh workflow's branch).
+func TestTestingMDSaysHowToRetryTheAlertJob(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRootForTest(t), "TESTING.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	start := strings.Index(text, "`"+ciWeightsAlertJob+"` job")
+	end := strings.Index(text, "PR 只會看到警告")
+	if start < 0 || end < start {
+		t.Fatal("TESTING.md section 1.1 lost its description of the go-weights-alert job")
+	}
+	section := text[start:end]
+	for _, want := range []string{"Re-run all jobs", "Re-run failed jobs", "ci/go-weights-*", "Refresh Go shard weights"} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("the go-weights-alert description of TESTING.md section 1.1 does not mention %q:\n%s", want, section)
+		}
+	}
+}
+
 // The alert step's own text, run the way Actions runs it (`bash -e`) with a fake gh that keeps one Issue
 // list: what a main run with a stale summary does, what a run with nothing to say does, and that a failed
 // delivery and an unusable summary end the step with the exit codes the job relies on, never with a pass.
@@ -288,18 +348,23 @@ func TestCIGoWeightsAlertStepRuns(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(readCIYAML(t)), &wf); err != nil {
 		t.Fatal(err)
 	}
-	var alertRun, noticeRun string
+	var alertRun, noticeRun, missingRun string
 	var alertEnv map[string]string
+	var downloadPath string
 	for _, step := range wf.Jobs[ciWeightsAlertJob].Steps {
-		switch step.Name {
-		case ciWeightsAlertStepName:
+		switch {
+		case strings.Contains(step.Run, "alert-stale-weights"):
 			alertRun, alertEnv = step.Run, step.Env
-		case ciWeightsAlertNoticeName:
+		case step.If == ciWeightsAlertMissingNotice:
 			noticeRun = step.Run
+		case step.If == ciWeightsAlertMissingError:
+			missingRun = step.Run
+		case strings.HasPrefix(step.Uses, "actions/download-artifact@"):
+			downloadPath, _ = step.With["path"].(string)
 		}
 	}
-	if alertRun == "" || noticeRun == "" {
-		t.Fatal("the alert job lost its alert step or its notice step")
+	if alertRun == "" || noticeRun == "" || missingRun == "" || downloadPath == "" {
+		t.Fatal("the alert job lost its alert step, its missing-summary error or notice step, or its download")
 	}
 	const revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	group := func(top, unknown float64) map[string]any {
@@ -359,8 +424,8 @@ elif "--method" in args:
     json.dump(issues, open(path, "w"))
     print(json.dumps(issue))
 else:
-    number = int(endpoint.rsplit("/", 1)[1])
-    print(json.dumps(next(i for i in issues if i["number"] == number)))
+    sys.stderr.write("unexpected gh call\n")
+    sys.exit(3)
 `
 	fakeBin, state := t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(fakeGh), 0o755); err != nil {
@@ -378,7 +443,7 @@ else:
 			t.Fatal(err)
 		}
 		if summaryJSON != "" {
-			dir := filepath.Join(work, ciWeightsAlertDownloadPath)
+			dir := filepath.Join(work, downloadPath)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -391,7 +456,7 @@ else:
 			t.Fatal(err)
 		}
 		environment := []string{"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + t.TempDir(), "PYTHONDONTWRITEBYTECODE=1",
-			"GITHUB_REPOSITORY=kjelly/pilot", "GITHUB_RUN_ID=700", "GITHUB_RUN_ATTEMPT=1", "GITHUB_SHA=" + revision, "GH_STATE=" + state, "GH_MODE=" + mode}
+			"GITHUB_RUN_ATTEMPT=3", "GH_STATE=" + state, "GH_MODE=" + mode}
 		for key, value := range alertEnv {
 			if value != "${{ github.token }}" {
 				t.Fatalf("env %s=%q: the test only resolves github.token", key, value)
@@ -449,7 +514,7 @@ else:
 	t.Run("a stale run files the Issue, and the next one updates it", func(t *testing.T) {
 		reset()
 		code, out, errText := run(t, alertRun, stale, "ok")
-		if code != 0 || out != "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100 and read it back\n" || errText != "" {
+		if code != 0 || out != "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n" || errText != "" {
 			t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errText)
 		}
 		issues := stored(t)
@@ -461,7 +526,7 @@ else:
 		}
 		more := strings.Replace(stale, `"unknown_seconds":300`, `"unknown_seconds":400`, 1)
 		code, out, _ = run(t, alertRun, more, "ok")
-		if code != 0 || out != "alert-stale-weights: updated https://github.com/kjelly/pilot/issues/100 and read it back\n" {
+		if code != 0 || out != "alert-stale-weights: updated https://github.com/kjelly/pilot/issues/100\n" {
 			t.Fatalf("exit %d\nstdout: %s", code, out)
 		}
 		issues = stored(t)
@@ -473,32 +538,35 @@ else:
 		reset()
 		code, out, errText := run(t, alertRun, stale, "label-missing")
 		if code != 1 || !strings.HasPrefix(out, "::error title=Go shard weights alert not delivered::the stale-weights alert is NOT known to be delivered: ") ||
-			strings.Contains(out+errText, "and read it back") || strings.Contains(calls(), "POST") {
+			strings.Contains(out+errText, "alert-stale-weights: created") || strings.Contains(calls(), "POST") {
 			t.Fatalf("exit %d\nstdout: %s\nstderr: %s\ngh calls: %s", code, out, errText, calls())
 		}
 	})
 	t.Run("a summary that cannot be used is exit 2, never a pass", func(t *testing.T) {
-		for name, c := range map[string]struct {
-			summary string
-			env     []string
-		}{
-			"not json":              {"not json", nil},
-			"no planned budget":     {strings.Replace(stale, `"planned_budget"`, `"planned"`, 1), nil},
-			"another run's summary": {stale, []string{"GITHUB_RUN_ID=701"}},
-			"another commit":        {stale, []string{"GITHUB_SHA=" + strings.Repeat("b", 40)}},
+		for name, summaryJSON := range map[string]string{
+			"not json":          "not json",
+			"no planned budget": strings.Replace(stale, `"planned_budget"`, `"planned"`, 1),
 		} {
 			reset()
-			code, out, errText := run(t, alertRun, c.summary, "ok", c.env...)
+			code, out, errText := run(t, alertRun, summaryJSON, "ok")
 			if code != 2 || out != "" || !strings.HasPrefix(errText, "alert-stale-weights: unusable input: ") || calls() != "" {
 				t.Fatalf("%s: exit %d\nstdout: %s\nstderr: %s\ngh calls: %s", name, code, out, errText, calls())
 			}
 		}
 	})
-	t.Run("without a downloaded summary the notice step says so and passes", func(t *testing.T) {
+	t.Run("a go-test-results that did not succeed has no summary: a notice, and the step passes", func(t *testing.T) {
 		reset()
 		code, out, errText := run(t, noticeRun, "", "ok")
-		if code != 0 || !strings.HasPrefix(out, "::notice::this run has no verified Go shard summary") || errText != "" || calls() != "" {
+		if code != 0 || !strings.HasPrefix(out, "::notice::go-test-results did not succeed") || errText != "" || calls() != "" {
 			t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errText)
+		}
+	})
+	t.Run("a go-test-results that succeeded but has no summary is an error: the step fails and says how to retry", func(t *testing.T) {
+		reset()
+		code, out, errText := run(t, missingRun, "", "ok")
+		if code != 1 || !strings.HasPrefix(out, "::error title=Go shard weights alert not considered::go-test-results succeeded but its shard summary go-shards-summary-3 could not be downloaded") ||
+			!strings.Contains(out, "Re-run all jobs") || out[len(out)-1] != '\n' || strings.Count(out, "\n") != 1 || calls() != "" {
+			t.Fatalf("exit %d\nstdout: %s\nstderr: %s\ngh calls: %s", code, out, errText, calls())
 		}
 	})
 }

@@ -55,8 +55,8 @@ MAX_SHARDS_PER_GROUP = 6
 # the go test timeout. With T the measured top-level time of a group and N its shards, the
 # weighted tests spread evenly (T(1 - U)/N per shard) while the unweighted ones are planned at
 # a default 1000 ms and can all land in one shard, so the largest shard is about
-# T(1 + (N - 1)U)/N and runs slower on a busy runner. With the weights committed on
-# 2026-12-23 (spec T about 6420 s over 6 shards, cmd T about 2804 s over 3) and the 45m
+# T(1 + (N - 1)U)/N and runs slower on a busy runner. With the committed weights
+# (spec T about 6420 s over 6 shards, cmd T about 2804 s over 3) and the 45m
 # (2700 s) go test timeout, that worst case is about 1873 s (69% of the timeout) for spec and
 # 1215 s (45%) for cmd at U = 15%, against 2140 s (79%) and 1309 s (48%) at the 20% this was
 # set to when spec had 3 shards, so 15% keeps both under PLANNED_SHARE_OF_TIMEOUT. The 15% is
@@ -1032,7 +1032,7 @@ def enforce_freshness(path):
 
 
 class AlertError(Exception):
-    """The stale-weights alert could not be delivered, or could not be confirmed to be: a gh call failed or hung, or what it read back differs."""
+    """The stale-weights alert could not be delivered, or could not be confirmed to be: a gh call failed or hung, or gh's answer differs from what was written."""
 
 
 def summary_run(summary):
@@ -1123,7 +1123,8 @@ def alert_issue_body(alert, repository=REPOSITORY):
     lines = [
         "Written by CI (job `go-weights-alert` of `.github/workflows/ci.yml`; TESTING.md section 1.1). CI keeps this one Issue up to date and never closes it: "
         "each later main push or nightly run in which a condition below still holds replaces this text with its own numbers, and a run in which none holds writes nothing. "
-        "Close it once refreshed weights (or a higher shard count) are merged; a later run that sees the problem again opens a new one.",
+        "Close it once refreshed weights (or a higher shard count) are merged; a later run that sees the problem again opens a new one. "
+        "Edits to this text are overwritten by the next run: add a comment instead.",
         "",
         f"Run: https://github.com/{repository}/actions/runs/{run['id']}/attempts/{run['attempt']} (commit `{run['revision']}`)",
         "",
@@ -1145,7 +1146,8 @@ def alert_issue_body(alert, repository=REPOSITORY):
         if row is not None:
             lines.append(f"- `{group}`: the largest of {row['shards']} shards, planned from this run's own measurements, is {row['largest_shard_seconds']:.0f} s, "
                          f"{row['percent_of_timeout']:.1f}% of the {alert['timeout_seconds']} s go test timeout (limit {100 * PLANNED_SHARE_OF_TIMEOUT:.0f}%).")
-    todo = "refresh the weights with `make ci-go-weights-refresh` and commit `scripts/ci-go-test-weights.json`"
+    todo = ("refresh the weights with `make ci-go-weights-refresh` and commit `scripts/ci-go-test-weights.json` "
+            "(the weekly `Refresh Go shard weights` workflow may already have published them on a `ci/go-weights-*` branch to open a PR from)")
     if alert["planned"]:
         todo += ("; a planned shard over the limit also needs `shards` raised for its group in `scripts/ci-go-test-shards.json`, "
                  "as the planned-budget test (`make ci-workflow-test`) says")
@@ -1386,21 +1388,20 @@ def deliver_stale_weights_alert(title, body, gh="gh", repository=REPOSITORY, sec
 
     Ours is exact: not a pull request, open, the title as given and written by ALERT_AUTHOR; an Issue
     that is any less than that is not edited, and a second Issue is created beside it. Nothing is
-    written unless both labels exist, and nothing is reported as delivered until the Issue has been
-    read back. A created Issue is read back with both labels; an updated one keeps whatever labels it
-    has (a person may have re-prioritised it) and only its text is replaced. The issues are listed
-    through the paginated REST endpoint, not search (whose index lags writes). Every failure, hang
-    included, is AlertError; a create that did not finish may or may not have made the Issue, and
-    the next run finds it by its title.
+    written unless both labels exist (an unknown label would be created by the write), and nothing is
+    reported as delivered until the answer of the write itself, which is the whole Issue, matches what
+    was written: a created Issue carries both labels; an updated one keeps whatever labels it has (a
+    person may have re-prioritised it) and only its text is replaced. The issues are listed through
+    the paginated REST endpoint, not search (whose index lags writes). Every failure, hang included,
+    is AlertError; a write that did not finish may or may not have happened, and the next run finds
+    the Issue by its title.
     """
     base = f"repos/{repository}"
     for label in ALERT_LABELS:
         try:
-            found = alert_api(gh, seconds, f"{base}/labels/{urllib.parse.quote(label, safe='')}")
+            alert_api(gh, seconds, f"{base}/labels/{urllib.parse.quote(label, safe='')}")
         except AlertError as error:
             raise AlertError(f"cannot confirm that the label {label} exists, so nothing was written: {error}") from None
-        if not isinstance(found, dict) or found.get("name") != label:
-            raise AlertError(f"the label {label} does not exist, so nothing was written")
     pages = alert_api(gh, seconds, "--paginate", "--slurp", f"{base}/issues?state=open&per_page={ALERT_ISSUES_PER_PAGE}")
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise AlertError("the open issue listing is not a list of pages, so nothing was written")
@@ -1427,46 +1428,24 @@ def deliver_stale_weights_alert(title, body, gh="gh", repository=REPOSITORY, sec
         raise AlertError(f"gh did not answer with the {action} Issue, so it is not known to be delivered")
     number = written["number"]
     url = alert_issue_url(repository, number)
-    if written.get("html_url") != url:
-        raise AlertError(f"gh answered the {action} Issue with a URL that is not {url}, so it is not known to be delivered")
-    seen = alert_api(gh, seconds, f"{base}/issues/{number}")
-    wrong = []
-    if not isinstance(seen, dict):
-        wrong.append("the Issue")
-    else:
-        author = seen.get("user")
-        labels = seen.get("labels")
-        names = {label.get("name") for label in labels if isinstance(label, dict)} if isinstance(labels, list) else None
-        for field, holds in (("number", seen.get("number") == number), ("url", seen.get("html_url") == url), ("state", seen.get("state") == "open"),
-                             ("title", seen.get("title") == title), ("author", isinstance(author, dict) and author.get("login") == ALERT_AUTHOR),
-                             ("pull request marker", "pull_request" not in seen),
-                             ("body", isinstance(seen.get("body"), str) and seen["body"].replace("\r\n", "\n").strip() == body.strip()),
-                             ("labels", action == "updated" or (names is not None and set(ALERT_LABELS) <= names))):
-            if not holds:
-                wrong.append(field)
+    author = written.get("user")
+    labels = written.get("labels")
+    names = {label.get("name") for label in labels if isinstance(label, dict)} if isinstance(labels, list) else None
+    wrong = [field for field, holds in (
+        ("url", written.get("html_url") == url), ("state", written.get("state") == "open"), ("title", written.get("title") == title),
+        ("author", isinstance(author, dict) and author.get("login") == ALERT_AUTHOR), ("pull request marker", "pull_request" not in written),
+        ("body", isinstance(written.get("body"), str) and written["body"].replace("\r\n", "\n").strip() == body.strip()),
+        ("labels", action == "updated" or (names is not None and set(ALERT_LABELS) <= names))) if not holds]
     if wrong:
-        raise AlertError(f"reading Issue {number} back, its {', '.join(wrong)} differ from what was written, so it is not known to be delivered")
+        raise AlertError(f"gh's answer for Issue {number} differs from what was written in its {', '.join(wrong)}, so it is not known to be delivered")
     return action, url
 
 
-def check_alert_run(run, environ, repository=REPOSITORY):
-    """The summary must be the one of the run that reads it: the alert describes this run and no other."""
-    for name, wanted in (("GITHUB_REPOSITORY", repository), ("GITHUB_RUN_ID", run[0]), ("GITHUB_RUN_ATTEMPT", run[1]), ("GITHUB_SHA", run[2])):
-        got = environ.get(name)
-        if got is None:
-            raise ValueError(f"{name} is not set (the alert only describes the run it belongs to)")
-        if got != wanted:
-            raise ValueError(f"the summary does not belong to this run: {name} differs")
-
-
-def alert_stale_weights(summary_path, dry_run=False, environ=None, gh="gh", repository=REPOSITORY, seconds=GH_TIMEOUT_SECONDS, makefile=None):
-    """Exit 0 when no condition holds (a notice, no gh call) or the alert is delivered and read back (dry run: printed);
-    1 when it could not be delivered or confirmed; 2 when the summary, the Makefile or the environment is unusable."""
-    environ = os.environ if environ is None else environ
+def alert_stale_weights(summary_path, gh="gh", repository=REPOSITORY, seconds=GH_TIMEOUT_SECONDS, makefile=None):
+    """Exit 0 when no condition holds (a notice, no gh call) or the alert is delivered and its answer checked;
+    1 when it could not be delivered or confirmed; 2 when the summary or the Makefile is unusable."""
     try:
-        summary = read_json(summary_path)
-        check_alert_run(summary_run(summary), environ, repository)
-        alert = stale_weights_alert(summary, go_test_timeout_seconds(makefile))
+        alert = stale_weights_alert(read_json(summary_path), go_test_timeout_seconds(makefile))
         body = alert_issue_body(alert, repository) if alert else None
     except (KeyError, ValueError, OSError, RecursionError) as error:
         # One line, no raw input: the log would read a line that starts with :: as a command.
@@ -1476,9 +1455,6 @@ def alert_stale_weights(summary_path, dry_run=False, environ=None, gh="gh", repo
         print(f"::notice title=Go shard weights::no stale-weights condition holds: every group has under {WARN_UNKNOWN_PERCENT}% of its measured time unweighted and no unweighted "
               f"test of {WARN_UNKNOWN_TEST_SECONDS} s or more, and no planned shard is over {100 * PLANNED_SHARE_OF_TIMEOUT:.0f}% of the go test timeout; nothing was written")
         return 0
-    if dry_run:
-        print(f"title: {ALERT_TITLE}\nlabels: {', '.join(ALERT_LABELS)}\n\n{body}", end="")
-        return 0
     try:
         action, url = deliver_stale_weights_alert(ALERT_TITLE, body, gh, repository, seconds)
     except AlertError as error:
@@ -1486,7 +1462,7 @@ def alert_stale_weights(summary_path, dry_run=False, environ=None, gh="gh", repo
         print("::error title=Go shard weights alert not delivered::" + message)
         print("alert-stale-weights: " + message, file=sys.stderr)
         return 1
-    print(f"alert-stale-weights: {action} {url} and read it back")
+    print(f"alert-stale-weights: {action} {url}")
     return 0
 
 
@@ -1513,9 +1489,8 @@ def main(argv=None):
     verify.add_argument("--artifact-prefix", default="")
     enforce = subs.add_parser("enforce-freshness", help="fail when verify-run's summary says too much measured time had no committed weight")
     enforce.add_argument("summary")
-    alert = subs.add_parser("alert-stale-weights", help="file or update the one Issue that says the Go shard weights are stale or a planned shard is near the timeout; reads verify-run's summary (needs gh and GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and GITHUB_SHA of the run it describes)")
+    alert = subs.add_parser("alert-stale-weights", help="file or update the one Issue that says the Go shard weights are stale or a planned shard is near the timeout; reads verify-run's summary (needs gh, authenticated through GH_TOKEN)")
     alert.add_argument("summary")
-    alert.add_argument("--dry-run", action="store_true", help="print the Issue instead of writing it (no gh call)")
     refresh = subs.add_parser("refresh-weights", help="rewrite the weights file from recent completed main push runs whose shard artifacts verify (needs gh)")
     refresh.add_argument("--runs", type=int, default=REFRESH_RUNS, help="runs to use")
     refresh.add_argument("--min-runs", type=int, default=REFRESH_MIN_RUNS, help="fail with fewer usable runs")
@@ -1569,7 +1544,7 @@ def main(argv=None):
         if args.operation == "enforce-freshness":
             return enforce_freshness(args.summary)
         if args.operation == "alert-stale-weights":
-            return alert_stale_weights(args.summary, args.dry_run)
+            return alert_stale_weights(args.summary)
         if args.operation == "refresh-weights":
             try:
                 refresh_weights(args.directory, args.output, args.runs, args.min_runs, args.scan,

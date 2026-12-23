@@ -859,8 +859,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      # A summary only exists when `Verify actual Go execution` passed; without one there is
-      # nothing verified to report.
+      # `go-test-results` uploads the summary after `Verify actual Go execution` passed, before
+      # the enforce step. So when `go-test-results` succeeded the summary must be there, and a
+      # download that failed is an error that turns this job red, not a run that was fine; only
+      # when `go-test-results` itself did not succeed (the shard verification failed, so there
+      # is nothing verified to report) is a missing summary a notice. The summary is named by
+      # the attempt, so this job can be retried only with "Re-run all jobs" (TESTING.md 1.1).
       - name: Download the verified shard summary
         id: summary
         continue-on-error: true
@@ -873,6 +877,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-go-test-shards.py alert-stale-weights .verification/go-shards-summary/go-shards-summary.json
+      - name: The verified shard summary of a successful go-test-results is missing
+        if: steps.summary.outcome != 'success' && needs.go-test-results.result == 'success'
+        run: |
+          echo "::error title=Go shard weights alert not considered::go-test-results succeeded but its shard summary go-shards-summary-${GITHUB_RUN_ATTEMPT} could not be downloaded, so whether the weights are stale was not checked. Use Re-run all jobs (a re-run of this job alone looks for the summary of the new attempt)."
+          exit 1
       - name: No verified shard summary to read
-        if: steps.summary.outcome != 'success'
-        run: echo "::notice::this run has no verified Go shard summary (the shard verification failed, or the artifact is gone), so no stale-weights alert was considered"
+        if: steps.summary.outcome != 'success' && needs.go-test-results.result != 'success'
+        run: echo "::notice::go-test-results did not succeed, so this run has no verified Go shard summary and no stale-weights alert was considered"
