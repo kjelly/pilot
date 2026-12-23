@@ -820,3 +820,59 @@ jobs:
           : "${DIGEST:?the image job published no digest}"
           docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
           echo ":latest -> $IMAGE@$DIGEST ($GITHUB_SHA)"
+
+  # Tells people that the committed Go shard weights have gone stale or that a planned
+  # shard is near the go test timeout, in one Issue (kjelly/pilot#553, D1). The warning
+  # of `Verify actual Go execution` is read by nobody on a green run; this is the one
+  # place that writes it where it is seen. It reads the summary of `go-test-results`
+  # and nothing else, and files an Issue only when a condition holds (TESTING.md
+  # section 1.1). It sits below `image`, in neither `image`'s nor `ci-results`' needs,
+  # so a failure to deliver never blocks the image or a required check
+  # (TestCIImageWaitsForEveryValidationJob, TestCIImpactWorkflowContract). Its `if` opts
+  # out of the implicit success() on purpose: stale weights fail `go-test-results`
+  # (and so skip `image`) exactly when the alert matters most, and the nightly run
+  # builds no image. A run that reused its pull request's validation has no summary
+  # and skips the job. This job alone may write Issues, and nothing else here: the
+  # workflow-level permissions stay read-only (TestCIGoWeightsAlertJob).
+  go-weights-alert:
+    name: Alert on stale Go shard weights
+    needs: [go-test-results, image]
+    if: >-
+      always() && (github.event_name == 'push' || github.event_name == 'schedule') &&
+      github.ref == 'refs/heads/main' && github.repository == 'kjelly/pilot' &&
+      needs.go-test-results.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One alert at a time; a waiting one is kept, not cancelled by a later one (as `promote`),
+    # so two runs that finish together cannot both create the Issue.
+    concurrency:
+      group: ci-go-weights-alert
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # A summary only exists when `Verify actual Go execution` passed; without one there is
+      # nothing verified to report.
+      - name: Download the verified shard summary
+        id: summary
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: go-shards-summary-${{ github.run_attempt }}
+          path: .verification/go-shards-summary
+      - name: Open or update the stale-weights Issue
+        if: steps.summary.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-go-test-shards.py alert-stale-weights .verification/go-shards-summary/go-shards-summary.json
+      - name: No verified shard summary to read
+        if: steps.summary.outcome != 'success'
+        run: echo "::notice::this run has no verified Go shard summary (the shard verification failed, or the artifact is gone), so no stale-weights alert was considered"
