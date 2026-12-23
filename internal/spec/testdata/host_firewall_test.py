@@ -63,10 +63,53 @@ class Policy(unittest.TestCase):
             'host bits': POLICY.replace('10.0.0.0/24', '10.0.0.1/24'),
             'reserved any': POLICY.replace('  node:', '  any:'),
             'deny rule': POLICY.replace('services: [web]}', 'services: [web], action: deny}'),
+            'octal port': POLICY.replace('[8000]', '[022]'),
         }
         for name, text in bad.items():
             with self.subTest(name), self.assertRaises(hfw.Refused):
                 compiled(text)
+
+    def test_only_listed_docker_bridges_bypass_the_policy(self):
+        text = '\n'.join(hfw.chain_rules(hfw.compile_policy(
+            hfw.load_policy(POLICY), LOCAL, ['docker0']), 'PILOT-FW-IN'))
+        self.assertIn('-i docker0 -j RETURN', text)
+        self.assertNotIn('br-', text)
+        links = json.dumps([{'ifname': n} for n in
+                            ('docker0', 'br-0123456789ab', 'br-lan', 'br-ex')])
+        with mock.patch.object(hfw, 'run', return_value=links):
+            self.assertEqual(['docker0', 'br-0123456789ab'], hfw.docker_bridges())
+
+    def test_cidr_destination_survives_an_address_change(self):
+        text = POLICY.replace('node: {hosts: [192.0.2.5]}', 'node: {cidrs: [192.0.2.0/24]}')
+        rules = compiled(text)
+        self.assertEqual('ssh', hfw.check_management_path(rules, '10.0.0.7', '192.0.2.99', 22))
+
+    def test_boot_fails_open_when_the_management_address_is_gone(self):
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(hfw, 'STATE_DIR', state), \
+                mock.patch.object(hfw, 'run') as run:
+            hfw.store('committed.json', {'ruleset': compiled(), 'live': {}, 'server': '192.0.2.5'})
+            with mock.patch.object(hfw, 'local_addresses', return_value=['192.0.2.6']), \
+                    self.assertRaises(hfw.Refused):
+                hfw.restore()
+            run.assert_not_called()
+            with mock.patch.object(hfw, 'local_addresses', return_value=['192.0.2.5']):
+                hfw.restore()
+            run.assert_called_once()
+
+    def test_a_failed_arm_leaves_nothing_pending(self):
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(hfw, 'STATE_DIR', state), \
+                mock.patch.object(hfw, 'plan', return_value={'changed': True}), \
+                mock.patch.object(hfw, 'desired', return_value=(compiled(), [])), \
+                mock.patch.object(hfw, 'snapshot', return_value={}), \
+                mock.patch.object(hfw, 'probe'), \
+                mock.patch.object(hfw, 'run', side_effect=OSError('no systemd-run')), \
+                mock.patch.object(hfw, 'install') as install:
+            with self.assertRaises(OSError):
+                hfw.apply({'rollback_seconds': 30})
+            install.assert_not_called()
+            self.assertIsNone(hfw.load('pending.json'))
 
     def test_covered_rule_is_reported(self):
         extra = POLICY + '  - {id: again, from: [mgmt], to: [node], services: [web]}\n'

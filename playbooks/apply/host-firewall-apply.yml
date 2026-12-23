@@ -9,6 +9,9 @@
   hosts: "{{ target_group | default('host-firewall') }}"
   become: true
   gather_facts: true
+  # One host at a time: confirm only proves SSH, so a policy that forgot a
+  # service must not reach the whole group before anyone notices.
+  serial: 1
   vars:
     stage: sandbox
     confirm_staging: false
@@ -133,7 +136,8 @@
             content: |
               [Unit]
               Description=Restore the confirmed pilot host firewall
-              After=network-pre.target docker.service ufw.service
+              Wants=network-online.target
+              After=network-online.target docker.service ufw.service
 
               [Service]
               Type=oneshot

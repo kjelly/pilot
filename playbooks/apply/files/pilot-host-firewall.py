@@ -10,6 +10,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -57,7 +58,13 @@ def load_policy(text):
             seen.append(key)
         return yaml.SafeLoader.construct_mapping(loader, node, deep=True)
 
+    def integer(loader, node):
+        require(re.fullmatch(r'0|[1-9][0-9]*', node.value),
+                'integer %r at line %d must be plain decimal' % (node.value, node.start_mark.line + 1))
+        return int(node.value)
+
     Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    Loader.add_constructor('tag:yaml.org,2002:int', integer)
     try:
         return yaml.load(text, Loader=Loader)
     except (yaml.YAMLError, TypeError) as error:
@@ -162,16 +169,20 @@ def lint(rules):
     return warnings
 
 
-def compile_policy(policy, local):
-    """This host's inbound allows: one entry per (rule, source, local address, port)."""
+def compile_policy(policy, local, bridges=()):
+    """This host's inbound allows: one entry per (rule, source, declared destination, port).
+
+    The destination is the endpoint as written, so a CIDR endpoint survives an
+    address change inside it.
+    """
     mine = [ipaddress.IPv4Address(a) for a in local]
     compiled = set()
     for rule_id, sources, dests, ports in parse_policy(policy):
-        for dest in {a for a in mine if any(a in n for n in dests)}:
-            compiled.update((rule_id, str(src), '%s/32' % dest, proto, port)
+        for dest in {n for n in dests if any(a in n for a in mine)}:
+            compiled.update((rule_id, str(src), str(dest), proto, port)
                             for src in sources for proto, port in ports)
     keys = ('id', 'source', 'dest', 'proto', 'port')
-    return {'rules': [dict(zip(keys, r)) for r in sorted(compiled)]}
+    return {'rules': [dict(zip(keys, r)) for r in sorted(compiled)], 'bridges': sorted(bridges)}
 
 
 def check_management_path(ruleset, client, server, port):
@@ -179,8 +190,9 @@ def check_management_path(ruleset, client, server, port):
     src = ipaddress.ip_address(client)
     require(src.version == 4, 'the management SSH session is not IPv4: %s' % client)
     for rule in ruleset['rules']:
-        if (rule['proto'], rule['port'], rule['dest']) == ('tcp', port, server + '/32') \
-                and src in ipaddress.ip_network(rule['source']):
+        if (rule['proto'], rule['port']) == ('tcp', port) \
+                and src in ipaddress.ip_network(rule['source']) \
+                and ipaddress.ip_address(server) in ipaddress.ip_network(rule['dest']):
             return rule['id']
     raise Refused('no rule explicitly allows the management SSH session %s -> %s tcp/%d; '
                   'add an allow rule before applying' % (client, server, port))
@@ -197,7 +209,8 @@ def still_allowed(previous, desired):
             continue
         report.setdefault(old['id'], set()).update(
             new['id'] for new in desired['rules']
-            if (new['proto'], new['port'], new['dest']) == (old['proto'], old['port'], old['dest'])
+            if (new['proto'], new['port']) == (old['proto'], old['port'])
+            and ipaddress.ip_network(old['dest']).overlaps(ipaddress.ip_network(new['dest']))
             and ipaddress.ip_network(old['source']).overlaps(ipaddress.ip_network(new['source'])))
     return {k: sorted(v) for k, v in report.items() if v}
 
@@ -207,14 +220,14 @@ def chain_rules(ruleset, chain):
     out = ['-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN']
     if not docker:
         out.append('-i lo -j RETURN')
-    out += ['-i docker0 -j RETURN', '-i br-+ -j RETURN']
+    out += ['-i %s -j RETURN' % bridge for bridge in ruleset['bridges']]
     for src, dst, proto, port in sorted({(r['source'], r['dest'], r['proto'], r['port'])
                                          for r in ruleset['rules']}):
         source = '' if src == '0.0.0.0/0' else '-s %s ' % src
         if docker:
             # Published ports are DNATed before FORWARD: match the original pair.
             out.append('%s-p %s -m conntrack --ctstate DNAT --ctorigdst %s --ctorigdstport %d -j RETURN'
-                       % (source, proto, dst.split('/')[0], port))
+                       % (source, proto, dst, port))
         else:
             out.append('%s-d %s -p %s -m %s --dport %d -j ACCEPT' % (source, dst, proto, proto, port))
     if docker:
@@ -359,6 +372,12 @@ def converged(ruleset, committed):
         return committed is None and not live()
     if committed is None or committed['ruleset'] != ruleset:
         return False
+    try:
+        with open(path('boot.sh')) as handle:
+            if handle.read() != as_script(replay_script(committed['live'])):
+                return False
+    except FileNotFoundError:
+        return False
     expected = {c for c, parent in CHAINS if chain_exists(parent)}
     now = live()
     return set(now) == expected and all(
@@ -403,9 +422,21 @@ def now_ticks():
 
 # ---- actions ---------------------------------------------------------------
 
-def local_addresses():
-    return [info['local'] for link in json.loads(run('ip', '-j', '-4', 'address', 'show'))
+def address_table():
+    """[(interface, address, dynamic)] for every non-loopback IPv4 address."""
+    return [(link.get('ifname'), info['local'], bool(info.get('dynamic')))
+            for link in json.loads(run('ip', '-j', '-4', 'address', 'show'))
             for info in link.get('addr_info', []) if info.get('local') and link.get('ifname') != 'lo']
+
+
+def local_addresses():
+    return [address for _, address, _ in address_table()]
+
+
+def docker_bridges():
+    """Only Docker's own naming: a physical br-lan or br-ex must stay filtered."""
+    return [link['ifname'] for link in json.loads(run('ip', '-j', 'link', 'show', 'type', 'bridge'))
+            if re.fullmatch(r'docker0|br-[0-9a-f]{12}', link.get('ifname', ''))]
 
 
 def desired(request):
@@ -413,7 +444,7 @@ def desired(request):
     if request['state'] == 'absent':
         return None, []
     policy = load_policy(base64.b64decode(request['policy_b64']).decode('utf-8'))
-    return compile_policy(policy, local_addresses()), lint(parse_policy(policy))
+    return compile_policy(policy, local_addresses(), docker_bridges()), lint(parse_policy(policy))
 
 
 def plan(request):
@@ -422,6 +453,10 @@ def plan(request):
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)
     committed = load('committed.json')
+    if ruleset is not None and any(a == server and dynamic for _, a, dynamic in address_table()):
+        warnings = warnings + [
+            'management address %s is dynamic (DHCP): if it changes, rules naming it no longer match; '
+            'use a cidrs endpoint or a static address' % server]
     return {'changed': not converged(ruleset, committed),
             'management': '%s -> %s tcp/%d' % (client, server, port),
             'rules': [] if ruleset is None else chain_rules(ruleset, 'PILOT-FW-IN'),
@@ -449,13 +484,13 @@ def apply(request):
         'exit $status', '']))
     # A stale unit from an earlier rollback would make systemd-run refuse.
     probe('systemctl', 'reset-failed', TIMER_UNIT + '.service')
-    store('pending.json', {'token': token, 'ruleset': ruleset, 'applied': now_ticks()})
-    write_text('pending.token', token + '\n')
     try:
+        store('pending.json', {'token': token, 'ruleset': ruleset, 'applied': now_ticks()})
+        write_text('pending.token', token + '\n')
         # Armed before the first change: recovery does not need the controller.
         run('systemd-run', '--unit=' + TIMER_UNIT, '--on-active=%d' % seconds,
             '--timer-property=AccuracySec=1s', '/bin/sh', path('rollback.sh'))
-    except Refused:
+    except BaseException:
         discard_pending()
         raise
     try:
@@ -487,7 +522,7 @@ def confirm(token):
         check_management_path(ruleset, client, server, port)
         chains = snapshot()
         write_text('boot.sh', as_script(replay_script(chains)))
-        store('committed.json', {'ruleset': ruleset, 'live': chains})
+        store('committed.json', {'ruleset': ruleset, 'live': chains, 'server': server})
     if ruleset is None:
         discard('boot.sh')
     discard_pending()
@@ -498,8 +533,13 @@ def confirm(token):
 def restore():
     """Boot: only confirmed rules come back; an unconfirmed change is dropped."""
     discard_pending()
-    if load('committed.json') is None:
+    committed = load('committed.json')
+    if committed is None:
         return {'changed': False}
+    # Fail open: rules written for an address this host no longer has would
+    # lock everyone out with no timer to undo it.
+    require(committed['server'] in local_addresses(),
+            'management address %s is gone; confirmed rules were not restored' % committed['server'])
     run('/bin/sh', path('boot.sh'))
     return {'changed': True}
 
