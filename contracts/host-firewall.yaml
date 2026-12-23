@@ -1,0 +1,34 @@
+schemaVersion: 1
+id: host-firewall
+role: host-firewall
+specs:
+  - path: docs/verification/host-firewall.md
+    rows: {all: true}
+playbooks:
+  apply: playbooks/apply/host-firewall-apply.yml
+regressionTests:
+  - internal/spec/host_firewall_regression_test.go
+  - cmd/pilot/cmd/tag_coverage_test.go
+dependencies: []
+os:
+  - {distro: ubuntu, versions: ["24.04"]}
+hostCardinality: one-or-more
+groupVars:
+  - {name: host_firewall_policy_file, type: string, required: false, default: "", secret: false}
+  - {name: host_firewall_state, type: string, required: false, default: "present", secret: false}
+  - {name: host_firewall_rollback_seconds, type: integer, required: false, default: 120, secret: false}
+stagePolicy: {variable: stage, default: sandbox}
+experimental: true
+evidenceRequirement: {targetTest: vm, idempotency: required}
+traceability:
+  mode: rowTags
+  tag: {kind: bare}
+  exemptions:
+    "docs/verification/host-firewall.md#C1": {kind: verifyOnly, reason: "effective kernel state of the single apply transaction"}
+    "docs/verification/host-firewall.md#C2": {kind: verifyOnly, reason: "effective kernel state of the single apply transaction"}
+    "docs/verification/host-firewall.md#C3": {kind: verifyOnly, reason: "effective kernel state of the single apply transaction"}
+    "docs/verification/host-firewall.md#C4": {kind: verifyOnly, reason: "boot persistence written by the helper's confirm step"}
+    "docs/verification/host-firewall.md#C5": {kind: verifyOnly, reason: "boot persistence written by the helper's confirm step"}
+    "docs/verification/host-firewall.md#C6": {kind: verifyOnly, reason: "absence of an unconfirmed change after the apply transaction"}
+verification: {autoDeploy: false}
+site: {include: false, order: 0, vars: {}, tags: [], optIn: true}

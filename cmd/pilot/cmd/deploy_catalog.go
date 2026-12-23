@@ -221,6 +221,11 @@ var deployCatalog = []deployPlaybook{
 		AutoHostVars: []autoHostVar{{Var: "loki_target_host", Group: "dashboard", Label: "Loki(dashboard 主機)"}},
 	},
 	{
+		Key: "host-firewall", Label: "主機防火牆(依 YAML 政策)",
+		Playbook: "playbooks/apply/host-firewall-apply.yml", DefaultGroup: "host-firewall", StageVar: "stage",
+		Note: "需要 host_firewall_policy_file(絕對路徑)；inbound 預設拒絕，套用前請先 --check，見 docs/runbooks/host-firewall.md。",
+	},
+	{
 		Key: "os-patch-sla", Label: "OS 補丁 SLA",
 		Playbook: "playbooks/apply/os-patch-sla-apply.yml", StageVar: "patch_stage",
 		Note: "旗標名稱是 patch_stage，不是 stage；沒有另外覆寫 target_group 時，預設目標 group 就等於你接下來選的 patch_stage(sandbox/staging/prod)；confirm/attestation 規則跟其它角色一致。",

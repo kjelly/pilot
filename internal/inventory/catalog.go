@@ -51,6 +51,7 @@ var topLevelOrder = []string{
 	"detection-engine",
 	"login-probe",
 	"agent-controller",
+	"host-firewall",
 	"dashboard",
 	"pilot-access-gateway",
 	"pilot-access-directory",

@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Host side of the host-firewall component (docs/verification/host-firewall.md).
+
+Pilot owns exactly two iptables chains. Every change arms a systemd timer that
+replays the previous kernel chains verbatim, and only an SSH session opened after the change
+can confirm it. Nothing is persisted for boot until it is confirmed.
+"""
+import base64
+import fcntl
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.environ.get('PILOT_HFW_STATE_DIR', '/var/lib/pilot/host-firewall')
+HELPER = '/usr/local/sbin/pilot-host-firewall'
+UNIT = '/etc/systemd/system/pilot-host-firewall.service'
+TIMER_UNIT = 'pilot-host-firewall-rollback'
+CHAINS = (('PILOT-FW-IN', 'INPUT'), ('PILOT-FW-DOCKER', 'DOCKER-USER'))
+PROC = os.environ.get('PILOT_HFW_PROC', '/proc')
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+# ---- policy compilation (pure) -------------------------------------------
+# The schema is the one in docs/verification/host-firewall.md: allow only,
+# default deny, explicit IPv4 endpoints. Order never changes the result.
+
+ANY = ipaddress.IPv4Network('0.0.0.0/0')
+
+
+def load_policy(text):
+    """Parse YAML, rejecting duplicate keys that YAML would silently drop."""
+    try:
+        import yaml
+    except ImportError:
+        raise Refused('python3-yaml is required on the target host')
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node):
+        seen = []
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            require(key not in seen, 'duplicate YAML key %r at line %d'
+                    % (key, key_node.start_mark.line + 1))
+            seen.append(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=True)
+
+    Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    try:
+        return yaml.load(text, Loader=Loader)
+    except (yaml.YAMLError, TypeError) as error:
+        raise Refused('policy is not valid YAML: %s' % str(error).replace('\n', ' ')[:200])
+
+
+def known_keys(mapping, allowed, where):
+    require(isinstance(mapping, dict), where + ' must be a mapping')
+    unknown = sorted(str(k) for k in mapping if k not in allowed)
+    require(not unknown, '%s has unknown keys: %s' % (where, ', '.join(unknown)))
+
+
+def items(value, where):
+    require(isinstance(value, list) and value, where + ' must be a non-empty list')
+    return value
+
+
+def address(value, where):
+    require(isinstance(value, str), '%s: %r is not an IPv4 address' % (where, value))
+    try:
+        return ipaddress.IPv4Network(str(ipaddress.IPv4Address(value)))
+    except ValueError:
+        raise Refused('%s: %r is not an IPv4 address' % (where, value))
+
+
+def cidr(value, where):
+    require(isinstance(value, str) and '/' in value, '%s: %r is not an IPv4 CIDR' % (where, value))
+    try:
+        return ipaddress.IPv4Network(value)
+    except ValueError:
+        raise Refused('%s: %r is not an IPv4 CIDR' % (where, value))
+
+
+def parse_policy(policy):
+    """Validate the whole policy and return [(id, sources, dests, ports)]."""
+    known_keys(policy, ('schema_version', 'default_inbound', 'endpoints', 'services', 'allow'), 'policy')
+    require(type(policy.get('schema_version')) is int and policy['schema_version'] == 1,
+            'schema_version must be 1')
+    require(policy.get('default_inbound') == 'deny', 'default_inbound must be deny')
+    require(isinstance(policy.get('endpoints'), dict), 'endpoints must be a mapping')
+    require(isinstance(policy.get('services'), dict), 'services must be a mapping')
+
+    endpoints = {'any': [ANY]}
+    for name, body in policy['endpoints'].items():
+        where = 'endpoint %s' % name
+        require(name != 'any', 'endpoint name any is reserved')
+        known_keys(body, ('hosts', 'cidrs'), where)
+        require(len(body) == 1, where + ' needs exactly one of hosts or cidrs')
+        kind, parse = ('hosts', address) if 'hosts' in body else ('cidrs', cidr)
+        endpoints[name] = [parse(v, where) for v in items(body[kind], where)]
+
+    services = {}
+    for name, body in policy['services'].items():
+        where = 'service %s' % name
+        known_keys(body, ('tcp', 'udp'), where)
+        require(body, where + ' needs tcp or udp')
+        ports = []
+        for proto in sorted(body):
+            for port in items(body[proto], where):
+                require(type(port) is int and 0 < port < 65536, where + ': ports must be 1-65535')
+                ports.append((proto, port))
+        services[name] = ports
+
+    rules, seen = [], set()
+    for index, rule in enumerate(items(policy.get('allow'), 'allow')):
+        known_keys(rule, ('id', 'description', 'from', 'to', 'services'), 'allow[%d]' % index)
+        rule_id = rule.get('id')
+        require(isinstance(rule_id, str) and rule_id, 'allow[%d]: id is required' % index)
+        require(rule_id not in seen, 'duplicate rule id %s' % rule_id)
+        seen.add(rule_id)
+
+        def refs(field, table):
+            found = []
+            for name in items(rule.get(field), 'rule %s %s' % (rule_id, field)):
+                require(isinstance(name, str) and name in table,
+                        'rule %s %s: undefined reference %r' % (rule_id, field, name))
+                found += table[name]
+            return found
+
+        rules.append((rule_id, refs('from', endpoints), refs('to', endpoints),
+                      refs('services', services)))
+    return rules
+
+
+def lint(rules):
+    """Warn about rules that add nothing beyond the other rules."""
+    def covered(tup, other):
+        src, dst, port = tup
+        return (port in other[3] and any(src.subnet_of(n) for n in other[1])
+                and any(dst.subnet_of(n) for n in other[2]))
+
+    warnings = []
+    for rule in rules:
+        used = set()
+        for tup in [(s, d, p) for s in rule[1] for d in rule[2] for p in rule[3]]:
+            match = next((o[0] for o in rules if o is not rule and covered(tup, o)), None)
+            if match is None:
+                break
+            used.add(match)
+        else:
+            warnings.append('rule %s is fully covered by: %s' % (rule[0], ', '.join(sorted(used))))
+    return warnings
+
+
+def compile_policy(policy, local):
+    """This host's inbound allows: one entry per (rule, source, local address, port)."""
+    mine = [ipaddress.IPv4Address(a) for a in local]
+    compiled = set()
+    for rule_id, sources, dests, ports in parse_policy(policy):
+        for dest in {a for a in mine if any(a in n for n in dests)}:
+            compiled.update((rule_id, str(src), '%s/32' % dest, proto, port)
+                            for src in sources for proto, port in ports)
+    keys = ('id', 'source', 'dest', 'proto', 'port')
+    return {'rules': [dict(zip(keys, r)) for r in sorted(compiled)]}
+
+
+def check_management_path(ruleset, client, server, port):
+    """An explicit allow must cover the live SSH session."""
+    src = ipaddress.ip_address(client)
+    require(src.version == 4, 'the management SSH session is not IPv4: %s' % client)
+    for rule in ruleset['rules']:
+        if (rule['proto'], rule['port'], rule['dest']) == ('tcp', port, server + '/32') \
+                and src in ipaddress.ip_network(rule['source']):
+            return rule['id']
+    raise Refused('no rule explicitly allows the management SSH session %s -> %s tcp/%d; '
+                  'add an allow rule before applying' % (client, server, port))
+
+
+def still_allowed(previous, desired):
+    """For each removed rule id, the remaining rules that still allow its traffic."""
+    if previous is None or desired is None:
+        return {}
+    kept = {r['id'] for r in desired['rules']}
+    report = {}
+    for old in previous['rules']:
+        if old['id'] in kept:
+            continue
+        report.setdefault(old['id'], set()).update(
+            new['id'] for new in desired['rules']
+            if (new['proto'], new['port'], new['dest']) == (old['proto'], old['port'], old['dest'])
+            and ipaddress.ip_network(old['source']).overlaps(ipaddress.ip_network(new['source'])))
+    return {k: sorted(v) for k, v in report.items() if v}
+
+
+def chain_rules(ruleset, chain):
+    docker = chain == 'PILOT-FW-DOCKER'
+    out = ['-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN']
+    if not docker:
+        out.append('-i lo -j RETURN')
+    out += ['-i docker0 -j RETURN', '-i br-+ -j RETURN']
+    for src, dst, proto, port in sorted({(r['source'], r['dest'], r['proto'], r['port'])
+                                         for r in ruleset['rules']}):
+        source = '' if src == '0.0.0.0/0' else '-s %s ' % src
+        if docker:
+            # Published ports are DNATed before FORWARD: match the original pair.
+            out.append('%s-p %s -m conntrack --ctstate DNAT --ctorigdst %s --ctorigdstport %d -j RETURN'
+                       % (source, proto, dst.split('/')[0], port))
+        else:
+            out.append('%s-d %s -p %s -m %s --dport %d -j ACCEPT' % (source, dst, proto, proto, port))
+    if docker:
+        out.append('-m conntrack --ctstate DNAT -j DROP')
+    else:
+        out += ['-p icmp -j ACCEPT', '-p udp -m udp --sport 67 --dport 68 -j ACCEPT', '-j DROP']
+    return out
+
+
+# ---- kernel ----------------------------------------------------------------
+
+def run(*argv, **kwargs):
+    result = subprocess.run(argv, capture_output=True, text=True, **kwargs)
+    require(result.returncode == 0, '%s failed: %s' % (' '.join(argv[:4]), result.stderr.strip()[:300]))
+    return result.stdout
+
+
+def probe(*argv):
+    return subprocess.run(argv, capture_output=True, text=True).returncode == 0
+
+
+def chain_exists(chain):
+    return probe('iptables', '-w', '-S', chain)
+
+
+def live():
+    """What the kernel currently holds for pilot: chains and hook positions."""
+    state = {}
+    for chain, parent in CHAINS:
+        if not chain_exists(chain):
+            continue
+        hooks = [line for line in run('iptables', '-w', '-S', parent).splitlines()
+                 if line.startswith('-A ')]
+        state[chain] = {'rules': run('iptables', '-w', '-S', chain).splitlines(),
+                        'first_hook': bool(hooks) and hooks[0] == '-A %s -j %s' % (parent, chain),
+                        'hooks': sum(1 for h in hooks if h == '-A %s -j %s' % (parent, chain))}
+    return state
+
+
+def unhook(chain, parent):
+    while chain_exists(parent) and probe('iptables', '-w', '-D', parent, '-j', chain):
+        pass
+
+
+def install(ruleset):
+    """Make the kernel match ruleset; None removes everything pilot owns."""
+    for chain, parent in CHAINS:
+        if ruleset is None or not chain_exists(parent):
+            unhook(chain, parent)
+            if chain_exists(chain):
+                run('iptables', '-w', '-F', chain)
+                run('iptables', '-w', '-X', chain)
+            continue
+        # --noflush + declaring the chain replaces only that chain, atomically.
+        body = ['*filter', ':%s - [0:0]' % chain]
+        body += ['-A %s %s' % (chain, rule) for rule in chain_rules(ruleset, chain)]
+        run('iptables-restore', '-w', '--noflush', input='\n'.join(body + ['COMMIT', '']))
+        unhook(chain, parent)
+        run('iptables', '-w', '-I', parent, '1', '-j', chain)
+
+
+def snapshot():
+    """The exact pilot chains the kernel holds now, as iptables prints them."""
+    return {chain: state['rules'] for chain, state in live().items()}
+
+
+def replay_script(chains):
+    """Shell that puts back exactly these chains.
+
+    Rollback and boot run this text and never recompile the policy, so a bug in
+    the compiler being rolled back cannot break the way back. If a chain cannot
+    be restored it stays unhooked: pilot then filters nothing on that path.
+    """
+    lines = ['status=0']
+    for chain, parent in CHAINS:
+        lines.append('while iptables -w -D %s -j %s 2>/dev/null; do :; done' % (parent, chain))
+        if chain in chains:
+            body = [':%s - [0:0]' % chain] + [r for r in chains[chain] if r.startswith('-A ')]
+            lines += ["if iptables-restore -w --noflush <<'PILOT_RULES'", '*filter'] + body
+            lines += ['COMMIT', 'PILOT_RULES', 'then',
+                      '    iptables -w -I %s 1 -j %s || status=1' % (parent, chain),
+                      'else',
+                      '    status=1',
+                      'fi']
+        else:
+            lines += ['if iptables -w -S %s >/dev/null 2>&1; then' % chain,
+                      '    iptables -w -F %s && iptables -w -X %s || status=1' % (chain, chain),
+                      'fi']
+    return '\n'.join(lines) + '\n'
+
+
+def as_script(body):
+    return body + 'exit $status\n'
+
+
+# ---- state -----------------------------------------------------------------
+
+def path(name):
+    return os.path.join(STATE_DIR, name)
+
+
+def load(name):
+    try:
+        with open(path(name)) as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return None
+
+
+def store(name, value):
+    temporary = path(name + '.tmp')
+    with open(temporary, 'w') as handle:
+        json.dump(value, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path(name))
+
+
+def write_text(name, text):
+    with open(path(name), 'w') as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def discard_pending():
+    discard('pending.json')
+    discard('pending.token')
+
+
+def discard(name):
+    try:
+        os.unlink(path(name))
+    except FileNotFoundError:
+        pass
+
+
+def converged(ruleset, committed):
+    """True when the confirmed ruleset equals the desired one and is still live."""
+    if ruleset is None:
+        return committed is None and not live()
+    if committed is None or committed['ruleset'] != ruleset:
+        return False
+    expected = {c for c, parent in CHAINS if chain_exists(parent)}
+    now = live()
+    return set(now) == expected and all(
+        now[c]['first_hook'] and now[c]['hooks'] == 1 and now[c]['rules'] == committed['live'].get(c)
+        for c in expected)
+
+
+# ---- session identity ------------------------------------------------------
+
+def proc_stat(pid):
+    with open('%s/%d/stat' % (PROC, pid)) as handle:
+        data = handle.read()
+    fields = data[data.rindex(')') + 2:].split()
+    comm = data[data.index('(') + 1:data.rindex(')')]
+    return comm, int(fields[1]), int(fields[19])
+
+
+def ssh_session():
+    """(client ip, server ip, server port, sshd start tick of this session)."""
+    pid, connection, started = os.getpid(), None, None
+    while pid > 1:
+        comm, parent, start = proc_stat(pid)
+        if connection is None:
+            try:
+                with open('%s/%d/environ' % (PROC, pid), 'rb') as handle:
+                    for entry in handle.read().split(b'\0'):
+                        if entry.startswith(b'SSH_CONNECTION='):
+                            connection = entry.split(b'=', 1)[1].decode().split()
+            except OSError:
+                pass
+        if started is None and comm.startswith('sshd'):
+            started = start
+        pid = parent
+    require(connection and len(connection) == 4 and started is not None,
+            'not running inside an SSH session; refusing to change the firewall')
+    return connection[0], connection[2], int(connection[3]), started
+
+
+def now_ticks():
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+
+
+# ---- actions ---------------------------------------------------------------
+
+def local_addresses():
+    return [info['local'] for link in json.loads(run('ip', '-j', '-4', 'address', 'show'))
+            for info in link.get('addr_info', []) if info.get('local') and link.get('ifname') != 'lo']
+
+
+def desired(request):
+    """(ruleset or None when absent, lint warnings)."""
+    if request['state'] == 'absent':
+        return None, []
+    policy = load_policy(base64.b64decode(request['policy_b64']).decode('utf-8'))
+    return compile_policy(policy, local_addresses()), lint(parse_policy(policy))
+
+
+def plan(request):
+    client, server, port, _ = ssh_session()
+    ruleset, warnings = desired(request)
+    if ruleset is not None:
+        check_management_path(ruleset, client, server, port)
+    committed = load('committed.json')
+    return {'changed': not converged(ruleset, committed),
+            'management': '%s -> %s tcp/%d' % (client, server, port),
+            'rules': [] if ruleset is None else chain_rules(ruleset, 'PILOT-FW-IN'),
+            'warnings': warnings,
+            'removed_but_still_allowed': still_allowed(committed and committed['ruleset'], ruleset)}
+
+
+def apply(request):
+    seconds = request['rollback_seconds']
+    require(type(seconds) is int and 30 <= seconds <= 900, 'rollback_seconds must be 30-900')
+    require(load('pending.json') is None,
+            'an unconfirmed change is pending; wait for it to be rolled back')
+    result = plan(request)
+    if not result['changed']:
+        return result
+    ruleset, committed = desired(request)[0], load('committed.json')
+    token = os.urandom(8).hex()
+    way_back = replay_script(snapshot())
+    write_text('rollback.sh', "\n".join([
+        '#!/bin/sh',
+        'exec 9>%s' % path('lock'),
+        'flock 9',
+        '[ "$(cat %s 2>/dev/null)" = %s ] || exit 0' % (path('pending.token'), token),
+        way_back + 'rm -f %s %s' % (path('pending.json'), path('pending.token')),
+        'exit $status', '']))
+    # A stale unit from an earlier rollback would make systemd-run refuse.
+    probe('systemctl', 'reset-failed', TIMER_UNIT + '.service')
+    store('pending.json', {'token': token, 'ruleset': ruleset, 'applied': now_ticks()})
+    write_text('pending.token', token + '\n')
+    try:
+        # Armed before the first change: recovery does not need the controller.
+        run('systemd-run', '--unit=' + TIMER_UNIT, '--on-active=%d' % seconds,
+            '--timer-property=AccuracySec=1s', '/bin/sh', path('rollback.sh'))
+    except Refused:
+        discard_pending()
+        raise
+    try:
+        install(ruleset)
+    except Refused:
+        run('/bin/sh', '-c', as_script(way_back))
+        disarm()
+        discard_pending()
+        raise
+    result.update(token=token)
+    return result
+
+
+def disarm():
+    probe('systemctl', 'stop', TIMER_UNIT + '.timer')
+
+
+def confirm(token):
+    pending = load('pending.json')
+    require(pending is not None and pending['token'] == token,
+            'there is no pending change to confirm: it was already rolled back')
+    client, server, port, started = ssh_session()
+    require(started > pending['applied'],
+            'this SSH session was opened before the change; only a new connection proves access')
+    ruleset = pending['ruleset']
+    if ruleset is None:
+        discard('committed.json')
+    else:
+        check_management_path(ruleset, client, server, port)
+        chains = snapshot()
+        write_text('boot.sh', as_script(replay_script(chains)))
+        store('committed.json', {'ruleset': ruleset, 'live': chains})
+    if ruleset is None:
+        discard('boot.sh')
+    discard_pending()
+    disarm()
+    return {'changed': True, 'confirmed': True}
+
+
+def restore():
+    """Boot: only confirmed rules come back; an unconfirmed change is dropped."""
+    discard_pending()
+    if load('committed.json') is None:
+        return {'changed': False}
+    run('/bin/sh', path('boot.sh'))
+    return {'changed': True}
+
+
+def main(argv):
+    action = argv[1]
+    if action == 'plan':
+        # Read only, and usable before the helper or its state exists.
+        result = plan(json.loads(base64.b64decode(argv[2])))
+    else:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        with open(path('lock'), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if action == 'apply':
+                result = apply(json.load(sys.stdin))
+            elif action == 'confirm':
+                result = confirm(argv[2])
+            elif action == 'restore':
+                result = restore()
+            else:
+                raise Refused('unknown action: ' + action)
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv)
+    except Refused as error:
+        print(json.dumps({'error': str(error)}))
+        sys.exit(2)

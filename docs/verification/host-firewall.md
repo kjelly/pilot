@@ -1,0 +1,84 @@
+# Verification Spec — host-firewall
+
+> 版本：v1.0(草案)
+> 維護者：pilot
+> Issue：kjelly/pilot#653
+
+## 1. 目標系統
+
+| 項目 | 值 |
+|------|----|
+| Inventory group | `host-firewall` |
+| OS | Ubuntu 24.04 |
+| 範圍 | IPv4 inbound；Docker 對外發布的 port |
+| 不管理 | IPv6、egress、EL/firewalld、網路設備 |
+| 風險等級 | High(可能中斷連線) |
+
+## 1.5 依賴變數契約
+
+| 變數名稱 | 說明/用途 | 是否必填 |
+|---------|----------|---------|
+| `host_firewall_policy_file` | controller 上政策 YAML 的絕對路徑 | `present` 時必填 |
+| `host_firewall_state` | `present`(預設)或 `absent` | 否 |
+| `host_firewall_rollback_seconds` | 未確認時自動還原的秒數(30–900,預設 120) | 否 |
+
+## 1.6 政策格式與語意
+
+範例:`docs/examples/host-firewall-policy.example.yml`。
+
+- 必填 `schema_version: 1`、`default_inbound: deny`。只有 `allow`,規則取聯集,順序不影響結果。
+- 規則:`id`(唯一)、`from`、`to`、`services`(非空陣列)、`description`(選填)。
+- 端點只用 `hosts`(IPv4 位址)或 `cidrs`(IPv4 網段)其中一種;`any` 保留。
+- 服務用 `tcp`/`udp` 列出 1–65535 的整數埠號。
+- 重複 YAML key、未知欄位、重複 ID、未定義引用、無效位址或埠號,在任何變更前拒絕。
+- 效果已被其他規則完全涵蓋的規則,會警告。
+- 刪除規則後,若其他規則仍放行同一流量,計畫結果列出那些規則 ID。
+- `to` 比對主機實際擁有的目的 IP;Docker 比對發布的原始目的 IP 與主機埠(`8443:443` 寫 `8443`)。
+
+政策無法表達、固定放行的例外:已建立/相關連線、`lo`、`docker0`/`br-*` 介面進來的流量、
+ICMP、DHCP client 回應(udp 67→68)。
+
+pilot 的 chain 在 INPUT 第一位並以 DROP 結尾,因此政策是**完整的** inbound 清單:
+ufw 或手動 iptables 的放行規則不會生效。
+
+## 1.7 不把自己鎖在外面
+
+1. 任何變更前,規則必須明確放行目前的 SSH 連線(來源、目的 IP、port),否則拒絕。
+2. 第一個變更前,主機以 systemd timer 排定還原。
+3. 還原與開機載入只重播先前擷取的 iptables 規則,不重新編譯政策。
+4. 只有變更之後建立的 sshd 連線可以確認。
+5. 確認前不寫入開機持久化狀態。
+
+## 2. Checklist
+
+在已套用 `host_firewall_state: present` 的主機上執行。
+
+| ID  | Category | Check | Expected | Command |
+|-----|----------|-------|----------|---------|
+| C1 | network | pilot chain 是 INPUT 第一條 | 0 | sh -c 'test "$(/usr/sbin/iptables -S INPUT | grep -m1 "^-A ")" = "-A INPUT -j PILOT-FW-IN" && echo 0 || echo 1' |
+| C2 | network | pilot chain 最後預設拒絕 | 0 | sh -c 'test "$(/usr/sbin/iptables -S PILOT-FW-IN | tail -n 1)" = "-A PILOT-FW-IN -j DROP" && echo 0 || echo 1' |
+| C3 | network | 有 Docker 時 DOCKER-USER 掛上 pilot chain | 0 | sh -c 'test -x /usr/sbin/iptables || { echo 1; exit; }; if /usr/sbin/iptables -S DOCKER-USER >/dev/null 2>&1; then /usr/sbin/iptables -C DOCKER-USER -j PILOT-FW-DOCKER && echo 0 || echo 1; else echo 0; fi' |
+| C4 | service | 開機載入 unit 已啟用 | 0 | sh -c 'systemctl is-enabled --quiet pilot-host-firewall.service && echo 0 || echo 1' |
+| C5 | file | 開機重播腳本存在 | 0 | sh -c 'test -s /var/lib/pilot/host-firewall/boot.sh && echo 0 || echo 1' |
+| C6 | file | 沒有未確認的變更 | 0 | sh -c 'test ! -e /var/lib/pilot/host-firewall/pending.json && echo 0 || echo 1' |
+
+## 3. 證據收集
+
+- `pilot vm-target test`;sanitized 摘要放 `docs/evidence/host-firewall/`。
+- 防鎖死與移除情境(C1–C6 之外)依 `docs/runbooks/host-firewall.md` §3 手動演練。
+
+## 4. PASS / FAIL 規則
+
+全部 row pass 為 PASS;任一 fail 為 FAIL。
+
+## 5. 例外與已知偏差
+
+- 移除 allow 規則不會中斷已建立的連線,只影響新連線。
+- 主機位址改變、或 Docker 在套用後才安裝,需要重新套用。
+- 管理連線必須是 IPv4 SSH。
+
+## 變更紀錄
+
+| 日期 | PR | 驗收語意變更 |
+|------|----|--------------|
+| 2026-12-23 | #653 | 初版 |

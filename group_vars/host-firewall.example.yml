@@ -1,0 +1,10 @@
+# docs/verification/host-firewall.md §1.5
+# Absolute path on the controller to the vendor-neutral policy. Start from
+# docs/examples/host-firewall-policy.example.yml.
+# host_firewall_policy_file: /srv/pilot/host-firewall-policy.yml
+
+# present (default) or absent. absent removes everything pilot installed.
+# host_firewall_state: present
+
+# Seconds the host waits for confirmation before restoring the previous rules.
+# host_firewall_rollback_seconds: 120
