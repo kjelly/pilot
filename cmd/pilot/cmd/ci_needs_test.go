@@ -217,6 +217,7 @@ func TestCIImageNeedsCheckCatchesDrift(t *testing.T) {
 		{"lane direct edge omitted but its result gate still waits", edit(imageNeeds, "    needs: [changes, test, go-test-results, go-test-results-ansible-22, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), ""},
 		{"lane and its result gate omitted", edit(imageNeeds, "    needs: [changes, test, go-test-results, playbook-lint, root-tests, thanos-retention, lint, pilot-mcp-cross, mcp-remote, skills]\n"), "image does not (transitively) need go-test-results-ansible-22"},
 		{"lane with a condition of its own", strings.Replace(ci, "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: "+ciAnsible22Guard+"\n", "  test-ansible-22:\n    name: Go test, ansible-core 2.22 (${{ matrix.shard }})\n    needs: changes\n    if: github.event_name == 'push'\n", 1), "validation job test-ansible-22 has if:"},
+		{"the alert not below the image", strings.Replace(ci, "    needs: [go-test-results, image]\n", "    needs: [go-test-results]\n", 1), "image does not (transitively) need go-weights-alert"},
 		{"a new job omitted", ci + "\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo docs\n", "image does not (transitively) need docs"},
 		{"a new job after image is not a dependency", ci + "\n  notify:\n    needs: promote\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo notify\n", ""},
 		{"promote does not need image", edit("    needs: image\n", "    needs: test\n"), "want exactly 1"},

@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
 
 
 SCHEMA = 1
@@ -48,19 +49,27 @@ MAX_SHARDS_PER_GROUP = 6
 # Stale-weights guard (TESTING.md 1.1). U is the share of a group's measured top-level test
 # time that ran without a committed weight when its partition was planned. verify-run warns
 # at WARN_UNKNOWN_PERCENT or when one unweighted test ran WARN_UNKNOWN_TEST_SECONDS or more;
-# enforce-freshness (main pushes only) fails at ENFORCE_UNKNOWN_PERCENT. With T the measured
-# top-level time of a group and N its shards, the weighted tests spread evenly (T(1 - U)/N per
-# shard) while the unweighted ones are planned at a default 1000 ms and can all land in one
-# shard, so the largest shard is about T(1 + (N - 1)U)/N and runs slower on a busy runner.
-# ENFORCE_UNKNOWN_PERCENT was set when spec had 3 shards and has not been recomputed since T
-# and N changed. With the weights committed when spec went to 4 shards (T about 6359 s) this
-# worst case is about 2544 s at U = 20%, around 94% of the 45m (2700 s) go test timeout, so the
-# threshold no longer keeps room for a busy runner; it reaches the timeout at about U = 23%.
-# Whether to lower it is a separate decision, not made here (change the value only on purpose,
-# after checking it against this formula for the T and N of the day). 10% is the early signal.
+# enforce-freshness (main pushes and the nightly run) fails at ENFORCE_UNKNOWN_PERCENT; and
+# alert-stale-weights (the same runs) files one Issue on the warn conditions or when the
+# largest shard planned from the run's own measurements is over PLANNED_SHARE_OF_TIMEOUT of
+# the go test timeout. With T the measured top-level time of a group and N its shards, the
+# weighted tests spread evenly (T(1 - U)/N per shard) while the unweighted ones are planned at
+# a default 1000 ms and can all land in one shard, so the largest shard is about
+# T(1 + (N - 1)U)/N and runs slower on a busy runner. With the committed weights
+# (spec T about 6420 s over 6 shards, cmd T about 2804 s over 3) and the 45m
+# (2700 s) go test timeout, that worst case is about 1873 s (69% of the timeout) for spec and
+# 1215 s (45%) for cmd at U = 15%, against 2140 s (79%) and 1309 s (48%) at the 20% this was
+# set to when spec had 3 shards, so 15% keeps both under PLANNED_SHARE_OF_TIMEOUT. The 15% is
+# the maintainer's decision (kjelly/pilot#553, D4). Recompute it with this formula when T or
+# N changes much, and change the value only on purpose. 10% is the early signal.
 WARN_UNKNOWN_PERCENT = 10
-ENFORCE_UNKNOWN_PERCENT = 20
+ENFORCE_UNKNOWN_PERCENT = 15
 WARN_UNKNOWN_TEST_SECONDS = 120
+# The largest shard a partition plans may take at most this share of the go test -timeout; the
+# rest is the room for a busy runner and for tests that have no weight yet. The one definition:
+# the planned-budget tests, the shard counts of scripts/ci-go-test-shards.json and the alert
+# read it here, and the timeout itself is read from the Makefile (go_test_timeout_seconds).
+PLANNED_SHARE_OF_TIMEOUT = 0.75
 HEAVIEST_UNKNOWN_LISTED = 5
 # Refreshing the weights (refresh-weights). Only completed push runs of this workflow on main
 # of this repository may feed them: a PR or a fork could otherwise skew the partition. A run
@@ -81,6 +90,14 @@ LISTED_RUNS = 100
 REFRESH_EVENTS = frozenset({"push", "schedule"})
 # Every gh call is bounded (AGENTS.md 5.8); a hung or failed call is an explicit failure.
 GH_TIMEOUT_SECONDS = 120
+# The stale-weights alert (alert-stale-weights, kjelly/pilot#553 D1): exactly one open Issue of this
+# title, written by the Actions bot and labelled with ALERT_LABELS, holds the numbers of the latest
+# run that showed a problem. Matching is exact on all three (an Issue a person retitled or opened
+# is theirs and is never edited); CI never closes the Issue and never removes a label.
+ALERT_TITLE = "CI: Go shard weights are stale or a planned shard is near the go test timeout"
+ALERT_LABELS = ("tests-ci", "P3")
+ALERT_AUTHOR = "github-actions[bot]"
+ALERT_ISSUES_PER_PAGE = 100
 REFRESH_DIRECTORY = ROOT / ".verification/go-weights"
 # The shards of the groups the weights come from: spec-1-of-4, cmd-2-of-2, or spec when unsharded.
 WEIGHT_SHARD = re.compile(r"(?:spec|cmd)(?:-[1-9][0-9]{0,2}-of-[1-9][0-9]{0,2})?")
@@ -198,6 +215,20 @@ def partition(names, total, measured):
         raise ValueError("partition does not cover every test exactly once")
     return {"discovered": sorted(names), "shards": bins, "weights_ms": costs,
             "totals_ms": totals, "unknown": unknown, "obsolete_weights": obsolete}
+
+
+def go_test_timeout_seconds(makefile=None):
+    """The go test -timeout of the Makefile's race recipe, in seconds: the Makefile is the one place that says it (AGENTS.md 5.7).
+
+    `makefile` is the file's text (default: this checkout's Makefile). A recipe that changed shape is
+    an error and a timeout is never guessed.
+    """
+    text = (ROOT / "Makefile").read_text(encoding="utf-8") if makefile is None else makefile
+    found = re.findall(r"^\t.*\bgo test -race -count=1 -timeout ([0-9]+)m\b", text, re.M)
+    if len(found) != 1:
+        raise ValueError(f"expected exactly one `go test -race -count=1 -timeout <N>m` recipe line in the Makefile, found {found}; "
+                         "if the recipe changed shape, teach go_test_timeout_seconds the new one (a timeout is never guessed)")
+    return int(found[0]) * 60
 
 
 def largest_planned_shard_seconds(names, measured, count):
@@ -659,6 +690,7 @@ def verify_run(directory, config_path=CONFIG, weight_path=WEIGHTS, expected_iden
     run_set = complete_run_set(list(zip(reports, manifests)), GROUPS)
     summary = summarize(reports)
     summary["freshness"] = freshness(run_set)
+    summary["freshness"]["planned_budget"] = planned_budget(run_set)
     return summary
 
 
@@ -805,6 +837,14 @@ def explain_rerun(artifacts_path, attempt=None, config_path=CONFIG, environ=None
     return 0
 
 
+def weight_ms(samples):
+    """A top-level test's weight in milliseconds from its measured seconds: the median, rounded up, at least 1 ms.
+
+    The one conversion of the weights file (weights) and of the planned budget of a run (planned_budget).
+    """
+    return max(1, math.ceil(statistics.median(samples) * 1000))
+
+
 def provenance(identity):
     return {key: identity[key] for key in PROVENANCE if key in identity}
 
@@ -857,7 +897,7 @@ def weights(reports, manifests=None):
     for (package, test), elapsed in sorted(samples.items()):
         if not TEST_NAME.fullmatch(test):
             raise ValueError("invalid top-level test name")
-        values.setdefault(package, {})[test] = max(1, math.ceil(statistics.median(elapsed) * 1000))
+        values.setdefault(package, {})[test] = weight_ms(elapsed)
     return {"schema_version": SCHEMA, "unit": "milliseconds", "sources": listed, "weights": values}
 
 
@@ -910,14 +950,41 @@ def freshness(run_set):
             "groups": groups}
 
 
+def planned_budget(run_set):
+    """The largest planned shard of each weighted group, had this run's own measurements been its weights. Pure.
+
+    `run_set` is complete_run_set()'s result. Each top-level test is costed as weights() would record it from
+    this run alone (weight_ms), and the group's tests are partitioned over the shard count the run used by
+    the real partition(): the shard a refresh from this run would plan with the committed configuration.
+    Unlike freshness(), a group with one shard is included (its whole time is then the largest shard).
+    """
+    groups = {}
+    for group in WEIGHT_GROUPS:
+        info = run_set["groups"].get(group)
+        if info is None:
+            continue
+        measured = {row["name"]: weight_ms([row["elapsed_seconds"]])
+                    for report in info["reports"] for row in report["tests"] if "/" not in row["name"]}
+        planned = partition(info["manifest"]["discovered"], info["total"], measured)
+        groups[group] = {"shards": info["total"], "largest_shard_ms": max(planned["totals_ms"])}
+    return groups
+
+
 def unknown_at_least(stats, limit):
     """Whether the unweighted share of a group's measured time is `limit` percent or more (exact, no rounding)."""
     return stats["top_level_seconds"] > 0 and stats["unknown_seconds"] * 100 >= stats["top_level_seconds"] * limit
 
 
+def unknown_share_warns(stats):
+    return unknown_at_least(stats, WARN_UNKNOWN_PERCENT)
+
+
+def unknown_test_warns(stats):
+    return any(row["seconds"] >= WARN_UNKNOWN_TEST_SECONDS for row in stats["heaviest_unknown"])
+
+
 def freshness_warns(stats):
-    return unknown_at_least(stats, WARN_UNKNOWN_PERCENT) or any(
-        row["seconds"] >= WARN_UNKNOWN_TEST_SECONDS for row in stats["heaviest_unknown"])
+    return unknown_share_warns(stats) or unknown_test_warns(stats)
 
 
 def freshness_annotations(summary):
@@ -962,6 +1029,133 @@ def enforce_freshness(path):
     print("::error title=Go shard weights are stale::" + message)
     print(message, file=sys.stderr)
     return 1
+
+
+class AlertError(Exception):
+    """The stale-weights alert could not be delivered, or could not be confirmed to be: a gh call failed or hung, or gh's answer differs from what was written."""
+
+
+def summary_run(summary):
+    """(run id, attempt, revision) of the run a verify-run summary describes; every sample must agree. Pure."""
+    samples = summary.get("samples") if isinstance(summary, dict) else None
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("the summary has no samples to identify its run")
+    runs = set()
+    for sample in samples:
+        identity = sample.get("identity") if isinstance(sample, dict) else None
+        if not isinstance(identity, dict):
+            raise ValueError("a summary sample has no identity")
+        runs.add((identity.get("run_id"), identity.get("run_attempt"), identity.get("revision")))
+    if len(runs) != 1:
+        raise ValueError("the summary mixes runs, attempts or revisions")
+    run_id, attempt, revision = next(iter(runs))
+    if (not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", run_id) or not isinstance(attempt, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt) or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+        raise ValueError("the summary's run id, attempt or revision is malformed")
+    return run_id, attempt, revision
+
+
+def is_count(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def planned_over_budget(entry, timeout_seconds):
+    """Whether the largest planned shard is above PLANNED_SHARE_OF_TIMEOUT of the go test timeout (exact: at the limit is within it)."""
+    return entry["largest_shard_ms"] > PLANNED_SHARE_OF_TIMEOUT * timeout_seconds * 1000
+
+
+def stale_weights_alert(summary, timeout_seconds):
+    """What the stale-weights alert has to say about a verified run summary, or None when no condition holds. Pure.
+
+    The conditions (kjelly/pilot#553 D1): a weighted group whose unweighted share U is at least
+    WARN_UNKNOWN_PERCENT, an unweighted top-level test that ran WARN_UNKNOWN_TEST_SECONDS or more, a
+    group whose largest planned shard (planned_budget, from the run's own measurements) is above
+    PLANNED_SHARE_OF_TIMEOUT of `timeout_seconds`. The summary is read like enforce_freshness reads
+    it: nothing is taken on trust, a number that is not a measure or a name that is not a test name
+    is ValueError, and U is computed here from the seconds, not read.
+    """
+    if not isinstance(summary, dict):
+        raise ValueError("the summary is not an object")
+    fresh = summary.get("freshness")
+    if not isinstance(fresh, dict) or not isinstance(fresh.get("groups"), dict) or not isinstance(fresh.get("planned_budget"), dict):
+        raise ValueError("the summary has no weight freshness or planned budget data")
+    if type(timeout_seconds) is not int or timeout_seconds < 1:
+        raise ValueError("invalid go test timeout")
+    run_id, attempt, revision = summary_run(summary)
+    unweighted = {}
+    for group in GROUPS:
+        stats = fresh["groups"].get(group)
+        if stats is None:
+            continue
+        if (not isinstance(stats, dict) or not is_measure(stats.get("top_level_seconds")) or not is_measure(stats.get("unknown_seconds"))
+                or not is_count(stats.get("shards"), 1) or not isinstance(stats.get("heaviest_unknown"), list)
+                or len(stats["heaviest_unknown"]) > HEAVIEST_UNKNOWN_LISTED):
+            raise ValueError(f"unusable weight freshness data for {group}")
+        for row in stats["heaviest_unknown"]:
+            if (not isinstance(row, dict) or not isinstance(row.get("name"), str) or not TEST_NAME.fullmatch(row["name"])
+                    or not is_measure(row.get("seconds"))):
+                raise ValueError(f"unusable heaviest unweighted test of {group}")
+        reasons = [reason for reason, holds in (("share", unknown_share_warns(stats)), ("test", unknown_test_warns(stats))) if holds]
+        if reasons:
+            unweighted[group] = {"reasons": reasons, "shards": stats["shards"], "unknown_percent": percent(stats["unknown_seconds"], stats["top_level_seconds"]),
+                                 "top_level_seconds": stats["top_level_seconds"], "unknown_seconds": stats["unknown_seconds"],
+                                 "heaviest_unknown": [{"name": row["name"], "seconds": row["seconds"]} for row in stats["heaviest_unknown"]]}
+    planned = {}
+    for group, entry in fresh["planned_budget"].items():
+        if group not in WEIGHT_GROUPS or not isinstance(entry, dict) or not is_count(entry.get("shards"), 1) or not is_count(entry.get("largest_shard_ms")):
+            raise ValueError("unusable planned budget data")
+        if planned_over_budget(entry, timeout_seconds):
+            planned[group] = {"shards": entry["shards"], "largest_shard_seconds": entry["largest_shard_ms"] / 1000,
+                              "percent_of_timeout": percent(entry["largest_shard_ms"] / 1000, timeout_seconds)}
+    if not unweighted and not planned:
+        return None
+    return {"run": {"id": run_id, "attempt": attempt, "revision": revision}, "timeout_seconds": timeout_seconds,
+            "unweighted": unweighted, "planned": planned}
+
+
+def alert_issue_body(alert, repository=REPOSITORY):
+    """The Issue text for an alert: the numbers of stale_weights_alert and nothing read from anywhere else. Pure.
+
+    Every name is a test name (backtick-quoted), every other value a number or a fixed word; there is no
+    "@", so nothing it prints can mention anyone.
+    """
+    run = alert["run"]
+    lines = [
+        "Written by CI (job `go-weights-alert` of `.github/workflows/ci.yml`; TESTING.md section 1.1). CI keeps this one Issue up to date and never closes it: "
+        "each later main push or nightly run in which a condition below still holds replaces this text with its own numbers, and a run in which none holds writes nothing. "
+        "Close it once refreshed weights (or a higher shard count) are merged; a later run that sees the problem again opens a new one. "
+        "Edits to this text are overwritten by the next run: add a comment instead.",
+        "",
+        f"Run: https://github.com/{repository}/actions/runs/{run['id']}/attempts/{run['attempt']} (commit `{run['revision']}`)",
+        "",
+        "Conditions that held in this run:",
+        "",
+    ]
+    for group in GROUPS:
+        row = alert["unweighted"].get(group)
+        if row is not None:
+            what = []
+            if "share" in row["reasons"]:
+                what.append(f"{row['unknown_percent']:.1f}% of the measured top-level test time ({row['unknown_seconds']:.0f} s of {row['top_level_seconds']:.0f} s) "
+                            f"ran without a committed weight (warning at {WARN_UNKNOWN_PERCENT}%, failure on main at {ENFORCE_UNKNOWN_PERCENT}%)")
+            if "test" in row["reasons"]:
+                what.append(f"a test without a committed weight ran {WARN_UNKNOWN_TEST_SECONDS} s or more")
+            heaviest = ", ".join(f"`{test['name']}` {test['seconds']:.0f} s" for test in row["heaviest_unknown"])
+            lines.append(f"- `{group}` ({row['shards']} shards): {'; '.join(what)}. Heaviest without a weight: {heaviest}.")
+        row = alert["planned"].get(group)
+        if row is not None:
+            lines.append(f"- `{group}`: the largest of {row['shards']} shards, planned from this run's own measurements, is {row['largest_shard_seconds']:.0f} s, "
+                         f"{row['percent_of_timeout']:.1f}% of the {alert['timeout_seconds']} s go test timeout (limit {100 * PLANNED_SHARE_OF_TIMEOUT:.0f}%).")
+    todo = ("refresh the weights with `make ci-go-weights-refresh` and commit `scripts/ci-go-test-weights.json` "
+            "(the weekly `Refresh Go shard weights` workflow may already have published them on a `ci/go-weights-*` branch to open a PR from)")
+    if alert["planned"]:
+        todo += ("; a planned shard over the limit also needs `shards` raised for its group in `scripts/ci-go-test-shards.json`, "
+                 "as the planned-budget test (`make ci-workflow-test`) says")
+    lines += ["", f"What to do: {todo} (TESTING.md section 1.1)."]
+    body = "\n".join(lines) + "\n"
+    if "@" in body:
+        raise ValueError("the alert text would contain an at sign")
+    return body
 
 
 def job_timings(jobs, run):
@@ -1167,6 +1361,111 @@ def refresh_weights(directory, output, runs=REFRESH_RUNS, minimum=REFRESH_MIN_RU
     return summary
 
 
+def alert_api(gh, seconds, *args):
+    """One bounded `gh api` call whose answer must be JSON; anything else is AlertError."""
+    try:
+        return strict_json(gh_call(["api", *args], gh, seconds))
+    except RefreshError as error:
+        raise AlertError(str(error)) from None
+    except ValueError as error:
+        raise AlertError("gh api answered with something that is not JSON: " + one_line(error)) from None
+
+
+def alert_api_write(gh, seconds, what, *args):
+    """A gh api call that changes an Issue: its failure or hang leaves it unknown whether the change happened."""
+    try:
+        return alert_api(gh, seconds, *args)
+    except AlertError as error:
+        raise AlertError(f"{what} did not complete (it may or may not have happened; the next run finds the Issue by its title): {error}") from None
+
+
+def alert_issue_url(repository, number):
+    return f"https://github.com/{repository}/issues/{number}"
+
+
+def deliver_stale_weights_alert(title, body, gh="gh", repository=REPOSITORY, seconds=GH_TIMEOUT_SECONDS, log=print):
+    """Create, or update the lowest numbered, open Issue that is ours; return ("created" | "updated", its URL).
+
+    Ours is exact: not a pull request, open, the title as given and written by ALERT_AUTHOR; an Issue
+    that is any less than that is not edited, and a second Issue is created beside it. Nothing is
+    written unless both labels exist (an unknown label would be created by the write), and nothing is
+    reported as delivered until the answer of the write itself, which is the whole Issue, matches what
+    was written: a created Issue carries both labels; an updated one keeps whatever labels it has (a
+    person may have re-prioritised it) and only its text is replaced. The issues are listed through
+    the paginated REST endpoint, not search (whose index lags writes). Every failure, hang included,
+    is AlertError; a write that did not finish may or may not have happened, and the next run finds
+    the Issue by its title.
+    """
+    base = f"repos/{repository}"
+    for label in ALERT_LABELS:
+        try:
+            alert_api(gh, seconds, f"{base}/labels/{urllib.parse.quote(label, safe='')}")
+        except AlertError as error:
+            raise AlertError(f"cannot confirm that the label {label} exists, so nothing was written: {error}") from None
+    pages = alert_api(gh, seconds, "--paginate", "--slurp", f"{base}/issues?state=open&per_page={ALERT_ISSUES_PER_PAGE}")
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise AlertError("the open issue listing is not a list of pages, so nothing was written")
+    ours = []
+    for issue in (issue for page in pages for issue in page):
+        if not isinstance(issue, dict) or not is_count(issue.get("number"), 1) or not isinstance(issue.get("title"), str) or not isinstance(issue.get("state"), str):
+            raise AlertError("an entry of the open issue listing is malformed, so nothing was written")
+        author = issue.get("user")
+        if ("pull_request" not in issue and issue["state"] == "open" and issue["title"] == title
+                and isinstance(author, dict) and author.get("login") == ALERT_AUTHOR):
+            ours.append(issue["number"])
+    ours.sort()
+    if len(ours) > 1:
+        log(f"::warning title=Several open stale-weights alerts::{len(ours)} open Issues written by {ALERT_AUTHOR} carry the alert title ({', '.join(f'#{n}' for n in ours)}); "
+            f"updating the lowest, #{ours[0]}; close the others")
+    if ours:
+        action, number = "updated", ours[0]
+        written = alert_api_write(gh, seconds, "the update", "--method", "PATCH", f"{base}/issues/{number}", "-f", f"body={body}")
+    else:
+        action, number = "created", None
+        fields = ["-f", f"title={title}", "-f", f"body={body}"] + [part for label in ALERT_LABELS for part in ("-f", f"labels[]={label}")]
+        written = alert_api_write(gh, seconds, "the creation", "--method", "POST", f"{base}/issues", *fields)
+    if not isinstance(written, dict) or not is_count(written.get("number"), 1) or (number is not None and written["number"] != number):
+        raise AlertError(f"gh did not answer with the {action} Issue, so it is not known to be delivered")
+    number = written["number"]
+    url = alert_issue_url(repository, number)
+    author = written.get("user")
+    labels = written.get("labels")
+    names = {label.get("name") for label in labels if isinstance(label, dict)} if isinstance(labels, list) else None
+    wrong = [field for field, holds in (
+        ("url", written.get("html_url") == url), ("state", written.get("state") == "open"), ("title", written.get("title") == title),
+        ("author", isinstance(author, dict) and author.get("login") == ALERT_AUTHOR), ("pull request marker", "pull_request" not in written),
+        ("body", isinstance(written.get("body"), str) and written["body"].replace("\r\n", "\n").strip() == body.strip()),
+        ("labels", action == "updated" or (names is not None and set(ALERT_LABELS) <= names))) if not holds]
+    if wrong:
+        raise AlertError(f"gh's answer for Issue {number} differs from what was written in its {', '.join(wrong)}, so it is not known to be delivered")
+    return action, url
+
+
+def alert_stale_weights(summary_path, gh="gh", repository=REPOSITORY, seconds=GH_TIMEOUT_SECONDS, makefile=None):
+    """Exit 0 when no condition holds (a notice, no gh call) or the alert is delivered and its answer checked;
+    1 when it could not be delivered or confirmed; 2 when the summary or the Makefile is unusable."""
+    try:
+        alert = stale_weights_alert(read_json(summary_path), go_test_timeout_seconds(makefile))
+        body = alert_issue_body(alert, repository) if alert else None
+    except (KeyError, ValueError, OSError, RecursionError) as error:
+        # One line, no raw input: the log would read a line that starts with :: as a command.
+        print("alert-stale-weights: unusable input: " + one_line(error), file=sys.stderr)
+        return 2
+    if alert is None:
+        print(f"::notice title=Go shard weights::no stale-weights condition holds: every group has under {WARN_UNKNOWN_PERCENT}% of its measured time unweighted and no unweighted "
+              f"test of {WARN_UNKNOWN_TEST_SECONDS} s or more, and no planned shard is over {100 * PLANNED_SHARE_OF_TIMEOUT:.0f}% of the go test timeout; nothing was written")
+        return 0
+    try:
+        action, url = deliver_stale_weights_alert(ALERT_TITLE, body, gh, repository, seconds)
+    except AlertError as error:
+        message = "the stale-weights alert is NOT known to be delivered: " + one_line(error)
+        print("::error title=Go shard weights alert not delivered::" + message)
+        print("alert-stale-weights: " + message, file=sys.stderr)
+        return 1
+    print(f"alert-stale-weights: {action} {url}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="operation", required=True)
@@ -1190,6 +1489,8 @@ def main(argv=None):
     verify.add_argument("--artifact-prefix", default="")
     enforce = subs.add_parser("enforce-freshness", help="fail when verify-run's summary says too much measured time had no committed weight")
     enforce.add_argument("summary")
+    alert = subs.add_parser("alert-stale-weights", help="file or update the one Issue that says the Go shard weights are stale or a planned shard is near the timeout; reads verify-run's summary (needs gh, authenticated through GH_TOKEN)")
+    alert.add_argument("summary")
     refresh = subs.add_parser("refresh-weights", help="rewrite the weights file from recent completed main push runs whose shard artifacts verify (needs gh)")
     refresh.add_argument("--runs", type=int, default=REFRESH_RUNS, help="runs to use")
     refresh.add_argument("--min-runs", type=int, default=REFRESH_MIN_RUNS, help="fail with fewer usable runs")
@@ -1242,6 +1543,8 @@ def main(argv=None):
             return 0
         if args.operation == "enforce-freshness":
             return enforce_freshness(args.summary)
+        if args.operation == "alert-stale-weights":
+            return alert_stale_weights(args.summary)
         if args.operation == "refresh-weights":
             try:
                 refresh_weights(args.directory, args.output, args.runs, args.min_runs, args.scan,

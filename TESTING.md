@@ -104,7 +104,7 @@ Makefile 的 `go test -timeout` 是同一個決定記在兩個地方，由
 `scripts/tests/test_ci_go_test_shards.py::PlannedBudgetTests`（`make
 ci-workflow-test`）用真正的 `partition()`、已提交的權重與 Makefile 的 `-timeout`
 檢查：每個 spec/cmd group（包含被改回單一 shard 的）最大的 planned shard 不可超過
-`-timeout` 的 75%。權重更新後這個測試變紅，代表該增加 `shards`，不是拉長
+`-timeout` 的 75%（`scripts/ci-go-test-shards.py` 的 `PLANNED_SHARE_OF_TIMEOUT`，與 Makefile 的 `-timeout` 讀取函式 `go_test_timeout_seconds` 都只定義在那裡）。權重更新後這個測試變紅，代表該增加 `shards`，不是拉長
 `-timeout`；失敗訊息用同一個 `partition()`（`min_shards_within_budget`）算出讓最大
 planned shard 回到 75% 以內的最小片數 N，並寫明把該 group 的 `shards` 改成 N。
 每個 group 的 `shards` 有上限 `MAX_SHARDS_PER_GROUP`（定義在
@@ -200,11 +200,61 @@ artifact 清單，不下載舊 attempt 的內容，也不會改變驗證結果�
 | 位置 | 條件 | 結果 |
 |---|---|---|
 | `Verify actual Go execution`（所有 push 與 PR） | U 達 10%，或任一沒有權重的測試跑了 120 秒以上 | 印 `::warning title=Go shard weights are stale::`，列出最重的幾個沒有權重的測試；**不改變驗證結果**，exit code 照舊 |
-| `Enforce fresh Go shard weights (main only)`（只在 main 上跑了 Go 測試的 push 與每晚排程 run，排在 summary 上傳之後） | 任一 group 的 U 達 20% | 該步驟失敗並指名 group 與 U；summary 仍已上傳 |
+| `Enforce fresh Go shard weights (main only)`（只在 main 上跑了 Go 測試的 push 與每晚排程 run，排在 summary 上傳之後） | 任一 group 的 U 達 15%（精確比較：14.99% 通過，15.0% 失敗） | 該步驟失敗並指名 group 與 U；summary 仍已上傳 |
+| `go-weights-alert` job（`Alert on stale Go shard weights`；main 上的 push 與每晚排程 run，排在 `image` 之後） | 任一 group 的 U 達 10%、任一沒有權重的測試跑了 120 秒以上，或以本次 run 自己的實測當權重重排 partition 後，最大的 planned shard 超過 `-timeout` 的 75% | 開一張（或更新同一張）Issue，內容只有本次 run 已驗證的數字與 `Test*` 名稱；條件都不成立就什麼都不寫 |
+
+警告出現在 `Verify actual Go execution` 的 log 裡，綠燈的 run 沒有人會去看，所以 main
+上多了一個 `go-weights-alert` job，把同樣的訊號送到有人看的地方：
+
+- 時機與輸入：只在 `kjelly/pilot` 的 main 上、事件是 push 或每晚排程，而且
+  `go-test-results` 有跑（`go-test-results` 沒被略過）時執行；沿用 PR 驗證的 push 與
+  沿用較早排程 run 的排程 run 沒有 shard artifacts 與 summary，這個 job 整個略過。它
+  放在 `image` 之後（`needs: [go-test-results, image]`、`if: always() && …`），不在
+  `image` 或 `CI required checks` 的 needs 內：權重過期的 U 達 15% 時 `go-test-results`
+  失敗、`image` 被略過，正是這個 job 最該跑的時候；而它自己失敗（例如 `gh` 沒回應）
+  不會擋 `image` 與必要檢查，但這個 job 會是紅的。它只讀 `go-test-results` 上傳的
+  summary：`go-test-results` 成功時 summary 一定已經上傳，所以下載不到是錯誤（job 變
+  紅），不是「沒事」；只有 `go-test-results` 本身沒成功（shard 驗證失敗，沒有已驗證的
+  summary）時，才只印 notice。
+- 內容：`scripts/ci-go-test-shards.py alert-stale-weights` 重新檢查 summary 的型別與
+  數值、測試名稱必須符合 `Test*`/`Example*`/`Fuzz*`、summary 裡所有 sample 的
+  run/attempt/commit 要一致（Issue 內的 run 連結就由它組成，只有這一個來源）；上表三個
+  條件都不成立就只印 notice、完全不呼叫 `gh`。「planned shard」是用本次 run 自己的
+  top-level 實測時間（與 `weights()` 同一個換算）、依 run 當時的片數與真正的
+  `partition()` 重排後最大的那一片，`verify-run` 把它寫在 summary 的
+  `freshness.planned_budget`，與 Makefile 的 `-timeout` 比（超過 75% 才算，剛好 75% 不算）。
+  Issue 內文只有這些已驗證的數字，並說明兩件事：下一次 run 會覆寫內文，要補充請留言；
+  修正可能已經在每週的 `Refresh Go shard weights` workflow 發佈的 `ci/go-weights-*` branch
+  上，可以直接從那個 branch 開 PR。
+- 去重：先確認 `tests-ci` 與 `P3` 兩個 label 都存在（缺任何一個就什麼都不寫），再用
+  分頁的 REST 列出所有 open issue（不用 search），只認「不是 PR、open、標題完全相同、
+  作者是 `github-actions[bot]`」的 Issue；有的話更新編號最小的那一張內文（多於一張時
+  印警告），沒有就建立並帶兩個 label。建立或更新的回應就是整張 Issue，會與寫入的內容
+  逐項比對（URL、狀態、標題、作者、內文，建立時還有兩個 label）；不符、`gh` 失敗或逾時
+  （每次呼叫都有時間上限）都是失敗（exit 1），不會被當成已送達。CI 不會關閉 Issue，也
+  不會移除任何 label（人工改過的 label 不會被改回去）；Issue 關閉後，下一次還有問題的
+  run 會開新的一張。
+- 權限：只有這個 job 有 `issues: write`（job 層級的 `permissions`，另有 `contents:
+  read`）；workflow 層級的 `permissions` 維持唯讀。同一時間只有一個 alert job
+  （`concurrency` 的 `queue: max`，等待中的不會被取消），避免兩個 run 同時各建一張。
+- 限制：Issue 的列表在寫入之後可能晚幾秒才看得到新的 Issue，兩個 alert job 若在幾秒
+  內先後結束，仍可能各建一張，這時依 job 的警告關閉較大編號的那張即可；這個 job 只讀
+  `test` job 的 summary，不為 `test-ansible-22` lane 發訊號（權重只在 `test` job 量測）。
+  alert job 失敗會讓那次 main run 的結論變成 failure（不改變 `image`、`promote` 與
+  `CI required checks`），而 `scripts/ci-validation-reuse.py` 對 release tag 與每晚排程
+  run 只沿用結論為 success 的 run，所以送不出 Issue 的那次 run 不會被沿用，要重跑才行。
+  重跑：summary 的 artifact 名稱含上傳當時的 attempt（`go-shards-summary-<attempt>`），
+  而 `Re-run failed jobs`（例如 flaky 的 `lint` 或 `image`）會在新的 attempt 重跑這個
+  job，`go-test-results` 卻保持原本的成功。所以 artifact 名稱由 `go-test-results` 以
+  job output `summary_artifact` 交給這個 job（job output 在部分重跑時仍保留），下載用它，
+  只有 output 是空的才退回目前 attempt 的名稱；部分重跑因此讀到當初真正上傳的 summary，
+  `Re-run all jobs` 則讀新 attempt 的。artifact 只保留 7 天（`retention-days: 7`），
+  過期後重跑找不到它，job 會再度以「summary 遺失」變紅，那一次 run 的檢查補不回來，
+  下一次 main push 或每晚排程 run 會再檢查。
 
 PR 只會看到警告：PR 若沒有碰 Go 測試，不該被要求更新權重，而權重過期真正傷害的
 是 main 上之後每一次 run 的分片。比較是精確的（不先四捨五入），沒有任何依日期的
-過期規則，只看資料。main 上的這個失敗不是測試壞了：它表示至少一個 group 有 20% 以上的
+過期規則，只看資料。main 上的這個失敗不是測試壞了：它表示至少一個 group 有 15% 以上的
 測試時間是在沒有已提交權重的情況下排進 partition 的（沒有權重的測試都被當成 1,000 ms
 排進 partition，實際很重的測試可能因此排到同一片，那一片逼近 `-timeout`），失敗的是
 `Enforce fresh Go shard weights` 步驟，所有 shard 的測試結果本身仍已核對並上傳。看到警告

@@ -1364,17 +1364,20 @@ class StaleWeightsGuardTests(unittest.TestCase):
     def test_the_thresholds_are_applied_exactly_at_the_limit(self):
         def stats(unknown, top=100.0, heaviest=()):
             return {"top_level_seconds": top, "unknown_seconds": float(unknown), "heaviest_unknown": [{"name": "TestX", "seconds": s} for s in heaviest]}
+        # D4 of kjelly/pilot#553: the failure limit is 15%, compared exactly (14.99 passes, 15.0 fails); 17.5% (spec on main on 2026-12-06)
+        # passed while the limit was 20%.
         for unknown, warns, enforces in ((0, False, False), (9, False, False), (9.99, False, False), (10, True, False), (11, True, False),
-                                         (19, True, False), (19.99, True, False), (20, True, True), (21, True, True), (100, True, True)):
+                                         (14, True, False), (14.99, True, False), (15, True, True), (15.01, True, True), (17.5, True, True),
+                                         (20, True, True), (21, True, True), (100, True, True)):
             with self.subTest(unknown=unknown):
                 self.assertEqual((shards.freshness_warns(stats(unknown)), shards.unknown_at_least(stats(unknown), shards.ENFORCE_UNKNOWN_PERCENT)),
                                  (warns, enforces))
-        self.assertEqual((shards.WARN_UNKNOWN_PERCENT, shards.ENFORCE_UNKNOWN_PERCENT, shards.WARN_UNKNOWN_TEST_SECONDS), (10, 20, 120))
+        self.assertEqual((shards.WARN_UNKNOWN_PERCENT, shards.ENFORCE_UNKNOWN_PERCENT, shards.WARN_UNKNOWN_TEST_SECONDS), (10, 15, 120))
         for seconds, warns in ((119.9, False), (120.0, True), (120.1, True), (500.0, True)):
             with self.subTest(seconds=seconds):
                 self.assertEqual(shards.freshness_warns(stats(1, top=1000.0, heaviest=[seconds])), warns)
         self.assertFalse(shards.freshness_warns(stats(0, top=0.0)), "no measured time is not a stale share")
-        self.assertFalse(shards.unknown_at_least(stats(0, top=0.0), 20))
+        self.assertFalse(shards.unknown_at_least(stats(0, top=0.0), 15))
 
     def test_a_single_heavy_test_without_a_weight_warns_by_itself(self):
         # 125 s without a weight among 1600 s of weighted time: 7%, under the share limit, over the per-test limit.
@@ -1407,8 +1410,9 @@ class StaleWeightsGuardTests(unittest.TestCase):
         self.assertTrue(re.fullmatch(r"::warning title=Go shard weights are stale::spec: [0-9.]+% of the measured .*", lines[0]), lines[0])
 
 
-class StaleWeightsGuardCliTests(unittest.TestCase):
-    """verify-run only warns (every run, PRs included); enforce-freshness is the main-only failure."""
+class VerifiedRunFixture(unittest.TestCase):
+    """A scratch directory, a configuration of 3 spec and 2 cmd shards and verify() to run `verify-run` over a run written by
+    write_run; it has no tests of its own."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1428,17 +1432,23 @@ class StaleWeightsGuardCliTests(unittest.TestCase):
         identity_patch.start()
         self.addCleanup(identity_patch.stop)
 
-    def verify(self, unknown, name="artifacts", seconds=10.0):
-        """Verify a run planned without weights for `unknown` spec tests: (exit code, stdout, stderr, summary path)."""
+    def verify(self, unknown, name="artifacts", seconds=10.0, elapsed=None):
+        """Verify a run planned without weights for `unknown` spec tests: (exit code, stdout, stderr, summary path).
+
+        Every spec test takes `seconds` and every cmd test 1 s unless `elapsed` ({test: seconds}) says otherwise."""
         measured = {SPEC: {n: 1000 for n in SPEC_NAMES if n not in unknown}, CMD: {n: 1000 for n in CMD_NAMES}}
         weights = self.root / (name + "-weights.json")
         shards.write_json(weights, {"schema_version": 1, "unit": "milliseconds", "sources": [{k: v for k, v in self.identity.items() if k in shards.PROVENANCE}],
                                     "weights": measured})
-        write_run(self.root / name, run_id="700", measured=measured, elapsed={n: seconds for n in SPEC_NAMES},
+        write_run(self.root / name, run_id="700", measured=measured, elapsed={**{n: seconds for n in SPEC_NAMES}, **(elapsed or {})},
                   config_hash=shards.file_hash(self.config), weights_hash=shards.file_hash(weights))
         summary = self.root / (name + "-summary.json")
         code, out, err = cli("verify-run", self.root / name, "--config", self.config, "--weights", weights, "--output", summary)
         return code, out, err, summary
+
+
+class StaleWeightsGuardCliTests(VerifiedRunFixture):
+    """verify-run only warns (every run, PRs included); enforce-freshness is the main-only failure."""
 
     def test_a_fresh_run_passes_both(self):
         code, out, err, summary = self.verify([])
@@ -1448,7 +1458,7 @@ class StaleWeightsGuardCliTests(unittest.TestCase):
         self.assertEqual(cli("enforce-freshness", summary), (0, "", ""))
 
     def test_between_the_limits_it_warns_and_still_passes(self):
-        # One of nine equal tests (11.1%) has no weight: over 10%, under 20%.
+        # One of nine equal tests (11.1%) has no weight: over 10%, under 15%.
         code, out, err, summary = self.verify(["TestSpec0"])
         self.assertEqual((code, err), (0, ""))
         warnings = [line for line in out.splitlines() if line.startswith("::warning")]
@@ -1465,7 +1475,7 @@ class StaleWeightsGuardCliTests(unittest.TestCase):
         code, out, err = cli("enforce-freshness", summary)
         self.assertEqual(code, 1)
         self.assertIn("spec 55.6%", err)
-        self.assertIn("limit 20%", err)
+        self.assertIn("limit 15%", err)
         self.assertIn("make ci-go-weights-refresh", err)
         self.assertEqual(out.count("::error title=Go shard weights are stale::"), 1)
         self.assertNotIn("cmd 0.0%", err)
@@ -1477,7 +1487,8 @@ class StaleWeightsGuardCliTests(unittest.TestCase):
 
     def test_the_boundary_is_exact(self):
         summary = self.root / "summary.json"
-        for unknown, want in ((19.0, 0), (19.99, 0), (20.0, 1), (20.01, 1)):
+        # 17.5 is the spec share of 2026-12-06 that the old limit of 20% let through.
+        for unknown, want in ((14.0, 0), (14.99, 0), (15.0, 1), (15.01, 1), (17.5, 1), (20.0, 1)):
             shards.write_json(summary, {"freshness": {"groups": {"spec": {"top_level_seconds": 100.0, "unknown_seconds": unknown}}}})
             with self.subTest(unknown=unknown):
                 self.assertEqual(cli("enforce-freshness", summary)[0], want)
@@ -2118,19 +2129,9 @@ class RefreshWeightsTests(unittest.TestCase):
 # test_the_fewest_shards_that_fit_are_accepted_and_one_fewer_is_not keeps the two from drifting apart (#547: the
 # count was raised in the config but load_config still refused anything above 3). It also covers a group set back to
 # one shard: nothing is partitioned then, but the whole group has to fit the same budget.
-PLANNED_SHARE_OF_TIMEOUT = 0.75
-
-
-def go_test_timeout_seconds(makefile):
-    """The go test -timeout of the Makefile's race recipe, in seconds: the Makefile is the one place that says it (AGENTS.md 5.7)."""
-    found = re.findall(r"^\t.*\bgo test -race -count=1 -timeout ([0-9]+)m\b", makefile, re.M)
-    if len(found) != 1:
-        raise AssertionError(f"expected exactly one `go test -race -count=1 -timeout <N>m` recipe line in the Makefile, found {found}; "
-                             "if the recipe changed shape, teach go_test_timeout_seconds the new one (a timeout is never guessed)")
-    return int(found[0]) * 60
-
-
-def planned_budget_problems(configuration, measured, timeout_seconds, share=PLANNED_SHARE_OF_TIMEOUT):
+# The share (shards.PLANNED_SHARE_OF_TIMEOUT) and the Makefile reader (shards.go_test_timeout_seconds) are defined in the script:
+# the stale-weights alert reads the same ones.
+def planned_budget_problems(configuration, measured, timeout_seconds, share=shards.PLANNED_SHARE_OF_TIMEOUT):
     problems = []
     for group in shards.WEIGHT_GROUPS:
         package = shards.PACKAGES[group]
@@ -2152,7 +2153,7 @@ class PlannedBudgetTests(unittest.TestCase):
     def setUp(self):
         self.configuration = shards.load_config()
         self.measured = shards.load_weights(shards.WEIGHTS)
-        self.timeout = go_test_timeout_seconds((shards.ROOT / "Makefile").read_text())
+        self.timeout = shards.go_test_timeout_seconds((shards.ROOT / "Makefile").read_text())
 
     def test_the_committed_decision_fits_the_timeout(self):
         # The timeout comes from the Makefile and is not repeated here: changing -timeout on purpose changes what this checks,
@@ -2183,7 +2184,7 @@ class PlannedBudgetTests(unittest.TestCase):
 
     def test_a_shorter_timeout_is_caught(self):
         # No timeout is hard-coded. A group fits a timeout when its largest planned shard (the committed config's shard count,
-        # the real partition) is at most PLANNED_SHARE_OF_TIMEOUT x the timeout, so each group has a smallest whole-second
+        # the real partition) is at most shards.PLANNED_SHARE_OF_TIMEOUT x the timeout, so each group has a smallest whole-second
         # timeout it fits. Between cmd's and spec's, spec is caught and cmd is not; one second under cmd's both are caught;
         # at spec's neither is. If the data stops having a whole second between the two, the premise below says so.
         fits_from = {}
@@ -2191,7 +2192,7 @@ class PlannedBudgetTests(unittest.TestCase):
             package = shards.PACKAGES[group]
             worst = shards.largest_planned_shard_seconds(sorted(self.measured[package]), self.measured[package],
                                                          self.configuration["groups"][group]["shards"])
-            fits_from[group] = math.ceil(worst / PLANNED_SHARE_OF_TIMEOUT)
+            fits_from[group] = math.ceil(worst / shards.PLANNED_SHARE_OF_TIMEOUT)
         self.assertLess(fits_from["cmd"], fits_from["spec"],
                         "premise: spec's largest planned shard is bigger than cmd's by more than a whole second of timeout, "
                         f"so some timeout catches spec and not cmd (smallest fitting timeouts: {fits_from})")
@@ -2210,7 +2211,7 @@ class PlannedBudgetTests(unittest.TestCase):
         # partition places the other tests. The group's other weights stay as they are.
         grown = copy.deepcopy(self.measured)
         heaviest = max(grown[SPEC], key=lambda name: (grown[SPEC][name], name))
-        limit_ms = int(PLANNED_SHARE_OF_TIMEOUT * self.timeout * 1000)
+        limit_ms = int(shards.PLANNED_SHARE_OF_TIMEOUT * self.timeout * 1000)
         grown[SPEC][heaviest] = limit_ms + 1
         self.assertGreater(grown[SPEC][heaviest], self.measured[SPEC][heaviest], "the growth is real, not a no-op")
         self.assertEqual([p.split(":")[0] for p in planned_budget_problems(self.configuration, grown, self.timeout)], ["spec"])
@@ -2221,12 +2222,12 @@ class PlannedBudgetTests(unittest.TestCase):
         # partition() (it fits, and one fewer does not). That count must load, make a matrix and plan within the budget;
         # one fewer must be reported with this very number. On a script whose load_config refuses the count (#547: spec
         # needs 4 and the limit was 3) the load below fails.
-        budget = PLANNED_SHARE_OF_TIMEOUT * self.timeout
+        budget = shards.PLANNED_SHARE_OF_TIMEOUT * self.timeout
         with tempfile.TemporaryDirectory() as directory:
             for group in shards.WEIGHT_GROUPS:
                 package = shards.PACKAGES[group]
                 names = sorted(self.measured[package])
-                needed = shards.min_shards_within_budget(names, self.measured[package], self.timeout, PLANNED_SHARE_OF_TIMEOUT)
+                needed = shards.min_shards_within_budget(names, self.measured[package], self.timeout, shards.PLANNED_SHARE_OF_TIMEOUT)
                 with self.subTest(group=group, needed=needed):
                     self.assertIsNotNone(needed, f"{group} does not fit even {shards.MAX_SHARDS_PER_GROUP} shards")
                     self.assertLessEqual(max(shards.partition(names, needed, self.measured[package])["totals_ms"]) / 1000, budget)
@@ -2284,7 +2285,7 @@ class PlannedBudgetTests(unittest.TestCase):
         # failure points at the tests and the constant, not at a bigger `shards`.
         measured = {"TestHuge": int(self.timeout * 1000), "TestSmallA": 1_000, "TestSmallB": 1_000}
         names = sorted(measured)
-        self.assertIsNone(shards.min_shards_within_budget(names, measured, self.timeout, PLANNED_SHARE_OF_TIMEOUT))
+        self.assertIsNone(shards.min_shards_within_budget(names, measured, self.timeout, shards.PLANNED_SHARE_OF_TIMEOUT))
         configuration = copy.deepcopy(self.configuration)
         configuration["groups"]["spec"]["shards"] = 2
         problems = planned_budget_problems(configuration, {**self.measured, SPEC: measured}, self.timeout)
@@ -2309,10 +2310,836 @@ class PlannedBudgetTests(unittest.TestCase):
             shards.min_shards_within_budget([], {}, 500, 0.5)
 
     def test_the_makefile_recipe_is_found_and_a_missing_one_is_not_guessed(self):
-        self.assertEqual(go_test_timeout_seconds("\tgo test -race -count=1 -timeout 50m ./...\n"), 3000)
+        self.assertEqual(shards.go_test_timeout_seconds("\tgo test -race -count=1 -timeout 50m ./...\n"), 3000)
         for text in ("", "\tgo test -count=1 -timeout 45m ./...\n", "\tgo test -race -count=1 -timeout 45m a\n\tgo test -race -count=1 -timeout 30m b\n"):
-            with self.subTest(text=text), self.assertRaises(AssertionError):
-                go_test_timeout_seconds(text)
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                shards.go_test_timeout_seconds(text)
+        # Without an argument it reads this checkout's Makefile: the same number the tests above get from its text.
+        self.assertEqual(shards.go_test_timeout_seconds(), self.timeout)
+
+
+# The stale-weights alert (kjelly/pilot#553, D1): the Issue that tells people the committed weights have gone stale. It is
+# the one place that writes to GitHub from this script, so it gets the strictest tests: every condition has a case that passes
+# and one that triggers at its exact boundary, every unusable input is refused, and the delivery runs against a fake gh that
+# keeps real Issue state (what is listed, created, edited and read back), never a hand-made answer.
+ALERT_REVISION = "a" * 40
+ALERT_TIMEOUT = 2700
+ALERT_LIMIT_MS = int(shards.PLANNED_SHARE_OF_TIMEOUT * ALERT_TIMEOUT * 1000)
+
+
+def alert_group(top=1000.0, unknown=0.0, heaviest=(), count=3):
+    """A group of a verify-run summary's freshness: its measured seconds, how many of them had no weight, the heaviest of those."""
+    return {"shards": count, "tests": 100, "unknown_tests": 1 if unknown else 0, "top_level_seconds": top, "unknown_seconds": unknown,
+            "unknown_percent": shards.percent(unknown, top), "heaviest_unknown": [{"name": name, "seconds": seconds} for name, seconds in heaviest]}
+
+
+def alert_planned(spec_ms=1_000_000, cmd_ms=900_000):
+    return {"spec": {"shards": 6, "largest_shard_ms": spec_ms}, "cmd": {"shards": 3, "largest_shard_ms": cmd_ms}}
+
+
+def alert_summary(spec=None, cmd=None, planned=None, run_id="700", attempt="1", revision=ALERT_REVISION):
+    identity = {"run_id": run_id, "run_attempt": attempt, "revision": revision}
+    return {"schema_version": 1, "samples": [{"group": "spec", "identity": dict(identity)}, {"group": "cmd", "identity": dict(identity)}],
+            "freshness": {"groups": {"spec": spec or alert_group(), "cmd": cmd or alert_group()},
+                          "planned_budget": planned if planned is not None else alert_planned()}}
+
+
+class AlertFakeGh:
+    """A gh that keeps the Issues of one repository in a file and answers like the REST API: the label, the paginated issue
+    listing, create and edit (whose answer is the whole Issue). Every call is logged; any other call is refused, so a
+    second request after a write would show. `behavior` makes it fail, hang or answer with something else, one thing at a time."""
+
+    SCRIPT = """#!__PYTHON__
+import json, os, sys, time
+fix = os.environ["FAKE_GH_DIR"]
+args = sys.argv[1:]
+with open(os.path.join(fix, "calls.log"), "a") as log:
+    log.write(json.dumps(args) + "\\n")
+behavior = json.load(open(os.path.join(fix, "behavior.json")))
+state = os.path.join(fix, "issues.json")
+issues = json.load(open(state))
+def stop(message, code=1):
+    sys.stderr.write(message + "\\n")
+    sys.exit(code)
+if args[:1] != ["api"]:
+    stop("unexpected gh call", 3)
+method, endpoint, fields, rest = "GET", None, [], args[1:]
+while rest:
+    arg = rest.pop(0)
+    if arg == "--method":
+        method = rest.pop(0)
+    elif arg == "-f":
+        fields.append(rest.pop(0))
+    elif arg in ("--paginate", "--slurp"):
+        pass
+    else:
+        endpoint = arg
+base = "repos/kjelly/pilot/"
+if endpoint is None or not endpoint.startswith(base):
+    stop("unexpected endpoint " + repr(endpoint), 3)
+path = endpoint[len(base):]
+def show(value):
+    sys.stdout.write(json.dumps(value))
+def find(number):
+    return next((i for i in issues if i["number"] == number), None)
+def save():
+    json.dump(issues, open(state, "w"))
+def behaves(key):
+    mode = behavior.get(key, "ok")
+    if mode == "fail":
+        stop("gh: HTTP 500: Server Error\\n::error::injected")
+    if mode == "hang":
+        time.sleep(60)
+    return mode
+if path.startswith("labels/"):
+    behaves("label")
+    name = path[len("labels/"):]
+    if name in behavior.get("missing_labels", []):
+        stop("gh: Not Found (HTTP 404)")
+    show({"name": name})
+elif path.startswith("issues?"):
+    mode = behaves("list")
+    if mode == "garbage":
+        sys.stdout.write("not json")
+        sys.exit(0)
+    if mode == "not-pages":
+        show({"message": "unexpected"})
+        sys.exit(0)
+    if mode == "no-pages":
+        show([])
+        sys.exit(0)
+    if mode == "page-not-a-list":
+        show([[], 5])
+        sys.exit(0)
+    if mode == "raw":
+        show([issues])
+        sys.exit(0)
+    listed = [i for i in issues if i["state"] == "open" or behavior.get("list_includes_closed")]
+    size = behavior.get("page_size", 100)
+    show([listed[k:k + size] for k in range(0, len(listed), size)] or [[]])
+elif path == "issues" and method == "POST":
+    mode = behaves("create")
+    fields = [f.split("=", 1) for f in fields]
+    number = max([i["number"] for i in issues], default=99) + 1
+    labels = [] if behavior.get("drop_labels") else [{"name": v} for k, v in fields if k == "labels[]"]
+    issue = {"number": number, "title": dict(fields)["title"], "body": dict(fields)["body"], "state": "open",
+             "user": {"login": behavior.get("author", "github-actions[bot]")}, "labels": labels,
+             "html_url": "https://github.com/kjelly/pilot/issues/%d" % number}
+    issues.append(issue)
+    save()
+    if mode == "lost":
+        stop("gh: connection reset by peer")
+    if mode == "noanswer":
+        show({"message": "created"})
+        sys.exit(0)
+    show({**issue, "html_url": "not a url"} if mode == "nonurl" else {**issue, **behavior.get("answer_as", {})})
+elif path.startswith("issues/") and method == "PATCH":
+    issue = find(int(path.split("/")[1]))
+    if issue is None:
+        stop("gh: Not Found (HTTP 404)")
+    mode = behaves("patch")
+    fields = dict(f.split("=", 1) for f in fields)
+    if mode != "ignored":
+        issue["body"] = fields["body"]
+        save()
+    if mode == "otherissue":
+        show(find(behavior["other_number"]))
+        sys.exit(0)
+    show({**issue, **behavior.get("answer_as", {})})
+else:
+    stop("unexpected gh call " + path, 3)
+"""
+
+    def __init__(self, root):
+        self.dir = Path(root) / "alert-gh"
+        self.dir.mkdir()
+        self.bin = Path(root) / "alert-bin"
+        self.bin.mkdir()
+        self.path = self.bin / "gh"
+        self.path.write_text(self.SCRIPT.replace("__PYTHON__", sys.executable))
+        self.path.chmod(0o755)
+        self.behavior = {}
+        self.issues = []
+        self.publish()
+
+    def publish(self):
+        (self.dir / "behavior.json").write_text(json.dumps(self.behavior))
+        if not (self.dir / "issues.json").exists():
+            (self.dir / "issues.json").write_text(json.dumps(self.issues))
+
+    def set(self, **behavior):
+        self.behavior.update(behavior)
+        self.publish()
+
+    def seed(self, number, title=shards.ALERT_TITLE, user=shards.ALERT_AUTHOR, state="open", labels=shards.ALERT_LABELS, body="an old alert\n",
+             pull_request=False):
+        issues = self.load()
+        issue = {"number": number, "title": title, "body": body, "state": state, "user": {"login": user},
+                 "labels": [{"name": name} for name in labels], "html_url": f"https://github.com/kjelly/pilot/issues/{number}"}
+        if pull_request:
+            issue["pull_request"] = {"url": f"https://api.github.com/repos/kjelly/pilot/pulls/{number}"}
+        issues.append(issue)
+        (self.dir / "issues.json").write_text(json.dumps(issues))
+
+    def load(self):
+        return json.loads((self.dir / "issues.json").read_text())
+
+    def issue(self, number):
+        return next(issue for issue in self.load() if issue["number"] == number)
+
+    def open_alerts(self):
+        return [i["number"] for i in self.load() if i["state"] == "open" and i["title"] == shards.ALERT_TITLE and "pull_request" not in i
+                and i["user"]["login"] == shards.ALERT_AUTHOR]
+
+    def calls(self):
+        log = self.dir / "calls.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def writes(self):
+        return [call for call in self.calls() if "--method" in call]
+
+
+class AlertEnvironment(unittest.TestCase):
+    """A scratch directory, the fake gh on PATH and the environment of run 700 attempt 1 on this repository."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.gh = AlertFakeGh(self.root)
+        environment = patch.dict(os.environ, {"FAKE_GH_DIR": str(self.gh.dir), "PATH": str(self.gh.bin) + os.pathsep + os.environ["PATH"]})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def write_summary(self, summary, name="summary.json"):
+        path = self.root / name
+        shards.write_json(path, summary)
+        return path
+
+
+class StaleWeightsAlertTests(unittest.TestCase):
+    """stale_weights_alert: the three conditions, each at its exact boundary, and every summary it will not read."""
+
+    def alert(self, summary, timeout=ALERT_TIMEOUT):
+        return shards.stale_weights_alert(summary, timeout)
+
+    def test_a_run_with_nothing_to_report_writes_nothing(self):
+        self.assertIsNone(self.alert(alert_summary()))
+        # Close to every limit at once, but over none of them.
+        near = alert_summary(spec=alert_group(top=10000.0, unknown=999.0, heaviest=[("TestSlow", 119.9)]),
+                             cmd=alert_group(top=10000.0, unknown=999.0, heaviest=[("TestSlow", 119.9)]),
+                             planned=alert_planned(ALERT_LIMIT_MS, ALERT_LIMIT_MS))
+        self.assertIsNone(self.alert(near))
+
+    def test_the_unweighted_share_triggers_at_ten_percent_exactly(self):
+        # 999 of 10000 s is 9.99%: no. 1000 is 10.0%: yes. The comparison is exact, not rounded.
+        for unknown, triggers in ((0.0, False), (999.0, False), (999.9, False), (1000.0, True), (1000.1, True), (10000.0, True)):
+            with self.subTest(unknown=unknown):
+                alert = self.alert(alert_summary(spec=alert_group(top=10000.0, unknown=unknown)))
+                if not triggers:
+                    self.assertIsNone(alert)
+                    continue
+                self.assertEqual(list(alert["unweighted"]), ["spec"], "the group that is stale, and only it")
+                self.assertEqual(alert["unweighted"]["spec"]["reasons"], ["share"])
+                self.assertEqual(alert["planned"], {})
+                self.assertAlmostEqual(alert["unweighted"]["spec"]["unknown_percent"], 100 * unknown / 10000.0)
+
+    def test_the_other_group_is_judged_on_its_own(self):
+        alert = self.alert(alert_summary(cmd=alert_group(top=500.0, unknown=60.0, count=2)))
+        self.assertEqual((list(alert["unweighted"]), alert["unweighted"]["cmd"]["shards"]), (["cmd"], 2))
+
+    def test_one_unweighted_test_triggers_at_120_seconds_exactly(self):
+        for seconds, triggers in ((0.0, False), (119.0, False), (119.9, False), (120.0, True), (120.1, True), (500.0, True)):
+            with self.subTest(seconds=seconds):
+                # 0.1% of the measured time is unweighted, so only the test can trigger it.
+                alert = self.alert(alert_summary(spec=alert_group(top=100000.0, unknown=100.0 + seconds, heaviest=[("TestSlow", seconds), ("TestFast", 1.0)])))
+                if not triggers:
+                    self.assertIsNone(alert)
+                    continue
+                self.assertEqual(alert["unweighted"]["spec"]["reasons"], ["test"])
+                self.assertEqual(alert["unweighted"]["spec"]["heaviest_unknown"][0], {"name": "TestSlow", "seconds": seconds})
+
+    def test_a_planned_shard_triggers_when_it_is_over_75_percent_of_the_timeout(self):
+        self.assertEqual(ALERT_LIMIT_MS, 2_025_000, "75% of the 45 minute go test timeout")
+        for milliseconds, triggers in ((0, False), (ALERT_LIMIT_MS - 1000, False), (ALERT_LIMIT_MS - 1, False), (ALERT_LIMIT_MS, False),
+                                       (ALERT_LIMIT_MS + 1, True), (ALERT_LIMIT_MS + 1000, True), (ALERT_TIMEOUT * 1000, True)):
+            with self.subTest(milliseconds=milliseconds):
+                alert = self.alert(alert_summary(planned=alert_planned(cmd_ms=milliseconds)))
+                if not triggers:
+                    self.assertIsNone(alert, "exactly at the limit is within it")
+                    continue
+                self.assertEqual((alert["unweighted"], list(alert["planned"])), ({}, ["cmd"]))
+                row = alert["planned"]["cmd"]
+                self.assertEqual((row["shards"], row["largest_shard_seconds"]), (3, milliseconds / 1000))
+                self.assertAlmostEqual(row["percent_of_timeout"], 100 * milliseconds / 1000 / ALERT_TIMEOUT)
+
+    def test_the_limit_follows_the_timeout_it_is_given(self):
+        for timeout in (600, 2700, 3000):
+            limit = int(shards.PLANNED_SHARE_OF_TIMEOUT * timeout * 1000)
+            with self.subTest(timeout=timeout):
+                self.assertIsNone(self.alert(alert_summary(planned=alert_planned(spec_ms=limit, cmd_ms=1)), timeout))
+                self.assertEqual(list(self.alert(alert_summary(planned=alert_planned(spec_ms=limit + 1, cmd_ms=1)), timeout)["planned"]), ["spec"])
+
+    def test_every_condition_at_once_is_reported_for_its_group(self):
+        spec = alert_group(top=1000.0, unknown=300.0, heaviest=[("TestSlow", 200.0)])
+        alert = self.alert(alert_summary(spec=spec, planned=alert_planned(spec_ms=ALERT_LIMIT_MS + 1)))
+        self.assertEqual(alert["unweighted"]["spec"]["reasons"], ["share", "test"])
+        self.assertEqual(list(alert["planned"]), ["spec"])
+        self.assertEqual(alert["run"], {"id": "700", "attempt": "1", "revision": ALERT_REVISION})
+        self.assertEqual(alert["timeout_seconds"], ALERT_TIMEOUT)
+
+    def test_a_group_with_a_single_shard_is_judged_by_its_planned_budget_alone(self):
+        summary = alert_summary(planned={"spec": {"shards": 1, "largest_shard_ms": ALERT_LIMIT_MS + 1}})
+        del summary["freshness"]["groups"]["spec"]
+        alert = self.alert(summary)
+        self.assertEqual((alert["unweighted"], alert["planned"]["spec"]["shards"]), ({}, 1))
+
+    def test_a_summary_that_cannot_be_read_is_refused_not_passed(self):
+        def with_(change):
+            def edit(summary):
+                change(summary)
+                return summary
+            return lambda: edit(alert_summary())
+        def groups(summary):
+            return summary["freshness"]["groups"]
+        def planned(summary):
+            return summary["freshness"]["planned_budget"]
+        cases = {
+            "not an object": lambda: [],
+            "no freshness": with_(lambda s: s.pop("freshness")),
+            "freshness is not an object": with_(lambda s: s.update(freshness=[])),
+            "no groups": with_(lambda s: s["freshness"].pop("groups")),
+            "no planned budget": with_(lambda s: s["freshness"].pop("planned_budget")),
+            "planned budget is a list": with_(lambda s: s["freshness"].update(planned_budget=[])),
+            "a measure that is a string": with_(lambda s: groups(s)["spec"].update(top_level_seconds="1000")),
+            "a measure that is a bool": with_(lambda s: groups(s)["spec"].update(unknown_seconds=True)),
+            "a negative measure": with_(lambda s: groups(s)["spec"].update(unknown_seconds=-1.0)),
+            "a measure that is not finite": with_(lambda s: groups(s)["spec"].update(top_level_seconds=float("inf"))),
+            "a measure that is NaN": with_(lambda s: groups(s)["cmd"].update(unknown_seconds=float("nan"))),
+            "no measure": with_(lambda s: groups(s)["spec"].pop("top_level_seconds")),
+            "a group that is not an object": with_(lambda s: groups(s).update(spec=5)),
+            "a shard count that is a bool": with_(lambda s: groups(s)["spec"].update(shards=True)),
+            "a shard count of zero": with_(lambda s: groups(s)["spec"].update(shards=0)),
+            "heaviest tests that are not a list": with_(lambda s: groups(s)["spec"].update(heaviest_unknown={})),
+            "more heaviest tests than are ever listed": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=[{"name": f"TestA{i}", "seconds": 1.0} for i in range(6)])),
+            "a heaviest test that is not an object": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=["TestA"])),
+            "a test name that starts a workflow command": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=[{"name": "TestEvil\n::error::injected", "seconds": 1.0}])),
+            "a name that is not a test name": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=[{"name": "not a test", "seconds": 1.0}])),
+            "a name that mentions someone": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=[{"name": "TestA@someone", "seconds": 1.0}])),
+            "a name that is not a string": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=[{"name": 5, "seconds": 1.0}])),
+            "a heaviest test with string seconds": with_(lambda s: groups(s)["spec"].update(heaviest_unknown=[{"name": "TestA", "seconds": "5"}])),
+            "a planned group that is not weighted": with_(lambda s: planned(s).update(rest={"shards": 1, "largest_shard_ms": 1})),
+            "a planned entry that is not an object": with_(lambda s: planned(s).update(spec=5)),
+            "a planned shard count of zero": with_(lambda s: planned(s)["spec"].update(shards=0)),
+            "a planned size that is a float": with_(lambda s: planned(s)["spec"].update(largest_shard_ms=1.5)),
+            "a planned size that is a bool": with_(lambda s: planned(s)["spec"].update(largest_shard_ms=True)),
+            "a planned size that is negative": with_(lambda s: planned(s)["spec"].update(largest_shard_ms=-1)),
+            "a planned size that is a string": with_(lambda s: planned(s)["spec"].update(largest_shard_ms="1")),
+            "no samples": with_(lambda s: s.pop("samples")),
+            "empty samples": with_(lambda s: s.update(samples=[])),
+            "a sample without identity": with_(lambda s: s["samples"][0].pop("identity")),
+            "two runs in one summary": with_(lambda s: s["samples"][1]["identity"].update(run_id="701")),
+            "two revisions in one summary": with_(lambda s: s["samples"][1]["identity"].update(revision="b" * 40)),
+            "a run id that is not a number": with_(lambda s: [x["identity"].update(run_id="abc") for x in s["samples"]]),
+            "a run id of zero": with_(lambda s: [x["identity"].update(run_id="0") for x in s["samples"]]),
+            "an attempt of zero": with_(lambda s: [x["identity"].update(run_attempt="0") for x in s["samples"]]),
+            "a short revision": with_(lambda s: [x["identity"].update(revision="a" * 39) for x in s["samples"]]),
+            "an upper case revision": with_(lambda s: [x["identity"].update(revision="A" * 40) for x in s["samples"]]),
+        }
+        for label, make in cases.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                self.alert(make())
+        for timeout in (0, -1, True, 2700.0, "2700", None):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                self.alert(alert_summary(), timeout)
+
+    def test_the_text_holds_only_verified_numbers_and_quoted_test_names(self):
+        spec = alert_group(top=1000.0, unknown=300.0, heaviest=[("TestSlow", 200.0), ("TestSlower", 130.4)])
+        alert = self.alert(alert_summary(spec=spec, planned=alert_planned(cmd_ms=ALERT_LIMIT_MS + 1000)))
+        body = shards.alert_issue_body(alert)
+        self.assertIn("https://github.com/kjelly/pilot/actions/runs/700/attempts/1 (commit `" + ALERT_REVISION + "`)", body)
+        self.assertIn("- `spec` (3 shards): 30.0% of the measured top-level test time (300 s of 1000 s) ran without a committed weight "
+                      "(warning at 10%, failure on main at 15%); a test without a committed weight ran 120 s or more. "
+                      "Heaviest without a weight: `TestSlow` 200 s, `TestSlower` 130 s.", body)
+        self.assertIn("- `cmd`: the largest of 3 shards, planned from this run's own measurements, is 2026 s, 75.0% of the 2700 s go test timeout (limit 75%).", body)
+        self.assertIn("shards` raised for its group", body, "a planned shard over the limit also says what to do about it")
+        self.assertNotIn("@", body)
+        self.assertTrue(body.endswith("\n"))
+        # What a person who finds the Issue needs to know: edits are replaced, and where a fix may already be waiting.
+        self.assertIn("Edits to this text are overwritten by the next run: add a comment instead.", body)
+        self.assertIn("(the weekly `Refresh Go shard weights` workflow may already have published them on a `ci/go-weights-*` branch to open a PR from)", body)
+        # Without a planned shard over the limit, the text does not talk about shard counts.
+        only_stale = shards.alert_issue_body(self.alert(alert_summary(spec=spec)))
+        self.assertNotIn("raised for its group", only_stale)
+        self.assertNotIn("go test timeout (limit", only_stale)
+
+    def test_the_text_refuses_to_carry_an_at_sign(self):
+        alert = self.alert(alert_summary(spec=alert_group(top=1000.0, unknown=300.0, heaviest=[("TestSlow", 200.0)])))
+        alert["unweighted"]["spec"]["heaviest_unknown"][0]["name"] = "TestSlow@someone"
+        with self.assertRaises(ValueError):
+            shards.alert_issue_body(alert)
+
+
+class PlannedBudgetSummaryTests(VerifiedRunFixture):
+    """verify-run records the planned budget of the run it verifies, and it is the partition of the run's own weights."""
+
+    def test_the_summary_carries_the_largest_planned_shard_of_each_weighted_group(self):
+        elapsed = {**{name: 3.0 * (index + 1) for index, name in enumerate(SPEC_NAMES)}, **{name: 2.0 ** index for index, name in enumerate(CMD_NAMES)}}
+        code, out, err, summary = self.verify([], elapsed=elapsed)
+        self.assertEqual((code, err), (0, ""), err)
+        planned = shards.read_json(summary)["freshness"]["planned_budget"]
+        # The oracle is the weights file this very run would write, partitioned like the next run would partition it.
+        reports = shards.verified_rows(sorted((self.root / "artifacts").glob("*/report.json")))
+        written = shards.weights([report for report, _ in reports], [manifest for _, manifest in reports])["weights"]
+        self.assertEqual(sorted(planned), ["cmd", "spec"])
+        for group, names, count in (("spec", SPEC_NAMES, 3), ("cmd", CMD_NAMES, 2)):
+            package = shards.PACKAGES[group]
+            expected = shards.partition(names, count, written[package])
+            with self.subTest(group=group):
+                self.assertEqual(planned[group], {"shards": count, "largest_shard_ms": max(expected["totals_ms"])})
+        # Not the plan the run was made with (every test at 1000 ms): the budget is recomputed from what the tests took.
+        manifest = reports[0][1]
+        self.assertNotEqual(planned["spec"]["largest_shard_ms"], max(manifest["totals_ms"]) if manifest["group"] == "spec" else None)
+        self.assertGreater(planned["spec"]["largest_shard_ms"], 3000)
+
+    def test_a_group_with_one_shard_has_its_whole_time_as_its_largest_shard(self):
+        reports = write_run(self.root / "single", counts={"spec": 1}, elapsed={name: 2.5 for name in SPEC_NAMES})
+        planned = shards.planned_budget(run_set_of(reports))
+        self.assertEqual(planned["spec"], {"shards": 1, "largest_shard_ms": 2500 * len(SPEC_NAMES)})
+        self.assertEqual(sorted(planned), ["cmd", "spec"])
+
+    def test_a_weight_is_the_same_number_wherever_it_is_made(self):
+        # A sub-millisecond test costs 1 ms, a half millisecond is rounded up, and the median is of the samples given.
+        for samples, want in (([0.0004], 1), ([0.0], 1), ([1.0005], 1001), ([2.0], 2000), ([1.0, 3.0, 2.0], 2000), ([1.0, 3.0], 2000)):
+            with self.subTest(samples=samples):
+                self.assertEqual(shards.weight_ms(samples), want)
+        reports = write_run(self.root / "run", elapsed={"TestSpec0": 0.0004, "TestSpec1": 1.0005, "TestSpec2": 7.0})
+        run_set = run_set_of(reports)
+        rows = shards.verified_rows(list(reports.values()))
+        written = shards.weights([report for report, _ in rows], [manifest for _, manifest in rows])["weights"][SPEC]
+        self.assertEqual((written["TestSpec0"], written["TestSpec1"], written["TestSpec2"]), (1, 1001, 7000))
+        measured = {name: written[name] for name in SPEC_NAMES}
+        self.assertEqual(shards.planned_budget(run_set)["spec"]["largest_shard_ms"], max(shards.partition(SPEC_NAMES, 3, measured)["totals_ms"]))
+
+    def test_every_weight_counts_in_the_budget_of_a_group_with_one_shard(self):
+        # With one shard the largest is the sum of all of them, so a conversion that rounds, floors or truncates differently
+        # from weights() (0.0004 s, 1.0005 s and 2.0004 s are 1, 1001 and 2001 ms there) makes the budget differ from the file.
+        elapsed = {"TestSpec0": 0.0004, "TestSpec1": 1.0005, "TestSpec2": 2.0004}
+        reports = write_run(self.root / "single-weights", counts={"spec": 1}, elapsed=elapsed)
+        rows = shards.verified_rows(list(reports.values()))
+        written = shards.weights([report for report, _ in rows], [manifest for _, manifest in rows])["weights"][SPEC]
+        self.assertEqual([written[name] for name in ("TestSpec0", "TestSpec1", "TestSpec2")], [1, 1001, 2001])
+        planned = shards.planned_budget(run_set_of(reports))["spec"]
+        self.assertEqual(planned, {"shards": 1, "largest_shard_ms": sum(written[name] for name in SPEC_NAMES)})
+        self.assertEqual(planned["largest_shard_ms"], 1 + 1001 + 2001 + 6 * 1000)
+
+
+class StaleWeightsAlertCliTests(VerifiedRunFixture):
+    """alert-stale-weights through the real verify-run summary: what is printed, what is written, and which exit code."""
+
+    def setUp(self):
+        super().setUp()
+        # The scratch directory of the verify fixture is the one the fake gh lives in.
+        self.gh = AlertFakeGh(self.root)
+        environment = patch.dict(os.environ, {"FAKE_GH_DIR": str(self.gh.dir), "PATH": str(self.gh.bin) + os.pathsep + os.environ["PATH"]})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_a_fresh_run_prints_a_notice_and_never_calls_gh(self):
+        code, out, err, summary = self.verify([])
+        self.assertEqual((code, err), (0, ""))
+        code, out, err = cli("alert-stale-weights", summary)
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("::notice title=Go shard weights::no stale-weights condition holds"), out)
+        self.assertIn("nothing was written", out)
+        self.assertEqual(self.gh.calls(), [])
+
+    def test_a_stale_run_creates_the_issue_from_the_answer_of_the_write(self):
+        # Three of nine equal spec tests (33%) had no weight: over every limit.
+        code, out, err, summary = self.verify(["TestSpec0", "TestSpec1", "TestSpec2"])
+        self.assertEqual((code, err), (0, ""))
+        code, out, err = cli("alert-stale-weights", summary)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n")
+        issue = self.gh.issue(100)
+        self.assertEqual((issue["title"], issue["user"]["login"], [l["name"] for l in issue["labels"]], issue["state"]),
+                         (shards.ALERT_TITLE, shards.ALERT_AUTHOR, ["tests-ci", "P3"], "open"))
+        self.assertTrue(issue["body"].startswith("Written by CI"), issue["body"])
+        self.assertIn("- `spec` (3 shards): 33.3% of the measured top-level test time (30 s of 90 s) ran without a committed weight", issue["body"])
+        # The run link comes from the identity of the summary (run_identity("700")), the one source of it.
+        self.assertIn("runs/700/attempts/1", issue["body"])
+        self.assertEqual([call[1:3] for call in self.gh.writes()], [["--method", "POST"]])
+
+    def test_a_planned_shard_over_the_limit_is_enough_by_itself(self):
+        timeout = shards.go_test_timeout_seconds()
+        limit = shards.PLANNED_SHARE_OF_TIMEOUT * timeout
+        # One heavy test that has a weight (so nothing is unweighted): 1 ms over the limit is over, the limit itself is not.
+        for seconds, triggers in ((limit - 1.0, False), (limit, False), (limit + 0.001, True), (timeout + 1.0, True)):
+            with self.subTest(seconds=seconds):
+                code, out, err, summary = self.verify([], name=f"planned-{seconds}", elapsed={"TestSpec0": seconds})
+                self.assertEqual((code, err), (0, ""), err)
+                self.assertEqual(shards.read_json(summary)["freshness"]["planned_budget"]["spec"]["largest_shard_ms"], shards.weight_ms([seconds]))
+                code, out, err = cli("alert-stale-weights", summary)
+                self.assertEqual((code, err), (0, ""))
+                if not triggers:
+                    self.assertTrue(out.startswith("::notice"), out)
+                    self.assertEqual(self.gh.open_alerts(), [])
+                    continue
+                self.assertTrue(out.startswith("alert-stale-weights: "), out)
+                body = self.gh.issue(100)["body"]
+                self.assertIn("- `spec`: the largest of 3 shards, planned from this run's own measurements,", body)
+                self.assertNotIn("without a committed weight", body)
+
+    def test_what_cannot_be_read_is_exit_2_and_never_a_pass_or_a_write(self):
+        code, out, err, summary = self.verify(["TestSpec0", "TestSpec1", "TestSpec2"])
+        old = shards.read_json(summary)
+        del old["freshness"]["planned_budget"]
+        without_planned = self.root / "old-summary.json"
+        shards.write_json(without_planned, old)
+        notjson = self.root / "not.json"
+        notjson.write_text("not json")
+        makefile = patch.object(shards, "go_test_timeout_seconds", side_effect=ValueError("expected exactly one recipe line"))
+        for label, argv in (("no planned budget (a summary of another version)", [without_planned]), ("not json", [notjson]), ("missing file", [self.root / "missing.json"])):
+            with self.subTest(label):
+                code, out, err = cli("alert-stale-weights", *argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("alert-stale-weights: unusable input: "), err)
+        with makefile:
+            code, out, err = cli("alert-stale-weights", summary)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("expected exactly one recipe line", err)
+        self.assertEqual(self.gh.calls(), [])
+
+
+class StaleWeightsAlertDeliveryTests(AlertEnvironment):
+    """The delivery of the one Issue against a gh that keeps real state."""
+
+    BODY = "the numbers of this run\n"
+
+    def deliver(self, body=None, seconds=20):
+        return shards.deliver_stale_weights_alert(shards.ALERT_TITLE, self.BODY if body is None else body, gh=str(self.gh.path), seconds=seconds, log=self.logged.append)
+
+    def setUp(self):
+        super().setUp()
+        self.logged = []
+
+    def failure(self, **behavior):
+        self.gh.set(**behavior)
+        with self.assertRaises(shards.AlertError) as caught:
+            self.deliver(seconds=2)
+        return str(caught.exception)
+
+    def test_it_creates_the_issue_with_both_labels_and_makes_no_call_after_the_write(self):
+        self.assertEqual(self.deliver(), ("created", "https://github.com/kjelly/pilot/issues/100"))
+        calls = self.gh.calls()
+        self.assertEqual([c[1:] for c in calls[:2]], [["repos/kjelly/pilot/labels/tests-ci"], ["repos/kjelly/pilot/labels/P3"]], "both labels are checked first")
+        self.assertEqual(calls[2], ["api", "--paginate", "--slurp", "repos/kjelly/pilot/issues?state=open&per_page=100"], "paginated REST, not search")
+        self.assertEqual(calls[3], ["api", "--method", "POST", "repos/kjelly/pilot/issues", "-f", f"title={shards.ALERT_TITLE}", "-f", f"body={self.BODY}",
+                                    "-f", "labels[]=tests-ci", "-f", "labels[]=P3"])
+        self.assertEqual(len(calls), 4, "the answer of the write is the whole Issue: there is no second request to read it back")
+        issue = self.gh.issue(100)
+        self.assertEqual((issue["body"], [l["name"] for l in issue["labels"]]), (self.BODY, ["tests-ci", "P3"]))
+
+    def test_it_updates_the_lowest_numbered_issue_that_is_ours(self):
+        self.gh.seed(7, body="the numbers of an old run\n")
+        self.assertEqual(self.deliver(), ("updated", "https://github.com/kjelly/pilot/issues/7"))
+        self.assertEqual(self.gh.writes(), [["api", "--method", "PATCH", "repos/kjelly/pilot/issues/7", "-f", f"body={self.BODY}"]])
+        self.assertEqual(self.gh.issue(7)["body"], self.BODY)
+        self.assertEqual(len(self.gh.calls()), 4, "two labels, the listing and the update, nothing after it")
+        self.assertEqual(self.logged, [])
+
+    def test_a_person_who_relabelled_it_is_not_overruled(self):
+        # Labels are set when the Issue is created; afterwards they are the maintainers'. CI never removes or re-adds one.
+        self.gh.seed(7, labels=["tests-ci", "P2"])
+        self.assertEqual(self.deliver()[0], "updated")
+        self.assertEqual([l["name"] for l in self.gh.issue(7)["labels"]], ["tests-ci", "P2"])
+        self.assertEqual([c for c in self.gh.writes() if "labels" in " ".join(c)], [])
+
+    def test_what_is_not_ours_is_never_edited(self):
+        near = shards.ALERT_TITLE
+        self.gh.set(list_includes_closed=True)
+        self.gh.seed(3, pull_request=True)                                                   # a pull request with the title
+        self.gh.seed(4, state="closed")                                                      # a closed Issue with the title
+        self.gh.seed(5, user="kjelly")                                                       # opened by a person
+        self.gh.seed(6, user="dependabot[bot]")                                              # another bot
+        self.gh.seed(8, title=near + ".")                                                    # a near title
+        self.gh.seed(9, title=near.lower())                                                  # another case
+        self.gh.seed(10, title=" " + near)                                                   # a leading space
+        before = {i["number"]: dict(i) for i in self.gh.load()}
+        self.assertEqual(self.deliver(), ("created", "https://github.com/kjelly/pilot/issues/11"))
+        self.assertEqual(len(self.gh.writes()), 1)
+        self.assertEqual(self.gh.writes()[0][2], "POST")
+        for number, issue in before.items():
+            self.assertEqual(self.gh.issue(number), issue, f"issue {number} is not ours and was left alone")
+
+    def test_two_that_are_ours_update_the_lowest_and_say_so(self):
+        self.gh.seed(12, body="newer\n")
+        self.gh.seed(5, body="older\n")
+        self.assertEqual(self.deliver(), ("updated", "https://github.com/kjelly/pilot/issues/5"))
+        self.assertEqual((self.gh.issue(5)["body"], self.gh.issue(12)["body"]), (self.BODY, "newer\n"))
+        self.assertEqual(len(self.logged), 1)
+        self.assertTrue(self.logged[0].startswith("::warning title=Several open stale-weights alerts::2 open Issues written by github-actions[bot] carry the alert title (#5, #12)"), self.logged)
+
+    def test_it_looks_on_every_page_of_the_listing(self):
+        self.gh.set(page_size=2)
+        for number in (1, 2, 3, 4):
+            self.gh.seed(number, title=f"another issue {number}", user="kjelly")
+        self.gh.seed(5)
+        self.assertEqual(self.deliver(), ("updated", "https://github.com/kjelly/pilot/issues/5"))
+        self.assertEqual(self.gh.open_alerts(), [5])
+
+    def test_two_runs_in_a_row_leave_one_open_issue(self):
+        self.assertEqual(self.deliver("first run\n")[0], "created")
+        self.assertEqual(self.deliver("second run\n"), ("updated", "https://github.com/kjelly/pilot/issues/100"))
+        self.assertEqual(self.deliver("third run\n")[0], "updated")
+        self.assertEqual(self.gh.open_alerts(), [100])
+        self.assertEqual(self.gh.issue(100)["body"], "third run\n")
+        self.assertEqual([c[2] for c in self.gh.writes()], ["POST", "PATCH", "PATCH"])
+
+    def test_a_closed_alert_is_not_reopened_a_new_one_is_filed(self):
+        self.gh.seed(5, state="closed")
+        self.assertEqual(self.deliver()[0], "created")
+        self.assertEqual((self.gh.issue(5)["state"], self.gh.open_alerts()), ("closed", [6]))
+
+    def test_a_missing_label_writes_nothing(self):
+        for missing in (["tests-ci"], ["P3"], ["tests-ci", "P3"]):
+            with self.subTest(missing=missing):
+                message = self.failure(missing_labels=missing)
+                self.assertIn("cannot confirm that the label", message)
+                self.assertIn("nothing was written", message)
+                self.assertEqual(self.gh.writes(), [])
+                self.assertEqual(self.gh.load(), [])
+
+    def test_a_hung_listing_is_killed_and_nothing_is_written(self):
+        started = time.monotonic()
+        message = self.failure(list="hang")
+        self.assertLess(time.monotonic() - started, 15, "the 60 s sleep of the fake gh was not waited for")
+        self.assertIn("did not answer within 2 s", message)
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_a_listing_that_is_not_a_listing_writes_nothing(self):
+        # A listing with no page at all would read as "no open Issues", and file a second alert beside one that is there.
+        self.gh.seed(5)
+        for mode in ("fail", "garbage", "not-pages", "no-pages", "page-not-a-list"):
+            with self.subTest(mode=mode):
+                self.failure(list=mode)
+                self.assertEqual(self.gh.writes(), [])
+                self.assertEqual(self.gh.open_alerts(), [5])
+
+    def test_a_listing_with_a_malformed_entry_writes_nothing(self):
+        for label, entry in (("not an object", 5), ("no number", {"title": "x", "state": "open"}), ("a bool number", {"number": True, "title": "x", "state": "open"}),
+                             ("no title", {"number": 4, "state": "open"}), ("no state", {"number": 4, "title": "x"})):
+            with self.subTest(label):
+                (self.gh.dir / "issues.json").write_text(json.dumps([entry]))
+                self.assertIn("malformed", self.failure(list="raw"))
+                self.assertEqual(self.gh.writes(), [])
+
+    def test_a_creation_that_fails_or_hangs_is_not_delivered_and_the_next_run_finds_what_it_made(self):
+        for mode in ("fail", "hang"):
+            with self.subTest(mode=mode):
+                self.assertIn("the creation did not complete (it may or may not have happened", self.failure(create=mode))
+        self.gh.set(create="lost")                       # the Issue is made, the answer is lost
+        self.assertIn("did not complete", self.failure(create="lost"))
+        self.assertEqual(self.gh.open_alerts(), [100])
+        self.gh.set(create="ok")
+        self.assertEqual(self.deliver("next run\n"), ("updated", "https://github.com/kjelly/pilot/issues/100"))
+        self.assertEqual(self.gh.open_alerts(), [100])
+
+    def test_a_creation_that_answers_with_something_else_is_not_delivered(self):
+        self.assertIn("differs from what was written in its url", self.failure(create="nonurl"))
+        (self.gh.dir / "issues.json").write_text("[]")      # the refused creation above did make an Issue: start again from none
+        self.assertIn("gh did not answer with the created Issue", self.failure(create="noanswer"))
+
+    def test_an_edit_that_answers_with_another_issue_is_not_delivered(self):
+        # The answer is a real Issue, with its own URL, that is not the one that was edited: only its number says so.
+        self.gh.seed(7)
+        self.gh.seed(8, title="another issue", user="kjelly")
+        self.assertIn("gh did not answer with the updated Issue", self.failure(patch="otherissue", other_number=8))
+
+    def test_an_edit_that_fails_or_changes_nothing_is_not_delivered(self):
+        self.gh.seed(7)
+        self.assertIn("the update did not complete", self.failure(patch="fail"))
+        self.assertIn("the update did not complete", self.failure(patch="hang"))
+        self.assertIn("in its body", self.failure(patch="ignored"))
+        self.assertEqual(self.gh.issue(7)["body"], "an old alert\n")
+
+    def test_the_answer_of_the_write_has_to_be_what_was_written(self):
+        # The answer is the check that it was delivered: one field that differs is a failure, named, never a success.
+        for label, answer, field in (("a title", {"title": "something else"}, "title"), ("labels", {"labels": [{"name": "tests-ci"}]}, "labels"),
+                                       ("no labels", {"labels": []}, "labels"), ("a body", {"body": "another body"}, "body"),
+                                       ("a closed Issue", {"state": "closed"}, "state"), ("another author", {"user": {"login": "kjelly"}}, "author"),
+                                       ("another URL", {"html_url": "https://github.com/kjelly/pilot/issues/1"}, "url"),
+                                       ("a pull request", {"pull_request": {}}, "pull request marker")):
+            with self.subTest(label):
+                self.gh.set(answer_as=answer)
+                message = self.failure()
+                self.assertIn(f"in its {field}", message)
+                self.assertIn("not known to be delivered", message)
+                self.gh.set(answer_as={})
+                (self.gh.dir / "issues.json").write_text("[]")
+
+    def test_an_updated_issue_is_checked_the_same_way_and_keeps_its_labels(self):
+        self.gh.seed(7, labels=["tests-ci", "P2"])
+        self.gh.set(answer_as={"title": "something else"})
+        self.assertIn("in its title", self.failure())
+        self.gh.set(answer_as={})
+        self.assertEqual(self.deliver()[0], "updated")
+
+    def test_line_endings_are_not_a_difference(self):
+        self.gh.set(answer_as={"body": self.BODY.replace("\n", "\r\n")})
+        self.assertEqual(self.deliver()[0], "created")
+
+    def test_the_labels_that_were_not_applied_to_a_created_issue_fail_it(self):
+        self.assertIn("in its labels", self.failure(drop_labels=True))
+
+
+class StaleWeightsAlertExitCodeTests(AlertEnvironment):
+    """alert_stale_weights: what a failed delivery looks like to the job (exit 1, never a success message)."""
+
+    def alert(self, summary, **kwargs):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = shards.alert_stale_weights(self.write_summary(summary), gh=str(self.gh.path), seconds=kwargs.pop("seconds", 20), **kwargs)
+        return code, out.getvalue(), err.getvalue()
+
+    def stale(self):
+        return alert_summary(spec=alert_group(top=1000.0, unknown=300.0, heaviest=[("TestSlow", 200.0)]))
+
+    def test_a_delivered_alert_is_exit_0_and_says_what_was_done(self):
+        code, out, err = self.alert(self.stale())
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n")
+
+    def test_a_failed_delivery_is_exit_1_and_never_says_it_was_delivered(self):
+        for behavior in ({"missing_labels": ["P3"]}, {"list": "fail"}, {"create": "fail"}, {"create": "nonurl"}, {"answer_as": {"title": "x"}}, {"drop_labels": True}):
+            with self.subTest(**behavior):
+                self.gh.set(missing_labels=[], list="ok", create="ok", answer_as={}, drop_labels=False)
+                (self.gh.dir / "issues.json").write_text("[]")
+                self.gh.set(**behavior)
+                code, out, err = self.alert(self.stale(), seconds=2)
+                self.assertEqual(code, 1)
+                self.assertTrue(out.startswith("::error title=Go shard weights alert not delivered::the stale-weights alert is NOT known to be delivered: "), out)
+                self.assertEqual(out.count("\n"), 1)
+                self.assertTrue(err.startswith("alert-stale-weights: the stale-weights alert is NOT known to be delivered: "), err)
+                self.assertNotIn("alert-stale-weights: created", out + err)
+
+    def test_a_hung_gh_ends_the_job_in_exit_1_not_in_a_timeout(self):
+        self.gh.set(list="hang")
+        started = time.monotonic()
+        code, out, err = self.alert(self.stale(), seconds=1)
+        self.assertEqual(code, 1)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("did not answer within 1 s", out)
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_gh_missing_is_a_failed_delivery_too(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = shards.alert_stale_weights(self.write_summary(self.stale()), gh=str(self.root / "no-such-gh"))
+        self.assertEqual(code, 1)
+        self.assertIn("cannot confirm that the label tests-ci exists", out.getvalue())
+
+    def test_an_error_text_cannot_start_a_workflow_command(self):
+        self.gh.set(list="fail")
+        code, out, err = self.alert(self.stale(), seconds=2)
+        self.assertEqual(code, 1)
+        # The hostile text of gh's stderr is flattened into the one line of the command, where `::error::` is no command.
+        self.assertEqual(out.count("\n"), 1)
+        self.assertTrue(out.startswith("::error title=Go shard weights alert not delivered::"), out)
+        self.assertIn("Server Error?::error::injected", out)
+        self.assertNotIn("\n::", out + err)
+
+
+REAL_ALERT_SUMMARIES = {
+    "50930455755": {
+        "identity": {"run_id": "50930455755", "run_attempt": "1", "revision": "3f46fe18eac0a7859a3d2a13fdb0b884b7b87c8b"},
+        "groups": {
+            "spec": {
+                "shards": 6, "tests": 1065, "unknown_tests": 22, "top_level_seconds": 6291.11, "unknown_seconds": 52.45, "unknown_percent": 0.8337161486605703,
+                "heaviest_unknown": [
+                    {"name": "TestRegression_ThanosCARotationRestartsTheContainerAfterASkippedRun", "seconds": 22.99},
+                    {"name": "TestRegression_ThanosObjstoreCARotationChangesObjstoreOnAHostWithBothRoles", "seconds": 14.23},
+                    {"name": "TestRegression_ThanosObjstoreFingerprintFollowsTheCA", "seconds": 9.5},
+                    {"name": "TestRegression_DirectoryBindMountsDeclareHowTheirContentRestarts", "seconds": 2.33},
+                    {"name": "TestRegression_PlaybooksNeverOptOutOfDynafileContainment", "seconds": 1.99},
+                ],
+            },
+            "cmd": {
+                "shards": 3, "tests": 1920, "unknown_tests": 32, "top_level_seconds": 2562.4, "unknown_seconds": 165.48, "unknown_percent": 6.458008117389947,
+                "heaviest_unknown": [
+                    {"name": "TestAgentControllerArtifactSHAIsOptionalAndResolvedFromTheSidecar", "seconds": 31.95},
+                    {"name": "TestSiteYMLAgentControllerPartialLimit", "seconds": 23.52},
+                    {"name": "TestSiteYMLAgentControllerUnassignedChangesNothing", "seconds": 23.33},
+                    {"name": "TestSiteYMLAgentControllerTagsSelectItsTasksInAnsible", "seconds": 14.75},
+                    {"name": "TestDiagnoseComponentSNMPKeepsContainerEnvironmentOutOfOutputAuditAndAnsibleLog", "seconds": 10.74},
+                ],
+            },
+        },
+    },
+    "51004237796": {
+        "identity": {"run_id": "51004237796", "run_attempt": "1", "revision": "fcd559ce5295a61f46f0861d3f226af7f18e1e14"},
+        "groups": {
+            "spec": {
+                "shards": 6, "tests": 1065, "unknown_tests": 22, "top_level_seconds": 6258.610000000001, "unknown_seconds": 61.46, "unknown_percent": 0.9820071868993274,
+                "heaviest_unknown": [
+                    {"name": "TestRegression_ThanosCARotationRestartsTheContainerAfterASkippedRun", "seconds": 27.73},
+                    {"name": "TestRegression_ThanosObjstoreCARotationChangesObjstoreOnAHostWithBothRoles", "seconds": 16.47},
+                    {"name": "TestRegression_ThanosObjstoreFingerprintFollowsTheCA", "seconds": 11.51},
+                    {"name": "TestRegression_PlaybooksNeverOptOutOfDynafileContainment", "seconds": 2.66},
+                    {"name": "TestRegression_DirectoryBindMountsDeclareHowTheirContentRestarts", "seconds": 1.94},
+                ],
+            },
+            "cmd": {
+                "shards": 3, "tests": 2002, "unknown_tests": 115, "top_level_seconds": 2979.07, "unknown_seconds": 687.35, "unknown_percent": 23.072636762479565,
+                "heaviest_unknown": [
+                    {"name": "TestRegression_LegitimateValuesAreWrittenIdenticallyByBothPolicies", "seconds": 137.9},
+                    {"name": "TestRegression_ANameThatIsNotAPlainNameIsNeverWritten", "seconds": 97.11},
+                    {"name": "TestRegression_RemoteEditStoresClientTextAsData", "seconds": 59.05},
+                    {"name": "TestRegression_EveryTemplateShapeIsStoredAsData", "seconds": 31.49},
+                    {"name": "TestLocalRawCommandIsNeverEvaluatedOnTheController", "seconds": 30.03},
+                ],
+            },
+        },
+    },
+}
+
+
+def real_alert_summary(run):
+    """The verify-run summary of a real main run, reduced to what the alert reads (REAL_ALERT_SUMMARIES).
+
+    Those two runs predate planned_budget, so a real one does not exist: the value below is the plan that today's committed
+    weights make of each group (1070 s and 935 s, 40% and 35% of the timeout), within the limit, so what these two prove is the
+    unweighted share and the unweighted tests; the planned shard is proved by the cases above."""
+    fixture = REAL_ALERT_SUMMARIES[run]
+    return {"schema_version": 1, "samples": [{"group": "spec", "identity": dict(fixture["identity"])}],
+            "freshness": {"groups": copy.deepcopy(fixture["groups"]), "planned_budget": alert_planned(1_070_018, 934_634)}}
+
+
+class RealRunAlertTests(AlertEnvironment):
+    """The two real runs of main: one with nothing to say, one (cmd with 23% of its time unweighted, a test of 138 s) that
+    had to say it. Run 51004237796 is also the run that failed `Enforce fresh Go shard weights`."""
+
+    def test_the_run_with_6_5_percent_unweighted_writes_nothing(self):
+        summary = self.write_summary(real_alert_summary("50930455755"))
+        code, out, err = cli("alert-stale-weights", summary)
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("::notice title=Go shard weights::no stale-weights condition holds"), out)
+        self.assertEqual(self.gh.calls(), [])
+        self.assertEqual(cli("enforce-freshness", summary), (0, "", ""), "and the enforce step passes it, at the new limit of 15%")
+
+    def test_the_run_with_23_percent_unweighted_is_alerted(self):
+        summary = self.write_summary(real_alert_summary("51004237796"))
+        code, out, err = cli("alert-stale-weights", summary)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "alert-stale-weights: created https://github.com/kjelly/pilot/issues/100\n")
+        body = self.gh.issue(100)["body"]
+        self.assertIn("Run: https://github.com/kjelly/pilot/actions/runs/51004237796/attempts/1 (commit `fcd559ce5295a61f46f0861d3f226af7f18e1e14`)", body)
+        self.assertIn("- `cmd` (3 shards): 23.1% of the measured top-level test time (687 s of 2979 s) ran without a committed weight "
+                      "(warning at 10%, failure on main at 15%); a test without a committed weight ran 120 s or more. Heaviest without a weight: "
+                      "`TestRegression_LegitimateValuesAreWrittenIdenticallyByBothPolicies` 138 s, `TestRegression_ANameThatIsNotAPlainNameIsNeverWritten` 97 s", body)
+        self.assertNotIn("- `spec`", body, "spec had 1% unweighted")
+        self.assertEqual(cli("enforce-freshness", summary)[0], 1, "the same run failed the enforce step, which the alert comes with")
+        self.assertEqual(self.gh.open_alerts(), [100])
 
 
 if __name__ == "__main__":
