@@ -1817,7 +1817,7 @@ func TestRegression_FreeipaClientPwexpiryFixtures(t *testing.T) {
 	if strings.Contains(src, "ipa user-add") {
 		t.Error("do not hand-roll `ipa user-add`; go through freeipa-client-fixtures.yml")
 	}
-	for _, want := range []string{"user-mod \"$u\" --random", "--password-expiration=", "grep -qi '^ *krblastpwdchange:'", "stdin: \"{{ ipa_admin_password }}\"", "== 'CHANGED'"} {
+	for _, want := range []string{"user-mod \"$u\" --random", "--password-expiration=", "changed=$(stamp krbLastPwdChange)", "[ \"$expires\" -gt \"$changed\" ]", "stdin: \"{{ ipa_admin_password }}\"", "== 'CHANGED'"} {
 		if !strings.Contains(src, want) {
 			t.Errorf("fixture playbook must contain %q", want)
 		}
@@ -1877,7 +1877,7 @@ func TestRegression_FreeipaClientPwexpiryCanaryFixture(t *testing.T) {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	src := string(raw)
-	for _, want := range []string{"user-mod \"$u\" --random", "--password-expiration=", "grep -qi '^ *krblastpwdchange:'", "stdin: \"{{ ipa_admin_password }}\"", "== 'CHANGED'", "login_probe_user | default('pilot-login-canary')", "freeipa-private-ccache-open.yml", "freeipa-private-ccache-close.yml"} {
+	for _, want := range []string{"user-mod \"$u\" --random", "--password-expiration=", "changed=$(stamp krbLastPwdChange)", "[ \"$expires\" -gt \"$changed\" ]", "stdin: \"{{ ipa_admin_password }}\"", "== 'CHANGED'", "login_probe_user | default('pilot-login-canary')", "freeipa-private-ccache-open.yml", "freeipa-private-ccache-close.yml"} {
 		if !strings.Contains(src, want) {
 			t.Errorf("canary fixture must contain %q", want)
 		}

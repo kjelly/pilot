@@ -4,7 +4,7 @@
 #
 #   pilot-pwexpired  password set by an admin reset  -> expired at once (what a
 #                    roster default password looks like)
-#   pilot-pwvalid    password valid, expiry 2099-12-31 -> the login-probe canary shape
+#   pilot-pwvalid    password valid, expiry in 80 days -> the login-probe canary shape
 #   pilot-pwnear     password valid, expiry in 3 days  -> pwd_expiration_warning
 #   pilot-nopw       never had a password (key-only)   -> denied under warn/renew
 #
@@ -30,7 +30,12 @@
 # Users are created only by the canonical user fixture (AGENTS.md §4.1), which
 # this file imports once per account. Idempotent: a state is written only to an
 # account that has no password yet (no krbLastPwdChange), so a second run is
-# changed=0 and never resets a password an account already holds.
+# changed=0 and never resets a password an account already holds. If a run was
+# stopped between the password and its expiry, the next one sets the expiry.
+#
+# 80 days, because FreeIPA refuses an expiry beyond the maximum life of the
+# account's password policy (90 days by default; seen with 4.13.4-1.el9_9.2,
+# 2026-12-24: "krbPasswordExpiration is beyond the password policy maximum life").
 #
 # Runs on the FreeIPA SERVER (target `freeipa-server`, or `all` on a single-VM
 # vm-target with -e fixtures_target_group=all). Secrets from a vault:
@@ -123,7 +128,7 @@
   vars:
     ipa_domain: ipa.pilot.internal
     ipa_realm: "{{ ipa_domain | upper }}"
-    pwexpiry_fixture_far_future: "20991231000000Z"
+    pwexpiry_fixture_valid_days: 80
     pwexpiry_fixture_users:
       - {name: pilot-pwexpired, state: expired}
       - {name: pilot-pwvalid, state: valid}
@@ -172,10 +177,18 @@
               u={{ item.name }}
               if [ {{ item.state }} = nopw ]; then echo UNCHANGED; exit 0; fi
               out=$(ipa user-show "$u" --all --raw)
-              if printf '%s\n' "$out" | grep -qi '^ *krblastpwdchange:'; then echo UNCHANGED; exit 0; fi
-              ipa user-mod "$u" --random >/dev/null
+              stamp() { printf '%s\n' "$out" | sed -n "s/^ *$1: *\([0-9]*\)Z.*/\1/Ip"; }
+              changed=$(stamp krbLastPwdChange); expires=$(stamp krbPasswordExpiration)
+              if [ -n "$changed" ]; then
+                case {{ item.state }} in
+                  valid|near) if [ -z "$expires" ] || [ "$expires" -gt "$changed" ]; then echo UNCHANGED; exit 0; fi ;;
+                  *) echo UNCHANGED; exit 0 ;;
+                esac
+              else
+                ipa user-mod "$u" --random >/dev/null
+              fi
               case {{ item.state }} in
-                valid) ipa user-mod "$u" --password-expiration={{ pwexpiry_fixture_far_future }} >/dev/null ;;
+                valid) ipa user-mod "$u" --password-expiration="$(date -u -d '+{{ pwexpiry_fixture_valid_days }} days' +%Y%m%d%H%M%SZ)" >/dev/null ;;
                 near) ipa user-mod "$u" --password-expiration="$(date -u -d '+3 days' +%Y%m%d%H%M%SZ)" >/dev/null ;;
               esac
               echo CHANGED
