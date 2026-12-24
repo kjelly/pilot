@@ -4,8 +4,13 @@
 Pilot owns exactly two iptables chains. Every change arms a systemd timer that
 replays the previous kernel chains verbatim, and only an SSH session opened after the change
 can confirm it. Nothing is persisted for boot until it is confirmed.
+
+State lives in one directory with one effective point (see "state" below): a
+change is confirmed when the link `current` names its version directory, and
+not a moment earlier or later.
 """
 import base64
+import errno
 import fcntl
 import ipaddress
 import json
@@ -428,58 +433,155 @@ def as_script(body):
 
 
 # ---- state -----------------------------------------------------------------
+# STATE/v.<id>/ holds everything about one change: rollback.sh and pending.json
+# (written by apply, never changed), boot.sh and committed.json (written by
+# confirm before the switch). STATE/current names the confirmed version and is
+# the only thing boot and plan believe; STATE/pending names a change waiting for
+# confirmation (a pending that names the current version is not pending).
+# Everything reaches disk through the few primitives below, each of which makes
+# what it did durable before returning, so a crash or a full disk at any point
+# leaves either the old version or the new one, never a mixture.
 
-def path(name):
-    return os.path.join(STATE_DIR, name)
+VERSION = re.compile(r'v\.[0-9a-f]{16}')
 
 
-def load(name):
+def path(*names):
+    return os.path.join(STATE_DIR, *names)
+
+
+def version(change_id):
+    return 'v.' + change_id
+
+
+def fsync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with open(path(name)) as handle:
-            return json.load(handle)
-    except FileNotFoundError:
-        return None
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
-def store(name, value):
-    temporary = path(name + '.tmp')
+def ensure_state_dir():
+    """The state directory exists, and so does every directory entry leading to it, durably."""
+    top = os.path.abspath(STATE_DIR)
+    missing = []
+    while not os.path.isdir(top):
+        missing.append(top)
+        top = os.path.dirname(top)
+    for directory in reversed(missing):
+        os.mkdir(directory, 0o700 if directory == os.path.abspath(STATE_DIR) else 0o755)
+    top = os.path.abspath(STATE_DIR)
+    while True:
+        parent = os.path.dirname(top)
+        fsync_dir(parent)
+        if parent == top:
+            return
+        top = parent
+
+
+def make_version(change_id):
+    directory = path(version(change_id))
+    os.mkdir(directory, 0o700)
+    fsync_dir(STATE_DIR)
+    return directory
+
+
+def put(directory, name, text):
+    """The file under its final name complete and durable, or not at all."""
+    temporary = os.path.join(directory, name + '.tmp')
     with open(temporary, 'w') as handle:
-        json.dump(value, handle, sort_keys=True)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path(name))
-
-
-def write_text(name, text):
-    with open(path(name), 'w') as handle:
         handle.write(text)
         handle.flush()
         os.fsync(handle.fileno())
+    os.replace(temporary, os.path.join(directory, name))
+    fsync_dir(directory)
 
 
-def discard_pending():
-    discard('pending.json')
-    discard('pending.id')
+def pointed(name):
+    """The change id a state link names; None when there is no link."""
+    try:
+        target = os.readlink(path(name))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno != errno.EINVAL:
+            raise
+        target = '(not a link)'
+    require(VERSION.fullmatch(target), 'state link %s points to %r' % (name, target[:40]))
+    return target[2:]
 
 
-def discard(name):
+def point(name, change_id):
+    """Atomically make the link name an existing version's, durably."""
+    link = path(name + '.new')
+    try:
+        os.unlink(link)
+    except FileNotFoundError:
+        pass
+    os.symlink(version(change_id), link)
+    os.replace(link, path(name))
+    fsync_dir(STATE_DIR)
+
+
+def unpoint(name):
     try:
         os.unlink(path(name))
     except FileNotFoundError:
-        pass
+        return
+    fsync_dir(STATE_DIR)
 
 
-def converged(ruleset, committed, table):
-    """True when the confirmed ruleset equals the desired one and is still live."""
+def gc():
+    """Delete what no link names: old versions and half-made links. Runs under the lock."""
+    keep = {version(c) for c in (pointed('current'), pointed('pending')) if c}
+    removed = False
+    for name in sorted(os.listdir(STATE_DIR)):
+        if name in ('current.new', 'pending.new') or (VERSION.fullmatch(name) and name not in keep):
+            target = path(name)
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
+            removed = True
+    if removed:
+        fsync_dir(STATE_DIR)
+
+
+def read(change_id, name):
+    with open(path(version(change_id), name)) as handle:
+        return handle.read()
+
+
+def confirmed():
+    """(change id, committed data) of the confirmed version; data is None for nothing or absent."""
+    change = pointed('current')
+    if change is None:
+        return None, None
+    data = json.loads(read(change, 'committed.json'))
+    return change, (None if data['ruleset'] is None else data)
+
+
+def pending():
+    """The change waiting for confirmation, or None."""
+    change = pointed('pending')
+    if change is None or change == pointed('current'):
+        return None
+    return dict(json.loads(read(change, 'pending.json')), change_id=change)
+
+
+def converged(ruleset, committed, table, change=None):
+    """True when the confirmed ruleset equals the desired one and is still live.
+
+    committed and change come from one read of `current`, so boot.sh is the file
+    that belongs to committed.
+    """
     if ruleset is None:
         return committed is None and not live(table)
     if committed is None or committed['ruleset'] != ruleset:
         return False
     try:
-        with open(path('boot.sh')) as handle:
-            if handle.read() != as_script(replay_script(committed['live'])):
-                return False
+        if read(change, 'boot.sh') != as_script(replay_script(committed['live'])):
+            return False
     except FileNotFoundError:
         return False
     # A chain whose parent is gone is not expected (install drops it); one the
@@ -578,12 +680,12 @@ def plan(request):
     ruleset, warnings = desired(request)
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)
-    committed = load('committed.json')
+    change, committed = confirmed()
     if ruleset is not None and any(a == server and dynamic for _, a, dynamic in address_table()):
         warnings = warnings + [
             'management address %s is dynamic (DHCP): if it changes, rules naming it no longer match; '
             'use a cidrs endpoint or a static address' % server]
-    return {'changed': not converged(ruleset, committed, table),
+    return {'changed': not converged(ruleset, committed, table, change),
             'management': '%s -> %s tcp/%d' % (client, server, port),
             'rules': [] if ruleset is None else chain_rules(ruleset, 'PILOT-FW-IN'),
             'warnings': warnings,
@@ -593,35 +695,39 @@ def plan(request):
 def apply(request):
     seconds = request['rollback_seconds']
     require(type(seconds) is int and 30 <= seconds <= 900, 'rollback_seconds must be 30-900')
-    require(load('pending.json') is None,
-            'an unconfirmed change is pending; wait for it to be rolled back')
+    require(pending() is None, 'an unconfirmed change is pending; wait for it to be rolled back')
     result = plan(request)
     if not result['changed']:
         return result
-    ruleset, committed = desired(request)[0], load('committed.json')
+    ruleset = desired(request)[0]
+    gc()
     change_id = os.urandom(8).hex()
     way_back = replay_script(snapshot())
-    write_text('rollback.sh', "\n".join([
+    directory = make_version(change_id)
+    mine = version(change_id)
+    put(directory, 'rollback.sh', "\n".join([
         '#!/bin/sh',
         'exec 9>%s' % path('lock'),
         'flock 9',
-        # Gone or another change's id: confirmed or superseded. Unreadable proves nothing: roll back.
-        'if [ -e %s ]; then' % path('pending.id'),
-        '    current=$(cat %s 2>/dev/null) || current=unreadable' % path('pending.id'),
-        '    [ "$current" = unreadable ] || [ "$current" = %s ] || exit 0' % change_id,
+        # Confirmed: the one effective point names this change; never undo it.
+        '[ "$(readlink %s 2>/dev/null)" = %s ] && exit 0' % (path('current'), mine),
+        # Gone or another change: rolled back or superseded. Unreadable proves nothing: roll back.
+        'if [ -L %s ] || [ -e %s ]; then' % (path('pending'), path('pending')),
+        '    waiting=$(readlink %s 2>/dev/null) || waiting=unreadable' % path('pending'),
+        '    [ "$waiting" = unreadable ] || [ "$waiting" = %s ] || exit 0' % mine,
         'else exit 0; fi',
-        way_back + 'rm -f %s %s' % (path('pending.json'), path('pending.id')),
+        way_back + 'rm -f %s' % path('pending'),
         'exit $status', '']))
+    put(directory, 'pending.json', json.dumps({'ruleset': ruleset, 'applied': now_ticks()}, sort_keys=True))
     # A stale unit from an earlier rollback would make systemd-run refuse.
     probe('systemctl', 'reset-failed', TIMER_UNIT + '.service')
     try:
-        store('pending.json', {'change_id': change_id, 'ruleset': ruleset, 'applied': now_ticks()})
-        write_text('pending.id', change_id + '\n')
+        point('pending', change_id)
         # Armed before the first change: recovery does not need the controller.
         run('systemd-run', '--unit=' + TIMER_UNIT, '--on-active=%d' % seconds,
-            '--timer-property=AccuracySec=1s', '/bin/sh', path('rollback.sh'))
+            '--timer-property=AccuracySec=1s', '/bin/sh', os.path.join(directory, 'rollback.sh'))
     except BaseException:
-        discard_pending()
+        unpoint('pending')
         raise
     try:
         install(ruleset)
@@ -629,52 +735,70 @@ def apply(request):
     except Refused:
         run('/bin/sh', '-c', as_script(way_back))
         disarm()
-        discard_pending()
+        unpoint('pending')
         raise
     result.update(change_id=change_id)
     return result
 
 
 def disarm():
+    """Stop the timer. Best effort: a timer that still fires finds `current` on its change and does nothing."""
     probe('systemctl', 'stop', TIMER_UNIT + '.timer')
 
 
 def confirm(change_id):
-    pending = load('pending.json')
-    require(pending is not None and pending['change_id'] == change_id,
+    waiting = pending()
+    require(waiting is not None and waiting['change_id'] == change_id,
             'there is no pending change to confirm: it was already rolled back')
     client, server, port, started = ssh_session()
-    require(started > pending['applied'],
+    require(started > waiting['applied'],
             'this SSH session was opened before the change; only a new connection proves access')
-    ruleset = pending['ruleset']
+    ruleset = waiting['ruleset']
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)
     table = verify_installed(ruleset)  # a refusal leaves the change pending for the timer
-    if ruleset is None:
-        discard('committed.json')
-    else:
+    directory = path(version(change_id))
+    chains = {}
+    if ruleset is not None:
         chains = live(table)
-        write_text('boot.sh', as_script(replay_script(chains)))
-        store('committed.json', {'ruleset': ruleset, 'live': chains, 'server': server})
-    if ruleset is None:
-        discard('boot.sh')
-    discard_pending()
-    disarm()
-    return {'changed': True, 'confirmed': True}
+        put(directory, 'boot.sh', as_script(replay_script(chains)))
+    put(directory, 'committed.json',
+        json.dumps({'ruleset': ruleset, 'live': chains, 'server': server}, sort_keys=True))
+    point('current', change_id)  # confirmed: boot and the timer now see the new version
+    result = {'changed': True, 'confirmed': True}
+    # From here on nothing may report the change as unconfirmed; what fails now is only housekeeping,
+    # each part on its own, and the answer says what was left undone.
+    left = []
+    for cleanup, arguments in ((unpoint, ('pending',)), (gc, ()), (disarm, ())):
+        try:
+            cleanup(*arguments)
+        except (OSError, Refused) as error:
+            left.append('%s: %s' % (cleanup.__name__, str(error)[:100]))
+    if left:
+        result['cleanup_error'] = '; '.join(left)
+    return result
 
 
 def restore():
-    """Boot: only confirmed rules come back; an unconfirmed change is dropped."""
-    discard_pending()
-    committed = load('committed.json')
+    """Boot: only the confirmed version comes back; an unconfirmed change is dropped."""
+    unpoint('pending')
+    change, committed = confirmed()
     if committed is None:
         return {'changed': False}
     # Fail open: rules written for an address this host no longer has would
     # lock everyone out with no timer to undo it.
     require(committed['server'] in local_addresses(),
             'management address %s is gone; confirmed rules were not restored' % committed['server'])
-    run('/bin/sh', path('boot.sh'))
+    run('/bin/sh', path(version(change), 'boot.sh'))
     return {'changed': True}
+
+
+def locked(function, *args):
+    """Run a state-changing action under the state lock, with the state directory durably in place."""
+    ensure_state_dir()
+    with open(path('lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return function(*args)
 
 
 def main(argv):
@@ -682,18 +806,14 @@ def main(argv):
     if action == 'plan':
         # Read only, and usable before the helper or its state exists.
         result = plan(json.loads(base64.b64decode(argv[2])))
+    elif action == 'apply':
+        result = locked(apply, json.load(sys.stdin))
+    elif action == 'confirm':
+        result = locked(confirm, sys.stdin.read().strip())
+    elif action == 'restore':
+        result = locked(restore)
     else:
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-        with open(path('lock'), 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if action == 'apply':
-                result = apply(json.load(sys.stdin))
-            elif action == 'confirm':
-                result = confirm(sys.stdin.read().strip())
-            elif action == 'restore':
-                result = restore()
-            else:
-                raise Refused('unknown action: ' + action)
+        raise Refused('unknown action: ' + action)
     print(json.dumps(result))
 
 

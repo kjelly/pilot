@@ -53,7 +53,12 @@ ufw 或手動 iptables 的放行規則不會生效。
 3. 還原與開機載入只重播先前擷取的 iptables 規則與掛載狀態(有沒有掛上、掛在第幾條),不重新編譯政策;
    原本沒有掛上的 chain 維持沒有掛上。重播結尾讀回整張表核對,讀不到或與擷取不符時回報失敗,不當成成功。
 4. 只有變更之後建立的 sshd 連線可以確認。
-5. 確認前不寫入開機持久化狀態;確認前先讀回整張表,與剛套用的結果不符就拒絕,交給 timer 還原。
+5. 狀態只有一個生效點:每次變更在自己的版本目錄 `v.<id>` 寫好還原腳本與待確認內容並同步到磁碟;
+   確認時先寫完該版本的開機腳本與確認紀錄,再把 `current` 指標切到該版本,這一步才算「已確認」。
+   開機、計畫與還原腳本只看 `current`:切換之前任何一步失敗或中斷(含磁碟寫滿、斷電),
+   timer 還原與重開機都回到上一個已確認的狀態;切換之後 timer 不再撤銷,重開機也是新狀態。
+   `pending` 指標指到 `current` 同一版本時不算待確認;切換之後的清理(移除 `pending`、刪舊版本、停 timer)
+   失敗不會把已確認的變更回報成未確認。確認前先讀回整張表,與剛套用的結果不符就拒絕,交給 timer 還原。
    iptables 讀取失敗,或表格不完整(例如 iptables-nft 因不相容的 base chain 只列出部分內容),
    一律視為無法判斷而拒絕,不視為「chain 不存在」。
 6. 開機時若確認當下的管理位址已不存在,不掛上任何規則(fail open),unit 回報失敗。
@@ -70,8 +75,8 @@ ufw 或手動 iptables 的放行規則不會生效。
 | C2 | network | pilot chain 最後預設拒絕(整表讀不到或不完整視為失敗) | 0 | sh -c 'test -x /usr/sbin/iptables || { echo 1; exit; }; t=$(/usr/sbin/iptables -S) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; else test "$(printf "%s\n" "$t" | grep -E "^-A PILOT-FW-IN( |$)" | tail -n 1)" = "-A PILOT-FW-IN -j DROP" && echo 0 || echo 1; fi' |
 | C3 | network | 有 Docker 時 DOCKER-USER 掛上 pilot chain(整表讀不到或不完整視為失敗) | 0 | sh -c 'test -x /usr/sbin/iptables || { echo 1; exit; }; t=$(/usr/sbin/iptables -S) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; elif printf "%s\n" "$t" | grep -qx -- "-N DOCKER-USER"; then printf "%s\n" "$t" | grep -qx -- "-A DOCKER-USER -j PILOT-FW-DOCKER" && echo 0 || echo 1; else echo 0; fi' |
 | C4 | service | 開機載入 unit 已啟用 | 0 | sh -c 'systemctl is-enabled --quiet pilot-host-firewall.service && echo 0 || echo 1' |
-| C5 | file | 開機重播腳本存在 | 0 | sh -c 'test -s /var/lib/pilot/host-firewall/boot.sh && echo 0 || echo 1' |
-| C6 | file | 沒有未確認的變更 | 0 | sh -c 'test ! -e /var/lib/pilot/host-firewall/pending.json && echo 0 || echo 1' |
+| C5 | file | 已確認版本的開機重播腳本存在 | 0 | sh -c 'test -s /var/lib/pilot/host-firewall/current/boot.sh && echo 0 || echo 1' |
+| C6 | file | 沒有未確認的變更(沒有 `pending` 指標,或它與 `current` 同一版本) | 0 | sh -c 'd=/var/lib/pilot/host-firewall; if [ ! -e $d/pending ] && [ ! -L $d/pending ]; then echo 0; else p=$(readlink $d/pending) && c=$(readlink $d/current) && test "$p" = "$c" && echo 0 || echo 1; fi' |
 
 ## 3. 證據收集
 
@@ -100,3 +105,4 @@ ufw 或手動 iptables 的放行規則不會生效。
 | 2026-12-23 | #653 | 初版 |
 | 2026-12-24 | #653 | §1.7 第 3、6 項與 §5:還原與開機重播包含掛載狀態,父 chain 不存在時不建立 chain;checklist 與 Expected 不變 |
 | 2026-12-25 | #653 | C1–C3 只會更嚴:`iptables` 讀取失敗,或 iptables-nft 因不相容的 base chain 印出註解行(表格不完整)時回 1;C1、C2、C3 一律讀整表 `iptables -S`(C1 取第一條 `-A INPUT`、C2 取最後一條 `-A PILOT-FW-IN`);Expected 不變。更正:前一版 C1、C2 讀單一 chain(`iptables -S INPUT`、`-S PILOT-FW-IN`),但真實 iptables-nft 只有整表讀取會印該註解行,單一 chain 讀取不印(rc 0、沒有註解),所以表格不完整時 C1、C2 會誤回 0;原本的測試用的假 kernel 讓單一 chain 也印註解,與真機不符,已改成與真機一致。§1.7 第 3、5 項:helper 讀不到或讀到不完整的表格一律拒絕,套用與確認會讀回核對,還原腳本結尾讀回核對 |
+| 2026-12-25 | #653 | §1.7 第 5 項改寫:`confirm` 先覆寫 `boot.sh` 再更新 `committed.json`,中間失敗(磁碟寫滿)時 timer 還原了規則,但重開機用舊的確認紀錄加新的 `boot.sh`,把未確認的規則(撤銷方向則是已撤銷的規則)放行回來。改成每個變更一個版本目錄、`current` 指標是唯一生效點(見 §1.7 第 5 項)。C5 改查 `current/boot.sh`,C6 改為「沒有 `pending` 指標,或 `pending` 與 `current` 同一版本」;兩者 Expected 不變(0),只是路徑與判斷隨狀態配置而變 |

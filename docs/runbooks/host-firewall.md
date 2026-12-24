@@ -36,6 +36,14 @@
 - 重開機時 Docker 沒有起來(`DOCKER-USER` 不存在):不建立 `PILOT-FW-DOCKER`,`pilot-host-firewall.service`
   回報失敗;INPUT 的規則照常還原。Docker 回來後重新套用即可(計畫結果會是 changed)。
 - 停用:`-e host_firewall_state=absent`。同樣經過「排定還原 → 新連線確認」。
+- 確認那一步回報失敗(磁碟寫滿、讀不到表格、新連線被擋)時,先預覽判斷主機實際狀態:
+  `ansible-playbook -i <inventory> playbooks/apply/host-firewall-apply.yml --check --limit <host>`。
+  `changed=false` 代表這次變更已經生效(已確認,timer 不會撤銷,重開機也是這個狀態);
+  `changed=true` 代表尚未確認,時間到會還原(或已還原),重開機回到上一次確認的狀態。
+  不要手動修改或刪除 `/var/lib/pilot/host-firewall/` 裡的任何檔案。
+- 狀態目錄 `/var/lib/pilot/host-firewall/`:每個變更一個 `v.<id>/`(還原腳本、待確認內容;確認時再寫開機腳本與
+  確認紀錄),`current` 指向已確認的版本,`pending` 指向等待確認的版本。`current` 切換的那一刻就是確認,
+  開機與計畫只看它;舊版本與中斷留下的暫存內容由下一次套用清掉。
 
 ## 3. 上線前演練
 
@@ -47,6 +55,8 @@
 | 未確認時重開機 | 回到套用前 |
 | 刪一條規則再套用 | 新連線被擋 |
 | `absent` 跑兩次 | chain、unit、helper、狀態檔消失,第二次 `changed=0` |
+| 確認時寫入失敗(狀態目錄寫滿)或確認程序被 kill,切換 `current` 之前 | 時間到還原;重開機仍是套用前 |
+| 確認程序在切換 `current` 之後被 kill | timer 不撤銷;重開機是新狀態;`--check` 回 `changed=false` |
 
 ## 4. 踩過的雷
 
@@ -59,3 +69,4 @@
 | Docker 停掉或移除後,每次計畫、套用、移除都被拒絕 | 重播先建立 `PILOT-FW-DOCKER` 才掛上 `DOCKER-USER`,後者不存在;`iptables -S DOCKER-USER` 失敗就中止 | 讀不到父 chain 視為沒有掛載;重播先確認父 chain,不在就不建立並回報失敗 |
 | 全新主機上 `iptables` 查詢失敗,套用回報成功,INPUT 卻沒有保護 | 把任何查詢失敗當成「chain 不存在」,跳過主機規則 | 只讀一次整表並嚴格解析,失敗或不完整即拒絕;套用與確認都讀回核對 |
 | ufw 啟用且預設拒絕,Docker 發布的 port 仍可連 | Docker 走 `DOCKER-USER`/FORWARD,不經 ufw 的 INPUT 規則 | pilot 另管 `PILOT-FW-DOCKER` |
+| 確認時磁碟寫滿,timer 還原了規則,重開機後卻出現未確認的規則 | 確認先覆寫 `boot.sh`、再更新 `committed.json`,兩個檔案之間失敗時,重開機讀到舊紀錄加新腳本 | 每個變更一個版本目錄,先寫完再切 `current` 指標;所有寫入先同步檔案與目錄,timer 與開機都只看 `current` |

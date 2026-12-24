@@ -1,6 +1,12 @@
 """Behaviour of playbooks/apply/files/pilot-host-firewall.py without a kernel."""
 import ast
 import base64
+import builtins
+import collections
+import contextlib
+import errno
+import fcntl
+import io
 import importlib.util
 import json
 import os
@@ -15,8 +21,8 @@ import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-SPEC = importlib.util.spec_from_file_location(
-    'hfw', ROOT / 'playbooks/apply/files/pilot-host-firewall.py')
+HELPER = pathlib.Path(os.environ.get('PILOT_HFW_HELPER', ROOT / 'playbooks/apply/files/pilot-host-firewall.py'))
+SPEC = importlib.util.spec_from_file_location('hfw', HELPER)
 hfw = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(hfw)
 
@@ -34,6 +40,26 @@ allow:
   - {id: web, from: [mgmt], to: [node], services: [web]}
 '''
 LOCAL = ['192.0.2.5']
+
+
+CHANGE = '0123456789abcdef'
+
+
+def write_pending(state, change, body):
+    """A change waiting for confirmation, as apply leaves it (no kernel involved)."""
+    directory = os.path.join(state, 'v.' + change)
+    os.mkdir(directory)
+    pathlib.Path(directory, 'pending.json').write_text(json.dumps(body))
+    os.symlink('v.' + change, os.path.join(state, 'pending'))
+
+
+def write_confirmed(state, committed, boot='exit 0\n', change=CHANGE):
+    """A confirmed version, as confirm leaves it."""
+    directory = os.path.join(state, 'v.' + change)
+    os.mkdir(directory)
+    pathlib.Path(directory, 'committed.json').write_text(json.dumps(committed))
+    pathlib.Path(directory, 'boot.sh').write_text(boot)
+    os.symlink('v.' + change, os.path.join(state, 'current'))
 
 
 def compiled(text=POLICY, local=LOCAL):
@@ -105,7 +131,7 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state, \
                 mock.patch.object(hfw, 'STATE_DIR', state), \
                 mock.patch.object(hfw, 'run') as run:
-            hfw.store('committed.json', {'ruleset': compiled(), 'live': {}, 'server': '192.0.2.5'})
+            write_confirmed(state, {'ruleset': compiled(), 'live': {}, 'server': '192.0.2.5'})
             with mock.patch.object(hfw, 'local_addresses', return_value=['192.0.2.6']), \
                     self.assertRaises(hfw.Refused):
                 hfw.restore()
@@ -126,7 +152,8 @@ class Policy(unittest.TestCase):
             with self.assertRaises(OSError):
                 hfw.apply({'rollback_seconds': 30})
             install.assert_not_called()
-            self.assertIsNone(hfw.load('pending.json'))
+            self.assertIsNone(hfw.pending())
+            self.assertFalse(os.path.lexists(os.path.join(state, 'pending')))
 
     def test_covered_rule_is_reported(self):
         extra = POLICY + '  - {id: again, from: [mgmt], to: [node], services: [web]}\n'
@@ -192,19 +219,19 @@ class Lockout(unittest.TestCase):
                 mock.patch.object(hfw, 'verify_installed', return_value={}), \
                 mock.patch.object(hfw, 'live', return_value={}), \
                 mock.patch.object(hfw, 'disarm'):
-            hfw.store('pending.json', {'change_id': 't', 'ruleset': compiled(), 'applied': 100})
-            for started, change_id in ((99, 't'), (100, 't'), (101, 'other')):
+            write_pending(state, CHANGE, {'ruleset': compiled(), 'applied': 100})
+            for started, change_id in ((99, CHANGE), (100, CHANGE), (101, 'other')):
                 with mock.patch.object(hfw, 'ssh_session',
                                        return_value=('10.0.0.7', '192.0.2.5', 22, started)), \
                         self.assertRaises(hfw.Refused):
                     hfw.confirm(change_id)
-            self.assertIsNone(hfw.load('committed.json'))
-            self.assertFalse(pathlib.Path(state, 'boot.sh').exists())
+            self.assertIsNone(hfw.confirmed()[1])
+            self.assertIsNone(hfw.pointed('current'))
             with mock.patch.object(hfw, 'ssh_session',
                                    return_value=('10.0.0.7', '192.0.2.5', 22, 101)):
-                hfw.confirm('t')
-            self.assertIsNone(hfw.load('pending.json'))
-            self.assertTrue(pathlib.Path(state, 'boot.sh').exists())
+                hfw.confirm(CHANGE)
+            self.assertIsNone(hfw.pending())
+            self.assertTrue(pathlib.Path(state, 'current', 'boot.sh').exists())
 
     def test_timer_is_armed_before_the_first_change(self):
         calls = []
@@ -394,6 +421,12 @@ class OnHost(unittest.TestCase):
                 kernel['chains'][parent]['rules'] = parent_rules
         self.edit(change)
 
+    def timer_script(self):
+        """The rollback script the armed timer will run."""
+        timer = self.kernel()['timer']
+        self.assertIsNotNone(timer, 'no rollback timer is armed')
+        return pathlib.Path(timer['argv'][-1])
+
     def fire_timer(self):
         """What systemd does when the armed rollback timer runs out."""
         timer = self.kernel()['timer']
@@ -457,6 +490,11 @@ class OnHost(unittest.TestCase):
     def pilot_chains(self):
         return sorted(c for c in self.kernel()['chains'] if c.startswith('PILOT-FW'))
 
+    def boot(self):
+        """boot.sh of the confirmed version (a path that does not exist when nothing is confirmed)."""
+        change = hfw.pointed('current')
+        return pathlib.Path(self.state, 'v.' + change if change else 'no-confirmed-version', 'boot.sh')
+
 
 class Kernel(OnHost):
     def test_a_confirmed_change_installs_and_commits_what_the_kernel_holds(self):
@@ -464,12 +502,12 @@ class Kernel(OnHost):
         self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
         self.assertEqual([1], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
         self.assertEqual('-j DROP', self.rules('PILOT-FW-IN')[-1])
-        committed = hfw.load('committed.json')
+        committed = hfw.confirmed()[1]
         self.assertEqual([1], committed['live']['PILOT-FW-IN']['positions'])
         self.assertEqual(self.rules('PILOT-FW-IN'),
                          [r[len('-A PILOT-FW-IN '):] for r in committed['live']['PILOT-FW-IN']['rules']
                           if r.startswith('-A ')])
-        self.assertIsNone(hfw.load('pending.json'))
+        self.assertIsNone(hfw.pending())
         self.assertIsNone(self.kernel()['timer'])
 
     def test_an_unconfirmed_change_is_undone_by_the_timer(self):
@@ -480,8 +518,8 @@ class Kernel(OnHost):
         self.assertEqual(['-j RETURN'], self.rules('PILOT-FW-IN'))
         self.assertEqual([INPUT_RULE, '-j PILOT-FW-IN'], self.rules('INPUT'))
         self.assertEqual(['PILOT-FW-IN'], self.pilot_chains())
-        self.assertIsNone(hfw.load('pending.json'))
-        self.assertFalse(pathlib.Path(self.state, 'pending.id').exists())
+        self.assertIsNone(hfw.pending())
+        self.assertFalse(os.path.lexists(self.state / 'pending'))
 
     def test_rollback_from_nothing_removes_everything_pilot_added(self):
         hfw.apply(self.request())
@@ -491,15 +529,31 @@ class Kernel(OnHost):
         self.assertEqual(['-j RETURN'], self.rules('DOCKER-USER'))
 
     def test_a_stale_rollback_never_undoes_a_later_confirmed_change(self):
-        self.change_and_confirm(self.request())
+        self.session(started=10)
+        first = hfw.apply(self.request())
+        stale = self.timer_script()
+        copy = self.top / 'stale-rollback.sh'
+        copy.write_text(stale.read_text())  # survives the garbage collection of its version
+        self.session(started=2000)
+        hfw.confirm(first['change_id'])
         confirmed = self.kernel()['chains']
         # systemd had already started the old timer's job when confirm ran
-        stale = pathlib.Path(self.state, 'rollback.sh')
-        self.assertEqual(0, subprocess.run(['/bin/sh', str(stale)]).returncode)
+        for name, script in (('own version', stale), ('after another change was confirmed', copy)):
+            if name != 'own version':
+                self.session(started=10)
+                second = hfw.apply(self.request(POLICY_SSH_ONLY))
+                self.session(started=3000)
+                hfw.confirm(second['change_id'])
+                confirmed = self.kernel()['chains']
+            with self.subTest(name):
+                self.assertEqual(0, subprocess.run(['/bin/sh', str(script)]).returncode)
+                self.assertEqual(confirmed, self.kernel()['chains'])
+        # another change is waiting: not this script's change, so it is not this script's to undo
+        os.mkdir(self.state / 'v.fedcba9876543210')
+        os.symlink('v.fedcba9876543210', self.state / 'pending')
+        self.assertEqual(0, subprocess.run(['/bin/sh', str(copy)]).returncode)
         self.assertEqual(confirmed, self.kernel()['chains'])
-        pathlib.Path(self.state, 'pending.id').write_text('another-change\n')
-        self.assertEqual(0, subprocess.run(['/bin/sh', str(stale)]).returncode)
-        self.assertEqual(confirmed, self.kernel()['chains'])
+        self.assertEqual('v.fedcba9876543210', os.readlink(self.state / 'pending'))
 
     def test_rollback_reports_a_chain_it_could_not_restore(self):
         self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
@@ -516,8 +570,8 @@ class Kernel(OnHost):
         self.assertEqual(before, self.kernel()['chains'])
         self.assertIsNone(self.kernel()['timer'])
         self.assertEqual(['pilot-host-firewall-rollback.timer'], self.kernel()['stopped'])
-        self.assertIsNone(hfw.load('pending.json'))
-        self.assertFalse(pathlib.Path(self.state, 'pending.id').exists())
+        self.assertIsNone(hfw.pending())
+        self.assertFalse(os.path.lexists(self.state / 'pending'))
 
     def test_a_second_change_waits_for_the_pending_one(self):
         hfw.apply(self.request())
@@ -544,11 +598,11 @@ class Kernel(OnHost):
         confirmed = self.kernel()['chains']
         self.session(started=10)
         hfw.apply(self.request(POLICY_SSH_ONLY))  # never confirmed
-        self.assertIsNotNone(hfw.load('pending.json'))
+        self.assertIsNotNone(hfw.pending())
         self.reboot()
         self.assertEqual({'changed': True}, hfw.restore())
-        self.assertIsNone(hfw.load('pending.json'))
-        self.assertFalse(pathlib.Path(self.state, 'pending.id').exists())
+        self.assertIsNone(hfw.pending())
+        self.assertFalse(os.path.lexists(self.state / 'pending'))
         self.assertEqual(confirmed, self.kernel()['chains'])
 
     def test_a_duplicate_hook_is_collapsed_to_one(self):
@@ -601,8 +655,8 @@ class Rollback(OnHost):
     def test_the_confirmed_boot_script_hooks_where_the_kernel_had_it(self):
         self.seed('PILOT-FW-IN', ['-j DROP'], [INPUT_RULE], 'INPUT')
         self.change_and_confirm(self.request())
-        self.assertEqual([1], hfw.load('committed.json')['live']['PILOT-FW-IN']['positions'])
-        self.assertIn('iptables -w -I INPUT 1 -j PILOT-FW-IN', pathlib.Path(self.state, 'boot.sh').read_text())
+        self.assertEqual([1], hfw.confirmed()[1]['live']['PILOT-FW-IN']['positions'])
+        self.assertIn('iptables -w -I INPUT 1 -j PILOT-FW-IN', self.boot().read_text())
 
 
 class ParentChain(OnHost):
@@ -630,8 +684,8 @@ class ParentChain(OnHost):
         self.session(started=2000)
         self.assertTrue(hfw.plan(self.request())['changed'])
         self.change_and_confirm(self.request())
-        self.assertNotIn(':PILOT-FW-DOCKER', pathlib.Path(self.state, 'boot.sh').read_text())
-        self.assertEqual(['PILOT-FW-IN'], sorted(hfw.load('committed.json')['live']))
+        self.assertNotIn(':PILOT-FW-DOCKER', self.boot().read_text())
+        self.assertEqual(['PILOT-FW-IN'], sorted(hfw.confirmed()[1]['live']))
         self.assertFalse(hfw.plan(self.request())['changed'])
 
     def test_absent_still_removes_everything_after_such_a_boot(self):
@@ -642,8 +696,8 @@ class ParentChain(OnHost):
         self.change_and_confirm(self.absent())
         self.assertEqual([], self.pilot_chains())
         self.assertEqual([], self.rules('INPUT'))
-        self.assertIsNone(hfw.load('committed.json'))
-        self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+        self.assertIsNone(hfw.confirmed()[1])
+        self.assertFalse(self.boot().exists())
         self.assertFalse(hfw.plan(self.absent())['changed'])
 
     def test_replay_removes_an_orphan_when_the_parent_is_missing(self):
@@ -683,7 +737,7 @@ class Convergence(OnHost):
         drift('hooked twice', lambda k: k['chains']['INPUT']['rules'].append('-j PILOT-FW-IN'))
         drift('hook not first', lambda k: k['chains']['INPUT']['rules'].insert(0, INPUT_RULE))
         drift('chain gone', lambda k: k['chains'].pop('PILOT-FW-DOCKER'))
-        boot = pathlib.Path(self.state, 'boot.sh')
+        boot = self.boot()
         text = boot.read_text()
         boot.write_text(text + '# edited\n')
         self.assertTrue(hfw.plan(self.request())['changed'], 'boot.sh edited')
@@ -706,7 +760,7 @@ class Acceptance(OnHost):
         self.assertEqual([], self.pilot_chains())
         self.assertIsNone(self.kernel()['timer'])
         self.assertEqual([], [c for c in self.kernel()['calls'] if c[0] in ('systemd-run', 'iptables-restore')])
-        self.assertIsNone(hfw.load('pending.json'))
+        self.assertIsNone(hfw.pending())
 
     def test_a_policy_that_does_not_allow_this_session_changes_nothing(self):
         self.session(started=10, client='10.9.9.9')
@@ -730,12 +784,12 @@ class Acceptance(OnHost):
         self.session(started=2000, client='10.9.9.9')  # a new connection, but not an allowed one
         with self.assertRaisesRegex(hfw.Refused, 'explicitly allows'):
             hfw.confirm(change_id)
-        self.assertIsNone(hfw.load('committed.json'))
-        self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
-        self.assertIsNotNone(hfw.load('pending.json'))
+        self.assertIsNone(hfw.confirmed()[1])
+        self.assertFalse(self.boot().exists())
+        self.assertIsNotNone(hfw.pending())
         self.session(started=2000)
         hfw.confirm(change_id)
-        self.assertIsNotNone(hfw.load('committed.json'))
+        self.assertIsNotNone(hfw.confirmed()[1])
 
     def test_only_a_connection_opened_after_the_change_confirms(self):
         self.session(started=10)
@@ -747,9 +801,9 @@ class Acceptance(OnHost):
         self.session(started=1001)
         with self.assertRaisesRegex(hfw.Refused, 'no pending change'):
             hfw.confirm('somebody-elses-change')
-        self.assertIsNone(hfw.load('committed.json'))
+        self.assertIsNone(hfw.confirmed()[1])
         hfw.confirm(change_id)
-        self.assertIsNone(hfw.load('pending.json'))
+        self.assertIsNone(hfw.pending())
 
     def test_confirming_twice_is_refused_after_the_first(self):
         change_id = self.change_and_confirm(self.request())['change_id']
@@ -794,9 +848,9 @@ class QueryFailure(OnHost):
         self.session(started=2000)
         with self.assertRaises(hfw.Refused):
             hfw.confirm(change_id)
-        self.assertIsNotNone(hfw.load('pending.json'))
-        self.assertIsNone(hfw.load('committed.json'))
-        self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+        self.assertIsNotNone(hfw.pending())
+        self.assertIsNone(hfw.confirmed()[1])
+        self.assertFalse(self.boot().exists())
         self.assertIsNotNone(self.kernel()['timer'])
 
     def test_apply_undoes_a_change_the_kernel_does_not_show_afterwards(self):
@@ -815,13 +869,13 @@ class QueryFailure(OnHost):
                 self.reboot()
                 self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
                 before = self.kernel()['chains']
-                hfw.discard_pending()
+                hfw.unpoint('pending')
                 with mock.patch.object(hfw, 'install', side_effect=lambda r: (install(r), self.edit(damage))):
                     with self.assertRaises(hfw.Refused):
                         hfw.apply(self.request())
                 self.assertEqual(before, self.kernel()['chains'])
                 self.assertIsNone(self.kernel()['timer'])
-                self.assertIsNone(hfw.load('pending.json'))
+                self.assertIsNone(hfw.pending())
 
     def test_apply_absent_undoes_a_removal_that_did_not_happen(self):
         self.change_and_confirm(self.request())
@@ -830,7 +884,7 @@ class QueryFailure(OnHost):
             with self.assertRaisesRegex(hfw.Refused, 'still present'):
                 hfw.apply(self.absent())
         self.assertEqual(before, self.kernel()['chains'])
-        self.assertIsNone(hfw.load('pending.json'))
+        self.assertIsNone(hfw.pending())
 
     def test_confirm_rechecks_the_kernel_before_it_commits(self):
         for name, damage in (('unhooked', lambda k: k['chains']['INPUT']['rules'].clear()),
@@ -843,11 +897,11 @@ class QueryFailure(OnHost):
                 self.session(started=2000)
                 with self.assertRaises(hfw.Refused):
                     hfw.confirm(change_id)
-                self.assertIsNotNone(hfw.load('pending.json'))
-                self.assertIsNone(hfw.load('committed.json'))
-                self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+                self.assertIsNotNone(hfw.pending())
+                self.assertIsNone(hfw.confirmed()[1])
+                self.assertFalse(self.boot().exists())
                 self.assertIsNotNone(self.kernel()['timer'])
-                hfw.discard_pending()
+                hfw.unpoint('pending')
 
     def test_confirming_an_absent_change_checks_the_chains_are_gone(self):
         self.change_and_confirm(self.request())
@@ -858,8 +912,8 @@ class QueryFailure(OnHost):
         self.session(started=2000)
         with self.assertRaisesRegex(hfw.Refused, 'still present'):
             hfw.confirm(change_id)
-        self.assertIsNotNone(hfw.load('committed.json'))
-        self.assertIsNotNone(hfw.load('pending.json'))
+        self.assertIsNotNone(hfw.confirmed()[1])
+        self.assertIsNotNone(hfw.pending())
 
 
 class ReplayIsHonest(OnHost):
@@ -917,12 +971,12 @@ class ReplayIsHonest(OnHost):
         self.assertEqual([], self.hooks('INPUT', 'PILOT-FW-IN'))
         self.assertEqual([1], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
 
-    def test_rollback_with_an_unreadable_pending_id_still_rolls_back(self):
+    def test_rollback_with_an_unreadable_pending_link_still_rolls_back(self):
         self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
         hfw.apply(self.request())
-        pending_id = pathlib.Path(self.state, 'pending.id')
-        pending_id.unlink()
-        pending_id.mkdir()  # exists, but cat cannot read it
+        pending = self.state / 'pending'
+        pending.unlink()
+        pending.mkdir()  # exists, but readlink cannot read it
         self.fire_timer()
         self.assertEqual(['-j RETURN'], self.rules('PILOT-FW-IN'))
         self.assertEqual([INPUT_RULE, '-j PILOT-FW-IN'], self.rules('INPUT'))
@@ -980,7 +1034,7 @@ class IptablesIsReadOnlyThroughOnePlace(unittest.TestCase):
 
     def test_the_helper_reads_iptables_only_in_filter_table(self):
         self.assertEqual([], reads_the_firewall_wrongly(
-            (ROOT / 'playbooks/apply/files/pilot-host-firewall.py').read_text()))
+            HELPER.read_text()))
 
     def test_generated_shell_never_asks_about_one_chain_first(self):
         saved = {'PILOT-FW-IN': {'rules': ['-N PILOT-FW-IN'], 'positions': [1]}}
@@ -1044,6 +1098,37 @@ class SpecRows(OnHost):
         self.assertEqual('1', self.verdict('C1'))
         self.edit(lambda k: k['chains']['PILOT-FW-IN']['rules'].pop())
         self.assertEqual('1', self.verdict('C2'))
+
+    def state_verdict(self, row_id):
+        command = self.row(row_id).replace('/var/lib/pilot/host-firewall', str(self.state))
+        return subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True).stdout.strip()
+
+    def test_c5_and_c6_follow_the_confirmed_version_and_the_pending_link(self):
+        rows = lambda: [self.state_verdict('C5'), self.state_verdict('C6')]
+        self.assertEqual(['1', '0'], rows(), 'nothing confirmed, nothing pending')
+        self.session(started=10)
+        first = hfw.apply(self.request())['change_id']
+        self.assertEqual(['1', '1'], rows(), 'pending, nothing confirmed')
+        self.session(started=2000)
+        hfw.confirm(first)
+        self.assertEqual(['0', '0'], rows(), 'confirmed')
+        self.session(started=10)
+        second = hfw.apply(self.request(POLICY_SSH_ONLY))['change_id']
+        self.assertEqual(['0', '1'], rows(), 'confirmed, and a second change waiting')
+        self.assertEqual(0, self.fire_timer().returncode)
+        self.assertEqual(['0', '0'], rows(), 'rolled back')
+        pending = self.state / 'pending'
+        os.symlink(os.readlink(self.state / 'current'), pending)
+        self.assertEqual(['0', '0'], rows(), 'a pending link to the confirmed version is not pending')
+        os.unlink(pending)
+        pending.mkdir()
+        self.assertEqual(['0', '1'], rows(), 'a pending that is not a link is not confirmed')
+        pending.rmdir()
+        self.session(started=10)
+        gone = hfw.apply(self.absent())['change_id']
+        self.session(started=2000)
+        hfw.confirm(gone)
+        self.assertEqual(['1', '0'], rows(), 'absent confirmed: no boot script')
 
     def test_c3_passes_without_docker(self):
         self.reboot(docker=False)
@@ -1447,6 +1532,1053 @@ class LintCoverage(unittest.TestCase):
         # Both outcomes happen often enough for the comparison to mean something.
         self.assertGreater(warned, 300)
         self.assertGreater(clean, 300)
+
+
+# ---- crash consistency -------------------------------------------------------
+# The helper is driven through its real entry point (main) while every write it makes
+# under the state directory and every change it makes to the kernel is a numbered step.
+# A step can fail with ENOSPC (before it), end the process (after it), or cut the power
+# (after it); then the timer runs, the machine reboots, `restore` runs, and what the
+# kernel holds must be the old confirmed state or the new one, the same one whichever
+# way it got there. Only the os layer and the kernel are touched, so none of this knows
+# how the helper lays out its state. The kernel is a small awk program over a text file
+# (an iptables of the real tools' syntax), fast enough to try every step.
+
+KERNEL_AWK = r'''
+function add_chain(name, kind) { if (!(name in kind_of)) { chains[++nchains] = name; kind_of[name] = kind; count[name] = 0 } }
+function add_rule(c, r) { rules[c, ++count[c]] = r }
+function drop_rule(c, p,   i) { for (i = p; i < count[c]; i++) rules[c, i] = rules[c, i + 1]; delete rules[c, count[c]]; count[c]-- }
+function fail(message) { print message > "/dev/stderr"; failed = 1; exit 1 }
+function dump(file,   i, c, j) {
+    for (i = 1; i <= nchains; i++) print kind_of[chains[i]], chains[i] > file
+    for (i = 1; i <= nchains; i++) { c = chains[i]; for (j = 1; j <= count[c]; j++) print "A", c, rules[c, j] > file }
+    close(file)
+}
+BEGIN { op = ENVIRON["HFW_OP"]; chain = ENVIRON["HFW_CHAIN"]; pos = ENVIRON["HFW_POS"] + 0; text = ENVIRON["HFW_RULE"] }
+FILENAME == ARGV[1] {
+    if ($0 == "") next
+    kind = substr($0, 1, 1); rest = substr($0, 3)
+    if (kind == "A") { sp = index(rest, " "); add_rule(substr(rest, 1, sp - 1), substr(rest, sp + 1)) } else add_chain(rest, kind)
+    next
+}
+{   # iptables-restore --noflush: ":CHAIN - [0:0]" declares and empties, "-A CHAIN rule" appends
+    if ($0 ~ /^:/) { split(substr($0, 2), w, " "); add_chain(w[1], "N"); for (j = count[w[1]]; j >= 1; j--) delete rules[w[1], j]; count[w[1]] = 0 }
+    else if ($0 ~ /^-A /) {
+        rest = substr($0, 4); sp = index(rest, " "); c = substr(rest, 1, sp - 1)
+        if (!(c in kind_of)) fail("iptables-restore: chain " c " not declared")
+        add_rule(c, substr(rest, sp + 1))
+    } else if ($0 == "COMMIT") committed = 1
+}
+END {
+    if (failed) exit 1
+    if (op == "S") {
+        for (i = 1; i <= nchains; i++) if (kind_of[chains[i]] == "P") print "-P " chains[i] " ACCEPT"
+        for (i = 1; i <= nchains; i++) if (kind_of[chains[i]] == "N") print "-N " chains[i]
+        for (i = 1; i <= nchains; i++) { c = chains[i]; for (j = 1; j <= count[c]; j++) print "-A " c " " rules[c, j] }
+        exit 0
+    }
+    if (op == "R") { if (!committed) fail("iptables-restore: no COMMIT"); dump(ENVIRON["HFW_OUT"]); exit 0 }
+    if (!(chain in kind_of)) fail("iptables: No chain/target/match by that name.")
+    if (op == "D") {
+        for (i = 1; i <= count[chain]; i++) if (rules[chain, i] == text) { drop_rule(chain, i); dump(ENVIRON["HFW_OUT"]); exit 0 }
+        fail("iptables: Bad rule (does a matching rule exist in that chain?).")
+    }
+    if (op == "I") { if (pos > count[chain] + 1) fail("iptables: Index of insertion too big."); for (i = count[chain]; i >= pos; i--) rules[chain, i + 1] = rules[chain, i]; rules[chain, pos] = text; count[chain]++ }
+    if (op == "A") add_rule(chain, text)
+    if (op == "F") { for (j = count[chain]; j >= 1; j--) delete rules[chain, j]; count[chain] = 0 }
+    if (op == "X") {
+        if (kind_of[chain] == "P") fail("iptables: Too many links.")
+        for (i = 1; i <= nchains; i++) for (j = 1; j <= count[chains[i]]; j++) if (rules[chains[i], j] == "-j " chain) fail("iptables: Too many links.")
+        for (i = 1; i <= nchains; i++) if (chains[i] == chain) { for (; i < nchains; i++) chains[i] = chains[i + 1]; delete chains[nchains--]; break }
+        delete kind_of[chain]
+    }
+    dump(ENVIRON["HFW_OUT"])
+}
+'''
+
+KERNEL_TOOLS = {
+    'iptables': r'''#!/bin/sh
+[ "$1" = -w ] && shift
+op=$1; shift
+case $op in
+    -S) [ $# -eq 0 ] || exit 99; HFW_OP=S; HFW_CHAIN=; HFW_POS=; HFW_RULE= ;;
+    -D|-A|-F|-X) HFW_OP=${op#-}; HFW_CHAIN=$1; shift; HFW_POS=; HFW_RULE="$*" ;;
+    -I) HFW_OP=I; HFW_CHAIN=$1; HFW_POS=$2; shift 2; HFW_RULE="$*" ;;
+    *) echo "fake iptables: unsupported $op" >&2; exit 99 ;;
+esac
+export HFW_OP HFW_CHAIN HFW_POS HFW_RULE
+if [ "$HFW_OP" = S ]; then exec awk -f "$HFW_AWK" "$HFW_KERN"; fi
+. "$HFW_DIR/mutate.sh"
+''',
+    'iptables-restore': r'''#!/bin/sh
+HFW_OP=R; export HFW_OP
+. "$HFW_DIR/mutate.sh"
+''',
+    'systemd-run': '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$HFW_DIR/timer"\n',
+    'systemctl': '#!/bin/sh\n[ "$1" = stop ] && rm -f "$HFW_DIR/timer"\nexit 0\n',
+}
+# sourced by the tools above: run the awk program, replace the kernel, then maybe end the caller
+KERNEL_MUTATE = r'''
+if [ "$HFW_OP" = R ]; then HFW_OUT="$HFW_KERN.new" awk -f "$HFW_AWK" "$HFW_KERN" - || exit 1
+else HFW_OUT="$HFW_KERN.new" awk -f "$HFW_AWK" "$HFW_KERN" || exit 1; fi
+mv "$HFW_KERN.new" "$HFW_KERN"
+if [ -n "$HFW_KILL_AT" ]; then   # end the calling shell after the n-th change, as a kill -9 would
+    n=$(($(cat "$HFW_KERN.count" 2>/dev/null || echo 0) + 1)); echo $n > "$HFW_KERN.count"
+    [ "$n" = "$HFW_KILL_AT" ] && kill -9 $PPID
+fi
+exit 0
+'''
+BASE_KERNEL = 'P INPUT\nN DOCKER-USER\nA DOCKER-USER -j RETURN\n'
+
+
+def parse_kernel(text):
+    chains = {}
+    for line in text.splitlines():
+        kind, rest = line[0], line[2:]
+        if kind == 'A':
+            chain, rule = rest.split(' ', 1)
+            chains[chain]['rules'].append(rule)
+        else:
+            chains[rest] = {'builtin': kind == 'P', 'rules': []}
+    return chains
+
+
+class Crash(BaseException):
+    """The process is gone: nothing after this point runs."""
+
+
+Op = collections.namedtuple('Op', 'kind path other')
+
+
+def tree_of(volume):
+    """The whole volume as {relative path: ('D', None) | ('L', target) | ('F', bytes)}."""
+    tree = {}
+    for here, dirs, files in os.walk(volume):
+        for name in dirs + files:
+            full = os.path.join(here, name)
+            rel = os.path.relpath(full, volume)
+            if os.path.islink(full):
+                tree[rel] = ('L', os.readlink(full))
+            elif os.path.isdir(full):
+                tree[rel] = ('D', None)
+            else:
+                tree[rel] = ('F', pathlib.Path(full).read_bytes())
+    return tree
+
+
+def materialize(volume, tree):
+    for name in os.listdir(volume):
+        full = os.path.join(volume, name)
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full)
+        else:
+            os.unlink(full)
+    for rel in sorted(tree, key=lambda r: r.count(os.sep)):
+        kind, value = tree[rel]
+        full = os.path.join(volume, rel)
+        if kind == 'D':
+            os.mkdir(full)
+        elif kind == 'L':
+            os.symlink(value, full)
+        else:
+            pathlib.Path(full).write_bytes(value)
+
+
+class Disk:
+    """What a power cut leaves: a directory's entries as of its last fsync, a file's bytes as of
+    its last fsync (nothing, if it was never synced, or if it was truncated since: a file
+    rewritten in place is empty after the crash unless it was synced)."""
+
+    def __init__(self, volume):
+        self.volume = os.path.realpath(volume)
+        self.names, self.data = {}, {}
+        self.root = os.stat(volume).st_ino
+        for here, dirs, files in os.walk(volume):
+            self.names[os.stat(here).st_ino] = self.entries(here)
+            for name in files:
+                full = os.path.join(here, name)
+                if not os.path.islink(full):
+                    self.data[os.stat(full).st_ino] = pathlib.Path(full).read_bytes()
+
+    @staticmethod
+    def entries(directory):
+        found = {}
+        for name in os.listdir(directory):
+            full = os.path.join(directory, name)
+            info = os.lstat(full)
+            if stat.S_ISLNK(info.st_mode):
+                found[name] = ('L', os.readlink(full))
+            elif stat.S_ISDIR(info.st_mode):
+                found[name] = ('D', info.st_ino)
+            else:
+                found[name] = ('F', info.st_ino)
+        return found
+
+    def inside(self, path):
+        return path == self.volume or path.startswith(self.volume + os.sep)
+
+    def fsync(self, fd):
+        where = os.readlink('/proc/self/fd/%d' % fd)
+        if not self.inside(where):
+            return
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            self.names[info.st_ino] = self.entries(where)
+        else:
+            self.data[info.st_ino] = pathlib.Path('/proc/self/fd/%d' % fd).read_bytes()
+
+    def truncated(self, handle):
+        self.data[os.fstat(handle.fileno()).st_ino] = b''
+
+    def tree(self):
+        found = {}
+
+        def walk(ino, prefix):
+            for name, (kind, value) in self.names.get(ino, {}).items():
+                found[prefix + name] = ('D', None) if kind == 'D' else \
+                    ('L', value) if kind == 'L' else ('F', self.data.get(value, b''))
+                if kind == 'D':
+                    walk(value, prefix + name + '/')
+        walk(self.root, '')
+        return found
+
+
+class CrashHost(OnHost):
+    """The helper on a volume it can lose, over a kernel that can be rebooted."""
+
+    def setUp(self):
+        super().setUp()
+        self.volume = self.top / 'volume'
+        self.volume.mkdir()
+        self.state = self.volume / 'pilot' / 'host-firewall'
+        self.fast = self.top / 'fast'
+        (self.fast / 'bin').mkdir(parents=True)
+        for name, text in KERNEL_TOOLS.items():
+            (self.fast / 'bin' / name).write_text(text)
+            (self.fast / 'bin' / name).chmod(0o755)
+        (self.fast / 'kernel.awk').write_text(KERNEL_AWK)
+        (self.fast / 'mutate.sh').write_text(KERNEL_MUTATE)
+        self.kfile, self.timer = self.fast / 'kernel', self.fast / 'timer'
+        for patch in (mock.patch.dict(os.environ, {
+                          'PATH': '%s:/usr/bin:/bin' % (self.fast / 'bin'), 'HFW_KERN': str(self.kfile),
+                          'HFW_AWK': str(self.fast / 'kernel.awk'), 'HFW_DIR': str(self.fast)}),
+                      mock.patch.object(hfw, 'STATE_DIR', str(self.state)),
+                      mock.patch.object(hfw, 'address_table', return_value=[('eth0', '192.0.2.5', False)]),
+                      mock.patch.object(hfw, 'docker_bridges', return_value=[]),
+                      mock.patch.object(hfw, 'ufw_active', return_value=False)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.power_on()
+        self.session(started=10)
+
+    # -- the kernel (it does not survive a reboot, and neither does the timer)
+    def kernel_state(self):
+        return self.kfile.read_text(), self.timer.read_text() if self.timer.exists() else ''
+
+    def set_kernel(self, state):
+        self.kfile.write_text(state[0])
+        if state[1]:
+            self.timer.write_text(state[1])
+        elif self.timer.exists():
+            self.timer.unlink()
+
+    def power_on(self):
+        self.set_kernel((BASE_KERNEL, ''))
+
+    def chains(self):
+        return parse_kernel(self.kfile.read_text())
+
+    def fire_timer(self, kill_at=None):
+        """systemd runs the armed timer's command; kill_at ends that shell after its n-th change."""
+        argv = self.timer.read_text().split('\n')[-3:-1]
+        env = dict(os.environ, **({'HFW_KILL_AT': str(kill_at)} if kill_at else {}))
+        (self.fast / 'kernel.count').unlink(missing_ok=True)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+    # -- the helper, through its entry point
+    def call(self, action, payload=None):
+        argv, stdin = ['pilot-host-firewall', action], ''
+        if action == 'plan':
+            argv.append(base64.b64encode(json.dumps(payload).encode()).decode())
+        elif action == 'apply':
+            stdin = json.dumps(payload)
+        elif action == 'confirm':
+            stdin = payload
+        out = io.StringIO()
+        with mock.patch.object(sys, 'stdin', io.StringIO(stdin)), contextlib.redirect_stdout(out):
+            try:
+                hfw.main(argv)
+            except hfw.Refused as error:
+                return {'error': str(error)}
+        return json.loads(out.getvalue())
+
+    def policy(self, which):
+        return {None: self.absent(), 'absent': self.absent(), 'S': self.request(POLICY_SSH_ONLY),
+                'P': self.request(POLICY)}[which]
+
+    def settle(self, which):
+        """Apply and confirm `which` from two sessions, completely."""
+        if which is None:
+            return
+        self.session(started=10)
+        result = self.call('apply', self.policy(which))
+        self.session(started=2000)
+        self.assertTrue(self.call('confirm', result['change_id'])['confirmed'])
+
+    # -- one injected run
+    def injected(self, pre, action, k, mode, started):
+        """Run action from the state `pre` with step k failing as `mode` says; returns the run."""
+        self.set_kernel(pre[0])
+        materialize(self.volume, pre[1])
+        self.session(started=started)
+        return Run(self, action, k, mode)
+
+    def after(self, state, tree, power):
+        """Evaluate a crashed machine: the timer (unless the power went), a reboot, `restore`."""
+        self.set_kernel(state)
+        materialize(self.volume, tree)
+        self.session(started=3000)
+        if not power and self.timer.exists():
+            self.fire_timer()
+        stayed = self.chains()
+        self.power_on()
+        try:
+            restored = self.call('restore')
+        except Exception as error:  # a reboot that cannot even read its state
+            restored = {'crashed': type(error).__name__}
+        return stayed, self.chains(), restored
+
+
+class Run:
+    """Drive `action` with the Nth step failing; afterwards self.state/self.tree is what is left."""
+
+    def __init__(self, host, action, k, mode):
+        self.host, self.k, self.mode = host, k, mode
+        self.n, self.ops, self.dead, self.frozen = 0, [], False, None
+        self.error = None
+        self.result = None
+        self.disk = Disk(host.volume)
+        self.volume = self.disk.volume
+        self.drive(action)
+
+    def rel(self, path):
+        path = os.path.abspath(str(path))
+        real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+        return os.path.relpath(real, self.volume) if self.disk.inside(real) else path
+
+    def step(self, op, do):
+        self.n += 1
+        self.ops.append(op)
+        if self.dead:
+            raise Crash(op)
+        if self.mode == 'raise' and self.n == self.k:
+            raise OSError(errno.ENOSPC, 'injected before %s' % (op,))
+        failure, result = None, None
+        try:
+            result = do()
+        except Exception as error:  # a step that fails by itself (unlinking what is not there) is still a step
+            failure = error
+        if self.n == self.k and self.mode in ('kill', 'power'):
+            self.dead = True
+            self.frozen = (self.host.kernel_state(),
+                           self.disk.tree() if self.mode == 'power' else tree_of(self.host.volume))
+            if hasattr(result, 'close'):
+                result.close()
+            raise Crash(op)
+        if failure is not None:
+            raise failure
+        return result
+
+    def drive(self, action):
+        run_, probe_, open_, rmtree_ = hfw.run, hfw.probe, builtins.open, shutil.rmtree
+        me, disk = self, self.disk
+
+        class Os:
+            def __getattr__(self, name):
+                real = getattr(os, name)
+                if name == 'fsync':
+                    return lambda fd: me.step(Op('fsync', me.rel(os.readlink('/proc/self/fd/%d' % fd)), None),
+                                              lambda: disk.fsync(fd))
+                if name in ('replace', 'rename'):
+                    return lambda a, b: me.step(Op(name, me.rel(a), me.rel(b)), lambda: real(a, b))
+                if name in ('unlink', 'remove', 'rmdir', 'chmod', 'mkdir'):
+                    return lambda p, *a: me.step(Op(name, me.rel(p), None), lambda: real(p, *a))
+                if name == 'symlink':
+                    return lambda target, link: me.step(Op('symlink', me.rel(link), target), lambda: real(target, link))
+                if name == 'makedirs':
+                    def makedirs(p, mode=0o777, exist_ok=False):
+                        missing, top = [], os.path.abspath(p)
+                        while not os.path.isdir(top):
+                            missing.append(top)
+                            top = os.path.dirname(top)
+                        if not missing and not exist_ok:
+                            os.makedirs(p, mode)  # raises the real error
+                        for directory in reversed(missing):
+                            me.step(Op('mkdir', me.rel(directory), None), lambda d=directory: os.mkdir(d, mode))
+                    return makedirs
+                if name in ('link', 'truncate', 'write'):
+                    raise AssertionError('os.%s is not a step the model knows' % name)
+                return real
+
+        class Shutil:
+            def __getattr__(self, name):
+                if name == 'rmtree':
+                    return lambda p, *a, **k: me.step(Op('rmtree', me.rel(p), None), lambda: rmtree_(p, *a, **k))
+                return getattr(shutil, name)
+
+        def opener(path, mode='r', *a, **k):
+            if not any(c in mode for c in 'wax+'):
+                return open_(path, mode, *a, **k)
+            existed = os.path.lexists(path)
+
+            def do():
+                handle = open_(path, mode, *a, **k)
+                if existed and 'w' in mode:
+                    disk.truncated(handle)
+                return handle
+            return me.step(Op('rewrite' if existed else 'create', me.rel(path), None), do)
+
+        def mutates(argv):
+            return argv[0] in ('iptables-restore', 'systemd-run', '/bin/sh') or \
+                (argv[0] == 'iptables' and any(a in argv for a in ('-D', '-I', '-A', '-F', '-X')))
+
+        def run(*argv, **kw):
+            if mutates(argv):
+                return me.step(Op('run', ' '.join(argv[:4]), None), lambda: run_(*argv, **kw))
+            return run_(*argv, **kw)
+
+        def probe(*argv):
+            return me.step(Op('probe', ' '.join(argv[:3]), None), lambda: probe_(*argv))
+
+        with mock.patch.object(hfw, 'os', Os()), mock.patch.object(hfw, 'open', opener, create=True), \
+                mock.patch.object(hfw, 'shutil', Shutil()), mock.patch.object(hfw, 'run', run), \
+                mock.patch.object(hfw, 'probe', probe):
+            try:
+                self.result = action()
+            except Crash:
+                pass
+            except Exception as error:
+                self.error = error
+
+    def left(self):
+        """(kernel, tree, power) of what a reboot finds: the frozen machine, or the finished one."""
+        if self.frozen:
+            return self.frozen[0], self.frozen[1], self.mode == 'power'
+        return self.host.kernel_state(), tree_of(self.host.volume), False
+
+    def power_cut_after_return(self):
+        return self.host.kernel_state(), self.disk.tree(), True
+
+
+class Scenario:
+    def __init__(self, name, which, old, new):
+        self.name, self.which, self.old, self.new = name, which, old, new
+
+
+SCENARIOS = [
+    Scenario('apply, add a rule', 'apply', 'S', 'P'),
+    Scenario('apply, remove a rule', 'apply', 'P', 'S'),
+    Scenario('apply, absent', 'apply', 'P', 'absent'),
+    Scenario('apply, first change on a host with no state', 'apply', None, 'P'),
+    Scenario('confirm, add a rule', 'confirm', 'S', 'P'),
+    Scenario('confirm, remove a rule', 'confirm', 'P', 'S'),
+    Scenario('confirm, absent', 'confirm', 'P', 'absent'),
+    Scenario('confirm, first change on a host with no state', 'confirm', None, 'P'),
+]
+
+
+Prepared = collections.namedtuple('Prepared', 'scenario pre action started old new old_request new_request ops memo')
+
+
+class Explorer(CrashHost):
+    """Shared machinery: reach a starting state, then fail every step of one action."""
+
+    def prepare(self, scenario):
+        self.power_on()
+        materialize(self.volume, {})
+        self.settle(scenario.old)
+        old = self.chains()
+        new, started = None, 10
+        if scenario.which == 'confirm':
+            self.session(started=10)
+            applied = self.call('apply', self.policy(scenario.new))
+            new, started = self.chains(), 2000
+            action = lambda: self.call('confirm', applied['change_id'])
+        elif scenario.which == 'restore':
+            self.session(started=10)
+            self.call('apply', self.policy(scenario.new))  # never confirmed
+            self.power_on()
+            action = lambda: self.call('restore')
+        else:
+            action = lambda: self.call('apply', self.policy(scenario.new))
+        pre = (self.kernel_state(), tree_of(self.volume))
+        prepared = Prepared(scenario, pre, action, started, old, new, self.policy(scenario.old),
+                            self.policy(scenario.new), [], {})
+        dry = self.injected(pre, action, 0, 'none', started)
+        self.assertIsNone(dry.error, scenario.name)
+        prepared.ops.extend(dry.ops)
+        return prepared, dry
+
+    def verdict(self, prepared, run):
+        """(kernel after the timer, kernel after the reboot, restore's answer, plan's `changed`)."""
+        state, tree, power = run.left()
+        return self.outcome(prepared, state, tree, power)
+
+    def outcome(self, prepared, state, tree, power):
+        key = (None if power else state, power, tuple(sorted(tree.items())))
+        if key not in prepared.memo:
+            stayed, booted, restored = self.after(state, tree, power)
+            request = prepared.old_request if booted == prepared.old else \
+                prepared.new_request if booted == prepared.new else None
+            plan = None
+            if request is not None:
+                self.session(started=3000)
+                try:
+                    plan = self.call('plan', request)
+                except Exception as error:
+                    plan = {'crashed': type(error).__name__}
+            prepared.memo[key] = (stayed, booted, restored, plan)
+        return prepared.memo[key]
+
+    def kind_of(self, prepared, chains):
+        return 'old' if chains == prepared.old else 'new' if chains == prepared.new else 'neither'
+
+    # where the new version becomes the confirmed one: the step that points `current` at it,
+    # and the first sync of the state directory after that
+    def commit_steps(self, prepared):
+        replace = next((i for i, op in enumerate(prepared.ops, 1)
+                        if op.kind == 'replace' and os.path.basename(op.other) == 'current'), None)
+        if replace is None:
+            return None, None
+        state = os.path.relpath(str(self.state), str(self.volume))
+        synced = next((i for i, op in enumerate(prepared.ops, 1)
+                       if i > replace and op.kind == 'fsync' and op.path == state), None)
+        return replace, synced
+
+    def expected(self, prepared, k, mode):
+        """'old' or 'new': what a reboot must find after step k failed as `mode`."""
+        if prepared.scenario.which != 'confirm':
+            return 'old'
+        replace, synced = self.commit_steps(prepared)
+        if replace is None:
+            return None
+        return 'new' if {'raise': k > replace, 'kill': k >= replace, 'power': k >= synced}[mode] else 'old'
+
+    def judge(self, prepared, run, k, mode):
+        problems = []
+        stayed, booted, restored, plan = self.verdict(prepared, run)
+        left = self.kind_of(prepared, booted)
+        if mode != 'power' and prepared.scenario.which != 'restore':
+            if stayed != booted:
+                problems.append('the timer left %s but the reboot found %s'
+                                % (self.kind_of(prepared, stayed), left))
+        want = self.expected(prepared, k, mode)
+        if prepared.scenario.which == 'confirm' and run.error is None and run.frozen is None and left != 'new':
+            problems.append('confirm answered success but the reboot found %s' % left)
+        if prepared.scenario.which == 'confirm' and mode == 'raise':
+            replace, synced = self.commit_steps(prepared)
+            if synced is not None and k > synced and run.error is not None:
+                problems.append('a failure after the new version was made current was reported as a failed confirm: %r'
+                                % (run.error,))
+        if want is None:
+            if left == 'neither':
+                problems.append('the reboot found neither the old nor the new state')
+        elif left != want:
+            problems.append('the reboot found %s, want %s' % (left, want))
+        if left != 'neither' and (not isinstance(plan, dict) or plan.get('changed') is not False):
+            problems.append('plan for the state the reboot found is %s' % (plan,))
+        if 'crashed' in restored:
+            problems.append('restore crashed: %s' % restored['crashed'])
+        return problems
+
+    def sweep(self, prepared, modes, reply_then_power=True):
+        found = []
+        count = len(prepared.ops)
+        for mode in modes:
+            for k in range(1, count + 1):
+                run = self.injected(prepared.pre, prepared.action, k, mode, prepared.started)
+                for problem in self.judge(prepared, run, k, mode):
+                    found.append('%s@%d %s: %s' % (mode, k, tuple(prepared.ops[k - 1]), problem))
+                if reply_then_power and mode == 'raise' and run.error is None and run.frozen is None:
+                    # the failure was swallowed as housekeeping and the action answered success
+                    state, tree, power = run.power_cut_after_return()
+                    stayed, booted, restored, plan = self.outcome(prepared, state, tree, power)
+                    want = 'new' if prepared.scenario.which == 'confirm' else 'old'
+                    if self.kind_of(prepared, booted) != want:
+                        found.append('raise@%d %s: success reported, then the power went: the reboot found %s'
+                                     % (k, tuple(prepared.ops[k - 1]), self.kind_of(prepared, booted)))
+        return found
+
+
+class CrashMatrix(Explorer):
+    MODES = ('raise', 'kill', 'power')
+
+    def check(self, scenario, modes=MODES):
+        prepared, dry = self.prepare(scenario)
+        problems = self.sweep(prepared, modes)
+        # a run with nothing failing: the answer is success, and a power cut right after it is that state
+        state, tree, power = dry.power_cut_after_return()
+        _, booted, _, plan = self.outcome(prepared, state, tree, power)
+        want = 'new' if scenario.which == 'confirm' else 'old'
+        if self.kind_of(prepared, booted) != want:
+            problems.append('after a clean %s and a power cut the reboot found %s'
+                            % (scenario.which, self.kind_of(prepared, booted)))
+        # the model must see the helper's writes, or every verdict above is empty
+        if scenario.which == 'confirm':
+            replace, synced = self.commit_steps(prepared)
+            if replace is None or synced is None:
+                problems.append('no step makes the new version current and syncs the state directory')
+        floors = {'apply': 25, 'confirm': 16, 'restore': 8}
+        if len(prepared.ops) < floors[scenario.which]:
+            problems.append('only %d steps were seen (the model is not seeing the helper)' % len(prepared.ops))
+        self.assertEqual([], problems, '\n%s: %d steps, %d problems\n%s' % (
+            scenario.name, len(prepared.ops), len(problems), '\n'.join(problems[:14])))
+
+    def test_every_step_of_apply_fails_safely(self):
+        for scenario in SCENARIOS[:4]:
+            with self.subTest(scenario.name):
+                self.check(scenario)
+
+    def test_every_step_of_confirm_fails_safely(self):
+        for scenario in SCENARIOS[4:]:
+            with self.subTest(scenario.name):
+                self.check(scenario)
+
+    def test_a_restore_that_is_cut_off_is_repeated_safely(self):
+        self.check(Scenario('restore after an unconfirmed change', 'restore', 'P', 'S'))
+
+
+def unsynced_entries(ops):
+    """Directory-entry steps whose directory is not synced before the next kernel step or the end."""
+    problems = []
+    for i, op in enumerate(ops):
+        if op.kind in ('replace', 'rename'):
+            places = [os.path.dirname(op.path), os.path.dirname(op.other)]
+        elif op.kind in ('create', 'mkdir', 'symlink', 'unlink', 'rmdir', 'rmtree'):
+            places = [os.path.dirname(op.path)]
+        else:
+            continue
+        for place in places:
+            place = place or '.'
+            if os.path.isabs(place) or os.path.basename(op.path) == 'lock':
+                continue  # outside the volume; the lock file is only a lock
+            for later in ops[i + 1:]:
+                if later.kind == 'fsync' and later.path == place:
+                    break
+                if later.kind in ('run', 'probe'):
+                    problems.append('%s %s: next kernel step %s comes before %s is synced'
+                                    % (op.kind, op.path, later.path, place))
+                    break
+            else:
+                problems.append('%s %s: %s is never synced' % (op.kind, op.path, place))
+    return problems
+
+
+class DurabilityLog(Explorer):
+    """Every directory entry the helper makes is synced before the helper answers or acts on it."""
+
+    ALL = SCENARIOS + [Scenario('restore after an unconfirmed change', 'restore', 'P', 'S')]
+
+    def test_every_directory_entry_is_synced_before_the_next_kernel_step_and_before_the_answer(self):
+        for scenario in self.ALL:
+            with self.subTest(scenario.name):
+                prepared, _ = self.prepare(scenario)
+                self.assertEqual([], unsynced_entries(prepared.ops), scenario.name)
+
+    def test_the_check_fires_on_what_it_must_catch(self):
+        ok = [Op('mkdir', 'a/v.1', None), Op('fsync', 'a', None), Op('create', 'a/v.1/x.tmp', None),
+              Op('fsync', 'a/v.1/x.tmp', None), Op('replace', 'a/v.1/x.tmp', 'a/v.1/x'),
+              Op('fsync', 'a/v.1', None), Op('run', 'iptables', None)]
+        self.assertEqual([], unsynced_entries(ok))
+        bad = {
+            'never synced': ok[:-2],
+            'a kernel step first': ok[:1] + [Op('run', 'iptables', None)] + ok[1:],
+            'the wrong directory': [Op('replace', 'a/v.1/x.tmp', 'a/v.1/x'), Op('fsync', 'a', None)],
+            'a rename across directories': [Op('rename', 'a/x', 'b/x'), Op('fsync', 'a', None)],
+            'an unlink': [Op('unlink', 'a/pending', None)],
+            'a removed tree': [Op('rmtree', 'a/v.0', None), Op('probe', 'systemctl stop', None)],
+            'a link': [Op('symlink', 'a/current.new', 'v.1'), Op('replace', 'a/current.new', 'a/current')],
+        }
+        for name, ops in bad.items():
+            with self.subTest(name):
+                self.assertTrue(unsynced_entries(ops), name)
+        self.assertEqual([], unsynced_entries([Op('create', 'a/lock', None)]))
+
+
+class NamedCrashes(Explorer):
+    """The failures that matter, each on its own, for a rule added, removed and for absent."""
+
+    CONFIRMS = [s for s in SCENARIOS if s.which == 'confirm']
+
+    def runs(self, prepared, mode, wanted=lambda op: True):
+        for k, op in enumerate(prepared.ops, 1):
+            if wanted(op):
+                yield k, op, self.injected(prepared.pre, prepared.action, k, mode, prepared.started)
+
+    def kinds(self, prepared, run):
+        stayed, booted, _, plan = self.verdict(prepared, run)
+        return self.kind_of(prepared, stayed), self.kind_of(prepared, booted), plan
+
+    def test_a_failed_write_is_undone_by_the_timer_and_the_reboot_finds_the_old_state(self):
+        # ENOSPC on any step that writes boot.sh or committed.json, which the helper cannot tell
+        # apart from a full disk at the worst moment
+        for scenario in self.CONFIRMS:
+            with self.subTest(scenario.name):
+                prepared, _ = self.prepare(scenario)
+                steps = 0
+                for k, op, run in self.runs(prepared, 'raise', lambda op: any(
+                        os.path.basename(p or '').startswith(('boot.sh', 'committed.json'))
+                        for p in (op.path, op.other))):
+                    steps += 1
+                    self.assertIsNotNone(run.error, (k, op))
+                    self.assertEqual(('old', 'old'), self.kinds(prepared, run)[:2], (k, op))
+                self.assertGreaterEqual(steps, 3, 'the writes were not seen')
+
+    def test_a_confirm_cut_off_before_the_switch_boots_the_old_state_and_after_it_the_new_one(self):
+        for scenario in self.CONFIRMS:
+            with self.subTest(scenario.name):
+                prepared, _ = self.prepare(scenario)
+                seen = []
+                for k, op, run in self.runs(prepared, 'kill'):
+                    seen.append(self.kinds(prepared, run))
+                switch = next((k for k, (_, booted, _) in enumerate(seen, 1) if booted == 'new'), None)
+                self.assertIsNotNone(switch, 'no step ever makes the reboot find the new state')
+                for k, (stayed, booted, plan) in enumerate(seen, 1):
+                    where = (k, tuple(prepared.ops[k - 1]))
+                    if k < switch:
+                        self.assertEqual(('old', 'old'), (stayed, booted), where)
+                    else:
+                        # past the switch the timer must not undo it, and the reboot keeps it
+                        self.assertEqual(('new', 'new'), (stayed, booted), where)
+                        self.assertEqual(False, plan['changed'], where)
+
+    def test_a_reply_of_success_is_followed_by_the_new_state_even_if_the_power_goes(self):
+        for scenario in self.CONFIRMS:
+            with self.subTest(scenario.name):
+                prepared, dry = self.prepare(scenario)
+                state, tree, power = dry.power_cut_after_return()
+                _, booted, _, plan = self.outcome(prepared, state, tree, power)
+                self.assertEqual('new', self.kind_of(prepared, booted))
+                self.assertEqual(False, plan['changed'])
+
+    def test_an_apply_that_is_cut_off_anywhere_does_not_change_what_boots(self):
+        for scenario in SCENARIOS[:4]:
+            with self.subTest(scenario.name):
+                prepared, _ = self.prepare(scenario)
+                for mode in ('kill', 'power'):
+                    for k, op, run in self.runs(prepared, mode):
+                        self.assertEqual('old', self.kinds(prepared, run)[1], (mode, k, tuple(op)))
+
+    def test_an_old_timer_script_is_never_rewritten_by_the_next_apply(self):
+        for first, second in (('S', 'P'), ('P', 'S'), ('P', 'absent')):
+            with self.subTest(first=first, second=second):
+                self.power_on()
+                materialize(self.volume, {})
+                self.session(started=10)
+                one = self.call('apply', self.policy(first))
+                script = pathlib.Path(self.timer.read_text().split('\n')[-2])
+                text = script.read_text()
+                self.session(started=2000)
+                self.call('confirm', one['change_id'])
+                self.session(started=10)
+                two = self.call('apply', self.policy(second))
+                waiting = self.chains()
+                if script.exists():
+                    self.assertEqual(text, script.read_text(), 'the next apply rewrote the first change\'s script')
+                    subprocess.run(['/bin/sh', str(script)], check=True)
+                    self.assertEqual(waiting, self.chains(), 'the first change\'s script undid the next change')
+                self.session(started=2000)
+                self.call('confirm', two['change_id'])
+                done = self.chains()
+                if script.exists():
+                    subprocess.run(['/bin/sh', str(script)], check=True)
+                self.assertEqual(done, self.chains())
+
+
+class RollbackScript(CrashHost):
+    """rollback.sh itself: serialised with the helper, and safe to run again after it was killed."""
+
+    def pending(self, first='S', second='P'):
+        self.power_on()
+        materialize(self.volume, {})
+        self.settle(first)
+        old = self.chains()
+        self.session(started=10)
+        self.call('apply', self.policy(second))
+        return old, pathlib.Path(self.timer.read_text().split('\n')[-2])
+
+    def test_the_script_waits_for_the_helper_to_let_go_of_the_state_lock(self):
+        old, script = self.pending()
+        new = self.chains()
+        with open(self.state / 'lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiting = subprocess.Popen(['/bin/sh', str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    waiting.wait(timeout=1)
+                self.assertEqual(new, self.chains())
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertEqual(0, waiting.wait(timeout=20))
+        self.assertEqual(old, self.chains())
+
+    def test_a_script_killed_in_the_middle_is_run_again_to_the_old_state_and_boot_agrees(self):
+        for first, second in (('S', 'P'), ('P', 'S'), ('P', 'absent'), (None, 'P')):
+            old, script = self.pending(first, second)
+            before = self.kernel_state(), tree_of(self.volume)
+            self.fire_timer(kill_at=10 ** 6)
+            calls = int((self.fast / 'kernel.count').read_text())
+            self.assertGreaterEqual(calls, 4, 'the replay changes nothing?')
+            for cut in range(1, calls):
+                with self.subTest(first=first, second=second, cut=cut):
+                    self.set_kernel(before[0])
+                    materialize(self.volume, before[1])
+                    self.fire_timer(kill_at=cut)
+                    half = self.kernel_state(), tree_of(self.volume)
+                    self.assertTrue(os.path.lexists(self.state / 'pending'), 'a killed replay must not forget it')
+                    self.assertEqual(0, self.fire_timer().returncode)
+                    self.assertEqual(old, self.chains())
+                    self.assertFalse(os.path.lexists(self.state / 'pending'))
+                    # and without a second run: the reboot finds the confirmed state
+                    self.set_kernel(half[0])
+                    materialize(self.volume, half[1])
+                    self.power_on()
+                    self.session(started=3000)
+                    try:
+                        self.call('restore')
+                    except hfw.Refused:
+                        pass
+                    self.assertEqual(old, self.chains())
+
+
+class StateLinks(unittest.TestCase):
+    """What the helper believes of the links in its state directory, and what it deletes."""
+
+    def setUp(self):
+        top = tempfile.TemporaryDirectory()
+        self.addCleanup(top.cleanup)
+        self.state = pathlib.Path(top.name)
+        for patch in (mock.patch.object(hfw, 'STATE_DIR', top.name), mock.patch.object(hfw, 'run')):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_link_is_followed_only_when_it_names_a_version_directory(self):
+        outside = self.state / 'outside'
+        outside.mkdir()
+        (outside / 'committed.json').write_text('{"ruleset": null}')
+        (outside / 'pending.json').write_text('{"ruleset": null, "applied": 1}')
+        readers = {'current': (hfw.confirmed, hfw.restore, hfw.gc), 'pending': (hfw.pending, hfw.gc)}
+        for name, calls in readers.items():
+            for target in ('../outside', '/etc', 'v.0123', 'v.0123456789ABCDEF', 'v.0123456789abcdef/..',
+                           'v.0123456789abcdefg', ''):
+                with self.subTest(link=name, target=target):
+                    link = self.state / name
+                    if os.path.lexists(link):
+                        link.rmdir() if link.is_dir() and not link.is_symlink() else os.unlink(link)
+                    if target:
+                        os.symlink(target, link)
+                    else:
+                        link.mkdir()  # not a link at all
+                    for call in calls:
+                        with self.assertRaises(hfw.Refused):
+                            call()
+                    self.assertTrue(outside.exists())
+                    hfw.run.assert_not_called()
+            os.unlink(self.state / name) if os.path.islink(self.state / name) else (self.state / name).rmdir()
+
+    def test_gc_removes_only_versions_nothing_names_and_half_made_links(self):
+        for name in ('v.0000000000000001', 'v.0000000000000002', 'v.0000000000000003'):
+            (self.state / name).mkdir()
+            (self.state / name / 'boot.sh').write_text('x')
+        os.symlink('v.0000000000000001', self.state / 'current')
+        os.symlink('v.0000000000000002', self.state / 'pending')
+        os.symlink('v.0000000000000003', self.state / 'current.new')
+        for name in ('lock', 'boot.sh', 'committed.json', 'pending.json', 'something'):
+            (self.state / name).write_text('legacy')
+        (self.state / 'v.short').mkdir()
+        hfw.gc()
+        self.assertEqual(['boot.sh', 'committed.json', 'current', 'lock', 'pending', 'pending.json',
+                          'something', 'v.0000000000000001', 'v.0000000000000002', 'v.short'],
+                         sorted(os.listdir(self.state)))
+
+    def test_a_pending_link_to_the_confirmed_version_is_not_pending(self):
+        (self.state / 'v.0000000000000001').mkdir()
+        (self.state / 'v.0000000000000001' / 'pending.json').write_text('{"ruleset": null, "applied": 1}')
+        os.symlink('v.0000000000000001', self.state / 'pending')
+        self.assertEqual('0000000000000001', hfw.pending()['change_id'])
+        os.symlink('v.0000000000000001', self.state / 'current')
+        self.assertIsNone(hfw.pending())
+
+    def test_nothing_confirmed_means_nothing_to_replay(self):
+        self.assertEqual({'changed': False}, hfw.restore())
+        (self.state / 'v.0000000000000001').mkdir()
+        (self.state / 'v.0000000000000001' / 'committed.json').write_text(
+            json.dumps({'ruleset': None, 'live': {}, 'server': '192.0.2.5'}))
+        os.symlink('v.0000000000000001', self.state / 'current')
+        self.assertEqual({'changed': False}, hfw.restore())
+        hfw.run.assert_not_called()
+
+
+# ---- what writes: only the primitives, and the shell they generate -----------
+
+STATE_WRITERS = {'put', 'point', 'unpoint', 'make_version', 'ensure_state_dir', 'gc', 'locked'}
+WRITE_OS = {'replace', 'rename', 'renames', 'unlink', 'remove', 'removedirs', 'symlink', 'link', 'mkdir',
+            'makedirs', 'rmdir', 'truncate', 'ftruncate', 'chmod', 'chown', 'lchown', 'fchmod', 'fchown',
+            'utime', 'write', 'pwrite', 'mkfifo', 'mknod', 'setxattr', 'removexattr'}
+READ_FLAGS = {'O_RDONLY', 'O_DIRECTORY', 'O_CLOEXEC', 'O_NOFOLLOW'}
+
+
+def writes_outside_the_primitives(source):
+    """File-system writes in the helper's Python that are not in one of STATE_WRITERS."""
+    tree, problems = ast.parse(source), []
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] + [getattr(node, 'module', None) or '']
+            for name in names:
+                if name.split('.')[0] in ('pathlib', 'tempfile', 'distutils', 'glob'):
+                    problems.append('%s: imports %s' % (function, name))
+        if isinstance(node, ast.Call):
+            func = node.func
+            where = None
+            if isinstance(func, ast.Name) and func.id == 'open':
+                mode = node.args[1] if len(node.args) > 1 else next(
+                    (k.value for k in node.keywords if k.arg == 'mode'), None)
+                if mode is None:
+                    pass  # read
+                elif not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)):
+                    where = 'open with a mode that is not a literal'
+                elif set(mode.value) & set('wax+'):
+                    where = 'open(..., %r)' % mode.value
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                owner, name = func.value.id, func.attr
+                if owner == 'os' and name in WRITE_OS:
+                    where = 'os.' + name
+                elif owner == 'os' and name == 'open':
+                    flags = {n.attr for a in node.args[1:2] for n in ast.walk(a) if isinstance(n, ast.Attribute)}
+                    if not flags or flags - READ_FLAGS:
+                        where = 'os.open with %s' % sorted(flags or {'no flags'})
+                elif owner == 'shutil' and name != 'which':
+                    where = 'shutil.' + name
+            if isinstance(func, ast.Attribute) and func.attr in (
+                    'write_text', 'write_bytes', 'touch', 'symlink_to', 'hardlink_to', 'write', 'writelines'):
+                where = '.' + func.attr
+            if where and function not in STATE_WRITERS:
+                problems.append('%s: %s' % (function, where))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, '<module>')
+    return problems
+
+
+def shell_writes(script, state):
+    """What a generated script does to the file system: only `rm -f STATE/pending` in a rollback."""
+    # the rule text of a replay is data, not commands
+    script = re.sub(r"<<'PILOT_RULES'\n.*?\nPILOT_RULES\n", '<<heredoc\n', script, flags=re.S)
+    found = []
+    for line in script.splitlines():
+        for segment in re.split(r'[;&|(){}]|\bthen\b|\bdo\b|\belse\b', line):
+            words = [w for w in segment.split() if w not in ('if', 'while', 'until', '!', 'elif')]
+            if words and words[0] in ('rm', 'mv', 'cp', 'ln', 'tee', 'mkdir', 'rmdir', 'touch', 'truncate', 'dd',
+                                      'sed', 'install', 'chmod', 'chown', 'cat'):
+                found.append(line.strip())
+        for target in re.findall(r'(?<![<$-])\d*>>?\s*([^\s;)"|&]*)', line):
+            if target not in ('', '/dev/null', '%s/lock' % state):
+                found.append(line.strip())
+    allowed = ['rm -f %s/pending' % state]
+    return [f for f in found if not any(a in f for a in allowed)] + \
+        ['more than one pending removal'] * max(0, script.count('rm -f') - 1)
+
+
+class WritesAreDeclared(Explorer):
+    def test_the_helper_writes_the_state_directory_only_in_the_primitives(self):
+        self.assertEqual([], writes_outside_the_primitives(HELPER.read_text()))
+
+    def test_the_guard_fires_on_what_it_must_catch(self):
+        bad = {
+            'open for writing': "def apply():\n    open('x', 'w').write('1')\n",
+            'open for appending': "def f():\n    open('x', mode='a')\n",
+            'a mode nobody can read': "def f(m):\n    open('x', m)\n",
+            'os.replace': "def confirm():\n    os.replace('a', 'b')\n",
+            'os.unlink': "def restore():\n    os.unlink('a')\n",
+            'os.symlink': "def f():\n    os.symlink('a', 'b')\n",
+            'os.makedirs': "def f():\n    os.makedirs('a')\n",
+            'os.open to write': "def f():\n    os.open('a', os.O_WRONLY | os.O_CREAT)\n",
+            'os.open without flags': "def f():\n    os.open('a')\n",
+            'rmtree': "def f():\n    shutil.rmtree('a')\n",
+            'shutil.copy': "def f():\n    shutil.copy('a', 'b')\n",
+            'pathlib': "import pathlib\n",
+            'write_text': "def f(p):\n    p.write_text('x')\n",
+            'at module level': "os.mkdir('a')\n",
+        }
+        for name, source in bad.items():
+            with self.subTest(name):
+                self.assertTrue(writes_outside_the_primitives(source), name)
+        good = {
+            'a primitive': "def put():\n    open('x', 'w')\n    os.replace('a', 'b')\n",
+            'a read': "def read():\n    return open('x').read() + open('y', 'rb').read()\n",
+            'the directory fsync': "def fsync_dir(d):\n    os.open(d, os.O_RDONLY | os.O_DIRECTORY)\n",
+            'which': "def f():\n    return shutil.which('ufw')\n",
+            'a string method': "def f(s):\n    return s.replace('a', 'b')\n",
+        }
+        for name, source in good.items():
+            with self.subTest(name):
+                self.assertEqual([], writes_outside_the_primitives(source), name)
+
+    def test_generated_scripts_remove_nothing_but_the_pending_link(self):
+        for scenario in (SCENARIOS[0], SCENARIOS[2], SCENARIOS[3]):
+            prepared, _ = self.prepare(scenario)
+            self.set_kernel(prepared.pre[0])
+            materialize(self.volume, prepared.pre[1])
+            self.session(started=10)
+            changed = self.call('apply', prepared.new_request)
+            self.session(started=2000)
+            self.call('confirm', changed['change_id'])
+            state = str(self.state)
+            scripts = {name: pathlib.Path(here, name).read_text()
+                       for here, _, files in os.walk(state) for name in files if name.endswith('.sh')}
+            self.assertTrue(any(n == 'rollback.sh' for n in scripts), scripts.keys())
+            for here, _, files in os.walk(state):
+                for name in files:
+                    if name.endswith('.sh'):
+                        text = pathlib.Path(here, name).read_text()
+                        with self.subTest(scenario=scenario.name, script=name):
+                            found = shell_writes(text, state)
+                            self.assertEqual([], found)
+                            self.assertEqual(name == 'rollback.sh', 'rm -f %s/pending' % state in text)
+        replay = hfw.as_script(hfw.replay_script(
+            {'PILOT-FW-IN': {'rules': ['-N PILOT-FW-IN', '-A PILOT-FW-IN -j DROP'], 'positions': [1]}}))
+        self.assertEqual([], shell_writes(replay, '/state'))
+
+    def test_the_shell_guard_fires_on_what_it_must_catch(self):
+        state = '/state'
+        bad = {
+            'another rm': 'rm -f /state/pending\nrm -f /state/current\n',
+            'rm of something else': 'rm -rf /state/v.1\n',
+            'mv': 'mv /state/a /state/b\n',
+            'redirect': 'echo x > /state/pending\n',
+            'append': 'echo x >> /state/boot.sh\n',
+            'tee': 'echo x | tee /state/x\n',
+            'in a branch': 'if true; then rm /state/current; fi\n',
+            'ln': 'ln -s a /state/current\n',
+            'dd': 'dd if=/dev/zero of=/state/x\n',
+        }
+        for name, script in bad.items():
+            with self.subTest(name):
+                self.assertTrue(shell_writes(script, state), name)
+        good = {
+            'the pending removal': 'rm -f /state/pending\n',
+            'the lock': 'exec 9>/state/lock\nflock 9\n',
+            'quiet failures': 'iptables -w -D INPUT -j X 2>/dev/null\n',
+            'a heredoc of rules': "if iptables-restore -w --noflush <<'PILOT_RULES'\n*filter\n"
+                                  "-A X -m comment --comment 'rm -f x > y'\nCOMMIT\nPILOT_RULES\nthen\n:\nfi\n",
+        }
+        for name, script in good.items():
+            with self.subTest(name):
+                self.assertEqual([], shell_writes(script, state), name)
 
 
 if __name__ == '__main__':
