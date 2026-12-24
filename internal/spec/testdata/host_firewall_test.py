@@ -1,9 +1,11 @@
 """Behaviour of playbooks/apply/files/pilot-host-firewall.py without a kernel."""
+import ast
 import base64
 import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -187,7 +189,8 @@ class Lockout(unittest.TestCase):
     def test_confirm_needs_a_session_newer_than_the_change(self):
         with tempfile.TemporaryDirectory() as state, \
                 mock.patch.object(hfw, 'STATE_DIR', state), \
-                mock.patch.object(hfw, 'snapshot', return_value={}), \
+                mock.patch.object(hfw, 'verify_installed', return_value={}), \
+                mock.patch.object(hfw, 'live', return_value={}), \
                 mock.patch.object(hfw, 'disarm'):
             hfw.store('pending.json', {'change_id': 't', 'ruleset': compiled(), 'applied': 100})
             for started, change_id in ((99, 't'), (100, 't'), (101, 'other')):
@@ -212,6 +215,7 @@ class Lockout(unittest.TestCase):
                 mock.patch.object(hfw, 'snapshot', return_value={}), \
                 mock.patch.object(hfw, 'probe'), \
                 mock.patch.object(hfw, 'run', side_effect=lambda *a, **k: calls.append(a[0])), \
+                mock.patch.object(hfw, 'verify_installed'), \
                 mock.patch.object(hfw, 'install', side_effect=lambda r: calls.append('install')):
             hfw.apply({'rollback_seconds': 30})
             self.assertEqual(['systemd-run', 'install'], calls)
@@ -236,6 +240,9 @@ def done(code=0, out='', err=''):
     sys.exit(code)
 st['calls'].append([name] + args)
 line = ' '.join([name] + args)
+for needle in st['fail_always']:
+    if needle in line:
+        done(1, err='injected failure: ' + needle + '\n')
 for i, needle in enumerate(st['fail']):
     if needle in line:
         del st['fail'][i]
@@ -244,12 +251,19 @@ chains = st['chains']
 if name == 'iptables':
     args = [a for a in args if a != '-w']
     op = args[0]
+    if op == '-S' and len(args) == 1:
+        # the whole table, as iptables-nft prints it: policies, then user chains, then rules
+        out = [st['comment']] if st['comment'] else []
+        out += ['-P %%s ACCEPT' %% c for c, v in chains.items() if v['builtin']]
+        out += ['-N ' + c for c, v in chains.items() if not v['builtin']]
+        out += ['-A %%s %%s' %% (c, r) for c, v in chains.items() for r in v['rules']]
+        done(0, '\n'.join(out) + '\n')
     if op in ('-S', '-F', '-X', '-D', '-I', '-A') and args[1 if op != '-I' else 1] not in chains:
         done(1, err='iptables: No chain/target/match by that name.\n')
     chain = args[1]
     if op == '-S':
         head = '-P %%s ACCEPT' %% chain if chains[chain]['builtin'] else '-N ' + chain
-        done(0, '\n'.join([head] + ['-A %%s %%s' %% (chain, r) for r in chains[chain]['rules']]) + '\n')
+        done(0, '\n'.join(([st['comment']] if st['comment'].startswith('#') else []) + [head] + ['-A %%s %%s' %% (chain, r) for r in chains[chain]['rules']]) + '\n')
     if op == '-D':
         rule = ' '.join(args[2:])
         if rule not in chains[chain]['rules']:
@@ -289,12 +303,15 @@ if name == 'iptables-restore':
             committed = True
     if not committed:
         done(1, err='iptables-restore: no COMMIT\n')
+    if st.get('restore_drops_last'):
+        for chain in [c for c in staged if c not in chains or staged[c] != chains[c]]:
+            staged[chain]['rules'] = staged[chain]['rules'][:-1]
     st['chains'] = staged
     done()
 if name == 'ip':
     done(0, json.dumps(st['addresses'] if 'address' in args else st['bridges']))
 if name == 'ufw':
-    done(0, 'Status: %%s\n' %% st['ufw'])
+    done(0, st['ufw_raw'] if st.get('ufw_raw') is not None else 'Status: %%s\n' %% st['ufw'])
 if name == 'systemd-run':
     st['timer'] = {'unit': args[0], 'argv': args[-2:]}
     done()
@@ -354,7 +371,7 @@ class OnHost(unittest.TestCase):
         if docker:
             chains['DOCKER-USER'] = {'builtin': False, 'rules': ['-j RETURN']}
         self.fake.write_text(json.dumps({
-            'chains': chains, 'calls': [], 'fail': [], 'timer': None, 'stopped': [], 'ufw': ufw,
+            'chains': chains, 'calls': [], 'fail': [], 'fail_always': [], 'comment': '', 'ufw_raw': None, 'timer': None, 'stopped': [], 'ufw': ufw,
             'addresses': [{'ifname': 'lo', 'addr_info': [{'local': '127.0.0.1'}]},
                           {'ifname': 'eth0', 'addr_info': [{'local': '192.0.2.5'}]}],
             'bridges': []}))
@@ -422,6 +439,19 @@ class OnHost(unittest.TestCase):
         hfw.confirm(result['change_id'])
         self.session(started=2000)
         return result
+
+    INCOMPLETE = "# Table `filter' contains incompatible base-chains, use 'nft' tool to list them."
+
+    def mutating(self):
+        """Calls that change the firewall or arm anything."""
+        return [c for c in self.kernel()['calls']
+                if c[0] in ('systemd-run', 'iptables-restore')
+                or (c[0] == 'iptables' and any(a in c for a in ('-D', '-I', '-A', '-F', '-X')))]
+
+    def assert_untouched(self):
+        self.assertEqual([], self.mutating())
+        self.assertIsNone(self.kernel()['timer'])
+        self.assertEqual([], sorted(os.listdir(self.state)))
 
     def pilot_chains(self):
         return sorted(c for c in self.kernel()['chains'] if c.startswith('PILOT-FW'))
@@ -724,6 +754,299 @@ class Acceptance(OnHost):
         change_id = self.change_and_confirm(self.request())['change_id']
         with self.assertRaisesRegex(hfw.Refused, 'no pending change'):
             hfw.confirm(change_id)
+
+
+class QueryFailure(OnHost):
+    """A failed or partial read of the firewall is a refusal, never "nothing is there"
+    (class query-failure-read-as-absent)."""
+
+    BROKEN = {
+        'the read fails': lambda host: host.edit(lambda k: k['fail_always'].append(' -S')),
+        'an incomplete table (rc 0 and a comment line)':
+            lambda host: host.edit(lambda k: k.update(comment=OnHost.INCOMPLETE)),
+        'a line pilot cannot read':
+            lambda host: host.edit(lambda k: k.update(comment='-X surprise')),
+        'a rule of a chain that was never declared':
+            lambda host: host.edit(lambda k: k.update(comment='-A GHOST -j DROP')),
+    }
+
+    def test_nothing_is_decided_from_a_table_that_could_not_be_read(self):
+        for name, break_it in self.BROKEN.items():
+            for label, request in (('present', self.request()), ('absent', self.absent())):
+                for call in (hfw.plan, hfw.apply):
+                    with self.subTest(name, state=label, call=call.__name__):
+                        self.reboot()
+                        break_it(self)
+                        with self.assertRaises(hfw.Refused):
+                            call(request)
+                        self.assert_untouched()
+
+    def test_a_table_without_input_is_refused(self):
+        self.edit(lambda k: k['chains'].pop('INPUT'))
+        with self.assertRaisesRegex(hfw.Refused, 'INPUT'):
+            hfw.plan(self.request())
+
+    def test_confirm_refuses_when_the_table_cannot_be_read(self):
+        self.session(started=10)
+        change_id = hfw.apply(self.request())['change_id']
+        self.edit(lambda k: k['fail_always'].append(' -S'))
+        self.session(started=2000)
+        with self.assertRaises(hfw.Refused):
+            hfw.confirm(change_id)
+        self.assertIsNotNone(hfw.load('pending.json'))
+        self.assertIsNone(hfw.load('committed.json'))
+        self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+        self.assertIsNotNone(self.kernel()['timer'])
+
+    def test_apply_undoes_a_change_the_kernel_does_not_show_afterwards(self):
+        broken = {
+            'hook missing': lambda k: k['chains']['INPUT']['rules'].remove('-j PILOT-FW-IN'),
+            'hooked twice': lambda k: k['chains']['INPUT']['rules'].append('-j PILOT-FW-IN'),
+            'hooked second': lambda k: k['chains']['INPUT']['rules'].reverse(),
+            'a rule lost': lambda k: k['chains']['PILOT-FW-IN']['rules'].pop(1),
+            'no final drop': lambda k: k['chains']['PILOT-FW-IN']['rules'].__setitem__(-1, '-j ACCEPT'),
+            'chain missing': lambda k: k['chains'].pop('PILOT-FW-DOCKER'),
+            'docker hook missing': lambda k: k['chains']['DOCKER-USER']['rules'].remove('-j PILOT-FW-DOCKER'),
+        }
+        install = hfw.install
+        for name, damage in broken.items():
+            with self.subTest(name):
+                self.reboot()
+                self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
+                before = self.kernel()['chains']
+                hfw.discard_pending()
+                with mock.patch.object(hfw, 'install', side_effect=lambda r: (install(r), self.edit(damage))):
+                    with self.assertRaises(hfw.Refused):
+                        hfw.apply(self.request())
+                self.assertEqual(before, self.kernel()['chains'])
+                self.assertIsNone(self.kernel()['timer'])
+                self.assertIsNone(hfw.load('pending.json'))
+
+    def test_apply_absent_undoes_a_removal_that_did_not_happen(self):
+        self.change_and_confirm(self.request())
+        before = self.kernel()['chains']
+        with mock.patch.object(hfw, 'install'):  # the removal silently does nothing
+            with self.assertRaisesRegex(hfw.Refused, 'still present'):
+                hfw.apply(self.absent())
+        self.assertEqual(before, self.kernel()['chains'])
+        self.assertIsNone(hfw.load('pending.json'))
+
+    def test_confirm_rechecks_the_kernel_before_it_commits(self):
+        for name, damage in (('unhooked', lambda k: k['chains']['INPUT']['rules'].clear()),
+                             ('chain lost', lambda k: k['chains'].pop('PILOT-FW-IN'))):
+            with self.subTest(name):
+                self.reboot()
+                self.session(started=10)
+                change_id = hfw.apply(self.request())['change_id']
+                self.edit(damage)
+                self.session(started=2000)
+                with self.assertRaises(hfw.Refused):
+                    hfw.confirm(change_id)
+                self.assertIsNotNone(hfw.load('pending.json'))
+                self.assertIsNone(hfw.load('committed.json'))
+                self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+                self.assertIsNotNone(self.kernel()['timer'])
+                hfw.discard_pending()
+
+    def test_confirming_an_absent_change_checks_the_chains_are_gone(self):
+        self.change_and_confirm(self.request())
+        self.session(started=10)
+        change_id = hfw.apply(self.absent())['change_id']
+        self.assertEqual([], self.pilot_chains())
+        self.seed('PILOT-FW-IN', ['-j DROP'])
+        self.session(started=2000)
+        with self.assertRaisesRegex(hfw.Refused, 'still present'):
+            hfw.confirm(change_id)
+        self.assertIsNotNone(hfw.load('committed.json'))
+        self.assertIsNotNone(hfw.load('pending.json'))
+
+
+class ReplayIsHonest(OnHost):
+    """rollback.sh and boot.sh end by reading the table once: rc 1 unless it matches what was
+    saved, and INPUT is restored whatever happens to Docker's chain."""
+
+    SAVED = {'PILOT-FW-IN': {'rules': ['-N PILOT-FW-IN', '-A PILOT-FW-IN -j DROP'], 'positions': [1]},
+             'PILOT-FW-DOCKER': {'rules': ['-N PILOT-FW-DOCKER', '-A PILOT-FW-DOCKER -j DROP'],
+                                 'positions': [1]}}
+
+    def replay(self, saved=None):
+        script = hfw.as_script(hfw.replay_script(self.SAVED if saved is None else saved))
+        return subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True).returncode
+
+    def test_a_clean_replay_is_rc_0(self):
+        self.assertEqual(0, self.replay())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual([1], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
+
+    def test_a_failed_final_read_is_not_success_and_input_is_still_restored(self):
+        self.edit(lambda k: k['fail_always'].append(' -S'))
+        self.assertEqual(1, self.replay())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+
+    def test_an_incomplete_final_table_is_not_success(self):
+        self.edit(lambda k: k.update(comment=OnHost.INCOMPLETE))
+        self.assertEqual(1, self.replay())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+
+    def test_a_hook_that_cannot_be_removed_is_reported(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], ['-j PILOT-FW-IN'], 'INPUT')
+        self.edit(lambda k: k['fail_always'].append('iptables -w -D INPUT'))
+        self.assertEqual(1, self.replay())
+        self.assertEqual([1, 2], self.hooks('INPUT', 'PILOT-FW-IN'))
+
+    def test_a_chain_that_cannot_be_removed_is_reported(self):
+        self.seed('PILOT-FW-DOCKER', ['-j DROP'])
+        self.edit(lambda k: k['fail_always'].append('iptables -w -X PILOT-FW-DOCKER'))
+        self.assertEqual(1, self.replay({'PILOT-FW-IN': self.SAVED['PILOT-FW-IN']}))
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+
+    def test_without_docker_input_is_restored_and_the_rc_says_so(self):
+        self.reboot(docker=False)
+        self.assertEqual(1, self.replay())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual(['PILOT-FW-IN'], self.pilot_chains())
+
+    def test_a_restore_that_loses_rules_is_reported(self):
+        self.edit(lambda k: k.update(restore_drops_last=True))
+        self.assertEqual(1, self.replay())
+
+    def test_a_restore_that_fails_leaves_the_chain_unhooked_and_says_so(self):
+        self.edit(lambda k: k['fail'].append('iptables-restore'))
+        self.assertEqual(1, self.replay())
+        self.assertEqual([], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual([1], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
+
+    def test_rollback_with_an_unreadable_pending_id_still_rolls_back(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
+        hfw.apply(self.request())
+        pending_id = pathlib.Path(self.state, 'pending.id')
+        pending_id.unlink()
+        pending_id.mkdir()  # exists, but cat cannot read it
+        self.fire_timer()
+        self.assertEqual(['-j RETURN'], self.rules('PILOT-FW-IN'))
+        self.assertEqual([INPUT_RULE, '-j PILOT-FW-IN'], self.rules('INPUT'))
+
+
+class UfwOutput(OnHost):
+    def test_only_the_two_known_first_lines_are_understood(self):
+        for raw, refused in (('Status: active\n', False), ('Status: inactive\n', False),
+                             ('', True), ('ERROR: you need to be root\n', True),
+                             ('Status: activated\n', True), ('status: active\n', True),
+                             ('WARN: ignoring\nStatus: active\n', True),
+                             ('Status: active (logging on)\n', True)):
+            with self.subTest(raw=raw):
+                self.edit(lambda k: k.update(ufw_raw=raw))
+                request = self.request(allow_ufw=raw.startswith('Status: active\n'))
+                if refused:
+                    with self.assertRaisesRegex(hfw.Refused, 'ufw status'):
+                        hfw.plan(request)
+                else:
+                    hfw.plan(request)
+
+
+def reads_the_firewall_wrongly(source):
+    """Where the helper asks iptables something other than through filter_table()."""
+    tree, problems = ast.parse(source), []
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call):
+            args = [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, 'attr', '')
+            if name == 'probe' and args[:1] and args[0].startswith('iptables'):
+                problems.append('%s: iptables state judged by probe()' % function)
+            if name in ('run', 'probe') and args[:1] == ['iptables'] \
+                    and any(a in args for a in ('-S', '-L', '-C', '--list', '--check', '--list-rules')) \
+                    and function != 'filter_table':
+                problems.append('%s: iptables is read outside filter_table()' % function)
+            if name == 'run' and isinstance(node.func, ast.Attribute) and function not in ('run', 'probe'):
+                problems.append('%s: subprocess.run called directly' % function)
+        if isinstance(node, ast.Attribute) and node.attr == 'returncode' and function not in ('run', 'probe'):
+            problems.append('%s: a return code is judged outside run()/probe()' % function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                and re.search(r'iptables(?:-\w+)? -w -[SCL]\s+[A-Za-z%$]', node.value):
+            problems.append('%s: generated shell asks about one chain before acting' % function)
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, '<module>')
+    return problems
+
+
+class IptablesIsReadOnlyThroughOnePlace(unittest.TestCase):
+    """class query-failure-read-as-absent: existence, hooks and rules come from filter_table()."""
+
+    def test_the_helper_reads_iptables_only_in_filter_table(self):
+        self.assertEqual([], reads_the_firewall_wrongly(
+            (ROOT / 'playbooks/apply/files/pilot-host-firewall.py').read_text()))
+
+    def test_generated_shell_never_asks_about_one_chain_first(self):
+        saved = {'PILOT-FW-IN': {'rules': ['-N PILOT-FW-IN'], 'positions': [1]}}
+        for chains in ({}, saved):
+            script = hfw.as_script(hfw.replay_script(chains))
+            self.assertIsNone(re.search(r'iptables(?:-\w+)? -w -[SCL]\s+[A-Za-z%$]', script), script)
+            self.assertIn('$(iptables -w -S)', script)
+
+    def test_the_guard_fires_on_what_it_must_catch(self):
+        bad = {
+            'probe': "def chain_exists(c):\n    return probe('iptables', '-w', '-S', c)\n",
+            'read elsewhere': "def live():\n    return run('iptables', '-w', '-S', 'INPUT')\n",
+            'check elsewhere': "def f():\n    return run('iptables', '-C', 'INPUT')\n",
+            'return code': "def f():\n    return subprocess.run(['iptables']).returncode == 0\n",
+            'shell precheck': "def f():\n    return 'if iptables -w -S %s >/dev/null; then'\n",
+            'shell precheck restore': "X = 'iptables-restore -w -S FOO'\n",
+        }
+        for name, source in bad.items():
+            with self.subTest(name):
+                self.assertTrue(reads_the_firewall_wrongly(source), name)
+        good = {
+            'reader': "def filter_table():\n    return run('iptables', '-w', '-S')\n",
+            'change': "def f():\n    run('iptables', '-w', '-D', 'INPUT', '-j', 'X')\n",
+            'systemd': "def f():\n    return probe('systemctl', 'stop', 'x')\n",
+            'whole table in shell': "X = 'table=$(iptables -w -S) || status=1'\n",
+            'run itself': "def run(*a):\n    return subprocess.run(a).returncode\n",
+        }
+        for name, source in good.items():
+            with self.subTest(name):
+                self.assertEqual([], reads_the_firewall_wrongly(source), name)
+
+
+class SpecRows(OnHost):
+    """C1-C3 run against the fake kernel: a read that fails or is incomplete is a 1."""
+
+    def row(self, row_id):
+        text = (ROOT / 'docs/verification/host-firewall.md').read_text()
+        command = re.search(r"^\| %s \|.*? \| 0 \| (sh -c '.*') \|$" % row_id, text, re.M).group(1)
+        return command.replace('/usr/sbin/iptables', str(self.bin / 'iptables'))
+
+    def verdict(self, row_id):
+        result = subprocess.run(['/bin/sh', '-c', self.row(row_id)], capture_output=True, text=True)
+        return result.stdout.strip()
+
+    def test_rows_pass_on_an_applied_host_and_fail_when_the_table_cannot_be_trusted(self):
+        self.change_and_confirm(self.request())
+        self.assertEqual(['0', '0', '0'], [self.verdict(r) for r in ('C1', 'C2', 'C3')])
+        for name in list(QueryFailure.BROKEN)[:2]:  # a garbled line cannot be told from a rule here
+            break_it = QueryFailure.BROKEN[name]
+            with self.subTest(name):
+                saved = self.kernel()
+                break_it(self)
+                self.assertEqual(['1', '1', '1'], [self.verdict(r) for r in ('C1', 'C2', 'C3')])
+                self.fake.write_text(json.dumps(saved))
+
+    def test_rows_still_catch_a_missing_hook(self):
+        self.change_and_confirm(self.request())
+        self.edit(lambda k: k['chains']['DOCKER-USER']['rules'].remove('-j PILOT-FW-DOCKER'))
+        self.assertEqual('1', self.verdict('C3'))
+        self.edit(lambda k: k['chains']['INPUT']['rules'].insert(0, INPUT_RULE))
+        self.assertEqual('1', self.verdict('C1'))
+        self.edit(lambda k: k['chains']['PILOT-FW-IN']['rules'].pop())
+        self.assertEqual('1', self.verdict('C2'))
+
+    def test_c3_passes_without_docker(self):
+        self.reboot(docker=False)
+        self.assertEqual('0', self.verdict('C3'))
 
 
 class Session(OnHost):

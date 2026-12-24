@@ -28,6 +28,11 @@
   `iptables -D DOCKER-USER -j PILOT-FW-DOCKER`。chain 本身留著,下一次套用會重新掛上。
 - 還原(逾時或重開機)重播的是套用前**實際**的狀態,包含每個 chain 有沒有掛上、掛在第幾條:
   console 解除後未確認的套用,時間到會回到「chain 還在、沒有掛上」,不會自行重新掛上。
+- 還原腳本結尾會讀回整張 iptables 表核對:`pilot-host-firewall.service`(或 rollback 的 transient unit)失敗代表
+  讀不到、表格不完整或與擷取不符,INPUT 的還原仍已盡力完成;用 `iptables -S` 檢查實際狀態,不要把 unit 失敗當成沒事。
+- `iptables -S` 讀不到,或 iptables-nft 因不相容的 base chain(例如 priority 不是 iptables 管理的)印出
+  `# Table filter contains incompatible base-chains` 而只列出部分內容時,計畫、套用、確認一律拒絕,
+  沒有任何變更。先用 `nft list ruleset` 處理該 base chain,再重新套用。
 - 重開機時 Docker 沒有起來(`DOCKER-USER` 不存在):不建立 `PILOT-FW-DOCKER`,`pilot-host-firewall.service`
   回報失敗;INPUT 的規則照常還原。Docker 回來後重新套用即可(計畫結果會是 changed)。
 - 停用:`-e host_firewall_state=absent`。同樣經過「排定還原 → 新連線確認」。
@@ -52,4 +57,5 @@
 | 政策正確卻一律「沒有放行 SSH」 | 目的位址存成不帶 `/32` 的字串,preflight 比對不到(往安全方向失敗) | 目的位址一律 `/32` |
 | console 解除後,下一次套用沒確認,時間到主機反而比套用前更嚴 | 還原只重播 chain 內容,一律重新掛上 INPUT 第一位 | 還原一併重播擷取到的掛載位置與數量;沒掛上的維持沒掛上 |
 | Docker 停掉或移除後,每次計畫、套用、移除都被拒絕 | 重播先建立 `PILOT-FW-DOCKER` 才掛上 `DOCKER-USER`,後者不存在;`iptables -S DOCKER-USER` 失敗就中止 | 讀不到父 chain 視為沒有掛載;重播先確認父 chain,不在就不建立並回報失敗 |
+| 全新主機上 `iptables` 查詢失敗,套用回報成功,INPUT 卻沒有保護 | 把任何查詢失敗當成「chain 不存在」,跳過主機規則 | 只讀一次整表並嚴格解析,失敗或不完整即拒絕;套用與確認都讀回核對 |
 | ufw 啟用且預設拒絕,Docker 發布的 port 仍可連 | Docker 走 `DOCKER-USER`/FORWARD,不經 ufw 的 INPUT 規則 | pilot 另管 `PILOT-FW-DOCKER` |

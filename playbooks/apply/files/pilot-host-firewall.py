@@ -248,47 +248,64 @@ def run(*argv, **kwargs):
 
 
 def probe(*argv):
+    """Best effort for things that are not the firewall (systemd); never for iptables."""
     return subprocess.run(argv, capture_output=True, text=True).returncode == 0
 
 
-def chain_exists(chain):
-    return probe('iptables', '-w', '-S', chain)
+def filter_table():
+    """The one place pilot reads the firewall: {chain: ['-A <chain> ...', ...]}.
+
+    The whole filter table is read at once and parsed strictly. A failed read, a
+    line pilot cannot read (iptables-nft prints a comment line and an incomplete
+    table when the filter table holds base chains it cannot represent) or a table
+    without INPUT is refused: what exists, where it is hooked and what it holds
+    are derived only from a read that succeeded, never from a failed query.
+    """
+    table = {}
+    for line in run('iptables', '-w', '-S').splitlines():
+        policy = re.fullmatch(r'-P (\S+) (?:ACCEPT|DROP)', line)
+        declared = re.fullmatch(r'-N (\S+)', line)
+        rule = re.fullmatch(r'-A (\S+) .*', line)
+        if policy or declared:
+            table[(policy or declared).group(1)] = []
+        else:
+            require(rule and rule.group(1) in table,
+                    'iptables printed a line pilot cannot read, so the table may be incomplete: %r'
+                    % line[:100])
+            table[rule.group(1)].append(line)
+    require('INPUT' in table, 'iptables does not list the INPUT chain; refusing to change the firewall')
+    return table
 
 
-def parent_rules(parent):
-    """The rules of a parent chain; none when it does not exist (Docker stopped or removed)."""
-    if not chain_exists(parent):
-        return []
-    return [line for line in run('iptables', '-w', '-S', parent).splitlines() if line.startswith('-A ')]
+def hook_positions(table, chain, parent):
+    """1-based positions among the parent's rules where it jumps to chain; [] without a parent."""
+    return [n for n, rule in enumerate(table.get(parent, []), 1) if rule == '-A %s -j %s' % (parent, chain)]
 
 
-def live():
+def live(table=None):
     """What the kernel holds for pilot: each chain's rules and where its parent hooks it.
 
     positions are 1-based among the parent's rules; [] is a chain that exists but
-    is not hooked (for example released from the console).
+    is not hooked (for example released from the console, or its parent is gone).
     """
-    state = {}
-    for chain, parent in CHAINS:
-        if not chain_exists(chain):
-            continue
-        hook = '-A %s -j %s' % (parent, chain)
-        state[chain] = {'rules': run('iptables', '-w', '-S', chain).splitlines(),
-                        'positions': [n for n, rule in enumerate(parent_rules(parent), 1) if rule == hook]}
-    return state
+    table = filter_table() if table is None else table
+    return {chain: {'rules': ['-N ' + chain] + table[chain],
+                    'positions': hook_positions(table, chain, parent)}
+            for chain, parent in CHAINS if chain in table}
 
 
-def unhook(chain, parent):
-    while chain_exists(parent) and probe('iptables', '-w', '-D', parent, '-j', chain):
-        pass
+def unhook(table, chain, parent):
+    for _ in hook_positions(table, chain, parent):
+        run('iptables', '-w', '-D', parent, '-j', chain)
 
 
 def install(ruleset):
     """Make the kernel match ruleset; None removes everything pilot owns."""
+    table = filter_table()
     for chain, parent in CHAINS:
-        if ruleset is None or not chain_exists(parent):
-            unhook(chain, parent)
-            if chain_exists(chain):
+        if ruleset is None or parent not in table:
+            unhook(table, chain, parent)
+            if chain in table:
                 run('iptables', '-w', '-F', chain)
                 run('iptables', '-w', '-X', chain)
             continue
@@ -296,8 +313,25 @@ def install(ruleset):
         body = ['*filter', ':%s - [0:0]' % chain]
         body += ['-A %s %s' % (chain, rule) for rule in chain_rules(ruleset, chain)]
         run('iptables-restore', '-w', '--noflush', input='\n'.join(body + ['COMMIT', '']))
-        unhook(chain, parent)
+        unhook(table, chain, parent)
         run('iptables', '-w', '-I', parent, '1', '-j', chain)
+
+
+def verify_installed(ruleset):
+    """Read the kernel back and require what install() was meant to leave; returns the table."""
+    table = filter_table()
+    for chain, parent in CHAINS:
+        hooks = hook_positions(table, chain, parent)
+        if ruleset is None or parent not in table:
+            require(chain not in table and not hooks,
+                    'chain %s is still present or hooked after removal' % chain)
+            continue
+        require(chain in table, 'chain %s is missing after the change' % chain)
+        require(hooks == [1], 'chain %s is hooked at %s, expected once at the first position' % (chain, hooks))
+        want = chain_rules(ruleset, chain)
+        require(len(table[chain]) == len(want) and table[chain][-1] == '-A %s %s' % (chain, want[-1]),
+                'chain %s does not hold the %d rules just installed, ending in its drop' % (chain, len(want)))
+    return table
 
 
 def snapshot():
@@ -305,36 +339,56 @@ def snapshot():
     return live()
 
 
-def drop_chain(chain):
-    return ['if iptables -w -S %s >/dev/null 2>&1; then' % chain,
-            '    iptables -w -F %s && iptables -w -X %s || status=1' % (chain, chain),
-            'fi']
+def verify_lines(chains):
+    """Shell run last by every replay: read the table once, and say honestly if it is not as saved."""
+    lines = ['table=$(iptables -w -S) || status=1',
+             "printf '%s\\n' \"$table\" | grep -Eq '^-P INPUT (ACCEPT|DROP)$' || status=1",
+             "if printf '%s\\n' \"$table\" | grep -qv -E '^-[PNA] '; then status=1; fi"]
+    for chain, parent in CHAINS:
+        saved = chains.get(chain)
+        declared = "printf '%%s\\n' \"$table\" | grep -qx -- '-N %s'" % chain
+        hooks = "$(printf '%%s\\n' \"$table\" | grep -c -x -- '-A %s -j %s')" % (parent, chain)
+        if saved is None:
+            lines += ['if %s; then status=1; fi' % declared,
+                      '[ "%s" = 0 ] || status=1' % hooks]
+            continue
+        rules = sum(1 for r in saved['rules'] if r.startswith('-A '))
+        lines += ['%s || status=1' % declared,
+                  '[ "$(printf \'%%s\\n\' "$table" | grep -c -- \'^-A %s \')" = %d ] || status=1' % (chain, rules),
+                  '[ "%s" = %d ] || status=1' % (hooks, len(saved['positions']))]
+    return lines
 
 
 def replay_script(chains):
-    """Shell that puts back exactly these chains, each hooked where it was (or not at all).
+    """Shell that puts back these chains, each hooked where it was (or not at all).
 
     Rollback and boot run this text and never recompile the policy, so a bug in
-    the compiler being rolled back cannot break the way back. A chain that was
-    not hooked stays unhooked. If a chain cannot be restored (or its parent chain
-    is gone, as when Docker is not running) none is left behind and status is 1.
+    the compiler being rolled back cannot break the way back. Every chain is
+    attempted whatever happened to the others (INPUT never depends on Docker). A
+    chain that was not hooked stays unhooked; one that cannot be hooked is removed
+    again. Nothing here asks "does the chain exist" before acting: the script ends
+    by reading the whole table once, and status is 1 unless that read succeeds and
+    matches what was saved, so a failed query can never look like success.
     """
     lines = ['status=0']
     for chain, parent in CHAINS:
-        lines.append('while iptables -w -D %s -j %s 2>/dev/null; do :; done' % (parent, chain))
+        unhook = 'while iptables -w -D %s -j %s 2>/dev/null; do :; done' % (parent, chain)
+        lines.append(unhook)
         saved = chains.get(chain)
         if saved is None:
-            lines += drop_chain(chain)
+            lines += ['iptables -w -F %s 2>/dev/null' % chain, 'iptables -w -X %s 2>/dev/null' % chain]
             continue
         body = [':%s - [0:0]' % chain] + [r for r in saved['rules'] if r.startswith('-A ')]
-        lines += ['if iptables -w -S %s >/dev/null 2>&1; then' % parent,
-                  "    if iptables-restore -w --noflush <<'PILOT_RULES'", '*filter'] + body
-        lines += ['COMMIT', 'PILOT_RULES', '    then', '        :']
-        lines += ['        iptables -w -I %s %d -j %s || iptables -w -A %s -j %s || status=1'
+        lines += ["if iptables-restore -w --noflush <<'PILOT_RULES'", '*filter'] + body
+        lines += ['COMMIT', 'PILOT_RULES', 'then', '    hooked=1']
+        lines += ['    iptables -w -I %s %d -j %s || iptables -w -A %s -j %s || hooked=0'
                   % (parent, position, chain, parent, chain) for position in saved['positions']]
-        lines += ['    else', '        status=1', '    fi', 'else', '    status=1']
-        lines += ['    ' + line for line in drop_chain(chain)] + ['fi']
-    return '\n'.join(lines) + '\n'
+        lines += ['    if [ "$hooked" = 0 ]; then',
+                  '        status=1',
+                  '        ' + unhook,
+                  '        iptables -w -F %s 2>/dev/null; iptables -w -X %s 2>/dev/null' % (chain, chain),
+                  '    fi', 'else', '    status=1', 'fi']
+    return '\n'.join(lines + verify_lines(chains)) + '\n'
 
 
 def as_script(body):
@@ -384,10 +438,10 @@ def discard(name):
         pass
 
 
-def converged(ruleset, committed):
+def converged(ruleset, committed, table):
     """True when the confirmed ruleset equals the desired one and is still live."""
     if ruleset is None:
-        return committed is None and not live()
+        return committed is None and not live(table)
     if committed is None or committed['ruleset'] != ruleset:
         return False
     try:
@@ -398,8 +452,8 @@ def converged(ruleset, committed):
         return False
     # A chain whose parent is gone is not expected (install drops it); one the
     # confirmed state still lists is stale, and applying again rewrites boot.sh.
-    expected = {c for c, parent in CHAINS if chain_exists(parent)}
-    now = live()
+    expected = {c for c, parent in CHAINS if parent in table}
+    now = live(table)
     return set(now) == expected and set(committed['live']) == expected and all(
         now[c]['positions'] == [1] and now[c]['rules'] == committed['live'][c]['rules']
         for c in expected)
@@ -462,7 +516,11 @@ def docker_bridges():
 def ufw_active():
     if not shutil.which('ufw'):
         return False
-    return 'Status: active' in run('ufw', 'status', env=dict(os.environ, LC_ALL='C')).splitlines()
+    lines = run('ufw', 'status', env=dict(os.environ, LC_ALL='C')).splitlines()
+    first = lines[0] if lines else ''
+    require(first in ('Status: active', 'Status: inactive'),
+            'ufw status did not start with Status: active or Status: inactive: %r' % first[:80])
+    return first == 'Status: active'
 
 
 def check_ufw(request):
@@ -484,6 +542,7 @@ def desired(request):
 def plan(request):
     client, server, port, _ = ssh_session()
     check_ufw(request)
+    table = filter_table()  # a firewall that cannot be read is not "converged"
     ruleset, warnings = desired(request)
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)
@@ -492,7 +551,7 @@ def plan(request):
         warnings = warnings + [
             'management address %s is dynamic (DHCP): if it changes, rules naming it no longer match; '
             'use a cidrs endpoint or a static address' % server]
-    return {'changed': not converged(ruleset, committed),
+    return {'changed': not converged(ruleset, committed, table),
             'management': '%s -> %s tcp/%d' % (client, server, port),
             'rules': [] if ruleset is None else chain_rules(ruleset, 'PILOT-FW-IN'),
             'warnings': warnings,
@@ -514,7 +573,11 @@ def apply(request):
         '#!/bin/sh',
         'exec 9>%s' % path('lock'),
         'flock 9',
-        '[ "$(cat %s 2>/dev/null)" = %s ] || exit 0' % (path('pending.id'), change_id),
+        # Gone or another change's id: confirmed or superseded. Unreadable proves nothing: roll back.
+        'if [ -e %s ]; then' % path('pending.id'),
+        '    current=$(cat %s 2>/dev/null) || current=unreadable' % path('pending.id'),
+        '    [ "$current" = unreadable ] || [ "$current" = %s ] || exit 0' % change_id,
+        'else exit 0; fi',
         way_back + 'rm -f %s %s' % (path('pending.json'), path('pending.id')),
         'exit $status', '']))
     # A stale unit from an earlier rollback would make systemd-run refuse.
@@ -530,6 +593,7 @@ def apply(request):
         raise
     try:
         install(ruleset)
+        verify_installed(ruleset)
     except Refused:
         run('/bin/sh', '-c', as_script(way_back))
         disarm()
@@ -551,11 +615,13 @@ def confirm(change_id):
     require(started > pending['applied'],
             'this SSH session was opened before the change; only a new connection proves access')
     ruleset = pending['ruleset']
+    if ruleset is not None:
+        check_management_path(ruleset, client, server, port)
+    table = verify_installed(ruleset)  # a refusal leaves the change pending for the timer
     if ruleset is None:
         discard('committed.json')
     else:
-        check_management_path(ruleset, client, server, port)
-        chains = snapshot()
+        chains = live(table)
         write_text('boot.sh', as_script(replay_script(chains)))
         store('committed.json', {'ruleset': ruleset, 'live': chains, 'server': server})
     if ruleset is None:
