@@ -20,6 +20,7 @@
 #       --verify docs/verification/pilot-access-directory.md=pilot-access-directory \
 #       --verify docs/verification/pilot-access-target-policy.md=pilot-access-target-policy \
 #       -- -e stage=sandbox -e freeipa_client_sssd_password_expiry_policy=renew \
+#       -e freeipa_server_fqdn=ipa1.ipa.pilot.internal \
 #       -e @<vault with ipa_admin_password and the two session-store keys> \
 #       -e directory_id=pa-dir1 -e pilot_binary_path=dist/pilot-linux-amd64 \
 #       -e pilot_access_directory_binary_path=dist/pilot-access-directory-linux-amd64
