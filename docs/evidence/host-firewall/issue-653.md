@@ -674,7 +674,7 @@ trace 確認注入確實發生(K8 不注入)。「切換」指 `current` symlink
 | 孤兒 `PILOT-FW-DOCKER` | `--check`、apply、再 apply `changed=0`、`absent` 成功 |
 | ufw 啟用中套用 | 拒絕 |
 | `host_firewall_allow_ufw=true` 確認後重開機、再套 v2 不確認 | pilot hook 在 INPUT 第一條;逾時後相同,`ufw status` 不變 |
-| ufw 啟用中 `absent` 兩次 | 成功,第二次 `changed=0`,unit、helper、狀態目錄不存在 |
+| ufw 啟用中 `absent` 兩次 | 成功,第二次 `changed=0`,helper、狀態目錄不存在,沒有 pilot 規則 |
 | 全新安裝的主機套 v1、不確認 | 逾時後與重開機後都和套用前相同,沒有 pilot 規則 |
 | 有 pending 時再 apply | 拒絕(rc 2);逾時後與 v1 相同 |
 | 已確認版本自己的 `rollback.sh` 事後執行(舊 timer) | rc 0,規則不變 |
@@ -719,10 +719,12 @@ trace 確認注入確實發生(K8 不注入)。「切換」指 `current` symlink
 首次安裝情境一開始在 `absent` 後直接呼叫已被移除的 helper,改成先放回 helper 與 unit 再跑。
 混合主機情境結尾 `iptables -S OPERATOR`(chain 已不存在)印 `Incompatible with this kernel.`;
 同一台 VM 在沒有跑過 pilot 的開機週期裡查任何不存在的 chain 也印同一句,重開機後恢復為
-`No chain/target/match by that name.`,整表 `iptables -S` rc 0 且沒有警告行。
+`No chain/target/match by that name.`,整表 `iptables -S` rc 0 且沒有警告行(這幾次查詢的輸出沒有另存檔)。
 
 ## Not covered / limits (fill in)
 
+- K8 沒有記錄重開機前後的 boot id,輸出本身不能單獨證明主機確實重開。
+- ufw 啟用中的 `absent` 情境只直接檢查了 helper、狀態目錄與 pilot 規則,沒有另查 unit 檔。
 - 只驗證 Ubuntu 24.04 單一主機與 iptables-nft;沒有多主機 `serial: 1`、沒有 iptables-legacy 後端。
 - 注入只在系統呼叫層(rename/symlink/unlink 的 ENOSPC 與 SIGKILL)與一次 `sysrq b`;沒有真的塞滿磁碟,沒有模擬磁碟未落盤的寫入重排。
 - 在寫出 `pending` 指標之後、啟動 rollback timer 之前被殺,下一次 apply 會拒絕到重開機為止(審查列為 P3,本 PR 未改,也未在 VM 上重現)。
