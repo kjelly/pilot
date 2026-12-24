@@ -66,8 +66,8 @@ ufw 或手動 iptables 的放行規則不會生效。
 
 | ID  | Category | Check | Expected | Command |
 |-----|----------|-------|----------|---------|
-| C1 | network | pilot chain 是 INPUT 第一條(讀不到或表格不完整視為失敗) | 0 | sh -c 't=$(/usr/sbin/iptables -S INPUT) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; else test "$(printf "%s\n" "$t" | grep -m1 "^-A ")" = "-A INPUT -j PILOT-FW-IN" && echo 0 || echo 1; fi' |
-| C2 | network | pilot chain 最後預設拒絕(讀不到或表格不完整視為失敗) | 0 | sh -c 't=$(/usr/sbin/iptables -S PILOT-FW-IN) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; else test "$(printf "%s\n" "$t" | tail -n 1)" = "-A PILOT-FW-IN -j DROP" && echo 0 || echo 1; fi' |
+| C1 | network | pilot chain 是 INPUT 第一條(整表讀不到或不完整視為失敗) | 0 | sh -c 'test -x /usr/sbin/iptables || { echo 1; exit; }; t=$(/usr/sbin/iptables -S) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; else test "$(printf "%s\n" "$t" | grep -m1 -E "^-A INPUT( |$)")" = "-A INPUT -j PILOT-FW-IN" && echo 0 || echo 1; fi' |
+| C2 | network | pilot chain 最後預設拒絕(整表讀不到或不完整視為失敗) | 0 | sh -c 'test -x /usr/sbin/iptables || { echo 1; exit; }; t=$(/usr/sbin/iptables -S) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; else test "$(printf "%s\n" "$t" | grep -E "^-A PILOT-FW-IN( |$)" | tail -n 1)" = "-A PILOT-FW-IN -j DROP" && echo 0 || echo 1; fi' |
 | C3 | network | 有 Docker 時 DOCKER-USER 掛上 pilot chain(整表讀不到或不完整視為失敗) | 0 | sh -c 'test -x /usr/sbin/iptables || { echo 1; exit; }; t=$(/usr/sbin/iptables -S) || { echo 1; exit; }; if printf "%s\n" "$t" | grep -q "^#"; then echo 1; elif printf "%s\n" "$t" | grep -qx -- "-N DOCKER-USER"; then printf "%s\n" "$t" | grep -qx -- "-A DOCKER-USER -j PILOT-FW-DOCKER" && echo 0 || echo 1; else echo 0; fi' |
 | C4 | service | 開機載入 unit 已啟用 | 0 | sh -c 'systemctl is-enabled --quiet pilot-host-firewall.service && echo 0 || echo 1' |
 | C5 | file | 開機重播腳本存在 | 0 | sh -c 'test -s /var/lib/pilot/host-firewall/boot.sh && echo 0 || echo 1' |
@@ -99,4 +99,4 @@ ufw 或手動 iptables 的放行規則不會生效。
 |------|----|--------------|
 | 2026-12-23 | #653 | 初版 |
 | 2026-12-24 | #653 | §1.7 第 3、6 項與 §5:還原與開機重播包含掛載狀態,父 chain 不存在時不建立 chain;checklist 與 Expected 不變 |
-| 2026-12-25 | #653 | C1–C3 只會更嚴:`iptables` 讀取失敗,或 iptables-nft 因不相容的 base chain 印出註解行(表格不完整)時回 1,C3 改讀整表;Expected 不變。§1.7 第 3、5 項:helper 讀不到或讀到不完整的表格一律拒絕,套用與確認會讀回核對,還原腳本結尾讀回核對 |
+| 2026-12-25 | #653 | C1–C3 只會更嚴:`iptables` 讀取失敗,或 iptables-nft 因不相容的 base chain 印出註解行(表格不完整)時回 1;C1、C2、C3 一律讀整表 `iptables -S`(C1 取第一條 `-A INPUT`、C2 取最後一條 `-A PILOT-FW-IN`);Expected 不變。更正:前一版 C1、C2 讀單一 chain(`iptables -S INPUT`、`-S PILOT-FW-IN`),但真實 iptables-nft 只有整表讀取會印該註解行,單一 chain 讀取不印(rc 0、沒有註解),所以表格不完整時 C1、C2 會誤回 0;原本的測試用的假 kernel 讓單一 chain 也印註解,與真機不符,已改成與真機一致。§1.7 第 3、5 項:helper 讀不到或讀到不完整的表格一律拒絕,套用與確認會讀回核對,還原腳本結尾讀回核對 |

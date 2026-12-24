@@ -262,8 +262,9 @@ if name == 'iptables':
         done(1, err='iptables: No chain/target/match by that name.\n')
     chain = args[1]
     if op == '-S':
+        # real iptables-nft prints the incompatible-base-chains comment only for the whole table
         head = '-P %%s ACCEPT' %% chain if chains[chain]['builtin'] else '-N ' + chain
-        done(0, '\n'.join(([st['comment']] if st['comment'].startswith('#') else []) + [head] + ['-A %%s %%s' %% (chain, r) for r in chains[chain]['rules']]) + '\n')
+        done(0, '\n'.join([head] + ['-A %%s %%s' %% (chain, r) for r in chains[chain]['rules']]) + '\n')
     if op == '-D':
         rule = ' '.join(args[2:])
         if rule not in chains[chain]['rules']:
@@ -1047,6 +1048,35 @@ class SpecRows(OnHost):
     def test_c3_passes_without_docker(self):
         self.reboot(docker=False)
         self.assertEqual('0', self.verdict('C3'))
+
+    def test_the_fake_kernel_prints_the_incomplete_comment_only_for_the_whole_table(self):
+        # real iptables-nft: `iptables -S` prints it, `iptables -S <chain>` does not (rc 0, no comment)
+        self.change_and_confirm(self.request())
+        self.edit(lambda k: k.update(comment=self.INCOMPLETE))
+        whole = subprocess.run([str(self.bin / 'iptables'), '-S'], capture_output=True, text=True)
+        one = subprocess.run([str(self.bin / 'iptables'), '-S', 'INPUT'], capture_output=True, text=True)
+        self.assertIn('#', whole.stdout)
+        self.assertEqual((0, False), (one.returncode, '#' in one.stdout))
+
+    def test_rows_read_the_whole_table_so_an_incomplete_one_is_a_one(self):
+        text = (ROOT / 'docs/verification/host-firewall.md').read_text()
+        for row_id in ('C1', 'C2', 'C3'):
+            command = re.search(r"^\| %s \|.*? \| 0 \| (sh -c '.*') \|$" % row_id, text, re.M).group(1)
+            self.assertNotRegex(command, r'iptables -S [A-Z]', row_id)
+
+    def test_rows_on_the_real_captures(self):
+        for name, table, want in (('pilot installed', LEGIT_PILOT, ['0', '0']),
+                                  ('not installed', LEGIT, ['1', '1']),
+                                  ('incomplete', "# Table `filter' contains incompatible base-chains, use 'nft' tool to list them.\n" + LEGIT_PILOT, ['1', '1'])):
+            with self.subTest(name):
+                fake = self.bin / 'iptables-capture'
+                fake.write_text('#!/bin/sh\ncat <<"EOF"\n' + table + 'EOF\n')
+                fake.chmod(0o755)
+                got = []
+                for row_id in ('C1', 'C2'):
+                    command = self.row(row_id).replace(str(self.bin / 'iptables'), str(fake))
+                    got.append(subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True).stdout.strip())
+                self.assertEqual(want, got)
 
 
 CAPTURES = ROOT / 'internal/spec/testdata/host-firewall'
