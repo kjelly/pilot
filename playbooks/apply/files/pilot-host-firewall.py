@@ -265,7 +265,7 @@ def filter_table():
     for line in run('iptables', '-w', '-S').splitlines():
         policy = re.fullmatch(r'-P (\S+) (?:ACCEPT|DROP)', line)
         declared = re.fullmatch(r'-N (\S+)', line)
-        rule = re.fullmatch(r'-A (\S+) .*', line)
+        rule = re.fullmatch(r'-A (\S+)(?: .*)?', line)  # a rule with no match and no target is just -A CHAIN
         if policy or declared:
             table[(policy or declared).group(1)] = []
         else:
@@ -354,7 +354,7 @@ def verify_lines(chains):
             continue
         rules = sum(1 for r in saved['rules'] if r.startswith('-A '))
         lines += ['%s || status=1' % declared,
-                  '[ "$(printf \'%%s\\n\' "$table" | grep -c -- \'^-A %s \')" = %d ] || status=1' % (chain, rules),
+                  '[ "$(printf \'%%s\\n\' "$table" | grep -Ec -- \'^-A %s( |$)\')" = %d ] || status=1' % (chain, rules),
                   '[ "%s" = %d ] || status=1' % (hooks, len(saved['positions']))]
     return lines
 

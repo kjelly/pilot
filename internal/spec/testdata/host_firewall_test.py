@@ -1049,6 +1049,146 @@ class SpecRows(OnHost):
         self.assertEqual('0', self.verdict('C3'))
 
 
+CAPTURES = ROOT / 'internal/spec/testdata/host-firewall'
+LEGIT = (CAPTURES / 'iptables-S-legit.txt').read_text()
+LEGIT_PILOT = (CAPTURES / 'iptables-S-legit-pilot.txt').read_text()
+LEGIT_POLICY = '''
+schema_version: 1
+default_inbound: deny
+endpoints:
+  lab: {cidrs: [192.168.122.0/24]}
+  node: {hosts: [192.168.122.11]}
+services:
+  ssh: {tcp: [22]}
+  app: {tcp: [8000, 8443]}
+allow:
+  - {id: ssh, from: [lab], to: [node], services: [ssh]}
+  - {id: app, from: [lab], to: [node], services: [app]}
+'''
+
+
+def read_as(text):
+    """filter_table() as if `iptables -w -S` had printed text."""
+    with mock.patch.object(hfw, 'run', return_value=text) as run:
+        table = hfw.filter_table()
+    run.assert_called_once_with('iptables', '-w', '-S')
+    return table
+
+
+class RealTables(unittest.TestCase):
+    """The accept side of the parser, from real iptables-nft output (Docker, ufw, third-party
+    chains, quoted comments, `!`, `-j LOG`, a rule with no match and no target). A parser that
+    refuses a legal host is as wrong as one that accepts a partial table."""
+
+    def test_both_captures_parse_into_every_chain_and_rule(self):
+        for name, text in (('without pilot', LEGIT), ('with pilot', LEGIT_PILOT)):
+            with self.subTest(name):
+                table = read_as(text)
+                names = [l.split()[1] for l in text.splitlines() if l.startswith(('-P ', '-N '))]
+                rules = [l for l in text.splitlines() if l.startswith('-A ')]
+                self.assertEqual(sorted(names), sorted(table))
+                self.assertEqual(sorted(rules), sorted(r for lines in table.values() for r in lines))
+                for chain, lines in table.items():
+                    self.assertTrue(all(l == '-A ' + chain or l.startswith('-A %s ' % chain) for l in lines))
+
+    def test_the_odd_rules_survive_unchanged(self):
+        table = read_as(LEGIT)
+        self.assertEqual('-A INPUT', table['INPUT'][-1])
+        self.assertEqual(7, len(table['INPUT']))
+        self.assertEqual('-A OPERATOR -m comment --comment "keep these words; \\"quoted\\" ! -j x" -j RETURN',
+                         table['OPERATOR'][0])
+        self.assertIn('-A DOCKER ! -i docker0 -o docker0 -j DROP', table['DOCKER'])
+        self.assertIn('-A ufw-after-logging-input -m limit --limit 3/min --limit-burst 10 '
+                      '-j LOG --log-prefix "[UFW BLOCK] "', table['ufw-after-logging-input'])
+        self.assertEqual(['FORWARD', 'INPUT', 'OPERATOR', 'OUTPUT'],
+                         sorted(c for c in table if c.isupper() and not c.startswith('DOCKER')))
+
+    def test_hooks_are_found_in_the_real_table(self):
+        table = read_as(LEGIT_PILOT)
+        self.assertEqual([1], hfw.hook_positions(table, 'PILOT-FW-IN', 'INPUT'))
+        self.assertEqual([1], hfw.hook_positions(table, 'PILOT-FW-DOCKER', 'DOCKER-USER'))
+        self.assertEqual({'PILOT-FW-IN': [1], 'PILOT-FW-DOCKER': [1]},
+                         {c: v['positions'] for c, v in hfw.live(table).items()})
+        self.assertEqual('-N PILOT-FW-IN', hfw.live(table)['PILOT-FW-IN']['rules'][0])
+        plain = read_as(LEGIT)
+        self.assertEqual([], hfw.hook_positions(plain, 'PILOT-FW-IN', 'INPUT'))
+        self.assertEqual({}, hfw.live(plain))
+
+    def ruleset(self):
+        return hfw.compile_policy(hfw.load_policy(LEGIT_POLICY), ['192.168.122.11'],
+                                  ['br-10d2d84f1e15', 'docker0'])
+
+    def test_the_helper_writes_what_the_real_capture_shows(self):
+        # iptables-nft prints `--ctorigdst 1.2.3.4` for the /32 pilot writes; nothing else differs
+        table = read_as(LEGIT_PILOT)
+        for chain in ('PILOT-FW-IN', 'PILOT-FW-DOCKER'):
+            written = ['-A %s %s' % (chain, r.replace('/32 --ctorigdstport', ' --ctorigdstport'))
+                       for r in hfw.chain_rules(self.ruleset(), chain)]
+            self.assertEqual(written, table[chain])
+
+    def test_verify_installed_accepts_the_real_capture_and_only_that_state(self):
+        with mock.patch.object(hfw, 'run', return_value=LEGIT_PILOT):
+            self.assertIn('PILOT-FW-IN', hfw.verify_installed(self.ruleset()))
+            with self.assertRaisesRegex(hfw.Refused, 'still present'):
+                hfw.verify_installed(None)
+        with mock.patch.object(hfw, 'run', return_value=LEGIT):
+            hfw.verify_installed(None)
+            with self.assertRaisesRegex(hfw.Refused, 'missing'):
+                hfw.verify_installed(self.ruleset())
+
+
+class RealTablesInShell(unittest.TestCase):
+    """The shell a replay ends with, run by /bin/sh against a fake iptables that prints a capture."""
+
+    def setUp(self):
+        top = tempfile.TemporaryDirectory()
+        self.addCleanup(top.cleanup)
+        self.top = pathlib.Path(top.name)
+        (self.top / 'bin').mkdir()
+
+    def replay(self, capture, saved):
+        (self.top / 'table.txt').write_text(capture)
+        fake = self.top / 'bin' / 'iptables'
+        fake.write_text('#!/bin/sh\ncase "$*" in\n  *-S) cat %s ;;\n  *\" -D \"*) exit 1 ;;\n  *) exit 0 ;;\nesac\n'
+                        % (self.top / 'table.txt'))
+        restore = self.top / 'bin' / 'iptables-restore'
+        restore.write_text('#!/bin/sh\ncat >/dev/null\n')
+        for tool in (fake, restore):
+            tool.chmod(0o755)
+        script = hfw.as_script(hfw.replay_script(saved))
+        return subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True,
+                              env={'PATH': '%s/bin:/usr/bin:/bin' % self.top}).returncode
+
+    def saved(self, text):
+        return hfw.live(read_as(text))
+
+    def test_a_replay_that_matches_the_real_capture_succeeds(self):
+        self.assertEqual(0, self.replay(LEGIT_PILOT, self.saved(LEGIT_PILOT)))
+        self.assertEqual(0, self.replay(LEGIT, {}))
+
+    def test_every_difference_from_the_saved_state_is_reported(self):
+        saved = self.saved(LEGIT_PILOT)
+        drop_a_rule = json.loads(json.dumps(saved))
+        drop_a_rule['PILOT-FW-IN']['rules'].pop(2)
+        unhooked = json.loads(json.dumps(saved))
+        unhooked['PILOT-FW-DOCKER']['positions'] = []
+        self.assertEqual(1, self.replay(LEGIT_PILOT, drop_a_rule))
+        self.assertEqual(1, self.replay(LEGIT_PILOT, unhooked))
+        self.assertEqual(1, self.replay(LEGIT, saved))  # saved, but the kernel shows no pilot
+        self.assertEqual(1, self.replay(LEGIT_PILOT, {}))  # nothing saved, but pilot is there
+
+    def test_a_rule_with_no_trailing_text_is_counted_the_same_by_python_and_shell(self):
+        # derived from the real capture: one bare rule added to a pilot chain
+        table = LEGIT_PILOT.replace('-A PILOT-FW-IN -j DROP\n', '-A PILOT-FW-IN -j DROP\n-A PILOT-FW-IN\n')
+        self.assertNotEqual(table, LEGIT_PILOT)
+        saved = self.saved(table)
+        self.assertEqual('-A PILOT-FW-IN', saved['PILOT-FW-IN']['rules'][-1])
+        self.assertEqual(0, self.replay(table, saved))
+        without = json.loads(json.dumps(saved))
+        without['PILOT-FW-IN']['rules'].pop()
+        self.assertEqual(1, self.replay(table, without))
+
+
 class Session(OnHost):
     def test_the_session_is_the_nearest_sshd_and_the_ssh_connection(self):
         self.session(started=4321, client='10.0.0.7', server='192.0.2.5', port=2222)
