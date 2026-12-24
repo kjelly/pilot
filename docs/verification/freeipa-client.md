@@ -117,15 +117,16 @@ SSH key（或 GSSAPI）登入、但 FreeIPA 密碼已過期的人在拿到 shell
 - A06 的結果要知道：停用的帳號與 HBAC 拒絕的帳號在 `renew` 下沒有 `passwd` 提示、被直接拒絕；`krbPrincipalExpiration`
   已過期的帳號會走到 `passwd` 提示，但 FreeIPA 拒絕改密碼（即使舊密碼正確），所以沒有 shell、密碼不變。
   同一個帳號在 `off`（原本行為）下用 key 登入會拿到 shell，所以 `renew` 比原本嚴格，但不是在提示之前拒絕（#266）。
-- A10 的結果：對 gateway、directory、target 三台套用 `renew` 後，密碼有效時 portal、Directory TUI 與 e2e 的 `disabled`、
-  `recording` 階段通過（`strict` 見下）；密碼過期時 TTY 登入由 `passwd` 取代 ForceCommand（沒有 `pilot-session`／
-  `pilot-directory-session` 行程），沒有 TTY 的登入、遠端命令與經 gateway 的 ssh／sftp 都失敗並帶 "Password change required
-  but no TTY available"，沒有任何 gateway 事件、session store 紀錄或 target 登入產生，所以沒有繞過 recording 的 session；改完密碼
-  後可重新登入。沒有密碼的 portal 帳號在 `renew` 下被拒絕（同 A17，對照主機可登入）。
-  **這個 PR 沒有解除 preflight 對這三個群組的 `renew` 拒絕**：evidence 是用另一份不含這三個群組的 inventory 套用 `renew` 取得的，
-  解除拒絕要改 playbook 並重做證據，留給後續 PR。e2e `strict` 階段沒有穩定通過：
-  TP07 轉發探針偶發失敗（有、無 `always` 都會，#272），`AG72-pilot-connect` 在使用者留有 Kerberos ticket 時失敗（#272）；
-  已建立的 SSH 連線（ControlPersist）在密碼被 reset 後仍可用到結束（#270）。
+- A10（gateway、directory、target-policy 主機）：v1.18 起可以直接設定 `renew`，preflight 不再拒絕這三個群組。
+  - 密碼有效：portal、Directory TUI、transport 與 recording 照常。
+  - 密碼過期、有 TTY：sshd 以 `passwd` 取代 ForceCommand，不會進 portal 或 Directory；改完斷線，重新登入後可用。
+  - 密碼過期、沒有 TTY（遠端命令、經 gateway 的 ssh／sftp／scp／rsync）：失敗並帶
+    "Password change required but no TTY available"。使用者要先用有 TTY 的登入改密碼（`ssh -t <gateway>`）。
+  - 兩種情況都不會產生 gateway 事件、session store 紀錄或 target 登入，所以沒有繞過 recording 的 session。
+  - 沒有密碼的 portal 帳號（只發布 SSH key）在 `renew` 下被拒絕（同 A17）：啟用前要先給它們密碼。
+  - 已建立的 SSH 連線（ControlPersist）不會重新驗證：密碼過期或被 reset 後仍可用到連線結束，由 target 自己的 PAM 檢查擋下，
+    所以 target 也要設 `renew`（#270，`docs/runbooks/pilot-access-transport.md`）。
+  - 實跑結果與 candidate 只看上面的 gateway evidence。
 - A12 的結果：兩台 server 都在、primary 停止（replica 提供服務）、replica 停止時，有效密碼的 key 登入都可用；
   兩台都停止時，已快取的有效密碼使用者仍可用 key 登入，已快取的過期使用者沒有 shell（有 TTY 時停在
   `Current Password:`，改密碼回 "System is offline, password change not possible"），沒看過的使用者被拒絕；server 恢復後
@@ -829,3 +830,4 @@ subprocess timeout——均與 freeipa-client DNS 無關，非本次改動造成
 | 2026-11-05 | v1.15 | Checklist 不變（C1–C18）。實作 C13／C14 的 apply：`freeipa-client-apply.yml` 新增 `always` 的輸入 gate（值、Ubuntu 24.04、`renew` 不在 gateway／directory／target-policy 主機）、快照→preflight→整行寫入→`sssctl config-check` 的 block（rescue 還原）、confdb drift 檢查，並修正既有 bug：SSSD restart task 只標 `C8`，`--tags sssd_hardening` 改了 sssd.conf 卻不重啟（現在帶 `C13`／`C14`／`sssd_hardening`，讀其他 register 一律 `default({})`）。新增 `playbooks/test/fixtures/freeipa-client-pwexpiry-fixtures.yml`。在拋棄式 AlmaLinux 9 server + Ubuntu 24.04 client 以 `ansible-playbook` 實跑（開發期，不是 `topology test`）：四種政策狀態 C13–C18 全 PASS、重跑 `changed=0`；負向控制與 rescue（含 confdb 讀不到時還原快照並重啟 SSSD）都實際觸發。正式 evidence 尚未產生 | pilot |
 | 2026-11-05 | v1.16 | 新增 C19–C20：`renew` 時一併在 `[pam]` 設 `pam_initgroups_scheme = always`（`warn`／`off` 時移除值剛好是 `always` 的那一行）。原因：SSSD 2.9.4 PAM responder 在「5 秒 initgr 窗口內或使用者有 session」時不向後端重讀使用者，造成改密碼後反覆 TTY 重試持續被拒（#262）與管理員 reset 在使用者有 session 時延遲發現（#263）；`always` 讓每個 PAM 請求（5 秒窗口之外）都重讀，前者在窗口之外的重試就恢復、後者在下一個 PAM 請求就被發現。row 指令在實機以 `pilot verify --probe` 對各種狀態各驗過 PASS／FAIL（§3，開發期探測）。playbook 與 regression test（含 preflight 拒絕情形的 runtime 測試）隨同一個 PR；§5 補上已知限制（重啟本身失敗不回滾〔v1.17 已解除〕、不讀 conf.d、`--check --diff` 看不到差異、純金鑰帳號被拒絕、`always` 是主機全域）。正式 evidence 是 §0 連結的三份 record（一般 client、HA、gateway／directory／target-policy 拓樸，含負向對照組與代價量測），結果與 candidate 都在 record，本列不重複；v1.14／v1.15 列所說「正式 evidence 尚未完成」是當時的狀態 | pilot |
 | 2026-11-06 | v1.17 | Checklist 不變（C1–C20）。(1) 回滾邊界：SSSD 重啟、`enable + start SSSD`、重啟前的 confdb drift 檢查與重啟後的三項檢查（SSSD active、`sssctl config-check`、confdb 與檔案一致）原本夾在兩個 block 之間，`systemctl restart sssd` 自己失敗（例如 `--tags C13`／`sssd_hardening` 帶出的重啟）時沒有任何 rescue：新政策留在 sssd.conf、SSSD 可能停著。現在全部在同一個 block、同一個 rescue，任何一步失敗都還原 run 開始時的 sssd.conf、在還原的檔案上重啟 SSSD，再讓 run 失敗；訊息明說哪個 task 失敗、有沒有還原、SSSD 有沒有重啟成功（重啟的結果碼不被吞掉）。block 本身沒有 tag 與 `when:`，每個 task 的 tag 與條件不變，`--tags` 選到的 task 與之前相同，沒設政策時 restart 與 enable + start 照常執行。這個 run 沒有快照時（沒設政策，或帶 `--tags` 而略過 C13）說沒有還原、不重啟。§5 已知限制與 plan 同步改寫。(2) fixture 契約：C15–C17 的 fixture 帳號只由 `freeipa-client-pwexpiry-fixtures.yml` 建立，驗證整份 spec 的 consumer 必須在 verify 之前兩支 fixture 都跑（§2、§7.2）；`playbooks/test/per-host-recording-topology.yml`（`scripts/per-host-recording-topology-test.sh`）原本只跑 `freeipa-client-fixtures.yml`，整份 spec 的 verify 會多出 C15–C17 三個 FAIL，現在補上 pwexpiry fixtures；`scripts/topology-checkmode-test.sh`（`site.yml`）維持刻意不跑 fixture，C15–C17 與 C5／C8 一樣固定樣態、不通過。新增 `TestRegression_FreeipaClientFullSpecConsumersCreateTheirFixtures`（每個驗證整份 spec 的 script 與三支 pwexpiry chain 都要有兩支 fixture，allowlist 內的 script 要仍然沒有 fixture）、`TestRegression_FreeipaClientApplyPlaybook_SSSDRestartIsInsideThePolicyRescue`（結構）與 `TestRegression_FreeipaClientPolicyRescueRuns`（用真的 ansible 與假的 `systemctl` 跑 rescue，涵蓋還原並重啟、還原但重啟失敗、沒有快照三種訊息，plain 與 `--tags` 都跑） | pilot |
+| 2026-12-24 | v1.18 | Checklist 不變（C1–C20）。輸入 gate 不再拒絕 `pilot-access-gateway`／`pilot-access-directory`／`pilot-access-target-policy` 主機的 `renew`：原本是因為 ForceCommand 搭配過期密碼還沒驗證（A10），v1.16 的 A10 實跑沒有發現功能損壞或繞過 recording，但套用時用的是不含這三個群組的 inventory。現在 A10 的測試鏈以真正的群組套用 `renew`，並多驗整份 `freeipa-client.md`（`freeipa-client-pwexpiry-a10-chain.yml` 先跑兩支 fixture）。新增 `TestRegression_FreeipaClientPwexpiryInputGateRuns`：以真的 ansible 跑輸入 gate 與政策對應（接受與拒絕兩種案例，補上 #285 指出的缺口）。`scripts/pilot-access-gateway-transport-e2e.sh` 的 forward 探針改成等 ssh 就緒與 channel 的回應、`pilot-connect` 探針先清掉該使用者在 gateway 的 ticket（#272） | pilot |

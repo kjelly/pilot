@@ -188,7 +188,7 @@ sssctl user-checks -a acct -s sudo <interactive-ipa-user>
 | **1. Spec + contract（已完成 2026-11-05）** | 完成 spec acceptance rows、變數契約與回滾語意；先獨立 review。 | Spec 沒有把預期 config 視為端到端證據；未設定／`warn`／`renew`／`off` 精確定義；§1.1 的 OpenSSH 行為寫成 Expected。 |
 | **2. Apply + regression（已完成 2026-11-05）** | 新增 SSSD 收斂 task（單一 domain assert + 整行寫入）、preflight、SSSD/SSHD/PAM 有效設定檢查、失敗恢復、tags（含 restart task 的 tag 修正）、測試。 | lint、unit/regression、negative controls、check-mode、idempotency 全 PASS。 |
 | **3. Native topology（主 PR）** | FreeIPA server + Ubuntu 24.04 一般 client（不是 gateway／directory／target-policy 主機）+ login-probe；A01–A09、A13–A15、A17 實機矩陣與負向對照組（非法值、非 24.04、gateway 群組、天數、重複或未知的 `ipa_access_order`、`sssctl config-check` 失敗、`pam_initgroups_scheme` 的非法形式），產生 evidence record。sssd.conf 有不只一個 `[domain/` 區段或 `access_provider` 不是 `ipa` 由 preflight 拒絕，由單元層 runtime 測試覆蓋，不是 VM 對照組。 | 上述全部 PASS。 |
-| **3b. 擴大適用範圍（後續 PR）** | 解除 preflight 對 gateway／directory／target-policy 主機 `renew` 的拒絕（A10、A12、A16 的實機結果已在階段 3 的 evidence，但 A10 是用不含這三個群組的 inventory 套用取得的，解除拒絕要改 playbook 並重做證據）。| 解除前，spec 寫明不支援，preflight 在屬於這些 component 的主機設定 `renew` 時拒絕。 |
+| **3b. 擴大適用範圍（2026-12-24，spec v1.18）** | 解除 preflight 對 gateway／directory／target-policy 主機 `renew` 的拒絕（A10、A12、A16 的實機結果已在階段 3 的 evidence，但 A10 是用不含這三個群組的 inventory 套用取得的，解除拒絕要改 playbook 並重做證據）。| 解除前，spec 寫明不支援，preflight 在屬於這些 component 的主機設定 `renew` 時拒絕。 |
 | **4. Rollout** | 先 sandbox → 單一 staging canary host（**非** login-probe 監測帳號）→ 分批正式 host；每批 live SSH、sudo、login-probe 驗證。 | 每批成功率、故障回滾與 break-glass 演練有紀錄；失敗即暫停下一批。 |
 
 **建議 Issue／PR 規劃**：
@@ -234,7 +234,7 @@ sssctl user-checks -a acct -s sudo <interactive-ipa-user>
 - [x] SSSD restart task 帶新 row tag 與 `sssd_hardening`，`--tags` 只選其中一個時設定也會生效。
 - [x] 真實 SSH Key + 已過期密碼出現互動修改，修改前不能進正常 Shell，`passwd` 結束後斷線，重新 SSH 與 sudo 正常。
 - [x] HBAC deny、停用帳號、SCP/SFTP／遠端命令、login-probe 沒有未授權的存取回歸；gateway／directory／target-policy 主機在 A10 通過前，由 preflight 拒絕 `renew`。
-- [x] A10（gateway／directory／target-policy 主機）已實跑（`always` 之後）：密碼有效時既有 portal／Directory／transport／recording 流程通過（e2e `strict` 階段有偶發失敗，非本功能造成，#272），過期時由 `passwd` 取代 ForceCommand、沒有 TTY 的 transport 失敗且沒有繞過 recording 的 session（`docs/evidence/freeipa-client-password-expiry-gateways/LATEST.md`）。**preflight 的拒絕仍保留**：解除需要改 playbook、新 candidate 與完整證據。
+- [x] A10（gateway／directory／target-policy 主機）已實跑（`always` 之後）：密碼有效時既有 portal／Directory／transport／recording 流程通過（e2e `strict` 階段有偶發失敗，非本功能造成，#272），過期時由 `passwd` 取代 ForceCommand、沒有 TTY 的 transport 失敗且沒有繞過 recording 的 session（`docs/evidence/freeipa-client-password-expiry-gateways/LATEST.md`）。preflight 對這三個群組的拒絕已於 2026-12-24 解除（階段 3b，spec v1.18）。
 - [x] A12（HA／offline）已實跑：primary 停止、replica 停止、全部停止、恢復（`docs/evidence/freeipa-client-password-expiry-ha/LATEST.md`）。
 - [x] A18（改密碼後重新登入、管理員 reset 偵測）與 `always` 的代價量測：`docs/evidence/freeipa-client-password-renewal/LATEST.md`。
 - [x] A16（sudo cache 交叉，#267）已實跑：PAM 過期狀態與 sudo 規則分開診斷，規則變更等 `SUDO Smart Refresh`（預設 900 秒），與 `renew`、`pam_initgroups_scheme` 無關，沒有用清快取指令（`docs/evidence/freeipa-client-password-renewal/LATEST.md`）。

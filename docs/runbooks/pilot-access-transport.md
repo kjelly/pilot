@@ -121,6 +121,13 @@ Snapshot of the reference environment used for the latest verified run
        ForwardX11 no
    ```
 
+   `ControlPersist` keeps one authenticated connection to the gateway open.
+   A password that expires, or that an admin resets, is only checked at the
+   next login, so new transports over an open connection still pass the
+   gateway until it closes. The target checks the account again; set
+   `renew` there too (section 3a). To cut a user off at once, end the
+   user's sessions on the gateway: `loginctl terminate-user <user>`.
+
    The gateway's own host key goes in the normal `~/.ssh/known_hosts`;
    verify it the way you would for any SSH server before the first use.
    Target host keys come only from FreeIPA (`ipaSshPubKey`), so there is no
@@ -152,6 +159,29 @@ Snapshot of the reference environment used for the latest verified run
 
 Latest ingest-port consumer validation:
 [session-store ingest evidence](../evidence/session-store-ingest/LATEST.md).
+
+## 3a. Expired FreeIPA passwords (`renew`)
+
+`freeipa_client_sssd_password_expiry_policy: renew` (component
+`freeipa-client`, Ubuntu 24.04 only) may be set on the gateway, the directory
+host and the targets. It makes a user with an expired password change it
+before any session starts. Set it on the targets as well as the gateway.
+
+| Login with an expired password | Result |
+|---|---|
+| With a terminal (`ssh -t <gateway>`) | `passwd` runs instead of the Portal; after the change the connection closes, log in again |
+| Without one (transport `ssh`/`sftp`/`scp`/`rsync`, `ssh <gateway> <command>`) | Refused: "Password change required but no TTY available" |
+
+Before enabling it:
+
+- Give every portal user a FreeIPA password. An account that has only an SSH
+  key and never had a password is refused.
+- Tell users to run `ssh -t <gateway>` once when a transport reports the
+  message above.
+- Keep an administrative login that does not depend on FreeIPA.
+
+To turn it off, set the value to `off` and apply `freeipa-client` again;
+removing the variable leaves the host as it is.
 
 ## 4. Rollback
 

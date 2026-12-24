@@ -275,9 +275,11 @@
     # SSSD lines below. All checks that can fail the run happen HERE, before
     # any mutation (docs/superpowers/plans/2026-11-05-freeipa-ssh-key-
     # password-renewal.md P0): unknown value, non-24.04 OS (Ubuntu 22.04's
-    # SSSD has no ipa_access_order), renew on a host that also runs a pilot
-    # access gateway/directory/target-policy (ForceCommand + chauthtok is not
-    # validated, plan stage 3b / A10).
+    # SSSD has no ipa_access_order). Every freeipa-client host may use renew,
+    # a pilot access gateway/directory/target-policy host included: for an
+    # expired password sshd runs passwd instead of the ForceCommand (or ends
+    # the session when there is no TTY), so no portal or transport session
+    # starts (spec A10).
     - name: "FreeIPA client — resolve the SSSD password-expiry policy inputs"
       ansible.builtin.set_fact:
         freeipa_client_pwexpiry_policy: "{{ freeipa_client_sssd_password_expiry_policy | default('', true) | string | trim }}"
@@ -294,17 +296,12 @@
           - >-
             freeipa_client_pwexpiry_policy == '' or
             (ansible_distribution == 'Ubuntu' and ansible_distribution_version == '24.04')
-          - >-
-            freeipa_client_pwexpiry_policy != 'renew' or
-            (group_names | intersect(['pilot-access-gateway', 'pilot-access-directory', 'pilot-access-target-policy']) | length == 0)
         fail_msg: >-
           freeipa_client_sssd_password_expiry_policy must be unset, warn, renew or off
           (got '{{ freeipa_client_pwexpiry_policy }}'); freeipa_client_sssd_password_expiry_warning_days
           must be an integer 1-30 (got '{{ freeipa_client_pwexpiry_warning_days_raw }}'). A non-empty
           policy is supported only on Ubuntu 24.04 (this host: {{ ansible_distribution }}
-          {{ ansible_distribution_version }}), and `renew` is refused on hosts in the
-          pilot-access-gateway / pilot-access-directory / pilot-access-target-policy
-          groups until their ForceCommand flow is validated (spec A10).
+          {{ ansible_distribution_version }}).
       tags: [always]
 
     - name: "FreeIPA client — compute the SSSD ipa_access_order value for the policy"

@@ -1054,7 +1054,7 @@ func TestRegression_FreeipaClientApplyPlaybook_PasswordExpiryPolicy(t *testing.T
 		t.Fatal("the password-expiry input gate must be an `always` pre_task")
 	}
 	that := strings.Join(toStrings(gate.Raw["ansible.builtin.assert"].(map[string]any)["that"]), "\n")
-	for _, want := range []string{"'warn', 'renew', 'off'", "'24.04'", "pilot-access-gateway", "pilot-access-directory", "pilot-access-target-policy", "<= 30"} {
+	for _, want := range []string{"'warn', 'renew', 'off'", "'24.04'", "<= 30"} {
 		if !strings.Contains(that, want) {
 			t.Errorf("input gate must check %q:\n%s", want, that)
 		}
@@ -1889,12 +1889,12 @@ func TestRegression_FreeipaClientPwexpiryCanaryFixture(t *testing.T) {
 
 // A10: the live test of the password-expiry policy on gateway, directory and
 // transport-target hosts needs one topology with all three plus the session
-// store and the isolated workstation. The topology groups must be the ones the
-// chain's playbooks and the freeipa-client preflight name, and the chain must
-// import the transport chain before the directory (the directory needs the
-// gateway scope hostgroups). The chain must not pin the SSSD policy: the
-// preflight refuses `renew` on these groups, so the live test applies it
-// separately.
+// store and the isolated workstation. The chain must import the transport chain
+// before the directory (the directory needs the gateway scope hostgroups). The
+// chain must not pin the SSSD policy, so the control without it uses the same
+// chain; the topology's documented command passes `renew` with the hosts in
+// their real groups, which the freeipa-client gate must accept
+// (TestRegression_FreeipaClientPwexpiryInputGateRuns).
 func TestRegression_FreeipaClientPwexpiryA10Chain(t *testing.T) {
 	topo, err := os.ReadFile("../../docs/topologies/freeipa-client-pwexpiry-a10-topology.yaml")
 	if err != nil {
@@ -1921,14 +1921,123 @@ func TestRegression_FreeipaClientPwexpiryA10Chain(t *testing.T) {
 	if strings.Contains(src, "password_expiry_policy:") {
 		t.Error("the chain must not pin the SSSD policy")
 	}
-	// The preflight text must still name the three groups the topology uses.
-	apply, err := os.ReadFile("../../playbooks/apply/freeipa-client-apply.yml")
-	if err != nil {
-		t.Fatalf("read apply: %v", err)
-	}
-	for _, g := range []string{"pilot-access-gateway", "pilot-access-directory", "pilot-access-target-policy"} {
-		if !strings.Contains(string(apply), g) {
-			t.Errorf("freeipa-client preflight no longer names %s", g)
+	for _, want := range []string{
+		"-e freeipa_client_sssd_password_expiry_policy=renew",
+		"--verify docs/verification/freeipa-client.md=freeipa-client",
+	} {
+		if !strings.Contains(string(topo), want) {
+			t.Errorf("the topology's documented run must contain %q", want)
 		}
+	}
+}
+
+// The input gate of the password-expiry policy, run for real: the values it
+// accepts, the values it refuses, and the policy-to-sssd.conf mapping. The
+// structural test above only sees that substrings occur in `that:` (#285).
+func TestRegression_FreeipaClientPwexpiryInputGateRuns(t *testing.T) {
+	ansible, err := exec.LookPath("ansible-playbook")
+	if err != nil {
+		t.Skip("ansible-playbook unavailable")
+	}
+	pre, _ := loadPwexpiryPlay(t)
+	var tasks []any
+	for _, name := range []string{
+		"FreeIPA client — resolve the SSSD password-expiry policy inputs",
+		"Gate: SSSD password-expiry policy inputs",
+		"FreeIPA client — compute the SSSD ipa_access_order value for the policy",
+	} {
+		tk := pwexpiryFind(pre, name)
+		if tk == nil {
+			t.Fatalf("pre_task %q not found", name)
+		}
+		tasks = append(tasks, tk.Raw)
+	}
+	tasks = append(tasks, map[string]any{
+		"name": "report",
+		"ansible.builtin.debug": map[string]any{
+			"msg": "RESULT[{{ freeipa_client_pwexpiry_access_order | default('') }}|{{ freeipa_client_pwexpiry_warning_days | default('') }}|{{ freeipa_client_pwexpiry_initgr_scheme | default('') }}]",
+		},
+		"tags": []any{"always"},
+	})
+
+	const (
+		renew = "RESULT[expire, pwd_expire_policy_renew|14|always]"
+		warn  = "RESULT[expire, pwd_expire_policy_warn|14|]"
+	)
+	cases := []struct {
+		name, group, policy, days, distro, version string
+		want                                       string // "" = the gate must refuse
+	}{
+		{name: "unset", want: "RESULT[||]"},
+		{name: "unset-on-22.04", version: "22.04", want: "RESULT[||]"},
+		{name: "renew-plain-client", policy: "renew", want: renew},
+		{name: "renew-gateway", group: "pilot-access-gateway", policy: "renew", want: renew},
+		{name: "renew-directory", group: "pilot-access-directory", policy: "renew", want: renew},
+		{name: "renew-target-policy", group: "pilot-access-target-policy", policy: "renew", want: renew},
+		{name: "warn", policy: "warn", want: warn},
+		{name: "off", policy: "off", want: "RESULT[expire|14|]"},
+		{name: "days-30", policy: "renew", days: "30", want: "RESULT[expire, pwd_expire_policy_renew|30|always]"},
+		{name: "refuse-days-31", policy: "renew", days: "31"},
+		{name: "refuse-days-0", policy: "renew", days: "0"},
+		{name: "refuse-unknown-value", policy: "reject"},
+		{name: "refuse-22.04", policy: "renew", version: "22.04"},
+		{name: "refuse-22.04-gateway", group: "pilot-access-gateway", policy: "renew", version: "22.04"},
+		{name: "refuse-el9", policy: "warn", distro: "AlmaLinux", version: "24.04"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			data, err := yaml.Marshal([]any{map[string]any{
+				"hosts": "freeipa-client", "connection": "local", "gather_facts": false, "tasks": tasks,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pb := filepath.Join(dir, "play.yml")
+			if err := os.WriteFile(pb, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			inv := "[freeipa-client]\nh1\n"
+			if tc.group != "" {
+				inv += "[" + tc.group + "]\nh1\n"
+			}
+			invPath := filepath.Join(dir, "hosts.ini")
+			if err := os.WriteFile(invPath, []byte(inv), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			vars := map[string]any{"ansible_distribution": "Ubuntu", "ansible_distribution_version": "24.04"}
+			if tc.distro != "" {
+				vars["ansible_distribution"] = tc.distro
+			}
+			if tc.version != "" {
+				vars["ansible_distribution_version"] = tc.version
+			}
+			if tc.policy != "" {
+				vars["freeipa_client_sssd_password_expiry_policy"] = tc.policy
+			}
+			if tc.days != "" {
+				vars["freeipa_client_sssd_password_expiry_warning_days"] = tc.days
+			}
+			extra, err := json.Marshal(vars)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, ansible, "-i", invPath, pb, "-e", string(extra))
+			cmd.Env = append(os.Environ(), "ANSIBLE_LOCAL_TEMP="+dir, "ANSIBLE_REMOTE_TEMP="+dir, "ANSIBLE_CACHE_PLUGIN=memory", "ANSIBLE_RETRY_FILES_ENABLED=0")
+			raw, err := cmd.CombinedOutput()
+			out := string(raw)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(out, "freeipa_client_sssd_password_expiry_policy") || strings.Contains(out, "RESULT[") {
+					t.Fatalf("the gate must refuse this input: err=%v\n%s", err, out)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("want %s, err=%v\n%s", tc.want, err, out)
+			}
+		})
 	}
 }

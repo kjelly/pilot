@@ -304,6 +304,13 @@ PY
 CONNECT_SID=0d33c638-83fa-4d77-9811-a97a7a7af1d5
 run_pilot_connect() {
   local marker=$1 hold=${2:-0} leave="exit"
+  # pilot-connect reuses a valid ticket of the portal user and then asks for no
+  # password. The gateway keeps such a ticket after the user changed an expired
+  # password at the sshd passwd prompt (#272), so start without one.
+  if ! on_gw "runuser -u $PORTAL_USER -- kdestroy -A -q"; then
+    echo "NO-KDESTROY: could not remove $PORTAL_USER's tickets on the gateway"
+    return 1
+  fi
   # hold > 0 keeps the target shell open for that many seconds after the
   # marker, so a gateway-side check can see files that only exist while the
   # portal user is logged in (/run/user/<uid> is removed at logout).
@@ -399,6 +406,10 @@ start_listener() {
 }
 
 # fwd_probe <id> <want: works|refused> <ssh forwarding flags...> -- <curl args...>
+# Waits for what it needs instead of sleeping (#272): first for ssh to say that
+# the local listener is up (the session is authenticated by then), then for the
+# answer to the one channel curl opens. A session that never gets that far is
+# reported as NOT-READY, which is not a refusal.
 fwd_probe() {
   local id=$1 want=$2; shift 2
   local sflags=() cargs=()
@@ -406,11 +417,15 @@ fwd_probe() {
   shift
   cargs=("$@")
   local out
-  out=$(as_ws "log=/tmp/$MARK.fwd.log; $TSSH -v -o ExitOnForwardFailure=no -N ${sflags[*]} $TARGET_FQDN >\$log 2>&1 & sp=\$!; sleep 4
-code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 ${cargs[*]} || true); sleep 2
-if [ \"\$code\" != 200 ] && ! grep -qi 'administratively prohibited' \$log; then code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 ${cargs[*]} || true); sleep 2; fi
-kill \$sp 2>/dev/null; sleep 1
-echo HTTP=\$code; grep -m1 -iE 'administratively prohibited|open failed' \$log || true")
+  out=$(as_ws "log=/tmp/$MARK.fwd.log; $TSSH -v -o ExitOnForwardFailure=no -N ${sflags[*]} $TARGET_FQDN >\$log 2>&1 & sp=\$!
+ready=; for i in \$(seq 120); do
+  if grep -q 'Entering interactive session' \$log; then ready=1; break; fi
+  kill -0 \$sp 2>/dev/null || break; sleep 0.5; done
+if [ -z \"\$ready\" ]; then kill \$sp 2>/dev/null; echo HTTP=000; echo NOT-READY; tail -n 5 \$log; exit 0; fi
+code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${cargs[*]} || true)
+for i in \$(seq 20); do [ \"\$code\" = 200 ] || grep -qi 'open failed' \$log && break; sleep 0.5; done
+kill \$sp 2>/dev/null; wait \$sp 2>/dev/null
+echo HTTP=\$code; grep -m1 -iE 'administratively prohibited|open failed' \$log || tail -n 5 \$log")
   local code
   code=$(sed -n 's/^HTTP=//p' <<<"$out")
   if [ "$want" = works ] && [ "$code" = 200 ]; then
