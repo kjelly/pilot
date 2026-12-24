@@ -1252,5 +1252,202 @@ class Session(OnHost):
         self.assertLess(abs(real.now_ticks() - uptime * ticks), 2 * ticks)
 
 
+def lint_rule(rule_id, sources, dests, *ports):
+    """A parsed rule as lint() reads it: (id, [source nets], [dest nets], [(proto, port)])."""
+    nets = lambda values: [hfw.ipaddress.IPv4Network(v) for v in values]
+    return (rule_id, nets(sources), nets(dests), [p if isinstance(p, tuple) else ('tcp', p) for p in ports])
+
+
+class LintCoverage(unittest.TestCase):
+    """lint() judges coverage by the union of the other rules, not by one network."""
+
+    def lint(self, *rules):
+        return hfw.lint(list(rules))
+
+    def covered(self, rule, *others):
+        """The warning for `rule`, or None, when judged against `others`."""
+        every = [rule] + list(others)
+        found = [w for w in self.lint(*every) if w.startswith('rule %s ' % rule[0])]
+        return found[0] if found else None
+
+    def test_review_example_through_the_policy_parser(self):
+        text = POLICY.replace('mgmt: {cidrs: [10.0.0.0/24]}', 'mgmt: {cidrs: [10.0.0.0/24]}\n'
+                              '  split: {cidrs: [10.0.0.0/25, 10.0.0.128/25, 10.1.0.0/24]}') \
+            + '  - {id: extra, from: [split], to: [node], services: [ssh]}\n'
+        warnings = hfw.lint(hfw.parse_policy(hfw.load_policy(text)))
+        self.assertIn('rule ssh is fully covered by: extra', warnings)
+        self.assertNotIn('rule extra', ' '.join(warnings))
+
+    def test_two_rules_each_cover_half_of_one_source(self):
+        ssh = lint_rule('ssh', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        low = lint_rule('low', ['10.0.0.0/25'], ['192.0.2.5/32'], 22)
+        high = lint_rule('high', ['10.0.0.128/25'], ['192.0.2.5/32'], 22)
+        self.assertEqual('rule ssh is fully covered by: high, low', self.covered(ssh, low, high))
+        self.assertIsNone(self.covered(ssh, low))
+        self.assertEqual('rule low is fully covered by: ssh', self.covered(low, ssh, high))
+
+    def test_listed_ids_are_the_overlapping_rules_only(self):
+        ssh = lint_rule('ssh', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        wide = lint_rule('wide', ['10.0.0.0/16'], ['192.0.2.5/32'], 22)
+        elsewhere = lint_rule('elsewhere', ['172.16.0.0/12'], ['192.0.2.5/32'], 22)
+        otherport = lint_rule('otherport', ['10.0.0.0/24'], ['192.0.2.5/32'], 80)
+        self.assertEqual('rule ssh is fully covered by: wide',
+                         self.covered(ssh, wide, elsewhere, otherport))
+
+    def test_destinations_are_a_union_too(self):
+        r = lint_rule('r', ['10.0.0.0/24'], ['192.0.2.0/24'], 22)
+        a = lint_rule('a', ['10.0.0.0/24'], ['192.0.2.0/25'], 22)
+        b = lint_rule('b', ['10.0.0.0/24'], ['192.0.2.128/25'], 22)
+        self.assertEqual('rule r is fully covered by: a, b', self.covered(r, a, b))
+        self.assertIsNone(self.covered(r, a))
+
+    def test_every_declared_destination_must_be_covered(self):
+        r = lint_rule('r', ['10.0.0.0/24'], ['192.0.2.1/32', '192.0.2.9/32'], 22)
+        a = lint_rule('a', ['10.0.0.0/24'], ['192.0.2.1/32'], 22)
+        b = lint_rule('b', ['10.0.0.0/24'], ['192.0.2.9/32'], 22)
+        self.assertEqual('rule r is fully covered by: a, b', self.covered(r, a, b))
+        self.assertIsNone(self.covered(r, a))
+
+    def test_two_dimensional_tiling_and_its_hole(self):
+        r = lint_rule('r', ['10.0.0.0/24'], ['192.0.2.0/24'], 22)
+        tiles = [lint_rule('ll', ['10.0.0.0/25'], ['192.0.2.0/25'], 22),
+                 lint_rule('lh', ['10.0.0.0/25'], ['192.0.2.128/25'], 22),
+                 lint_rule('hl', ['10.0.0.128/25'], ['192.0.2.0/25'], 22),
+                 lint_rule('hh', ['10.0.0.128/25'], ['192.0.2.128/25'], 22)]
+        self.assertEqual('rule r is fully covered by: hh, hl, lh, ll', self.covered(r, *tiles))
+        for hole in range(4):
+            self.assertIsNone(self.covered(r, *(t for i, t in enumerate(tiles) if i != hole)))
+
+    def test_staggered_boxes_without_a_single_covering_rule(self):
+        r = lint_rule('r', ['10.0.0.0/24'], ['192.0.2.0/24'], 22)
+        a = lint_rule('a', ['10.0.0.0/25'], ['192.0.2.0/24'], 22)
+        b = lint_rule('b', ['10.0.0.128/25'], ['192.0.2.0/25'], 22)
+        c = lint_rule('c', ['10.0.0.64/26'], ['192.0.2.128/25'], 22)
+        self.assertIsNone(self.covered(r, a, b, c))   # 10.0.0.128/25 x 192.0.2.128/25 is open
+        d = lint_rule('d', ['10.0.0.128/25'], ['192.0.2.128/25'], 22)
+        self.assertEqual('rule r is fully covered by: a, b, c, d', self.covered(r, a, b, c, d))
+
+    def test_partial_overlap_and_gaps_do_not_warn(self):
+        r = lint_rule('r', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        self.assertIsNone(self.covered(r, lint_rule('o', ['10.0.0.0/25'], ['192.0.2.5/32'], 22)))
+        self.assertIsNone(self.covered(r, lint_rule('o', ['10.0.0.0/25', '10.0.0.129/32'], ['192.0.2.5/32'], 22),
+                                       lint_rule('p', ['10.0.0.130/31', '10.0.0.132/30'], ['192.0.2.5/32'], 22)))
+        self.assertIsNone(self.covered(r, lint_rule('o', ['10.0.0.0/24'], ['192.0.2.6/32'], 22)))
+        self.assertIsNone(self.covered(r, lint_rule('o', ['10.0.1.0/24'], ['192.0.2.5/32'], 22)))
+
+    def test_adjacent_ranges_join_but_a_one_address_gap_does_not(self):
+        r = lint_rule('r', ['10.0.0.0/31'], ['192.0.2.5/32'], 22)
+        host0 = lint_rule('h0', ['10.0.0.0/32'], ['192.0.2.5/32'], 22)
+        host1 = lint_rule('h1', ['10.0.0.1/32'], ['192.0.2.5/32'], 22)
+        host2 = lint_rule('h2', ['10.0.0.2/32'], ['192.0.2.5/32'], 22)
+        self.assertEqual('rule r is fully covered by: h0, h1', self.covered(r, host0, host1))
+        self.assertIsNone(self.covered(r, host0, host2))
+        wide = lint_rule('w', ['10.0.0.0/30'], ['192.0.2.5/32'], 22)
+        self.assertIsNone(self.covered(wide, host0, host1, host2))     # 10.0.0.3 is missing
+        host3 = lint_rule('h3', ['10.0.0.3/32'], ['192.0.2.5/32'], 22)
+        self.assertEqual('rule w is fully covered by: h0, h1, h2, h3',
+                         self.covered(wide, host0, host1, host2, host3))
+        dst = lint_rule('d', ['10.0.0.0/24'], ['192.0.2.4/31'], 22)
+        self.assertIsNone(self.covered(dst, lint_rule('a', ['10.0.0.0/24'], ['192.0.2.4/32'], 22),
+                                       lint_rule('b', ['10.0.0.0/24'], ['192.0.2.6/32'], 22)))
+        self.assertIsNotNone(self.covered(dst, lint_rule('a', ['10.0.0.0/24'], ['192.0.2.4/32'], 22),
+                                          lint_rule('b', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)))
+
+    def test_ports_are_judged_separately(self):
+        r = lint_rule('r', ['10.0.0.0/24'], ['192.0.2.5/32'], 22, 80)
+        ssh = lint_rule('ssh', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        web = lint_rule('web', ['10.0.0.0/24'], ['192.0.2.5/32'], 80)
+        self.assertIsNone(self.covered(r, ssh))
+        self.assertEqual('rule r is fully covered by: ssh, web', self.covered(r, ssh, web))
+        # The same number over another protocol is another port.
+        udp = lint_rule('udp', ['10.0.0.0/24'], ['192.0.2.5/32'], ('udp', 22))
+        self.assertIsNone(self.covered(lint_rule('t', ['10.0.0.0/24'], ['192.0.2.5/32'], 22), udp))
+        # A rule covering the union of the sources on one port does not help another port.
+        low = lint_rule('low', ['10.0.0.0/25'], ['192.0.2.5/32'], 22, 80)
+        high = lint_rule('high', ['10.0.0.128/25'], ['192.0.2.5/32'], 22)
+        self.assertIsNone(self.covered(r, low, high))
+
+    def test_two_halves_of_the_address_space_cover_any(self):
+        r = lint_rule('r', ['0.0.0.0/0'], ['0.0.0.0/0'], 22)
+        low = lint_rule('low', ['0.0.0.0/1'], ['0.0.0.0/0'], 22)
+        high = lint_rule('high', ['128.0.0.0/1'], ['0.0.0.0/0'], 22)
+        self.assertEqual('rule r is fully covered by: high, low', self.covered(r, low, high))
+        self.assertIsNone(self.covered(r, low))
+        dlow = lint_rule('dlow', ['0.0.0.0/0'], ['0.0.0.0/1'], 22)
+        dhigh = lint_rule('dhigh', ['0.0.0.0/0'], ['128.0.0.0/1'], 22)
+        self.assertEqual('rule r is fully covered by: dhigh, dlow', self.covered(r, dlow, dhigh))
+        edge = lint_rule('edge', ['255.255.255.255/32'], ['255.255.255.255/32'], 22)
+        self.assertIsNone(self.covered(edge, lint_rule('o', ['255.255.255.254/32'], ['0.0.0.0/0'], 22)))
+        self.assertIsNotNone(self.covered(edge, lint_rule('o', ['255.255.255.254/31'], ['0.0.0.0/0'], 22)))
+
+    def test_duplicates_warn_each_other(self):
+        a = lint_rule('a', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        b = lint_rule('b', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        self.assertEqual(['rule a is fully covered by: b', 'rule b is fully covered by: a'],
+                         self.lint(a, b))
+
+    def test_a_rules_own_overlap_is_not_coverage(self):
+        r = lint_rule('r', ['10.0.0.0/24', '10.0.0.0/25'], ['192.0.2.5/32', '192.0.2.5/32'], 22, 22)
+        self.assertEqual([], self.lint(r))
+        self.assertIsNone(self.covered(r, lint_rule('o', ['10.0.0.0/25'], ['192.0.2.5/32'], 22)))
+        # The other rule's own pieces count, a rule's pieces never count for itself.
+        halves = lint_rule('halves', ['10.0.0.0/25', '10.0.0.128/25'], ['192.0.2.5/32'], 22)
+        whole = lint_rule('whole', ['10.0.0.0/24'], ['192.0.2.5/32'], 22)
+        self.assertEqual(['rule halves is fully covered by: whole',
+                          'rule whole is fully covered by: halves'], self.lint(halves, whole))
+
+    def test_order_does_not_change_the_result(self):
+        rules = [lint_rule('ssh', ['10.0.0.0/24'], ['192.0.2.5/32'], 22),
+                 lint_rule('low', ['10.0.0.0/25'], ['192.0.2.5/32'], 22),
+                 lint_rule('high', ['10.0.0.128/25'], ['192.0.2.5/32'], 22),
+                 lint_rule('web', ['10.0.0.0/24'], ['192.0.2.5/32'], 80)]
+        want = sorted(self.lint(*rules))
+        import itertools
+        for order in itertools.permutations(rules):
+            self.assertEqual(want, sorted(self.lint(*order)))
+        self.assertEqual(3, len(want))
+
+    def test_agrees_with_brute_force_enumeration(self):
+        import itertools
+        import random
+        sources = [n for p in range(28, 33)
+                   for n in hfw.ipaddress.IPv4Network('10.0.0.0/28').subnets(new_prefix=p)]
+        dests = [n for p in range(29, 33)
+                 for n in hfw.ipaddress.IPv4Network('192.0.2.0/29').subnets(new_prefix=p)]
+        ports = [('tcp', 22), ('tcp', 80), ('udp', 22)]
+
+        def points(rule, only=None):
+            return {(s, d, p) for sn in rule[1] for s in sn for dn in rule[2] for d in dn
+                    for p in rule[3] if only is None or p in only}
+
+        def brute(rules):
+            out = []
+            for r in rules:
+                mine = points(r)
+                others = {}
+                for o in rules:
+                    if o is not r:
+                        others[o[0]] = points(o)
+                union = set().union(*others.values()) if others else set()
+                if mine <= union:
+                    out.append('rule %s is fully covered by: %s' % (r[0], ', '.join(sorted(
+                        i for i, pts in others.items() if pts & mine))))
+            return out
+
+        rng = random.Random(20260624)
+        warned = clean = 0
+        for _ in range(4000):
+            rules = [(('r%d' % i), rng.sample(sources, rng.randint(1, 3)),
+                      rng.sample(dests, rng.randint(1, 2)), rng.sample(ports, rng.randint(1, 2)))
+                     for i in range(rng.randint(1, 6))]
+            got, want = hfw.lint(rules), brute(rules)
+            self.assertEqual(want, got, rules)
+            warned += bool(want)
+            clean += not want
+        # Both outcomes happen often enough for the comparison to mean something.
+        self.assertGreater(warned, 300)
+        self.assertGreater(clean, 300)
+
+
 if __name__ == '__main__':
     unittest.main()

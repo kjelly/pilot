@@ -151,21 +151,53 @@ def parse_policy(policy):
 
 
 def lint(rules):
-    """Warn about rules that add nothing beyond the other rules."""
-    def covered(tup, other):
-        src, dst, port = tup
-        return (port in other[3] and any(src.subnet_of(n) for n in other[1])
-                and any(dst.subnet_of(n) for n in other[2]))
+    """Warn about rules that add nothing beyond the other rules.
+
+    For each (proto, port) the rule's sources x destinations are address boxes;
+    the rule is redundant when every box lies inside the union of the boxes the
+    other rules declare for that same (proto, port). The union is not a single
+    network: two /25 sources from different rules cover a /24.
+    """
+    def span(net):
+        return int(net.network_address), int(net.broadcast_address)
+
+    def covered(box, hits):
+        """Is the box inside the union of the hit boxes (all already clipped to it)?"""
+        s0, s1, d0, d1 = box
+        cuts = sorted({s0, s1 + 1} | {h[0] for h in hits} | {h[1] + 1 for h in hits})
+        for lo, hi in zip(cuts, cuts[1:]):
+            # Destination intervals of the rules reaching every source in [lo, hi).
+            reach = d0
+            for start, end in sorted((h[2], h[3]) for h in hits if h[0] <= lo and h[1] >= hi - 1):
+                if start > reach:
+                    break
+                reach = max(reach, end + 1)
+            if reach <= d1:
+                return False
+        return True
 
     warnings = []
     for rule in rules:
-        used = set()
-        for tup in [(s, d, p) for s in rule[1] for d in rule[2] for p in rule[3]]:
-            match = next((o[0] for o in rules if o is not rule and covered(tup, o)), None)
-            if match is None:
+        used, whole = set(), True
+        for port in sorted(set(rule[3])):
+            others = [(o[0],) + span(s) + span(d)
+                      for o in rules if o is not rule and port in o[3]
+                      for s in o[1] for d in o[2]]
+            for src in rule[1]:
+                for dst in rule[2]:
+                    box = span(src) + span(dst)
+                    hits = [(i, max(a, box[0]), min(b, box[1]), max(c, box[2]), min(e, box[3]))
+                            for i, a, b, c, e in others
+                            if a <= box[1] and b >= box[0] and c <= box[3] and e >= box[2]]
+                    if not covered(box, [h[1:] for h in hits]):
+                        whole = False
+                        break
+                    used.update(h[0] for h in hits)
+                if not whole:
+                    break
+            if not whole:
                 break
-            used.add(match)
-        else:
+        if whole:
             warnings.append('rule %s is fully covered by: %s' % (rule[0], ', '.join(sorted(used))))
     return warnings
 
