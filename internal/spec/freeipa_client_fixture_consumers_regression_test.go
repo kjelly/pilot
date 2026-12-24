@@ -212,10 +212,11 @@ func TestRegression_FreeipaClientFullSpecConsumersCreateTheirFixtures(t *testing
 		found[c.source] = c.playbook
 	}
 	for source, wantPlaybook := range map[string]string{
-		"scripts/per-host-recording-topology-test.sh":              "playbooks/test/per-host-recording-topology.yml",
-		"scripts/topology-checkmode-test.sh":                       "playbooks/site.yml",
-		"docs/topologies/freeipa-client-pwexpiry-topology.yaml":    "playbooks/test/freeipa-client-pwexpiry-chain.yml",
-		"docs/topologies/freeipa-client-pwexpiry-ha-topology.yaml": "playbooks/test/freeipa-client-pwexpiry-ha-chain.yml",
+		"scripts/per-host-recording-topology-test.sh":               "playbooks/test/per-host-recording-topology.yml",
+		"scripts/topology-checkmode-test.sh":                        "playbooks/site.yml",
+		"docs/topologies/freeipa-client-pwexpiry-topology.yaml":     "playbooks/test/freeipa-client-pwexpiry-chain.yml",
+		"docs/topologies/freeipa-client-pwexpiry-ha-topology.yaml":  "playbooks/test/freeipa-client-pwexpiry-ha-chain.yml",
+		"docs/topologies/freeipa-client-pwexpiry-a10-topology.yaml": "playbooks/test/freeipa-client-pwexpiry-a10-chain.yml",
 	} {
 		got, ok := found[source]
 		if !ok {
