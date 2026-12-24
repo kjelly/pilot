@@ -1,7 +1,13 @@
 """Behaviour of playbooks/apply/files/pilot-host-firewall.py without a kernel."""
+import base64
 import importlib.util
 import json
+import os
 import pathlib
+import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -61,13 +67,22 @@ class Policy(unittest.TestCase):
             'port range': POLICY.replace('[8000]', '[65536]'),
             'ipv6': POLICY.replace('192.0.2.5', "'::1'"),
             'host bits': POLICY.replace('10.0.0.0/24', '10.0.0.1/24'),
-            'reserved any': POLICY.replace('  node:', '  any:'),
             'deny rule': POLICY.replace('services: [web]}', 'services: [web], action: deny}'),
             'octal port': POLICY.replace('[8000]', '[022]'),
         }
         for name, text in bad.items():
             with self.subTest(name), self.assertRaises(hfw.Refused):
                 compiled(text)
+
+    def test_any_is_reserved_not_merely_undefined(self):
+        # A second endpoint named any would silently redefine "everyone".
+        text = POLICY.replace('  node: {hosts: [192.0.2.5]}',
+                              '  node: {hosts: [192.0.2.5]}\n  any: {hosts: [192.0.2.6]}')
+        with self.assertRaisesRegex(hfw.Refused, 'any is reserved'):
+            compiled(text)
+        self.assertEqual('0.0.0.0/0', compiled(POLICY.replace(
+            'from: [mgmt], to: [node], services: [web]',
+            'from: [any], to: [node], services: [web]'))['rules'][-1]['source'])
 
     def test_only_listed_docker_bridges_bypass_the_policy(self):
         text = '\n'.join(hfw.chain_rules(hfw.compile_policy(
@@ -162,7 +177,8 @@ class Lockout(unittest.TestCase):
                 hfw.check_management_path(compiled(), client, server, port)
 
     def test_replay_restores_saved_lines_and_reports_failure(self):
-        saved = {'PILOT-FW-IN': ['-N PILOT-FW-IN', '-A PILOT-FW-IN -j RETURN']}
+        saved = {'PILOT-FW-IN': {'rules': ['-N PILOT-FW-IN', '-A PILOT-FW-IN -j RETURN'],
+                                 'positions': [1]}}
         script = hfw.as_script(hfw.replay_script(saved))
         self.assertIn('-A PILOT-FW-IN -j RETURN\nCOMMIT', script)
         self.assertIn('iptables -w -X PILOT-FW-DOCKER', script)
@@ -199,6 +215,548 @@ class Lockout(unittest.TestCase):
                 mock.patch.object(hfw, 'install', side_effect=lambda r: calls.append('install')):
             hfw.apply({'rollback_seconds': 30})
             self.assertEqual(['systemd-run', 'install'], calls)
+
+
+# ---- a fake kernel ---------------------------------------------------------
+# iptables, iptables-restore, systemd-run, systemctl, ip and ufw are small
+# scripts on PATH over one JSON file, so the helper, rollback.sh and boot.sh
+# all run for real (/bin/sh included) against the same pretend kernel.
+
+FAKE = r"""#!%(python)s
+import json, os, sys
+name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+path = os.environ['HFW_FAKE']
+st = json.load(open(path))
+def save():
+    json.dump(st, open(path, 'w'))
+def done(code=0, out='', err=''):
+    save()
+    sys.stdout.write(out)
+    sys.stderr.write(err)
+    sys.exit(code)
+st['calls'].append([name] + args)
+line = ' '.join([name] + args)
+for i, needle in enumerate(st['fail']):
+    if needle in line:
+        del st['fail'][i]
+        done(1, err='injected failure: ' + needle + '\n')
+chains = st['chains']
+if name == 'iptables':
+    args = [a for a in args if a != '-w']
+    op = args[0]
+    if op in ('-S', '-F', '-X', '-D', '-I', '-A') and args[1 if op != '-I' else 1] not in chains:
+        done(1, err='iptables: No chain/target/match by that name.\n')
+    chain = args[1]
+    if op == '-S':
+        head = '-P %%s ACCEPT' %% chain if chains[chain]['builtin'] else '-N ' + chain
+        done(0, '\n'.join([head] + ['-A %%s %%s' %% (chain, r) for r in chains[chain]['rules']]) + '\n')
+    if op == '-D':
+        rule = ' '.join(args[2:])
+        if rule not in chains[chain]['rules']:
+            done(1, err='iptables: Bad rule (does a matching rule exist in that chain?).\n')
+        chains[chain]['rules'].remove(rule)
+        done()
+    if op == '-I':
+        position, rule = int(args[2]), ' '.join(args[3:])
+        if position > len(chains[chain]['rules']) + 1:
+            done(1, err='iptables: Index of insertion too big.\n')
+        chains[chain]['rules'].insert(position - 1, rule)
+        done()
+    if op == '-A':
+        chains[chain]['rules'].append(' '.join(args[2:]))
+        done()
+    if op == '-F':
+        chains[chain]['rules'] = []
+        done()
+    if op == '-X':
+        if chains[chain]['builtin'] or any('-j ' + chain == r for c in chains.values() for r in c['rules']):
+            done(1, err='iptables: Too many links.\n')
+        del chains[chain]
+        done()
+    done(99, err='fake iptables: unsupported ' + line + '\n')
+if name == 'iptables-restore':
+    staged = json.loads(json.dumps(chains))
+    committed = False
+    for text in sys.stdin.read().splitlines():
+        if text.startswith(':'):
+            staged.setdefault(text[1:].split()[0], {'builtin': False, 'rules': []})['rules'] = []
+        elif text.startswith('-A '):
+            chain, rule = text[3:].split(' ', 1)
+            if chain not in staged:
+                done(1, err='iptables-restore: chain %%s not declared\n' %% chain)
+            staged[chain]['rules'].append(rule)
+        elif text == 'COMMIT':
+            committed = True
+    if not committed:
+        done(1, err='iptables-restore: no COMMIT\n')
+    st['chains'] = staged
+    done()
+if name == 'ip':
+    done(0, json.dumps(st['addresses'] if 'address' in args else st['bridges']))
+if name == 'ufw':
+    done(0, 'Status: %%s\n' %% st['ufw'])
+if name == 'systemd-run':
+    st['timer'] = {'unit': args[0], 'argv': args[-2:]}
+    done()
+if name == 'systemctl':
+    if args[0] == 'stop':
+        st['timer'] = None
+        st['stopped'].append(args[1])
+    done()
+done(99, err='fake: unsupported ' + line + '\n')
+"""
+
+POLICY_SSH_ONLY = POLICY.replace(
+    '  - {id: web, from: [mgmt], to: [node], services: [web]}\n', '')
+INPUT_RULE = '-m conntrack --ctstate ESTABLISHED -j ACCEPT'
+
+
+class OnHost(unittest.TestCase):
+    """The helper against a fake kernel, a synthetic /proc and a temporary state dir."""
+
+    docker = True
+
+    def setUp(self):
+        top = tempfile.TemporaryDirectory()
+        self.addCleanup(top.cleanup)
+        self.top = pathlib.Path(top.name)
+        self.bin, self.proc = self.top / 'bin', self.top / 'proc'
+        self.state, self.fake = self.top / 'state', self.top / 'fake.json'
+        for d in (self.bin, self.proc, self.state):
+            d.mkdir()
+        for name in ('iptables', 'iptables-restore', 'systemd-run', 'systemctl', 'ip', 'ufw'):
+            tool = self.bin / name
+            tool.write_text(FAKE % {'python': sys.executable})
+            tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+        self.reboot()
+        self.session(started=10)
+        for patch in (mock.patch.dict(os.environ, {'PATH': '%s:/usr/bin:/bin' % self.bin,
+                                                   'HFW_FAKE': str(self.fake)}),
+                      mock.patch.object(hfw, 'STATE_DIR', str(self.state)),
+                      mock.patch.object(hfw, 'PROC', str(self.proc)),
+                      mock.patch.object(hfw, 'now_ticks', return_value=1000)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    # -- the kernel
+    def kernel(self):
+        return json.loads(self.fake.read_text())
+
+    def edit(self, change):
+        kernel = self.kernel()
+        change(kernel)
+        self.fake.write_text(json.dumps(kernel))
+
+    def reboot(self, docker=None, ufw='inactive'):
+        """A kernel with no pilot chains, and Docker's DOCKER-USER when Docker is up."""
+        docker = self.docker if docker is None else docker
+        chains = {'INPUT': {'builtin': True, 'rules': []}}
+        if docker:
+            chains['DOCKER-USER'] = {'builtin': False, 'rules': ['-j RETURN']}
+        self.fake.write_text(json.dumps({
+            'chains': chains, 'calls': [], 'fail': [], 'timer': None, 'stopped': [], 'ufw': ufw,
+            'addresses': [{'ifname': 'lo', 'addr_info': [{'local': '127.0.0.1'}]},
+                          {'ifname': 'eth0', 'addr_info': [{'local': '192.0.2.5'}]}],
+            'bridges': []}))
+
+    def rules(self, chain):
+        return self.kernel()['chains'][chain]['rules']
+
+    def hooks(self, parent, chain):
+        return [n for n, rule in enumerate(self.rules(parent), 1) if rule == '-j ' + chain]
+
+    def has(self, chain):
+        return chain in self.kernel()['chains']
+
+    def seed(self, chain, rules, parent_rules=None, parent=None):
+        """Pretend an earlier pilot (or an operator) left this chain behind."""
+        def change(kernel):
+            kernel['chains'][chain] = {'builtin': False, 'rules': rules}
+            if parent:
+                kernel['chains'][parent]['rules'] = parent_rules
+        self.edit(change)
+
+    def fire_timer(self):
+        """What systemd does when the armed rollback timer runs out."""
+        timer = self.kernel()['timer']
+        self.assertIsNotNone(timer, 'no rollback timer is armed')
+        return subprocess.run(timer['argv'], capture_output=True, text=True)
+
+    # -- the session (synthetic /proc)
+    def session(self, started, client='10.0.0.7', server='192.0.2.5', port=22, comm='sshd',
+                environ=True, ancestors=None):
+        """leaf python -> bash -> sshd, the way an ansible command reaches the helper."""
+        shutil.rmtree(self.proc)
+        self.proc.mkdir()
+        leaf = os.getpid()
+        chain = ancestors or [(leaf, 'python3', 3002, 7000), (3002, 'bash', 3001, 6000),
+                              (3001, comm, 1, started)]
+        for pid, name, parent, start in chain:
+            home = self.proc / str(pid)
+            home.mkdir()
+            # fields after "(comm)": state, ppid, then filler that must never be read as either
+            filler = ' '.join(str(100 + i) for i in range(2, 19))
+            (home / 'stat').write_text('%d (%s) S %d %s %d 0 0\n' % (pid, name, parent, filler, start))
+            if environ and pid == chain[1][0]:
+                (home / 'environ').write_bytes(
+                    b'HOME=/root\0SSH_CONNECTION=%s %d %s %d\0TERM=x\0'
+                    % (client.encode(), 51000, server.encode(), port))
+        (self.proc / '1').mkdir()
+        (self.proc / '1' / 'stat').write_text('1 (systemd) S 0 ' + ' '.join(['0'] * 17) + ' 1 0 0\n')
+
+    # -- requests
+    def request(self, policy=POLICY, **more):
+        request = {'state': 'present', 'rollback_seconds': 30, 'allow_ufw': False,
+                   'policy_b64': base64.b64encode(policy.encode()).decode()}
+        request.update(more)
+        return request
+
+    def absent(self, **more):
+        return self.request(state='absent', policy_b64='', **more)
+
+    def change_and_confirm(self, request):
+        """Apply from the old connection, confirm from a newer one."""
+        self.session(started=10)
+        result = hfw.apply(request)
+        self.session(started=2000)
+        hfw.confirm(result['change_id'])
+        self.session(started=2000)
+        return result
+
+    def pilot_chains(self):
+        return sorted(c for c in self.kernel()['chains'] if c.startswith('PILOT-FW'))
+
+
+class Kernel(OnHost):
+    def test_a_confirmed_change_installs_and_commits_what_the_kernel_holds(self):
+        self.change_and_confirm(self.request())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual([1], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
+        self.assertEqual('-j DROP', self.rules('PILOT-FW-IN')[-1])
+        committed = hfw.load('committed.json')
+        self.assertEqual([1], committed['live']['PILOT-FW-IN']['positions'])
+        self.assertEqual(self.rules('PILOT-FW-IN'),
+                         [r[len('-A PILOT-FW-IN '):] for r in committed['live']['PILOT-FW-IN']['rules']
+                          if r.startswith('-A ')])
+        self.assertIsNone(hfw.load('pending.json'))
+        self.assertIsNone(self.kernel()['timer'])
+
+    def test_an_unconfirmed_change_is_undone_by_the_timer(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
+        hfw.apply(self.request())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual(0, self.fire_timer().returncode)
+        self.assertEqual(['-j RETURN'], self.rules('PILOT-FW-IN'))
+        self.assertEqual([INPUT_RULE, '-j PILOT-FW-IN'], self.rules('INPUT'))
+        self.assertEqual(['PILOT-FW-IN'], self.pilot_chains())
+        self.assertIsNone(hfw.load('pending.json'))
+        self.assertFalse(pathlib.Path(self.state, 'pending.id').exists())
+
+    def test_rollback_from_nothing_removes_everything_pilot_added(self):
+        hfw.apply(self.request())
+        self.assertEqual(0, self.fire_timer().returncode)
+        self.assertEqual([], self.pilot_chains())
+        self.assertEqual([], self.rules('INPUT'))
+        self.assertEqual(['-j RETURN'], self.rules('DOCKER-USER'))
+
+    def test_a_stale_rollback_never_undoes_a_later_confirmed_change(self):
+        self.change_and_confirm(self.request())
+        confirmed = self.kernel()['chains']
+        # systemd had already started the old timer's job when confirm ran
+        stale = pathlib.Path(self.state, 'rollback.sh')
+        self.assertEqual(0, subprocess.run(['/bin/sh', str(stale)]).returncode)
+        self.assertEqual(confirmed, self.kernel()['chains'])
+        pathlib.Path(self.state, 'pending.id').write_text('another-change\n')
+        self.assertEqual(0, subprocess.run(['/bin/sh', str(stale)]).returncode)
+        self.assertEqual(confirmed, self.kernel()['chains'])
+
+    def test_rollback_reports_a_chain_it_could_not_restore(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
+        hfw.apply(self.request())
+        self.edit(lambda k: k['fail'].append('iptables-restore'))
+        self.assertNotEqual(0, self.fire_timer().returncode)
+
+    def test_install_failure_restores_the_old_chains_disarms_and_forgets(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
+        before = self.kernel()['chains']
+        self.edit(lambda k: k['fail'].append('iptables -w -I INPUT'))
+        with self.assertRaisesRegex(hfw.Refused, 'failed'):
+            hfw.apply(self.request())
+        self.assertEqual(before, self.kernel()['chains'])
+        self.assertIsNone(self.kernel()['timer'])
+        self.assertEqual(['pilot-host-firewall-rollback.timer'], self.kernel()['stopped'])
+        self.assertIsNone(hfw.load('pending.json'))
+        self.assertFalse(pathlib.Path(self.state, 'pending.id').exists())
+
+    def test_a_second_change_waits_for_the_pending_one(self):
+        hfw.apply(self.request())
+        after_first = self.kernel()['chains']
+        with self.assertRaisesRegex(hfw.Refused, 'unconfirmed change is pending'):
+            hfw.apply(self.request(POLICY_SSH_ONLY))
+        self.assertEqual(after_first, self.kernel()['chains'])
+        self.assertEqual(1, [c[0] for c in self.kernel()['calls']].count('systemd-run'))
+
+    def test_rollback_seconds_must_be_30_to_900(self):
+        for seconds in (29, 901, 0, -5, '120', 120.0, True, None):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(hfw.Refused, '30-900'):
+                hfw.apply(self.request(rollback_seconds=seconds))
+        self.assertEqual([], self.pilot_chains())
+        self.assertIsNone(self.kernel()['timer'])
+        for seconds in (30, 900):
+            self.reboot()
+            hfw.apply(self.request(rollback_seconds=seconds))
+            self.assertTrue(self.has('PILOT-FW-IN'))
+            self.assertEqual(0, self.fire_timer().returncode)
+
+    def test_restore_at_boot_drops_an_unconfirmed_change_and_replays_the_confirmed_one(self):
+        self.change_and_confirm(self.request())
+        confirmed = self.kernel()['chains']
+        self.session(started=10)
+        hfw.apply(self.request(POLICY_SSH_ONLY))  # never confirmed
+        self.assertIsNotNone(hfw.load('pending.json'))
+        self.reboot()
+        self.assertEqual({'changed': True}, hfw.restore())
+        self.assertIsNone(hfw.load('pending.json'))
+        self.assertFalse(pathlib.Path(self.state, 'pending.id').exists())
+        self.assertEqual(confirmed, self.kernel()['chains'])
+
+    def test_a_duplicate_hook_is_collapsed_to_one(self):
+        self.seed('PILOT-FW-IN', ['-j DROP'], ['-j PILOT-FW-IN', '-j PILOT-FW-IN', INPUT_RULE], 'INPUT')
+        hfw.apply(self.request())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual([INPUT_RULE], [r for r in self.rules('INPUT') if 'PILOT' not in r])
+        self.assertEqual(1, len(self.hooks('INPUT', 'PILOT-FW-IN')))
+
+
+class Rollback(OnHost):
+    """The way back restores the hook state it found, not only the chain text (class
+    snapshot-omits-hook-and-parent-state)."""
+
+    def test_a_chain_released_from_the_console_stays_released(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE], 'INPUT')
+        self.seed('PILOT-FW-DOCKER', ['-j RETURN'])
+        hfw.apply(self.request())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual(0, self.fire_timer().returncode)
+        self.assertEqual([], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual([], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
+        self.assertEqual([INPUT_RULE], self.rules('INPUT'))
+        self.assertEqual(['-j RETURN'], self.rules('PILOT-FW-IN'))
+        self.assertEqual(['-j RETURN'], self.rules('PILOT-FW-DOCKER'))
+
+    def test_only_the_released_chain_stays_released(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'], [INPUT_RULE, '-j PILOT-FW-IN'], 'INPUT')
+        self.seed('PILOT-FW-DOCKER', ['-j RETURN'])
+        hfw.apply(self.request())
+        self.assertEqual(0, self.fire_timer().returncode)
+        self.assertEqual([2], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual([], self.hooks('DOCKER-USER', 'PILOT-FW-DOCKER'))
+
+    def test_hook_position_and_count_come_back(self):
+        self.seed('PILOT-FW-IN', ['-j RETURN'],
+                  [INPUT_RULE, '-j PILOT-FW-IN', '-p tcp -j ACCEPT', '-j PILOT-FW-IN'], 'INPUT')
+        hfw.apply(self.request())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        self.assertEqual(0, self.fire_timer().returncode)
+        self.assertEqual([INPUT_RULE, '-j PILOT-FW-IN', '-p tcp -j ACCEPT', '-j PILOT-FW-IN'],
+                         self.rules('INPUT'))
+
+    def test_a_hook_beyond_the_end_is_appended(self):
+        replay = hfw.as_script(hfw.replay_script(
+            {'PILOT-FW-IN': {'rules': ['-N PILOT-FW-IN', '-A PILOT-FW-IN -j DROP'], 'positions': [9]}}))
+        self.assertEqual(0, subprocess.run(['/bin/sh', '-c', replay], capture_output=True).returncode)
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+
+    def test_the_confirmed_boot_script_hooks_where_the_kernel_had_it(self):
+        self.seed('PILOT-FW-IN', ['-j DROP'], [INPUT_RULE], 'INPUT')
+        self.change_and_confirm(self.request())
+        self.assertEqual([1], hfw.load('committed.json')['live']['PILOT-FW-IN']['positions'])
+        self.assertIn('iptables -w -I INPUT 1 -j PILOT-FW-IN', pathlib.Path(self.state, 'boot.sh').read_text())
+
+
+class ParentChain(OnHost):
+    """Docker stopped or removed: DOCKER-USER is not there, and pilot must still work (AC6)."""
+
+    def test_a_leftover_chain_without_its_parent_does_not_block_a_change(self):
+        self.reboot(docker=False)
+        self.seed('PILOT-FW-DOCKER', ['-j DROP'])
+        self.session(started=10)
+        for request in (self.request(), self.absent()):
+            self.assertTrue(hfw.plan(request)['changed'])
+        hfw.apply(self.request())
+        self.assertFalse(self.has('PILOT-FW-DOCKER'))
+        self.assertTrue(self.has('PILOT-FW-IN'))
+
+    def test_boot_without_docker_leaves_no_orphan_and_reports_it(self):
+        self.change_and_confirm(self.request())
+        self.assertTrue(self.has('PILOT-FW-DOCKER'))
+        self.reboot(docker=False)
+        with self.assertRaisesRegex(hfw.Refused, 'failed'):
+            hfw.restore()
+        self.assertEqual(['PILOT-FW-IN'], self.pilot_chains())
+        self.assertEqual([1], self.hooks('INPUT', 'PILOT-FW-IN'))
+        # pilot keeps working: it sees the stale confirmed state and rewrites it
+        self.session(started=2000)
+        self.assertTrue(hfw.plan(self.request())['changed'])
+        self.change_and_confirm(self.request())
+        self.assertNotIn(':PILOT-FW-DOCKER', pathlib.Path(self.state, 'boot.sh').read_text())
+        self.assertEqual(['PILOT-FW-IN'], sorted(hfw.load('committed.json')['live']))
+        self.assertFalse(hfw.plan(self.request())['changed'])
+
+    def test_absent_still_removes_everything_after_such_a_boot(self):
+        self.change_and_confirm(self.request())
+        self.reboot(docker=False)
+        with self.assertRaises(hfw.Refused):
+            hfw.restore()
+        self.change_and_confirm(self.absent())
+        self.assertEqual([], self.pilot_chains())
+        self.assertEqual([], self.rules('INPUT'))
+        self.assertIsNone(hfw.load('committed.json'))
+        self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+        self.assertFalse(hfw.plan(self.absent())['changed'])
+
+    def test_replay_removes_an_orphan_when_the_parent_is_missing(self):
+        self.reboot(docker=False)
+        self.seed('PILOT-FW-DOCKER', ['-j DROP'])
+        replay = hfw.as_script(hfw.replay_script(
+            {'PILOT-FW-DOCKER': {'rules': ['-N PILOT-FW-DOCKER', '-A PILOT-FW-DOCKER -j DROP'],
+                                 'positions': [1]}}))
+        self.assertEqual(1, subprocess.run(['/bin/sh', '-c', replay], capture_output=True).returncode)
+        self.assertEqual([], self.pilot_chains())
+
+    def test_live_reports_a_chain_whose_parent_is_missing_as_unhooked(self):
+        self.reboot(docker=False)
+        self.seed('PILOT-FW-DOCKER', ['-j DROP'])
+        self.assertEqual({'PILOT-FW-DOCKER': {'rules': ['-N PILOT-FW-DOCKER', '-A PILOT-FW-DOCKER -j DROP'],
+                                              'positions': []}}, hfw.live())
+
+
+class Convergence(OnHost):
+    def test_an_applied_policy_is_not_a_change_and_every_drift_is(self):
+        self.change_and_confirm(self.request())
+        self.assertFalse(hfw.plan(self.request())['changed'])
+        self.assertTrue(hfw.plan(self.request(POLICY_SSH_ONLY))['changed'])
+        self.assertTrue(hfw.plan(self.absent())['changed'])
+
+        def drift(name, change):
+            with self.subTest(name):
+                saved = self.kernel()
+                self.edit(change)
+                self.assertTrue(hfw.plan(self.request())['changed'], name)
+                self.fake.write_text(json.dumps(saved))
+                self.assertFalse(hfw.plan(self.request())['changed'], name + ' (restored)')
+
+        drift('a rule edited', lambda k: k['chains']['PILOT-FW-IN']['rules'].insert(1, '-j ACCEPT'))
+        drift('unhooked', lambda k: k['chains']['INPUT']['rules'].clear())
+        drift('docker unhooked', lambda k: k['chains']['DOCKER-USER']['rules'].remove('-j PILOT-FW-DOCKER'))
+        drift('hooked twice', lambda k: k['chains']['INPUT']['rules'].append('-j PILOT-FW-IN'))
+        drift('hook not first', lambda k: k['chains']['INPUT']['rules'].insert(0, INPUT_RULE))
+        drift('chain gone', lambda k: k['chains'].pop('PILOT-FW-DOCKER'))
+        boot = pathlib.Path(self.state, 'boot.sh')
+        text = boot.read_text()
+        boot.write_text(text + '# edited\n')
+        self.assertTrue(hfw.plan(self.request())['changed'], 'boot.sh edited')
+        boot.unlink()
+        self.assertTrue(hfw.plan(self.request())['changed'], 'boot.sh missing')
+
+    def test_absent_is_converged_only_when_nothing_is_left(self):
+        self.assertFalse(hfw.plan(self.absent())['changed'])
+        self.change_and_confirm(self.request())
+        self.change_and_confirm(self.absent())
+        self.assertFalse(hfw.plan(self.absent())['changed'])
+        self.seed('PILOT-FW-IN', ['-j DROP'])
+        self.assertTrue(hfw.plan(self.absent())['changed'])
+
+
+class Acceptance(OnHost):
+    """Each refusal that keeps a change from locking the operator out, end to end."""
+
+    def untouched(self):
+        self.assertEqual([], self.pilot_chains())
+        self.assertIsNone(self.kernel()['timer'])
+        self.assertEqual([], [c for c in self.kernel()['calls'] if c[0] in ('systemd-run', 'iptables-restore')])
+        self.assertIsNone(hfw.load('pending.json'))
+
+    def test_a_policy_that_does_not_allow_this_session_changes_nothing(self):
+        self.session(started=10, client='10.9.9.9')
+        for call in (hfw.plan, hfw.apply):
+            with self.subTest(call.__name__), self.assertRaisesRegex(hfw.Refused, 'explicitly allows'):
+                call(self.request())
+        self.untouched()
+
+    def test_an_active_ufw_needs_the_decision_in_plan_and_apply(self):
+        self.reboot(ufw='active')
+        for call in (hfw.plan, hfw.apply):
+            with self.subTest(call.__name__), self.assertRaisesRegex(hfw.Refused, 'ufw is active'):
+                call(self.request())
+        self.untouched()
+        hfw.plan(self.absent())
+        self.assertTrue(hfw.plan(self.request(allow_ufw=True))['changed'])
+
+    def test_confirm_rechecks_the_path_of_the_confirming_session(self):
+        self.session(started=10)
+        change_id = hfw.apply(self.request())['change_id']
+        self.session(started=2000, client='10.9.9.9')  # a new connection, but not an allowed one
+        with self.assertRaisesRegex(hfw.Refused, 'explicitly allows'):
+            hfw.confirm(change_id)
+        self.assertIsNone(hfw.load('committed.json'))
+        self.assertFalse(pathlib.Path(self.state, 'boot.sh').exists())
+        self.assertIsNotNone(hfw.load('pending.json'))
+        self.session(started=2000)
+        hfw.confirm(change_id)
+        self.assertIsNotNone(hfw.load('committed.json'))
+
+    def test_only_a_connection_opened_after_the_change_confirms(self):
+        self.session(started=10)
+        change_id = hfw.apply(self.request())['change_id']  # applied at tick 1000
+        for started in (10, 999, 1000):
+            self.session(started=started)
+            with self.subTest(started=started), self.assertRaisesRegex(hfw.Refused, 'opened before'):
+                hfw.confirm(change_id)
+        self.session(started=1001)
+        with self.assertRaisesRegex(hfw.Refused, 'no pending change'):
+            hfw.confirm('somebody-elses-change')
+        self.assertIsNone(hfw.load('committed.json'))
+        hfw.confirm(change_id)
+        self.assertIsNone(hfw.load('pending.json'))
+
+    def test_confirming_twice_is_refused_after_the_first(self):
+        change_id = self.change_and_confirm(self.request())['change_id']
+        with self.assertRaisesRegex(hfw.Refused, 'no pending change'):
+            hfw.confirm(change_id)
+
+
+class Session(OnHost):
+    def test_the_session_is_the_nearest_sshd_and_the_ssh_connection(self):
+        self.session(started=4321, client='10.0.0.7', server='192.0.2.5', port=2222)
+        self.assertEqual(('10.0.0.7', '192.0.2.5', 2222, 4321), hfw.ssh_session())
+        self.session(started=4321, comm='sshd-session')
+        self.assertEqual(4321, hfw.ssh_session()[3])
+
+    def test_the_nearest_sshd_is_the_session_not_the_listener(self):
+        self.session(started=0, ancestors=[
+            (os.getpid(), 'python3', 3002, 9999), (3002, 'bash', 3001, 6000),
+            (3001, 'sshd', 3000, 5000), (3000, 'sshd', 1, 5)])
+        self.assertEqual(5000, hfw.ssh_session()[3])
+
+    def test_no_sshd_ancestor_is_not_an_ssh_session(self):
+        # tmux keeps the environment of whoever started it, but it is not a connection
+        self.session(started=0, ancestors=[
+            (os.getpid(), 'python3', 3002, 9999), (3002, 'tmux: server', 1, 6000)])
+        with self.assertRaisesRegex(hfw.Refused, 'not running inside an SSH session'):
+            hfw.ssh_session()
+
+    def test_an_sshd_without_ssh_connection_is_not_an_ssh_session(self):
+        self.session(started=10, environ=False)
+        with self.assertRaisesRegex(hfw.Refused, 'not running inside an SSH session'):
+            hfw.ssh_session()
+
+    def test_now_ticks_is_time_since_boot(self):
+        real = importlib.util.module_from_spec(SPEC)
+        SPEC.loader.exec_module(real)
+        uptime = float(pathlib.Path('/proc/uptime').read_text().split()[0])
+        ticks = os.sysconf('SC_CLK_TCK')
+        self.assertLess(abs(real.now_ticks() - uptime * ticks), 2 * ticks)
 
 
 if __name__ == '__main__':

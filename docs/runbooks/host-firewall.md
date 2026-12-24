@@ -24,7 +24,12 @@
 
 - 套用後 SSH 連不上:什麼都不要做,等 `host_firewall_rollback_seconds` 秒,主機會還原。
 - 重開機也會回到上一次**確認過**的規則。
-- 由 console 手動解除:`iptables -D INPUT -j PILOT-FW-IN`。
+- 由 console 手動解除:`iptables -D INPUT -j PILOT-FW-IN`;有 Docker 時再
+  `iptables -D DOCKER-USER -j PILOT-FW-DOCKER`。chain 本身留著,下一次套用會重新掛上。
+- 還原(逾時或重開機)重播的是套用前**實際**的狀態,包含每個 chain 有沒有掛上、掛在第幾條:
+  console 解除後未確認的套用,時間到會回到「chain 還在、沒有掛上」,不會自行重新掛上。
+- 重開機時 Docker 沒有起來(`DOCKER-USER` 不存在):不建立 `PILOT-FW-DOCKER`,`pilot-host-firewall.service`
+  回報失敗;INPUT 的規則照常還原。Docker 回來後重新套用即可(計畫結果會是 changed)。
 - 停用:`-e host_firewall_state=absent`。同樣經過「排定還原 → 新連線確認」。
 
 ## 3. 上線前演練
@@ -45,4 +50,6 @@
 | 新版 helper 有 bug 擋掉 SSH,時間到後仍連不上 | 自動還原用**新版** helper 重新編譯舊政策,同一個 bug 一起重現;開機還原也一樣 | 還原與開機只逐字重播套用前擷取的 iptables 規則 |
 | 重開機後規則有回來,unit 卻是 `failed` | 重播腳本最後一個指令在沒有 `DOCKER-USER` 時回傳非 0 | 重播腳本自己記錄 status,只有真的還原失敗才非 0 |
 | 政策正確卻一律「沒有放行 SSH」 | 目的位址存成不帶 `/32` 的字串,preflight 比對不到(往安全方向失敗) | 目的位址一律 `/32` |
+| console 解除後,下一次套用沒確認,時間到主機反而比套用前更嚴 | 還原只重播 chain 內容,一律重新掛上 INPUT 第一位 | 還原一併重播擷取到的掛載位置與數量;沒掛上的維持沒掛上 |
+| Docker 停掉或移除後,每次計畫、套用、移除都被拒絕 | 重播先建立 `PILOT-FW-DOCKER` 才掛上 `DOCKER-USER`,後者不存在;`iptables -S DOCKER-USER` 失敗就中止 | 讀不到父 chain 視為沒有掛載;重播先確認父 chain,不在就不建立並回報失敗 |
 | ufw 啟用且預設拒絕,Docker 發布的 port 仍可連 | Docker 走 `DOCKER-USER`/FORWARD,不經 ufw 的 INPUT 規則 | pilot 另管 `PILOT-FW-DOCKER` |

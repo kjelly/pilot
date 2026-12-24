@@ -255,17 +255,26 @@ def chain_exists(chain):
     return probe('iptables', '-w', '-S', chain)
 
 
+def parent_rules(parent):
+    """The rules of a parent chain; none when it does not exist (Docker stopped or removed)."""
+    if not chain_exists(parent):
+        return []
+    return [line for line in run('iptables', '-w', '-S', parent).splitlines() if line.startswith('-A ')]
+
+
 def live():
-    """What the kernel currently holds for pilot: chains and hook positions."""
+    """What the kernel holds for pilot: each chain's rules and where its parent hooks it.
+
+    positions are 1-based among the parent's rules; [] is a chain that exists but
+    is not hooked (for example released from the console).
+    """
     state = {}
     for chain, parent in CHAINS:
         if not chain_exists(chain):
             continue
-        hooks = [line for line in run('iptables', '-w', '-S', parent).splitlines()
-                 if line.startswith('-A ')]
+        hook = '-A %s -j %s' % (parent, chain)
         state[chain] = {'rules': run('iptables', '-w', '-S', chain).splitlines(),
-                        'first_hook': bool(hooks) and hooks[0] == '-A %s -j %s' % (parent, chain),
-                        'hooks': sum(1 for h in hooks if h == '-A %s -j %s' % (parent, chain))}
+                        'positions': [n for n, rule in enumerate(parent_rules(parent), 1) if rule == hook]}
     return state
 
 
@@ -292,32 +301,39 @@ def install(ruleset):
 
 
 def snapshot():
-    """The exact pilot chains the kernel holds now, as iptables prints them."""
-    return {chain: state['rules'] for chain, state in live().items()}
+    """The pilot chains the kernel holds now, as iptables prints them, and how each is hooked."""
+    return live()
+
+
+def drop_chain(chain):
+    return ['if iptables -w -S %s >/dev/null 2>&1; then' % chain,
+            '    iptables -w -F %s && iptables -w -X %s || status=1' % (chain, chain),
+            'fi']
 
 
 def replay_script(chains):
-    """Shell that puts back exactly these chains.
+    """Shell that puts back exactly these chains, each hooked where it was (or not at all).
 
     Rollback and boot run this text and never recompile the policy, so a bug in
-    the compiler being rolled back cannot break the way back. If a chain cannot
-    be restored it stays unhooked: pilot then filters nothing on that path.
+    the compiler being rolled back cannot break the way back. A chain that was
+    not hooked stays unhooked. If a chain cannot be restored (or its parent chain
+    is gone, as when Docker is not running) none is left behind and status is 1.
     """
     lines = ['status=0']
     for chain, parent in CHAINS:
         lines.append('while iptables -w -D %s -j %s 2>/dev/null; do :; done' % (parent, chain))
-        if chain in chains:
-            body = [':%s - [0:0]' % chain] + [r for r in chains[chain] if r.startswith('-A ')]
-            lines += ["if iptables-restore -w --noflush <<'PILOT_RULES'", '*filter'] + body
-            lines += ['COMMIT', 'PILOT_RULES', 'then',
-                      '    iptables -w -I %s 1 -j %s || status=1' % (parent, chain),
-                      'else',
-                      '    status=1',
-                      'fi']
-        else:
-            lines += ['if iptables -w -S %s >/dev/null 2>&1; then' % chain,
-                      '    iptables -w -F %s && iptables -w -X %s || status=1' % (chain, chain),
-                      'fi']
+        saved = chains.get(chain)
+        if saved is None:
+            lines += drop_chain(chain)
+            continue
+        body = [':%s - [0:0]' % chain] + [r for r in saved['rules'] if r.startswith('-A ')]
+        lines += ['if iptables -w -S %s >/dev/null 2>&1; then' % parent,
+                  "    if iptables-restore -w --noflush <<'PILOT_RULES'", '*filter'] + body
+        lines += ['COMMIT', 'PILOT_RULES', '    then', '        :']
+        lines += ['        iptables -w -I %s %d -j %s || iptables -w -A %s -j %s || status=1'
+                  % (parent, position, chain, parent, chain) for position in saved['positions']]
+        lines += ['    else', '        status=1', '    fi', 'else', '    status=1']
+        lines += ['    ' + line for line in drop_chain(chain)] + ['fi']
     return '\n'.join(lines) + '\n'
 
 
@@ -380,10 +396,12 @@ def converged(ruleset, committed):
                 return False
     except FileNotFoundError:
         return False
+    # A chain whose parent is gone is not expected (install drops it); one the
+    # confirmed state still lists is stale, and applying again rewrites boot.sh.
     expected = {c for c, parent in CHAINS if chain_exists(parent)}
     now = live()
-    return set(now) == expected and all(
-        now[c]['first_hook'] and now[c]['hooks'] == 1 and now[c]['rules'] == committed['live'].get(c)
+    return set(now) == expected and set(committed['live']) == expected and all(
+        now[c]['positions'] == [1] and now[c]['rules'] == committed['live'][c]['rules']
         for c in expected)
 
 
