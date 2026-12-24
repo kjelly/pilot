@@ -2146,7 +2146,7 @@ The three values the redaction scan reports are all the policy value `renew` its
 | e2e `disabled` | 4 of 4 |
 | e2e `strict`, first run | 20 of 20 |
 | Expired, no TTY, with and without a command, on gateway, directory and target | rc 1, "Your password has expired. Password change required but no TTY available."; nothing ran |
-| Expired, transport ssh, sftp, scp, rsync from the workstation | rc 255 with the same message; gateway events 90 before and after, so no gateway session started |
+| Expired, transport ssh, sftp, scp, rsync from the workstation | rc 255 with the same message; gateway events 90 before and after, so no gateway session started. The target logged three more accepted keys, from the three direct logins of the row above: sshd logs the key before the account check |
 | Expired, TTY, on gateway, directory and target | stops at `Current Password:`; no portal or directory screen; on the target the user had only an sshd process and `passwd` ran |
 | Change at the gateway prompt | all prompts answered, "password updated successfully", then the connection closed with no portal; the expiry moved 90 days ahead |
 | Login again after the change (new connections) | portal seen 16 s and directory screen 24 s after the change (polled with 6 s TTY attempts); target accepts |
@@ -2166,7 +2166,7 @@ Earlier runs of this chain, on their own fresh VMs, failed and led to changes:
 
 ## Not covered / limits
 
-- After this candidate only text changed: `docs/verification/freeipa-client.md` got the note about the shared connection (no row, command or Expected), plus the runbook, and the e2e script got its first step (`ssh -O exit`). The ten `strict` runs and every later arm used that script.
+- After this candidate only the runbook and the plan changed, and the e2e script got its first step (`ssh -O exit`). The ten `strict` runs and every later arm used that script.
 - No L3: the chain cannot dry-run on a fresh FreeIPA server (#264).
 - One gateway, one directory host, one target, one portal user; Ubuntu 24.04 clients only.
 - Not run: the directory's handoff to a gateway while the password is expired, GSSAPI delegation with an expired password, IDE clients such as VS Code Remote-SSH, and FreeIPA outages on these hosts (the outage record is for a plain client).

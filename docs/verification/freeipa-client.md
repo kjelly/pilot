@@ -126,9 +126,6 @@ SSH key（或 GSSAPI）登入、但 FreeIPA 密碼已過期的人在拿到 shell
   - 沒有密碼的 portal 帳號（只發布 SSH key）在 `renew` 下被拒絕（同 A17）：啟用前要先給它們密碼。
   - 已建立的 SSH 連線（ControlPersist）不會重新驗證：密碼過期或被 reset 後仍可用到連線結束，由 target 自己的 PAM 檢查擋下，
     所以 target 也要設 `renew`（#270，`docs/runbooks/pilot-access-transport.md`）。
-  - 反過來也一樣：密碼過期時建立的共用連線（ControlMaster），在使用者改完密碼後仍拒絕每個 transport，直到連線關閉
-    （sshd 只在登入時判斷一次；每次重試又延長 ControlPersist）。改完密碼要執行 `ssh -O exit pilot-gw`。這是 OpenSSH 的行為，
-    只會多擋、不會放行。
   - 實跑結果與 candidate 只看上面的 gateway evidence。
 - A12 的結果：兩台 server 都在、primary 停止（replica 提供服務）、replica 停止時，有效密碼的 key 登入都可用；
   兩台都停止時，已快取的有效密碼使用者仍可用 key 登入，已快取的過期使用者沒有 shell（有 TTY 時停在
