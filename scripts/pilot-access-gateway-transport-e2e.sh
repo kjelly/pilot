@@ -148,6 +148,11 @@ Host * !pilot-gw
 EOF
 chmod 600 ~/.pilot-e2e/ssh_config"
 
+# Start from a new gateway connection. sshd decides once, at login, that the
+# password must be changed, so a master connection opened while it was expired
+# refuses every session, also after the change, until it closes.
+as_ws "ssh -F $CFG -O exit pilot-gw" >/dev/null 2>&1 || true
+
 # ---- shared probes ------------------------------------------------------------
 probe_direct_blocked() { # AG63a
   local r

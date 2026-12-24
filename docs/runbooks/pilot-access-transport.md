@@ -176,8 +176,11 @@ Before enabling it:
 
 - Give every portal user a FreeIPA password. An account that has only an SSH
   key and never had a password is refused.
-- Tell users to run `ssh -t <gateway>` once when a transport reports the
-  message above.
+- Tell users what to do when a transport reports the message above: run
+  `ssh -t pilot-gw`, change the password, then `ssh -O exit pilot-gw`. The
+  last step matters with `ControlMaster`: a shared connection opened while the
+  password was expired keeps refusing every transport after the change, and
+  each retry keeps it open for another `ControlPersist` period.
 - Keep an administrative login that does not depend on FreeIPA.
 
 To turn it off, set the value to `off` and apply `freeipa-client` again;
