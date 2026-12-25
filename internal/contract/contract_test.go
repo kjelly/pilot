@@ -29,7 +29,7 @@ func TestLoaderLoadsFinalFixtureDirectoryInStableOrder(t *testing.T) {
 		"freeipa-ca-trust",
 		"freeipa-client", "freeipa-dns-client", "freeipa-dns", "freeipa-identity", "freeipa-nfs-client", "freeipa-nfs-server",
 		"freeipa-realm-replacement", "freeipa-server-replica",
-		"freeipa-server", "host-monitoring", "internal-endpoint", "keycloak-db", "keycloak", "log-server",
+		"freeipa-server", "host-firewall", "host-monitoring", "internal-endpoint", "keycloak-db", "keycloak", "log-server",
 		"log-shipping", "login-probe", "ntp", "os-patch-sla", "pam-oidc-sshd", "pilot-access-directory", "pilot-access-gateway", "pilot-access-target-policy", "pilot-gateway-scope",
 		"pilot-session-store",
 		"prometheus", "restic-backup", "restic-maintenance", "reverse-proxy", "seaweedfs-s3", "snmp-exporter", "thanos-query",

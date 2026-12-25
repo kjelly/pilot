@@ -1,0 +1,218 @@
+---
+# Host inbound firewall from a vendor-neutral policy file.
+# See docs/verification/host-firewall.md and docs/runbooks/host-firewall.md.
+#
+# Lockout safety lives in files/pilot-host-firewall.py: the management SSH
+# session must be explicitly allowed, a rollback timer is armed on the host
+# before the first change, and only a NEW SSH connection can confirm.
+- name: Host inbound firewall
+  hosts: "{{ target_group | default('host-firewall') }}"
+  become: true
+  gather_facts: true
+  # One host at a time: confirm only proves SSH, so a policy that forgot a
+  # service must not reach the whole group before anyone notices.
+  serial: 1
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+  pre_tasks:
+    - name: "Gate: stage must be sandbox|staging|prod and confirmed"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires a matching confirm_staging=true / confirm_prod=true."
+
+    - name: "Gate: stage must match this host's inventory environment group"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。
+
+    - name: "Gate: prod requires recent staging attestation"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: no staging attestation within 168h."
+      when: stage == 'prod'
+
+    - name: "Gate: only Ubuntu 24.04 is supported"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == 'Ubuntu'
+          - ansible_distribution_version == '24.04'
+        fail_msg: "host-firewall supports Ubuntu 24.04 only."
+
+    - name: "Resolve inputs"
+      tags: [always]
+      ansible.builtin.set_fact:
+        host_firewall_state: "{{ host_firewall_state | default('present') }}"
+        host_firewall_rollback_seconds: "{{ host_firewall_rollback_seconds | default(120) }}"
+        host_firewall_allow_ufw: "{{ host_firewall_allow_ufw | default(false) }}"
+
+    - name: "Gate: inputs are valid"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - host_firewall_state in ['present', 'absent']
+          - host_firewall_state == 'absent' or (host_firewall_policy_file | default('')).startswith('/')
+        fail_msg: >-
+          host_firewall_state must be present|absent, and present needs
+          host_firewall_policy_file (absolute path on the controller).
+
+    - name: "Build the request"
+      tags: [always]
+      ansible.builtin.set_fact:
+        host_firewall_request:
+          state: "{{ host_firewall_state }}"
+          rollback_seconds: "{{ host_firewall_rollback_seconds | int }}"
+          allow_ufw: "{{ host_firewall_allow_ufw | bool }}"
+          policy_b64: >-
+            {{ (lookup('file', host_firewall_policy_file) | b64encode)
+               if host_firewall_state == 'present' else '' }}
+
+  tasks:
+    - name: "Plan: compile the policy and check the management SSH path (read only)"
+      tags: [always]
+      ansible.builtin.script:
+        cmd: >-
+          files/pilot-host-firewall.py plan
+          {{ host_firewall_request | to_json | b64encode }}
+        executable: /usr/bin/python3
+      register: host_firewall_plan
+      changed_when: false
+      failed_when: host_firewall_plan.rc != 0
+      check_mode: false
+
+    - name: "Report policy warnings and removed rules that another rule still allows"
+      tags: [always]
+      ansible.builtin.debug:
+        msg:
+          warnings: "{{ (host_firewall_plan.stdout | from_json).warnings }}"
+          removed_but_still_allowed: >-
+            {{ (host_firewall_plan.stdout | from_json).removed_but_still_allowed }}
+      when: >-
+        (host_firewall_plan.stdout | from_json).warnings | length > 0 or
+        (host_firewall_plan.stdout | from_json).removed_but_still_allowed | length > 0
+
+    - name: "Preview: report what a real run would change"
+      tags: [always]
+      ansible.builtin.debug:
+        msg: "{{ host_firewall_plan.stdout | from_json }}"
+      changed_when: (host_firewall_plan.stdout | from_json).changed
+      when: ansible_check_mode
+
+    - name: "Install the helper and boot unit"
+      tags: [always]
+      when:
+        - not ansible_check_mode
+        - host_firewall_state == 'present' or (host_firewall_plan.stdout | from_json).changed
+      block:
+        - name: "Install the helper"
+          tags: [always]
+          ansible.builtin.copy:
+            src: files/pilot-host-firewall.py
+            dest: /usr/local/sbin/pilot-host-firewall
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: "Install the boot unit"
+          tags: [always]
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/pilot-host-firewall.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Restore the confirmed pilot host firewall
+              Wants=network-online.target
+              After=network-online.target docker.service ufw.service
+
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/sbin/pilot-host-firewall restore
+              RemainAfterExit=yes
+
+              [Install]
+              WantedBy=multi-user.target
+
+        - name: "Enable the boot unit"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: pilot-host-firewall.service
+            daemon_reload: true
+            enabled: true
+          when: host_firewall_state == 'present'
+
+    - name: "Change the firewall with automatic rollback armed"
+      tags: [always]
+      when:
+        - not ansible_check_mode
+        - (host_firewall_plan.stdout | from_json).changed
+      block:
+        - name: "Arm the rollback timer and apply"
+          tags: [always]
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/pilot-host-firewall, apply]
+            stdin: "{{ host_firewall_request | to_json }}"
+          register: host_firewall_applied
+          changed_when: (host_firewall_applied.stdout | from_json).changed
+
+        - name: "Drop the existing SSH connection"
+          ansible.builtin.meta: reset_connection
+
+        - name: "Confirm over a new SSH connection (otherwise the host rolls back)"
+          tags: [always]
+          ansible.builtin.command:
+            argv: [/usr/local/sbin/pilot-host-firewall, confirm]
+            stdin: "{{ (host_firewall_applied.stdout | from_json).change_id }}"
+          register: host_firewall_confirmed
+          changed_when: (host_firewall_confirmed.stdout | from_json).confirmed
+
+    - name: "Remove everything pilot installed (state=absent)"
+      tags: [always]
+      when:
+        - not ansible_check_mode
+        - host_firewall_state == 'absent'
+      block:
+        - name: "Check for the boot unit"
+          tags: [always]
+          ansible.builtin.stat:
+            path: /etc/systemd/system/pilot-host-firewall.service
+          register: host_firewall_unit
+
+        - name: "Disable the boot unit"
+          tags: [always]
+          ansible.builtin.systemd:
+            name: pilot-host-firewall.service
+            enabled: false
+            state: stopped
+          when: host_firewall_unit.stat.exists
+
+        - name: "Remove the unit, helper and state"
+          tags: [always]
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/systemd/system/pilot-host-firewall.service
+            - /usr/local/sbin/pilot-host-firewall
+            - /var/lib/pilot/host-firewall
+
+        - name: "Forget the removed unit"
+          tags: [always]
+          ansible.builtin.systemd:
+            daemon_reload: true
