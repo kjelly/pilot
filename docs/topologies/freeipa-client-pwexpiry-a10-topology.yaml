@@ -15,18 +15,20 @@
 #   pilot vm-target topology up --fresh --topology docs/topologies/freeipa-client-pwexpiry-a10-topology.yaml
 #   pilot vm-target topology test --topology docs/topologies/freeipa-client-pwexpiry-a10-topology.yaml \
 #       --playbook playbooks/test/freeipa-client-pwexpiry-a10-chain.yml \
+#       --verify docs/verification/freeipa-client.md=freeipa-client \
 #       --verify docs/verification/pilot-access-gateway.md=pilot-access-gateway \
 #       --verify docs/verification/pilot-access-directory.md=pilot-access-directory \
 #       --verify docs/verification/pilot-access-target-policy.md=pilot-access-target-policy \
-#       -- -e stage=sandbox -e @<vault with ipa_admin_password and the two session-store keys> \
+#       -- -e stage=sandbox -e freeipa_client_sssd_password_expiry_policy=renew \
+#       -e freeipa_server_fqdn=ipa1.ipa.pilot.internal \
+#       -e @<vault with ipa_admin_password and the two session-store keys> \
 #       -e directory_id=pa-dir1 -e pilot_binary_path=dist/pilot-linux-amd64 \
 #       -e pilot_access_directory_binary_path=dist/pilot-access-directory-linux-amd64
 # with PILOT_INPUT_GATEWAY_ID=gpu-01 PILOT_INPUT_GATEWAY_SCOPE=gpu exported
 # (the gateway spec's AG01 compares the deployed id and scope with them).
 #
-# The chain does not set the SSSD policy: the freeipa-client playbook refuses
-# `renew` on the three host groups above until A10 passes, so the live test
-# applies it with a second inventory in which the hosts are not in those groups.
+# The chain does not pin the SSSD policy; the run passes it as above, with the
+# hosts in their real groups.
 # No `services: local`: the host cache stack is not required for this run.
 nodes:
   - name: pa-ipa

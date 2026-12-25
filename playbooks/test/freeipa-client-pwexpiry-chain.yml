@@ -7,7 +7,7 @@
 #   4. freeipa-client, with
 #      -e freeipa_client_sssd_password_expiry_policy=<warn|renew|off>
 #   5. host-monitoring + login-probe on the client, the canary account, and a
-#      canary password that does not expire (A07: the probe must keep reporting
+#      canary password that stays valid (A07: the probe must keep reporting
 #      stage ok under renew)
 ---
 - name: Install the FreeIPA server
@@ -24,5 +24,5 @@
   ansible.builtin.import_playbook: ../apply/login-probe-apply.yml
 - name: Login probe canary (IPA user, key, HBAC rule)
   ansible.builtin.import_playbook: fixtures/login-probe-fixtures.yml
-- name: Give the canary a password that does not expire
+- name: Give the canary a password that stays valid
   ansible.builtin.import_playbook: fixtures/freeipa-client-pwexpiry-canary.yml
