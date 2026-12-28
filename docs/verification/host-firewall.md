@@ -71,7 +71,9 @@ ufw 或手動 iptables 的放行規則不會生效。
    一律視為無法判斷而拒絕,不視為「chain 不存在」。
 6. 開機時若確認當下的管理位址已不存在,不掛上任何規則(fail open),unit 回報失敗。
    重播時父 chain(`DOCKER-USER`)不存在,不建立該 chain,unit 回報失敗,之後的計畫與套用不受影響。
-7. 一次只套用一台主機。
+7. 一次只套用一台主機;但第一台主機被變更之前,每台目標主機(`--limit` 之內)都已通過同一組唯讀檢查:輸入與政策檔、inventory 資料(來源位址、port 變數)、
+   helper 的 plan(包含「目前 SSH 必須被明確放行」)。任何一台拒絕或連不上,整次執行沒有任何主機被變更(第一個 play 是 `any_errors_fatal`,
+   第二個 play 的 gate 再確認一次)。輪到某台主機才發生的失敗(plan 之後主機狀態又變了、套用或確認失敗)不在這個保證內:前面的主機已經變更。
 
 ## 1.8 inventory 與 contract 算出的最低必要放行
 
@@ -87,7 +89,8 @@ ufw 或手動 iptables 的放行規則不會生效。
 - **規則**:提供者 role 的每台主機,對每個 endpoint 產生 `auto-<元件>.<endpoint>` 規則:來源是連線元件 role 的**其他**主機
   (同一個位址只算一個來源,以 CIDR 合併),目的是這台主機的任何位址,協定與 port 照 contract。
   `audience: users` 的 endpoint 沒有元件來源,不開;若操作者政策沒有任何規則放行它的協定與 port,計畫結果以警告指出
-  (不是失敗:誰能連由政策決定)。
+  (不是失敗:誰能連由政策決定)。`peers-and-users` 不警告:它的 peers 已由自動規則放行,服務是可連的,人是否也要連是操作者的知識
+  (這種警告只能靠新增一條沒有人需要的規則消掉,等於雜訊)。
 - **來源位址**:`host_firewall_source_address`(IPv4)優先,否則 `ansible_host` 必須是 IPv4 位址;
   主機名稱、IPv6、網段、loopback、`0.0.0.0`、群播、空值一律拒絕並指名主機(不解析 DNS,規則不能依賴套用當下的名稱查詢),
   在任何變更之前。只有「會成為來源」的主機需要位址。
@@ -99,7 +102,10 @@ ufw 或手動 iptables 的放行規則不會生效。
 - **不涵蓋**(留給操作者政策):元件之間以 SSH 的連線(Ansible 從 controller 連,沒有主機對主機的 SSH)、
   由變數指定 group 的連線(`thanos_query_store_group` 非預設值、`login_probe_target_group`、
   `pilot_access_target_gateway_addresses`)、可選的 log-server 外部設備 syslog 接收埠(`siem_network_syslog_*`)、
-  由 URL 變數指定的外部連線。
+  由 URL 變數指定的外部連線、reverse-proxy 轉送到 internal-endpoint manifest 以 `upstream.inventory_host` 指名的主機(該主機上的 port 由
+  manifest 決定,不是 contract)、以及全 fleet 主機(internal-endpoint 的 resolver baseline,`tasks/freeipa-dns-client-resolver.yml`)
+  在 inventory 有 `dns` group 時對 dns tier 的查詢:contract 只能用 role 命名連線的來源,`all` 不是來源,所以 freeipa-dns-client 以外的主機
+  對 dns tier 的連線要寫在政策。
 - 請求大小:plan 請求以單一命令參數傳給 helper,超過 120000 字元(約 1000 台主機的規模還放得下)時在任何變更前失敗並指出數字。
 - 套用順序與代價:先 `pilot deploy` 讓服務與 Docker network 都存在,再 `pilot reconcile --component host-firewall`;
   inventory 有改動(新增主機、role 或 port 變數)後要重新 reconcile,否則既有主機不會放行新來源。
@@ -147,4 +153,4 @@ ufw 或手動 iptables 的放行規則不會生效。
 | 2026-12-24 | #653 | §1.7 第 3、6 項與 §5:還原與開機重播包含掛載狀態,父 chain 不存在時不建立 chain;checklist 與 Expected 不變 |
 | 2026-12-25 | #653 | C1–C3 只會更嚴:`iptables` 讀取失敗,或 iptables-nft 因不相容的 base chain 印出註解行(表格不完整)時回 1;C1、C2、C3 一律讀整表 `iptables -S`(C1 取第一條 `-A INPUT`、C2 取最後一條 `-A PILOT-FW-IN`);Expected 不變。更正:前一版 C1、C2 讀單一 chain(`iptables -S INPUT`、`-S PILOT-FW-IN`),但真實 iptables-nft 只有整表讀取會印該註解行,單一 chain 讀取不印(rc 0、沒有註解),所以表格不完整時 C1、C2 會誤回 0;原本的測試用的假 kernel 讓單一 chain 也印註解,與真機不符,已改成與真機一致。§1.7 第 3、5 項:helper 讀不到或讀到不完整的表格一律拒絕,套用與確認會讀回核對,還原腳本結尾讀回核對 |
 | 2026-12-25 | #653 | §1.7 第 5 項改寫:`confirm` 先覆寫 `boot.sh` 再更新 `committed.json`,中間失敗(磁碟寫滿)時 timer 還原了規則,但重開機用舊的確認紀錄加新的 `boot.sh`,把未確認的規則(撤銷方向則是已撤銷的規則)放行回來。改成每個變更一個版本目錄、`current` 指標是唯一生效點(見 §1.7 第 5 項)。C5 改查 `current/boot.sh`,C6 改為「沒有 `pending` 指標,或 `pending` 與 `current` 同一版本」;兩者 Expected 不變(0),只是路徑與判斷隨狀態配置而變 |
-| 2026-12-28 | #660 | 新增 §1.8:inventory 與 contract 算出的最低必要放行(`auto-` 規則、`audience`、`connects`、`host_firewall_source_address`、流量表);§1.6:`any` 可用在 `from` 與 `to`,政策可以只有一條管理 SSH 規則,規則 id 不能以 `auto-` 開頭,SSH 路徑檢查只算操作者規則;§1.5:`host_firewall_policy_file` 在 `present` 時必填且檔案必須存在;§1 與 §5:套用入口改為 `pilot reconcile --component host-firewall`(不在 site.yml、不在 `pilot deploy`)。checklist 與 Expected 不變 |
+| 2026-12-28 | #660 | 新增 §1.8:inventory 與 contract 算出的最低必要放行(`auto-` 規則、`audience`、`connects`、`host_firewall_source_address`、流量表);§1.6:`any` 可用在 `from` 與 `to`,政策可以只有一條管理 SSH 規則,規則 id 不能以 `auto-` 開頭,SSH 路徑檢查只算操作者規則;§1.5:`host_firewall_policy_file` 在 `present` 時必填且檔案必須存在;§1.7 第 7 項:第一台主機被變更之前每台目標主機都先通過唯讀檢查,任何一台拒絕或連不上就沒有主機被變更;§1.8:`peers-and-users` endpoint 不再警告、新增兩項不涵蓋(reverse-proxy 的 upstream、全 fleet 對 dns tier 的查詢);§1 與 §5:套用入口改為 `pilot reconcile --component host-firewall`(不在 site.yml、不在 `pilot deploy`)。checklist 與 Expected 不變 |

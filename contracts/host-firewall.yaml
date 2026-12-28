@@ -11,6 +11,7 @@ playbooks:
 regressionTests:
   - internal/spec/host_firewall_regression_test.go
   - internal/spec/host_firewall_auto_input_test.go
+  - internal/spec/host_firewall_preflight_test.go
   - internal/hostfirewall/flows_test.go
   - internal/hostfirewall/coverage_test.go
   - cmd/pilot/cmd/host_firewall_reconcile_test.go

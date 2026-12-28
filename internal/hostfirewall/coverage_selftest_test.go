@@ -201,6 +201,47 @@ func TestGroupReadScanFires(t *testing.T) {
 		}
 		containsAll(t, problems(components, files, nil), "tasks/inner.yml reads group cache")
 	})
+	// freeipa-dns-client-resolver.yml reaches dns-tier-endpoints.yml with `file: dns-tier-endpoints.yml`
+	// (a bare name, resolved from the including task file's own directory), so internal-endpoint's
+	// read of groups['dns'] was unchecked until the scan learned that form.
+	t.Run("a bare file name included from a task file belongs to the playbook", func(t *testing.T) {
+		files := map[string]string{
+			web:                               "- hosts: web\n  tasks:\n    - ansible.builtin.include_tasks: tasks/outer.yml\n",
+			"playbooks/apply/tasks/outer.yml": "- ansible.builtin.include_tasks:\n    file: inner.yml\n    apply:\n      tags: [always]\n",
+			"playbooks/apply/tasks/inner.yml": "- ansible.builtin.debug:\n    msg: \"{{ groups['cache'] }}\"\n",
+		}
+		containsAll(t, problems(components, files, nil), "tasks/inner.yml reads group cache", "contract of web")
+		// the same file, declared: the bare include does not hide it and does not invent a problem
+		declared := with(func(c *contract.Contract) {
+			c.Connects = []contract.Connect{{Component: "cache", Endpoints: []string{"x"}, Reason: "r"}}
+		})
+		if got := problems(declared, files, nil); len(got) > 0 {
+			t.Fatalf("a declared connection through a bare include must pass: %v", got)
+		}
+	})
+	t.Run("a bare name only counts as a whole string value in the same directory", func(t *testing.T) {
+		for name, files := range map[string]map[string]string{
+			"a longer text that mentions the file": {
+				web:                               "- hosts: web\n  tasks:\n    - ansible.builtin.include_tasks: tasks/outer.yml\n",
+				"playbooks/apply/tasks/outer.yml": "- ansible.builtin.debug:\n    msg: \"call inner.yml later\"\n",
+				"playbooks/apply/tasks/inner.yml": "- ansible.builtin.debug:\n    msg: \"{{ groups['cache'] }}\"\n",
+			},
+			"a comment": {
+				web:                               "- hosts: web\n  tasks:\n    - ansible.builtin.include_tasks: tasks/outer.yml\n",
+				"playbooks/apply/tasks/outer.yml": "# includes inner.yml\n- ansible.builtin.debug:\n    msg: x\n",
+				"playbooks/apply/tasks/inner.yml": "- ansible.builtin.debug:\n    msg: \"{{ groups['cache'] }}\"\n",
+			},
+			"the same name in another directory": {
+				web:                                     "- hosts: web\n  tasks:\n    - ansible.builtin.include_tasks: tasks/outer.yml\n",
+				"playbooks/apply/tasks/outer.yml":       "- ansible.builtin.include_tasks:\n    file: inner.yml\n",
+				"playbooks/apply/other/tasks/inner.yml": "- ansible.builtin.debug:\n    msg: \"{{ groups['cache'] }}\"\n",
+			},
+		} {
+			if got := problems(components, files, nil); len(got) > 0 {
+				t.Errorf("%s: must not count as an include, got %v", name, got)
+			}
+		}
+	})
 }
 
 func TestPortVariableScanFires(t *testing.T) {

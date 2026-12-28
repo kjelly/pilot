@@ -2725,15 +2725,24 @@ class DerivedAllows(unittest.TestCase):
                                  flow('auto-log-server.syslog', 'tcp', 514, 'peers')])
         rules, ports = hfw.auto_rules(auto, LOCAL)
         operator = [{'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}]
+        # only the endpoint nobody but people connects to: peers-and-users is open for its peers
+        # already and a peers endpoint needs nothing from the operator
         warnings = hfw.users_warnings(auto, operator, ports)
-        self.assertEqual(2, len(warnings), warnings)
+        self.assertEqual(1, len(warnings), warnings)
         self.assertIn('auto-dashboard.grafana (tcp/3000)', warnings[0])
-        self.assertIn('auto-keycloak.oidc (tcp/8080)', warnings[1])
-        # an operator rule for the proto and port, from any source, closes the warning; the derived rule does not
+        self.assertIn(('auto-keycloak.oidc', '10.0.1.10/31', '0.0.0.0/0', 'tcp', 8080), sorted(rules))
+        # an operator rule for the proto and port, from any source, closes the warning
         operator.append({'id': 'grafana', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 3000})
-        self.assertEqual(['auto-keycloak.oidc'], [w.split(' ')[1] for w in hfw.users_warnings(auto, operator, ports)])
-        operator.append({'id': 'auto-keycloak.oidc', 'source': '10.0.1.0/24', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 8080})
-        self.assertEqual(['auto-keycloak.oidc'], [w.split(' ')[1] for w in hfw.users_warnings(auto, hfw.operator_rules({'rules': operator}), ports)])
+        self.assertEqual([], hfw.users_warnings(auto, operator, ports))
+        # the derived allows never count as the operator's rules
+        derived_only = hfw.operator_rules({'rules': [
+            {'id': 'auto-dashboard.grafana', 'source': '10.0.1.0/24', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 3000}]})
+        self.assertEqual(['auto-dashboard.grafana'], [w.split(' ')[1] for w in hfw.users_warnings(auto, derived_only, ports)])
+
+    def test_a_peers_and_users_endpoint_is_never_warned_about(self):
+        auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users')])
+        _, ports = hfw.auto_rules(auto, LOCAL)
+        self.assertEqual([], hfw.users_warnings(auto, [], ports))
 
     def test_a_port_variable_moves_the_users_warning_with_the_port(self):
         auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', port_var='grafana_port')],
@@ -2872,6 +2881,13 @@ class DerivedAllowsOnHost(OnHost):
         open_policy = POLICY.replace('web: {tcp: [8000]}', 'web: {tcp: [3000]}')
         plan = hfw.plan(self.request_with(auto, open_policy))
         self.assertEqual([], [w for w in plan['warnings'] if 'grafana' in w])
+
+    def test_a_peers_and_users_endpoint_is_not_warned_about_in_the_plan(self):
+        auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users'),
+                                 flow('auto-dashboard.grafana', 'tcp', 3000, 'users')])
+        plan = hfw.plan(self.request_with(auto))
+        self.assertEqual([], [w for w in plan['warnings'] if 'keycloak' in w], plan['warnings'])
+        self.assertTrue([w for w in plan['warnings'] if 'auto-dashboard.grafana' in w], plan['warnings'])
 
     def test_a_request_without_inventory_data_derives_nothing(self):
         plan = hfw.plan(self.request())

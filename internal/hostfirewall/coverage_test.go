@@ -111,6 +111,24 @@ func decode(t testing.TB, file, text string) any {
 	return doc
 }
 
+// includesTaskFile reports whether a string value of file includes the task file other.
+// Ansible resolves an include three ways, and all three are real here: a path through
+// the playbook's tasks directory (`tasks/x.yml`, `{{ playbook_dir }}/tasks/x.yml`), and a
+// bare file name that a task file includes from its own directory (`file: x.yml` inside
+// tasks/y.yml, which is how freeipa-dns-client-resolver.yml reaches dns-tier-endpoints.yml).
+// The bare form counts only for a whole string value naming a file of the same directory:
+// a word that merely appears in some text does not.
+func includesTaskFile(file, other, value string) bool {
+	if other == file || !strings.Contains(other, "/tasks/") {
+		return false
+	}
+	base := filepath.Base(other)
+	if value == "tasks/"+base || strings.HasSuffix(value, "/tasks/"+base) {
+		return true
+	}
+	return value == base && filepath.Dir(file) == filepath.Dir(other)
+}
+
 // ownersOf maps a playbook (and every task file it includes, however deeply) to the
 // components whose apply playbook it is. An include is a task whose file is the task
 // file's path; a name in a comment does not count.
@@ -126,8 +144,7 @@ func ownersOf(t testing.TB, components []contract.Contract, files map[string]str
 	for file, text := range files {
 		walkStrings(decode(t, file, text), func(value string) {
 			for other := range files {
-				if other != file && strings.Contains(other, "/tasks/") &&
-					(value == "tasks/"+filepath.Base(other) || strings.HasSuffix(value, "/tasks/"+filepath.Base(other))) {
+				if includesTaskFile(file, other, value) {
 					includes[file] = append(includes[file], other)
 				}
 			}
@@ -516,9 +533,13 @@ var groupReferenceAllowlist = map[string]string{
 	"playbooks/apply/tasks/freeipa-ssh-cache-preflight.yml freeipa-client":         "Reads the clients to decide which of them the controller must reach; no host-to-host connection.",
 	"playbooks/apply/tasks/freeipa-ssh-cache-preflight.yml freeipa-server-replica": "Same: replicas are listed for the controller's own connections.",
 	"playbooks/apply/login-probe-apply.yml prometheus":                             "Reads the Prometheus hosts' settings and delegates from the controller to install an alert rule file there; the hosts do not connect to each other for it.",
-	"playbooks/apply/prometheus-apply.yml login-probe":                             "login-probe publishes its metrics through node_exporter's textfile collector on the same hosts; the scrape is host-monitoring's metrics endpoint, which prometheus already depends on.",
-	"playbooks/apply/restic-backup-apply.yml restic-maintainer":                    "Reads the maintainer group only to warn that a repository has none; no connection between backup members and the maintainer.",
-	"playbooks/apply/tasks/restic-repositories.yml restic-backup":                  "seaweedfs-s3 reads the backup members' repository settings to create identities and buckets; the connection itself (members to the gateway) is restic-backup's binding to seaweedfs-s3.s3.",
+	"playbooks/apply/tasks/dns-tier-endpoints.yml dns": "internal-endpoint-apply.yml applies the FreeIPA DNS resolver baseline (tasks/freeipa-dns-client-resolver.yml, which includes this file by its bare name) to EVERY managed host, " +
+		"and the resolver sends a host's queries to the dns tier first, falling back to FreeIPA, whenever the inventory has a dns group. The consumers are therefore all hosts, which a role-based connects cannot name " +
+		"(role all is not a flow source by design). freeipa-dns-client's dependency on dns covers the hosts that opt in to the resolver role; any other host's queries to the tier are an operator policy rule " +
+		"(docs/verification/host-firewall.md section 1.8, not covered).",
+	"playbooks/apply/prometheus-apply.yml login-probe":            "login-probe publishes its metrics through node_exporter's textfile collector on the same hosts; the scrape is host-monitoring's metrics endpoint, which prometheus already depends on.",
+	"playbooks/apply/restic-backup-apply.yml restic-maintainer":   "Reads the maintainer group only to warn that a repository has none; no connection between backup members and the maintainer.",
+	"playbooks/apply/tasks/restic-repositories.yml restic-backup": "seaweedfs-s3 reads the backup members' repository settings to create identities and buckets; the connection itself (members to the gateway) is restic-backup's binding to seaweedfs-s3.s3.",
 }
 
 // portVariableAllowlist lists a port variable the playbooks never give a default.

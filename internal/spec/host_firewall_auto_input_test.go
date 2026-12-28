@@ -46,6 +46,32 @@ type hfwOpts struct {
 	Probe     string // a template written to out/<host>.probe, evaluated after the pre_tasks
 }
 
+// hfwRunSlots bounds how many ansible-playbook processes these tests run at once. Most of
+// the tests are t.Parallel and each run is seconds of CPU, so under load (a full package run
+// next to other sessions) unbounded they starve each other past the per-run deadline. A run
+// waits for a slot before its deadline starts, so queueing is never mistaken for a hang.
+var hfwRunSlots = make(chan struct{}, 2)
+
+// hfwAnsible runs ansible-playbook in dir with the extra environment and returns its combined
+// output and exit error. A run that does not finish in three minutes (a worker that vanished
+// while other sessions run Ansible on the same machine) fails the test, not the whole package
+// at its deadline.
+func hfwAnsible(t *testing.T, dir string, args, env []string) ([]byte, error) {
+	t.Helper()
+	hfwRunSlots <- struct{}{}
+	defer func() { <-hfwRunSlots }()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ansible-playbook", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("ansible-playbook did not finish in 3 minutes:\n%.2000s", out)
+	}
+	return out, err
+}
+
 func requireAnsibleForHostFirewall(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("ansible-playbook"); err != nil {
@@ -150,21 +176,12 @@ func runHostFirewallPreTasks(t *testing.T, o hfwOpts) hfwRun {
 	for _, kv := range o.ExtraVars {
 		args = append(args, "-e", kv)
 	}
-	// A hung ansible-playbook (a worker that vanished while other sessions run Ansible on
-	// the same machine) must fail this test, not the whole package at its deadline.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ansible-playbook", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "tmp"), "ANSIBLE_REMOTE_TEMP="+filepath.Join(dir, "tmp"),
-		"ANSIBLE_HOME="+filepath.Join(dir, "home"), "ANSIBLE_STDOUT_CALLBACK=default", "ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0")
+	env := []string{"ANSIBLE_LOCAL_TEMP=" + filepath.Join(dir, "tmp"), "ANSIBLE_REMOTE_TEMP=" + filepath.Join(dir, "tmp"),
+		"ANSIBLE_HOME=" + filepath.Join(dir, "home"), "ANSIBLE_STDOUT_CALLBACK=default", "ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0"}
 	if o.CacheDir != "" {
-		cmd.Env = append(cmd.Env, "ANSIBLE_CACHE_PLUGIN=jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION="+o.CacheDir, "ANSIBLE_GATHERING=smart")
+		env = append(env, "ANSIBLE_CACHE_PLUGIN=jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION="+o.CacheDir, "ANSIBLE_GATHERING=smart")
 	}
-	out, runErr := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("ansible-playbook did not finish in 3 minutes:\n%.2000s", out)
-	}
+	out, runErr := hfwAnsible(t, dir, args, env)
 	run := hfwRun{Raw: string(out), Failed: runErr != nil, Requests: map[string]map[string]any{}, Probe: map[string]string{}}
 	entries, _ := os.ReadDir(filepath.Join(dir, "out"))
 	for _, entry := range entries {
@@ -263,12 +280,10 @@ func hfwSeedFactCache(t *testing.T, inventory map[string]any, cacheDir string, f
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ansible-playbook", "-i", filepath.Join(dir, "inv.yml"), filepath.Join(dir, "seed.yml"))
-	cmd.Env = append(os.Environ(), "ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "tmp"), "ANSIBLE_HOME="+filepath.Join(dir, "home"),
-		"ANSIBLE_CACHE_PLUGIN=jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION="+cacheDir, "ANSIBLE_GATHERING=smart")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := hfwAnsible(t, dir, []string{"-i", filepath.Join(dir, "inv.yml"), filepath.Join(dir, "seed.yml")},
+		[]string{"ANSIBLE_LOCAL_TEMP=" + filepath.Join(dir, "tmp"), "ANSIBLE_HOME=" + filepath.Join(dir, "home"),
+			"ANSIBLE_CACHE_PLUGIN=jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION=" + cacheDir, "ANSIBLE_GATHERING=smart"})
+	if err != nil {
 		t.Fatalf("seeding the fact cache: %v\n%s", err, out)
 	}
 }

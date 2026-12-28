@@ -350,12 +350,19 @@ def auto_rules(auto, local):
 
 
 def users_warnings(auto, rules, ports):
-    """Endpoints people connect to that the operator's rules open for nobody."""
+    """Endpoints only people connect to that the operator's rules open for nobody.
+
+    audience users has no component source, so no derived allow exists for it: without an
+    operator rule the endpoint is closed to everyone, which is worth saying on every plan.
+    peers-and-users is NOT warned about: its peers are already allowed by the derived rules, the
+    endpoint is reachable, and whether people connect as well is the operator's knowledge (a
+    warning there could only be silenced by adding a rule nobody needs).
+    """
     opened = {(r['proto'], r['port']) for r in operator_rules({'rules': rules})}
     return ['endpoint %s (%s/%d) is for users, but no rule in the policy allows it from any source; '
             'add an allow rule for the addresses people connect from' % (f['id'], f['proto'], ports[f['id']])
             for f in auto['flows']
-            if f['audience'] in ('users', 'peers-and-users') and (f['proto'], ports[f['id']]) not in opened]
+            if f['audience'] == 'users' and (f['proto'], ports[f['id']]) not in opened]
 
 
 def auto_diff(previous, desired):

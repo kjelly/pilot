@@ -25,7 +25,8 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 3. **先 `pilot deploy`**,讓服務與它們的 Docker network 都存在,再 reconcile(順序見 §1.2)。
 4. 預覽:`pilot reconcile --component host-firewall --preview-only`,檢查 `management`、`rules`、`auto_rules`、
    `warnings`、`removed_but_still_allowed`。
-5. 確認主機上所有需要的服務都列在政策或自動規則裡(預設拒絕),再套用。一次先做一台:
+5. 確認主機上所有需要的服務都列在政策或自動規則裡(預設拒絕),再套用。reconcile 先對每台目標主機做唯讀檢查(政策檔、來源位址、
+   port 變數、「目前 SSH 必須被明確放行」),任何一台拒絕或連不上,**沒有任何主機被變更**;通過之後才一次一台套用。一次先做一台:
    `pilot reconcile --component host-firewall --limit <host>`(互動式:先預覽,確認後才套用)。
    ufw 啟用中的主機會被拒絕:停用 ufw,或在政策列齊服務後設 `host_firewall_allow_ufw: true`
    (之後 `ufw status` 列出的放行不再代表實際可連)。
@@ -44,12 +45,16 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 - port 隨 `portVar`(例如 log-server 的 `siem_receiver_tcp_port`)走。
 - `--limit` 只決定改哪些主機:規則一律由完整 inventory 算,尚未部署的主機也算(inventory 寫了就放行)。
 - 「人」連的服務(Grafana、Keycloak、Wazuh dashboard、reverse proxy、NTP、DNS 給使用者網段、gateway 的 SSH)
-  不自動開:政策沒有放行它的協定與 port 時,計畫結果的 `warnings` 指出是哪個 endpoint。
+  不自動開:政策沒有放行它的協定與 port 時,計畫結果的 `warnings` 指出是哪個 endpoint。同時給主機與人連的服務(DNS、Alertmanager API、
+  Thanos query、Keycloak OIDC)不警告:主機那一半已自動放行,人是否也要連由你決定。
 - 角色或主機從 inventory 拿掉,下次 reconcile 就不再放行。
 - 不涵蓋(要寫在政策):元件之間的 SSH(Ansible 從 controller 連,沒有主機對主機的 SSH)、由變數指定 group 的連線
   (`thanos_query_store_group` 非預設值、`login_probe_target_group`、`pilot_access_target_gateway_addresses`)、
   log-server 可選的外部設備 syslog 接收埠(`siem_network_syslog_*`)、由 URL 變數指定的外部連線,以及 playbook 以原生套件
-  安裝的服務(rsyslog、node_exporter、unbound、chrony、FreeIPA)若改過預設 port 而 contract 沒有 `portVar`。
+  安裝的服務(rsyslog、node_exporter、unbound、chrony、FreeIPA)若改過預設 port 而 contract 沒有 `portVar`、
+  reverse-proxy 轉送到 internal-endpoint manifest 以 `upstream.inventory_host` 指名的主機(要在政策放行 reverse-proxy 主機到該主機的 port)、
+  以及 freeipa-dns-client 以外的主機對 dns tier 的查詢(internal-endpoint 的 resolver baseline 會讓全 fleet 主機先問 dns tier,contract 沒有「所有主機」
+  這種來源,要在政策放行)。
 - 一台 inventory 超過約 1000 台、而且它們都是同一個提供者的來源時,plan 請求超過單一命令參數的上限,
   會在任何變更前失敗並說明大小;這是目前的已知限制。
 
@@ -103,6 +108,7 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 | inventory 新增一台 client,未 reconcile 就連 log-server 的 port | 被擋(§1.2 的代價) |
 | 對既有主機 `--limit` reconcile 後再連 | 通過;預覽的 `auto_rules.added` 有那台 client 的位址 |
 | 政策檔不存在或沒設 `host_firewall_policy_file` | reconcile 的 preflight 拒絕,沒有任何變更 |
+| 排在後面的主機拒絕(來源位址不是 IPv4、port 變數不合法、政策沒放行它的 SSH、連不上) | 整次執行沒有任何主機被變更,錯誤指名那台主機 |
 | 只有一條 `to: [any]` 的管理 SSH 規則 | 可套用、可確認;其餘服務由自動規則放行 |
 | `absent` 跑兩次 | chain、unit、helper、狀態檔消失,第二次 `changed=0` |
 | 確認時寫入失敗(狀態目錄寫滿)或確認程序被 kill,切換 `current` 之前 | 時間到還原;重開機仍是套用前 |
