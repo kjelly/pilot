@@ -891,6 +891,10 @@ which the control arm exposed.
   contract declarations and repository tests.
 - RELP (20514) is allowed by the derived rules but had no listener in this topology.
 - ansible-core 2.19.2 only. No physical host.
+- The spec checklist (C1-C6, the 18/0 verify of the machine chain) checks the chain structure, the unit and the pending
+  state; no row checks that a derived `auto-*` rule is present or that a consumer can connect. That the derived rules
+  take effect (issue #660 criteria 3, 4 and 9) rests on the manual arms above and on the repository tests.
+- Upgrading a host that already carries a policy applied by the first version (#653) was not exercised on the VMs.
 - The reconcile wizard was run non-interactively (`--preview-only`, `--force`); the interactive screens were not driven.
 - Only repository tests (not the VMs) cover: the refusal for an unconfirmed previous change or an out-of-range
   `rollback_seconds`, and the second play's gate for an unreachable host. That `state: absent` also changes nothing when
