@@ -485,8 +485,10 @@ func TestInstallerRetriesATimedOutAttempt(t *testing.T) {
 // TestInstallerCallIsOfflineBoundedAndIsolated: every attempt runs
 // `timeout --kill-after=30s 180s ansible-galaxy collection install --offline -r <requirements> -p <dest>`,
 // never with --no-deps, with its own empty ANSIBLE_HOME, with ANSIBLE_COLLECTIONS_PATH naming the
-// destination only (a collection that happens to be installed elsewhere cannot satisfy a dependency
-// the lock leaves out), and with git told not to prompt, whatever the caller's environment says.
+// destination only (with ansible-core alone, a collection that happens to be installed elsewhere
+// cannot satisfy a dependency the lock leaves out; the community `ansible` package's own
+// site-packages collections can, see the script's header), and with git told not to prompt,
+// whatever the caller's environment says.
 func TestInstallerCallIsOfflineBoundedAndIsolated(t *testing.T) {
 	h := newInstallerHarness(t, goodLockText, standInGalaxy, standInTimeout, standInSleep)
 	h.callerEnv = []string{"ANSIBLE_HOME=/caller/ansible-home", "ANSIBLE_COLLECTIONS_PATH=/caller/collections:/usr/share/ansible/collections", "GIT_TERMINAL_PROMPT=1"}

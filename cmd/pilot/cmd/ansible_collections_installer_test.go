@@ -40,8 +40,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -655,17 +657,53 @@ func TestAnsibleCollectionsInstallGuardCatchesDrift(t *testing.T) {
 // Nothing else installs collections.
 // ---------------------------------------------------------------------------
 
-// galaxyInstallRE finds `ansible-galaxy [options] collection install` and the bare
-// `ansible-galaxy [options] install` (which installs the collections of a requirements file
-// as well as roles). `ansible-galaxy role install` is not a collection install.
-var galaxyInstallRE = regexp.MustCompile("(?:^|[\\s;&|(`])(ansible-galaxy(?:\\s+-\\S+)*\\s+(?:collection\\s+)?install\\b[^;&|\\n]*)")
+// galaxyProgramRE finds the program name ansible-galaxy wherever a shell can run it from: after
+// white space, a path (`/opt/pipx/bin/ansible-galaxy`), a quote (`bash -c 'ansible-galaxy ...'`,
+// `"ansible-galaxy" ...`), a `(` or a backtick. Only a character that could be part of another
+// program name before it (`my-ansible-galaxy`) disqualifies; galaxyInstallCommands does the same
+// for the characters after it (`ansible-galaxy-docs`). The submatch is the program name's own
+// position.
+var galaxyProgramRE = regexp.MustCompile("(?:^|[^A-Za-z0-9_-])[\"']?(ansible-galaxy)")
 
-// galaxyInstallCommands returns every ansible-galaxy install command in the file's non-comment
-// lines, from the program name to the next shell operator, white space collapsed.
+// galaxyInstallCommands returns every ansible-galaxy command in the file's non-comment lines that
+// installs collections, from the program name to the next shell operator (`;`, `&`, `|` or the end
+// of the line), quotes removed and white space collapsed, so a closing quote or parenthesis of an
+// enclosing `bash -c '...'` or `$(...)` is not part of it and an exact command can be compared.
+//
+// A command installs collections when the word `install` follows the program name before any word
+// `role`: whatever options, and whatever values of those options, come between (`-vvv`,
+// `--server URL`, `collection`). That is a class, not a list of spellings: a pattern that wants
+// white space before the program name, or only options between it and `collection install`,
+// misses `sudo bash -c 'ansible-galaxy collection install x.y'`, an absolute path to the
+// program and a quoted program name. `ansible-galaxy role install` and
+// `ansible-galaxy collection list` do not install collections.
+//
+// Not seen: a program name that is built at run time ($GALAXY collection install,
+// python -m ansible.cli.galaxy) and a command that is split over lines without a backslash.
 func galaxyInstallCommands(content string) []string {
+	text := joinShellContinuations(content)
 	var cmds []string
-	for _, m := range galaxyInstallRE.FindAllStringSubmatch(joinShellContinuations(content), -1) {
-		cmds = append(cmds, strings.Join(strings.Fields(m[1]), " "))
+	for _, loc := range galaxyProgramRE.FindAllStringSubmatchIndex(text, -1) {
+		start := loc[2]
+		tail := text[start:]
+		// The name ends at white space, a comma (exec form) or the end, after an optional closing quote.
+		if after := strings.TrimPrefix(strings.TrimPrefix(tail[len("ansible-galaxy"):], `"`), "'"); after != "" && !strings.ContainsRune(" \t,", rune(after[0])) {
+			continue
+		}
+		if i := strings.IndexAny(tail, ";&|\n"); i >= 0 {
+			tail = tail[:i]
+		}
+		// A comma separates the words of a Dockerfile's exec form: RUN ["ansible-galaxy", "collection", ...].
+		words := strings.Fields(strings.NewReplacer("'", "", "\"", "", ",", " ").Replace(tail))
+		for _, w := range words[1:] {
+			if w == "role" {
+				break
+			}
+			if w == "install" {
+				cmds = append(cmds, strings.TrimRight(strings.Join(words, " "), ")`]"))
+				break
+			}
+		}
 	}
 	return cmds
 }
@@ -682,7 +720,7 @@ var galaxyInstallExemptions = map[string]galaxyInstallExemption{
 	"images/evidence-controller/Dockerfile": {
 		command: "ansible-galaxy collection install --offline --no-deps -p /opt/pilot-controller/collections /opt/pilot-controller/ansible-posix.tar.gz",
 		reason: "an offline install of one tarball that the Dockerfile ADDs with --checksum=sha256:..., so the content is pinned and the install contacts no server; " +
-			"the ADD itself still downloads the tarball from galaxy.ansible.com, a separate defect that this change does not claim to fix (kjelly/pilot#457)",
+			"the ADD itself still downloads the tarball from galaxy.ansible.com, a separate defect that this change does not claim to fix; it is tracked on kjelly/pilot#457",
 	},
 }
 
@@ -811,10 +849,40 @@ func TestNoAnsibleGalaxyInstallGuardCatchesDrift(t *testing.T) {
 		{name: "the installer is the one place", files: map[string]string{collectionsInstallerPath: "ansible-galaxy collection install --offline -r x -p y\n"}},
 		{name: "comments do not install", files: map[string]string{".github/workflows/ci.yml": workflow("# " + byName + "\nmake build"), pilotCLIDockerfilePath: "# RUN " + byName + "\n"}},
 		{name: "a role install is not a collection install", files: map[string]string{"scripts/x.sh": "ansible-galaxy role install geerlingguy.docker\n"}},
+		{name: "collection list is not an install", files: map[string]string{".github/workflows/ci.yml": workflow("ansible-galaxy collection list"), pilotCLIDockerfilePath: "RUN ansible-galaxy collection list\n"}},
+		{name: "collection verify, download and build are not an install", files: map[string]string{"scripts/x.sh": "ansible-galaxy collection verify x.y\nansible-galaxy collection download x.y\nansible-galaxy collection build\n"}},
+		{name: "another program whose name ends in ansible-galaxy", files: map[string]string{"scripts/x.sh": "my-ansible-galaxy collection install x.y\n"}},
+		{name: "another program whose name starts with ansible-galaxy", files: map[string]string{"scripts/x.sh": "ansible-galaxy-docs collection install x.y\n"}},
+		{name: "a role install inside bash -c is not a collection install", files: map[string]string{".github/workflows/ci.yml": workflow("sudo bash -c 'ansible-galaxy role install geerlingguy.docker'")}},
+		{name: "a command that only mentions the program", files: map[string]string{"scripts/x.sh": "which ansible-galaxy && pip install ansible-core\n"}},
+		{name: "the word install after another command", files: map[string]string{"scripts/x.sh": "ansible-galaxy collection list\npip install x\n"}},
+		{name: "the word install after a shell operator", files: map[string]string{"scripts/x.sh": "ansible-galaxy collection list && pip install x\n"}},
 		{name: "the exempt command", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN " + exemptCmd + "\nRUN true\n"}, exempt: true},
+		{name: "the exempt command inside bash -c: the closing quote is not part of it", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN bash -c '" + exemptCmd + "'\n"}, exempt: true},
+		{name: "the exempt command inside a double-quoted bash -c", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN bash -c \"" + exemptCmd + "\"\n"}, exempt: true},
+		{name: "the exempt command in the exec form", files: map[string]string{"images/evidence-controller/Dockerfile": `RUN ["ansible-galaxy", "collection", "install", "--offline", "--no-deps", "-p", "/opt/c", "/opt/c/ansible-posix.tar.gz"]` + "\n"}, exempt: true},
+		{name: "the exempt command in a command substitution", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN x=$(" + exemptCmd + ")\n"}, exempt: true},
 		{name: "the exempt command split over lines", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN ansible-galaxy collection install --offline --no-deps \\\n    -p /opt/c \\\n    /opt/c/ansible-posix.tar.gz\n"}, exempt: true},
 		{name: "the exempt command in another file is not exempt", files: map[string]string{"images/other/Dockerfile": "RUN " + exemptCmd + "\n"}, exempt: true, want: "images/other/Dockerfile runs"},
 
+		// A command that wraps or spells the program differently is the same install. These are
+		// the shapes the first version of this guard missed, in ci.yml and in the Dockerfile.
+		{name: "ci.yml: a quoted bash -c", files: map[string]string{".github/workflows/ci.yml": workflow("sudo bash -c 'ansible-galaxy collection install x.y'")}, want: ".github/workflows/ci.yml runs `ansible-galaxy collection install x.y`"},
+		{name: "ci.yml: a double-quoted bash -c", files: map[string]string{".github/workflows/ci.yml": workflow(`sudo bash -c "ansible-galaxy collection install x.y"`)}, want: ".github/workflows/ci.yml runs `ansible-galaxy collection install x.y`"},
+		{name: "ci.yml: an absolute path", files: map[string]string{".github/workflows/ci.yml": workflow("/opt/pipx/bin/ansible-galaxy collection install x.y")}, want: ".github/workflows/ci.yml runs"},
+		{name: "ci.yml: a quoted program name", files: map[string]string{".github/workflows/ci.yml": workflow(`"ansible-galaxy" collection install x.y`)}, want: ".github/workflows/ci.yml runs `ansible-galaxy collection install x.y`"},
+		{name: "ci.yml: a single-quoted path", files: map[string]string{".github/workflows/ci.yml": workflow(`'/usr/local/bin/ansible-galaxy' collection install x.y`)}, want: ".github/workflows/ci.yml runs"},
+		{name: "ci.yml: in a command substitution", files: map[string]string{".github/workflows/ci.yml": workflow("out=$(ansible-galaxy collection install x.y)")}, want: ".github/workflows/ci.yml runs `ansible-galaxy collection install x.y`"},
+		{name: "ci.yml: in backticks", files: map[string]string{".github/workflows/ci.yml": workflow("out=`ansible-galaxy collection install x.y`")}, want: ".github/workflows/ci.yml runs `ansible-galaxy collection install x.y`"},
+		{name: "ci.yml: an option with a separate value before the subcommand", files: map[string]string{".github/workflows/ci.yml": workflow("ansible-galaxy --server https://galaxy.example.org collection install x.y")}, want: ".github/workflows/ci.yml runs"},
+		{name: "ci.yml: options and values before install", files: map[string]string{".github/workflows/ci.yml": workflow("ansible-galaxy -vvv -c collection --timeout 5 install x.y")}, want: ".github/workflows/ci.yml runs"},
+		{name: "ci.yml: after xargs", files: map[string]string{".github/workflows/ci.yml": workflow("echo x.y | xargs ansible-galaxy collection install")}, want: ".github/workflows/ci.yml runs `ansible-galaxy collection install`"},
+		{name: "a Dockerfile: a quoted bash -c", files: map[string]string{pilotCLIDockerfilePath: "RUN bash -c 'ansible-galaxy collection install x.y'\n"}, want: pilotCLIDockerfilePath + " runs `ansible-galaxy collection install x.y`"},
+		{name: "a Dockerfile: a double-quoted bash -c after &&", files: map[string]string{pilotCLIDockerfilePath: "RUN uv pip install x \\\n    && bash -c \"ansible-galaxy collection install x.y\"\n"}, want: pilotCLIDockerfilePath + " runs `ansible-galaxy collection install x.y`"},
+		{name: "a Dockerfile: an absolute path", files: map[string]string{pilotCLIDockerfilePath: "RUN /usr/local/bin/ansible-galaxy collection install x.y\n"}, want: pilotCLIDockerfilePath + " runs"},
+		{name: "a Dockerfile: a quoted program name", files: map[string]string{pilotCLIDockerfilePath: "RUN \"ansible-galaxy\" collection install x.y\n"}, want: pilotCLIDockerfilePath + " runs"},
+		{name: "a Dockerfile: the exec form", files: map[string]string{pilotCLIDockerfilePath: `RUN ["ansible-galaxy", "collection", "install", "x.y"]` + "\n"}, want: pilotCLIDockerfilePath + " runs `ansible-galaxy collection install x.y`"},
+		{name: "a Dockerfile: the exec form of a role install is not an install of collections", files: map[string]string{pilotCLIDockerfilePath: `RUN ["ansible-galaxy", "role", "install", "x.y"]` + "\n"}},
 		{name: "a workflow installs by name", files: map[string]string{".github/workflows/ci.yml": workflow(byName)}, want: ".github/workflows/ci.yml runs `" + byName},
 		{name: "a workflow with -p", files: map[string]string{".github/workflows/x.yml": workflow("ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix")}, want: ".github/workflows/x.yml runs"},
 		{name: "options before the subcommand", files: map[string]string{"scripts/x.sh": "ansible-galaxy -vvv collection install ansible.posix\n"}, want: "scripts/x.sh runs"},
@@ -825,6 +893,8 @@ func TestNoAnsibleGalaxyInstallGuardCatchesDrift(t *testing.T) {
 		{name: "a script installs after &&", files: map[string]string{"scripts/y.sh": "cd x && ansible-galaxy collection install ansible.posix\n"}, want: "scripts/y.sh runs"},
 		{name: "another Dockerfile under images", files: map[string]string{"images/other/Dockerfile": "RUN ansible-galaxy collection install ansible.posix\n"}, want: "images/other/Dockerfile runs"},
 		{name: "the exempt file installs by name", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN " + exemptCmd + "\nRUN " + byName + "\n"}, exempt: true, want: "images/evidence-controller/Dockerfile runs"},
+		{name: "the exempt file adds a quoted by-name install", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN " + exemptCmd + "\nRUN bash -c 'ansible-galaxy collection install ansible.posix'\n"}, exempt: true, want: "images/evidence-controller/Dockerfile runs `ansible-galaxy collection install ansible.posix`"},
+		{name: "the exempt command with another option inside bash -c", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN bash -c 'ansible-galaxy collection install --offline -p /opt/c /opt/c/ansible-posix.tar.gz'\n"}, exempt: true, want: "images/evidence-controller/Dockerfile runs"},
 		{name: "the exempt file changes its command", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN ansible-galaxy collection install --offline -p /opt/c /opt/c/ansible-posix.tar.gz\n"}, exempt: true, want: "images/evidence-controller/Dockerfile runs"},
 		{name: "the exemption is stale: the file is gone", files: map[string]string{"Makefile": ""}, exempt: true, want: "not in the files scanned"},
 		{name: "the exemption is stale: the command is gone", files: map[string]string{"images/evidence-controller/Dockerfile": "RUN true\n"}, exempt: true, want: "no longer runs"},
@@ -842,6 +912,210 @@ func TestNoAnsibleGalaxyInstallGuardCatchesDrift(t *testing.T) {
 				t.Fatalf("want an error containing %q, the files were accepted", tc.want)
 			case tc.want != "" && !strings.Contains(err.Error(), tc.want):
 				t.Fatalf("want an error containing %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The installer's worst case fits the job that runs it.
+// ---------------------------------------------------------------------------
+
+// installerBudgetMargin is what a job needs besides the installer's worst case, at most: setting up
+// Python and `pip install` of ansible-core (about a minute, measured), and in playbook-lint, the
+// smallest budget that calls the installer, the lint run that follows (about two minutes).
+const installerBudgetMargin = 3 * time.Minute
+
+// githubDefaultJobMinutes is GitHub's limit for a job that sets no timeout-minutes.
+const githubDefaultJobMinutes = 360
+
+var (
+	installerMaxAttemptsRE = regexp.MustCompile(`(?m)^readonly MAX_ATTEMPTS=(\d+)$`)
+	installerSecondsRE     = func(name string) *regexp.Regexp {
+		return regexp.MustCompile(`(?m)^readonly ` + name + `=(\d+)s$`)
+	}
+	installerBackoffRE = regexp.MustCompile(`(?m)^readonly -a BACKOFF=\(([0-9 ]*)\)$`)
+)
+
+// installerWorstCase reads the installer's constants and returns the longest it can run when every
+// attempt hits its time limit and has to be killed: MAX_ATTEMPTS times (ATTEMPT_TIMEOUT +
+// KILL_AFTER), plus the pauses between the attempts.
+func installerWorstCase(script string) (time.Duration, error) {
+	m := installerMaxAttemptsRE.FindStringSubmatch(script)
+	if m == nil {
+		return 0, fmt.Errorf("%s has no line `readonly MAX_ATTEMPTS=<n>`", collectionsInstallerPath)
+	}
+	attempts, _ := strconv.Atoi(m[1])
+	var seconds [2]int
+	for i, name := range []string{"ATTEMPT_TIMEOUT", "KILL_AFTER"} {
+		m := installerSecondsRE(name).FindStringSubmatch(script)
+		if m == nil {
+			return 0, fmt.Errorf("%s has no line `readonly %s=<n>s`", collectionsInstallerPath, name)
+		}
+		seconds[i], _ = strconv.Atoi(m[1])
+	}
+	m = installerBackoffRE.FindStringSubmatch(script)
+	if m == nil {
+		return 0, fmt.Errorf("%s has no line `readonly -a BACKOFF=(<seconds> ...)`", collectionsInstallerPath)
+	}
+	backoff := strings.Fields(m[1])
+	if attempts < 1 || len(backoff) < attempts-1 {
+		return 0, fmt.Errorf("%s: MAX_ATTEMPTS=%d needs %d pauses in BACKOFF, found %d", collectionsInstallerPath, attempts, max(attempts-1, 0), len(backoff))
+	}
+	total := time.Duration(attempts) * time.Duration(seconds[0]+seconds[1]) * time.Second
+	for _, b := range backoff[:attempts-1] {
+		n, _ := strconv.Atoi(b)
+		total += time.Duration(n) * time.Second
+	}
+	return total, nil
+}
+
+// checkInstallerFitsJobBudgets holds every job of the given workflows (file name to content) that
+// calls the installer to a timeout-minutes that covers the installer's worst case plus the margin:
+// a job whose budget ends first is cancelled without a message that names the installer. It
+// returns the jobs it checked ("<file>/<job>").
+func checkInstallerFitsJobBudgets(script string, workflows map[string]string) ([]string, error) {
+	worst, err := installerWorstCase(script)
+	if err != nil {
+		return nil, err
+	}
+	var checked []string
+	for _, file := range slices.Sorted(maps.Keys(workflows)) {
+		jobs, err := parseAnsibleToolchainJobs(workflows[file])
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range slices.Sorted(maps.Keys(jobs)) {
+			calls := 0
+			for _, step := range jobs[name].Steps {
+				calls += len(collectionInstallerCalls(step.Run))
+			}
+			if calls == 0 {
+				continue
+			}
+			budget := time.Duration(jobs[name].TimeoutMinutes) * time.Minute
+			if jobs[name].TimeoutMinutes == 0 {
+				budget = githubDefaultJobMinutes * time.Minute
+			}
+			checked = append(checked, file+"/"+name)
+			if worst+installerBudgetMargin > budget {
+				return checked, fmt.Errorf("%s job %s has timeout-minutes %d, but %s can run for %s when every attempt times out and has to be killed (and %s more for the rest of the job): raise the job's timeout-minutes or shorten MAX_ATTEMPTS, ATTEMPT_TIMEOUT, KILL_AFTER or BACKOFF in the script, or the job is cancelled with no message that names the installer",
+					file, name, int(budget/time.Minute), collectionsInstallerPath, worst, installerBudgetMargin)
+			}
+		}
+	}
+	return checked, nil
+}
+
+func TestInstallerWorstCaseFitsEveryJobBudget(t *testing.T) {
+	root := repoRootForTest(t)
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(collectionsInstallerPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflows := map[string]string{}
+	for _, name := range []string{"ci.yml", "detection-engine-rollback.yml"} {
+		b, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		workflows[name] = string(b)
+	}
+	checked, err := checkInstallerFitsJobBudgets(string(raw), workflows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The jobs that call the installer are the ones the other checks of this file name: if a job
+	// is missing here, the budget check passed for the wrong reason.
+	for _, want := range []string{"ci.yml/test", "ci.yml/test-ansible-22", "ci.yml/playbook-lint", "ci.yml/mcp-remote", "detection-engine-rollback.yml/isolated-vm"} {
+		if !slices.Contains(checked, want) {
+			t.Errorf("the budget check did not look at %s (looked at %v)", want, checked)
+		}
+	}
+	// The numbers, so that a change of the script's constants shows in a review of this file too.
+	worst, err := installerWorstCase(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 3*(180+30)*time.Second + (15+45)*time.Second; worst != want {
+		t.Errorf("the installer's worst case is %s, this test expects %s: update the expectation and the AGENTS.md v1.118 row together with the constants", worst, want)
+	}
+}
+
+func TestInstallerBudgetCheckCatchesDrift(t *testing.T) {
+	root := repoRootForTest(t)
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(collectionsInstallerPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	job := func(minutes string, run string) string {
+		return "jobs:\n  j:\n    " + minutes + "\n    steps:\n      - run: " + run + "\n"
+	}
+	const call = "scripts/install-ansible-collections.sh images/ansible-collections.lock /d"
+	for _, tc := range []struct {
+		name, script string
+		workflows    map[string]string
+		want         string // "" = accepted
+	}{
+		{"the real script and a roomy budget", script, map[string]string{"a.yml": job("timeout-minutes: 60", call)}, ""},
+		{"the smallest job of the repository: 14.5 of its 15 minutes", script, map[string]string{"a.yml": job("timeout-minutes: 15", call)}, ""}, // 11.5 + 3 <= 15
+		{"a 14 minute job is short of 14.5", script, map[string]string{"a.yml": job("timeout-minutes: 14", call)}, "timeout-minutes 14"},
+		{"the smallest job of the repository, with a longer time limit", mustReplaceOnce(t, script, "readonly ATTEMPT_TIMEOUT=180s", "readonly ATTEMPT_TIMEOUT=240s"), map[string]string{"a.yml": job("timeout-minutes: 15", call)}, "timeout-minutes 15"},
+		{"more attempts", mustReplaceOnce(t, script, "readonly MAX_ATTEMPTS=3", "readonly MAX_ATTEMPTS=4"), map[string]string{"a.yml": job("timeout-minutes: 15", call)}, "BACKOFF"},
+		{"more attempts and the pauses to match", mustReplaceOnce(t, mustReplaceOnce(t, script, "readonly MAX_ATTEMPTS=3", "readonly MAX_ATTEMPTS=4"), "(15 45)", "(15 45 60)"), map[string]string{"a.yml": job("timeout-minutes: 15", call)}, "timeout-minutes 15"},
+		{"longer pauses", mustReplaceOnce(t, script, "(15 45)", "(15 245)"), map[string]string{"a.yml": job("timeout-minutes: 15", call)}, "timeout-minutes 15"},
+		{"a longer kill-after", mustReplaceOnce(t, script, "readonly KILL_AFTER=30s", "readonly KILL_AFTER=90s"), map[string]string{"a.yml": job("timeout-minutes: 15", call)}, "timeout-minutes 15"},
+		{"a job without a timeout is GitHub's six hours", script, map[string]string{"a.yml": job("name: x", call)}, ""},
+		{"a job that does not call the installer is not held to it", script, map[string]string{"a.yml": job("timeout-minutes: 5", "make build")}, ""},
+		{"the second workflow is checked too", script, map[string]string{"a.yml": job("timeout-minutes: 60", call), "b.yml": job("timeout-minutes: 10", call)}, "b.yml job j"},
+		{"a constant that cannot be read", mustReplaceOnce(t, script, "readonly KILL_AFTER=30s", "KILL_AFTER=30s"), map[string]string{"a.yml": job("timeout-minutes: 60", call)}, "readonly KILL_AFTER"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := checkInstallerFitsJobBudgets(tc.script, tc.workflows)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("want the budget accepted, got: %v", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("want an error containing %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// TestNoAnsibleGalaxyInstallGuardCatchesWrappedInstallsInTheRealFiles puts the spellings the first
+// version of the guard missed into the real ci.yml and the real Dockerfile, one at a time, over
+// the real scan of the repository: the real files pass untouched, and each spelling fails and is
+// named.
+func TestNoAnsibleGalaxyInstallGuardCatchesWrappedInstallsInTheRealFiles(t *testing.T) {
+	files := collectionScanFiles(t, repoRootForTest(t))
+	if err := checkNoGalaxyInstalls(files, galaxyInstallExemptions); err != nil {
+		t.Fatalf("the control (the real files) is not accepted: %v", err)
+	}
+	const ciCall = "scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections"
+	const ciPath = ".github/workflows/ci.yml"
+	if !strings.Contains(files[ciPath], ciCall) {
+		t.Fatalf("%s has no installer call to replace: the control would not test anything", ciPath)
+	}
+	for _, tc := range []struct{ name, install string }{
+		{"a quoted bash -c under sudo", "sudo bash -c 'ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix'"},
+		{"a double-quoted bash -c", `bash -c "ansible-galaxy collection install ansible.posix"`},
+		{"an absolute path", "/opt/pipx/bin/ansible-galaxy collection install ansible.posix"},
+		{"a quoted program name", `"ansible-galaxy" collection install ansible.posix`},
+		{"an option with a separate value", "ansible-galaxy --server https://galaxy.example.org collection install ansible.posix"},
+	} {
+		t.Run("ci.yml/"+tc.name, func(t *testing.T) {
+			mutated := maps.Clone(files)
+			mutated[ciPath] = strings.Replace(files[ciPath], ciCall, tc.install, 1)
+			if err := checkNoGalaxyInstalls(mutated, galaxyInstallExemptions); err == nil || !strings.Contains(err.Error(), ciPath+" runs `") {
+				t.Fatalf("want an error naming %s, got: %v", ciPath, err)
+			}
+		})
+		t.Run("Dockerfile/"+tc.name, func(t *testing.T) {
+			mutated := maps.Clone(files)
+			mutated[pilotCLIDockerfilePath] = files[pilotCLIDockerfilePath] + "\nRUN " + tc.install + "\n"
+			if err := checkNoGalaxyInstalls(mutated, galaxyInstallExemptions); err == nil || !strings.Contains(err.Error(), pilotCLIDockerfilePath+" runs `") {
+				t.Fatalf("want an error naming %s, got: %v", pilotCLIDockerfilePath, err)
 			}
 		})
 	}

@@ -402,7 +402,8 @@ type ansibleToolchainStep struct {
 }
 
 type ansibleToolchainJob struct {
-	Strategy struct {
+	TimeoutMinutes int `yaml:"timeout-minutes"`
+	Strategy       struct {
 		Matrix yaml.Node `yaml:"matrix"`
 	} `yaml:"strategy"`
 	ContinueOnError yaml.Node              `yaml:"continue-on-error"`

@@ -19,13 +19,21 @@
 #   1. Validates the whole lock (shape of every line, 40 lowercase hex digits, every collection once,
 #      not empty). Any problem is exit status 2 before ansible-galaxy is started even once.
 #   2. Runs `ansible-galaxy collection install --offline` on a temporary requirements file, with at
-#      most MAX_ATTEMPTS attempts. Each attempt has its own time limit and its own empty ANSIBLE_HOME,
-#      and sees no collection directory but the destination, so a collection that happens to be
-#      installed somewhere else on the machine can never stand in for one that is missing from the
-#      lock. There is a pause between two attempts and none after the last.
+#      most MAX_ATTEMPTS attempts. Each attempt has its own time limit, its own empty ANSIBLE_HOME
+#      and ANSIBLE_COLLECTIONS_PATH=<destination>, so a collection that happens to be installed in
+#      the user's or the system's collections directory cannot stand in for one that is missing from
+#      the lock. There is a pause between two attempts and none after the last.
 #   3. Checks the result instead of trusting the exit status: the collections under
 #      <destination>/ansible_collections are exactly the lock's set, each at exactly the release the
 #      lock names, read from its MANIFEST.json. A check that fails counts as a failed attempt.
+#
+# The isolation holds with ansible-core alone, which is what CI and the delivery image install. The
+# community `ansible` package also ships collections inside its Python package
+# (site-packages/ansible_collections), and that directory is searched whatever
+# ANSIBLE_COLLECTIONS_PATH says: with that package installed, a dependency that is missing from the
+# lock is still satisfied from there (tested with ansible 12.0.0, ansible-core 2.19.2:
+# `ansible.posix:2.1.0 is already installed, skipping`), and the check in step 3 reads only the
+# destination, so it does not notice. Run the script, and keep CI and the image, on ansible-core.
 #
 # --no-deps is deliberately not used. With --offline, a collection whose dependency is not in the
 # lock makes ansible-galaxy fail and name the dependency; --no-deps would install the collection
@@ -202,8 +210,9 @@ while [[ $attempt -lt $MAX_ATTEMPTS ]]; do
   home=$(mktemp -d "$work/ansible-home.XXXXXX")
   echo "install-ansible-collections: attempt $attempt of $MAX_ATTEMPTS: ${#fqcns[@]} collection(s) from $lock into $dest"
   last_status=0
-  # An isolated ANSIBLE_HOME and ANSIBLE_COLLECTIONS_PATH=<destination>: the install resolves against
-  # the destination only. A failing command is the `if` condition, so `set -e` does not end the script.
+  # An isolated ANSIBLE_HOME and ANSIBLE_COLLECTIONS_PATH=<destination>: with ansible-core alone the
+  # install resolves against the destination only (see the header for the community `ansible`
+  # package). A failing command is the `if` condition, so `set -e` does not end the script.
   if GIT_TERMINAL_PROMPT=0 ANSIBLE_HOME="$home" ANSIBLE_COLLECTIONS_PATH="$dest" \
     timeout --kill-after="$KILL_AFTER" "$ATTEMPT_TIMEOUT" \
     ansible-galaxy collection install --offline -r "$requirements" -p "$dest"; then
