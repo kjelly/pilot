@@ -37,8 +37,15 @@ groupVars:
   - {name: dns_dnssec_validation, type: boolean, required: false, default: true, secret: false}
 inputRules: []
 endpoints:
-  - {name: dnsTcp, scheme: tcp, port: 53}
-  - {name: dnsUdp, scheme: udp, port: 53}
+  - {name: dnsTcp, scheme: tcp, port: 53, audience: peers-and-users}
+  - {name: dnsUdp, scheme: udp, port: 53, audience: peers-and-users}
+connects:
+  - component: freeipa-server
+    endpoints: [dnsTcp, dnsUdp]
+    reason: unbound forwards the FreeIPA zones to the FreeIPA server's DNS
+  - component: freeipa-server-replica
+    endpoints: [dnsTcp, dnsUdp]
+    reason: unbound forwards the FreeIPA zones to every replica that serves DNS (tasks/freeipa-server-pool.yml)
 stagePolicy: {variable: stage, default: sandbox}
 experimental: false
 evidenceRequirement: {targetTest: vm, idempotency: required}

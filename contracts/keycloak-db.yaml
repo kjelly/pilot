@@ -16,7 +16,8 @@ resources: {minCPU: 2, minRAMMiB: 2048, minDiskGiB: 20, diskPaths: [/var/lib/pil
 groupVars:
   - {name: keycloak_db_password, type: string, required: true, secret: true}
 endpoints:
-  - {name: postgres, scheme: tcp, port: 5432}
+  # Published as 127.0.0.1:5432 (keycloak-db-apply.yml): only this host reaches it.
+  - {name: postgres, scheme: tcp, port: 5432, audience: local}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: vm, idempotency: required}
 traceability:

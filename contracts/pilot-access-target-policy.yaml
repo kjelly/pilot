@@ -21,6 +21,11 @@ groupVars:
   - {name: pilot_access_target_forwarding_profile, type: string, required: false, default: strict, secret: false, validation: "^(strict|remote-dev)$"}
   - {name: pilot_access_target_gateway_addresses, type: stringList, required: true, secret: false}
   - {name: ipa_admin_password, type: string, required: true, secret: true}
+# The transport target's sshd. The gateway addresses that connect to it are
+# pilot_access_target_gateway_addresses (a list the inventory graph does not hold), so the
+# connection is the operator's policy.
+endpoints:
+  - {name: ssh, scheme: tcp, port: 22, audience: users}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

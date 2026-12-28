@@ -77,6 +77,10 @@ groupVars:
   # session or the 5 s PAM window is armed (#262/#263). warn/off remove that line.
   - {name: freeipa_client_sssd_password_expiry_policy, type: string, required: false, secret: false, validation: "^(warn|renew|off)$"}
   - {name: freeipa_client_sssd_password_expiry_warning_days, type: integer, required: false, secret: false}
+connects:
+  - component: freeipa-server-replica
+    endpoints: [ldap, kerberosTcp, kerberosUdp, kpasswdUdp, kpasswdTcp, httpBootstrap, https]
+    reason: "the client's server pool (tasks/freeipa-server-pool.yml) lists the replicas next to the primary; the endpoints are the ones it already uses on the primary"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

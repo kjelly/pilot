@@ -37,7 +37,7 @@ groupVars:
   - {name: promtail_wazuh_job_label, type: string, required: false, secret: false}
 inputRules: []
 endpoints:
-  - {name: promtailReady, scheme: http, port: 9080}
+  - {name: promtailReady, scheme: http, port: 9080, audience: local}
 stagePolicy: {variable: stage, default: sandbox}
 experimental: false
 evidenceRequirement: {targetTest: topology, idempotency: required}

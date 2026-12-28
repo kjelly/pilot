@@ -69,6 +69,12 @@ endpoints:
   - name: gateway-socket
     scheme: unix
     path: /run/pilot/access-gateway.sock
+  # Portal users reach the gateway through sshd.
+  - {name: ssh, scheme: tcp, port: 22, audience: users}
+connects:
+  - component: pilot-session-store
+    endpoints: [session-store-ingest]
+    reason: "the gateway uploads terminal recordings to pilot_access_gateway_effective_recording_session_store_url"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

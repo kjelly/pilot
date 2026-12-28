@@ -128,6 +128,7 @@ type Contract struct {
 	Dependencies        []Dependency `yaml:"dependencies"`
 	Conflicts           []string     `yaml:"conflicts"`
 	Bindings            []Binding    `yaml:"bindings"`
+	Connects            []Connect    `yaml:"connects"`
 	OS                  []OS         `yaml:"os"`
 	HostCardinality     string       `yaml:"hostCardinality"`
 	Resources           Resources    `yaml:"resources"`
@@ -413,11 +414,81 @@ type InputCondition struct {
 
 // Endpoint describes a network or Unix-socket endpoint provided by a component.
 type Endpoint struct {
-	Name        string       `yaml:"name"`
-	Scheme      string       `yaml:"scheme"`
-	Port        int          `yaml:"port"`
-	Path        string       `yaml:"path"`
+	Name   string `yaml:"name"`
+	Scheme string `yaml:"scheme"`
+	Port   int    `yaml:"port"`
+	Path   string `yaml:"path"`
+	// PortVar names the integer groupVar of this contract that sets the port
+	// the component really listens on; its default must equal Port. Only a
+	// variable the playbook reads from the inventory may be named: a play
+	// variable (thanos_query_http_port) is not an inventory input, so an
+	// endpoint driven by one has no PortVar and a fixed Port.
+	PortVar string `yaml:"portVar"`
+	// Audience says who may reach the endpoint (see the Audience* constants);
+	// empty means AudiencePeers.
+	Audience    string       `yaml:"audience"`
 	AutoPublish *AutoPublish `yaml:"autoPublish"`
+}
+
+// Endpoint audiences. They decide what the host firewall and the network
+// connectivity preflight do with an endpoint (docs/verification/host-firewall.md
+// section 1.6):
+//
+//   - AudienceLocal: listens on the host but no other host connects to it
+//     (loopback-only, or published only because the container needs a mapping).
+//     Never opened, never probed.
+//   - AudiencePeers (the default): other components connect to it. Opened for
+//     the hosts of the consuming components, probed by networkcheck.
+//   - AudienceUsers: people, external devices or clients whose address the
+//     inventory cannot tell. Never opened automatically: the operator policy
+//     does it, and the firewall preview warns when no operator rule does.
+//   - AudiencePeersAndUsers: both of the above.
+const (
+	AudienceLocal         = "local"
+	AudiencePeers         = "peers"
+	AudienceUsers         = "users"
+	AudiencePeersAndUsers = "peers-and-users"
+)
+
+// EffectiveAudience is the endpoint's audience with the default applied.
+func (e Endpoint) EffectiveAudience() string {
+	if e.Audience == "" {
+		return AudiencePeers
+	}
+	return e.Audience
+}
+
+// ReachedByPeers reports whether other components connect to the endpoint.
+func (e Endpoint) ReachedByPeers() bool {
+	switch e.EffectiveAudience() {
+	case AudiencePeers, AudiencePeersAndUsers:
+		return true
+	}
+	return false
+}
+
+// Protocol is "udp" for a udp scheme and "tcp" for every other network scheme;
+// a unix endpoint has none.
+func (e Endpoint) Protocol() string {
+	switch e.Scheme {
+	case "unix":
+		return ""
+	case "udp":
+		return "udp"
+	}
+	return "tcp"
+}
+
+// Connect declares a connection this component opens to another component's
+// endpoints that no providerEndpoint dependency or binding already expresses
+// (an address read through a URL variable, a group the playbook walks). It is
+// only data for the host firewall flows and for the CI consistency checks:
+// `pilot deploy` does not read it, so it never changes which hosts a deploy
+// pulls in (--limit dependency expansion stays on Dependencies).
+type Connect struct {
+	Component string   `yaml:"component"`
+	Endpoints []string `yaml:"endpoints"`
+	Reason    string   `yaml:"reason"`
 }
 
 // AutoPublish declares whether an http/https endpoint is a candidate for the
@@ -785,7 +856,10 @@ func validateLocal(contract Contract) error {
 	if err := validateDependenciesAndBindings(contract.Dependencies, contract.Bindings, contract.GroupVars); err != nil {
 		return err
 	}
-	if err := validateEndpoints(contract.Endpoints); err != nil {
+	if err := validateEndpoints(contract.Endpoints, contract.GroupVars); err != nil {
+		return err
+	}
+	if err := validateConnects(contract.ID, contract.Connects); err != nil {
 		return err
 	}
 	if err := validateDiagnostics(contract.Diagnostics, contract.Endpoints, contract.Specs, contract.GroupVars); err != nil {
@@ -1037,7 +1111,7 @@ func validateDiskPaths(resources Resources) error {
 	return nil
 }
 
-func validateEndpoints(endpoints []Endpoint) error {
+func validateEndpoints(endpoints []Endpoint, groupVars []GroupVar) error {
 	known := make(map[string]struct{}, len(endpoints))
 	for _, endpoint := range endpoints {
 		if endpoint.Name == "" || endpoint.Scheme == "" {
@@ -1047,17 +1121,84 @@ func validateEndpoints(endpoints []Endpoint) error {
 			return fmt.Errorf("duplicate endpoint %q", endpoint.Name)
 		}
 		known[endpoint.Name] = struct{}{}
+		switch endpoint.Audience {
+		case "", AudienceLocal, AudiencePeers, AudienceUsers, AudiencePeersAndUsers:
+		default:
+			return fmt.Errorf("endpoint %s: audience must be one of local, peers, users, peers-and-users, got %q", endpoint.Name, endpoint.Audience)
+		}
 		if endpoint.Scheme == "unix" {
 			if endpoint.Path == "" || endpoint.Port != 0 {
 				return fmt.Errorf("unix endpoint %s must set path and omit port", endpoint.Name)
 			}
+			if endpoint.PortVar != "" || endpoint.Audience != "" {
+				return fmt.Errorf("unix endpoint %s cannot set portVar or audience: a socket file has no network port to open", endpoint.Name)
+			}
 			continue
 		}
-		if endpoint.Port <= 0 {
-			return fmt.Errorf("network endpoint %s must set a positive port", endpoint.Name)
+		if endpoint.Port <= 0 || endpoint.Port > 65535 {
+			return fmt.Errorf("network endpoint %s must set a port from 1 to 65535", endpoint.Name)
+		}
+		if endpoint.PortVar != "" {
+			if err := validateEndpointPortVar(endpoint, groupVars); err != nil {
+				return err
+			}
 		}
 		if endpoint.AutoPublish != nil && endpoint.AutoPublish.Eligible && endpoint.Scheme != "http" && endpoint.Scheme != "https" {
 			return fmt.Errorf("endpoint %s: autoPublish.eligible requires scheme http or https, got %q", endpoint.Name, endpoint.Scheme)
+		}
+	}
+	return nil
+}
+
+// validateEndpointPortVar requires the named variable to be a declared integer
+// groupVar whose default is the endpoint's port: the port a firewall opens then
+// comes from the host's own value of an input, and falls back to a value the
+// contract states once, as diagnostics.listen already does.
+func validateEndpointPortVar(endpoint Endpoint, groupVars []GroupVar) error {
+	for _, groupVar := range groupVars {
+		if groupVar.Name != endpoint.PortVar {
+			continue
+		}
+		if groupVar.Type != "integer" {
+			return fmt.Errorf("endpoint %s: portVar %q must be an integer groupVar, got %q", endpoint.Name, endpoint.PortVar, groupVar.Type)
+		}
+		def, ok := NormalizeInteger(groupVar.Default)
+		if !ok || def != int64(endpoint.Port) {
+			return fmt.Errorf("endpoint %s: portVar %q default %v must equal the endpoint port %d", endpoint.Name, endpoint.PortVar, groupVar.Default, endpoint.Port)
+		}
+		return nil
+	}
+	return fmt.Errorf("endpoint %s: portVar %q is not a declared groupVars name", endpoint.Name, endpoint.PortVar)
+}
+
+func validateConnects(self string, connects []Connect) error {
+	seen := make(map[string]struct{}, len(connects))
+	for _, connect := range connects {
+		if connect.Component == "" {
+			return fmt.Errorf("connects component is required")
+		}
+		if connect.Component == self {
+			return fmt.Errorf("connects %q: a component cannot connect to itself", connect.Component)
+		}
+		if _, exists := seen[connect.Component]; exists {
+			return fmt.Errorf("duplicate connects %q: list every endpoint in one entry", connect.Component)
+		}
+		seen[connect.Component] = struct{}{}
+		if strings.TrimSpace(connect.Reason) == "" {
+			return fmt.Errorf("connects %q requires a reason", connect.Component)
+		}
+		if len(connect.Endpoints) == 0 {
+			return fmt.Errorf("connects %q must list at least one endpoint", connect.Component)
+		}
+		names := make(map[string]struct{}, len(connect.Endpoints))
+		for _, name := range connect.Endpoints {
+			if name == "" {
+				return fmt.Errorf("connects %q endpoints entry cannot be empty", connect.Component)
+			}
+			if _, exists := names[name]; exists {
+				return fmt.Errorf("connects %q duplicate endpoints entry %q", connect.Component, name)
+			}
+			names[name] = struct{}{}
 		}
 	}
 	return nil

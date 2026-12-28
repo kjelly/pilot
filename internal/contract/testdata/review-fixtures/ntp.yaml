@@ -25,7 +25,7 @@ groupVars:
   - {name: ntp_pool, type: string, required: false, default: "ntp.ubuntu.com pool.ntp.org", secret: false}
 inputRules: []
 endpoints:
-  - {name: ntp, scheme: udp, port: 123}
+  - {name: ntp, scheme: udp, port: 123, audience: users}
 stagePolicy: {variable: stage, default: sandbox}
 experimental: false
 evidenceRequirement: {targetTest: vm, idempotency: required}

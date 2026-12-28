@@ -25,7 +25,7 @@ groupVars:
   - {name: dcgm_exporter_basic_auth_user, type: string, required: false, default: "prometheus", secret: false}
   - {name: dcgm_exporter_basic_auth_password, type: string, required: true, secret: true}
 endpoints:
-  - {name: metrics, scheme: http, port: 9400}
+  - {name: metrics, scheme: http, port: 9400, portVar: dcgm_exporter_port}
 # pilot_diagnose_component (kjelly/pilot#632).  No `readiness`: the exporter
 # sits behind Basic Auth (an unauthenticated probe answers 401, which would
 # read as "not ready") and its host port is the dcgm_exporter_port variable,

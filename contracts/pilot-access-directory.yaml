@@ -36,6 +36,8 @@ endpoints:
   - name: directory-socket
     scheme: unix
     path: /run/pilot/access-directory.sock
+  # Portal users reach the directory through sshd.
+  - {name: ssh, scheme: tcp, port: 22, audience: users}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

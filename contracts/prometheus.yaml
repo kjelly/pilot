@@ -79,8 +79,10 @@ groupVars:
   - {name: login_probe_alert_keep_firing_for, type: string, required: false, default: "5m", secret: false, validation: "^[0-9]+(ms|s|m|h|d)$"}
   - {name: login_probe_stale_seconds, type: integer, required: false, default: 180, secret: false}
 endpoints:
-  - {name: prometheus, scheme: http, port: 9090, autoPublish: {eligible: false, reason: "no auth of its own; publishing this operational surface through the shared reverse-proxy would put unauthenticated metrics on the same trust boundary as user-facing apps"}}
+  - {name: prometheus, scheme: http, port: 9090, audience: users, autoPublish: {eligible: false, reason: "no auth of its own; publishing this operational surface through the shared reverse-proxy would put unauthenticated metrics on the same trust boundary as user-facing apps"}}
   - {name: sidecar, scheme: grpc, port: 10901}
+  # thanos-sidecar also publishes its http-address 10902 (nothing outside the host connects to it).
+  - {name: sidecarHttp, scheme: http, port: 10902, audience: local}
 diagnostics:
   runtime: {kind: docker, name: pilot-prometheus}
   readiness: {endpoint: prometheus, path: /-/ready}

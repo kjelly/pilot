@@ -45,6 +45,10 @@ groupVars:
   - {name: ipa_admin_password, type: string, required: true, secret: true}
   - {name: internal_endpoint_manifest_file, type: string, required: true, secret: false}
   - {name: freeipa_dns_manifest_file, type: string, required: true, secret: false}
+connects:
+  - component: freeipa-server-replica
+    endpoints: [dnsTcp, dnsUdp]
+    reason: tasks/freeipa-dns-client-resolver.yml lists the replicas that serve DNS in the FreeIPA server host's own resolver
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

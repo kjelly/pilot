@@ -35,6 +35,13 @@ groupVars:
   # groups['freeipa-server']/groups['freeipa-server-replica']" — see the
   # apply playbook's pre_tasks and the spec's §1.5.
   - {name: freeipa_dns_client_servers, type: stringList, required: false, secret: false}
+connects:
+  - component: dns
+    endpoints: [dnsTcp, dnsUdp]
+    reason: "tasks/freeipa-dns-client-resolver.yml puts the dns tier (tasks/dns-tier-endpoints.yml) first in the resolver list"
+  - component: freeipa-server-replica
+    endpoints: [dnsTcp, dnsUdp]
+    reason: "the resolver list includes the replicas of the FreeIPA server pool (tasks/freeipa-server-pool.yml)"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

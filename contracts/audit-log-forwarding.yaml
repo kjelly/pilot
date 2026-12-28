@@ -38,6 +38,12 @@ groupVars:
   - {name: audit_logrotate_maxage, type: integer, required: false, default: 90, secret: false}
   - {name: syslog_logrotate_rotate, type: integer, required: false, default: 14, secret: false}
   - {name: syslog_logrotate_maxage, type: integer, required: false, default: 90, secret: false}
+# The clients forward to the first log-server host (plain TCP or RELP, per host). The playbook's
+# fallback to the first wazuh-manager host receives nothing (see docs/verification/log-server.md v1.1).
+connects:
+  - component: log-server
+    endpoints: [syslog, relp]
+    reason: "audit-log-forwarding-apply.yml forwards auth/audit logs to the inventory log-server (siem_forward_inventory_host)"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

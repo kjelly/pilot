@@ -28,6 +28,7 @@ type fixtureContract struct {
 	Dependencies        []fixtureDependency `yaml:"dependencies"`
 	Conflicts           []string            `yaml:"conflicts"`
 	Bindings            []fixtureBinding    `yaml:"bindings"`
+	Connects            []fixtureConnect    `yaml:"connects"`
 	OS                  []fixtureOS         `yaml:"os"`
 	HostCardinality     string              `yaml:"hostCardinality"`
 	Resources           fixtureResources    `yaml:"resources"`
@@ -127,7 +128,15 @@ type fixtureEndpoint struct {
 	Scheme      string              `yaml:"scheme"`
 	Port        int                 `yaml:"port"`
 	Path        string              `yaml:"path"`
+	PortVar     string              `yaml:"portVar"`
+	Audience    string              `yaml:"audience"`
 	AutoPublish *fixtureAutoPublish `yaml:"autoPublish"`
+}
+
+type fixtureConnect struct {
+	Component string   `yaml:"component"`
+	Endpoints []string `yaml:"endpoints"`
+	Reason    string   `yaml:"reason"`
 }
 
 type fixtureAutoPublish struct {

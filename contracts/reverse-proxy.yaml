@@ -12,6 +12,11 @@ regressionTests:
 dependencies: []
 hostCardinality: one-or-more
 resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 2}
+# nginx listens on 80 and on the tls port of each internal-endpoint manifest entry (default 443, a
+# manifest value, not an inventory variable). Everyone who browses the internal sites connects.
+endpoints:
+  - {name: http, scheme: http, port: 80, audience: users}
+  - {name: https, scheme: https, port: 443, audience: users}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: vm, idempotency: required}
 traceability:

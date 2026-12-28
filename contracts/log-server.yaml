@@ -46,7 +46,11 @@ groupVars:
 # use its own value for diagnostics and restic_backup_paths. (The endpoint
 # said 6514 before 2026-10-14; rsyslog only ever listened on 514.)
 endpoints:
-  - {name: syslog, scheme: tcp, port: 514}
+  - {name: syslog, scheme: tcp, port: 514, portVar: siem_receiver_tcp_port}
+  # RELP (mTLS) receiver, listening only when siem_receiver_relp_enabled is true; the senders choose the
+  # transport per host, so the port is opened for them either way. The optional external-device
+  # listeners (siem_network_syslog_*) exist only when enabled and are the operator's policy.
+  - {name: relp, scheme: tcp, port: 20514, portVar: siem_relp_port}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 lifecycle:
