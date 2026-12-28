@@ -335,7 +335,7 @@ func TestCIImageRevisionIndependentLayers(t *testing.T) {
 	}
 	for _, stage := range []struct{ name, source, lastStable, firstVersioned string }{
 		{"builder", builder, "-o /out/pilot-linux-amd64", "-X main.commit="},
-		{"runtime", runtimeStage, "ansible-galaxy collection install", "LABEL org.opencontainers.image.revision="},
+		{"runtime", runtimeStage, "RUN /tmp/ansible-collections/install-ansible-collections.sh", "LABEL org.opencontainers.image.revision="},
 	} {
 		stable := strings.Index(stage.source, stage.lastStable)
 		arg := strings.Index(stage.source, "\nARG ")

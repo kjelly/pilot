@@ -1,0 +1,37 @@
+# Ansible collections that CI and the pilot-cli delivery image install.
+#
+# This is the only place that names a collection version. scripts/install-ansible-collections.sh
+# reads it for the Go test jobs, the playbook-lint job, the mcp-remote job, the ansible-core 2.22
+# lane and the detection-engine rollback workflow (.github/workflows), and images/Dockerfile.pilot-cli
+# bakes the same file into the image. Nothing installs a collection by bare name from
+# galaxy.ansible.com any more: its versions floated, and an outage of the service failed every job at
+# once (kjelly/pilot#457). cmd/pilot/cmd/ansible_collections_installer_test.go holds CI, the image and
+# this file to each other.
+#
+# One collection per line, four whitespace-separated fields:
+#
+#   <fully qualified collection name> <release> <git URL> <full 40-character commit>
+#
+# The commit is what is installed; the release is the version that commit's galaxy.yml declares, and
+# the installer checks the installed MANIFEST.json against it. The dependencies of every collection
+# listed here have to be listed too: the installer runs `ansible-galaxy` offline, so a dependency that
+# is missing fails the install and is named in the error.
+#
+# To move one collection to a newer release:
+#
+#   1. Find the commit of the release tag. For an annotated tag take the peeled commit (^{}):
+#        git ls-remote --tags <git URL> 'refs/tags/<release>' 'refs/tags/<release>^{}'
+#   2. Read `dependencies:` in galaxy.yml at that commit, and add or move the dependencies' lines.
+#   3. Replace the release and the commit on the line. Run
+#        scripts/install-ansible-collections.sh images/ansible-collections.lock <empty directory>
+#      once, and run the Go tests of cmd/pilot/cmd (TestAnsibleCollections*, TestCI*).
+#
+# The versions below are the ones the last green CI run and the published image resolved from the
+# Galaxy service before this file existed.
+ansible.posix                              2.2.2  https://github.com/ansible-collections/ansible.posix.git                          e98d9a0756458be1ac710988498000973889075c
+community.docker                           5.4.2  https://github.com/ansible-collections/community.docker.git                       ade613b433b4511d918141ad926b88b5c623a207
+community.postgresql                       5.1.5  https://github.com/ansible-collections/community.postgresql.git                   b71ac53bb95a8d04686c103b02be80b358e6fd9b
+community.general                          14.1.0 https://github.com/ansible-collections/community.general.git                      cc761228a823927e5e9e85a6d8b0683aa0269ddd
+# community.general depends on this one (its galaxy.yml `dependencies:`); the repository is named
+# community.library_inventory_filtering, the collection is community.library_inventory_filtering_v1.
+community.library_inventory_filtering_v1   1.1.5  https://github.com/ansible-collections/community.library_inventory_filtering.git  5f70dd8678885157cb186e8b64382a30cab3e12f
