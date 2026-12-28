@@ -7,6 +7,7 @@ import contextlib
 import errno
 import fcntl
 import io
+import ipaddress
 import importlib.util
 import json
 import os
@@ -2579,6 +2580,365 @@ class WritesAreDeclared(Explorer):
         for name, script in good.items():
             with self.subTest(name):
                 self.assertEqual([], shell_writes(script, state), name)
+
+# The inventory-derived allows (docs/verification/host-firewall.md section 1.8).
+
+def flow(ident='auto-log-server.syslog', proto='tcp', port=514, audience='peers', port_var='', roles=('fleet',), **more):
+    body = {'id': ident, 'proto': proto, 'port': port, 'audience': audience,
+            'consumers': [{'roles': list(roles)}]}
+    if port_var:
+        body['port_var'] = port_var
+    body.update(more)
+    return body
+
+
+def auto_input(flows=None, members=None, addresses=None, ports=None, me='hub'):
+    """Inventory data in the shape the playbook sends: a host table and role -> indexes into it."""
+    members = {'fleet': ['hub', 'a', 'b']} if members is None else members
+    names = sorted({h for hosts_ in members.values() for h in hosts_})
+    default = {'hub': '192.0.2.5', 'a': '10.0.1.10', 'b': '10.0.1.11'}
+    addresses = {h: default.get(h, '10.9.9.9') for h in names} if addresses is None else addresses
+    table = sorted(set(names) | set(addresses))
+    return {'self': me, 'flows': [flow()] if flows is None else flows,
+            'hosts': [[h, addresses.get(h)] for h in table],
+            'members': {role: [table.index(h) for h in hosts_] for role, hosts_ in members.items()},
+            'ports': {} if ports is None else ports}
+
+
+def derived(auto, local=LOCAL):
+    rules, ports = hfw.auto_rules(auto, local)
+    return sorted(rules), ports
+
+
+class DerivedAllows(unittest.TestCase):
+    def test_sources_are_the_other_hosts_of_the_consumer_roles(self):
+        rules, ports = derived(auto_input())
+        # a and b are adjacent addresses: one collapsed network, destination any local address
+        self.assertEqual([('auto-log-server.syslog', '10.0.1.10/31', '0.0.0.0/0', 'tcp', 514)], rules)
+        self.assertEqual({'auto-log-server.syslog': 514}, ports)
+
+    def test_the_host_never_allows_itself_and_a_shared_address_is_one_source(self):
+        auto = auto_input(addresses={'hub': '192.0.2.5', 'a': '10.0.1.10', 'b': '10.0.1.10'})
+        self.assertEqual([('auto-log-server.syslog', '10.0.1.10/32', '0.0.0.0/0', 'tcp', 514)], derived(auto)[0])
+        # a host at one of this host's own addresses is not a source either
+        auto = auto_input(addresses={'hub': '192.0.2.5', 'a': '192.0.2.5', 'b': '10.0.1.11'})
+        self.assertEqual(['10.0.1.11/32'], [r[1] for r in derived(auto)[0]])
+
+    def test_the_host_is_not_a_source_for_itself_whatever_address_it_is_known_by(self):
+        # hub is known by an address that is not one of its own (a NAT'd or bastion address): it still
+        # never becomes a source for its own flows, and its address is never even looked at.
+        for known_as in ('203.0.113.9', 'hub.example.net', None):
+            with self.subTest(known_as=known_as):
+                auto = auto_input(addresses={'hub': known_as, 'a': '10.0.1.10', 'b': '10.0.1.11'})
+                self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto)[0]])
+
+    def test_no_consumer_host_means_no_allow(self):
+        self.assertEqual([], derived(auto_input(members={'fleet': ['hub']}))[0])
+        self.assertEqual([], derived(auto_input(members={}))[0])
+
+    def test_udp_and_a_union_of_roles(self):
+        auto = auto_input(flows=[flow('auto-dns.dnsUdp', 'udp', 53, roles=('r1', 'r2'))],
+                          members={'r1': ['a'], 'r2': ['b', 'hub']})
+        self.assertEqual([('auto-dns.dnsUdp', '10.0.1.10/31', '0.0.0.0/0', 'udp', 53)], derived(auto)[0])
+
+    def test_first_non_empty_takes_the_first_role_that_has_hosts(self):
+        consumer = {'roles': ['log-server', 'wazuh-manager'], 'first_non_empty': True}
+        for name, members, want in (
+                ('both', {'log-server': ['a'], 'wazuh-manager': ['b']}, ['10.0.1.10/32']),
+                ('only the fallback', {'log-server': [], 'wazuh-manager': ['b']}, ['10.0.1.11/32']),
+                ('neither', {'log-server': [], 'wazuh-manager': []}, [])):
+            with self.subTest(name):
+                auto = auto_input(flows=[dict(flow(), consumers=[consumer])], members=members)
+                self.assertEqual(want, [r[1] for r in derived(auto)[0]])
+        # without the flag the roles are a union
+        auto = auto_input(flows=[dict(flow(), consumers=[dict(consumer, first_non_empty=False)])],
+                          members={'log-server': ['a'], 'wazuh-manager': ['b']})
+        self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto)[0]])
+
+    def test_the_port_comes_from_the_variable_when_this_host_sets_one(self):
+        cases = (('unset', None, 514), ('empty', '', 514), ('integer', 2514, 2514), ('decimal string', '2514', 2514))
+        for name, value, want in cases:
+            with self.subTest(name):
+                auto = auto_input(flows=[flow(port_var='siem_receiver_tcp_port')], ports={'siem_receiver_tcp_port': value})
+                self.assertEqual(want, derived(auto)[0][0][4])
+        # a flow without a port variable ignores the variables
+        auto = auto_input(ports={'siem_receiver_tcp_port': 2514})
+        self.assertEqual(514, derived(auto)[0][0][4])
+
+    def test_every_bad_port_is_refused_naming_the_flow_and_the_variable(self):
+        for name, value in (('zero', 0), ('too big', 65536), ('negative', -1), ('boolean', True), ('word', 'abc'),
+                            ('leading zero', '0514'), ('float', 514.5), ('list', [514]), ('range', '1-5'),
+                            ('blank', ' ')):
+            with self.subTest(name):
+                auto = auto_input(flows=[flow(port_var='siem_receiver_tcp_port')], ports={'siem_receiver_tcp_port': value})
+                with self.assertRaisesRegex(hfw.Refused, 'auto-log-server.syslog: siem_receiver_tcp_port is .* not a port'):
+                    derived(auto)
+
+    def test_every_unusable_source_address_is_refused_naming_the_host(self):
+        for name, value in (('name', 'web1.example.com'), ('ipv6', '2001:db8::1'), ('network', '10.0.1.0/24'),
+                            ('loopback', '127.0.0.1'), ('unspecified', '0.0.0.0'), ('multicast', '224.0.0.1'),
+                            ('broadcast', '255.255.255.255'), ('empty', ''), ('blank', '  '), ('none', None),
+                            ('number', 167838986), ('leading zero', '10.0.01.5'), ('port', '10.0.1.10:22')):
+            with self.subTest(name):
+                auto = auto_input(addresses={'hub': '192.0.2.5', 'a': value, 'b': '10.0.1.11'})
+                with self.assertRaisesRegex(hfw.Refused, 'host a has no usable source address.*host_firewall_source_address'):
+                    derived(auto)
+        # whitespace around a real address is not a reason to refuse
+        auto = auto_input(addresses={'hub': '192.0.2.5', 'a': ' 10.0.1.10 ', 'b': '10.0.1.11'})
+        self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto)[0]])
+        # a host nothing derives a rule from may have no address at all
+        auto = auto_input(members={'fleet': ['hub', 'a'], 'other': ['z']}, addresses={'hub': '192.0.2.5', 'a': '10.0.1.10'})
+        self.assertEqual(1, len(derived(auto)[0]))
+
+    def test_the_inventory_data_is_validated(self):
+        bad = {
+            'no flows': lambda a: a.pop('flows'),
+            'unknown key': lambda a: a.update(extra=1),
+            'flow id': lambda a: a['flows'][0].update(id='syslog'),
+            'flow id spaces': lambda a: a['flows'][0].update(id='auto-a b'),
+            'duplicate flow': lambda a: a['flows'].append(dict(a['flows'][0])),
+            'proto': lambda a: a['flows'][0].update(proto='icmp'),
+            'port': lambda a: a['flows'][0].update(port=0),
+            'port type': lambda a: a['flows'][0].update(port='514'),
+            'audience': lambda a: a['flows'][0].update(audience='local'),
+            'consumers': lambda a: a['flows'][0].update(consumers=None),
+            'empty roles': lambda a: a['flows'][0]['consumers'][0].update(roles=[]),
+            'consumer key': lambda a: a['flows'][0]['consumers'][0].update(host='a'),
+            'members': lambda a: a.update(members=[]),
+            'member index': lambda a: a['members'].update(fleet=[99]),
+            'member index type': lambda a: a['members'].update(fleet=['a']),
+            'member bool': lambda a: a['members'].update(fleet=[True]),
+            'host entry': lambda a: a['hosts'].append(['only-a-name']),
+            'self': lambda a: a.update({'self': ''}),
+        }
+        for name, break_it in bad.items():
+            with self.subTest(name):
+                auto = auto_input()
+                break_it(auto)
+                with self.assertRaises(hfw.Refused):
+                    derived(auto)
+        derived(auto_input())
+
+    def test_users_endpoints_without_an_operator_rule_are_warned_about(self):
+        auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', roles=('fleet',)),
+                                 flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users'),
+                                 flow('auto-log-server.syslog', 'tcp', 514, 'peers')])
+        rules, ports = hfw.auto_rules(auto, LOCAL)
+        operator = [{'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}]
+        warnings = hfw.users_warnings(auto, operator, ports)
+        self.assertEqual(2, len(warnings), warnings)
+        self.assertIn('auto-dashboard.grafana (tcp/3000)', warnings[0])
+        self.assertIn('auto-keycloak.oidc (tcp/8080)', warnings[1])
+        # an operator rule for the proto and port, from any source, closes the warning; the derived rule does not
+        operator.append({'id': 'grafana', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 3000})
+        self.assertEqual(['auto-keycloak.oidc'], [w.split(' ')[1] for w in hfw.users_warnings(auto, operator, ports)])
+        operator.append({'id': 'auto-keycloak.oidc', 'source': '10.0.1.0/24', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 8080})
+        self.assertEqual(['auto-keycloak.oidc'], [w.split(' ')[1] for w in hfw.users_warnings(auto, hfw.operator_rules({'rules': operator}), ports)])
+
+    def test_a_port_variable_moves_the_users_warning_with_the_port(self):
+        auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', port_var='grafana_port')],
+                          ports={'grafana_port': 3001})
+        _, ports = hfw.auto_rules(auto, LOCAL)
+        operator = [{'id': 'g', 'source': '0.0.0.0/0', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 3000}]
+        self.assertEqual(1, len(hfw.users_warnings(auto, operator, ports)))
+        operator[0]['port'] = 3001
+        self.assertEqual([], hfw.users_warnings(auto, operator, ports))
+
+    def test_auto_diff_counts_exactly_and_lists_a_bounded_sample(self):
+        def rules(*sources, ident='auto-x.y'):
+            return {'rules': [{'id': ident, 'source': s, 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 1} for s in sources]
+                    + [{'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 22}]}
+        self.assertEqual({'count': 1, 'added_count': 1, 'removed_count': 0, 'added': ['auto-x.y 10.0.0.1/32 tcp/1'], 'removed': []},
+                         hfw.auto_diff(None, rules('10.0.0.1/32')))
+        diff = hfw.auto_diff(rules('10.0.0.1/32', '10.0.0.2/32'), rules('10.0.0.2/32', '10.0.0.3/32'))
+        self.assertEqual((2, 1, 1), (diff['count'], diff['added_count'], diff['removed_count']))
+        self.assertEqual(['auto-x.y 10.0.0.3/32 tcp/1'], diff['added'])
+        self.assertEqual(['auto-x.y 10.0.0.1/32 tcp/1'], diff['removed'])
+        # the operator's own rules are never part of the report
+        self.assertEqual(0, hfw.auto_diff(None, {'rules': rules()['rules']})['count'])
+        many = ['10.1.%d.%d/32' % (i // 200, i % 200) for i in range(1000)]
+        diff = hfw.auto_diff(None, rules(*many))
+        self.assertEqual((1000, 1000), (diff['count'], diff['added_count']))
+        self.assertEqual(hfw.MAX_AUTO_LISTED, len(diff['added']))
+
+    def test_operator_ids_that_start_with_auto_are_refused_any_case(self):
+        for rule_id in ('auto-ssh', 'AUTO-ssh', 'Auto-x.y', 'auto-'):
+            with self.subTest(rule_id):
+                text = POLICY.replace('id: web,', 'id: %s,' % rule_id)
+                with self.assertRaisesRegex(hfw.Refused, 'reserved'):
+                    compiled(text)
+        for rule_id in ('automatic', 'auto', 'my-auto-ssh', 'auto_ssh'):
+            with self.subTest(rule_id):
+                compiled(POLICY.replace('id: web,', 'id: %s,' % rule_id))
+
+    def test_the_management_path_is_only_ever_proven_by_the_operators_rules(self):
+        auto = auto_input(flows=[flow('auto-pilot-access-gateway.ssh', 'tcp', 22, 'peers')],
+                          members={'fleet': ['hub', 'a']}, addresses={'hub': '192.0.2.5', 'a': '10.0.0.7'})
+        rules, _ = hfw.auto_rules(auto, LOCAL)
+        ssh_less = POLICY_SSH_ONLY.replace('services: [ssh]', 'services: [web]').replace('id: ssh', 'id: web-only')
+        policy = hfw.compile_policy(hfw.load_policy(ssh_less), LOCAL, (), rules)
+        # the derived rule allows exactly this session (10.0.0.7 -> tcp/22) and still does not count
+        self.assertTrue(any(r[0].startswith('auto-') and r[1] == '10.0.0.7/32' for r in rules))
+        with self.assertRaisesRegex(hfw.Refused, 'no rule explicitly allows the management SSH session'):
+            hfw.check_management_path(policy, '10.0.0.7', '192.0.2.5', 22)
+        # the operator's own rule passes, with or without the derived one beside it
+        own = hfw.compile_policy(hfw.load_policy(POLICY), LOCAL, (), rules)
+        self.assertEqual('ssh', hfw.check_management_path(own, '10.0.0.7', '192.0.2.5', 22))
+
+    def test_derived_rules_compile_without_a_destination_match(self):
+        auto = auto_input()
+        rules, _ = hfw.auto_rules(auto, LOCAL)
+        ruleset = hfw.compile_policy(hfw.load_policy(POLICY), LOCAL, ['docker0'], rules)
+        self.assertIn('-s 10.0.1.10/31 -p tcp -m tcp --dport 514 -j ACCEPT', hfw.chain_rules(ruleset, 'PILOT-FW-IN'))
+        self.assertIn('-s 10.0.1.10/31 -p tcp -m conntrack --ctstate DNAT --ctorigdstport 514 -j RETURN',
+                      hfw.chain_rules(ruleset, 'PILOT-FW-DOCKER'))
+        # an operator rule that names an address keeps it
+        self.assertIn('-s 10.0.0.0/24 -d 192.0.2.5/32 -p tcp -m tcp --dport 22 -j ACCEPT', hfw.chain_rules(ruleset, 'PILOT-FW-IN'))
+        self.assertIn('-s 10.0.0.0/24 -p tcp -m conntrack --ctstate DNAT --ctorigdst 192.0.2.5/32 --ctorigdstport 22 -j RETURN',
+                      hfw.chain_rules(ruleset, 'PILOT-FW-DOCKER'))
+
+    def test_the_order_of_hosts_and_roles_does_not_change_the_ruleset(self):
+        addresses = {'hub': '192.0.2.5', 'a': '10.0.1.10', 'b': '10.0.1.11', 'c': '10.0.4.4'}
+        one = auto_input(members={'fleet': ['hub', 'a', 'b'], 'x': ['c']}, flows=[flow(roles=('fleet', 'x'))],
+                         addresses=addresses)
+        two = auto_input(members={'x': ['c'], 'fleet': ['b', 'a', 'hub']}, flows=[flow(roles=('x', 'fleet'))],
+                         addresses=dict(reversed(list(addresses.items()))))
+        two['hosts'].reverse()
+        two['members'] = {role: [len(two['hosts']) - 1 - i for i in idx] for role, idx in two['members'].items()}
+        self.assertNotEqual(one['hosts'], two['hosts'])
+        self.assertEqual(derived(one), derived(two))
+
+
+class DerivedAllowsOnHost(OnHost):
+    def request_with(self, auto=None, policy=POLICY, **more):
+        return self.request(policy, auto=auto_input() if auto is None else auto, **more)
+
+    def test_a_plan_reports_what_the_inventory_adds_and_is_converged_after_the_apply(self):
+        request = self.request_with()
+        plan = hfw.plan(request)
+        self.assertTrue(plan['changed'])
+        self.assertEqual(1, plan['auto_rules']['added_count'])
+        self.assertEqual(['auto-log-server.syslog 10.0.1.10/31 tcp/514'], plan['auto_rules']['added'])
+        self.assertIn('-s 10.0.1.10/31 -p tcp -m tcp --dport 514 -j ACCEPT', plan['rules'])
+        self.change_and_confirm(request)
+        self.assertIn('-s 10.0.1.10/31 -p tcp -m tcp --dport 514 -j ACCEPT', self.rules('PILOT-FW-IN'))
+        again = hfw.plan(request)
+        self.assertFalse(again['changed'])
+        self.assertEqual((1, 0, 0), (again['auto_rules']['count'], again['auto_rules']['added_count'],
+                                     again['auto_rules']['removed_count']))
+
+    def test_a_new_host_in_the_inventory_is_a_change_and_a_removed_one_is_too(self):
+        self.change_and_confirm(self.request_with())
+        grown = auto_input(members={'fleet': ['hub', 'a', 'b', 'c']},
+                           addresses={'hub': '192.0.2.5', 'a': '10.0.1.10', 'b': '10.0.1.11', 'c': '10.0.1.12'})
+        plan = hfw.plan(self.request_with(grown))
+        self.assertTrue(plan['changed'])
+        # a, b stay one /31; the new host adds its own network and nothing is taken away
+        self.assertEqual([], plan['auto_rules']['removed'])
+        self.assertEqual(['auto-log-server.syslog 10.0.1.12/32 tcp/514'], plan['auto_rules']['added'])
+        shrunk = auto_input(members={'fleet': ['hub', 'a']}, addresses={'hub': '192.0.2.5', 'a': '10.0.1.10'})
+        plan = hfw.plan(self.request_with(shrunk))
+        self.assertTrue(plan['changed'])
+        self.assertEqual((1, 1), (plan['auto_rules']['added_count'], plan['auto_rules']['removed_count']))
+        # the removal reaches the kernel
+        self.session(started=10)
+        result = hfw.apply(self.request_with(shrunk))
+        self.session(started=2000)
+        hfw.confirm(result['change_id'])
+        self.assertNotIn('-s 10.0.1.10/31 -p tcp -m tcp --dport 514 -j ACCEPT', self.rules('PILOT-FW-IN'))
+        self.assertIn('-s 10.0.1.10/32 -p tcp -m tcp --dport 514 -j ACCEPT', self.rules('PILOT-FW-IN'))
+
+    def test_a_refused_input_changes_nothing_and_arms_nothing(self):
+        for call in (hfw.plan, hfw.apply):
+            with self.subTest(call.__name__):
+                bad = auto_input(addresses={'hub': '192.0.2.5', 'a': 'web1.example.com', 'b': '10.0.1.11'})
+                with self.assertRaisesRegex(hfw.Refused, 'host a has no usable source address'):
+                    call(self.request_with(bad))
+                self.assert_untouched()
+
+    def test_derived_ssh_does_not_replace_the_management_rule(self):
+        auto = auto_input(flows=[flow('auto-pilot-access-gateway.ssh', 'tcp', 22, 'peers')],
+                          members={'fleet': ['hub', 'a']}, addresses={'hub': '192.0.2.5', 'a': '10.0.0.7'})
+        for call in (hfw.plan, hfw.apply):
+            with self.subTest(call.__name__):
+                with self.assertRaisesRegex(hfw.Refused, 'no rule explicitly allows the management SSH session'):
+                    call(self.request_with(auto, POLICY_SSH_ONLY.replace('services: [ssh]', 'services: [web]')))
+                self.assert_untouched()
+
+    def test_users_endpoint_warning_reaches_the_plan(self):
+        auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users')])
+        plan = hfw.plan(self.request_with(auto))
+        self.assertTrue([w for w in plan['warnings'] if 'auto-dashboard.grafana (tcp/3000)' in w], plan['warnings'])
+        open_policy = POLICY.replace('web: {tcp: [8000]}', 'web: {tcp: [3000]}')
+        plan = hfw.plan(self.request_with(auto, open_policy))
+        self.assertEqual([], [w for w in plan['warnings'] if 'grafana' in w])
+
+    def test_a_request_without_inventory_data_derives_nothing(self):
+        plan = hfw.plan(self.request())
+        self.assertEqual(0, plan['auto_rules']['count'])
+        self.assertTrue(plan['changed'])
+
+    def test_a_thousand_host_inventory_fits_the_plan_argument_and_collapses(self):
+        names = ['host-%04d' % i for i in range(1000)]
+        addresses = {name: '10.%d.%d.%d' % (20 + i // 250, (i // 50) % 5 * 50 // 50, i % 250 + 1) for i, name in enumerate(names)}
+        auto = auto_input(flows=[flow('auto-log-server.syslog', roles=('fleet',)),
+                                 flow('auto-log-server.relp', port=20514, roles=('fleet',)),
+                                 flow('auto-seaweedfs-s3.s3', port=8333, roles=('fleet', 'backup'))],
+                          members={'fleet': ['hub'] + names, 'backup': names},
+                          addresses=dict(addresses, hub='192.0.2.5'))
+        request = self.request_with(auto)
+        encoded = base64.b64encode(json.dumps(request).encode()).decode()
+        self.assertLess(len(encoded), 120000, 'one command argument carries the plan request')
+        captured = []
+        with mock.patch.object(hfw, 'plan', side_effect=lambda r: captured.append(r) or {'changed': False}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            hfw.main(['helper', 'plan', encoded])
+        self.assertEqual([request], captured)
+        rules, _ = hfw.auto_rules(auto, LOCAL)
+        by_id = collections.Counter(r[0] for r in rules)
+        # 1000 consecutive-ish addresses collapse into far fewer networks than hosts
+        self.assertEqual(3, len(by_id))
+        for ident, count in by_id.items():
+            self.assertLess(count, 1000, ident)
+        covered = {ipaddress.ip_address(a) for a in addresses.values()}
+        for ident in by_id:
+            nets = [ipaddress.ip_network(r[1]) for r in rules if r[0] == ident]
+            self.assertTrue(all(any(a in n for n in nets) for a in covered), ident)
+            self.assertEqual(len(covered), sum(n.num_addresses for n in nets), ident)
+
+
+class AnyDestination(OnHost):
+    """A policy that is nothing but the management SSH rule addressed to any (docs section 1.6)."""
+
+    SSH_TO_ANY = POLICY_SSH_ONLY.replace('to: [node]', 'to: [any]')
+
+    def test_a_single_ssh_rule_to_any_applies_confirms_and_converges(self):
+        request = self.request(self.SSH_TO_ANY)
+        plan = hfw.plan(request)
+        self.assertTrue(plan['changed'])
+        self.assertIn('-s 10.0.0.0/24 -p tcp -m tcp --dport 22 -j ACCEPT', plan['rules'])
+        self.change_and_confirm(request)
+        self.assertIn('-s 10.0.0.0/24 -p tcp -m tcp --dport 22 -j ACCEPT', self.rules('PILOT-FW-IN'))
+        self.assertIn('-s 10.0.0.0/24 -p tcp -m conntrack --ctstate DNAT --ctorigdstport 22 -j RETURN',
+                      self.rules('PILOT-FW-DOCKER'))
+        self.assertEqual('-j DROP', self.rules('PILOT-FW-IN')[-1])
+        self.assertFalse(hfw.plan(request)['changed'])
+        self.assertEqual('0.0.0.0/0', hfw.confirmed()[1]['ruleset']['rules'][0]['dest'])
+
+    def test_any_as_the_destination_still_needs_the_session_to_be_allowed(self):
+        other_source = self.SSH_TO_ANY.replace('10.0.0.0/24', '10.9.0.0/24')
+        other_port = self.SSH_TO_ANY.replace('ssh: {tcp: [22]}', 'ssh: {tcp: [2222]}')
+        for name, policy in (('another source', other_source), ('another port', other_port)):
+            with self.subTest(name):
+                for call in (hfw.plan, hfw.apply):
+                    with self.assertRaisesRegex(hfw.Refused, 'no rule explicitly allows the management SSH session'):
+                        call(self.request(policy))
+                    self.assert_untouched()
+
+    def test_a_rule_to_any_applies_on_every_host(self):
+        self.assertEqual(1, len(compiled(self.SSH_TO_ANY, ['203.0.113.77'])['rules']))
+        self.assertEqual(1, len(compiled(self.SSH_TO_ANY, ['192.0.2.5'])['rules']))
+
 
 
 if __name__ == '__main__':

@@ -1,0 +1,619 @@
+package spec
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// The inventory data host-firewall-apply.yml hands pilot-host-firewall.py
+// (docs/verification/host-firewall.md section 1.8, kjelly/pilot#660). The tests run
+// the REAL always-tagged pre_tasks of the playbook, the real template and the real
+// flow table with ansible-playbook against synthetic inventories, then feed the
+// request to the real helper. Every gate has a case that fires and one that does not
+// (AGENTS.md section 5.12).
+
+const (
+	hfwPlaybook  = "../../playbooks/apply/host-firewall-apply.yml"
+	hfwFlowTable = "../../playbooks/apply/files/host-firewall-flows.json"
+	hfwTemplate  = "../../playbooks/apply/templates/host-firewall-auto-input.json.j2"
+	hfwHelper    = "../../playbooks/apply/files/pilot-host-firewall.py"
+)
+
+type hfwRun struct {
+	Raw      string
+	Failed   bool
+	Requests map[string]map[string]any // host -> the request the playbook would send
+	Probe    map[string]string         // host -> the probe task's output
+}
+
+type hfwOpts struct {
+	Inventory map[string]any
+	Limit     string
+	ExtraVars []string
+	FlowTable []byte // replaces the committed flow table when set
+	CacheDir  string // a jsonfile fact cache directory, when set
+	Probe     string // a template written to out/<host>.probe, evaluated after the pre_tasks
+}
+
+func requireAnsibleForHostFirewall(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("ansible-playbook"); err != nil {
+		if os.Getenv("PILOT_REQUIRE_CONTAINER_TESTS") == "1" {
+			t.Fatalf("ansible-playbook not installed: %v (PILOT_REQUIRE_CONTAINER_TESTS=1)", err)
+		}
+		t.Skipf("ansible-playbook not installed: %v", err)
+	}
+}
+
+// hfwInventory builds a yaml inventory of local hosts: groups maps a group to its
+// hosts, hosts maps a host to its variables.
+func hfwInventory(groups map[string][]string, hosts map[string]map[string]any, groupVars map[string]map[string]any) map[string]any {
+	children := map[string]any{}
+	for group, members := range groups {
+		entries := map[string]any{}
+		for _, host := range members {
+			vars := map[string]any{}
+			for k, v := range hosts[host] {
+				vars[k] = v
+			}
+			entries[host] = vars
+		}
+		body := map[string]any{"hosts": entries}
+		if vars := groupVars[group]; vars != nil {
+			body["vars"] = vars
+		}
+		children[group] = body
+	}
+	return map[string]any{"all": map[string]any{"vars": localHostVars(), "children": children}}
+}
+
+func hfwRead(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// runHostFirewallPreTasks runs the playbook's pre_tasks (all of them are always-tagged)
+// on every host of the inventory, one at a time like the real play, then writes the
+// request each host would send.
+func runHostFirewallPreTasks(t *testing.T, o hfwOpts) hfwRun {
+	t.Helper()
+	requireAnsibleForHostFirewall(t)
+	dir := t.TempDir()
+	for _, sub := range []string{"files", "templates", "out", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	table := o.FlowTable
+	if table == nil {
+		table = hfwRead(t, hfwFlowTable)
+	}
+	write := func(rel string, body []byte) {
+		if err := os.WriteFile(filepath.Join(dir, rel), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("files/host-firewall-flows.json", table)
+	write("templates/host-firewall-auto-input.json.j2", hfwRead(t, hfwTemplate))
+
+	doc, _ := loadYAML(t, hfwPlaybook).([]any)
+	play, _ := doc[0].(map[string]any)
+	var pre []any
+	for _, task := range play["pre_tasks"].([]any) {
+		if name, _ := task.(map[string]any)["name"].(string); strings.Contains(name, "Ubuntu 24.04") {
+			continue // the target OS gate needs gathered facts of a real host
+		}
+		pre = append(pre, task)
+	}
+	tasks := []any{map[string]any{
+		"name": "write the request", "delegate_to": "localhost", "ansible.builtin.copy": map[string]any{
+			"content": "{{ host_firewall_request | default({}) | to_json }}", "dest": filepath.Join(dir, "out", "{{ inventory_hostname }}.json"),
+		}}}
+	if o.Probe != "" {
+		tasks = append(tasks, map[string]any{"name": "probe", "delegate_to": "localhost", "ansible.builtin.copy": map[string]any{
+			"content": o.Probe, "dest": filepath.Join(dir, "out", "{{ inventory_hostname }}.probe")}})
+	}
+	harness := []any{map[string]any{
+		"name": "host firewall pre_tasks", "hosts": "all", "become": false, "gather_facts": false, "serial": 1,
+		"vars": play["vars"], "pre_tasks": pre, "tasks": tasks,
+	}}
+	rawPlay, err := yaml.Marshal(harness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("play.yml", rawPlay)
+	rawInv, err := yaml.Marshal(o.Inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("inv.yml", rawInv)
+
+	args := []string{"-i", filepath.Join(dir, "inv.yml"), filepath.Join(dir, "play.yml")}
+	if o.Limit != "" {
+		args = append(args, "--limit", o.Limit)
+	}
+	for _, kv := range o.ExtraVars {
+		args = append(args, "-e", kv)
+	}
+	// A hung ansible-playbook (a worker that vanished while other sessions run Ansible on
+	// the same machine) must fail this test, not the whole package at its deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ansible-playbook", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "tmp"), "ANSIBLE_REMOTE_TEMP="+filepath.Join(dir, "tmp"),
+		"ANSIBLE_HOME="+filepath.Join(dir, "home"), "ANSIBLE_STDOUT_CALLBACK=default", "ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0")
+	if o.CacheDir != "" {
+		cmd.Env = append(cmd.Env, "ANSIBLE_CACHE_PLUGIN=jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION="+o.CacheDir, "ANSIBLE_GATHERING=smart")
+	}
+	out, runErr := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("ansible-playbook did not finish in 3 minutes:\n%.2000s", out)
+	}
+	run := hfwRun{Raw: string(out), Failed: runErr != nil, Requests: map[string]map[string]any{}, Probe: map[string]string{}}
+	entries, _ := os.ReadDir(filepath.Join(dir, "out"))
+	for _, entry := range entries {
+		raw := hfwRead(t, filepath.Join(dir, "out", entry.Name()))
+		name := entry.Name()
+		if strings.HasSuffix(name, ".probe") {
+			run.Probe[strings.TrimSuffix(name, ".probe")] = string(raw)
+			continue
+		}
+		var request map[string]any
+		if err := json.Unmarshal(raw, &request); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		run.Requests[strings.TrimSuffix(name, ".json")] = request
+	}
+	return run
+}
+
+// hfwDerive feeds a request's inventory data to the real helper and returns what it
+// derives for a host whose addresses are local, or its refusal.
+func hfwDerive(t *testing.T, request map[string]any, local string) (rules [][]any, ports map[string]any, refused string) {
+	t.Helper()
+	script := `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('hfw', sys.argv[1])
+hfw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hfw)
+request = json.load(sys.stdin)
+try:
+    rules, ports = hfw.auto_rules(request['auto'], sys.argv[2].split(','))
+    print(json.dumps({'rules': sorted(rules), 'ports': ports}))
+except hfw.Refused as error:
+    print(json.dumps({'refused': str(error)}))
+`
+	cmd := exec.Command("python3", "-I", "-c", script, hfwHelper, local)
+	raw, _ := json.Marshal(request)
+	cmd.Stdin = strings.NewReader(string(raw))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper: %v\n%s", err, out)
+	}
+	var result struct {
+		Rules   [][]any        `json:"rules"`
+		Ports   map[string]any `json:"ports"`
+		Refused string         `json:"refused"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatalf("helper output %q: %v", out, err)
+	}
+	return result.Rules, result.Ports, result.Refused
+}
+
+// hfwFleet is a small fleet: a log server, a SeaweedFS gateway, two hosts that ship
+// audit logs and back up, and one Wazuh manager. change may edit the hosts' variables and
+// the groups before the inventory is built.
+func hfwFleet(t *testing.T, change ...func(hosts map[string]map[string]any, groups map[string][]string)) hfwOpts {
+	hosts := map[string]map[string]any{
+		"hub":   {"ansible_host": "192.0.2.5"},
+		"store": {"ansible_host": "192.0.2.6"},
+		"a":     {"ansible_host": "10.0.1.10"},
+		"b":     {"ansible_host": "10.0.1.11", "host_firewall_source_address": "10.0.1.99"},
+		"wz":    {"ansible_host": "10.0.2.5"},
+	}
+	groups := map[string][]string{
+		"log-server":           {"hub"},
+		"seaweedfs-s3":         {"store"},
+		"audit-log-forwarding": {"hub", "a", "b"},
+		"restic-backup":        {"hub", "a", "b", "store"},
+		"restic-maintainer":    {"a"},
+		"wazuh-manager":        {"wz"},
+		"host-firewall":        {"hub", "store", "a", "b", "wz"},
+	}
+	for _, edit := range change {
+		edit(hosts, groups)
+	}
+	return hfwOpts{Inventory: hfwInventory(groups, hosts, nil), ExtraVars: []string{"host_firewall_policy_file=" + hfwPolicy(t)}}
+}
+
+// hfwSeedFactCache stores a gathered fact for every host of the inventory in the
+// jsonfile fact cache, the way an earlier run on another day would have left it.
+func hfwSeedFactCache(t *testing.T, inventory map[string]any, cacheDir string, facts map[string]any) {
+	t.Helper()
+	requireAnsibleForHostFirewall(t)
+	dir := t.TempDir()
+	rawPlay, err := yaml.Marshal([]any{map[string]any{"hosts": "all", "gather_facts": false, "tasks": []any{
+		map[string]any{"ansible.builtin.set_fact": mergeFacts(facts, map[string]any{"cacheable": true})}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawInv, err := yaml.Marshal(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{"seed.yml": rawPlay, "inv.yml": rawInv} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ansible-playbook", "-i", filepath.Join(dir, "inv.yml"), filepath.Join(dir, "seed.yml"))
+	cmd.Env = append(os.Environ(), "ANSIBLE_LOCAL_TEMP="+filepath.Join(dir, "tmp"), "ANSIBLE_HOME="+filepath.Join(dir, "home"),
+		"ANSIBLE_CACHE_PLUGIN=jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION="+cacheDir, "ANSIBLE_GATHERING=smart")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seeding the fact cache: %v\n%s", err, out)
+	}
+}
+
+func mergeFacts(a, b map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+var hfwPolicyBody = "schema_version: 1\ndefault_inbound: deny\nendpoints:\n  m: {cidrs: [10.0.0.0/24]}\nservices:\n  ssh: {tcp: [22]}\nallow:\n  - {id: ssh, from: [m], to: [any], services: [ssh]}\n"
+
+// hfwPolicy writes the policy file the playbook reads (one management SSH rule to any)
+// into the test's temporary directory and returns its absolute path.
+func hfwPolicy(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy.yml")
+	if err := os.WriteFile(path, []byte(hfwPolicyBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func autoOf(t *testing.T, run hfwRun, host string) map[string]any {
+	t.Helper()
+	request, ok := run.Requests[host]
+	if !ok {
+		t.Fatalf("no request for %s; output:\n%s", host, run.Raw)
+	}
+	auto, _ := request["auto"].(map[string]any)
+	if auto == nil {
+		t.Fatalf("%s: request has no inventory data: %v", host, request)
+	}
+	return auto
+}
+
+func sourcesOf(rules [][]any, id string) []string {
+	var out []string
+	for _, rule := range rules {
+		if rule[0] == id {
+			out = append(out, rule[1].(string))
+		}
+	}
+	return out
+}
+
+// TestRegression_HostFirewallAutoInputComesFromTheInventory: the data names the
+// hosts of the roles that connect, their source addresses (host_firewall_source_address
+// before ansible_host), and only the endpoints this host provides.
+func TestRegression_HostFirewallAutoInputComesFromTheInventory(t *testing.T) {
+	t.Parallel()
+	run := runHostFirewallPreTasks(t, hfwFleet(t))
+	if run.Failed {
+		t.Fatalf("pre_tasks failed:\n%s", run.Raw)
+	}
+	hub := autoOf(t, run, "hub")
+	flows, _ := hub["flows"].([]any)
+	var ids []string
+	for _, f := range flows {
+		ids = append(ids, f.(map[string]any)["id"].(string))
+	}
+	if !reflect.DeepEqual(ids, []string{"auto-log-server.relp", "auto-log-server.syslog"}) {
+		t.Errorf("hub provides %v, want the log server's two endpoints and nothing else", ids)
+	}
+	rules, _, refused := hfwDerive(t, run.Requests["hub"], "192.0.2.5")
+	if refused != "" {
+		t.Fatalf("the helper refused the data: %s", refused)
+	}
+	// hub itself is excluded, b is reached from its host_firewall_source_address, a from
+	// ansible_host, and the Wazuh manager forwards its alerts to the log server too
+	if got := sourcesOf(rules, "auto-log-server.syslog"); !reflect.DeepEqual(got, []string{"10.0.1.10/32", "10.0.1.99/32", "10.0.2.5/32"}) {
+		t.Errorf("syslog sources = %v", got)
+	}
+	// a host that provides nothing any role connects to gets no inventory flows
+	if flows := autoOf(t, run, "a")["flows"].([]any); len(flows) != 0 {
+		t.Errorf("a provides no endpoint but got flows %v", flows)
+	}
+	// the maintainer connects to the gateway, and so do the backup hosts
+	rules, _, _ = hfwDerive(t, run.Requests["store"], "192.0.2.6")
+	if got := sourcesOf(rules, "auto-seaweedfs-s3.s3"); !reflect.DeepEqual(got, []string{"10.0.1.10/32", "10.0.1.99/32", "192.0.2.5/32"}) {
+		t.Errorf("s3 sources = %v, want hub, a and b but not the gateway itself", got)
+	}
+}
+
+// TestRegression_HostFirewallAutoInputDoesNotDependOnTheRunsLimit: --limit narrows
+// which hosts are changed, never what a host's rules are made of.
+func TestRegression_HostFirewallAutoInputDoesNotDependOnTheRunsLimit(t *testing.T) {
+	t.Parallel()
+	full := runHostFirewallPreTasks(t, hfwFleet(t))
+	if full.Failed {
+		t.Fatal(full.Raw)
+	}
+	for _, limit := range []string{"hub", "store", "a", "hub,a"} {
+		t.Run(limit, func(t *testing.T) {
+			o := hfwFleet(t)
+			o.Limit = limit
+			limited := runHostFirewallPreTasks(t, o)
+			if limited.Failed {
+				t.Fatal(limited.Raw)
+			}
+			if len(limited.Requests) == 0 {
+				t.Fatal("the limit selected no host")
+			}
+			for host, request := range limited.Requests {
+				if !reflect.DeepEqual(request, full.Requests[host]) {
+					t.Errorf("%s: --limit %s changed its request\nlimited: %v\nfull:    %v", host, limit, request, full.Requests[host])
+				}
+			}
+		})
+	}
+}
+
+// TestRegression_HostFirewallAutoInputIgnoresGatheredFacts: a stale fact cache (the
+// repo runs with gathering = smart and a one hour jsonfile cache) must not change
+// the data. The control proves the poisoned facts ARE visible to the play.
+func TestRegression_HostFirewallAutoInputIgnoresGatheredFacts(t *testing.T) {
+	t.Parallel()
+	baseline := runHostFirewallPreTasks(t, hfwFleet(t))
+	cache := t.TempDir()
+	o := hfwFleet(t)
+	hfwSeedFactCache(t, o.Inventory, cache, map[string]any{
+		"ansible_default_ipv4":       map[string]any{"address": "203.0.113.9"},
+		"ansible_all_ipv4_addresses": []any{"203.0.113.9"},
+		"ansible_hostname":           "stale",
+	})
+	o.CacheDir = cache
+	o.Probe = "{{ hostvars['a'].ansible_default_ipv4.address | default('not-visible') }}"
+	cached := runHostFirewallPreTasks(t, o)
+	if cached.Failed {
+		t.Fatal(cached.Raw)
+	}
+	if got := strings.TrimSpace(cached.Probe["a"]); got != "203.0.113.9" {
+		t.Fatalf("control: the stale cached fact is not visible to the play (%q); this test would prove nothing", got)
+	}
+	if !reflect.DeepEqual(cached.Requests, baseline.Requests) {
+		t.Errorf("a stale fact cache changed the requests\ncached:   %v\nbaseline: %v", cached.Requests, baseline.Requests)
+	}
+}
+
+// TestRegression_HostFirewallPortVariablesAreReadFromTheInventory: a port variable
+// set for this host moves the flow; unset leaves the contract's port.
+func TestRegression_HostFirewallPortVariablesAreReadFromTheInventory(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		hostVar any
+		extra   []string
+		want    any
+	}{
+		{name: "unset", want: nil},
+		{name: "host variable", hostVar: 2514, want: float64(2514)},
+		{name: "extra variable wins", hostVar: 2514, extra: []string{"siem_receiver_tcp_port=3514"}, want: "3514"},
+		{name: "empty string is unset", hostVar: "", want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			o := hfwFleet(t, func(hosts map[string]map[string]any, _ map[string][]string) {
+				if tc.hostVar != nil {
+					hosts["hub"]["siem_receiver_tcp_port"] = tc.hostVar
+				}
+			})
+			o.ExtraVars = append(o.ExtraVars, tc.extra...)
+			run := runHostFirewallPreTasks(t, o)
+			if run.Failed {
+				t.Fatal(run.Raw)
+			}
+			ports, _ := autoOf(t, run, "hub")["ports"].(map[string]any)
+			got, set := ports["siem_receiver_tcp_port"]
+			if tc.want == nil {
+				if set {
+					t.Fatalf("an unset or empty variable must not be sent, got %v", got)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("siem_receiver_tcp_port = %#v, want %#v", got, tc.want)
+			}
+			_, derived, refused := hfwDerive(t, run.Requests["hub"], "192.0.2.5")
+			if refused != "" {
+				t.Fatal(refused)
+			}
+			if derived["auto-log-server.syslog"] == nil || fmt.Sprint(derived["auto-log-server.syslog"]) != strings.TrimSuffix(fmt.Sprint(tc.want), ".0") {
+				t.Errorf("the helper derived port %v, want %v", derived["auto-log-server.syslog"], tc.want)
+			}
+		})
+	}
+}
+
+// TestRegression_HostFirewallRefusesAnUnusableSourceAddressBeforeAnyChange: the data
+// reaches the helper as it is; a host nothing can be reached from is refused by name.
+func TestRegression_HostFirewallRefusesAnUnusableSourceAddressBeforeAnyChange(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		vars  map[string]any
+		wants string // "" = accepted
+	}{
+		{name: "an ip address", vars: map[string]any{"ansible_host": "10.0.1.10"}},
+		{name: "a name", vars: map[string]any{"ansible_host": "a.example.invalid"}, wants: "host a has no usable source address"},
+		{name: "no address at all", vars: map[string]any{}, wants: "host a has no usable source address"},
+		{name: "a name overridden by the source address", vars: map[string]any{"ansible_host": "a.example.invalid", "host_firewall_source_address": "10.0.1.10"}},
+		{name: "an ipv6 address", vars: map[string]any{"ansible_host": "2001:db8::1"}, wants: "host a has no usable source address"},
+		{name: "loopback", vars: map[string]any{"ansible_host": "127.0.0.1"}, wants: "host a has no usable source address"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			o := hfwFleet(t, func(hosts map[string]map[string]any, _ map[string][]string) { hosts["a"] = tc.vars })
+			run := runHostFirewallPreTasks(t, o)
+			if run.Failed {
+				t.Fatal(run.Raw)
+			}
+			_, _, refused := hfwDerive(t, run.Requests["hub"], "192.0.2.5")
+			if tc.wants == "" && refused != "" {
+				t.Fatalf("accepted data was refused: %s", refused)
+			}
+			if tc.wants != "" && !strings.Contains(refused, tc.wants) {
+				t.Fatalf("want a refusal containing %q, got %q", tc.wants, refused)
+			}
+		})
+	}
+}
+
+// TestRegression_HostFirewallRequestSizeGate: a thousand-host inventory fits the one
+// argument the plan travels in; a much larger one is refused with the numbers and
+// nothing changed.
+func TestRegression_HostFirewallRequestSizeGate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		hosts   int
+		wantErr bool
+	}{{"a thousand hosts fit", 1000, false}, {"four thousand hosts do not", 4000, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			names := make([]string, tc.hosts)
+			hosts := map[string]map[string]any{"hub": {"ansible_host": "192.0.2.5"}}
+			for i := range names {
+				names[i] = fmt.Sprintf("host-%04d", i)
+				hosts[names[i]] = map[string]any{"ansible_host": fmt.Sprintf("10.%d.%d.%d", 10+i/60000, (i/250)%250, i%250+1)}
+			}
+			groups := map[string][]string{
+				"log-server": {"hub"}, "audit-log-forwarding": append([]string{"hub"}, names...), "restic-backup": append([]string{"hub"}, names...),
+				"host-firewall": {"hub"},
+			}
+			o := hfwOpts{Inventory: hfwInventory(groups, hosts, nil), Limit: "hub", ExtraVars: []string{"host_firewall_policy_file=" + hfwPolicy(t)}}
+			run := runHostFirewallPreTasks(t, o)
+			if tc.wantErr {
+				if !run.Failed || !strings.Contains(run.Raw, "one command argument can carry") || !strings.Contains(run.Raw, "Nothing was changed") {
+					t.Fatalf("want the size gate to fail, got failed=%v\n%.1500s", run.Failed, run.Raw)
+				}
+				if len(run.Requests) != 0 {
+					t.Fatal("a refused request must not reach the host")
+				}
+				return
+			}
+			if run.Failed {
+				t.Fatalf("a thousand hosts must fit:\n%.1500s", run.Raw)
+			}
+			request := run.Requests["hub"]
+			raw, _ := json.Marshal(request)
+			if encoded := base64.StdEncoding.EncodeToString(raw); len(encoded) >= 120000 {
+				t.Fatalf("request is %d characters", len(encoded))
+			}
+			rules, _, refused := hfwDerive(t, request, "192.0.2.5")
+			if refused != "" || len(rules) == 0 {
+				t.Fatalf("helper: refused=%q rules=%d", refused, len(rules))
+			}
+		})
+	}
+}
+
+// TestRegression_HostFirewallPolicyFileGates: the policy is required while present,
+// before anything is read from the host.
+func TestRegression_HostFirewallPolicyFileGates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		want  string // "" = passes
+	}{
+		{"a policy file", []string{"host_firewall_policy_file=" + hfwPolicy(t)}, ""},
+		{"no policy file", nil, "needs host_firewall_policy_file"},
+		{"an empty policy file path", []string{"host_firewall_policy_file="}, "needs host_firewall_policy_file"},
+		{"a relative path", []string{"host_firewall_policy_file=policy.yml"}, "needs host_firewall_policy_file"},
+		{"a missing file", []string{"host_firewall_policy_file=/nonexistent/pilot-hfw-policy.yml"}, "does not exist or is empty on the controller"},
+		{"removal needs no policy", []string{"host_firewall_state=absent"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			o := hfwFleet(t)
+			o.Limit = "hub"
+			o.ExtraVars = tc.extra
+			run := runHostFirewallPreTasks(t, o)
+			if tc.want == "" {
+				if run.Failed {
+					t.Fatalf("must pass:\n%.1500s", run.Raw)
+				}
+				if strings.Contains(strings.Join(tc.extra, " "), "absent") {
+					if _, has := run.Requests["hub"]["auto"]; has {
+						t.Error("a removal carries no inventory data")
+					}
+				}
+				return
+			}
+			if !run.Failed || !strings.Contains(run.Raw, tc.want) {
+				t.Fatalf("want a failure containing %q, got failed=%v\n%.1500s", tc.want, run.Failed, run.Raw)
+			}
+			if len(run.Requests) != 0 {
+				t.Fatal("the gate must fail before any request is built")
+			}
+		})
+	}
+}
+
+// TestRegression_HostFirewallFlowTableVersionGate: a table of another schema version
+// is refused; the committed one passes.
+func TestRegression_HostFirewallFlowTableVersionGate(t *testing.T) {
+	t.Parallel()
+	good := hfwRead(t, hfwFlowTable)
+	for _, tc := range []struct {
+		name  string
+		table []byte
+		fails bool
+	}{
+		{"the committed table", good, false},
+		{"another schema version", []byte(strings.Replace(string(good), `"schema_version": 1`, `"schema_version": 2`, 1)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			o := hfwFleet(t)
+			o.Limit = "hub"
+			o.FlowTable = tc.table
+			run := runHostFirewallPreTasks(t, o)
+			if run.Failed != tc.fails {
+				t.Fatalf("failed=%v, want %v\n%.1500s", run.Failed, tc.fails, run.Raw)
+			}
+			if tc.fails && !strings.Contains(run.Raw, "is not schema_version 1") {
+				t.Errorf("the failure must say why:\n%.1500s", run.Raw)
+			}
+		})
+	}
+}

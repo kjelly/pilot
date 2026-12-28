@@ -1,0 +1,53 @@
+{#-
+  The inventory data pilot-host-firewall.py needs to derive this host's inbound allows
+  (docs/verification/host-firewall.md section 1.8), as one JSON document.
+
+  Only what the inventory says is read: the groups, host_firewall_source_address and
+  ansible_host of each host, and the port variables of THIS host. Another host's
+  gathered facts are never read: they are stale or missing on a host the run has not
+  reached, and --limit does not shrink `groups`, so what this renders is the same
+  whatever the run is limited to.
+
+  Flows are cut down to the endpoints this host provides (its group_names against the
+  provider roles); each host is written once, [name, address], and a role is a list of
+  indexes into that table, so a large inventory stays within one command argument.
+  Computing, validating and refusing is the helper's job, before any change.
+-#}
+{%- set table = lookup('ansible.builtin.file', 'host-firewall-flows.json') | from_json -%}
+{%- set flows = [] -%}
+{%- set roles = [] -%}
+{%- set ports = {} -%}
+{%- for endpoint in table.endpoints -%}
+{%- if (endpoint.provider_roles | intersect(group_names)) | length > 0 -%}
+{%- set consumers = [] -%}
+{%- for consumer in endpoint.consumers -%}
+{%- set _ = consumers.append({'roles': consumer.roles, 'first_non_empty': consumer.first_non_empty | default(false)}) -%}
+{%- for role in consumer.roles -%}
+{%- if role not in roles -%}{%- set _ = roles.append(role) -%}{%- endif -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- set item = {'id': endpoint.id, 'proto': endpoint.proto, 'port': endpoint.port, 'audience': endpoint.audience, 'consumers': consumers} -%}
+{%- if endpoint.port_var | default('') != '' -%}
+{%- set _ = item.update({'port_var': endpoint.port_var}) -%}
+{%- if vars.get(endpoint.port_var) is not none and vars.get(endpoint.port_var) != '' -%}
+{%- set _ = ports.update({endpoint.port_var: vars.get(endpoint.port_var)}) -%}
+{%- endif -%}
+{%- endif -%}
+{%- set _ = flows.append(item) -%}
+{%- endif -%}
+{%- endfor -%}
+{%- set hosts = [] -%}
+{%- set index = {} -%}
+{%- set members = {} -%}
+{%- for role in roles -%}
+{%- set indexes = [] -%}
+{%- for name in groups.get(role, []) -%}
+{%- if name not in index -%}
+{%- set _ = index.update({name: hosts | length}) -%}
+{%- set _ = hosts.append([name, (hostvars[name].host_firewall_source_address | default('', true)) or (hostvars[name].ansible_host | default('', true))]) -%}
+{%- endif -%}
+{%- set _ = indexes.append(index[name]) -%}
+{%- endfor -%}
+{%- set _ = members.update({role: indexes}) -%}
+{%- endfor -%}
+{{ {'self': inventory_hostname, 'flows': flows, 'hosts': hosts, 'members': members, 'ports': ports} | to_json }}

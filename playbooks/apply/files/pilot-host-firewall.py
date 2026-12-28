@@ -43,6 +43,7 @@ def require(condition, message):
 # default deny, explicit IPv4 endpoints. Order never changes the result.
 
 ANY = ipaddress.IPv4Network('0.0.0.0/0')
+AUTO_PREFIX = 'auto-'
 
 
 def load_policy(text):
@@ -139,6 +140,9 @@ def parse_policy(policy):
         known_keys(rule, ('id', 'description', 'from', 'to', 'services'), 'allow[%d]' % index)
         rule_id = rule.get('id')
         require(isinstance(rule_id, str) and rule_id, 'allow[%d]: id is required' % index)
+        require(not rule_id.lower().startswith(AUTO_PREFIX),
+                'rule id %s is reserved: ids starting with %s belong to the allows pilot derives '
+                'from the inventory and the component contracts' % (rule_id, AUTO_PREFIX))
         require(rule_id not in seen, 'duplicate rule id %s' % rule_id)
         seen.add(rule_id)
 
@@ -207,14 +211,15 @@ def lint(rules):
     return warnings
 
 
-def compile_policy(policy, local, bridges=()):
+def compile_policy(policy, local, bridges=(), derived=()):
     """This host's inbound allows: one entry per (rule, source, declared destination, port).
 
     The destination is the endpoint as written, so a CIDR endpoint survives an
-    address change inside it.
+    address change inside it. derived are the (id, source, dest, proto, port)
+    entries auto_rules made from the inventory; they join the policy's by union.
     """
     mine = [ipaddress.IPv4Address(a) for a in local]
-    compiled = set()
+    compiled = set(derived)
     for rule_id, sources, dests, ports in parse_policy(policy):
         for dest in {n for n in dests if any(a in n for a in mine)}:
             compiled.update((rule_id, str(src), str(dest), proto, port)
@@ -223,17 +228,177 @@ def compile_policy(policy, local, bridges=()):
     return {'rules': [dict(zip(keys, r)) for r in sorted(compiled)], 'bridges': sorted(bridges)}
 
 
-def check_management_path(ruleset, client, server, port):
-    """An explicit allow must cover the live SSH session."""
+# ---- allows derived from the inventory ------------------------------------
+# docs/verification/host-firewall.md section 1.8. The playbook hands over what
+# only the inventory knows (which hosts hold which role, their source addresses,
+# the port variables set for this host) next to the flow table generated from the
+# contracts; everything is validated and computed here, before any change.
+
+AUTO_AUDIENCES = ('peers', 'users', 'peers-and-users')
+AUTO_PREFIX_RE = re.compile(r'auto-[A-Za-z0-9][A-Za-z0-9._-]*')
+MAX_AUTO_LISTED = 20
+
+
+def source_address(host, value):
+    """The one IPv4 address other hosts reach this host from, or a refusal naming the host.
+
+    The inventory name is never resolved: a rule that depends on DNS at apply time
+    is not a rule anyone reviewed. host_firewall_source_address wins over ansible_host.
+    """
+    hint = ('set host_firewall_source_address to the single IPv4 address %s is reached from '
+            '(it wins over ansible_host)' % host)
+    require(isinstance(value, str) and value.strip(),
+            'host %s has no usable source address: neither host_firewall_source_address nor ansible_host '
+            'is set; %s' % (host, hint))
+    try:
+        found = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        raise Refused('host %s has no usable source address: %r is not an IPv4 address (a name, an IPv6 '
+                      'address or a network is not accepted); %s' % (host, value.strip()[:80], hint))
+    require(not (found.is_loopback or found.is_unspecified or found.is_multicast
+                 or found == ipaddress.IPv4Address('255.255.255.255')),
+            'host %s has no usable source address: %s is not an address other hosts connect from; %s'
+            % (host, found, hint))
+    return found
+
+
+def auto_port(flow, values):
+    """The port a flow listens on: the port variable when this host sets one, else the contract's."""
+    var = flow.get('port_var')
+    value = values.get(var) if var else None
+    if value is None or value == '':
+        return flow['port']
+    ok = (type(value) is int and not isinstance(value, bool)) or \
+        (isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*', value.strip()) is not None)
+    require(ok and 0 < int(value) < 65536,
+            '%s: %s is %r, not a port from 1 to 65535' % (flow['id'], var, value if ok else str(value)[:40]))
+    return int(value)
+
+
+def check_auto(auto):
+    """Validate the inventory-derived input; return it unchanged.
+
+    hosts is [[name, address]] once per host; members maps a role to indexes into it,
+    so a host that holds several roles is written down once.
+    """
+    known_keys(auto, ('self', 'flows', 'hosts', 'members', 'ports'), 'inventory data')
+    require(isinstance(auto['self'], str) and auto['self'], 'inventory data: self must be a host name')
+    require(isinstance(auto.get('hosts'), list) and all(
+        isinstance(h, list) and len(h) == 2 and isinstance(h[0], str) and h[0] for h in auto['hosts']),
+        'inventory data: hosts must be a list of [name, address]')
+    require(isinstance(auto.get('members'), dict), 'inventory data: members must be a mapping')
+    require(isinstance(auto.get('ports'), dict), 'inventory data: ports must be a mapping')
+    require(isinstance(auto.get('flows'), list), 'inventory data: flows must be a list')
+    for role, indexes in auto['members'].items():
+        require(isinstance(indexes, list) and all(
+            type(i) is int and 0 <= i < len(auto['hosts']) for i in indexes),
+            'inventory data: members of %s must be indexes into hosts' % role)
+    seen = set()
+    for flow in auto['flows']:
+        known_keys(flow, ('id', 'proto', 'port', 'port_var', 'audience', 'consumers'), 'flow')
+        require(isinstance(flow.get('id'), str) and AUTO_PREFIX_RE.fullmatch(flow['id']),
+                'flow id %r is not auto-<component>.<endpoint>' % flow.get('id'))
+        require(flow['id'] not in seen, 'flow %s is listed twice' % flow['id'])
+        seen.add(flow['id'])
+        require(flow.get('proto') in ('tcp', 'udp'), 'flow %s: proto must be tcp or udp' % flow['id'])
+        require(type(flow.get('port')) is int and 0 < flow['port'] < 65536,
+                'flow %s: port must be 1-65535' % flow['id'])
+        require(flow.get('audience') in AUTO_AUDIENCES, 'flow %s: audience must be one of %s'
+                % (flow['id'], ', '.join(AUTO_AUDIENCES)))
+        require(isinstance(flow.get('port_var', ''), str), 'flow %s: port_var must be a variable name' % flow['id'])
+        require(isinstance(flow.get('consumers'), list), 'flow %s: consumers must be a list' % flow['id'])
+        for consumer in flow['consumers']:
+            known_keys(consumer, ('roles', 'first_non_empty'), 'flow %s consumer' % flow['id'])
+            require(isinstance(consumer.get('roles'), list) and consumer['roles']
+                    and all(isinstance(r, str) and r for r in consumer['roles']),
+                    'flow %s: a consumer needs a non-empty list of roles' % flow['id'])
+    return auto
+
+
+def consumer_hosts(consumer, members):
+    """The host indexes a consumer runs on: the union of its roles, or the first role that has hosts."""
+    if consumer.get('first_non_empty') is True:
+        for role in consumer['roles']:
+            if members.get(role):
+                return list(members[role])
+        return []
+    return [i for role in consumer['roles'] for i in members.get(role, [])]
+
+
+def auto_rules(auto, local):
+    """The derived allows for this host: ({(id, source, dest, proto, port)}, {id: port}).
+
+    One allow per (flow, collapsed source network) with any local address as the
+    destination: the contract says which port a component serves, not which of the
+    host's addresses it answers on. The host never allows itself. An address two
+    hosts share is one source.
+    """
+    auto = check_auto(auto)
+    mine = {ipaddress.IPv4Address(a) for a in local}
+    compiled, ports = set(), {}
+    for flow in auto['flows']:
+        port = ports[flow['id']] = auto_port(flow, auto['ports'])
+        indexes = sorted({i for c in flow['consumers'] for i in consumer_hosts(c, auto['members'])})
+        sources = set()
+        for name, value in (auto['hosts'][i] for i in indexes):
+            if name != auto['self']:
+                sources.add(source_address(name, value))
+        networks = [ipaddress.IPv4Network(str(a)) for a in sorted(sources - mine)]
+        for net in ipaddress.collapse_addresses(networks):
+            compiled.add((flow['id'], str(net), str(ANY), flow['proto'], port))
+    return compiled, ports
+
+
+def users_warnings(auto, rules, ports):
+    """Endpoints people connect to that the operator's rules open for nobody."""
+    opened = {(r['proto'], r['port']) for r in operator_rules({'rules': rules})}
+    return ['endpoint %s (%s/%d) is for users, but no rule in the policy allows it from any source; '
+            'add an allow rule for the addresses people connect from' % (f['id'], f['proto'], ports[f['id']])
+            for f in auto['flows']
+            if f['audience'] in ('users', 'peers-and-users') and (f['proto'], ports[f['id']]) not in opened]
+
+
+def auto_diff(previous, desired):
+    """What the derived allows gain and lose against the confirmed ruleset (capped; counts are exact)."""
+    def keyed(ruleset):
+        return {(r['id'], r['source'], r['proto'], r['port'])
+                for r in (ruleset or {'rules': []})['rules'] if r['id'].startswith(AUTO_PREFIX)}
+    before, after = keyed(previous), keyed(desired)
+
+    def show(entries):
+        return ['%s %s %s/%d' % (i, src, proto, port) for i, src, proto, port in sorted(entries)[:MAX_AUTO_LISTED]]
+    return {'count': len(after),
+            'added_count': len(after - before), 'removed_count': len(before - after),
+            'added': show(after - before), 'removed': show(before - after)}
+
+
+def operator_rules(ruleset):
+    """The rules the operator wrote: the ones whose id does not start with auto-."""
+    return [r for r in ruleset['rules'] if not r['id'].startswith(AUTO_PREFIX)]
+
+
+def management_rules(ruleset, client, server, port):
+    """The operator rules that allow the live SSH session, whatever the derived allows say."""
     src = ipaddress.ip_address(client)
     require(src.version == 4, 'the management SSH session is not IPv4: %s' % client)
-    for rule in ruleset['rules']:
-        if (rule['proto'], rule['port']) == ('tcp', port) \
-                and src in ipaddress.ip_network(rule['source']) \
-                and ipaddress.ip_address(server) in ipaddress.ip_network(rule['dest']):
-            return rule['id']
+    return [rule for rule in operator_rules(ruleset)
+            if (rule['proto'], rule['port']) == ('tcp', port)
+            and src in ipaddress.ip_network(rule['source'])
+            and ipaddress.ip_address(server) in ipaddress.ip_network(rule['dest'])]
+
+
+def check_management_path(ruleset, client, server, port):
+    """An explicit allow written by the operator must cover the live SSH session.
+
+    The allows pilot derives from the inventory never count: they are not what the
+    operator reviewed, and an SSH port among them (a component that serves SSH
+    to its users, say) must not make a policy without the management rule pass.
+    """
+    found = management_rules(ruleset, client, server, port)
+    if found:
+        return found[0]['id']
     raise Refused('no rule explicitly allows the management SSH session %s -> %s tcp/%d; '
-                  'add an allow rule before applying' % (client, server, port))
+                  'add an allow rule to the policy before applying' % (client, server, port))
 
 
 def still_allowed(previous, desired):
@@ -262,12 +427,16 @@ def chain_rules(ruleset, chain):
     for src, dst, proto, port in sorted({(r['source'], r['dest'], r['proto'], r['port'])
                                          for r in ruleset['rules']}):
         source = '' if src == '0.0.0.0/0' else '-s %s ' % src
+        # An endpoint that is any address says nothing about the destination: iptables
+        # prints no -d for 0.0.0.0/0 either, so the rule is written the way it reads back.
         if docker:
             # Published ports are DNATed before FORWARD: match the original pair.
-            out.append('%s-p %s -m conntrack --ctstate DNAT --ctorigdst %s --ctorigdstport %d -j RETURN'
-                       % (source, proto, dst, port))
+            dest = '' if dst == '0.0.0.0/0' else '--ctorigdst %s ' % dst
+            out.append('%s-p %s -m conntrack --ctstate DNAT %s--ctorigdstport %d -j RETURN'
+                       % (source, proto, dest, port))
         else:
-            out.append('%s-d %s -p %s -m %s --dport %d -j ACCEPT' % (source, dst, proto, proto, port))
+            dest = '' if dst == '0.0.0.0/0' else '-d %s ' % dst
+            out.append('%s%s-p %s -m %s --dport %d -j ACCEPT' % (source, dest, proto, proto, port))
     if docker:
         out.append('-m conntrack --ctstate DNAT -j DROP')
     else:
@@ -666,11 +835,23 @@ def check_ufw(request):
 
 
 def desired(request):
-    """(ruleset or None when absent, lint warnings)."""
+    """(ruleset or None when absent, warnings).
+
+    The allows derived from the inventory (request['auto']) are computed before the
+    policy is compiled and joined to it by union; the warnings about what the
+    operator's own rules leave closed look at the policy's rules alone.
+    """
     if request['state'] == 'absent':
         return None, []
     policy = load_policy(base64.b64decode(request['policy_b64']).decode('utf-8'))
-    return compile_policy(policy, local_addresses(), docker_bridges()), lint(parse_policy(policy))
+    local = local_addresses()
+    auto = request.get('auto')
+    derived, ports = auto_rules(auto, local) if auto is not None else (set(), {})
+    ruleset = compile_policy(policy, local, docker_bridges(), derived)
+    warnings = lint(parse_policy(policy))
+    if auto is not None:
+        warnings = warnings + users_warnings(auto, operator_rules(ruleset), ports)
+    return ruleset, warnings
 
 
 def plan(request):
@@ -688,6 +869,7 @@ def plan(request):
     return {'changed': not converged(ruleset, committed, table, change),
             'management': '%s -> %s tcp/%d' % (client, server, port),
             'rules': [] if ruleset is None else chain_rules(ruleset, 'PILOT-FW-IN'),
+            'auto_rules': auto_diff(committed and committed['ruleset'], ruleset),
             'warnings': warnings,
             'removed_but_still_allowed': still_allowed(committed and committed['ruleset'], ruleset)}
 

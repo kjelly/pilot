@@ -69,18 +69,56 @@
           - host_firewall_state == 'absent' or (host_firewall_policy_file | default('')).startswith('/')
         fail_msg: >-
           host_firewall_state must be present|absent, and present needs
-          host_firewall_policy_file (absolute path on the controller).
+          host_firewall_policy_file (absolute path on the controller): the policy
+          is what keeps the current SSH session allowed once the default is deny.
+
+    - name: "Gate: the policy file exists on the controller and is not empty"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (lookup('ansible.builtin.file', host_firewall_policy_file, errors='ignore') | default('', true) | length) > 0
+        fail_msg: >-
+          host_firewall_policy_file {{ host_firewall_policy_file }} does not exist
+          or is empty on the controller; nothing was changed on {{ inventory_hostname }}.
+      when: host_firewall_state == 'present'
+
+    - name: "Gate: the flow table is a version this playbook reads"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (lookup('ansible.builtin.file', 'host-firewall-flows.json') | from_json).schema_version == 1
+        fail_msg: >-
+          files/host-firewall-flows.json is not schema_version 1; regenerate it with
+          go test ./internal/hostfirewall -run TestFlowTableIsUpToDate -update.
+      when: host_firewall_state == 'present'
+
+    - name: "Derive the inventory data for the allows pilot computes"
+      tags: [always]
+      ansible.builtin.set_fact:
+        host_firewall_auto: "{{ lookup('ansible.builtin.template', 'host-firewall-auto-input.json.j2') | from_json }}"
+      when: host_firewall_state == 'present'
 
     - name: "Build the request"
       tags: [always]
       ansible.builtin.set_fact:
-        host_firewall_request:
-          state: "{{ host_firewall_state }}"
-          rollback_seconds: "{{ host_firewall_rollback_seconds | int }}"
-          allow_ufw: "{{ host_firewall_allow_ufw | bool }}"
-          policy_b64: >-
-            {{ (lookup('file', host_firewall_policy_file) | b64encode)
-               if host_firewall_state == 'present' else '' }}
+        host_firewall_request: >-
+          {{ {'state': host_firewall_state,
+              'rollback_seconds': host_firewall_rollback_seconds | int,
+              'allow_ufw': host_firewall_allow_ufw | bool,
+              'policy_b64': (lookup('ansible.builtin.file', host_firewall_policy_file) | b64encode)
+                            if host_firewall_state == 'present' else ''}
+             | combine({'auto': host_firewall_auto} if host_firewall_state == 'present' else {}) }}
+
+    - name: "Gate: the plan request fits one command argument"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (host_firewall_request | to_json | b64encode | length) < 120000
+        fail_msg: >-
+          the request for {{ inventory_hostname }} is
+          {{ host_firewall_request | to_json | b64encode | length }} characters, over the 120000
+          one command argument can carry: too many hosts hold the roles that connect
+          to the components on this host. Nothing was changed.
 
   tasks:
     - name: "Plan: compile the policy and check the management SSH path (read only)"
