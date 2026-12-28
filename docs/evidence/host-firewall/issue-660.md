@@ -892,3 +892,8 @@ which the control arm exposed.
 - RELP (20514) is allowed by the derived rules but had no listener in this topology.
 - ansible-core 2.19.2 only. No physical host.
 - The reconcile wizard was run non-interactively (`--preview-only`, `--force`); the interactive screens were not driven.
+- Only repository tests (not the VMs) cover: the refusal for an unconfirmed previous change or an out-of-range
+  `rollback_seconds`, and the second play's gate for an unreachable host. That `state: absent` also changes nothing when
+  a host is unreachable follows from the play structure and has no test of its own.
+- The rows listed as failed were not compared against a run without the firewall; their causes are read from the specs.
+  A positive `host_firewall_source_address` override (NAT, multiple NICs) was not exercised on the VMs.
