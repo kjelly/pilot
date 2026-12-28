@@ -142,15 +142,17 @@
       failed_when: host_firewall_plan.rc != 0
       check_mode: false
 
-    - name: "Report policy warnings and removed rules that another rule still allows"
+    - name: "Report policy warnings, notes and removed rules that another rule still allows"
       tags: [always]
       ansible.builtin.debug:
         msg:
           warnings: "{{ (host_firewall_plan.stdout | from_json).warnings }}"
+          notes: "{{ (host_firewall_plan.stdout | from_json).notes }}"
           removed_but_still_allowed: >-
             {{ (host_firewall_plan.stdout | from_json).removed_but_still_allowed }}
       when: >-
         (host_firewall_plan.stdout | from_json).warnings | length > 0 or
+        (host_firewall_plan.stdout | from_json).notes | length > 0 or
         (host_firewall_plan.stdout | from_json).removed_but_still_allowed | length > 0
 
     - name: "Preview: report what a real run would change"
@@ -204,15 +206,17 @@
         fail_msg: "prod gate: no staging attestation within 168h."
       when: stage == 'prod'
 
+    # Linear in the hosts (a host reads its own fact and two list lengths, not every other host's
+    # variables). A host that failed or could not be reached in the first play is no longer in
+    # ansible_play_hosts (the hosts still active, which serial does not narrow), while
+    # ansible_play_hosts_all is every targeted host, --limit applied: the lengths differ as soon as
+    # one host did not pass. The fact is the host's own record that it did.
     - name: "Gate: every targeted host passed the read-only checks before the first change"
       tags: [always]
       ansible.builtin.assert:
         that:
-          - >-
-            ansible_play_hosts_all | map('extract', hostvars)
-            | selectattr('host_firewall_checked', 'defined')
-            | selectattr('host_firewall_checked') | list | length
-            == ansible_play_hosts_all | length
+          - ansible_play_hosts | length == ansible_play_hosts_all | length
+          - host_firewall_checked | default(false) | bool
         fail_msg: >-
           not every targeted host passed the read-only checks of the first play, so no host
           is changed. Nothing was changed on {{ inventory_hostname }}.

@@ -72,8 +72,12 @@ ufw 或手動 iptables 的放行規則不會生效。
 6. 開機時若確認當下的管理位址已不存在,不掛上任何規則(fail open),unit 回報失敗。
    重播時父 chain(`DOCKER-USER`)不存在,不建立該 chain,unit 回報失敗,之後的計畫與套用不受影響。
 7. 一次只套用一台主機;但第一台主機被變更之前,每台目標主機(`--limit` 之內)都已通過同一組唯讀檢查:輸入與政策檔、inventory 資料(來源位址、port 變數)、
-   helper 的 plan(包含「目前 SSH 必須被明確放行」)。任何一台拒絕或連不上,整次執行沒有任何主機被變更(第一個 play 是 `any_errors_fatal`,
-   第二個 play 的 gate 再確認一次)。輪到某台主機才發生的失敗(plan 之後主機狀態又變了、套用或確認失敗)不在這個保證內:前面的主機已經變更。
+   helper 的 plan(包含「目前 SSH 必須被明確放行」、`rollback_seconds` 在 30–900、上一次的變更已確認〔沒有 `pending` 指標〕)。`apply` 自己不做
+   任何拒絕:它先呼叫 `plan`,所以每一個唯讀的拒絕(`check_change_allowed` 與 plan 的其餘檢查)只有一份,預覽、每台主機的 plan 與 `apply` 讀同一份。
+   任何一台拒絕或連不上,整次執行沒有任何主機被變更,`state: absent` 也一樣(第一個 play 是 `any_errors_fatal`,第二個 play 的 gate 再確認一次:
+   還在 play 裡的主機數等於所有目標主機數,而且這台主機自己記錄了通過)。輪到某台主機才發生的失敗(plan 之後主機狀態又變了、套用或確認失敗)
+   不在這個保證內:前面的主機已經變更。只在 `apply` 之後、或只能在變更發生時才檢查的拒絕不在 plan:`confirm` 的「有符合 id 的待確認變更」與
+   「確認連線必須比變更新」(變更與新連線在 plan 時還不存在)、`apply` 安裝之後讀回核對(核對的是變更之後的表)、還原(開機時管理位址是否還在本機)。
 
 ## 1.8 inventory 與 contract 算出的最低必要放行
 
@@ -88,9 +92,12 @@ ufw 或手動 iptables 的放行規則不會生效。
   `peers-and-users`、`local`(只在本機,例如 loopback 發布的 port,不開)。
 - **規則**:提供者 role 的每台主機,對每個 endpoint 產生 `auto-<元件>.<endpoint>` 規則:來源是連線元件 role 的**其他**主機
   (同一個位址只算一個來源,以 CIDR 合併),目的是這台主機的任何位址,協定與 port 照 contract。
-  `audience: users` 的 endpoint 沒有元件來源,不開;若操作者政策沒有任何規則放行它的協定與 port,計畫結果以警告指出
-  (不是失敗:誰能連由政策決定)。`peers-and-users` 不警告:它的 peers 已由自動規則放行,服務是可連的,人是否也要連是操作者的知識
-  (這種警告只能靠新增一條沒有人需要的規則消掉,等於雜訊)。
+  `audience: users` 的 endpoint 沒有元件來源,不開;若操作者政策沒有任何規則放行它的協定與 port,計畫結果以警告(`warnings`)指出
+  (不是失敗:誰能連由政策決定)。`peers-and-users` 的 endpoint 在操作者政策沒有規則放行它的協定與 port 時,計畫結果以**註記**
+  (`notes`,不是 `warnings`)指出:`only components can reach it (N source network(s) allowed by the derived rules); no operator rule
+  allows users`,意思是服務可連(元件那一半已由自動規則放行),但沒有任何規則讓人連;它不是「沒有人連得到」,所以字句與 users 的警告不同。
+  註記與警告都不會讓計畫或套用失敗,政策加一條放行該協定與 port 的規則(來源不限)就消失;`peers-and-users` 的 endpoint 若 inventory
+  裡沒有任何主機持有連線它的 role(沒有自動規則),就沒有人連得到它,這時是警告。
 - **來源位址**:`host_firewall_source_address`(IPv4)優先,否則 `ansible_host` 必須是 IPv4 位址;
   主機名稱、IPv6、網段、loopback、`0.0.0.0`、群播、空值一律拒絕並指名主機(不解析 DNS,規則不能依賴套用當下的名稱查詢),
   在任何變更之前。只有「會成為來源」的主機需要位址。
@@ -153,4 +160,4 @@ ufw 或手動 iptables 的放行規則不會生效。
 | 2026-12-24 | #653 | §1.7 第 3、6 項與 §5:還原與開機重播包含掛載狀態,父 chain 不存在時不建立 chain;checklist 與 Expected 不變 |
 | 2026-12-25 | #653 | C1–C3 只會更嚴:`iptables` 讀取失敗,或 iptables-nft 因不相容的 base chain 印出註解行(表格不完整)時回 1;C1、C2、C3 一律讀整表 `iptables -S`(C1 取第一條 `-A INPUT`、C2 取最後一條 `-A PILOT-FW-IN`);Expected 不變。更正:前一版 C1、C2 讀單一 chain(`iptables -S INPUT`、`-S PILOT-FW-IN`),但真實 iptables-nft 只有整表讀取會印該註解行,單一 chain 讀取不印(rc 0、沒有註解),所以表格不完整時 C1、C2 會誤回 0;原本的測試用的假 kernel 讓單一 chain 也印註解,與真機不符,已改成與真機一致。§1.7 第 3、5 項:helper 讀不到或讀到不完整的表格一律拒絕,套用與確認會讀回核對,還原腳本結尾讀回核對 |
 | 2026-12-25 | #653 | §1.7 第 5 項改寫:`confirm` 先覆寫 `boot.sh` 再更新 `committed.json`,中間失敗(磁碟寫滿)時 timer 還原了規則,但重開機用舊的確認紀錄加新的 `boot.sh`,把未確認的規則(撤銷方向則是已撤銷的規則)放行回來。改成每個變更一個版本目錄、`current` 指標是唯一生效點(見 §1.7 第 5 項)。C5 改查 `current/boot.sh`,C6 改為「沒有 `pending` 指標,或 `pending` 與 `current` 同一版本」;兩者 Expected 不變(0),只是路徑與判斷隨狀態配置而變 |
-| 2026-12-28 | #660 | 新增 §1.8:inventory 與 contract 算出的最低必要放行(`auto-` 規則、`audience`、`connects`、`host_firewall_source_address`、流量表);§1.6:`any` 可用在 `from` 與 `to`,政策可以只有一條管理 SSH 規則,規則 id 不能以 `auto-` 開頭,SSH 路徑檢查只算操作者規則;§1.5:`host_firewall_policy_file` 在 `present` 時必填且檔案必須存在;§1.7 第 7 項:第一台主機被變更之前每台目標主機都先通過唯讀檢查,任何一台拒絕或連不上就沒有主機被變更;§1.8:`peers-and-users` endpoint 不再警告、新增兩項不涵蓋(reverse-proxy 的 upstream、全 fleet 對 dns tier 的查詢);§1 與 §5:套用入口改為 `pilot reconcile --component host-firewall`(不在 site.yml、不在 `pilot deploy`)。checklist 與 Expected 不變 |
+| 2026-12-28 | #660 | 新增 §1.8:inventory 與 contract 算出的最低必要放行(`auto-` 規則、`audience`、`connects`、`host_firewall_source_address`、流量表);§1.6:`any` 可用在 `from` 與 `to`,政策可以只有一條管理 SSH 規則,規則 id 不能以 `auto-` 開頭,SSH 路徑檢查只算操作者規則;§1.5:`host_firewall_policy_file` 在 `present` 時必填且檔案必須存在;§1.7 第 7 項:第一台主機被變更之前每台目標主機都先通過唯讀檢查(含 `rollback_seconds` 範圍與「上一次的變更已確認」,`apply` 不再有自己的拒絕),任何一台拒絕或連不上就沒有主機被變更;§1.8:`peers-and-users` endpoint 只有自動規則放行時,計畫以註記(`notes`,不是警告)指出「只有元件連得到、沒有規則讓人連」、新增兩項不涵蓋(reverse-proxy 的 upstream、全 fleet 對 dns tier 的查詢);§1 與 §5:套用入口改為 `pilot reconcile --component host-firewall`(不在 site.yml、不在 `pilot deploy`)。checklist 與 Expected 不變 |

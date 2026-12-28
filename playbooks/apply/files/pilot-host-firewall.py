@@ -10,6 +10,7 @@ change is confirmed when the link `current` names its version directory, and
 not a moment earlier or later.
 """
 import base64
+import collections
 import errno
 import fcntl
 import ipaddress
@@ -349,20 +350,40 @@ def auto_rules(auto, local):
     return compiled, ports
 
 
-def users_warnings(auto, rules, ports):
-    """Endpoints only people connect to that the operator's rules open for nobody.
+def users_report(auto, ruleset):
+    """(warnings, notes) about endpoints people connect to that the operator's rules open for nobody.
 
-    audience users has no component source, so no derived allow exists for it: without an
-    operator rule the endpoint is closed to everyone, which is worth saying on every plan.
-    peers-and-users is NOT warned about: its peers are already allowed by the derived rules, the
-    endpoint is reachable, and whether people connect as well is the operator's knowledge (a
-    warning there could only be silenced by adding a rule nobody needs).
+    audience users has no component source, so no derived allow exists for it: without an operator
+    rule the endpoint is closed to everyone, a warning on every plan.
+
+    audience peers-and-users is open for its components when a consuming host exists (the derived
+    allows), which is a note, not a warning: the endpoint is reachable, and whether people connect
+    as well is the operator's knowledge. It is still said in the preview, in words that cannot be
+    mistaken for "nobody can reach it": only components can reach it, no operator rule allows
+    users. With no consuming host in the inventory nothing opens it and it is the warning.
+
+    Neither ever fails a run.
     """
-    opened = {(r['proto'], r['port']) for r in operator_rules({'rules': rules})}
-    return ['endpoint %s (%s/%d) is for users, but no rule in the policy allows it from any source; '
-            'add an allow rule for the addresses people connect from' % (f['id'], f['proto'], ports[f['id']])
-            for f in auto['flows']
-            if f['audience'] == 'users' and (f['proto'], ports[f['id']]) not in opened]
+    opened = {(r['proto'], r['port']) for r in operator_rules(ruleset)}
+    derived = collections.Counter(r['id'] for r in ruleset['rules'] if r['id'].startswith(AUTO_PREFIX))
+    warnings, notes = [], []
+    for flow in auto['flows']:
+        if flow['audience'] not in ('users', 'peers-and-users'):
+            continue
+        port = auto_port(flow, auto['ports'])
+        if (flow['proto'], port) in opened:
+            continue
+        label = 'endpoint %s (%s/%d)' % (flow['id'], flow['proto'], port)
+        if flow['audience'] == 'users':
+            warnings.append('%s is for users, but no rule in the policy allows it from any source; '
+                            'add an allow rule for the addresses people connect from' % label)
+        elif derived[flow['id']]:
+            notes.append('%s: only components can reach it (%d source network(s) allowed by the derived rules); '
+                         'no operator rule allows users' % (label, derived[flow['id']]))
+        else:
+            warnings.append('%s is for components and users, but no host holds a consuming role and no rule in '
+                            'the policy allows it: nobody can reach it' % label)
+    return warnings, notes
 
 
 def auto_diff(previous, desired):
@@ -853,21 +874,43 @@ def desired(request):
     policy = load_policy(base64.b64decode(request['policy_b64']).decode('utf-8'))
     local = local_addresses()
     auto = request.get('auto')
-    derived, ports = auto_rules(auto, local) if auto is not None else (set(), {})
+    derived = auto_rules(auto, local)[0] if auto is not None else set()
     ruleset = compile_policy(policy, local, docker_bridges(), derived)
     warnings = lint(parse_policy(policy))
     if auto is not None:
-        warnings = warnings + users_warnings(auto, operator_rules(ruleset), ports)
+        warnings = warnings + users_report(auto, ruleset)[0]
     return ruleset, warnings
+
+
+def check_change_allowed(request):
+    """Every refusal `apply` used to make by itself, so a preview and every host's plan make it too.
+
+    Read-only, and the same code `apply` runs (through `plan`, under the state lock, before
+    anything is touched): a value or a state that would stop the change is found by the plan of
+    the first play, not when the host's turn comes. What stays out of plan, and why:
+    - confirm: a pending change with this id and a session opened after it exist only once apply
+      has run, and the new session is what proves the policy still lets SSH in (the plan checked
+      the old one); confirm re-checks the management path with it
+    - apply's own checks after the install (verify_installed): they read what the kernel holds
+      after the change, which does not exist before it
+    - restore (boot): the management address still being local is a fact about the next boot
+    """
+    seconds = request.get('rollback_seconds')
+    require(type(seconds) is int and 30 <= seconds <= 900, 'rollback_seconds must be 30-900')
+    require(pending() is None, 'an unconfirmed change is pending; wait for it to be rolled back')
 
 
 def plan(request):
     client, server, port, _ = ssh_session()
+    check_change_allowed(request)
     check_ufw(request)
     table = filter_table()  # a firewall that cannot be read is not "converged"
     ruleset, warnings = desired(request)
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)
+    notes = []
+    if ruleset is not None and request.get('auto') is not None:
+        notes = users_report(request['auto'], ruleset)[1]
     change, committed = confirmed()
     if ruleset is not None and any(a == server and dynamic for _, a, dynamic in address_table()):
         warnings = warnings + [
@@ -878,16 +921,17 @@ def plan(request):
             'rules': [] if ruleset is None else chain_rules(ruleset, 'PILOT-FW-IN'),
             'auto_rules': auto_diff(committed and committed['ruleset'], ruleset),
             'warnings': warnings,
+            'notes': notes,
             'removed_but_still_allowed': still_allowed(committed and committed['ruleset'], ruleset)}
 
 
 def apply(request):
-    seconds = request['rollback_seconds']
-    require(type(seconds) is int and 30 <= seconds <= 900, 'rollback_seconds must be 30-900')
-    require(pending() is None, 'an unconfirmed change is pending; wait for it to be rolled back')
+    # plan() makes every refusal that does not need a change to have happened (check_change_allowed
+    # included), here under the state lock: apply refuses nothing of its own before it touches anything.
     result = plan(request)
     if not result['changed']:
         return result
+    seconds = request['rollback_seconds']
     ruleset = desired(request)[0]
     gc()
     change_id = os.urandom(8).hex()

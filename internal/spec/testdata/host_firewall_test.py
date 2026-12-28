@@ -594,6 +594,47 @@ class Kernel(OnHost):
             self.assertTrue(self.has('PILOT-FW-IN'))
             self.assertEqual(0, self.fire_timer().returncode)
 
+    def test_plan_refuses_what_apply_refuses_before_any_change(self):
+        # one function (check_change_allowed) is both: a preview and every host's plan refuse an
+        # out-of-range rollback_seconds, a missing one and an unconfirmed change, in the same words
+        for seconds in (29, 901, 0, -5, '120', 120.0, True, None):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(hfw.Refused, 'rollback_seconds must be 30-900'):
+                hfw.plan(self.request(rollback_seconds=seconds))
+        request = self.request()
+        del request['rollback_seconds']
+        with self.assertRaisesRegex(hfw.Refused, 'rollback_seconds must be 30-900'):
+            hfw.plan(request)
+        for seconds in (30, 900):
+            hfw.plan(self.request(rollback_seconds=seconds))
+        self.assertEqual([], self.pilot_chains())
+        self.assertIsNone(self.kernel()['timer'])
+        self.assertIsNone(hfw.pending())
+
+    def test_plan_refuses_while_a_change_waits_for_its_confirmation(self):
+        hfw.plan(self.request())  # nothing pending: a plan is fine
+        hfw.apply(self.request())
+        after_apply = self.kernel()['chains']
+        with self.assertRaisesRegex(hfw.Refused, 'unconfirmed change is pending'):
+            hfw.plan(self.request())
+        with self.assertRaisesRegex(hfw.Refused, 'unconfirmed change is pending'):
+            hfw.plan(self.request(POLICY_SSH_ONLY))
+        self.assertEqual(after_apply, self.kernel()['chains'])  # a refused plan changed nothing
+        self.assertEqual(0, self.fire_timer().returncode)  # unconfirmed: the timer rolls it back
+        self.assertIsNone(hfw.pending())
+        self.assertTrue(hfw.plan(self.request())['changed'])  # rolled back: the plan is possible again
+
+    def test_a_confirmed_change_is_not_pending_for_the_plan(self):
+        self.change_and_confirm(self.request())
+        self.assertFalse(hfw.plan(self.request())['changed'])
+
+    def test_apply_and_plan_refuse_the_same_way(self):
+        for seconds in (29, 901):
+            with self.assertRaises(hfw.Refused) as planned:
+                hfw.plan(self.request(rollback_seconds=seconds))
+            with self.assertRaises(hfw.Refused) as applied:
+                hfw.apply(self.request(rollback_seconds=seconds))
+            self.assertEqual(str(planned.exception), str(applied.exception))
+
     def test_restore_at_boot_drops_an_unconfirmed_change_and_replays_the_confirmed_one(self):
         self.change_and_confirm(self.request())
         confirmed = self.kernel()['chains']
@@ -2610,6 +2651,50 @@ def derived(auto, local=LOCAL):
     return sorted(rules), ports
 
 
+def own_refusals(source, function):
+    """Every `require(...)` call and every `raise Refused(...)` that the function itself makes.
+
+    A bare `raise` that re-raises is not one: apply undoes its half-made change and re-raises.
+    """
+    tree = ast.parse(source)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == function:
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call) and getattr(inner.func, 'id', '') == 'require':
+                    found.append('require() at line %d' % inner.lineno)
+                if isinstance(inner, ast.Raise) and isinstance(inner.exc, ast.Call) \
+                        and getattr(inner.exc.func, 'id', '') == 'Refused':
+                    found.append('raise Refused() at line %d' % inner.lineno)
+    return found
+
+
+class ApplyRefusesNothingOfItsOwn(unittest.TestCase):
+    """A refusal that only `apply` makes is found when the host's turn comes, after the earlier
+    hosts were changed. Every read-only refusal belongs to plan (check_change_allowed and the
+    rest); what apply does after the first change is not a refusal but an undo."""
+
+    def test_apply_has_no_refusal_of_its_own_and_plan_makes_the_shared_ones(self):
+        source = HELPER.read_text()
+        self.assertEqual([], own_refusals(source, 'apply'))
+        plan_calls = {getattr(n.func, 'id', '') for f in ast.walk(ast.parse(source))
+                      if isinstance(f, ast.FunctionDef) and f.name == 'plan'
+                      for n in ast.walk(f) if isinstance(n, ast.Call)}
+        self.assertIn('check_change_allowed', plan_calls)
+        self.assertIn('check_management_path', plan_calls)
+        self.assertIn('check_ufw', plan_calls)
+
+    def test_the_guard_sees_a_refusal_in_apply(self):
+        self.assertEqual(['require() at line 3'], own_refusals(
+            'def apply(request):\n    result = plan(request)\n    require(pending() is None, "x")\n', 'apply'))
+        self.assertEqual(['raise Refused() at line 3'], own_refusals(
+            'def apply(request):\n    if request:\n        raise Refused("x")\n', 'apply'))
+        # the undo-and-re-raise shape is allowed; so is a refusal in another function
+        self.assertEqual([], own_refusals(
+            'def apply(r):\n    try:\n        install(r)\n    except Refused:\n        undo()\n        raise\n'
+            'def plan(r):\n    require(r, "x")\n', 'apply'))
+
+
 class DerivedAllows(unittest.TestCase):
     def test_sources_are_the_other_hosts_of_the_consumer_roles(self):
         rules, ports = derived(auto_input())
@@ -2719,39 +2804,58 @@ class DerivedAllows(unittest.TestCase):
                     derived(auto)
         derived(auto_input())
 
+    def ruleset_for(self, auto, *operator):
+        """The host's ruleset as desired() builds it: the derived allows plus the operator's rules."""
+        derived_rules, _ = hfw.auto_rules(auto, LOCAL)
+        keys = ('id', 'source', 'dest', 'proto', 'port')
+        return {'rules': [dict(zip(keys, r)) for r in sorted(derived_rules)] + list(operator), 'bridges': []}
+
     def test_users_endpoints_without_an_operator_rule_are_warned_about(self):
         auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', roles=('fleet',)),
-                                 flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users'),
                                  flow('auto-log-server.syslog', 'tcp', 514, 'peers')])
-        rules, ports = hfw.auto_rules(auto, LOCAL)
-        operator = [{'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}]
-        # only the endpoint nobody but people connects to: peers-and-users is open for its peers
-        # already and a peers endpoint needs nothing from the operator
-        warnings = hfw.users_warnings(auto, operator, ports)
+        ssh = {'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}
+        warnings, notes = hfw.users_report(auto, self.ruleset_for(auto, ssh))
         self.assertEqual(1, len(warnings), warnings)
-        self.assertIn('auto-dashboard.grafana (tcp/3000)', warnings[0])
-        self.assertIn(('auto-keycloak.oidc', '10.0.1.10/31', '0.0.0.0/0', 'tcp', 8080), sorted(rules))
+        self.assertIn('auto-dashboard.grafana (tcp/3000) is for users, but no rule in the policy allows it', warnings[0])
+        self.assertEqual([], notes)
         # an operator rule for the proto and port, from any source, closes the warning
-        operator.append({'id': 'grafana', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 3000})
-        self.assertEqual([], hfw.users_warnings(auto, operator, ports))
-        # the derived allows never count as the operator's rules
-        derived_only = hfw.operator_rules({'rules': [
-            {'id': 'auto-dashboard.grafana', 'source': '10.0.1.0/24', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 3000}]})
-        self.assertEqual(['auto-dashboard.grafana'], [w.split(' ')[1] for w in hfw.users_warnings(auto, derived_only, ports)])
+        grafana = {'id': 'grafana', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 3000}
+        self.assertEqual(([], []), hfw.users_report(auto, self.ruleset_for(auto, ssh, grafana)))
+        # a derived allow with the same id never counts as the operator's rule
+        derived_only = {'rules': [{'id': 'auto-dashboard.grafana', 'source': '10.0.1.0/24', 'dest': '0.0.0.0/0',
+                                   'proto': 'tcp', 'port': 3000}]}
+        self.assertEqual(['auto-dashboard.grafana'], [w.split(' ')[1] for w in hfw.users_report(auto, derived_only)[0]])
 
-    def test_a_peers_and_users_endpoint_is_never_warned_about(self):
+    def test_a_peers_and_users_endpoint_only_components_reach_is_a_note_not_a_warning(self):
         auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users')])
-        _, ports = hfw.auto_rules(auto, LOCAL)
-        self.assertEqual([], hfw.users_warnings(auto, [], ports))
+        ssh = {'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}
+        warnings, notes = hfw.users_report(auto, self.ruleset_for(auto, ssh))
+        self.assertEqual([], warnings)
+        self.assertEqual(1, len(notes), notes)
+        # worded so that it cannot be read as "nobody can reach it"
+        self.assertIn('auto-keycloak.oidc (tcp/8080): only components can reach it', notes[0])
+        self.assertIn('no operator rule allows users', notes[0])
+        self.assertNotIn('nobody', notes[0])
+        # an operator rule for the proto and port closes the note
+        users = {'id': 'oidc', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 8080}
+        self.assertEqual(([], []), hfw.users_report(auto, self.ruleset_for(auto, ssh, users)))
 
-    def test_a_port_variable_moves_the_users_warning_with_the_port(self):
+    def test_a_peers_and_users_endpoint_nothing_opens_is_the_warning(self):
+        # no host holds a consuming role: no derived allow exists, so nobody can reach it
+        auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users', roles=('nobody',))],
+                          members={'fleet': ['hub', 'a', 'b'], 'nobody': []})
+        warnings, notes = hfw.users_report(auto, self.ruleset_for(auto))
+        self.assertEqual([], notes)
+        self.assertEqual(1, len(warnings), warnings)
+        self.assertIn('nobody can reach it', warnings[0])
+
+    def test_a_port_variable_moves_the_users_report_with_the_port(self):
         auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', port_var='grafana_port')],
                           ports={'grafana_port': 3001})
-        _, ports = hfw.auto_rules(auto, LOCAL)
-        operator = [{'id': 'g', 'source': '0.0.0.0/0', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 3000}]
-        self.assertEqual(1, len(hfw.users_warnings(auto, operator, ports)))
-        operator[0]['port'] = 3001
-        self.assertEqual([], hfw.users_warnings(auto, operator, ports))
+        operator = {'id': 'g', 'source': '0.0.0.0/0', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 3000}
+        self.assertEqual(1, len(hfw.users_report(auto, self.ruleset_for(auto, operator))[0]))
+        operator['port'] = 3001
+        self.assertEqual(([], []), hfw.users_report(auto, self.ruleset_for(auto, operator)))
 
     def test_auto_diff_counts_exactly_and_lists_a_bounded_sample(self):
         def rules(*sources, ident='auto-x.y'):
@@ -2882,12 +2986,19 @@ class DerivedAllowsOnHost(OnHost):
         plan = hfw.plan(self.request_with(auto, open_policy))
         self.assertEqual([], [w for w in plan['warnings'] if 'grafana' in w])
 
-    def test_a_peers_and_users_endpoint_is_not_warned_about_in_the_plan(self):
+    def test_a_peers_and_users_endpoint_is_a_note_in_the_plan_and_never_fails_it(self):
         auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users'),
                                  flow('auto-dashboard.grafana', 'tcp', 3000, 'users')])
         plan = hfw.plan(self.request_with(auto))
         self.assertEqual([], [w for w in plan['warnings'] if 'keycloak' in w], plan['warnings'])
         self.assertTrue([w for w in plan['warnings'] if 'auto-dashboard.grafana' in w], plan['warnings'])
+        self.assertEqual(1, len(plan['notes']), plan['notes'])
+        self.assertIn('auto-keycloak.oidc (tcp/8080): only components can reach it', plan['notes'][0])
+        self.assertTrue(plan['changed'])  # the plan still succeeds and still wants the change
+        # an operator rule for the port, or a request without inventory data, leaves no note
+        opened = POLICY.replace('web: {tcp: [8000]}', 'web: {tcp: [8080]}')
+        self.assertEqual([], hfw.plan(self.request_with(auto, opened))['notes'])
+        self.assertEqual([], hfw.plan(self.request())['notes'])
 
     def test_a_request_without_inventory_data_derives_nothing(self):
         plan = hfw.plan(self.request())

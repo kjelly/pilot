@@ -24,9 +24,10 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
    少了它 reconcile 的 preflight 與 playbook 都在任何變更前失敗)。
 3. **先 `pilot deploy`**,讓服務與它們的 Docker network 都存在,再 reconcile(順序見 §1.2)。
 4. 預覽:`pilot reconcile --component host-firewall --preview-only`,檢查 `management`、`rules`、`auto_rules`、
-   `warnings`、`removed_but_still_allowed`。
+   `warnings`、`notes`、`removed_but_still_allowed`。
 5. 確認主機上所有需要的服務都列在政策或自動規則裡(預設拒絕),再套用。reconcile 先對每台目標主機做唯讀檢查(政策檔、來源位址、
-   port 變數、「目前 SSH 必須被明確放行」),任何一台拒絕或連不上,**沒有任何主機被變更**;通過之後才一次一台套用。一次先做一台:
+   port 變數、`host_firewall_rollback_seconds` 的範圍(30–900)、上一次的變更還沒確認、「目前 SSH 必須被明確放行」),任何一台拒絕或連不上,
+   **沒有任何主機被變更**;通過之後才一次一台套用。一次先做一台:
    `pilot reconcile --component host-firewall --limit <host>`(互動式:先預覽,確認後才套用)。
    ufw 啟用中的主機會被拒絕:停用 ufw,或在政策列齊服務後設 `host_firewall_allow_ufw: true`
    (之後 `ufw status` 列出的放行不再代表實際可連)。
@@ -45,8 +46,9 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 - port 隨 `portVar`(例如 log-server 的 `siem_receiver_tcp_port`)走。
 - `--limit` 只決定改哪些主機:規則一律由完整 inventory 算,尚未部署的主機也算(inventory 寫了就放行)。
 - 「人」連的服務(Grafana、Keycloak、Wazuh dashboard、reverse proxy、NTP、DNS 給使用者網段、gateway 的 SSH)
-  不自動開:政策沒有放行它的協定與 port 時,計畫結果的 `warnings` 指出是哪個 endpoint。同時給主機與人連的服務(DNS、Alertmanager API、
-  Thanos query、Keycloak OIDC)不警告:主機那一半已自動放行,人是否也要連由你決定。
+  不自動開:政策沒有放行它的協定與 port 時,計畫結果的 `warnings` 指出是哪個 endpoint(「沒有任何規則放行,沒有人連得到」)。同時給主機與人連的服務(DNS、
+  Alertmanager API、Thanos query、Keycloak OIDC)只有自動規則放行時,計畫結果的 `notes` 說「only components can reach it; no operator rule allows
+  users」:服務對元件是可連的,只是沒有規則讓人連,要不要讓人連由你決定(政策加一條放行該協定與 port 的規則就不再提示;這不是警告,不影響套用)。
 - 角色或主機從 inventory 拿掉,下次 reconcile 就不再放行。
 - 不涵蓋(要寫在政策):元件之間的 SSH(Ansible 從 controller 連,沒有主機對主機的 SSH)、由變數指定 group 的連線
   (`thanos_query_store_group` 非預設值、`login_probe_target_group`、`pilot_access_target_gateway_addresses`)、
@@ -86,7 +88,9 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 - 重開機時 Docker 沒有起來(`DOCKER-USER` 不存在):不建立 `PILOT-FW-DOCKER`,`pilot-host-firewall.service`
   回報失敗;INPUT 的規則照常還原。Docker 回來後重新套用即可(計畫結果會是 changed)。
 - 停用:在 `group_vars/host-firewall.yml` 設 `host_firewall_state: absent`,再 `pilot reconcile --component host-firewall`
-  (`absent` 不需要政策檔)。同樣經過「排定還原 → 新連線確認」。
+  (`absent` 不需要政策檔)。同樣經過「排定還原 → 新連線確認」。`absent` 也先對每台目標主機做唯讀檢查:只要有一台
+  連不上或拒絕(例如它還有未確認的變更),**沒有任何主機被停用**;要停用其他主機就用 `--limit` 排除那一台
+  (它不被檢查也不被變更),之後再處理它。
 - 確認那一步回報失敗(磁碟寫滿、讀不到表格、新連線被擋)時,先預覽判斷主機實際狀態:
   `pilot reconcile --component host-firewall --preview-only --limit <host>`。
   `changed=false` 代表這次變更已經生效(已確認,timer 不會撤銷,重開機也是這個狀態);
@@ -109,6 +113,8 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 | 對既有主機 `--limit` reconcile 後再連 | 通過;預覽的 `auto_rules.added` 有那台 client 的位址 |
 | 政策檔不存在或沒設 `host_firewall_policy_file` | reconcile 的 preflight 拒絕,沒有任何變更 |
 | 排在後面的主機拒絕(來源位址不是 IPv4、port 變數不合法、政策沒放行它的 SSH、連不上) | 整次執行沒有任何主機被變更,錯誤指名那台主機 |
+| 某台主機上一次的變更還沒確認(rollback timer 還在),或 `host_firewall_rollback_seconds` 不在 30–900 | 整次執行沒有任何主機被變更,錯誤指名那台主機(`an unconfirmed change is pending` / `rollback_seconds must be 30-900`) |
+| `state=absent` 時有一台目標主機連不上 | 整次執行沒有任何主機被停用;`--limit` 排除那台後其餘主機可以停用 |
 | 只有一條 `to: [any]` 的管理 SSH 規則 | 可套用、可確認;其餘服務由自動規則放行 |
 | `absent` 跑兩次 | chain、unit、helper、狀態檔消失,第二次 `changed=0` |
 | 確認時寫入失敗(狀態目錄寫滿)或確認程序被 kill,切換 `current` 之前 | 時間到還原;重開機仍是套用前 |

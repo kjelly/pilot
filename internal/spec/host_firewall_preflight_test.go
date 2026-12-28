@@ -111,6 +111,9 @@ type hfwPlaybookOpts struct {
 	NoAnyErrorsFatal bool
 	// NoRecheck replaces the second play's "every host passed" gate with a no-op.
 	NoRecheck bool
+	// NoRecord replaces the first play's "record that this host passed" task with a no-op, so no
+	// host has the record the second play's gate reads.
+	NoRecord bool
 }
 
 // walkHfwTasks visits every task of a play, blocks included.
@@ -151,6 +154,11 @@ func hfwPreflightPlaybook(t *testing.T, dir string, o hfwPlaybookOpts) ([]byte, 
 				if name, _ := task.(map[string]any)["name"].(string); strings.Contains(name, "Ubuntu 24.04") {
 					replaced = append(replaced, name)
 					continue
+				}
+				if name, _ := task.(map[string]any)["name"].(string); o.NoRecord && strings.HasPrefix(name, "Record that this host passed") {
+					replaced = append(replaced, name)
+					task.(map[string]any)["ansible.builtin.debug"] = map[string]any{"msg": "record disabled"}
+					delete(task.(map[string]any), "ansible.builtin.set_fact")
 				}
 				if name, _ := task.(map[string]any)["name"].(string); o.NoRecheck && strings.HasPrefix(name, "Gate: every targeted host passed") {
 					replaced = append(replaced, name)
@@ -214,8 +222,11 @@ func runHostFirewallPlaybook(t *testing.T, o hfwPlaybookOpts) hfwPlaybookRun {
 	want := slices.Clone(hfwPreflightReplacements)
 	if o.NoRecheck {
 		want = append(want, "Gate: every targeted host passed the read-only checks before the first change")
-		sort.Strings(want)
 	}
+	if o.NoRecord {
+		want = append(want, "Record that this host passed every read-only check")
+	}
+	sort.Strings(want)
 	if !reflect.DeepEqual(replaced, want) {
 		t.Fatalf("the harness replaced %q, the test declares %q: the playbook changed under it", replaced, want)
 	}
@@ -486,4 +497,98 @@ func TestRegression_HostFirewallSecondPlayChecksAgainThatEveryHostPassed(t *test
 			t.Fatalf("the control did not apply on hub: %v\n%s", run.Events, run.Output)
 		}
 	})
+}
+
+// A host that cannot be reached in the first play is not a failed task: without any_errors_fatal
+// it only drops out of the play, and the hosts that could be reached pass. The second play's gate
+// is linear (the host's own fact and two list lengths) and must still see that a targeted host did
+// not pass, whichever host it is.
+func TestRegression_HostFirewallSecondPlayGateSeesAnUnreachableHost(t *testing.T) {
+	t.Parallel()
+	unreachable := func(host string) map[string]any {
+		return hfwPreflightFleet(t, func(hosts map[string]map[string]any, _ map[string][]string) {
+			// The address other hosts reach it from stays what it was (it wins over ansible_host), so the
+			// derived allows are unchanged and the only thing wrong with the host is that it cannot be reached.
+			hosts[host]["host_firewall_source_address"] = hosts[host]["ansible_host"]
+			hosts[host]["ansible_connection"] = "ssh"
+			hosts[host]["ansible_host"] = "127.0.0.1"
+			hosts[host]["ansible_port"] = 1
+			hosts[host]["ansible_ssh_common_args"] = "-o ConnectTimeout=2 -o BatchMode=yes"
+		})
+	}
+	for _, host := range []string{"n1-hub", "n3-b", "n4-c"} {
+		t.Run(host+" cannot be reached and the first play does not stop the run", func(t *testing.T) {
+			t.Parallel()
+			run := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: unreachable(host), NoAnyErrorsFatal: true})
+			requireNoApply(t, run, host+" unreachable, no any_errors_fatal")
+			if !strings.Contains(run.Output, "not every targeted host passed the read-only checks") {
+				t.Errorf("the second play's gate did not fire:\n%s", run.Output)
+			}
+		})
+	}
+	t.Run("without the gate the reachable hosts are changed", func(t *testing.T) {
+		t.Parallel()
+		run := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: unreachable("n3-b"), NoAnyErrorsFatal: true, NoRecheck: true})
+		if applied := run.calls("apply"); !slices.Contains(applied, "n1-hub") {
+			t.Fatalf("the control did not apply on hub: %v\n%s", run.Events, run.Output)
+		}
+	})
+	t.Run("a host without the record of the first play is not changed", func(t *testing.T) {
+		t.Parallel()
+		run := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: hfwPreflightFleet(t), NoRecord: true})
+		requireNoApply(t, run, "no host recorded that it passed")
+		if !strings.Contains(run.Output, "not every targeted host passed the read-only checks") {
+			t.Errorf("the second play's gate did not fire:\n%s", run.Output)
+		}
+	})
+	t.Run("--limit leaves an unreachable host outside it out of the gate", func(t *testing.T) {
+		t.Parallel()
+		run := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: unreachable("n3-b"), NoAnyErrorsFatal: true,
+			Args: []string{"--limit", "n1-hub,n2-a,n4-c"}})
+		if run.Failed {
+			t.Fatalf("the unreachable host is outside --limit but the run failed\n%s", run.Output)
+		}
+		if got, want := run.calls("apply"), []string{"n1-hub", "n2-a", "n4-c"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("apply = %v, want %v\n%s", got, want, run.Output)
+		}
+	})
+}
+
+// Issue #660 criterion 6: an endpoint people and components both connect to, that only the
+// derived allows open, is said in the preview in words that cannot be read as "nobody can reach
+// it", and it never fails or stops the run.
+func TestRegression_HostFirewallPreviewSaysWhichEndpointsOnlyComponentsReach(t *testing.T) {
+	t.Parallel()
+	fleet := func(t *testing.T) map[string]any {
+		return hfwPreflightFleet(t, func(_ map[string]map[string]any, groups map[string][]string) {
+			groups["keycloak"] = []string{"n1-hub"}    // oidc: peers-and-users
+			groups["linux-servers"] = []string{"n2-a"} // the component that connects to it
+			groups["dashboard"] = []string{"n3-b"}     // grafana: users only
+			groups["thanos-query"] = []string{"n4-c"}  // query: peers-and-users with a consumer (dashboard)
+		})
+	}
+	for name, args := range map[string][]string{"a real run": nil, "--check": {"--check"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			run := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: fleet(t), Args: args})
+			if run.Failed {
+				t.Fatalf("a note or a warning failed the run\n%s", run.Output)
+			}
+			if args == nil && len(run.calls("apply")) != 4 {
+				t.Fatalf("the run did not change every host: %v", run.Events)
+			}
+			for _, want := range []string{
+				"auto-keycloak.oidc (tcp/8080): only components can reach it",
+				"no operator rule allows users",
+			} {
+				if !strings.Contains(run.Output, want) {
+					t.Errorf("the report does not say %q:\n%s", want, run.Output)
+				}
+			}
+			// The users-only endpoint is the other kind: nobody can reach it, a warning.
+			if !strings.Contains(run.Output, "auto-dashboard.grafana (tcp/3000) is for users, but no rule in the policy allows it") {
+				t.Errorf("the users-only endpoint is not warned about:\n%s", run.Output)
+			}
+		})
+	}
 }
