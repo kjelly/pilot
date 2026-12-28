@@ -62,6 +62,7 @@ const (
 	EffectIdentityRealm           Effect = "identity.realm_membership"
 	EffectStorageNFSIdentity      Effect = "storage.nfs.identity"
 	EffectMonitoringScrapeTargets Effect = "monitoring.scrape_targets"
+	EffectNetworkFirewall         Effect = "network.firewall"
 )
 
 // knownEffects is the canonical, ordered set backing KnownEffects and
@@ -85,6 +86,7 @@ var knownEffects = []Effect{
 	EffectIdentityRealm,
 	EffectStorageNFSIdentity,
 	EffectMonitoringScrapeTargets,
+	EffectNetworkFirewall,
 }
 
 // KnownEffects returns every Effect a Contract may legally declare, in

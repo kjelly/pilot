@@ -1,7 +1,15 @@
 # docs/verification/host-firewall.md §1.5
 # Absolute path on the controller to the vendor-neutral policy. Start from
 # docs/examples/host-firewall-policy.example.yml.
+# Required while host_firewall_state is present; the file must exist on the controller.
+# The policy holds the management SSH rule and the networks people use services from; the connections
+# between components are opened automatically from the contracts and the inventory
+# (docs/verification/host-firewall.md section 1.8).
 # host_firewall_policy_file: /srv/pilot/host-firewall-policy.yml
+
+# Per host (host_vars): the single IPv4 address other hosts connect to this one from, when ansible_host is
+# not that address (a name, a bastion, an IPv6 address). It wins over ansible_host.
+# host_firewall_source_address: 192.168.100.20
 
 # present (default) or absent. absent removes everything pilot installed.
 # host_firewall_state: present

@@ -2,23 +2,68 @@
 
 ## 0. 目標
 
-依一份 YAML 政策管理 Ubuntu 主機的 inbound 防火牆,不把自己鎖在外面,移除後不留殘留。
+管理 Ubuntu 主機的 inbound 防火牆:元件之間需要的連線由 contract 與 inventory 自動放行,操作者只用一份 YAML 政策
+寫「誰能管理主機、哪些網路能使用服務」,不把自己鎖在外面,移除後不留殘留。
 
 ## 0.5 目前有效的事實快照
 
 目標是拋棄式 vm-target(Ubuntu 24.04),inventory 為單一主機。測試版本、verify 數字、失敗情境與
 未涵蓋範圍見 [最新驗證](../evidence/host-firewall/LATEST.md)。尚未在任何實體主機執行。
+#660 的自動放行(§1.1)與 `pilot reconcile` 入口(§1.2)在凍結 candidate 之前只有本機測試,沒有 vm-target 實跑紀錄;
+LATEST 的紀錄在新的實跑完成前只涵蓋 #653 的政策與防鎖死行為。
 
 ## 1. 使用
 
-1. 複製 `docs/examples/host-firewall-policy.example.yml`,改成實際位址與服務。
-2. inventory 加 `host-firewall` group;`group_vars/host-firewall.yml` 設 `host_firewall_policy_file`。
-3. 先預覽,檢查 `management`、`rules`、`warnings`、`removed_but_still_allowed`:
-   `ansible-playbook -i <inventory> playbooks/apply/host-firewall-apply.yml --check`
-4. 確認主機上所有需要的服務都列在政策裡(預設拒絕),再套用。一次先做一台(`--limit`)。
+host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-firewall` 套用,不在
+`playbooks/site.yml`,`pilot deploy` 也沒有這個元件(全站部署會在「site.yml 不會執行的主機角色」列出它與這個指令)。
+
+1. 複製 `docs/examples/host-firewall-policy.example.yml`,改成實際位址。政策最少只要一條管理 SSH 規則
+   (`from` 管理網段、`to: [any]`、`ssh`);元件之間的連線不用寫(§1.1)。
+2. inventory 加 `host-firewall` group(`ansible_host` 是 IPv4 位址;不是的主機要設 `host_firewall_source_address`,
+   見 §1.1);`group_vars/host-firewall.yml` 設 `host_firewall_policy_file`(絕對路徑,**必填**,檔案必須存在;
+   少了它 reconcile 的 preflight 與 playbook 都在任何變更前失敗)。
+3. **先 `pilot deploy`**,讓服務與它們的 Docker network 都存在,再 reconcile(順序見 §1.2)。
+4. 預覽:`pilot reconcile --component host-firewall --preview-only`,檢查 `management`、`rules`、`auto_rules`、
+   `warnings`、`removed_but_still_allowed`。
+5. 確認主機上所有需要的服務都列在政策或自動規則裡(預設拒絕),再套用。一次先做一台:
+   `pilot reconcile --component host-firewall --limit <host>`(互動式:先預覽,確認後才套用)。
    ufw 啟用中的主機會被拒絕:停用 ufw,或在政策列齊服務後設 `host_firewall_allow_ufw: true`
    (之後 `ufw status` 列出的放行不再代表實際可連)。
-5. production 加 `-e stage=prod -e confirm_prod=true`。
+6. production 加 `--stage prod --staging-attested-within-hours <0-168>`(staging 用 `--stage staging`)。
+
+### 1.1 自動放行了什麼
+
+規則來自 contract 的 endpoint(`audience`、`portVar`、`connects`)與 inventory 的 group(完整語意:
+`docs/verification/host-firewall.md` §1.8):
+
+- 提供者 role 的每台主機,對連線它的元件 role 的**其他**主機放行該 endpoint 的協定與 port,規則 id 是
+  `auto-<元件>.<endpoint>`。計畫結果的 `auto_rules` 列出新增與移除(`count`、`added_count`、`removed_count`,
+  清單最多 20 筆),不用讀完整的 iptables 規則。
+- 來源位址是各主機的 `host_firewall_source_address`,沒設才用 `ansible_host`;兩者都不是單一 IPv4 位址
+  (主機名稱、IPv6、網段、loopback)就在任何變更之前拒絕並指名主機。不解析 DNS。
+- port 隨 `portVar`(例如 log-server 的 `siem_receiver_tcp_port`)走。
+- `--limit` 只決定改哪些主機:規則一律由完整 inventory 算,尚未部署的主機也算(inventory 寫了就放行)。
+- 「人」連的服務(Grafana、Keycloak、Wazuh dashboard、reverse proxy、NTP、DNS 給使用者網段、gateway 的 SSH)
+  不自動開:政策沒有放行它的協定與 port 時,計畫結果的 `warnings` 指出是哪個 endpoint。
+- 角色或主機從 inventory 拿掉,下次 reconcile 就不再放行。
+- 不涵蓋(要寫在政策):元件之間的 SSH(Ansible 從 controller 連,沒有主機對主機的 SSH)、由變數指定 group 的連線
+  (`thanos_query_store_group` 非預設值、`login_probe_target_group`、`pilot_access_target_gateway_addresses`)、
+  log-server 可選的外部設備 syslog 接收埠(`siem_network_syslog_*`)、由 URL 變數指定的外部連線,以及 playbook 以原生套件
+  安裝的服務(rsyslog、node_exporter、unbound、chrony、FreeIPA)若改過預設 port 而 contract 沒有 `portVar`。
+- 一台 inventory 超過約 1000 台、而且它們都是同一個提供者的來源時,plan 請求超過單一命令參數的上限,
+  會在任何變更前失敗並說明大小;這是目前的已知限制。
+
+### 1.2 順序與代價
+
+1. 改 inventory(新增主機、角色、port 變數)。
+2. `pilot reconcile --component host-firewall --limit <既有主機>`:已經有服務在跑的主機先放行新來源。
+3. `pilot deploy`(site.yml):新主機與新服務部署上去。
+4. 再對全部主機 `pilot reconcile --component host-firewall`:部署新建的 Docker network 與新服務的 port 在這一步放行。
+
+**忘記步驟 2 的代價**:inventory 已有新來源、但既有主機的防火牆還是舊的,新主機一連線就被擋(部署到那些服務的步驟
+失敗或逾時),直到對既有主機重新 reconcile。**忘記步驟 4 的代價**:Docker 發布的 port 與新建的 bridge
+(`br-<12 位 hex>`)在上一次 reconcile 之後才出現,它們不在放行名單裡,同樣被擋。已經套用過 v1.0 政策的主機,
+第一次 reconcile 會多出自動規則,預覽的 `auto_rules.added` 會列出來。
 
 ## 2. 出事時
 
@@ -35,9 +80,10 @@
   沒有任何變更。先用 `nft list ruleset` 處理該 base chain,再重新套用。
 - 重開機時 Docker 沒有起來(`DOCKER-USER` 不存在):不建立 `PILOT-FW-DOCKER`,`pilot-host-firewall.service`
   回報失敗;INPUT 的規則照常還原。Docker 回來後重新套用即可(計畫結果會是 changed)。
-- 停用:`-e host_firewall_state=absent`。同樣經過「排定還原 → 新連線確認」。
+- 停用:在 `group_vars/host-firewall.yml` 設 `host_firewall_state: absent`,再 `pilot reconcile --component host-firewall`
+  (`absent` 不需要政策檔)。同樣經過「排定還原 → 新連線確認」。
 - 確認那一步回報失敗(磁碟寫滿、讀不到表格、新連線被擋)時,先預覽判斷主機實際狀態:
-  `ansible-playbook -i <inventory> playbooks/apply/host-firewall-apply.yml --check --limit <host>`。
+  `pilot reconcile --component host-firewall --preview-only --limit <host>`。
   `changed=false` 代表這次變更已經生效(已確認,timer 不會撤銷,重開機也是這個狀態);
   `changed=true` 代表尚未確認,時間到會還原(或已還原),重開機回到上一次確認的狀態。
   不要手動修改或刪除 `/var/lib/pilot/host-firewall/` 裡的任何檔案。
@@ -54,6 +100,10 @@
 | 用舊連線確認 | 拒絕,時間到還原 |
 | 未確認時重開機 | 回到套用前 |
 | 刪一條規則再套用 | 新連線被擋 |
+| inventory 新增一台 client,未 reconcile 就連 log-server 的 port | 被擋(§1.2 的代價) |
+| 對既有主機 `--limit` reconcile 後再連 | 通過;預覽的 `auto_rules.added` 有那台 client 的位址 |
+| 政策檔不存在或沒設 `host_firewall_policy_file` | reconcile 的 preflight 拒絕,沒有任何變更 |
+| 只有一條 `to: [any]` 的管理 SSH 規則 | 可套用、可確認;其餘服務由自動規則放行 |
 | `absent` 跑兩次 | chain、unit、helper、狀態檔消失,第二次 `changed=0` |
 | 確認時寫入失敗(狀態目錄寫滿)或確認程序被 kill,切換 `current` 之前 | 時間到還原;重開機仍是套用前 |
 | 確認程序在切換 `current` 之後被 kill | timer 不撤銷;重開機是新狀態;`--check` 回 `changed=false` |

@@ -1,8 +1,8 @@
 # Verification Spec — host-firewall
 
-> 版本：v1.0(草案)
+> 版本：v1.1(草案)
 > 維護者：pilot
-> Issue：kjelly/pilot#653
+> Issue：kjelly/pilot#653、#660
 
 ## 1. 目標系統
 
@@ -11,6 +11,7 @@
 | Inventory group | `host-firewall` |
 | OS | Ubuntu 24.04 |
 | 範圍 | IPv4 inbound；Docker 對外發布的 port |
+| 套用入口 | `pilot reconcile --component host-firewall`(先預覽,確認後才套用);不在 `playbooks/site.yml`,也不在 `pilot deploy` 的元件清單 |
 | 不管理 | IPv6、egress、EL/firewalld、網路設備 |
 | 風險等級 | High(可能中斷連線) |
 
@@ -18,7 +19,8 @@
 
 | 變數名稱 | 說明/用途 | 是否必填 |
 |---------|----------|---------|
-| `host_firewall_policy_file` | controller 上政策 YAML 的絕對路徑 | `present` 時必填 |
+| `host_firewall_policy_file` | controller 上政策 YAML 的絕對路徑;檔案必須存在且不是空的 | `present` 時必填;缺少時在任何變更前失敗(`pilot reconcile` 的 preflight 與 playbook 的 gate 各擋一次) |
+| `host_firewall_source_address` | 這台主機被其他主機連線時的來源 IPv4 位址(host_vars);優先於 `ansible_host`(§1.8) | 否 |
 | `host_firewall_state` | `present`(預設)或 `absent` | 否 |
 | `host_firewall_rollback_seconds` | 未確認時自動還原的秒數(30–900,預設 120) | 否 |
 | `host_firewall_allow_ufw` | ufw 啟用中仍要套用(預設 `false`) | 否 |
@@ -29,11 +31,17 @@
 
 - 必填 `schema_version: 1`、`default_inbound: deny`。只有 `allow`,規則取聯集,順序不影響結果。
 - 規則:`id`(唯一)、`from`、`to`、`services`(非空陣列)、`description`(選填)。
-- 端點只用 `hosts`(IPv4 位址)或 `cidrs`(IPv4 網段)其中一種;`any` 保留。
+- 端點只用 `hosts`(IPv4 位址)或 `cidrs`(IPv4 網段)其中一種;`any` 保留,代表所有位址(`0.0.0.0/0`),
+  `from` 與 `to` 都能引用。`to: [any]` 的規則套用在每台主機,不比對目的位址(INPUT 不寫 `-d`,Docker 不寫
+  `--ctorigdst`,與 iptables 讀回的形式一致)。政策可以只有一條管理 SSH 規則(`from` 管理網段、`to: [any]`、
+  `ssh`):其餘服務由 §1.8 的自動規則放行。
+- 規則 `id` 不能以 `auto-` 開頭(不分大小寫):那是 §1.8 自動規則專用的前綴,在任何變更前拒絕。
 - 服務用 `tcp`/`udp` 列出 1–65535 的整數埠號。
 - 重複 YAML key、未知欄位、重複 ID、未定義引用、無效位址或埠號,在任何變更前拒絕。
 - 效果已被其他規則完全涵蓋的規則,會警告。
 - 刪除規則後,若其他規則仍放行同一流量,計畫結果列出那些規則 ID。
+- 檢查「目前的 SSH 連線是否被放行」與「規則被其他規則完全涵蓋」的警告,只看操作者寫的規則;§1.8 的自動規則
+  不算(管理路徑必須是操作者審過的明確規則)。
 - 規則只套用在 `to` 端點包含本機位址的主機,目的位址照端點原樣寫入;Docker 比對發布的原始目的 IP 與
   主機埠(`8443:443` 寫 `8443`)。
 - 管理連線的目的端點建議用 `cidrs` 或固定位址;DHCP 位址會在計畫結果警告。
@@ -65,6 +73,37 @@ ufw 或手動 iptables 的放行規則不會生效。
    重播時父 chain(`DOCKER-USER`)不存在,不建立該 chain,unit 回報失敗,之後的計畫與套用不受影響。
 7. 一次只套用一台主機。
 
+## 1.8 inventory 與 contract 算出的最低必要放行
+
+預設拒絕之後,元件之間本來就需要的連線不必逐條寫進政策:`pilot-host-firewall.py` 依 contract 與 inventory 算出,
+與操作者政策取聯集。
+
+- **流量表**(`playbooks/apply/files/host-firewall-flows.json`,由 `internal/hostfirewall` 從 contract 產生並提交;
+  `go test ./internal/hostfirewall -run TestFlowTableIsUpToDate -update` 重新產生,contract 改了而表沒改就失敗):
+  每個非 `local` 的網路 endpoint 一筆,內容是提供者元件的 role、協定、port、`portVar`、`audience`,以及連線到它的元件
+  (來源:`providerEndpoint` 依賴、`bindings`、`connects`;`connects` 只給防火牆與 networkcheck 讀,
+  `pilot deploy` 不讀,所以不影響 `--limit` 的依賴展開)。`audience`:`peers`(預設,其他元件連)、`users`(人連)、
+  `peers-and-users`、`local`(只在本機,例如 loopback 發布的 port,不開)。
+- **規則**:提供者 role 的每台主機,對每個 endpoint 產生 `auto-<元件>.<endpoint>` 規則:來源是連線元件 role 的**其他**主機
+  (同一個位址只算一個來源,以 CIDR 合併),目的是這台主機的任何位址,協定與 port 照 contract。
+  `audience: users` 的 endpoint 沒有元件來源,不開;若操作者政策沒有任何規則放行它的協定與 port,計畫結果以警告指出
+  (不是失敗:誰能連由政策決定)。
+- **來源位址**:`host_firewall_source_address`(IPv4)優先,否則 `ansible_host` 必須是 IPv4 位址;
+  主機名稱、IPv6、網段、loopback、`0.0.0.0`、群播、空值一律拒絕並指名主機(不解析 DNS,規則不能依賴套用當下的名稱查詢),
+  在任何變更之前。只有「會成為來源」的主機需要位址。
+- **port**:endpoint 有 `portVar` 時讀這台主機的該變數(整數 1–65535 或十進位字串,空值與未設用 contract 預設),
+  其餘不合法的值拒絕。contract 的 port 與 playbook 的預設值一致由 `internal/hostfirewall` 的測試鎖住。
+- **`--limit` 不縮小自動規則**:資料只取 `groups` 與 inventory 變數(不讀其他主機的 gathered facts,過期的 fact 快取不影響),
+  所以 `--limit` 只決定改哪些主機,不改每台主機規則的內容。尚未部署的主機也算:inventory 寫了就放行。
+- **移除**:role 或主機從 inventory 拿掉,下次套用就不再放行(計畫結果的 `auto_rules.removed` 列出)。
+- **不涵蓋**(留給操作者政策):元件之間以 SSH 的連線(Ansible 從 controller 連,沒有主機對主機的 SSH)、
+  由變數指定 group 的連線(`thanos_query_store_group` 非預設值、`login_probe_target_group`、
+  `pilot_access_target_gateway_addresses`)、可選的 log-server 外部設備 syslog 接收埠(`siem_network_syslog_*`)、
+  由 URL 變數指定的外部連線。
+- 請求大小:plan 請求以單一命令參數傳給 helper,超過 120000 字元(約 1000 台主機的規模還放得下)時在任何變更前失敗並指出數字。
+- 套用順序與代價:先 `pilot deploy` 讓服務與 Docker network 都存在,再 `pilot reconcile --component host-firewall`;
+  inventory 有改動(新增主機、role 或 port 變數)後要重新 reconcile,否則既有主機不會放行新來源。
+
 ## 2. Checklist
 
 在已套用 `host_firewall_state: present` 的主機上執行。
@@ -94,6 +133,8 @@ ufw 或手動 iptables 的放行規則不會生效。
   需要 console 或舊位址處理。管理端點用 `cidrs` 可避免。
 - Docker 在套用後才安裝,或之後新增 Docker network,需要重新套用;重開機時 Docker 沒有起來,
   `PILOT-FW-DOCKER` 不會建立,Docker 回來後需要重新套用。
+- 自動規則只涵蓋 §1.8 的連線;其餘(SSH、可選的外部設備 syslog、由變數指定 group 的連線)要在政策裡寫。
+  已經套用 v1.0 政策的主機,下一次 reconcile 會多出自動規則(計畫結果的 `auto_rules.added` 列出)。
 - 有 Docker 的主機上,非 Docker 的 DNAT 轉發同樣預設拒絕。
 - 確認只證明 SSH 可連,政策漏列的其他服務不會自動還原。
 - 管理連線必須是 IPv4 SSH。
@@ -106,3 +147,4 @@ ufw 或手動 iptables 的放行規則不會生效。
 | 2026-12-24 | #653 | §1.7 第 3、6 項與 §5:還原與開機重播包含掛載狀態,父 chain 不存在時不建立 chain;checklist 與 Expected 不變 |
 | 2026-12-25 | #653 | C1–C3 只會更嚴:`iptables` 讀取失敗,或 iptables-nft 因不相容的 base chain 印出註解行(表格不完整)時回 1;C1、C2、C3 一律讀整表 `iptables -S`(C1 取第一條 `-A INPUT`、C2 取最後一條 `-A PILOT-FW-IN`);Expected 不變。更正:前一版 C1、C2 讀單一 chain(`iptables -S INPUT`、`-S PILOT-FW-IN`),但真實 iptables-nft 只有整表讀取會印該註解行,單一 chain 讀取不印(rc 0、沒有註解),所以表格不完整時 C1、C2 會誤回 0;原本的測試用的假 kernel 讓單一 chain 也印註解,與真機不符,已改成與真機一致。§1.7 第 3、5 項:helper 讀不到或讀到不完整的表格一律拒絕,套用與確認會讀回核對,還原腳本結尾讀回核對 |
 | 2026-12-25 | #653 | §1.7 第 5 項改寫:`confirm` 先覆寫 `boot.sh` 再更新 `committed.json`,中間失敗(磁碟寫滿)時 timer 還原了規則,但重開機用舊的確認紀錄加新的 `boot.sh`,把未確認的規則(撤銷方向則是已撤銷的規則)放行回來。改成每個變更一個版本目錄、`current` 指標是唯一生效點(見 §1.7 第 5 項)。C5 改查 `current/boot.sh`,C6 改為「沒有 `pending` 指標,或 `pending` 與 `current` 同一版本」;兩者 Expected 不變(0),只是路徑與判斷隨狀態配置而變 |
+| 2026-12-28 | #660 | 新增 §1.8:inventory 與 contract 算出的最低必要放行(`auto-` 規則、`audience`、`connects`、`host_firewall_source_address`、流量表);§1.6:`any` 可用在 `from` 與 `to`,政策可以只有一條管理 SSH 規則,規則 id 不能以 `auto-` 開頭,SSH 路徑檢查只算操作者規則;§1.5:`host_firewall_policy_file` 在 `present` 時必填且檔案必須存在;§1 與 §5:套用入口改為 `pilot reconcile --component host-firewall`(不在 site.yml、不在 `pilot deploy`)。checklist 與 Expected 不變 |

@@ -1,0 +1,94 @@
+# Declarative three-node topology for kjelly/pilot#660 (host-firewall derives the
+# minimum allows from the contracts and the inventory; `pilot reconcile` applies it).
+#
+#   fw-hub       the central tier on one host: docker, host-monitoring, seaweedfs-s3,
+#                alertmanager, prometheus, dashboard (Grafana + Loki), log-server and
+#                the backup roles, plus host-firewall. It provides most of the endpoints
+#                the derived allows open (syslog and relp, s3, loki, alertmanager api,
+#                node_exporter, the Prometheus sidecar), and its Docker networks come from
+#                the deploy.
+#   fw-query     docker, host-monitoring, thanos-query, restic-backup,
+#                audit-log-forwarding, host-firewall: reaches the Prometheus sidecar and
+#                the S3 gateway on fw-hub, and is reached by Grafana and Prometheus.
+#   fw-client-a  host-monitoring, restic-backup, audit-log-forwarding, host-firewall: the
+#                host that is added to the inventory LAST, in the order the Issue asks for:
+#
+#     1. edit the inventory: fw-client-a gets its groups (the rendered inventory of the
+#        first two nodes is the starting point; fw-client-a's groups are the edit)
+#     2. pilot reconcile --component host-firewall --limit fw-hub,fw-query   (existing hosts)
+#     3. pilot deploy                                                      (site.yml)
+#     4. pilot reconcile --component host-firewall                         (everything)
+#
+#   What must be shown (docs/runbooks/host-firewall.md section 3): the new client reaches
+#   log-server and the S3 gateway after step 2 and before it is deployed; the Docker
+#   network the deploy creates is allowed after step 4 and was not after step 2; a second
+#   reconcile of every host is changed=0; the component specs (log-server, restic-backup,
+#   prometheus, ...) pass with the firewall on; a policy that is only the management SSH
+#   rule with `to: [any]` is enough; removing fw-client-a from the inventory and reconciling
+#   takes its allows away.
+#
+# The policy file is the only per-run input the repository cannot carry: its management
+# endpoint is the network the vm-target controller connects from. A complete policy:
+#
+#     schema_version: 1
+#     default_inbound: deny
+#     endpoints: {management: {cidrs: [<the vm-target network>]}}
+#     services: {ssh: {tcp: [22]}}
+#     allow:
+#       - {id: management-ssh, from: [management], to: [any], services: [ssh]}
+#
+# Per-host credentials (restic, S3, Thanos) come from a vault-style vars file that is not
+# in this repository, as in docs/topologies/restic-per-host-topology.yaml.
+#
+#   pilot vm-target topology up --fresh --topology docs/topologies/host-firewall-auto-topology.yaml
+services: none
+nodes:
+  - name: fw-hub
+    base_image: ubuntu-24.04
+    # seaweedfs-s3, prometheus, dashboard and log-server each need 2 vCPU and 2048 MiB
+    # (topology_resources_test.go); they all run on this one node.
+    memory: 6144
+    vcpus: 4
+    disk: 40
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - docker
+      - host-monitoring
+      - seaweedfs-s3
+      - alertmanager
+      - prometheus
+      - dashboard
+      - log-server
+      - audit-log-forwarding
+      - restic-backup
+      - restic-maintainer
+      - host-firewall
+
+  - name: fw-query
+    base_image: ubuntu-24.04
+    memory: 3072
+    vcpus: 2
+    disk: 30
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - docker
+      - host-monitoring
+      - thanos-query
+      - restic-backup
+      - audit-log-forwarding
+      - host-firewall
+
+  - name: fw-client-a
+    base_image: ubuntu-24.04
+    memory: 1536
+    vcpus: 2
+    disk: 15
+    ssh_timeout: 5m
+    boot_timeout: 5m
+    groups:
+      - host-monitoring
+      - restic-backup
+      - audit-log-forwarding
+      - host-firewall

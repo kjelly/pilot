@@ -106,6 +106,7 @@ var outboundWebhookKnownEffects = []string{
 	"identity.realm_membership",
 	"storage.nfs.identity",
 	"monitoring.scrape_targets",
+	"network.firewall",
 }
 
 // outboundWebhookEffectMapping locks design spec §6.4's exact
@@ -131,11 +132,12 @@ var outboundWebhookEffectMapping = map[string][]string{
 	"prometheus":                {"monitoring.scrape_targets"},
 	"thanos-query":              {"network.endpoints"},
 	"dashboard":                 {"network.endpoints"},
+	"host-firewall":             {"network.firewall"},
 }
 
 func TestRegression_OutboundWebhookKnownEffectRegistry(t *testing.T) {
-	if len(outboundWebhookKnownEffects) != 18 {
-		t.Fatalf("known effect registry size=%d want=18 (design spec §6.3)", len(outboundWebhookKnownEffects))
+	if len(outboundWebhookKnownEffects) != 19 {
+		t.Fatalf("known effect registry size=%d want=19 (design spec §6.3)", len(outboundWebhookKnownEffects))
 	}
 	seen := map[string]bool{}
 	for _, e := range outboundWebhookKnownEffects {
@@ -154,7 +156,7 @@ func TestRegression_OutboundWebhookEffectMapping(t *testing.T) {
 		"freeipa-identity", "freeipa-dns", "freeipa-dns-client", "freeipa-ca-trust",
 		"freeipa-server-replica", "freeipa-realm-replacement", "pilot-gateway-scope",
 		"internal-endpoint", "prometheus",
-		"thanos-query", "dashboard",
+		"thanos-query", "dashboard", "host-firewall",
 	}
 	if len(outboundWebhookEffectMapping) != len(wantComponents) {
 		t.Fatalf("effect mapping has %d components, want %d", len(outboundWebhookEffectMapping), len(wantComponents))

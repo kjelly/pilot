@@ -3893,6 +3893,19 @@ func selectedDeployCatalog(ids []string, action string) (contract.Catalog, []dep
 	return catalog, entries, err
 }
 
+// reconcileOnlyHint names the command that applies id when the deploy menu
+// hides it because it is a day-2 reconciler (Reconcile without Deploy), so
+// `pilot deploy --component host-firewall` says where the component went
+// instead of only listing what is available. It returns "" for any other id.
+func reconcileOnlyHint(id string) string {
+	for _, entry := range deployCatalog {
+		if entry.Reconcile && !entry.Deploy && slices.Contains(entryComponentIDs(entry), id) {
+			return "it is a day-2 reconciler, apply it with `pilot reconcile --component " + entry.Key + "`"
+		}
+	}
+	return ""
+}
+
 func selectDeployComponents(catalog contract.Catalog, ids []string, action string) ([]deployPlaybook, error) {
 	if action != "apply" && action != "upgrade" && action != "decommission" {
 		return nil, fmt.Errorf("--action must be apply, upgrade, or decommission")
@@ -3917,6 +3930,9 @@ func selectDeployComponents(catalog contract.Catalog, ids []string, action strin
 	for _, id := range ids {
 		entry, ok := byID[id]
 		if !ok {
+			if hint := reconcileOnlyHint(id); hint != "" {
+				return nil, fmt.Errorf("--component %q is not an available deploy component: %s (available: %s)", id, hint, strings.Join(available, ", "))
+			}
 			return nil, fmt.Errorf("--component %q is not an available deploy component (available: %s)", id, strings.Join(available, ", "))
 		}
 		if _, err := selectedActionPlaybook(catalog, []string{id}, action); err != nil {

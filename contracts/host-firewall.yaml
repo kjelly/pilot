@@ -1,6 +1,8 @@
 schemaVersion: 1
 id: host-firewall
 role: host-firewall
+effects:
+  - network.firewall
 specs:
   - path: docs/verification/host-firewall.md
     rows: {all: true}
@@ -8,6 +10,10 @@ playbooks:
   apply: playbooks/apply/host-firewall-apply.yml
 regressionTests:
   - internal/spec/host_firewall_regression_test.go
+  - internal/spec/host_firewall_auto_input_test.go
+  - internal/hostfirewall/flows_test.go
+  - internal/hostfirewall/coverage_test.go
+  - cmd/pilot/cmd/host_firewall_reconcile_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies: []
 os:
@@ -18,8 +24,14 @@ groupVars:
   - {name: host_firewall_state, type: string, required: false, default: "present", secret: false}
   - {name: host_firewall_rollback_seconds, type: integer, required: false, default: 120, secret: false}
   - {name: host_firewall_allow_ufw, type: boolean, required: false, default: false, secret: false}
+  - {name: host_firewall_source_address, type: string, required: false, default: "", secret: false}
+inputRules:
+  - any:
+      - {input: host_firewall_state, operator: equals, value: absent}
+      - {input: host_firewall_policy_file, operator: nonEmpty}
+    reason: host_firewall_policy_file is required while host_firewall_state is present (an absolute path to the operator policy that allows at least the current SSH session)
 stagePolicy: {variable: stage, default: sandbox}
-experimental: true
+experimental: false
 evidenceRequirement: {targetTest: vm, idempotency: required}
 traceability:
   mode: rowTags

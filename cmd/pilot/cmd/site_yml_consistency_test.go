@@ -141,7 +141,7 @@ var siteYMLStandaloneComponents = map[string]string{
 	"freeipa-realm-replacement":  "criterion 2/3/4: one-time irreversible migration; a prior-state file makes it refuse a second run",
 	"internal-endpoint":          "criterion 1: manifest-driven fleet-wide DNS baseline reconciler, not a host role; role (freeipa-server) is shared with the server contract",
 	"pilot-access-target-policy": "criterion 4: tightening a transport target's sshd is a deliberate operator action (docs/superpowers/specs/2026-09-23-pilot-access-gateway-captive-ssh-transport-spec.md section 13), exclusive with the gateway/directory roles",
-	"host-firewall":              "criterion 4: a default-deny policy is applied only after the operator reviewed it with --check (docs/verification/host-firewall.md)",
+	"host-firewall":              "criterion 4: a default-deny policy is applied only after the operator reviewed the preview; it is applied by `pilot reconcile --component host-firewall` (preview, then confirm), after the services it protects are deployed, and is not in `pilot deploy` (docs/verification/host-firewall.md)",
 	"pilot-gateway-scope":        "criterion 1/4: the backend of the `pilot gateway-scope` CLI; publishes a scope hostgroup on operator request, not a per-host role",
 }
 

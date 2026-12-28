@@ -221,9 +221,10 @@ var deployCatalog = []deployPlaybook{
 		AutoHostVars: []autoHostVar{{Var: "loki_target_host", Group: "dashboard", Label: "Loki(dashboard 主機)"}},
 	},
 	{
-		Key: "host-firewall", Label: "主機防火牆(依 YAML 政策)",
+		Key: "host-firewall", Label: "主機防火牆(inventory 與 contract 算出的基本規則 + YAML 操作者政策,day-2 reconciler)",
 		Playbook: "playbooks/apply/host-firewall-apply.yml", DefaultGroup: "host-firewall", StageVar: "stage",
-		Note: "需要 host_firewall_policy_file(絕對路徑)；inbound 預設拒絕，套用前請先 --check，見 docs/runbooks/host-firewall.md。",
+		Reconcile: true,
+		Note:      "只由 `pilot reconcile --component host-firewall` 生效(預覽後才確認套用),不在 deploy 精靈也不在 site.yml:先 `pilot deploy` 讓服務與 Docker network 都存在,再 reconcile。必須設 host_firewall_policy_file(絕對路徑,至少放行目前的 SSH);基本規則一律從完整 inventory 算,--limit 只決定改哪些主機。inventory 改動後要重新 reconcile,否則既有主機不會放行新來源或新 port;見 docs/runbooks/host-firewall.md。",
 	},
 	{
 		Key: "os-patch-sla", Label: "OS 補丁 SLA",
