@@ -1,6 +1,6 @@
 # Verification Spec — core-infra-provider (NTP server)
 
-> 版本：v3.0
+> 版本：v3.2
 > 對齊規範：pilot 通用基礎設施**服務端**規範（這份 host 是要提供 NTP 的那台，而不是使用端）
 > 維護者：sre
 
@@ -27,6 +27,15 @@
 > `infra-provider` 是 aggregate group（dns + ntp + keycloak + keycloak-db）；
 > 本 spec 預設目標是其子集 `ntp`。`core` 是 vm-target 情境下
 > sibling-of-vm-target 的 host alias。
+
+## 1.5 依賴變數契約
+
+| 變數名稱 | 說明/用途 | 是否必填 |
+|---------|----------|---------|
+| `ntp_pool` | 上游 NTP 來源，空白分隔 | 否（有預設）|
+| `ntp_allow_networks` | chrony 回應的網段（CIDR 清單）；沒設時是 `10.0.0.0/8` 與 `192.168.0.0/16`，設了就取代它們；不是 CIDR 或允許所有位址時拒絕 | 否（有預設）|
+
+受管主機要跟隨這台 server，見 [`ntp-client.md`](./ntp-client.md)。
 
 ## 2. Checklist
 
@@ -89,3 +98,4 @@ ansible-playbook -i inventory.yaml \
 | 2026-07-17 | v2.2 | 修正 C6：`timedatectl show-timesync` 需要 `systemd-timesyncd` 提供的 dbus 介面，但 apply playbook 的 NTP 預設 provider 是 chrony（`ntp_provider: chrony`）——chrony 啟用時 `systemd-timesyncd` 是 inactive,`show-timesync` 回 `Failed to parse bus message: No route to host`,C6 在任何一台照預設值跑過 apply 的全新主機上必 fail。改成 `chronyc tracking` 優先、`timedatectl show-timesync` 為 ntpd/ntpsec 主機的 fallback。docker 從 `core-infra-provider-apply.yml` 拆出後重新對 vm-target 全面 re-verify 時發現（與 docker 拆分本身無關的既有 bug，見 `docs/runbooks/core-infra-provider-end-to-end.md`） | pilot  |
 | 2026-10-01 | v3.0 | DNS rows（C1–C3、C7）與 `infra_role=dns` 拆到 `docs/verification/dns.md`／`playbooks/apply/dns-apply.yml`；NTP rows 由 C4–C6 重新編號為 C1–C3（tag `ntp-C1`–`ntp-C3`）。C2 的 expected 由 `~active` 改成 rc `0`：舊寫法在 chronyd、ntpd 都沒跑時，輸出 `inactive` 也會命中 `active`，誤判 PASS（2026-10-01 對兩台 vm-target 用 `pilot verify --probe` 確認：有跑 chronyd 的主機 PASS，都沒跑的主機 FAIL） | sre    |
 | 2026-10-01 | v3.1 | 修正 C3：Command 用了 `\|`，parser 不會還原，shell 收到字面的 `|`，整串變成 `chronyc tracking` 的多餘參數；輸出一定有 `Stratum` 字樣，`~Stratum` 永遠 PASS，從沒檢查 stratum。改用未跳脫的 pipe 與 `grep -q` 錨定 stratum 1–5（0 是未同步），通過時印 `stratum-ok`。regression test 用 2026-10-01 在 Ubuntu 24.04 vm-target 擷取的 `chronyc tracking`（已同步、chronyd 停止時 `506 Cannot talk to daemon` 印在 stdout、rc 1）與 `timedatectl show-timesync` 真實輸出 | sre |
+| 2026-12-28 | v3.2 | 新增 §1.5 與 `ntp_allow_networks`（`allow` 的網段原本寫死，預設值不變）；C1–C3 不變 | sre |

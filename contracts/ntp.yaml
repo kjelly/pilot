@@ -23,6 +23,8 @@ hostCardinality: one-or-more
 resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 2}
 groupVars:
   - {name: ntp_pool, type: string, required: false, default: "ntp.ubuntu.com pool.ntp.org", secret: false}
+  # Empty means 10.0.0.0/8 and 192.168.0.0/16.
+  - {name: ntp_allow_networks, type: stringList, required: false, secret: false}
 inputRules: []
 endpoints:
   - {name: ntp, scheme: udp, port: 123}

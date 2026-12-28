@@ -1,0 +1,15 @@
+# One NTP server and one ntp-client per supported platform
+# (docs/verification/ntp-client.md).
+nodes:
+  - name: ntpc-srv
+    base_image: ubuntu-24.04
+    memory: 1536
+    groups: [ntp]
+  - name: ntpc-deb
+    base_image: ubuntu-24.04
+    memory: 1536
+    groups: [ntp-client]
+  - name: ntpc-el
+    base_image: almalinux-9
+    memory: 2048
+    groups: [ntp-client]

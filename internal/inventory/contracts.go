@@ -27,6 +27,7 @@ var roleContracts = []roleContract{
 	{Name: "reverse-proxy", Description: "Nginx reverse proxy 基礎安裝 (reverse-proxy-apply.yml)"},
 	{Name: "dns", Description: "unbound 快取 DNS 層，內部網域自動導向 FreeIPA，需獨立主機 (dns-apply.yml)", GroupVarsStem: "dns"},
 	{Name: "ntp", Description: "core-infra-provider-apply.yml -e infra_role=ntp", GroupVarsStem: "ntp"},
+	{Name: "ntp-client", Description: "由 chrony 跟隨 ntp group 的 NTP server (ntp-client-apply.yml)；不可同時是 ntp 或 FreeIPA server/replica", GroupVarsStem: "ntp-client"},
 	{Name: "docker", Description: "Container 引擎 (docker-apply.yml)"},
 	{Name: "keycloak", Description: "IdP (keycloak-apply.yml)", VaultSections: []string{"keycloak-admin", "keycloak-db"}},
 	{Name: "keycloak-db", Description: "Keycloak 的 PostgreSQL (keycloak-db-apply.yml)", VaultSections: []string{"keycloak-db"}},

@@ -79,6 +79,50 @@
         fail_msg: "prod gate: staging attestation missing or older than 168h."
       when: stage == 'prod'
 
+    # The networks chrony answers. The default is what this playbook always
+    # wrote; docs/verification/core-infra-provider.md §1.5.
+    - name: "NTP — normalize ntp_allow_networks"
+      tags: [always]
+      ansible.builtin.set_fact:
+        ntp_allow_network_list: >-
+          {%- set given = ntp_allow_networks | default(['10.0.0.0/8', '192.168.0.0/16'], true) -%}
+          {%- if given is string -%}
+          {%- set given = given | regex_replace('[,\s]+', ' ') | trim | split(' ') -%}
+          {%- endif -%}
+          {{ given | map('string') | map('trim') | list }}
+
+    - name: "NTP — parse ntp_allow_networks"
+      tags: [always]
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-c', _parse_py] + ntp_allow_network_list }}"
+      vars:
+        _parse_py: |
+          import ipaddress, json, sys
+          bad, nets = [], {4: [], 6: []}
+          for entry in sys.argv[1:]:
+              try:
+                  net = ipaddress.ip_network(entry)
+              except ValueError:
+                  bad.append(entry)
+                  continue
+              nets[net.version].append(net)
+          bad += [str(n) for v in (4, 6) for n in ipaddress.collapse_addresses(nets[v]) if n.prefixlen == 0]
+          print(json.dumps(bad))
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      changed_when: false
+      register: ntp_allow_networks_check
+
+    - name: "Gate: ntp_allow_networks is a list of networks and not everyone"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (ntp_allow_networks_check.stdout | from_json) | length == 0
+        fail_msg: >-
+          ntp_allow_networks={{ ntp_allow_network_list }}: {{ ntp_allow_networks_check.stdout | from_json }}
+          is not a network in CIDR form (host bits must be zero), or allows every address.
+
   tasks:
     ### NTP role
     - name: "NTP — install chrony"
@@ -112,8 +156,9 @@
           makestep 1.0 3
           rtcsync
           logdir /var/log/chrony
-          allow 10.0.0.0/8
-          allow 192.168.0.0/16
+          {% for net in ntp_allow_network_list %}
+          allow {{ net }}
+          {% endfor %}
           local stratum 3
       when: not ansible_check_mode
       notify: restart chrony

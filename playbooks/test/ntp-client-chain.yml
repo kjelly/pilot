@@ -1,0 +1,9 @@
+---
+# Topology chain for docs/verification/ntp-client.md: the NTP server, then its
+# clients, in the order playbooks/site.yml runs them.
+# The server is limited to one network, so a passing client also shows that
+# ntp_allow_networks reaches chrony (pass it with -e).
+- import_playbook: ../apply/core-infra-provider-apply.yml
+  vars:
+    infra_role: ntp
+- import_playbook: ../apply/ntp-client-apply.yml

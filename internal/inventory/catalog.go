@@ -32,7 +32,7 @@ var aggregates = []struct {
 var topLevelOrder = []string{
 	"freeipa",
 	"reverse-proxy",
-	"dns", "ntp", "docker", "keycloak", "keycloak-db",
+	"dns", "ntp", "ntp-client", "docker", "keycloak", "keycloak-db",
 	"infra-provider",
 	"linux-servers",
 	"log-server",

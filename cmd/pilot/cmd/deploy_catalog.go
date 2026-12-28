@@ -51,6 +51,11 @@ var deployCatalog = []deployPlaybook{
 		Note:       "DNS 已拆成獨立的 dns 項目(dns-apply.yml)。",
 	},
 	{
+		Key: "ntp-client", Label: "主機時間同步(跟隨 ntp group 的 NTP server)",
+		Playbook: "playbooks/apply/ntp-client-apply.yml", DefaultGroup: "ntp-client", StageVar: "stage",
+		Note: "需先套用 NTP(core-infra-provider)。連不上 server 時會還原原本的 chrony 設定並失敗。",
+	},
+	{
 		Key: "dns", Label: "DNS 快取層(unbound,FreeIPA 前的第一層,自動分流)",
 		Playbook: "playbooks/apply/dns-apply.yml", DefaultGroup: "dns", StageVar: "stage",
 		Note: "設定在 group_vars/dns.yml(pilot edit 可改)。inventory 有 FreeIPA DNS 時,內部網域自動導向 FreeIPA,需先套用 freeipa-server;prod 至少 2 台。",

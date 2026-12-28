@@ -170,6 +170,7 @@ type siteYMLOrderRule struct {
 // imports. Consumers of freeipa-dns-client are added by siteYMLOrderRulesFor
 // from the deploy catalog, not listed by hand.
 var siteYMLOrderRules = []siteYMLOrderRule{
+	{"ntp", "ntp-client", "ntp-client puts its old configuration back and fails when the server does not answer"},
 	{"freeipa-server", "freeipa-server-replica", "the primary must exist before a replica joins it"},
 	{"freeipa-server-replica", "dns", "dns-apply.yml asks FreeIPA which replicas serve DNS: an unpromoted replica is left out on the first apply and added on the second, so the second apply is not changed=0, and its G5 gate fails on a not-yet-promoted replica with freeipa_setup_dns: true"},
 	{"freeipa-server-replica", "freeipa-client", "the client pool and resolver tasks read the same replica-aware provider list"},

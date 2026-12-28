@@ -23,7 +23,7 @@ func TestLintContractsLoadsCanonicalDirectory(t *testing.T) {
 		"freeipa-client", "freeipa-dns-client", "freeipa-dns", "freeipa-identity", "freeipa-nfs-client", "freeipa-nfs-server",
 		"freeipa-realm-replacement", "freeipa-server-replica",
 		"freeipa-server", "host-firewall", "host-monitoring", "internal-endpoint", "keycloak-db", "keycloak", "log-server",
-		"log-shipping", "login-probe", "ntp", "os-patch-sla", "pam-oidc-sshd", "pilot-access-directory", "pilot-access-gateway", "pilot-access-target-policy", "pilot-gateway-scope",
+		"log-shipping", "login-probe", "ntp", "ntp-client", "os-patch-sla", "pam-oidc-sshd", "pilot-access-directory", "pilot-access-gateway", "pilot-access-target-policy", "pilot-gateway-scope",
 		"pilot-session-store",
 		"prometheus", "restic-backup", "restic-maintenance", "reverse-proxy", "seaweedfs-s3", "thanos-query",
 		"wazuh-fim", "wazuh-manager",
@@ -32,10 +32,10 @@ func TestLintContractsLoadsCanonicalDirectory(t *testing.T) {
 			t.Fatalf("output missing component %q:\n%s", component, got)
 		}
 	}
-	if !strings.Contains(got, "contracts: 43 component(s) loaded from") {
+	if !strings.Contains(got, "contracts: 44 component(s) loaded from") {
 		t.Fatalf("output missing summary:\n%s", got)
 	}
-	if !strings.Contains(got, "diagnostics coverage: 7/43 component(s)") {
+	if !strings.Contains(got, "diagnostics coverage: 7/44 component(s)") {
 		t.Fatalf("output missing diagnostics coverage summary:\n%s", got)
 	}
 }
