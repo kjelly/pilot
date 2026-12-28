@@ -9,8 +9,7 @@
 
 目標是拋棄式 vm-target(Ubuntu 24.04),inventory 為單一主機。測試版本、verify 數字、失敗情境與
 未涵蓋範圍見 [最新驗證](../evidence/host-firewall/LATEST.md)。尚未在任何實體主機執行。
-#660 的自動放行(§1.1)與 `pilot reconcile` 入口(§1.2)在凍結 candidate 之前只有本機測試,沒有 vm-target 實跑紀錄;
-LATEST 的紀錄在新的實跑完成前只涵蓋 #653 的政策與防鎖死行為。
+#660 的自動放行與 `pilot reconcile` 入口另在三台 vm-target 上依 §1.2 的順序實跑過(紀錄同上,手寫段落列出情境與未涵蓋範圍)。
 
 ## 1. 使用
 
@@ -50,6 +49,7 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
   Alertmanager API、Thanos query、Keycloak OIDC)只有自動規則放行時,計畫結果的 `notes` 說「only components can reach it; no operator rule allows
   users」:服務對元件是可連的,只是沒有規則讓人連,要不要讓人連由你決定(政策加一條放行該協定與 port 的規則就不再提示;這不是警告,不影響套用)。
 - 角色或主機從 inventory 拿掉,下次 reconcile 就不再放行。
+  被拿掉的那台主機自己的防火牆會留著;要解除,先在它還列在 inventory 時設 `host_firewall_state: absent` 再 reconcile。
 - 不涵蓋(要寫在政策):元件之間的 SSH(Ansible 從 controller 連,沒有主機對主機的 SSH)、由變數指定 group 的連線
   (`thanos_query_store_group` 非預設值、`login_probe_target_group`、`pilot_access_target_gateway_addresses`)、
   log-server 可選的外部設備 syslog 接收埠(`siem_network_syslog_*`)、由 URL 變數指定的外部連線,以及 playbook 以原生套件
