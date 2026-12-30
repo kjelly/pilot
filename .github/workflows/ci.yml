@@ -522,6 +522,11 @@ jobs:
       - name: make pilot-mcp-cross
         run: make pilot-mcp-cross
 
+      # pilot-approve is what approvers install, on Windows too
+      # (kjelly/pilot#706); same job, so no new job for the result gates.
+      - name: make pilot-approve-cross
+        run: make pilot-approve-cross
+
   mcp-remote:
     needs: changes
     if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'

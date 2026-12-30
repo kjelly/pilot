@@ -3,15 +3,15 @@
 This is the format of a signed approval and a signed revocation
 (kjelly/pilot#706, fields from #671). It is implemented once, in
 `internal/approvalsig`; `pilot`, `pilot-approve` and `pilot-admin-intake` use
-that package and do not carry their own copy.
+that package and do not carry their own copy. The signing tool is described in
+[`pilot-approve.md`](./pilot-approve.md).
 
 Scope of this document: the purposes a signature can have, the bytes that are
 signed, the signature, the one-line output string, the approval id, the
 approver roster files and the refusal codes. Not covered, because they are not
-built yet: the signing tool, how an approval is delivered and stored, how the
-encrypted secrets attached to an approval are encrypted and delivered, policy
-limits, and how a plan digest is computed (plan id and digest are opaque
-strings here).
+built yet: how an approval is delivered and stored, how the encrypted secrets
+attached to an approval are encrypted and delivered, policy limits, and how a
+plan digest is computed (plan id and digest are opaque strings here).
 
 ## Purposes
 
