@@ -24,6 +24,35 @@ func (a *app) showTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339) + " (local " + t.In(a.local).Format("2006-01-02 15:04:05 -07:00 MST") + ")"
 }
 
+// timeStatus says where now falls in the validity period of ap. approvalsig
+// decides which side of a bound now is on; only the distance is computed here.
+func timeStatus(ap approvalsig.Approval, now time.Time) string {
+	switch err := ap.CheckTime(now); approvalsig.CodeOf(err) {
+	case approvalsig.CodeApprovalNotYetValid:
+		return "NOT VALID YET, becomes valid in " + showDuration(ap.NotBefore.Sub(now))
+	case approvalsig.CodeApprovalExpired:
+		return "EXPIRED " + showDuration(now.Sub(ap.Expires)) + " ago"
+	default:
+		if err != nil {
+			return "unknown: " + err.Error()
+		}
+		return "valid now, expires in " + showDuration(ap.Expires.Sub(now))
+	}
+}
+
+// showDuration writes d in whole seconds, with days when there are any.
+func showDuration(d time.Duration) string {
+	const day = 24 * time.Hour
+	switch d = d.Truncate(time.Second); {
+	case d < time.Second:
+		return "less than 1s"
+	case d < day:
+		return d.String()
+	default:
+		return fmt.Sprintf("%dd%s", d/day, d%day)
+	}
+}
+
 func showSet(s approvalsig.Set) string {
 	if s.All {
 		return approvalsig.Wildcard + " (ALL)"

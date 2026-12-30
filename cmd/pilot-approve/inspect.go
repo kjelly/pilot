@@ -21,10 +21,18 @@ input.
 A string that is refused is reported with its code and exit code 2, and its
 fields are not shown: nothing vouches for them.
 
+For an approval the time status says whether it is not valid yet, valid now or
+expired. It is a hint, judged by this computer's clock; the deploy host judges
+by its own. It does not change the exit code: a valid signature is 0, also on
+an expired approval. A revocation has no validity period and no time status.
+
 A valid signature only says that this key signed this content. Not checked:
-whether the key belongs to an approver, whether the approval is valid at this
-time, whether it has been used or revoked, and what the deployment policy
-allows.`,
+whether the key belongs to an approver, whether the approval has been used or
+revoked, and what the deployment policy allows.
+
+A signed string given as an argument stays in the shell history and is visible
+in the process list, and whoever has it can deliver it first. To avoid that,
+give it on standard input.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 1 {
@@ -57,6 +65,8 @@ func (a *app) inspect(token string) error {
 		var v *approvalsig.VerifiedApproval
 		if v, err = approvalsig.VerifyApproval(token); err == nil {
 			fields, pub = a.approvalFields(v.Approval, v.ID), v.PublicKey
+			fields = append(fields, field{"time status", timeStatus(v.Approval, a.now()) +
+				" (by this computer's clock; the deploy host judges by its own)"})
 		}
 	case approvalsig.NamespaceRevocation:
 		var v *approvalsig.VerifiedRevocation
@@ -72,6 +82,6 @@ func (a *app) inspect(token string) error {
 	}
 	fmt.Fprintln(a.out, "VALID SIGNATURE")
 	printFields(a.out, append(fields, field{"signing key", ssh.FingerprintSHA256(pub) + " " + pub.Type()}))
-	fmt.Fprintln(a.out, "Not checked: whether this key is an approver's, the time, use, revocation and policy.")
+	fmt.Fprintln(a.out, "Not checked: whether this key is an approver's, use, revocation and policy.")
 	return nil
 }

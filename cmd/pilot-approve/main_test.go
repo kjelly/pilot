@@ -118,15 +118,20 @@ type env struct {
 	agent    *testAgent
 	stdin    string
 	terminal bool
+	now      time.Time // testNow when zero
 }
 
 func (e env) run(t *testing.T, args ...string) result {
 	t.Helper()
 	var out, errOut strings.Builder
+	now := e.now
+	if now.IsZero() {
+		now = testNow
+	}
 	a := &app{
 		in: strings.NewReader(e.stdin), out: &out, errOut: &errOut,
 		interactive: func() bool { return e.terminal },
-		now:         func() time.Time { return testNow },
+		now:         func() time.Time { return now },
 		local:       time.FixedZone("CST", 8*3600),
 		dialAgent: func() (io.ReadWriteCloser, error) {
 			if e.agent == nil {
@@ -642,7 +647,7 @@ func TestInspect(t *testing.T) {
 					t.Errorf("%s: %s = %q, shown when signing %q", how, k, got[k], want[k])
 				}
 			}
-			if len(got) != len(want) {
+			if len(got) != len(want)+1 || !strings.HasPrefix(got["time status"], "valid now") {
 				t.Errorf("%s: fields %v", how, got)
 			}
 		}
@@ -650,7 +655,7 @@ func TestInspect(t *testing.T) {
 	t.Run("a valid revocation", func(t *testing.T) {
 		r := env{}.run(t, "inspect", revocation)
 		got := shownFields(r.out)
-		if r.code != exitOK || got["kind"] != "revocation" || got["approval id"] != approvalID || !strings.HasPrefix(got["signing key"], fingerprint(t, "ecdsa-p256")) {
+		if r.code != exitOK || got["kind"] != "revocation" || got["approval id"] != approvalID || !strings.HasPrefix(got["signing key"], fingerprint(t, "ecdsa-p256")) || len(got) != 5 || strings.Contains(r.out, "clock") {
 			t.Fatalf("exit %d\n%s", r.code, r.out)
 		}
 	})
@@ -682,11 +687,52 @@ func TestInspect(t *testing.T) {
 			if r.code != exitInvalid || !strings.HasPrefix(r.out, "NOT VALID") || !strings.Contains(r.errOut, c.code) {
 				t.Fatalf("exit %d, want code %s\n%s%s", r.code, c.code, r.out, r.errOut)
 			}
-			if len(shownFields(r.out)) != 0 {
+			if len(shownFields(r.out)) != 0 || strings.Contains(r.out, "status") {
 				t.Errorf("fields of a refused string were shown:\n%s", r.out)
 			}
 			if strings.Contains(r.out+r.errOut, part[2]) {
 				t.Error("the refused string was echoed")
+			}
+		})
+	}
+}
+
+func TestInspectTimeStatus(t *testing.T) {
+	e := env{agent: newTestAgent(t, "ed25519")}
+	start, end := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 31, 4, 0, 0, 0, time.UTC)
+	scope := period("--operations", "apply", "--components", "ntp", "--hosts", "web-1", "--expires", end.Format(time.RFC3339), "--yes")
+	bounded := oneLine(t, e.run(t, append(slices.Clone(scope), "--not-before", start.Format(time.RFC3339))...))
+	open := oneLine(t, e.run(t, scope...))
+	for name, c := range map[string]struct {
+		token string
+		now   time.Time
+		want  string
+	}{
+		"not valid yet":             {bounded, start.Add(-90 * time.Minute), "NOT VALID YET, becomes valid in 1h30m0s"},
+		"just before not-before":    {bounded, start.Add(-time.Nanosecond), "NOT VALID YET, becomes valid in less than 1s"},
+		"exactly not-before":        {bounded, start, "valid now, expires in 4h0m0s"},
+		"in the period":             {bounded, start.Add(time.Hour), "valid now, expires in 3h0m0s"},
+		"just before expiry":        {bounded, end.Add(-time.Nanosecond), "valid now, expires in less than 1s"},
+		"exactly expiry":            {bounded, end, "EXPIRED less than 1s ago"},
+		"expired":                   {bounded, end.Add(50*time.Hour + time.Second), "EXPIRED 2d2h0m1s ago"},
+		"no not-before, long ahead": {open, start.Add(-240 * time.Hour), "valid now, expires in 10d4h0m0s"},
+		"no not-before, expired":    {open, end.Add(time.Minute), "EXPIRED 1m0s ago"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := env{now: c.now}.run(t, "inspect", c.token)
+			if r.code != exitOK || r.errOut != "" || !strings.HasPrefix(r.out, "VALID SIGNATURE\n") {
+				t.Fatalf("exit %d\n%s%s", r.code, r.out, r.errOut)
+			}
+			got := shownFields(r.out)
+			if want := c.want + " (by this computer's clock; the deploy host judges by its own)"; got["time status"] != want {
+				t.Errorf("time status = %q, want %q", got["time status"], want)
+			}
+			if len(got) != 13 || got["hosts"] != "web-1" || got["approval id"] == "" || got["signing key"] == "" {
+				t.Errorf("not every field is shown:\n%s", r.out)
+			}
+			_, notChecked, _ := strings.Cut(r.out, "Not checked:")
+			if notChecked != " whether this key is an approver's, use, revocation and policy.\n" {
+				t.Errorf("not checked:%q", notChecked)
 			}
 		})
 	}
