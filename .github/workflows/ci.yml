@@ -99,16 +99,20 @@ jobs:
       # harnesses (real Ansible tasks, PyYAML): TestWazuhHarnessPrerequisitesFailLoudly
       # and TestCIProvisionsWazuhHarnessPrerequisites fail a shard that lacks them.
       # The pin, the collections and the collections path follow the delivery image
-      # (cmd/pilot/cmd/ansible_core_pin_consistency_test.go). Collections go to the
-      # system-wide path, as in images/Dockerfile.pilot-cli: pilot gives every run its
-      # own ANSIBLE_HOME, which hides ~/.ansible/collections, and the tests that go
-      # through that runtime (internal/identityreconcile, TestDiagnoseRunWire_*) need
-      # the collections to survive it.
+      # (cmd/pilot/cmd/ansible_core_pin_consistency_test.go,
+      # ansible_collections_installer_test.go). The collections are the ones
+      # images/ansible-collections.lock records, each an immutable git commit, installed
+      # by the script the image build runs, without a request to galaxy.ansible.com: a
+      # Galaxy outage fails no job, and no release moves under a run (kjelly/pilot#457).
+      # They go to the system-wide path, as in images/Dockerfile.pilot-cli: pilot gives
+      # every run its own ANSIBLE_HOME, which hides ~/.ansible/collections, and the tests
+      # that go through that runtime (internal/identityreconcile, TestDiagnoseRunWire_*)
+      # need the collections to survive it.
       - name: Install Ansible toolchain and PyYAML (pinned like the delivery image)
         run: |
           python3 -m pip install "ansible-core==2.19.*" pyyaml requests
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
-          ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
+          scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections
 
       # No `if:`, and before the first step that runs Go: a shard whose Ansible is not
       # the pinned series fails here with the tool named, instead of in a test that
@@ -321,13 +325,14 @@ jobs:
         with:
           python-version: '3.13'
 
-      # The collections and their path are job `test`'s (and the image's): the series
-      # is the only difference, and the pin guard checks that both are what they say.
+      # The collections, the lock they come from and their path are job `test`'s (and the
+      # image's): the series is the only difference, and the pin guard checks that both
+      # are what they say.
       - name: Install Ansible toolchain and PyYAML (second supported series)
         run: |
           python3 -m pip install "ansible-core==2.22.*" pyyaml requests
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
-          ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
+          scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections
 
       # Job `test`'s assertion with this lane's series: every tool the Go tests start is
       # on 2.22, and the JSON stdout callback loads under an isolated ANSIBLE_HOME.
@@ -411,7 +416,8 @@ jobs:
     # over every playbook — mirrors `make playbook-lint`, which local dev only
     # runs via the opt-in pre-commit hook (make install-hooks). Same
     # ansible-core + collections set Dockerfile.pilot-cli bakes into the
-    # delivery image.
+    # delivery image: the collections are images/ansible-collections.lock's,
+    # installed by scripts/install-ansible-collections.sh (no Galaxy request).
     name: Playbook lint
     needs: changes
     if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.evidence_only != 'true' && needs.changes.outputs.tests_reused != 'true'
@@ -429,7 +435,8 @@ jobs:
       - name: Install ansible toolchain
         run: |
           python3 -m pip install "ansible-core==2.19.*" ansible-lint pyyaml requests
-          ansible-galaxy collection install ansible.posix community.docker community.postgresql community.general
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
+          scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections
 
       - name: make playbook-lint
         run: make playbook-lint
@@ -548,7 +555,7 @@ jobs:
         run: |
           python3 -m pip install "ansible-core==2.19.*" pyyaml requests
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/share/ansible/collections
-          ansible-galaxy collection install -p /usr/share/ansible/collections ansible.posix community.docker community.postgresql community.general
+          scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections
 
       - name: Assert the pinned Ansible toolchain
         run: |

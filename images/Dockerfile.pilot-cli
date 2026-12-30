@@ -169,7 +169,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime — Python + ansible-core + the collections the playbooks
-# in this repo use (ansible.posix, community.docker, community.postgresql),
+# in this repo use (the ones images/ansible-collections.lock records),
 # plus the pilot binary and the playbook/inventory templates.
 # ---------------------------------------------------------------------------
 FROM python:3.12-slim-bookworm AS runtime
@@ -181,7 +181,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /uvx /bin/
 
 # openssh-client / sshpass: reaching real hosts over SSH.
 # git: ansible.builtin.git tasks (e.g. FreeIPA/Keycloak fetch steps).
-# ca-certificates: HTTPS (get_url/uri tasks, uv, ansible-galaxy).
+# ca-certificates: HTTPS (get_url/uri tasks, uv, git clones of the collections below).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-client \
         sshpass \
@@ -202,8 +202,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #   rsyslog-selinux-tcp-port.yml, SIEM ports on SELinux hosts) and
 #   community.general.sefcontext (tasks/rsyslog-confined-log-root.yml and
 #   log-server-apply.yml's rescue, a non-default SIEM log root on SELinux
-#   hosts). CI's playbook-lint job installs the same collections
-#   (cmd/pilot/cmd/ansible_core_pin_consistency_test.go).
+#   hosts). Which collections, and at which version, is images/ansible-collections.lock's
+#   business alone; every CI job that runs the playbooks installs from the same file
+#   (cmd/pilot/cmd/ansible_collections_installer_test.go).
 #
 
 # Collections install to the system-wide path (-p), not the default
@@ -228,12 +229,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN uv pip install --system --no-cache \
         "ansible-core==2.19.*" \
         docker \
-        psycopg2-binary \
-    && ansible-galaxy collection install -p /usr/share/ansible/collections \
-        ansible.posix \
-        community.docker \
-        community.postgresql \
-        community.general
+        psycopg2-binary
+
+# The collections are not installed by name from galaxy.ansible.com. Their names, versions and git
+# commits are in images/ansible-collections.lock, and scripts/install-ansible-collections.sh installs
+# exactly those commits from GitHub (retries, a time limit per attempt, and a check of what ended up
+# in the directory included): a release cannot move under an image build, and an outage of the Galaxy
+# service cannot fail it (kjelly/pilot#457). CI runs the same script on the same lock
+# (cmd/pilot/cmd/ansible_collections_installer_test.go keeps this file and ci.yml to it). This layer
+# comes after the ansible-core one so that changing the lock does not reinstall ansible-core, and
+# before the revision ARG below so that a new commit does not reinstall the collections.
+COPY images/ansible-collections.lock scripts/install-ansible-collections.sh /tmp/ansible-collections/
+RUN /tmp/ansible-collections/install-ansible-collections.sh \
+        /tmp/ansible-collections/ansible-collections.lock \
+        /usr/share/ansible/collections \
+    && rm -rf /tmp/ansible-collections
 
 COPY --from=builder /out/pilot /usr/local/bin/pilot
 COPY --from=builder /out/pilot-detection-engine-linux-amd64 /pilot/dist/pilot-detection-engine-linux-amd64

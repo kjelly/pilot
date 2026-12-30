@@ -313,9 +313,9 @@ evidence；修正前（`583df40`）的 rescue 只還原 `/etc/resolv.conf`，Ubu
   之前只裝了 `community.docker`/`community.postgresql` 等,従未需要過
   `community.general`。實跑對 EL9 目標套用時 ansible 直接報
   `couldn't resolve module/action 'community.general.nmcli'`。修法：
-  `images/Dockerfile.pilot-cli` 的 `ansible-galaxy collection install`
-  補上 `community.general`,本機重建 image 後確認
-  `ansible-galaxy collection list` 看得到它。
+  把 `community.general` 列進 `images/ansible-collections.lock`(image 與 CI
+  都由那個 lock 安裝 collections,不再以名稱從 Galaxy 安裝),本機重建 image
+  後確認 `ansible-galaxy collection list` 看得到它。
 - **建議的 sandbox image 選擇要注意**：`vm-target-spec-testing`/
   `pilot-trec-verification` 兩份 skill 過去建議過的
   `geerlingguy/docker-ubuntu2204-ansible:latest` 這顆 image **完全沒有

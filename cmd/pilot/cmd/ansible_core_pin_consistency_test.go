@@ -16,7 +16,10 @@
 // workflow, that every Go test group gets the pinned toolchain before the
 // first step that runs Go tests, that a step asserts what ended up on PATH
 // (and that the assertion, run against stand-in tools, rejects any other
-// series), and that CI installs collections into the path the image uses.
+// series), and that CI installs its collections with the installer the image
+// build runs, from the same lock file, into the path the image uses (what the
+// lock file and the installer themselves are held to is in
+// ansible_collections_installer_test.go).
 //
 // pilot supports more than one series (internal/ansible.SupportedSeries, the
 // single source; kjelly/pilot#455: 2.22 masks every vault value in what Ansible
@@ -106,57 +109,9 @@ func joinShellContinuations(content string) string {
 	return strings.ReplaceAll(strings.Join(lines, "\n"), "\\\n", " ")
 }
 
-// galaxyCollections returns the collections named by every
-// `ansible-galaxy collection install` command on non-comment lines of the
-// script, following backslash continuations and skipping options.
-func galaxyCollections(content string) []string {
-	joined := joinShellContinuations(content)
-	var collections []string
-	for line := range strings.SplitSeq(joined, "\n") {
-		_, rest, ok := strings.Cut(line, "ansible-galaxy collection install")
-		if !ok {
-			continue
-		}
-		fields := strings.Fields(rest)
-		for i := 0; i < len(fields); i++ {
-			f := fields[i]
-			if f == "&&" || f == ";" || f == "|" {
-				break
-			}
-			if f == "-p" || f == "--collections-path" {
-				i++
-				continue
-			}
-			if strings.HasPrefix(f, "-") {
-				continue
-			}
-			collections = append(collections, f)
-		}
-	}
-	slices.Sort(collections)
-	return collections
-}
-
-// TestAnsibleCollectionsMatchBetweenImageAndCI: each CI playbook job must
-// run against the collections the delivery image ships.
-// The image added community.general on 2026-07-31 and CI never did, so a
-// community.general module used directly in a playbook failed CI's
-// syntax-check while the image ran it (PR #79, community.general.sefcontext
-// in log-server's rescue, 2026-10-15).
-func TestAnsibleCollectionsMatchBetweenImageAndCI(t *testing.T) {
-	root := repoRootForTest(t)
-	image, err := os.ReadFile(filepath.Join(root, "images", "Dockerfile.pilot-cli"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkAnsibleCollections(string(image), readCIYAML(t)); err != nil {
-		t.Fatal(err)
-	}
-}
-
 type ciAnsibleToolchain struct {
-	core        []string
-	collections []string
+	core     []string
+	installs []collectionsInstall // calls of the collections installer
 }
 
 // CI jobs run on separate hosts: one job's dependencies cannot satisfy another.
@@ -177,19 +132,12 @@ func ciAnsibleToolchains(ciYAML string) (map[string]ciAnsibleToolchain, error) {
 	}
 	for name, job := range wf.Jobs {
 		var toolchain ciAnsibleToolchain
-		installsGalaxy := false
 		for _, step := range job.Steps {
 			toolchain.core = append(toolchain.core, ansibleCoreRequirements(step.Run)...)
-			toolchain.collections = append(toolchain.collections, galaxyCollections(step.Run)...)
-			for line := range strings.SplitSeq(step.Run, "\n") {
-				if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, "ansible-galaxy collection install") {
-					installsGalaxy = true
-				}
-			}
+			toolchain.installs = append(toolchain.installs, collectionInstallerCalls(step.Run)...)
 		}
 		_, required := jobs[name]
-		if required || len(toolchain.core) > 0 || installsGalaxy {
-			slices.Sort(toolchain.collections)
+		if required || len(toolchain.core) > 0 || len(toolchain.installs) > 0 {
 			jobs[name] = toolchain
 		}
 	}
@@ -310,23 +258,6 @@ func checkAnsibleCorePinsFor(image, ciYAML string, policy ansibleSeriesPolicy) e
 	return nil
 }
 
-func checkAnsibleCollections(image, ciYAML string) error {
-	want := galaxyCollections(image)
-	if len(want) == 0 {
-		return fmt.Errorf("found no ansible-galaxy collection install in images/Dockerfile.pilot-cli")
-	}
-	jobs, err := ciAnsibleToolchains(ciYAML)
-	if err != nil {
-		return err
-	}
-	for _, name := range sortedCIAnsibleJobs(jobs) {
-		if got := jobs[name].collections; !slices.Equal(want, got) {
-			return fmt.Errorf("CI job %s: collections differ: image installs %v, job installs %v", name, want, got)
-		}
-	}
-	return nil
-}
-
 func sortedCIAnsibleJobs(jobs map[string]ciAnsibleToolchain) []string {
 	names := make([]string, 0, len(jobs))
 	for name := range jobs {
@@ -337,8 +268,12 @@ func sortedCIAnsibleJobs(jobs map[string]ciAnsibleToolchain) []string {
 }
 
 func TestAnsibleToolchainChecksCatchPerJobDrift(t *testing.T) {
-	const install = "python3 -m pip install \"ansible-core==2.19.*\" ansible-lint\n" +
-		"ansible-galaxy collection install ansible.posix community.docker community.postgresql community.general"
+	const installerLine = "scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections"
+	const install = "python3 -m pip install \"ansible-core==2.19.*\" ansible-lint\n" + installerLine
+	// A minimal delivery image: the ansible-core pin and the collections installer step, as the real one has them.
+	const image = "RUN uv pip install --system \"ansible-core==2.19.*\"\n" +
+		"COPY images/ansible-collections.lock scripts/install-ansible-collections.sh /tmp/c/\n" +
+		"RUN /tmp/c/install-ansible-collections.sh /tmp/c/ansible-collections.lock /usr/share/ansible/collections\n"
 	job := func(name, run string) string {
 		return "  " + name + ":\n    steps:\n      - run: |\n          " + strings.ReplaceAll(run, "\n", "\n          ") + "\n"
 	}
@@ -346,28 +281,35 @@ func TestAnsibleToolchainChecksCatchPerJobDrift(t *testing.T) {
 	testJob := job("test", install)
 	workflow := "jobs:\n" + lint + testJob
 	for _, tc := range []struct {
-		name            string
-		ci              string
-		wantCore        string
-		wantCollections string
+		name        string
+		ci          string
+		wantCore    string
+		wantInstall string
 	}{
 		{name: "two matching jobs", ci: workflow},
 		{name: "second job wrong pin", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, "2.19.*", "2.21.*")), wantCore: "CI job test: ansible-core pin \"==2.21.*\""},
 		{name: "second job unpinned", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, "==2.19.*", "")), wantCore: "CI job test: ansible-core pin \"\""},
-		{name: "second job missing collection", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, " community.general", "")), wantCollections: "CI job test: collections differ"},
-		{name: "second install removed", ci: "jobs:\n" + lint + job("test", "make test-race"), wantCore: "CI job test: found 0", wantCollections: "CI job test: collections differ"},
-		{name: "second job removed", ci: "jobs:\n" + lint, wantCore: "CI job test: found 0", wantCollections: "CI job test: collections differ"},
-		{name: "first install removed", ci: "jobs:\n" + job("playbook-lint", "make playbook-lint") + testJob, wantCore: "CI job playbook-lint: found 0", wantCollections: "CI job playbook-lint: collections differ"},
-		{name: "first job removed", ci: "jobs:\n" + testJob, wantCore: "CI job playbook-lint: found 0", wantCollections: "CI job playbook-lint: collections differ"},
+		{name: "second job installs from another lock", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, "images/ansible-collections.lock", "images/other.lock")), wantInstall: "CI job test: installs from \"images/other.lock\""},
+		{name: "second job installs into another path", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, "/usr/share/ansible/collections", "~/.ansible/collections")), wantInstall: "CI job test installs collections into \"~/.ansible/collections\""},
+		{name: "second job's installer has no destination", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, " /usr/share/ansible/collections", "")), wantInstall: "CI job test: the installer is called with 1 argument(s)"},
+		{name: "second job calls the installer twice", ci: "jobs:\n" + lint + job("test", install+"\n"+installerLine), wantInstall: "CI job test: found 2 calls of scripts/install-ansible-collections.sh"},
+		{name: "second job lost the installer call", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, installerLine, "make build")), wantInstall: "CI job test: found 0 calls of scripts/install-ansible-collections.sh"},
+		{name: "second install removed", ci: "jobs:\n" + lint + job("test", "make test-race"), wantCore: "CI job test: found 0", wantInstall: "CI job test: found 0 calls"},
+		{name: "second job removed", ci: "jobs:\n" + lint, wantCore: "CI job test: found 0", wantInstall: "CI job test: found 0 calls"},
+		{name: "first install removed", ci: "jobs:\n" + job("playbook-lint", "make playbook-lint") + testJob, wantCore: "CI job playbook-lint: found 0", wantInstall: "CI job playbook-lint: found 0 calls"},
+		{name: "first job removed", ci: "jobs:\n" + testJob, wantCore: "CI job playbook-lint: found 0", wantInstall: "CI job playbook-lint: found 0 calls"},
 		{name: "second duplicate core install", ci: "jobs:\n" + lint + job("test", install+"\npython3 -m pip install ansible-core==2.19.*"), wantCore: "CI job test: found 2"},
 		{name: "third matching installer", ci: workflow + job("third", install)},
 		{name: "third installer wrong pin", ci: workflow + job("third", strings.ReplaceAll(install, "2.19.*", "2.21.*")), wantCore: "CI job third: ansible-core pin \"==2.21.*\""},
-		{name: "third installer missing collection", ci: workflow + job("third", strings.ReplaceAll(install, " community.general", "")), wantCollections: "CI job third: collections differ"},
-		{name: "third core only", ci: workflow + job("third", "pip install ansible-core==2.19.*"), wantCollections: "CI job third: collections differ"},
-		{name: "third collections only", ci: workflow + job("third", strings.Split(install, "\n")[1]), wantCore: "CI job third: found 0"},
-		{name: "third empty galaxy install", ci: workflow + job("third", "ansible-galaxy collection install"), wantCore: "CI job third: found 0", wantCollections: "CI job third: collections differ"},
-		{name: "non installing job ignored", ci: workflow + job("third", "# pip install ansible-core\n# ansible-galaxy collection install\nmake build")},
-		{name: "malformed workflow", ci: "jobs: [", wantCore: "parse CI workflow", wantCollections: "parse CI workflow"},
+		{name: "third installer from another lock", ci: workflow + job("third", strings.ReplaceAll(install, "images/ansible-collections.lock", "images/other.lock")), wantInstall: "CI job third: installs from"},
+		{name: "third core only", ci: workflow + job("third", "pip install ansible-core==2.19.*"), wantInstall: "CI job third: found 0 calls"},
+		{name: "third installer only", ci: workflow + job("third", installerLine), wantCore: "CI job third: found 0"},
+		{name: "non installing job ignored", ci: workflow + job("third", "# pip install ansible-core\n# "+installerLine+"\nmake build")},
+		{name: "a chmod of the installer is not a call", ci: "jobs:\n" + lint + job("test", "chmod +x scripts/install-ansible-collections.sh\n"+install)},
+		{name: "bash and sudo wrappers are calls", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, installerLine, "sudo -E bash "+installerLine))},
+		{name: "a call with a variable assignment", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, installerLine, "CI=1 "+installerLine))},
+		{name: "a call after && on one line", ci: "jobs:\n" + lint + job("test", strings.ReplaceAll(install, installerLine, "true && "+installerLine))},
+		{name: "malformed workflow", ci: "jobs: [", wantCore: "parse CI workflow", wantInstall: "parse CI workflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, check := range []struct {
@@ -376,10 +318,10 @@ func TestAnsibleToolchainChecksCatchPerJobDrift(t *testing.T) {
 				want string
 			}{
 				{"core", checkAnsibleCorePins, tc.wantCore},
-				{"collections", checkAnsibleCollections, tc.wantCollections},
+				{"installer", checkCICollectionInstalls, tc.wantInstall},
 			} {
 				t.Run(check.name, func(t *testing.T) {
-					err := check.run(install, tc.ci)
+					err := check.run(image, tc.ci)
 					if check.want == "" {
 						if err != nil {
 							t.Fatal(err)
@@ -409,8 +351,8 @@ func TestAnsibleToolchainChecksKeepImageRequirements(t *testing.T) {
 			}
 		})
 	}
-	if err := checkAnsibleCollections("# no collections installed", "jobs: {}"); err == nil || !strings.Contains(err.Error(), "found no ansible-galaxy collection install in images/Dockerfile.pilot-cli") {
-		t.Fatalf("got %v, want missing image collections error", err)
+	if err := checkCICollectionInstalls("# no collections installed", "jobs: {}"); err == nil || !strings.Contains(err.Error(), "images/Dockerfile.pilot-cli") {
+		t.Fatalf("got %v, want an image error: the Dockerfile installs no collections", err)
 	}
 }
 
@@ -460,7 +402,8 @@ type ansibleToolchainStep struct {
 }
 
 type ansibleToolchainJob struct {
-	Strategy struct {
+	TimeoutMinutes int `yaml:"timeout-minutes"`
+	Strategy       struct {
 		Matrix yaml.Node `yaml:"matrix"`
 	} `yaml:"strategy"`
 	ContinueOnError yaml.Node              `yaml:"continue-on-error"`
@@ -487,6 +430,28 @@ func (j ansibleToolchainJob) installSteps() []int {
 		}
 	}
 	return idx
+}
+
+// collectionInstallSteps returns the indexes of the steps that call the collections installer.
+func (j ansibleToolchainJob) collectionInstallSteps() []int {
+	var idx []int
+	for i, step := range j.Steps {
+		if len(collectionInstallerCalls(step.Run)) > 0 {
+			idx = append(idx, i)
+		}
+	}
+	return idx
+}
+
+// toolchainSteps returns the indexes of the steps that put the toolchain on the machine: the
+// ones that install ansible-core and the ones that call the collections installer (the two are
+// one step in ci.yml today, and a collections step of its own is held to the same rules: it has
+// to run for every group, before the assertion and the first Go test, and must not be
+// disarmed).
+func (j ansibleToolchainJob) toolchainSteps() []int {
+	idx := append(j.installSteps(), j.collectionInstallSteps()...)
+	slices.Sort(idx)
+	return slices.Compact(idx)
 }
 
 // assertSteps returns the indexes of the steps named ansibleToolchainAssertStepName.
@@ -790,7 +755,7 @@ func checkAnsibleToolchainReachesEveryGroup(ciYAML string, goTestGroups []string
 	}
 	for _, name := range slices.Sorted(maps.Keys(jobs)) {
 		job := jobs[name]
-		for _, i := range job.installSteps() {
+		for _, i := range job.toolchainSteps() {
 			step := job.Steps[i]
 			var skipped []string
 			for _, group := range job.legs(goTestGroups) {
@@ -856,9 +821,9 @@ func checkAnsibleToolchainIsAssertedBeforeGoTests(t *testing.T, ciYAML, makefile
 	}
 	for _, name := range slices.Sorted(maps.Keys(jobs)) {
 		job := jobs[name]
-		installs := job.installSteps()
+		installs := job.toolchainSteps()
 		goTest := job.firstGoTestStep(t, makefile)
-		if len(installs) == 0 || goTest < 0 {
+		if len(job.installSteps()) == 0 || goTest < 0 {
 			continue
 		}
 		asserts := job.assertSteps()
@@ -948,8 +913,8 @@ func checkAnsibleToolchainCannotBeDisarmed(t *testing.T, ciYAML, makefile string
 	}
 	for _, name := range slices.Sorted(maps.Keys(jobs)) {
 		job := jobs[name]
-		installs := job.installSteps()
-		if len(installs) == 0 || job.firstGoTestStep(t, makefile) < 0 {
+		installs := job.toolchainSteps()
+		if len(job.installSteps()) == 0 || job.firstGoTestStep(t, makefile) < 0 {
 			continue
 		}
 		if !ansibleToolchainPlainFalse(job.ContinueOnError) {
@@ -971,79 +936,17 @@ func checkAnsibleToolchainCannotBeDisarmed(t *testing.T, ciYAML, makefile string
 	return nil
 }
 
-// galaxyInstallPaths returns one entry for every `ansible-galaxy collection
-// install` command in the script: its collections path (-p /
-// --collections-path; the last one, as the command takes), or "" when it has
-// none or the option has no value. A command without a path must show, so a
-// job that installs into the system-wide path once and into the default home
-// once does not look like one that installs only into the former.
-func galaxyInstallPaths(content string) []string {
-	var paths []string
-	for line := range strings.SplitSeq(joinShellContinuations(content), "\n") {
-		_, rest, ok := strings.Cut(line, "ansible-galaxy collection install")
-		if !ok {
-			continue
-		}
-		path := ""
-		fields := strings.Fields(rest)
-		for i := 0; i < len(fields); i++ {
-			f := fields[i]
-			if f == "&&" || f == ";" || f == "|" {
-				break
-			}
-			switch {
-			case f == "-p" || f == "--collections-path":
-				path = ""
-				if i+1 < len(fields) {
-					path = fields[i+1]
-					i++
-				}
-			case strings.HasPrefix(f, "--collections-path="):
-				path = strings.TrimPrefix(f, "--collections-path=")
-			}
-		}
-		paths = append(paths, path)
-	}
-	return paths
-}
-
-func TestAnsibleToolchainGalaxyInstallPaths(t *testing.T) {
-	for _, tc := range []struct {
-		name, script string
-		want         []string
-	}{
-		{"short option", "ansible-galaxy collection install -p /srv/collections a.b c.d", []string{"/srv/collections"}},
-		{"long option", "ansible-galaxy collection install --collections-path /srv/c a.b", []string{"/srv/c"}},
-		{"long option with =", "ansible-galaxy collection install --collections-path=/srv/c a.b", []string{"/srv/c"}},
-		{"no option", "ansible-galaxy collection install a.b c.d", []string{""}},
-		{"the last path of one command wins", "ansible-galaxy collection install -p /one a.b --collections-path /two", []string{"/two"}},
-		{"a second install without a path", "ansible-galaxy collection install -p /one a.b\nansible-galaxy collection install c.d", []string{"/one", ""}},
-		{"no install at all", "echo nothing", nil},
-		{"continuation lines", "RUN x \\\n    && ansible-galaxy collection install -p /srv/c \\\n        a.b \\\n        c.d", []string{"/srv/c"}},
-		{"comment lines are not commands", "# ansible-galaxy collection install -p /nowhere a.b\nansible-galaxy collection install a.b", []string{""}},
-		{"option after the next command is not ours", "ansible-galaxy collection install a.b && tool -p /elsewhere", []string{""}},
-		{"option without a value", "ansible-galaxy collection install a.b -p", []string{""}},
-		{"two commands", "ansible-galaxy collection install -p /one a.b\nansible-galaxy collection install -p /two c.d", []string{"/one", "/two"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := galaxyInstallPaths(tc.script); !slices.Equal(got, tc.want) {
-				t.Fatalf("galaxyInstallPaths = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-// checkAnsibleCollectionsPathMatchesImage: a job that runs Go tests with the
-// pinned Ansible installs the collections where the delivery image does. The
-// image installs into the system-wide path because pilot gives every run its
-// own ANSIBLE_HOME, which hides ~/.ansible/collections; a CI job that installs
-// into the default home runs the tests that go through that runtime (the
-// identity reconcile tests, TestDiagnoseRunWire_*) without the collections.
-func checkAnsibleCollectionsPathMatchesImage(t *testing.T, image, ciYAML, makefile string) error {
+// checkCollectionsInstalledForGoTests: a job that runs Go tests with the pinned Ansible installs
+// the collections with the installer, from the lock, into the path the delivery image uses. The
+// image installs into the system-wide path because pilot gives every run its own ANSIBLE_HOME,
+// which hides ~/.ansible/collections; a CI job that installs into the default home runs the tests
+// that go through that runtime (the identity reconcile tests, TestDiagnoseRunWire_*) without the
+// collections. The per-job rule is checkJobCollectionInstall's, the one the other jobs are held to.
+func checkCollectionsInstalledForGoTests(t *testing.T, image, ciYAML, makefile string) error {
 	t.Helper()
-	want := galaxyInstallPaths(image)
-	if len(want) != 1 || want[0] == "" {
-		return fmt.Errorf("images/Dockerfile.pilot-cli: want one `ansible-galaxy collection install -p <system-wide path>`, found paths %q", want)
+	imageDest, err := imageCollectionsInstallDest(image)
+	if err != nil {
+		return err
 	}
 	jobs, err := parseAnsibleToolchainJobs(ciYAML)
 	if err != nil {
@@ -1054,13 +957,12 @@ func checkAnsibleCollectionsPathMatchesImage(t *testing.T, image, ciYAML, makefi
 		if len(job.installSteps()) == 0 || job.firstGoTestStep(t, makefile) < 0 {
 			continue
 		}
-		var script strings.Builder
+		var calls []collectionsInstall
 		for _, step := range job.Steps {
-			script.WriteString(step.Run + "\n")
+			calls = append(calls, collectionInstallerCalls(step.Run)...)
 		}
-		if got := galaxyInstallPaths(script.String()); !slices.Equal(want, got) {
-			return fmt.Errorf("CI job %s installs collections into %q, the delivery image into %q: pilot gives every run its own ANSIBLE_HOME, "+
-				"which hides the default home path, so the Go tests that go through that runtime would not find the collections", name, got, want)
+		if err := checkJobCollectionInstall(name, calls, imageDest); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1360,8 +1262,8 @@ func ansibleToolchainChecks(in ansibleToolchainInputs, notNeeded map[string]stri
 		{name: "install and assertion cannot be disarmed", run: func(t *testing.T) error {
 			return checkAnsibleToolchainCannotBeDisarmed(t, in.ci, in.makefile)
 		}},
-		{name: "collections path matches the image", run: func(t *testing.T) error {
-			return checkAnsibleCollectionsPathMatchesImage(t, in.image, in.ci, in.makefile)
+		{name: "collections come from the lock into the image's path", run: func(t *testing.T) error {
+			return checkCollectionsInstalledForGoTests(t, in.image, in.ci, in.makefile)
 		}},
 		{name: "assertion rejects other series", runsAssertionScript: true, run: func(t *testing.T) error {
 			return checkAnsibleToolchainAssertionRejectsOtherSeries(t, in.ci, in.makefile)
@@ -1373,8 +1275,9 @@ func ansibleToolchainChecks(in ansibleToolchainInputs, notNeeded map[string]stri
 // Makefile, image and shard config, every Go test group gets the pinned Ansible
 // (no `if:` that skips a group), the install and the assertion step come
 // before the first step that runs Go tests, every other job that runs Go tests
-// is listed with the reason it does not need Ansible, and the collections go to
-// the image's path. The assertion step's own script is run by the test below.
+// is listed with the reason it does not need Ansible, and the collections come
+// from the lock, through the installer, into the image's path. The assertion
+// step's own script is run by the test below.
 func TestAnsibleToolchainIsPinnedForEveryGoTestGroup(t *testing.T) {
 	in := readAnsibleToolchainInputs(t)
 	for _, check := range ansibleToolchainChecks(in, ansibleToolchainNotNeededByGoJobs) {
@@ -1532,6 +1435,9 @@ func ansibleToolchainJobYAML(name string, goMatrix bool, steps ...ansibleToolcha
 		if s.If != "" {
 			fmt.Fprintf(&b, "        if: %s\n", strconv.Quote(s.If))
 		}
+		if s.ContinueOnError.Kind != 0 {
+			fmt.Fprintf(&b, "        continue-on-error: %s\n", s.ContinueOnError.Value)
+		}
 		if s.Run == "" {
 			continue
 		}
@@ -1588,7 +1494,13 @@ func TestAnsibleToolchainGuardCatchesDrift(t *testing.T) {
 	notAnsible := ansibleToolchainStep{Name: "lint", Run: "golangci-lint run ./..."}
 	withExtraGroup := append(slices.Clone(in.groups), "extra")
 	const specCmdRest = "matrix.group == 'spec' || matrix.group == 'cmd' || matrix.group == 'rest'"
-	const installP = "-p /usr/share/ansible/collections"
+	// The installer call of the real install step, and the same call with another destination.
+	const installerCall = "scripts/install-ansible-collections.sh images/ansible-collections.lock /usr/share/ansible/collections"
+	const installerCallHome = "scripts/install-ansible-collections.sh images/ansible-collections.lock ~/.ansible/collections"
+	// The install step of job `test` without the collections, and the collections as a step of their own.
+	pipOnly := ansibleToolchainStep{Name: "Install the pinned ansible-core", Run: mustReplaceOnce(t, installRun, installerCall, "")}
+	collect := ansibleToolchainStep{Name: "Install the collections", Run: installerCall}
+	trueNode := yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}
 	const installName = "Install Ansible toolchain and PyYAML (pinned like the delivery image)"
 	const laneInstallName = "Install Ansible toolchain and PyYAML (second supported series)"
 	// inRealJob mutates one job of the real ci.yml.
@@ -1652,12 +1564,19 @@ func TestAnsibleToolchainGuardCatchesDrift(t *testing.T) {
 		{name: "a listed job runs no Go tests", ci: workflow(good, ansibleToolchainJobYAML("lint", false, notAnsible)), notNeeded: map[string]string{"lint": "x"}, want: "runs no Go tests"},
 		{name: "a listed job installs the pin now", ci: workflow(good, ansibleToolchainJobYAML("third", false, install, assert, gotest)), notNeeded: map[string]string{"third": "x"}, want: "installs the pinned Ansible now"},
 
-		// The collections path.
-		{name: "collections go to the default home", ci: workflow(testJob(withRun(install, mustReplaceOnce(t, installRun, installP, "-p ~/.ansible/collections")), assert, vet, gotest)), want: "installs collections into"},
-		{name: "collections go to the default path with no -p", ci: workflow(testJob(withRun(install, mustReplaceOnce(t, installRun, installP+" ", "")), assert, vet, gotest)), want: "installs collections into"},
-		{name: "the image installs collections with no -p", ci: good, image: mustReplaceOnce(t, in.image, installP+" ", ""), want: "images/Dockerfile.pilot-cli: want one"},
-
-		{name: "a second install into the default path", ci: workflow(testJob(withRun(install, installRun+"ansible-galaxy collection install community.general\n"), assert, vet, gotest)), want: `installs collections into ["/usr/share/ansible/collections" ""]`},
+		// The collections: the installer, the lock, the path.
+		{name: "collections go to the default home", ci: workflow(testJob(withRun(install, mustReplaceOnce(t, installRun, installerCall, installerCallHome)), assert, vet, gotest)), want: "installs collections into"},
+		{name: "the installer has no destination", ci: workflow(testJob(withRun(install, mustReplaceOnce(t, installRun, installerCall, "scripts/install-ansible-collections.sh images/ansible-collections.lock")), assert, vet, gotest)), want: "the installer is called with 1 argument(s)"},
+		{name: "the installer reads another lock", ci: workflow(testJob(withRun(install, mustReplaceOnce(t, installRun, installerCall, "scripts/install-ansible-collections.sh images/other.lock /usr/share/ansible/collections")), assert, vet, gotest)), want: `installs from "images/other.lock"`},
+		{name: "the installer call is gone", ci: workflow(testJob(withRun(install, mustReplaceOnce(t, installRun, installerCall, "")), assert, vet, gotest)), want: "found 0 calls of scripts/install-ansible-collections.sh"},
+		{name: "a second installer call into the default path", ci: workflow(testJob(withRun(install, installRun+installerCallHome+"\n"), assert, vet, gotest)), want: "found 2 calls of scripts/install-ansible-collections.sh"},
+		{name: "the image installs collections into another path", ci: workflow(good), image: mustReplaceOnce(t, in.image, "        /usr/share/ansible/collections \\\n    && rm -rf", "        /opt/collections \\\n    && rm -rf"), want: `installs collections into "/usr/share/ansible/collections", the delivery image into "/opt/collections"`},
+		{name: "the image has no installer call", ci: workflow(good), image: mustReplaceOnce(t, in.image, "RUN /tmp/ansible-collections/install-ansible-collections.sh", "RUN true /tmp/ansible-collections/install-ansible-collections.sh"), want: "images/Dockerfile.pilot-cli: found 0 calls"},
+		{name: "the collections are a step of their own", ci: workflow(testJob(pipOnly, collect, assert, vet, gotest))},
+		{name: "the collections step has an if", ci: workflow(testJob(pipOnly, withIf(collect, "matrix.group == 'spec'"), assert, vet, gotest)), want: "group(s): cmd, rest"},
+		{name: "the collections step comes after the assertion", ci: workflow(testJob(pipOnly, assert, collect, vet, gotest)), want: "comes before the install step"},
+		{name: "the collections step comes after the go test step", ci: workflow(testJob(pipOnly, assert, vet, gotest, collect)), want: `install step "Install the collections" comes after`},
+		{name: "continue-on-error on a collections step of its own", ci: workflow(testJob(pipOnly, func() ansibleToolchainStep { c := collect; c.ContinueOnError = trueNode; return c }(), assert, vet, gotest)), want: `step "Install the collections" has ` + "`continue-on-error: true`"},
 
 		// Jobs of the real ci.yml that start Ansible (mcp-remote: pilot_diagnose_delivery runs ansible and ansible-inventory).
 		{name: "mcp-remote loses its assertion step", ci: inRealJob("mcp-remote", func(r string) string { return withoutStep(t, r, ansibleToolchainAssertStepName) }), notNeeded: ansibleToolchainNotNeededByGoJobs,
@@ -1676,7 +1595,7 @@ func TestAnsibleToolchainGuardCatchesDrift(t *testing.T) {
 			want: "CI job test-ansible-22 runs Go tests without installing the pinned Ansible"},
 		{name: "the lane's install has a group if", ci: realStepLines("test-ansible-22", laneInstallName, "        if: matrix.group == 'spec'\n"), notNeeded: ansibleToolchainNotNeededByGoJobs,
 			want: "CI job test-ansible-22: step"},
-		{name: "the lane's collections go to the default home", ci: inRealJob("test-ansible-22", func(r string) string { return mustReplaceOnce(t, r, installP, "-p ~/.ansible/collections") }), notNeeded: ansibleToolchainNotNeededByGoJobs,
+		{name: "the lane's collections go to the default home", ci: inRealJob("test-ansible-22", func(r string) string { return mustReplaceOnce(t, r, installerCall, installerCallHome) }), notNeeded: ansibleToolchainNotNeededByGoJobs,
 			want: "CI job test-ansible-22 installs collections into"},
 		{name: "continue-on-error on the lane's assertion step", ci: realStepLines("test-ansible-22", ansibleToolchainAssertStepName, "        continue-on-error: true\n"), notNeeded: ansibleToolchainNotNeededByGoJobs,
 			want: "CI job test-ansible-22: step"},
