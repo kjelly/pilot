@@ -51,16 +51,8 @@ func decodeToken(s, want string) (payload, sigBlob []byte, err error) {
 	if len(parts) != 3 {
 		return nil, nil, refuse(CodeMalformed, "the signed string is not namespace.payload.signature")
 	}
-	if parts[0] != want {
-		m := headerRe.FindStringSubmatch(parts[0])
-		switch {
-		case m == nil:
-			return nil, nil, refuse(CodeMalformed, "the signed string does not start with a pilot namespace")
-		case "pilot-"+m[1]+"-v1" != want:
-			return nil, nil, refuse(CodeNamespaceMismatch, "the signed string is a %s, not what %s signs", m[1], want)
-		default:
-			return nil, nil, refuse(CodeFormatVersionUnsupported, "the signed string states format version %s; this implementation supports version %d", m[2], FormatVersion)
-		}
+	if err := checkNamespace("the signed string", parts[0], want); err != nil {
+		return nil, nil, err
 	}
 	if payload, err = decodePart("the payload", parts[1]); err != nil {
 		return nil, nil, err
@@ -81,11 +73,7 @@ func SignApproval(signer ssh.Signer, a Approval) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	blob, err := signBlob(signer, NamespaceApproval, payload)
-	if err != nil {
-		return "", err
-	}
-	return encodeToken(NamespaceApproval, payload, blob), nil
+	return signPayload(signer, NamespaceApproval, payload)
 }
 
 // SignRevocation signs r and returns the one-line signed string.
@@ -94,11 +82,7 @@ func SignRevocation(signer ssh.Signer, r Revocation) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	blob, err := signBlob(signer, NamespaceRevocation, payload)
-	if err != nil {
-		return "", err
-	}
-	return encodeToken(NamespaceRevocation, payload, blob), nil
+	return signPayload(signer, NamespaceRevocation, payload)
 }
 
 // VerifiedApproval is an approval whose signature has been checked.
@@ -118,19 +102,23 @@ type VerifiedApproval struct {
 // approval in canonical form. It does not check the time (CheckTime), the
 // signer (Roster.Lookup) or any policy.
 func VerifyApproval(token string) (*VerifiedApproval, error) {
-	payload, blob, err := decodeToken(token, NamespaceApproval)
+	payload, pub, content, err := verifyToken(token, NamespaceApproval)
 	if err != nil {
 		return nil, err
 	}
-	pub, err := verifyBlob(blob, NamespaceApproval, payload)
-	if err != nil {
-		return nil, err
+	return &VerifiedApproval{Approval: content.(Approval), ID: idOf(payload), PublicKey: pub, Payload: payload}, nil
+}
+
+// RequireNoAttachments refuses an approval that carries attachment digests.
+// How the ciphertexts travel with an approval is not defined yet, so every
+// program that accepts approvals calls this after VerifyApproval: an
+// approval whose attachments were silently dropped would be carried out
+// without the secrets its approver bound to it.
+func (v *VerifiedApproval) RequireNoAttachments() error {
+	if len(v.Attachments) != 0 {
+		return refuse(CodeAttachmentsUnsupported, "the approval carries %d attachment digest(s), and this program cannot take delivery of attachments", len(v.Attachments))
 	}
-	a, err := ParseApproval(payload)
-	if err != nil {
-		return nil, err
-	}
-	return &VerifiedApproval{Approval: a, ID: idOf(payload), PublicKey: pub, Payload: payload}, nil
+	return nil
 }
 
 // VerifiedRevocation is a revocation whose signature has been checked.
@@ -145,19 +133,11 @@ type VerifiedRevocation struct {
 // VerifyRevocation checks a signed revocation string the way VerifyApproval
 // checks an approval.
 func VerifyRevocation(token string) (*VerifiedRevocation, error) {
-	payload, blob, err := decodeToken(token, NamespaceRevocation)
+	payload, pub, content, err := verifyToken(token, NamespaceRevocation)
 	if err != nil {
 		return nil, err
 	}
-	pub, err := verifyBlob(blob, NamespaceRevocation, payload)
-	if err != nil {
-		return nil, err
-	}
-	r, err := ParseRevocation(payload)
-	if err != nil {
-		return nil, err
-	}
-	return &VerifiedRevocation{Revocation: r, PublicKey: pub, Payload: payload}, nil
+	return &VerifiedRevocation{Revocation: content.(Revocation), PublicKey: pub, Payload: payload}, nil
 }
 
 // Revokes reports whether the revocation is for this approval: the full
@@ -173,11 +153,13 @@ func (r Revocation) Revokes(a *VerifiedApproval) error {
 	return nil
 }
 
-// Namespace returns which kind of signed string token claims to be
-// (NamespaceApproval or NamespaceRevocation), without verifying anything.
+// Namespace returns which kind of signed string token claims to be (the
+// namespace of one of the purposes this package signs: NamespaceApproval or
+// NamespaceRevocation), without verifying anything.
 func Namespace(token string) (string, error) {
 	var first *Error
-	for _, ns := range []string{NamespaceApproval, NamespaceRevocation} {
+	for _, p := range purposes {
+		ns := p.namespace()
 		_, _, err := decodeToken(token, ns)
 		if err == nil {
 			return ns, nil
@@ -211,9 +193,10 @@ func SSHSignature(token string) (namespace string, message, armored []byte, err 
 
 // FromSSHSignature builds the one-line signed string from a message and an
 // armored signature made by "ssh-keygen -Y sign -n <namespace>" over it. The
-// result is not verified; pass it to VerifyApproval or VerifyRevocation.
+// result is not verified; pass it to the verify function of its purpose
+// (VerifyApproval, VerifyRevocation).
 func FromSSHSignature(namespace string, message, armored []byte) (string, error) {
-	if namespace != NamespaceApproval && namespace != NamespaceRevocation {
+	if _, ok := purposeOf(namespace); !ok {
 		return "", refuse(CodeNamespaceMismatch, "not a pilot namespace")
 	}
 	blob, err := dearmor(armored)

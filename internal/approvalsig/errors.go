@@ -44,6 +44,10 @@ const (
 	// CodeRevocationMismatch: the revocation names another approval id or
 	// another environment than the approval it is applied to.
 	CodeRevocationMismatch Code = "revocation_mismatch"
+	// CodeAttachmentsUnsupported: the approval carries attachment digests
+	// and the program asked for one without
+	// (VerifiedApproval.RequireNoAttachments).
+	CodeAttachmentsUnsupported Code = "attachments_unsupported"
 	// CodeRosterInvalid: an allowed-signers file cannot be used as written.
 	CodeRosterInvalid Code = "roster_invalid"
 	// CodeSignerUnknown: the key is not listed for the environment.

@@ -5,11 +5,57 @@ This is the format of a signed approval and a signed revocation
 `internal/approvalsig`; `pilot`, `pilot-approve` and `pilot-admin-intake` use
 that package and do not carry their own copy.
 
-Scope of this document: the bytes that are signed, the signature, the one-line
-output string, the approval id, the approver roster files and the refusal
-codes. Not covered, because they are not built yet: the signing tool, how an
-approval is delivered and stored, policy limits, and how a plan digest is
-computed (plan id and digest are opaque strings here).
+Scope of this document: the purposes a signature can have, the bytes that are
+signed, the signature, the one-line output string, the approval id, the
+approver roster files and the refusal codes. Not covered, because they are not
+built yet: the signing tool, how an approval is delivered and stored, how the
+encrypted secrets attached to an approval are encrypted and delivered, policy
+limits, and how a plan digest is computed (plan id and digest are opaque
+strings here).
+
+## Purposes
+
+A purpose is one kind of thing that is signed. The package keeps a fixed table
+of purposes (`internal/approvalsig/purpose.go`); version 1 has two:
+
+| Purpose | Namespace | Signed content |
+|---|---|---|
+| `approval` | `pilot-approval-v1` | [Approval](#approval) |
+| `revocation` | `pilot-revocation-v1` | [Revocation](#revocation) |
+
+The namespace is `pilot-<purpose>-v<version>`. It is the SSH signature
+namespace, the first line of the signed content and the first part of the
+output string. A namespace that is not on the table is refused everywhere:
+signing (before the key is asked for anything), verifying, the output string
+helpers and the roster. Nothing outside the package can add to the table.
+
+### Adding a purpose
+
+1. Define the content type and its canonical text: a header line that is the
+   new namespace, then fixed fields in a fixed order, as described under
+   [Signed content](#signed-content).
+2. Write its parse function. It must accept only the canonical form (parse,
+   write out again, compare the bytes) and refuse everything else with the
+   codes of this document.
+3. Add one entry to the table: the purpose name, its version and the parse
+   function.
+4. Add the exported sign and verify functions for callers, and test vectors.
+
+The signature code, the output string and the roster consult the table and
+need no change; `TestAThirdPurposeIsOnlyATableEntry` holds that true with a
+made-up purpose. A roster line may then name the new namespace in
+`namespaces="..."`. Note that a line without a `namespaces` option allows
+every purpose, including one added later: give keys a `namespaces` option
+when a new purpose must not be open to all existing approvers.
+
+Each purpose defines its own protection against replay inside its signed
+content. The signature only proves that a key signed these bytes for this
+purpose; it does not make a second use of the same string detectable. An
+approval carries a nonce and a required expiry time; a revocation carries the
+id of what it revokes and a time, and applying it twice changes nothing. A new
+purpose whose effect is not harmless to repeat (a request to power a machine
+off, for example) needs at least a nonce and an expiry time in its content,
+and a consumer that records which nonces it has acted on.
 
 ## Three ids that are not interchangeable
 
@@ -52,7 +98,8 @@ Header: `pilot-approval-v1`
 | 7 | `not-before` | time, or `-` (valid from the moment it is accepted) |
 | 8 | `expires` | time; required |
 | 9 | `max-uses` | `1`–`1000000` without sign or leading zero, or `-` |
-| 10 | `nonce` | 32 lowercase hexadecimal characters (16 random bytes) |
+| 10 | `attachments` | digests of the encrypted secrets that travel with the approval: a list of 1–8 entries, or `-` for none; required |
+| 11 | `nonce` | 32 lowercase hexadecimal characters (16 random bytes) |
 
 Rules between fields:
 
@@ -71,6 +118,34 @@ Values:
   twice. `*` stands alone; it cannot be mixed with names.
 - A time is UTC in whole seconds, written `YYYY-MM-DDTHH:MM:SSZ`. Offsets and
   fractional seconds are refused.
+- An attachment entry is `<kind>:sha256:<digest>`: the kind is a name, the
+  digest is the SHA-256 of the ciphertext as 64 lowercase hexadecimal
+  characters. Entries are joined by `,` and sorted by the byte value of the
+  whole entry; a kind appears at most once; there are at most 8. An empty
+  value, a missing line, upper case and any other digest algorithm are
+  invalid. Every shape of approval may carry attachments.
+
+#### Attachments
+
+An approval may come with encrypted secrets: the SSH private key a deployment
+uses, or the key that decrypts its secrets source. The signed content carries
+the SHA-256 of each ciphertext, so the signature covers which ciphertexts
+belong to the approval and a ciphertext cannot be exchanged for another.
+
+- The format gives the kind no meaning and says nothing about how a ciphertext
+  is produced or what it looks like. `Attachment.Matches` checks that a
+  ciphertext has the digest of an entry, in constant time; `AttachmentOf`
+  computes an entry from a ciphertext.
+- The ciphertexts are not in the signed content and not in the output string,
+  which stays `<namespace>.<payload>.<signature>`. How they reach the deploy
+  host together with the approval is later work.
+- Until that exists, a program that accepts approvals **must refuse** an
+  approval whose `attachments` is not `-`. It must not ignore the field: the
+  approver bound secrets to the approval, and carrying it out without them is
+  not what was signed. `VerifiedApproval.RequireNoAttachments` does this and
+  refuses with `attachments_unsupported`; every consumer calls it after
+  `VerifyApproval`.
+- A revocation has no `attachments` field.
 
 Example (period approval bound to a scope):
 
@@ -85,10 +160,11 @@ hosts=*
 not-before=2026-12-29T05:00:00Z
 expires=2026-12-29T09:00:00Z
 max-uses=3
+attachments=-
 nonce=101112131415161718191a1b1c1d1e1f
 ```
 
-Example (one-time approval):
+Example (one-time approval that carries one attachment):
 
 ```text
 pilot-approval-v1
@@ -100,6 +176,7 @@ plan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabb
 not-before=-
 expires=2026-12-29T09:00:00Z
 max-uses=-
+attachments=ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345
 nonce=000102030405060708090a0b0c0d0e0f
 ```
 
@@ -115,7 +192,7 @@ Header: `pilot-revocation-v1`
 
 A revocation applies to an approval only when both the approval id and the
 environment are equal to the approval's, so it cannot be sent against another
-approval.
+approval. It has no `attachments` field.
 
 ## Approval id
 
@@ -128,13 +205,16 @@ approval id = "apr-" + first 40 hexadecimal characters of SHA-256(signed content
   bytes, so the approver sees it when signing, all delivery channels, pilot and
   the audit record see the same value, and sending an approval a second time
   gives the same id instead of a second approval.
-- It covers every field. The nonce is what makes two approvals with otherwise
-  equal fields two approvals.
+- It covers every field, `attachments` included: two approvals that differ
+  only in an attachment digest have different ids. The nonce is what makes two
+  approvals with otherwise equal fields two approvals.
 - It does not cover the signature or the key. An ECDSA signature can be
   rewritten into an equivalent one without the key; the id does not change
   when that happens. Two approvers who sign byte-identical content (the same
   nonce, which only happens on purpose) get the same id; a store that keeps
-  approvals keys them by id and signer.
+  approvals keys them by id and signer. A revocation names the approval id
+  only, so revoking an id revokes the approvals of every signer under that
+  id at once.
 - Length. 40 hexadecimal characters are 160 bits. Two unrelated approvals
   collide with probability about n²/2¹⁶¹ for n approvals: negligible at any
   number a deployment will ever sign. Constructing two different contents with
@@ -152,19 +232,34 @@ The signed content is signed in the OpenSSH signature format
 
 | Item | Value |
 |---|---|
-| Namespace | `pilot-approval-v1` for an approval, `pilot-revocation-v1` for a revocation |
+| Namespace | the namespace of the purpose ([Purposes](#purposes)): `pilot-approval-v1` for an approval, `pilot-revocation-v1` for a revocation |
 | Message hash | `sha512` only |
 | Reserved field | empty |
 | Key types | `ssh-ed25519`; `ecdsa-sha2-nistp256`; `ssh-rsa` with a modulus of at least 3072 bits |
 | Signature algorithm | `ssh-ed25519`; `ecdsa-sha2-nistp256`; `rsa-sha2-512` |
 
-Everything else is refused: certificates, hardware-backed `sk-` key types,
-other curves, DSA, shorter RSA keys, RSA with SHA-1 or SHA-256, another
-message hash, trailing data.
+Everything else is refused: certificates, the FIDO security key types
+(`sk-`), other curves, DSA, shorter RSA keys, RSA with SHA-1 or SHA-256,
+another message hash, trailing data.
 
-The namespace is part of what the key signs, so an approval signature is not
-a revocation signature and neither is a signature made by other software
-(`git`, `file`, ...). The format version is in the namespace: a version 2
+Hardware keys:
+
+- A key held in a PIV smart card or another PKCS#11 token, in a TPM or in a
+  Secure Enclave appears to SSH as a plain `ecdsa-sha2-nistp256` or `ssh-rsa`
+  key (the hardware signs; the key type does not say so). Such keys are
+  accepted like any other key of those types, usually through an SSH agent.
+- The FIDO security key types `sk-ssh-ed25519@openssh.com` and
+  `sk-ecdsa-sha2-nistp256@openssh.com` are not supported in version 1 and are
+  refused with `key_type_unsupported`, also when the signature is genuine
+  (the test vectors hold one of each). Their signature carries a flags byte
+  (user presence, user verification) and a counter that a verifier has to
+  judge. Supporting them later means deciding and testing which flags are
+  required and what is done with the counter, not only adding the two names
+  to the list.
+
+The namespace is part of what the key signs, so a signature for one purpose
+is not a signature for another, and neither is a signature made by other
+software (`git`, `file`, ...). The format version is in the namespace: a version 2
 would use other namespaces, and a version 1 verifier refuses it.
 
 The implementation is in the package and never runs `ssh-keygen`. The tests
@@ -221,7 +316,7 @@ identity [options] keytype base64-key [comment]
 | Part | Accepted |
 |---|---|
 | identity | one name of `A-Z a-z 0-9 . _ @ + -`; no list, no pattern |
-| `namespaces="..."` | optional; `pilot-approval-v1`, `pilot-revocation-v1` or both. Omitted means both |
+| `namespaces="..."` | optional; one or more namespaces from the table of [purposes](#purposes), each written in full and at most once. Omitted means every purpose |
 | `valid-after="..."`, `valid-before="..."` | optional; `YYYYMMDDZ`, `YYYYMMDDHHMMZ` or `YYYYMMDDHHMMSSZ`. The `Z` is required: without it OpenSSH reads the time in the verifying machine's local zone. Both ends are included, as in OpenSSH |
 | key | the key types listed under Signature |
 
@@ -252,6 +347,7 @@ Codes are stable; the text after them is not.
 | `approval_not_yet_valid` | before `not-before` |
 | `approval_expired` | at or after `expires` |
 | `revocation_mismatch` | the revocation names another approval id or environment |
+| `attachments_unsupported` | the approval carries attachment digests and the program cannot take delivery of attachments (`RequireNoAttachments`) |
 | `roster_invalid` | a roster file or directory cannot be used as written |
 | `signer_unknown` | the key is not listed for the environment |
 | `signer_namespace_not_allowed` | the key is listed, but not for this kind of signature |
@@ -273,7 +369,8 @@ The file holds public keys and signatures only. The private keys were
 generated for one run and discarded, so the vectors test verification and
 encoding; a signing implementation is tested by verifying what it signs
 (ECDSA signatures differ on every run in any case). Regenerating replaces
-every key and signature and leaves the canonical section as it is:
+every key and signature and leaves the canonical section as it is (unless
+the format itself changed):
 
 ```bash
 go test ./internal/approvalsig -run TestVectors -update-vectors

@@ -7,7 +7,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/binary"
+	"math/big"
 	"net"
 	"strings"
 	"sync"
@@ -135,10 +137,39 @@ func periodPlan() Approval {
 	}
 }
 
+// Digests of attachments in the samples: the SHA-256 of testCiphertext and
+// of testCiphertext2.
+var (
+	testCiphertext  = []byte("ciphertext of a deploy key, opaque to this package")
+	testCiphertext2 = []byte("ciphertext of a secrets decryption key, opaque to this package")
+)
+
+// oneTimeAttached is a one-time approval that carries two attachments,
+// given out of canonical order.
+func oneTimeAttached() Approval {
+	a := oneTime()
+	a.Nonce = "404142434445464748494a4b4c4d4e4f"
+	a.Attachments = []Attachment{
+		AttachmentOf("ssh-deploy-key", testCiphertext),
+		AttachmentOf("secrets-decryption-key", testCiphertext2),
+	}
+	return a
+}
+
+// periodScopeAttached is a period approval that carries one attachment.
+func periodScopeAttached() Approval {
+	a := periodScope()
+	a.Nonce = "505152535455565758595a5b5c5d5e5f"
+	a.Attachments = []Attachment{AttachmentOf("ssh-deploy-key", testCiphertext)}
+	return a
+}
+
 func samples() map[string]Approval {
 	return map[string]Approval{
 		"one-time": oneTime(), "period-scope": periodScope(),
 		"period-wildcard": periodWildcard(), "period-plan": periodPlan(),
+		"one-time-with-two-attachments":    oneTimeAttached(),
+		"period-scope-with-one-attachment": periodScopeAttached(),
 	}
 }
 
@@ -177,6 +208,71 @@ func buildBlob(pub []byte, namespace, reserved, hash, sigFormat string, sigValue
 	b = appendString(b, []byte(reserved))
 	b = appendString(b, []byte(hash))
 	return appendString(b, appendString(appendString(nil, []byte(sigFormat)), sigValue))
+}
+
+// securityKeyBlob builds a signature blob as a FIDO security key of type
+// keyType ("sk-ssh-ed25519@openssh.com" or
+// "sk-ecdsa-sha2-nistp256@openssh.com") makes it: the key signs the
+// application, the flags (user presence set) and a counter along with the
+// data. The key is a throwaway software key; the signature is genuine,
+// which the function checks before it returns.
+func securityKeyBlob(t *testing.T, keyType, namespace string, message []byte) []byte {
+	t.Helper()
+	const application = "ssh:"
+	const flags, counter = 0x01, 7
+	data := signedData(namespace, message)
+	app, msg := sha256.Sum256([]byte(application)), sha256.Sum256(data)
+	signed := append(app[:], flags)
+	signed = binary.BigEndian.AppendUint32(signed, counter)
+	signed = append(signed, msg[:]...)
+
+	pub := appendString(nil, []byte(keyType))
+	var value []byte
+	switch keyType {
+	case ssh.KeyAlgoSKED25519:
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub = appendString(pub, public)
+		value = ed25519.Sign(private, signed)
+	case ssh.KeyAlgoSKECDSA256:
+		private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		point, err := private.PublicKey.ECDH()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub = appendString(appendString(pub, []byte("nistp256")), point.Bytes())
+		digest := sha256.Sum256(signed)
+		r, s, err := ecdsa.Sign(rand.Reader, private, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		value = ssh.Marshal(struct{ R, S *big.Int }{r, s})
+	default:
+		t.Fatalf("not a security key type: %s", keyType)
+	}
+	pub = appendString(pub, []byte(application))
+	rest := binary.BigEndian.AppendUint32([]byte{flags}, counter)
+
+	parsed, err := ssh.ParsePublicKey(pub)
+	if err != nil || parsed.Type() != keyType {
+		t.Fatalf("control: the security key does not parse as %s: %v", keyType, err)
+	}
+	if err := parsed.Verify(data, &ssh.Signature{Format: keyType, Blob: value, Rest: rest}); err != nil {
+		t.Fatalf("control: the security key signature does not verify on its own: %v", err)
+	}
+
+	b := []byte(sigMagic)
+	b = binary.BigEndian.AppendUint32(b, sigVersion)
+	b = appendString(b, pub)
+	b = appendString(b, []byte(namespace))
+	b = appendString(b, nil)
+	b = appendString(b, []byte(sigHash))
+	return appendString(b, append(appendString(appendString(nil, []byte(keyType)), value), rest...))
 }
 
 // signRaw signs arbitrary bytes as if they were valid content: the

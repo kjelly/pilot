@@ -2,8 +2,10 @@ package approvalsig
 
 import (
 	"bytes"
+	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ func TestCanonicalApprovalIsTheDocumentedText(t *testing.T) {
 		"not-before=2026-12-29T05:00:00Z\n" +
 		"expires=2026-12-29T09:00:00Z\n" +
 		"max-uses=3\n" +
+		"attachments=-\n" +
 		"nonce=101112131415161718191a1b1c1d1e1f\n"
 	if got != want {
 		t.Fatalf("canonical text:\n%s\nwant:\n%s", got, want)
@@ -36,6 +39,7 @@ func TestCanonicalApprovalIsTheDocumentedText(t *testing.T) {
 		"not-before=-\n" +
 		"expires=2026-12-29T09:00:00Z\n" +
 		"max-uses=-\n" +
+		"attachments=-\n" +
 		"nonce=000102030405060708090a0b0c0d0e0f\n"
 	if got != want {
 		t.Fatalf("canonical text:\n%s\nwant:\n%s", got, want)
@@ -64,6 +68,8 @@ func TestCanonicalRoundTrip(t *testing.T) {
 			a.Operations.Names = sorted(a.Operations.Names)
 			a.Components.Names = sorted(a.Components.Names)
 			a.Hosts.Names = sorted(a.Hosts.Names)
+			a.Attachments = slices.Clone(a.Attachments)
+			slices.SortFunc(a.Attachments, func(x, y Attachment) int { return strings.Compare(x.encode(), y.encode()) })
 			if !reflect.DeepEqual(back, a) {
 				t.Fatalf("parsed = %+v, want %+v", back, a)
 			}
@@ -124,6 +130,32 @@ func TestMarshalRefusesWhatTheFormatForbids(t *testing.T) {
 		"plan id on a scope approval":        func(a *Approval) { a.PlanID = "plan-1" },
 		"plan digest on a scope approval":    func(a *Approval) { a.PlanDigest = testDigest },
 		"one-time approval bound to a scope": func(a *Approval) { a.Type = TypeOneTime; a.MaxUses = 0 },
+		"attachment without a kind":          func(a *Approval) { a.Attachments = []Attachment{{SHA256: digestA}} },
+		"attachment with an uppercase kind":  func(a *Approval) { a.Attachments = []Attachment{{Kind: "SSH-key", SHA256: digestA}} },
+		"attachment kind with a colon":       func(a *Approval) { a.Attachments = []Attachment{{Kind: "ssh:key", SHA256: digestA}} },
+		"attachment kind with a comma":       func(a *Approval) { a.Attachments = []Attachment{{Kind: "ssh,key", SHA256: digestA}} },
+		"attachment without a digest":        func(a *Approval) { a.Attachments = []Attachment{{Kind: "ssh-key"}} },
+		"attachment with a short digest":     func(a *Approval) { a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestA[:63]}} },
+		"attachment with a long digest":      func(a *Approval) { a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestA + "0"}} },
+		"attachment with an uppercase digest": func(a *Approval) {
+			a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: strings.ToUpper(digestA)}}
+		},
+		"attachment digest with its algorithm": func(a *Approval) {
+			a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: "sha256:" + digestA}}
+		},
+		"attachment digest with a line feed": func(a *Approval) {
+			a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestA[:32] + "\nnonce=" + digestA[:25]}}
+		},
+		"attachment kind listed twice": func(a *Approval) {
+			a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestA}, {Kind: "ssh-key", SHA256: digestB}}
+		},
+		"more attachments than the limit": func(a *Approval) { a.Attachments = manyAttachments(MaxAttachments + 1) },
+	}
+	// Positive control for the limit: exactly MaxAttachments is accepted.
+	full := periodScope()
+	full.Attachments = manyAttachments(MaxAttachments)
+	if _, err := full.MarshalCanonical(); err != nil {
+		t.Fatalf("control: %d attachments refused: %v", MaxAttachments, err)
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -208,6 +240,35 @@ func TestParseRefusesEverythingButTheCanonicalForm(t *testing.T) {
 		{"format version 0", strings.Replace(s(scope), "pilot-approval-v1\n", "pilot-approval-v0\n", 1), CodeFormatVersionUnsupported},
 		{"format version 10", strings.Replace(s(scope), "pilot-approval-v1\n", "pilot-approval-v10\n", 1), CodeFormatVersionUnsupported},
 		{"revocation header", strings.Replace(s(scope), "pilot-approval-v1\n", "pilot-revocation-v1\n", 1), CodeNamespaceMismatch},
+		{"header of a purpose that is not on the table", strings.Replace(s(scope), "pilot-approval-v1\n", "pilot-power-v1\n", 1), CodeMalformed},
+		{"attachments line missing", s(dropLine(t, scope, "attachments")), CodeMalformed},
+		{"attachments empty", s(replaceLine(t, scope, "attachments", "")), CodeFieldInvalid},
+		{"attachments after the nonce", s(dropLine(t, scope, "attachments")) + "attachments=-\n", CodeMalformed},
+		{"attachments is the wildcard", s(replaceLine(t, scope, "attachments", "*")), CodeFieldInvalid},
+		{"attachment without a digest algorithm", s(replaceLine(t, scope, "attachments", "ssh-key:"+digestA)), CodeFieldInvalid},
+		{"attachment with sha512", s(replaceLine(t, scope, "attachments", "ssh-key:sha512:"+digestA+digestA)), CodeFieldInvalid},
+		{"attachment with sha1", s(replaceLine(t, scope, "attachments", "ssh-key:sha1:"+digestA[:40])), CodeFieldInvalid},
+		{"attachment algorithm in upper case", s(replaceLine(t, scope, "attachments", "ssh-key:SHA256:"+digestA)), CodeFieldInvalid},
+		{"attachment digest in upper case", s(replaceLine(t, scope, "attachments", "ssh-key:sha256:"+strings.ToUpper(digestA))), CodeFieldInvalid},
+		{"attachment digest too short", s(replaceLine(t, scope, "attachments", "ssh-key:sha256:"+digestA[:62])), CodeFieldInvalid},
+		{"attachment kind in upper case", s(replaceLine(t, scope, "attachments", "SSH-key:sha256:"+digestA)), CodeFieldInvalid},
+		{"attachment kind missing", s(replaceLine(t, scope, "attachments", ":sha256:"+digestA)), CodeFieldInvalid},
+		{"attachment with a fourth part", s(replaceLine(t, scope, "attachments", "ssh-key:sha256:"+digestA+":x")), CodeFieldInvalid},
+		{"attachment kind twice", s(replaceLine(t, scope, "attachments", "ssh-key:sha256:"+digestA+",ssh-key:sha256:"+digestB)), CodeFieldInvalid},
+		{"attachments not sorted", s(replaceLine(t, scope, "attachments", "ssh-key:sha256:"+digestA+",age-key:sha256:"+digestB)), CodeMalformed},
+		{"attachments with an empty entry", s(replaceLine(t, scope, "attachments", "ssh-key:sha256:"+digestA+",")), CodeFieldInvalid},
+		{"nine attachments", s(replaceLine(t, scope, "attachments", encodeList(manyAttachments(MaxAttachments+1)))), CodeFieldInvalid},
+	}
+	// Positive controls for the attachment cases: the same line shapes with
+	// valid values parse.
+	for _, v := range []string{
+		"ssh-key:sha256:" + digestA,
+		"age-key:sha256:" + digestB + ",ssh-key:sha256:" + digestA,
+		encodeList(manyAttachments(MaxAttachments)),
+	} {
+		if _, err := ParseApproval(replaceLine(t, scope, "attachments", v)); err != nil {
+			t.Fatalf("control attachments=%s: %v", v, err)
+		}
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -236,7 +297,7 @@ func TestApprovalIDIsStableAndCoversEveryField(t *testing.T) {
 		t.Fatalf("the same content gave two ids: %s, %s", id, again)
 	}
 	// Pinned: this value is also in testdata/vectors.json.
-	const pinned = "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+	const pinned = "apr-8dc18868345c4355473cca57f14e09d4826b3643"
 	if id != pinned {
 		t.Fatalf("id of the period-scope sample is %s, was %s: the signed bytes or the id rule changed", id, pinned)
 	}
@@ -251,6 +312,14 @@ func TestApprovalIDIsStableAndCoversEveryField(t *testing.T) {
 		"expires":          func(a *Approval) { a.Expires = a.Expires.Add(time.Second) },
 		"max-uses":         func(a *Approval) { a.MaxUses++ },
 		"nonce only":       func(a *Approval) { a.Nonce = "101112131415161718191a1b1c1d1e10" },
+		"attachments only": func(a *Approval) { a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestA}} },
+		"attachment digest only": func(a *Approval) {
+			a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestB}}
+		},
+		"attachment kind only": func(a *Approval) { a.Attachments = []Attachment{{Kind: "age-key", SHA256: digestA}} },
+		"a second attachment": func(a *Approval) {
+			a.Attachments = []Attachment{{Kind: "ssh-key", SHA256: digestA}, {Kind: "age-key", SHA256: digestB}}
+		},
 	}
 	seen := map[string]string{id: "unchanged"}
 	for name, mutate := range changes {
@@ -283,6 +352,110 @@ func TestApprovalIDIsStableAndCoversEveryField(t *testing.T) {
 	if same, _ := c.ID(); same != id {
 		t.Fatalf("list order changed the id")
 	}
+	d, e := oneTimeAttached(), oneTimeAttached()
+	slices.Reverse(e.Attachments)
+	did, _ := d.ID()
+	if eid, err := e.ID(); err != nil || eid != did {
+		t.Fatalf("attachment order changed the id: %s, %s (%v)", did, eid, err)
+	}
+}
+
+var (
+	digestA = AttachmentOf("x", testCiphertext).SHA256
+	digestB = AttachmentOf("x", testCiphertext2).SHA256
+)
+
+// manyAttachments returns n attachments of n different kinds.
+func manyAttachments(n int) []Attachment {
+	out := make([]Attachment, n)
+	for i := range out {
+		out[i] = Attachment{Kind: "kind-" + strconv.Itoa(i), SHA256: digestA}
+	}
+	return out
+}
+
+// encodeList writes a list of valid attachments the canonical way, also
+// when it is longer than the format allows.
+func encodeList(list []Attachment) string {
+	items := make([]string, len(list))
+	for i, at := range list {
+		items[i] = at.encode()
+	}
+	slices.Sort(items)
+	return strings.Join(items, ",")
+}
+
+func TestAttachmentsCanonicalText(t *testing.T) {
+	got := string(mustCanonical(t, oneTimeAttached()))
+	// Sorted by byte value of the whole entry, whatever order they were
+	// given in; the digest is the SHA-256 of the ciphertext.
+	want := "attachments=secrets-decryption-key:sha256:" + digestB + ",ssh-deploy-key:sha256:" + digestA + "\n" +
+		"nonce=404142434445464748494a4b4c4d4e4f\n"
+	if !strings.HasSuffix(got, "max-uses=-\n"+want) {
+		t.Fatalf("canonical text:\n%s\nwant it to end with:\n%s", got, want)
+	}
+	// "-" (0x2d) sorts before ":" (0x3a): the order is that of the entries
+	// as written, not of the kinds alone.
+	a := periodScope()
+	a.Attachments = []Attachment{{Kind: "key", SHA256: digestA}, {Kind: "key-2", SHA256: digestA}}
+	if got := string(mustCanonical(t, a)); !strings.Contains(got, "attachments=key-2:sha256:"+digestA+",key:sha256:"+digestA+"\n") {
+		t.Fatalf("entries are not in byte order:\n%s", got)
+	}
+	// A revocation has no such field.
+	id, _ := periodScope().ID()
+	rb, _ := Revocation{ApprovalID: id, Environment: "prod", Time: t0}.MarshalCanonical()
+	if strings.Contains(string(rb), "attachments") {
+		t.Fatalf("a revocation carries an attachments field:\n%s", rb)
+	}
+	_, err := ParseRevocation(append(rb, "attachments=-\n"...))
+	wantCode(t, err, CodeMalformed)
+}
+
+func TestAttachmentMatchesItsCiphertextOnly(t *testing.T) {
+	at := AttachmentOf("ssh-deploy-key", testCiphertext)
+	if at.SHA256 != "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345" {
+		t.Fatalf("AttachmentOf digest = %s", at.SHA256)
+	}
+	if !at.Matches(testCiphertext) {
+		t.Fatalf("the attachment does not match its own ciphertext")
+	}
+	flipped := slices.Clone(testCiphertext)
+	flipped[len(flipped)-1] ^= 1
+	for name, other := range map[string][]byte{
+		"another ciphertext": testCiphertext2, "one bit flipped": flipped,
+		"truncated": testCiphertext[:len(testCiphertext)-1], "empty": nil,
+	} {
+		if at.Matches(other) {
+			t.Fatalf("the attachment matches %s", name)
+		}
+	}
+	// A digest that is not what the format writes never matches, also not
+	// the bytes it would otherwise stand for.
+	for name, bad := range map[string]string{
+		"empty": "", "upper case": strings.ToUpper(at.SHA256), "short": at.SHA256[:62],
+		"with algorithm": "sha256:" + at.SHA256, "not hexadecimal": strings.Repeat("z", 64),
+	} {
+		if (Attachment{Kind: at.Kind, SHA256: bad}).Matches(testCiphertext) {
+			t.Fatalf("a digest that is %s matches", name)
+		}
+	}
+	// The digest is found through the verified approval, by kind.
+	v, err := VerifyApproval(mustSign(t, oneTimeAttached()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Attachments) != 2 || v.Attachments[1].Kind != "ssh-deploy-key" || !v.Attachments[1].Matches(testCiphertext) || v.Attachments[0].Matches(testCiphertext) {
+		t.Fatalf("verified attachments = %+v", v.Attachments)
+	}
+}
+
+func mustSign(t *testing.T, a Approval) string {
+	t.Helper()
+	token, err := SignApproval(key("ed25519").signer, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
 }
 
 func TestNewNonceIsValidAndFresh(t *testing.T) {
@@ -360,5 +533,38 @@ func TestRevocationCanonical(t *testing.T) {
 			_, err := ParseRevocation([]byte(c.in))
 			wantCode(t, err, c.code)
 		})
+	}
+}
+
+// The examples in the format document are real: each one is accepted as it
+// is printed, and between them they show an approval without attachments
+// and one with.
+func TestDocumentedExamplesAreValid(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/approval-signature-format.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var with, without int
+	for _, block := range strings.Split(string(doc), "```text\n")[1:] {
+		text, _, _ := strings.Cut(block, "```")
+		if !strings.HasPrefix(text, NamespaceApproval+"\n") {
+			continue
+		}
+		a, err := ParseApproval([]byte(text))
+		if err != nil {
+			t.Errorf("a documented example is refused: %v\n%s", err, text)
+			continue
+		}
+		if len(a.Attachments) == 0 {
+			without++
+			continue
+		}
+		with++
+		if !a.Attachments[0].Matches(testCiphertext) {
+			t.Errorf("the documented attachment digest is not that of the test ciphertext")
+		}
+	}
+	if with != 1 || without != 1 {
+		t.Fatalf("documented approval examples: %d with attachments, %d without; want one of each", with, without)
 	}
 }

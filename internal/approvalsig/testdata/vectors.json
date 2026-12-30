@@ -14,8 +14,33 @@
         "expires": "2026-12-29T09:00:00Z",
         "nonce": "000102030405060708090a0b0c0d0e0f"
       },
-      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
-      "approval_id": "apr-8d0e590841cff63aacebd057e90f8752e9c72d10"
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
+      "approval_id": "apr-a7cfb1383e460f435c388c27dee027016cf7afa2"
+    },
+    {
+      "name": "one-time-with-two-attachments",
+      "kind": "approval",
+      "fields": {
+        "type": "one-time",
+        "binding": "plan",
+        "environment": "prod",
+        "plan_id": "plan-20261229-0001",
+        "plan_digest": "sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd",
+        "expires": "2026-12-29T09:00:00Z",
+        "attachments": [
+          {
+            "kind": "secrets-decryption-key",
+            "sha256": "c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d"
+          },
+          {
+            "kind": "ssh-deploy-key",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          }
+        ],
+        "nonce": "404142434445464748494a4b4c4d4e4f"
+      },
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=secrets-decryption-key:sha256:c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d,ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=404142434445464748494a4b4c4d4e4f\n",
+      "approval_id": "apr-ae7329214f561002d90bf919a6c9525ef86886c7"
     },
     {
       "name": "period-plan",
@@ -31,8 +56,59 @@
         "max_uses": 2,
         "nonce": "303132333435363738393a3b3c3d3e3f"
       },
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0002\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=2\nnonce=303132333435363738393a3b3c3d3e3f\n",
-      "approval_id": "apr-fa35906ac0f9cdbed410f6906099b5d37aa80d16"
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0002\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=2\nattachments=-\nnonce=303132333435363738393a3b3c3d3e3f\n",
+      "approval_id": "apr-ccb79751c36a5b429f338d812381f77ee3d278ed"
+    },
+    {
+      "name": "period-plan-with-the-most-attachments",
+      "kind": "approval",
+      "fields": {
+        "type": "period",
+        "binding": "plan",
+        "environment": "prod",
+        "plan_id": "plan-20261229-0002",
+        "plan_digest": "sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd",
+        "not_before": "2026-12-29T05:00:00Z",
+        "expires": "2026-12-29T09:00:00Z",
+        "max_uses": 2,
+        "attachments": [
+          {
+            "kind": "kind-0",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-1",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-2",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-3",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-4",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-5",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-6",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          },
+          {
+            "kind": "kind-7",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          }
+        ],
+        "nonce": "303132333435363738393a3b3c3d3e3f"
+      },
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0002\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=2\nattachments=kind-0:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-1:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-2:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-3:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-4:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-5:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-6:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-7:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=303132333435363738393a3b3c3d3e3f\n",
+      "approval_id": "apr-d5bfb37460c77be2c9a4da45016126229c932723"
     },
     {
       "name": "period-scope",
@@ -64,8 +140,8 @@
         "max_uses": 3,
         "nonce": "101112131415161718191a1b1c1d1e1f"
       },
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "period-scope-all-operations-one-component",
@@ -91,8 +167,47 @@
         "expires": "2026-12-29T09:00:00Z",
         "nonce": "101112131415161718191a1b1c1d1e1f"
       },
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=*\ncomponents=ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-484a72e7624e42af190051a02558fc939caa894f"
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=*\ncomponents=ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-cd26bba288530bbbf03bbbd4f309193b8ca43fec"
+    },
+    {
+      "name": "period-scope-with-one-attachment",
+      "kind": "approval",
+      "fields": {
+        "type": "period",
+        "binding": "scope",
+        "environment": "prod",
+        "operations": {
+          "names": [
+            "apply",
+            "preview"
+          ]
+        },
+        "components": {
+          "names": [
+            "host-monitoring",
+            "ntp"
+          ]
+        },
+        "hosts": {
+          "names": [
+            "db-1.example.test",
+            "web-1.example.test"
+          ]
+        },
+        "not_before": "2026-12-29T05:00:00Z",
+        "expires": "2026-12-29T09:00:00Z",
+        "max_uses": 3,
+        "attachments": [
+          {
+            "kind": "ssh-deploy-key",
+            "sha256": "419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345"
+          }
+        ],
+        "nonce": "505152535455565758595a5b5c5d5e5f"
+      },
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=505152535455565758595a5b5c5d5e5f\n",
+      "approval_id": "apr-293eef456a81b832e61637bbf5e532fdafcbda1c"
     },
     {
       "name": "period-wildcard",
@@ -113,8 +228,8 @@
         "expires": "2026-12-29T09:00:00Z",
         "nonce": "202122232425262728292a2b2c2d2e2f"
       },
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
-      "approval_id": "apr-03ee6dc10b845b4c6843919834d5088b4aa2f9f6"
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
+      "approval_id": "apr-e44140cda3efaeff6002034575e48d819df70a15"
     },
     {
       "name": "period-wildcard-with-not-before-and-one-use",
@@ -137,157 +252,229 @@
         "max_uses": 1,
         "nonce": "202122232425262728292a2b2c2d2e2f"
       },
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=1\nnonce=202122232425262728292a2b2c2d2e2f\n",
-      "approval_id": "apr-e3e022668a65681592740b1382c92fc407f87aaf"
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=1\nattachments=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
+      "approval_id": "apr-0829c02a52dba4f4e75ed7bf11c603d2154a5c9e"
     },
     {
       "name": "revocation",
       "kind": "revocation",
       "fields": {
         "environment": "prod",
-        "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa",
+        "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643",
         "time": "2026-12-29T05:00:00Z"
       },
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     }
   ],
   "invalid_canonical": [
     {
       "name": "expiry line missing",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "malformed"
     },
     {
       "name": "expiry is the none marker",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=-\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=-\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "expiry not in UTC",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T17:00:00+08:00\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T17:00:00+08:00\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "expiry not after not-before",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T05:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T05:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "wildcard components written as an empty list",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "wildcard operations written as an empty list",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "wildcard hosts written as an empty list",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "components line missing",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "malformed"
     },
     {
       "name": "hosts line missing",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "malformed"
     },
     {
       "name": "wildcard mixed with a name",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=*,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=*,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "list not sorted",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=ntp,host-monitoring\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=ntp,host-monitoring\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "malformed"
     },
     {
       "name": "max-uses with a leading zero",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=03\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=03\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "malformed"
     },
     {
       "name": "max-uses zero",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=0\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=0\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "max-uses on a one-time approval",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=1\nnonce=000102030405060708090a0b0c0d0e0f\n",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=1\nattachments=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
       "code": "field_invalid"
     },
     {
       "name": "one-time approval bound to a scope",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "field_invalid"
     },
     {
       "name": "CRLF line ends",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\r\ntype=period\r\nbinding=scope\r\nenvironment=prod\r\noperations=apply,preview\r\ncomponents=host-monitoring,ntp\r\nhosts=db-1.example.test,web-1.example.test\r\nnot-before=2026-12-29T05:00:00Z\r\nexpires=2026-12-29T09:00:00Z\r\nmax-uses=3\r\nnonce=101112131415161718191a1b1c1d1e1f\r\n",
+      "canonical": "pilot-approval-v1\r\ntype=period\r\nbinding=scope\r\nenvironment=prod\r\noperations=apply,preview\r\ncomponents=host-monitoring,ntp\r\nhosts=db-1.example.test,web-1.example.test\r\nnot-before=2026-12-29T05:00:00Z\r\nexpires=2026-12-29T09:00:00Z\r\nmax-uses=3\r\nattachments=-\r\nnonce=101112131415161718191a1b1c1d1e1f\r\n",
       "code": "malformed"
     },
     {
       "name": "no final line feed",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f",
       "code": "malformed"
     },
     {
       "name": "unknown extra field",
       "kind": "approval",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\ncomment=x\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\ncomment=x\n",
       "code": "malformed"
     },
     {
       "name": "format version 2",
       "kind": "approval",
-      "canonical": "pilot-approval-v2\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v2\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "format_version_unsupported"
     },
     {
       "name": "revocation content offered as an approval",
       "kind": "approval",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n",
       "code": "namespace_mismatch"
     },
     {
       "name": "approval content offered as a revocation",
       "kind": "revocation",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
       "code": "namespace_mismatch"
     },
     {
       "name": "revocation with an approval id prefix",
       "kind": "revocation",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n",
       "code": "field_invalid"
     },
     {
       "name": "revocation without a time",
       "kind": "revocation",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\n",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\n",
+      "code": "malformed"
+    },
+    {
+      "name": "attachments line missing",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "malformed"
+    },
+    {
+      "name": "attachments empty instead of the none marker",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachments after the nonce",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\nattachments=-\n",
+      "code": "malformed"
+    },
+    {
+      "name": "attachment digest in upper case",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:sha256:419F0475B01D55F0BB4D386601F76B4A9649D23D56FDAD151BD0F1F4B75DA345\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachment kind in upper case",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=SSH-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachment with sha512",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:sha512:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachment without a digest algorithm",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachment digest one character short",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da34\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachment kind listed twice",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,ssh-deploy-key:sha256:c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachments not sorted",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,secrets-decryption-key:sha256:c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "malformed"
+    },
+    {
+      "name": "nine attachments",
+      "kind": "approval",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=kind-0:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-1:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-2:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-3:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-4:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-5:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-6:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-7:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345,kind-8:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachments on a revocation",
+      "kind": "revocation",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\nattachments=-\n",
       "code": "malformed"
     }
   ],
@@ -296,175 +483,205 @@
       "name": "one-time signed by pilot with ed25519",
       "kind": "approval",
       "key_type": "ssh-ed25519",
-      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPSe9phPWA0O4pc3kg1xttUuZmAoABf2cRVAvwPZrFqT",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBR9gXGs6fYziutVBHbMU62uUn7hfCcvj4HfswbEbCfB",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA656q6peaKNJlqL1k-tnuBUgp2aAU9Rk4P2teFN0PelkFjbJiZG43t45vrH7CDmctya4IhU5cxIDsqtkYFXDFBg",
-      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
-      "approval_id": "apr-8d0e590841cff63aacebd057e90f8752e9c72d10"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MDAwMTAyMDMwNDA1MDYwNzA4MDkwYTBiMGMwZDBlMGYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAiA9mOYmozBUObPuKtE-1-N9S5-SGw7ljgZIlTrpqgmeu-hriq8s27YA3vwV5JPNYSthCI_Qtv7COgNDq52soBA",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
+      "approval_id": "apr-a7cfb1383e460f435c388c27dee027016cf7afa2"
     },
     {
       "name": "period-scope signed by pilot with ed25519",
       "kind": "approval",
       "key_type": "ssh-ed25519",
-      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPSe9phPWA0O4pc3kg1xttUuZmAoABf2cRVAvwPZrFqT",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBR9gXGs6fYziutVBHbMU62uUn7hfCcvj4HfswbEbCfB",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "period-wildcard signed by pilot with ed25519",
       "kind": "approval",
       "key_type": "ssh-ed25519",
-      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPSe9phPWA0O4pc3kg1xttUuZmAoABf2cRVAvwPZrFqT",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBR9gXGs6fYziutVBHbMU62uUn7hfCcvj4HfswbEbCfB",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9Kgpjb21wb25lbnRzPSoKaG9zdHM9Kgpub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTIwMjEyMjIzMjQyNTI2MjcyODI5MmEyYjJjMmQyZTJmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA5jDWgcDAgdUbXg20PzLo0MA8voXL_LghflVabQo5RkDyLc_MFSqTJsAUV3dfOb5xKbPJMnUmtHUXITMQJ7YDAQ",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
-      "approval_id": "apr-03ee6dc10b845b4c6843919834d5088b4aa2f9f6"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9Kgpjb21wb25lbnRzPSoKaG9zdHM9Kgpub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MjAyMTIyMjMyNDI1MjYyNzI4MjkyYTJiMmMyZDJlMmYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABARYijURK_Pp9ChYdwVY6VpUeoAkLNFRtqm4VI-6KtgoSIP2Y9LpdDLNiU_QPW2DUgGt02SbxENZtTYjiSBMkuAg",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
+      "approval_id": "apr-e44140cda3efaeff6002034575e48d819df70a15"
+    },
+    {
+      "name": "one-time-with-two-attachments signed by pilot with ed25519",
+      "kind": "approval",
+      "key_type": "ssh-ed25519",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBR9gXGs6fYziutVBHbMU62uUn7hfCcvj4HfswbEbCfB",
+      "signed_by": "pilot",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPXNlY3JldHMtZGVjcnlwdGlvbi1rZXk6c2hhMjU2OmMzM2RjMzA0NzlkYzMwNzg4MmZhOTNlMWYwYjZhNGJmZTRjOTYwYWY0ODBiNTAzZTI4YjIyYTk3MTU3ZmQzN2Qsc3NoLWRlcGxveS1rZXk6c2hhMjU2OjQxOWYwNDc1YjAxZDU1ZjBiYjRkMzg2NjAxZjc2YjRhOTY0OWQyM2Q1NmZkYWQxNTFiZDBmMWY0Yjc1ZGEzNDUKbm9uY2U9NDA0MTQyNDM0NDQ1NDY0NzQ4NDk0YTRiNGM0ZDRlNGYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAP2j_m8lsTL_ofC43UszqITptMMfYDhuMRDsBcUh7yeOY7qwE2xbrIUb_VqMKsGWTyQRihSPT6PlsO7JLl7lfCQ",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=secrets-decryption-key:sha256:c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d,ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=404142434445464748494a4b4c4d4e4f\n",
+      "approval_id": "apr-ae7329214f561002d90bf919a6c9525ef86886c7"
     },
     {
       "name": "revocation signed by pilot with ed25519",
       "kind": "revocation",
       "key_type": "ssh-ed25519",
-      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPSe9phPWA0O4pc3kg1xttUuZmAoABf2cRVAvwPZrFqT",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBR9gXGs6fYziutVBHbMU62uUn7hfCcvj4HfswbEbCfB",
       "signed_by": "pilot",
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEA6fAmV7TRP6warRXzi0hq5lnZNwR4OJfNbBJOWh-MSSGz-xvdBR1UX5bOvWr90A9JmPefw7NsKmlxWzOu8d4QF",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDclYTLOdO-jgDagcQQ_0X9y3etKc2sLIblQmeU9dH9gugYbuj2pYUYy-5WPJ5qlUSqfVzMEmon-YYTCzEENl0F",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     },
     {
       "name": "one-time signed by pilot with ecdsa-p256",
       "kind": "approval",
       "key_type": "ecdsa-sha2-nistp256",
-      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBB9GJsd25TAKEOGvU2/UN/j43Z1jk10HqedwtOhl+BvS/FixoT+OZDVPMtbFo/MMlSOSP8fjKDrsvbXQO64GyVw=",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGz4kepFpJHHLmTzyij4ZKbEQekKbj6YCAawBHalHKgPezxmFrFlMheyDtGXCPiZcHP3cO9Qa0Bcch/9MIGM0ik=",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmCg.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEH0Ymx3blMAoQ4a9Tb9Q3-PjdnWOTXQep53C06GX4G9L8WLGhP45kNU8y1sWj8wyVI5I_x-MoOuy9tdA7rgbJXAAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACB5oRrPcqc1Ifwl8bi8izHyzdUcDbh25AD70qVHkzsiAwAAACEA1GI9LOQPcw8tsXjx4etkSq7p0LDEt9WOVZ5bHFX3tHY",
-      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
-      "approval_id": "apr-8d0e590841cff63aacebd057e90f8752e9c72d10"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MDAwMTAyMDMwNDA1MDYwNzA4MDkwYTBiMGMwZDBlMGYK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEbPiR6kWkkccuZPPKKPhkpsRB6QpuPpgIBrAEdqUcqA97PGYWsWUyF7IO0ZcI-Jlwc_dw71BrQFxyH_0wgYzSKQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACAaHRlpZ_mw6BHjLZb9kZnUjrXwJfHmpzZiPm5cCmG-OwAAACEAtYbOF7Ivv9yQ2DD8zP1NXJIQpzypXypXbEslMn9ol3c",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
+      "approval_id": "apr-a7cfb1383e460f435c388c27dee027016cf7afa2"
     },
     {
       "name": "period-scope signed by pilot with ecdsa-p256",
       "kind": "approval",
       "key_type": "ecdsa-sha2-nistp256",
-      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBB9GJsd25TAKEOGvU2/UN/j43Z1jk10HqedwtOhl+BvS/FixoT+OZDVPMtbFo/MMlSOSP8fjKDrsvbXQO64GyVw=",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGz4kepFpJHHLmTzyij4ZKbEQekKbj6YCAawBHalHKgPezxmFrFlMheyDtGXCPiZcHP3cO9Qa0Bcch/9MIGM0ik=",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEH0Ymx3blMAoQ4a9Tb9Q3-PjdnWOTXQep53C06GX4G9L8WLGhP45kNU8y1sWj8wyVI5I_x-MoOuy9tdA7rgbJXAAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZQAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASgAAACEAuerYImi5WLjVPeXF7Rjb2NWk3ut1CFf1KNAT9T0W5gAAAAAhAKDjvcTsqTjVMg343YkNHeVwaCxV2e00aooO8DK1MOXc",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEbPiR6kWkkccuZPPKKPhkpsRB6QpuPpgIBrAEdqUcqA97PGYWsWUyF7IO0ZcI-Jlwc_dw71BrQFxyH_0wgYzSKQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAYwAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASAAAACBwidHtPPB2czUd-_CxHH9BiU77MxloUULiAkp16Fz7wwAAACAZpVnUzHoKQV-BuMQHmGzKGF7f7OqsGcgJv7g2MDf9CA",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "period-wildcard signed by pilot with ecdsa-p256",
       "kind": "approval",
       "key_type": "ecdsa-sha2-nistp256",
-      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBB9GJsd25TAKEOGvU2/UN/j43Z1jk10HqedwtOhl+BvS/FixoT+OZDVPMtbFo/MMlSOSP8fjKDrsvbXQO64GyVw=",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGz4kepFpJHHLmTzyij4ZKbEQekKbj6YCAawBHalHKgPezxmFrFlMheyDtGXCPiZcHP3cO9Qa0Bcch/9MIGM0ik=",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9Kgpjb21wb25lbnRzPSoKaG9zdHM9Kgpub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTIwMjEyMjIzMjQyNTI2MjcyODI5MmEyYjJjMmQyZTJmCg.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEH0Ymx3blMAoQ4a9Tb9Q3-PjdnWOTXQep53C06GX4G9L8WLGhP45kNU8y1sWj8wyVI5I_x-MoOuy9tdA7rgbJXAAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACEA6aIjf-Z5ZYWhyx1SeK3uIm2srOIfOGo_MHNOil0Ttk0AAAAgcRKb-ePPQpFjBkIUKYR4-RrbXZ6g6kZ3NjwGkT_A1kw",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
-      "approval_id": "apr-03ee6dc10b845b4c6843919834d5088b4aa2f9f6"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9Kgpjb21wb25lbnRzPSoKaG9zdHM9Kgpub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MjAyMTIyMjMyNDI1MjYyNzI4MjkyYTJiMmMyZDJlMmYK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEbPiR6kWkkccuZPPKKPhkpsRB6QpuPpgIBrAEdqUcqA97PGYWsWUyF7IO0ZcI-Jlwc_dw71BrQFxyH_0wgYzSKQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZQAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASgAAACEAmbNXHQYU_79rWKLnJTjEZB79WQ4EtlcD_Frprfl1nN0AAAAhAI9quK-z-2ij8QA0YFIP7M2bAO4sXwvyU35mKK6Genao",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
+      "approval_id": "apr-e44140cda3efaeff6002034575e48d819df70a15"
+    },
+    {
+      "name": "one-time-with-two-attachments signed by pilot with ecdsa-p256",
+      "kind": "approval",
+      "key_type": "ecdsa-sha2-nistp256",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGz4kepFpJHHLmTzyij4ZKbEQekKbj6YCAawBHalHKgPezxmFrFlMheyDtGXCPiZcHP3cO9Qa0Bcch/9MIGM0ik=",
+      "signed_by": "pilot",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPXNlY3JldHMtZGVjcnlwdGlvbi1rZXk6c2hhMjU2OmMzM2RjMzA0NzlkYzMwNzg4MmZhOTNlMWYwYjZhNGJmZTRjOTYwYWY0ODBiNTAzZTI4YjIyYTk3MTU3ZmQzN2Qsc3NoLWRlcGxveS1rZXk6c2hhMjU2OjQxOWYwNDc1YjAxZDU1ZjBiYjRkMzg2NjAxZjc2YjRhOTY0OWQyM2Q1NmZkYWQxNTFiZDBmMWY0Yjc1ZGEzNDUKbm9uY2U9NDA0MTQyNDM0NDQ1NDY0NzQ4NDk0YTRiNGM0ZDRlNGYK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEbPiR6kWkkccuZPPKKPhkpsRB6QpuPpgIBrAEdqUcqA97PGYWsWUyF7IO0ZcI-Jlwc_dw71BrQFxyH_0wgYzSKQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACAkRUegL1rgdtb-bHfbt4ufOKMw8wwZHLZ49UBFAp4rVQAAACEA5tVFEgkbna1B2aITetRTrZI2a7FtzJ4GuXM8vUE-JWw",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=secrets-decryption-key:sha256:c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d,ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=404142434445464748494a4b4c4d4e4f\n",
+      "approval_id": "apr-ae7329214f561002d90bf919a6c9525ef86886c7"
     },
     {
       "name": "revocation signed by pilot with ecdsa-p256",
       "kind": "revocation",
       "key_type": "ecdsa-sha2-nistp256",
-      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBB9GJsd25TAKEOGvU2/UN/j43Z1jk10HqedwtOhl+BvS/FixoT+OZDVPMtbFo/MMlSOSP8fjKDrsvbXQO64GyVw=",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGz4kepFpJHHLmTzyij4ZKbEQekKbj6YCAawBHalHKgPezxmFrFlMheyDtGXCPiZcHP3cO9Qa0Bcch/9MIGM0ik=",
       "signed_by": "pilot",
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEH0Ymx3blMAoQ4a9Tb9Q3-PjdnWOTXQep53C06GX4G9L8WLGhP45kNU8y1sWj8wyVI5I_x-MoOuy9tdA7rgbJXAAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAABkAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABJAAAAIQCSFkmYQFqjGvrytw711mqjugDqAPqtJu7TeUohhhe4ggAAACA9LOYgqOlZe1pUPJ9EMezUTuL5UR3p-x5RiiwxDEPYjA",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEbPiR6kWkkccuZPPKKPhkpsRB6QpuPpgIBrAEdqUcqA97PGYWsWUyF7IO0ZcI-Jlwc_dw71BrQFxyH_0wgYzSKQAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAABkAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABJAAAAIGxeZ1US9b53Dpdreu7Dv4IR37EztqWfkBb97KFGoqhAAAAAIQCsTr3POb9E30sdiVxGEBo-5BAyNkzSNm3Y_FWzpMvyZw",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     },
     {
       "name": "one-time signed by pilot with rsa-3072",
       "kind": "approval",
       "key_type": "ssh-rsa",
-      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDL5qBVgPbUuIiSqg+vB1NiII5EWHAOy4euy2SBSEUhK8wNgyWT4h+n8YX2tLwIBVsgoXtAjupmp7IgRjGyiOZQfo+yPuErGUSvgWEkFeE7s9JjLBgo/lgv4qwVMVGjwcjyOvbNDEoJblCMOIQ5iQjs5c89+kYJBdgMS1NR11DnLor3Y0+Ww7WvA0FdEpgd61CCf1wVQWUEMW6P83vO6lNZDwfX0dEyhsdd/KiVilwffbx+R1TJy4b2JyrYlH/lvMNlYbpZ/EqqipLF3vBCDfkPXsta8+cJZWklBFc60OhsvOmESe08/enVuNeSHT0b3n9RXluvkwka5SoxfOCa8gub3oW1Y5lwvtZFQ5hxolfjF9T4MyFP1Q/IxBpwx8fIrN0ZcvWmcQHPyx4J+ejygRPIWuLp2ovVkJeNJ7KuK/mucWmz1yEY9AuiC5VOS2w2n28lgjEuK6Wi+Mw1zmUdIXZEOSo8ulfb+yrDHaG8nX2+gA5WGmYeodSvbtUxCOPR8L8=",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4yrjWcXd/ZyC1SMseq+4dXYQ5Sa3l7cPFSpSCvt/uZNwQBDASRxoymUqXoXBEKi5jy8bcWTImGhz8/3OWF1EZj3RJ7wYLAFZqiDi1KDZ3nhwtX6mpVSXsb64xbayLeSnZ/9EiAszlQmY8tPSewq9697Ti/fXQvrNuWjr30i2BZj/fzeANRgicpxJJFJAgsEh17996xgZ1bUznKXvveopUy/WRMFdfL3WlzWDhnAnjxPzkTXP36Ub118O5Dd3GJzXV6zQMl6s9fzLBRKN80TS87xj8dKU7hak/r1jJb4BasIF3OKG96MQskN2Jb0FTkIqokQsorqdR2H0NBQBO/1ncQwWwPz54m6rbGqBgTQADmdl2WJmkLPPNsBJhey0++dCcZsfbbcaP7pE0GuzCSPa2XoCQdnOi8VNr0diUg3mJBI2mCwQv1Xx40wPgyUb2xAinRVoYnLPu2/uDFKr/SRbT25JSkJiG3qq3eTa/CBl/LJbrbeZQnQ037g2eOpDTKoE=",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmCg.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMvmoFWA9tS4iJKqD68HU2IgjkRYcA7Lh67LZIFIRSErzA2DJZPiH6fxhfa0vAgFWyChe0CO6mansiBGMbKI5lB-j7I-4SsZRK-BYSQV4Tuz0mMsGCj-WC_irBUxUaPByPI69s0MSgluUIw4hDmJCOzlzz36RgkF2AxLU1HXUOcuivdjT5bDta8DQV0SmB3rUIJ_XBVBZQQxbo_ze87qU1kPB9fR0TKGx138qJWKXB99vH5HVMnLhvYnKtiUf-W8w2Vhuln8SqqKksXe8EIN-Q9ey1rz5wllaSUEVzrQ6Gy86YRJ7Tz96dW415IdPRvef1FeW6-TCRrlKjF84JryC5vehbVjmXC-1kVDmHGiV-MX1PgzIU_VD8jEGnDHx8is3Rly9aZxAc_LHgn56PKBE8ha4unai9WQl40nsq4r-a5xabPXIRj0C6ILlU5LbDafbyWCMS4rpaL4zDXOZR0hdkQ5Kjy6V9v7KsMdobydfb6ADlYaZh6h1K9u1TEI49HwvwAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGAuaJdmEQ5nFaUZSqXhRixXNvyRjdRn7TYqp39qEPUKZQYgcM0cS17IfCkEGCQdjA1ibsm4nDMybe2ZTmUBquEs0pwR0rLdUj2tXgGohSjRW7OWjOuyGDZe4qKRGxNU_cbAE0CQakS3MJEPF0RRF1Fcn58bV4_SwW5zUfZWFduVEOAzVJrdwiy8OuBXamDvFYsliSQ6MHED7q6DkySnLmycmGMPdwXiKbSPTWhv22FgEd1f7dnDUB3h-oUdQOjYgrpSR9xqdJO7NBk6uAfeT8qXxR8-g0mVP7WOjoW3-ZkZAxfmmeWlzldatzl6X_x_PdH3JpgnWqtAt3aSRL7c1oBBEmoy0l1mVy65y8mEkLCBoaG8GeD7jZWekfbIjbpHSCDdGFmT-YwP96BR9oZIUe5KjA_gGpJccz2JtGfMXLVWprxuPlSD48g0jfCQijpWP4QG6k_nFjUgH-r--7mSOU2D9kXMjklJHXBU5PFNdBcb8Z4wVhozfzNbzhtNtgGxvpM",
-      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
-      "approval_id": "apr-8d0e590841cff63aacebd057e90f8752e9c72d10"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MDAwMTAyMDMwNDA1MDYwNzA4MDkwYTBiMGMwZDBlMGYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGAbqhAdKW37YI1PzgpeBakSVjLOrYmqJ9_KNJ01IzUCMoqyvQ9PwBVX6LXd6Gn8ms57NH2Lym--3EFdz4AQsOrgSGcLW-aOMdoTKjAllgiMEVGgHNUcxWrhh018iQfjoiQbTo5mys2v4M2SydNxTu-K-GcIG-CTF58akOJdcF74YII71zMhSpkWTChlgui_jn4gUYJ4AmKBlr3hdCtPe_oApNFWYlvH_1wp3CM28Qbd7x1rssbRvAgWlwjWnN8xh3XQnYQnyvUEo5sz9oAnqVaQzNMsC2uX0c9ljWM2AqasTSuSylRLI9p1jO3FTV_jJsTEo8y3WWNrBwKvy1aqHkatDuVZMXi_GsFYZM64O91wO0mBdRppEWWLObpdY6azu4HnL9-XxpXv5fAyXeUU0v0U6vQNdGDLAWuVZw_32kAoIrNLTJEARuaJAuRqcIiO865FwauKfb4yfbwbDDpVTaJQkV2NbtNrlQV_LhHCS3dPEJ8qIqz8TeZSuRAZRzY-_Kv",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=000102030405060708090a0b0c0d0e0f\n",
+      "approval_id": "apr-a7cfb1383e460f435c388c27dee027016cf7afa2"
     },
     {
       "name": "period-scope signed by pilot with rsa-3072",
       "kind": "approval",
       "key_type": "ssh-rsa",
-      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDL5qBVgPbUuIiSqg+vB1NiII5EWHAOy4euy2SBSEUhK8wNgyWT4h+n8YX2tLwIBVsgoXtAjupmp7IgRjGyiOZQfo+yPuErGUSvgWEkFeE7s9JjLBgo/lgv4qwVMVGjwcjyOvbNDEoJblCMOIQ5iQjs5c89+kYJBdgMS1NR11DnLor3Y0+Ww7WvA0FdEpgd61CCf1wVQWUEMW6P83vO6lNZDwfX0dEyhsdd/KiVilwffbx+R1TJy4b2JyrYlH/lvMNlYbpZ/EqqipLF3vBCDfkPXsta8+cJZWklBFc60OhsvOmESe08/enVuNeSHT0b3n9RXluvkwka5SoxfOCa8gub3oW1Y5lwvtZFQ5hxolfjF9T4MyFP1Q/IxBpwx8fIrN0ZcvWmcQHPyx4J+ejygRPIWuLp2ovVkJeNJ7KuK/mucWmz1yEY9AuiC5VOS2w2n28lgjEuK6Wi+Mw1zmUdIXZEOSo8ulfb+yrDHaG8nX2+gA5WGmYeodSvbtUxCOPR8L8=",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4yrjWcXd/ZyC1SMseq+4dXYQ5Sa3l7cPFSpSCvt/uZNwQBDASRxoymUqXoXBEKi5jy8bcWTImGhz8/3OWF1EZj3RJ7wYLAFZqiDi1KDZ3nhwtX6mpVSXsb64xbayLeSnZ/9EiAszlQmY8tPSewq9697Ti/fXQvrNuWjr30i2BZj/fzeANRgicpxJJFJAgsEh17996xgZ1bUznKXvveopUy/WRMFdfL3WlzWDhnAnjxPzkTXP36Ub118O5Dd3GJzXV6zQMl6s9fzLBRKN80TS87xj8dKU7hak/r1jJb4BasIF3OKG96MQskN2Jb0FTkIqokQsorqdR2H0NBQBO/1ncQwWwPz54m6rbGqBgTQADmdl2WJmkLPPNsBJhey0++dCcZsfbbcaP7pE0GuzCSPa2XoCQdnOi8VNr0diUg3mJBI2mCwQv1Xx40wPgyUb2xAinRVoYnLPu2/uDFKr/SRbT25JSkJiG3qq3eTa/CBl/LJbrbeZQnQ037g2eOpDTKoE=",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMvmoFWA9tS4iJKqD68HU2IgjkRYcA7Lh67LZIFIRSErzA2DJZPiH6fxhfa0vAgFWyChe0CO6mansiBGMbKI5lB-j7I-4SsZRK-BYSQV4Tuz0mMsGCj-WC_irBUxUaPByPI69s0MSgluUIw4hDmJCOzlzz36RgkF2AxLU1HXUOcuivdjT5bDta8DQV0SmB3rUIJ_XBVBZQQxbo_ze87qU1kPB9fR0TKGx138qJWKXB99vH5HVMnLhvYnKtiUf-W8w2Vhuln8SqqKksXe8EIN-Q9ey1rz5wllaSUEVzrQ6Gy86YRJ7Tz96dW415IdPRvef1FeW6-TCRrlKjF84JryC5vehbVjmXC-1kVDmHGiV-MX1PgzIU_VD8jEGnDHx8is3Rly9aZxAc_LHgn56PKBE8ha4unai9WQl40nsq4r-a5xabPXIRj0C6ILlU5LbDafbyWCMS4rpaL4zDXOZR0hdkQ5Kjy6V9v7KsMdobydfb6ADlYaZh6h1K9u1TEI49HwvwAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGADDgmzIARuyydIm1FLDHUp89sNbnAy3ycq7xnOsHfEDcRq06mJDMWItsg9kualceYS7_dgKbLvnWD-Nsmq3LCPYQi9wFzr1hThuTirY4lzzA0DGueJn-28sh8g8cR3qauMhEKAEI9dNjQFUX82pPkixawul6qEoS3AufLXMvEcqOqKLXrY4rVIPkT5erNU3auFWwrGTPewpg0Xqx2Hsv5s1KmmDiXJngp2GCXP6jBY2CSrO8i-lIaMUtsXnWO7xEv_KXvb4zQkwLcNU_GX7QaRdgolHgGN0vnZd9MCj7q7S3NMB5hP0wPIlx8NU3kqsWlulER0zz94hXz36uMPgynKnDJp-4XkSQB1Qh-LJ3xxxsn7jycvOnpMZ78pX2X5K6pbBN1_SOA53Oi5lh4SKVd01_Y-x_HF7jtmqi9_DeyD3yMZCODqlpX9hm_LibKo-YXv1fkSJT-Xvuuf6_Kiox3gc0aZrHaRR7GBpHKh4Zk_vg36A0Ivbhj0lyNDRWygjUH",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGAYUJQcN1W66RSKupYNN8LRrs_x6vJckplhasuFsEwdikc-ubeAgAJW4DQOA3Ap7_ZG5L8G26AscKaTqUXQ6Gv0kfXclEPyqxw6sXCYy9unEUyHsTErc8VU-RwXnumIFz9riCcKnVe3w9dHxyvQuIuHD_lta8G5XTKKIR6-yd3voZbSJMdaBGyp32JlVNvDk4HzvGkCRYLrbNgUHbUmOtcW7z5fGj0RF5k6L7xGMKvqj4dEhxS1dt9PTCCnwnDgTnbtQxpjRCOq97dA_1iA5VKpxDlwythvHcEdI-x7KkSxLJ3YXUp4vYwlJzMoif3f3NecXjRvRwUIVwI9eT-qVwrlZpVCvO8gHcYuVJda7m6z0yOGME0r_IeOf4IBtbwOhqe1u5j-FqNv0V6FhyOIMGCopc6QofSaDiH7nAQRpCD-G5v7pWIVQ3NExSuQklclG7Pg4K7aF8pQsE0iAV--v46AQmG3s29J5i2gViavrytu13ZBo7M4wunDO2IjKyHMAhS",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "period-wildcard signed by pilot with rsa-3072",
       "kind": "approval",
       "key_type": "ssh-rsa",
-      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDL5qBVgPbUuIiSqg+vB1NiII5EWHAOy4euy2SBSEUhK8wNgyWT4h+n8YX2tLwIBVsgoXtAjupmp7IgRjGyiOZQfo+yPuErGUSvgWEkFeE7s9JjLBgo/lgv4qwVMVGjwcjyOvbNDEoJblCMOIQ5iQjs5c89+kYJBdgMS1NR11DnLor3Y0+Ww7WvA0FdEpgd61CCf1wVQWUEMW6P83vO6lNZDwfX0dEyhsdd/KiVilwffbx+R1TJy4b2JyrYlH/lvMNlYbpZ/EqqipLF3vBCDfkPXsta8+cJZWklBFc60OhsvOmESe08/enVuNeSHT0b3n9RXluvkwka5SoxfOCa8gub3oW1Y5lwvtZFQ5hxolfjF9T4MyFP1Q/IxBpwx8fIrN0ZcvWmcQHPyx4J+ejygRPIWuLp2ovVkJeNJ7KuK/mucWmz1yEY9AuiC5VOS2w2n28lgjEuK6Wi+Mw1zmUdIXZEOSo8ulfb+yrDHaG8nX2+gA5WGmYeodSvbtUxCOPR8L8=",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4yrjWcXd/ZyC1SMseq+4dXYQ5Sa3l7cPFSpSCvt/uZNwQBDASRxoymUqXoXBEKi5jy8bcWTImGhz8/3OWF1EZj3RJ7wYLAFZqiDi1KDZ3nhwtX6mpVSXsb64xbayLeSnZ/9EiAszlQmY8tPSewq9697Ti/fXQvrNuWjr30i2BZj/fzeANRgicpxJJFJAgsEh17996xgZ1bUznKXvveopUy/WRMFdfL3WlzWDhnAnjxPzkTXP36Ub118O5Dd3GJzXV6zQMl6s9fzLBRKN80TS87xj8dKU7hak/r1jJb4BasIF3OKG96MQskN2Jb0FTkIqokQsorqdR2H0NBQBO/1ncQwWwPz54m6rbGqBgTQADmdl2WJmkLPPNsBJhey0++dCcZsfbbcaP7pE0GuzCSPa2XoCQdnOi8VNr0diUg3mJBI2mCwQv1Xx40wPgyUb2xAinRVoYnLPu2/uDFKr/SRbT25JSkJiG3qq3eTa/CBl/LJbrbeZQnQ037g2eOpDTKoE=",
       "signed_by": "pilot",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9Kgpjb21wb25lbnRzPSoKaG9zdHM9Kgpub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTIwMjEyMjIzMjQyNTI2MjcyODI5MmEyYjJjMmQyZTJmCg.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMvmoFWA9tS4iJKqD68HU2IgjkRYcA7Lh67LZIFIRSErzA2DJZPiH6fxhfa0vAgFWyChe0CO6mansiBGMbKI5lB-j7I-4SsZRK-BYSQV4Tuz0mMsGCj-WC_irBUxUaPByPI69s0MSgluUIw4hDmJCOzlzz36RgkF2AxLU1HXUOcuivdjT5bDta8DQV0SmB3rUIJ_XBVBZQQxbo_ze87qU1kPB9fR0TKGx138qJWKXB99vH5HVMnLhvYnKtiUf-W8w2Vhuln8SqqKksXe8EIN-Q9ey1rz5wllaSUEVzrQ6Gy86YRJ7Tz96dW415IdPRvef1FeW6-TCRrlKjF84JryC5vehbVjmXC-1kVDmHGiV-MX1PgzIU_VD8jEGnDHx8is3Rly9aZxAc_LHgn56PKBE8ha4unai9WQl40nsq4r-a5xabPXIRj0C6ILlU5LbDafbyWCMS4rpaL4zDXOZR0hdkQ5Kjy6V9v7KsMdobydfb6ADlYaZh6h1K9u1TEI49HwvwAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGANfuNmCptlwPswNywl29zanstQk7LzFEiMpxe2rLKYFkS49h6PdTMh5PXK9JmYPglJzbPv08wYq6wFfYqhcztJAS43TEtIZ-MNe0v_fyhfG0JEc5L3utf0YDDN-EmFoLupXkntLkQTka12i-s9MCOtriMRfyvcVMISGmA-nzDZO7HzCoDM8VJf4m2345eruPqRM3QQewwqNP7KoOuEjw_CyeMjA-A-VRkjOPQqwx68XL0JKvRv65oqDeepqYVILJ6CNgUiP9jZGh_2o1wCHqst4qNGyDi4rTP3wvFen96TKFjSzGJ1YJlwSzZ7RrSTrGEC9AkcZyXH1w9M2fH1_TBS1KNtiiLrUFt_ieM9POV3kSKekTgJdFz-N9qadun8oiXsZ3_yjFvgKhS89qVED3gKYS61oYk2GEvDN09pPAvffo_7fZwBE_5JDnQNmuZMpCyirTQn74lUAF77f3ipxQW-I_mQtvjRq_0Z___BQN_Qch9xZkmcNA4aBm0icnYbu_J",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
-      "approval_id": "apr-03ee6dc10b845b4c6843919834d5088b4aa2f9f6"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9Kgpjb21wb25lbnRzPSoKaG9zdHM9Kgpub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MjAyMTIyMjMyNDI1MjYyNzI4MjkyYTJiMmMyZDJlMmYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGApD8tqtUd1o111-9dBJus6S5jWnjfEsxOl--j4MKr70ofZlvMjiord21BMA_BsOLduYBfrsUeJeq2AiefcD2ehcDq9XzHBj6zY3VmwO4_1oBw2o8pe0a_mFn5thWkHL0pNYc__0SvMX8ohXmodngeTe1Isv6b-F09kBH_lTL51hxcbm9ZPvGOX3dA8q0sdF0L-LigWCqO0va91Rz-I8uoaeMcVCaxttwAXwxpMmcjTE2sVCr-LOWgLrpsOYHHFuRt_3HD7v6nUUevFEbdIAV3fEKZ3OJN0-GQ9Ygn39jYT0EUuva5-e0IyihR91SmpssD5PBul_GvD0DfzfT5RVG65Lco7kr3b96RtxPkJBr7BM645FTHK4btM9aWO1w8PKudER5aF2zm-LuaCuV5lF2_aMQ48AFtdRKkZBFE6VlbI31uRH2-XlEiArLV0PX9EjaSbjGp99L4eTodkIjc3JeuWzf0EEONSbJ86jmRdZPW6ies2pAtC7fgRqYrruX4KgHw",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=staging\noperations=*\ncomponents=*\nhosts=*\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=-\nnonce=202122232425262728292a2b2c2d2e2f\n",
+      "approval_id": "apr-e44140cda3efaeff6002034575e48d819df70a15"
+    },
+    {
+      "name": "one-time-with-two-attachments signed by pilot with rsa-3072",
+      "kind": "approval",
+      "key_type": "ssh-rsa",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4yrjWcXd/ZyC1SMseq+4dXYQ5Sa3l7cPFSpSCvt/uZNwQBDASRxoymUqXoXBEKi5jy8bcWTImGhz8/3OWF1EZj3RJ7wYLAFZqiDi1KDZ3nhwtX6mpVSXsb64xbayLeSnZ/9EiAszlQmY8tPSewq9697Ti/fXQvrNuWjr30i2BZj/fzeANRgicpxJJFJAgsEh17996xgZ1bUznKXvveopUy/WRMFdfL3WlzWDhnAnjxPzkTXP36Ub118O5Dd3GJzXV6zQMl6s9fzLBRKN80TS87xj8dKU7hak/r1jJb4BasIF3OKG96MQskN2Jb0FTkIqokQsorqdR2H0NBQBO/1ncQwWwPz54m6rbGqBgTQADmdl2WJmkLPPNsBJhey0++dCcZsfbbcaP7pE0GuzCSPa2XoCQdnOi8VNr0diUg3mJBI2mCwQv1Xx40wPgyUb2xAinRVoYnLPu2/uDFKr/SRbT25JSkJiG3qq3eTa/CBl/LJbrbeZQnQ037g2eOpDTKoE=",
+      "signed_by": "pilot",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPXNlY3JldHMtZGVjcnlwdGlvbi1rZXk6c2hhMjU2OmMzM2RjMzA0NzlkYzMwNzg4MmZhOTNlMWYwYjZhNGJmZTRjOTYwYWY0ODBiNTAzZTI4YjIyYTk3MTU3ZmQzN2Qsc3NoLWRlcGxveS1rZXk6c2hhMjU2OjQxOWYwNDc1YjAxZDU1ZjBiYjRkMzg2NjAxZjc2YjRhOTY0OWQyM2Q1NmZkYWQxNTFiZDBmMWY0Yjc1ZGEzNDUKbm9uY2U9NDA0MTQyNDM0NDQ1NDY0NzQ4NDk0YTRiNGM0ZDRlNGYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGARRkfQLlB94Ru5JIUznVqJNLtPJoKJppDETff6KQExB70vI0wMEPTtR_TbczcoDfuJm78f_M6oZGGCPM51a-IbRlOhbzooT8hmP60HpCl4qYBzxX2GsBDXyQGVscUgwKnPvvSYJxlaintwEDY6WtO-7PhdFQu4fuCjz9FPtcd9BFvSSsA9VEfaDjaNoTz7wNyNVVMKW3apcgrQYH_TC6A9UofStsiCchghLIhY6zC515MdYq5CQCt4gGoXpkw4XQuHC_84emFg8Lt0Tzs1LG39SgPwQ85wBGvxY-EFOmSueW7DLcWeQ_NnT1aZvM7gR0Sro_hFtMOp9Wwm43AGQEgYKADPkSly48Ymg6wgGBFwY5FkHd_sALuWFak5xemtMk2GYsAJInDsTpHvh5gL3wugKnAaKbjV3LXqu8jefiPXuOQt_lLkFyMVSwPup0PjYDyvTTQptnZjQoGrTFUB5uxF8wZXO5BvNSlHsr4PmD1O1yqtQtkqji6qpDv70EEvSvs",
+      "canonical": "pilot-approval-v1\ntype=one-time\nbinding=plan\nenvironment=prod\nplan-id=plan-20261229-0001\nplan-digest=sha256:3f6a0c9d1e2b4a5f60718293a4b5c6d7e8f9011223344556677889900aabbccd\nnot-before=-\nexpires=2026-12-29T09:00:00Z\nmax-uses=-\nattachments=secrets-decryption-key:sha256:c33dc30479dc307882fa93e1f0b6a4bfe4c960af480b503e28b22a97157fd37d,ssh-deploy-key:sha256:419f0475b01d55f0bb4d386601f76b4a9649d23d56fdad151bd0f1f4b75da345\nnonce=404142434445464748494a4b4c4d4e4f\n",
+      "approval_id": "apr-ae7329214f561002d90bf919a6c9525ef86886c7"
     },
     {
       "name": "revocation signed by pilot with rsa-3072",
       "kind": "revocation",
       "key_type": "ssh-rsa",
-      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDL5qBVgPbUuIiSqg+vB1NiII5EWHAOy4euy2SBSEUhK8wNgyWT4h+n8YX2tLwIBVsgoXtAjupmp7IgRjGyiOZQfo+yPuErGUSvgWEkFeE7s9JjLBgo/lgv4qwVMVGjwcjyOvbNDEoJblCMOIQ5iQjs5c89+kYJBdgMS1NR11DnLor3Y0+Ww7WvA0FdEpgd61CCf1wVQWUEMW6P83vO6lNZDwfX0dEyhsdd/KiVilwffbx+R1TJy4b2JyrYlH/lvMNlYbpZ/EqqipLF3vBCDfkPXsta8+cJZWklBFc60OhsvOmESe08/enVuNeSHT0b3n9RXluvkwka5SoxfOCa8gub3oW1Y5lwvtZFQ5hxolfjF9T4MyFP1Q/IxBpwx8fIrN0ZcvWmcQHPyx4J+ejygRPIWuLp2ovVkJeNJ7KuK/mucWmz1yEY9AuiC5VOS2w2n28lgjEuK6Wi+Mw1zmUdIXZEOSo8ulfb+yrDHaG8nX2+gA5WGmYeodSvbtUxCOPR8L8=",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4yrjWcXd/ZyC1SMseq+4dXYQ5Sa3l7cPFSpSCvt/uZNwQBDASRxoymUqXoXBEKi5jy8bcWTImGhz8/3OWF1EZj3RJ7wYLAFZqiDi1KDZ3nhwtX6mpVSXsb64xbayLeSnZ/9EiAszlQmY8tPSewq9697Ti/fXQvrNuWjr30i2BZj/fzeANRgicpxJJFJAgsEh17996xgZ1bUznKXvveopUy/WRMFdfL3WlzWDhnAnjxPzkTXP36Ub118O5Dd3GJzXV6zQMl6s9fzLBRKN80TS87xj8dKU7hak/r1jJb4BasIF3OKG96MQskN2Jb0FTkIqokQsorqdR2H0NBQBO/1ncQwWwPz54m6rbGqBgTQADmdl2WJmkLPPNsBJhey0++dCcZsfbbcaP7pE0GuzCSPa2XoCQdnOi8VNr0diUg3mJBI2mCwQv1Xx40wPgyUb2xAinRVoYnLPu2/uDFKr/SRbT25JSkJiG3qq3eTa/CBl/LJbrbeZQnQ037g2eOpDTKoE=",
       "signed_by": "pilot",
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMvmoFWA9tS4iJKqD68HU2IgjkRYcA7Lh67LZIFIRSErzA2DJZPiH6fxhfa0vAgFWyChe0CO6mansiBGMbKI5lB-j7I-4SsZRK-BYSQV4Tuz0mMsGCj-WC_irBUxUaPByPI69s0MSgluUIw4hDmJCOzlzz36RgkF2AxLU1HXUOcuivdjT5bDta8DQV0SmB3rUIJ_XBVBZQQxbo_ze87qU1kPB9fR0TKGx138qJWKXB99vH5HVMnLhvYnKtiUf-W8w2Vhuln8SqqKksXe8EIN-Q9ey1rz5wllaSUEVzrQ6Gy86YRJ7Tz96dW415IdPRvef1FeW6-TCRrlKjF84JryC5vehbVjmXC-1kVDmHGiV-MX1PgzIU_VD8jEGnDHx8is3Rly9aZxAc_LHgn56PKBE8ha4unai9WQl40nsq4r-a5xabPXIRj0C6ILlU5LbDafbyWCMS4rpaL4zDXOZR0hdkQ5Kjy6V9v7KsMdobydfb6ADlYaZh6h1K9u1TEI49HwvwAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAAGUAAAADHJzYS1zaGEyLTUxMgAAAYAf7AEvehGS94XhqYQS9LzGoG6bGTaVpntfZFH0F-5O0hfCUgNwqkDey4dDvxkhh17GSrFMs4BT_QtQcOch4GDqIZr2qL17g8vwKgihH3JSiG0igxaYunt5NOxPNIuLYX1TE8pBb3uZCNB894MILc-rn3M_BeTmND678qY7cFJ-dI3iRunDcsu5Si1stK61udZLgKK0_-vwe5uFYSGYecQ80NKgI9y3QfxyvFmU2vYKEIH4Y9DPlA4-1nQ7kynkUvKBmayuGYWkZWxmi_schMlZ64CyRdoKE8PFS5o_JiLNGmJ2DgKN4y1pDS5lHnjTVLbCDxjQRKnYP1vxH6SjT_qp-3lDtEVc_PQ87aAETUPZeirnq_Iz-SJ4MFhUWFaM8yDDZolRUAVLrgKcl6R6gztMkRJ65xW4j0pPvCiCf3JEvQ3_FCHMTwxNHYIVkhNhuRX_YZIaxaU9Z-YGSl0maq2aeNa92a79Wg6nXYHJFEzodrg1VTFFlXbQgS2Rp7bhEgU",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAAGUAAAADHJzYS1zaGEyLTUxMgAAAYBhH-4Skr_kUd-S-nVv3ZYW3y_0LwK-8079XlWYcx6dgIijaHq5rBWCax6ZOWYNi_4pSrKAqIawWxTbdYWqmbSZ-qw21E0eOSdqMF48Ki9vPHXjrFuRaACcZQhdbRj_kTaT0w5T6q7dGs8Wj8wBq25cD-UYjL3MaEh_0jxnTOz7vtsf1i4Rs3DDagxbRrqcLp8J3oh1Ubo949SkZ2822ynN65vJSVMbVmTuO6yulLPLft0vEuf-rN-JeerEB5ach8FysOteC2APYGmfmhGvTbSsE5Oz04FZdpsvCysJlTrUqU-Uwe0xpvpLrymWlmRxRmK0A4pSvT1IZc2b1hnZs79PEcakL2y1GgBGQJN5ld7LeaSNKgaFc-0bj4m2t3plSIyIF1hgBwb0a0jBT4oBNS6FjPD043btbKStva587Qwc89qjrSL5ci1SHIXLQ97d5vpKxiMPpQb8i_-Rf20CC6nbTupkYaDBBokTlC65u8agTrvbUkkJfJqleckSMKP3wCE",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     },
     {
       "name": "period-scope signed by ssh-keygen with ed25519",
       "kind": "approval",
       "key_type": "ssh-ed25519",
-      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP+DIglwGBgR3M9Wm9kVF1lDq9H9fN6ZThpk5jmVyXwF",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHC1VImYJWwO63YDa1hDSs/fJlcoPL9jHPL10nAIUzMx",
       "signed_by": "ssh-keygen",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg_4MiCXAYGBHcz1ab2RUXWUOr0f183plOGmTmOZXJfAUAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAxp9OBdY_8r400Dgp4ez0Wu281jws4bqDGaerMoQvMhuXJ9I1qJvtNVP07ZOGteIF3Idoc4vKs9QsrN3FvH6hCw",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgcLVUiZglbA7rdgNrWENKz98mVyg8v2Mc8vXScAhTMzEAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAgJAqHTAjm6QQ_9_zeO6e6i_E_pek_IbMoQSfte6Gy-dF5cWQblqVn2vc-fw1aCRyu-Va3Y1ie9DRjCm88XqUBQ",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "revocation signed by ssh-keygen with ed25519",
       "kind": "revocation",
       "key_type": "ssh-ed25519",
-      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP+DIglwGBgR3M9Wm9kVF1lDq9H9fN6ZThpk5jmVyXwF",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHC1VImYJWwO63YDa1hDSs/fJlcoPL9jHPL10nAIUzMx",
       "signed_by": "ssh-keygen",
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg_4MiCXAYGBHcz1ab2RUXWUOr0f183plOGmTmOZXJfAUAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDNvavdBULV-X1xstQiWov0-FRI_HvoqvwUzhs4mofbl6JZUdU-MxMZBbmtSyrM-FW45mkmtuOiWc4OHA_UB6QB",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgcLVUiZglbA7rdgNrWENKz98mVyg8v2Mc8vXScAhTMzEAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBIoXK144LN8mB0LsJFBJR2UMJuhaDCulBeHzVfgcA2dPAxtUp3zs4OpRhqw_5bDYG4o7aKxJ9J6lhax6QwF1QJ",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     },
     {
       "name": "period-scope signed by ssh-keygen with ecdsa-p256",
       "kind": "approval",
       "key_type": "ecdsa-sha2-nistp256",
-      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLGS1o5vsbFe6BZFFcg8yfJa/WHlsKOOxQt8D67yytvb1YsTOkeE+jm7ejU+F6bhWzUm9QDUned0s+kdv5CQMck=",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFrdg20vbTeNunQmFv3+hywcTfyBdSm7nSB7d0uJkQqBn79yksBOBUpOKAr3GzdSVYI1wQZa4LQzphrnbwD6Wdg=",
       "signed_by": "ssh-keygen",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEsZLWjm-xsV7oFkUVyDzJ8lr9YeWwo47FC3wPrvLK29vVixM6R4T6Obt6NT4XpuFbNSb1ANSd53Sz6R2_kJAxyQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACEAs-KCNN6O5LMRVLHobtcmfbZ7rlR6ee02u3BaYK1CMZUAAAAgDfIqS341wMoMUacgslepbMGFVkq6S1Vo3q6cl_GsZ8A",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEWt2DbS9tN426dCYW_f6HLBxN_IF1KbudIHt3S4mRCoGfv3KSwE4FSk4oCvcbN1JVgjXBBlrgtDOmGudvAPpZ2AAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACEAwG14OnjNphheIm9GktRi4mTpFiYmlpSxbTsynV2AlUUAAAAgenrmUsRbwWu5iXcFH3ecHR1D0Yc5R0IQ_mmwQiUneFU",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "revocation signed by ssh-keygen with ecdsa-p256",
       "kind": "revocation",
       "key_type": "ecdsa-sha2-nistp256",
-      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLGS1o5vsbFe6BZFFcg8yfJa/WHlsKOOxQt8D67yytvb1YsTOkeE+jm7ejU+F6bhWzUm9QDUned0s+kdv5CQMck=",
+      "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFrdg20vbTeNunQmFv3+hywcTfyBdSm7nSB7d0uJkQqBn79yksBOBUpOKAr3GzdSVYI1wQZa4LQzphrnbwD6Wdg=",
       "signed_by": "ssh-keygen",
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEsZLWjm-xsV7oFkUVyDzJ8lr9YeWwo47FC3wPrvLK29vVixM6R4T6Obt6NT4XpuFbNSb1ANSd53Sz6R2_kJAxyQAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAABjAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABIAAAAIHdxJHJV-uGfgbCIM7BXEoOklQKDXz4kTqLaa2qktUXrAAAAIAbt7FRIYpemlzvqU1UXd8NaAeCOPC6yUP-oikEfxIhD",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEEWt2DbS9tN426dCYW_f6HLBxN_IF1KbudIHt3S4mRCoGfv3KSwE4FSk4oCvcbN1JVgjXBBlrgtDOmGudvAPpZ2AAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAABkAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABJAAAAIQDcPRtqAf7qrp7wUXZOoJ_mzEFlkhlVSBgussPGpRYD1AAAACBxdCZarhp56JKEQF4qs5JhbzfvReDgQZ9JETkpmfSTaA",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     },
     {
       "name": "period-scope signed by ssh-keygen with rsa-3072",
       "kind": "approval",
       "key_type": "ssh-rsa",
-      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4TfS2mHjjYfBhEu52xQb6QiKJum6rwxvj8fo8bllMtZLH9eCvVm0n/rtFpM8rK4AU3VMNlIAepQFgHad8qqaCU+bybZGdNTlIxCxu/Q0Yeybc32Nxe1q1iVUVqaAw8pznaqR0vqQZJZZD7bn1OGKPtx/4rXa815r1T4qZJL4AUk8qbrzrDapbgSnJIObv0osM6ztHQlsjH5TeFxI53SWS89R70D0UPg5Dh/exF+3aO69KJhGacAK1iPhc9lwb4wqHM+HWfTDni2m0kEn9GgTI9IqALnUIgxwmX0ZCu6fM4Srjdn9n7iNbXXO+YGlnn+OjEo3dmgz59QYInDN8YETRZyQqxVXelFlh8JO1n6R7E2jsn35rSYQo1Xqgq9hLEyHNxJgJgTGL59F2pxLLB6pnpDGumR15MBr/0mTnkK/2KmI2dXtceq0nfuEeEZuuzFle12trYxSj+f/EBsWSZRz42M/kdzuaQrOTpRdkvFnOMneJtBF7qcLWCSuB59g5jSM=",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDHQ9yjEiakBJ6hapsg+mc3617BDh4pp9mD3r6/TCc+K6NohItZABlsmSVKAdoXF9qHUgInZ9EopOJhDUWprqXSKo3Lf8HAT1+HnuSfgsBeFW9NnRZ/Uo9oTgzvQctMIiYNYDuzkjLXfTpUcU6Ed7X/lTtZA0YPa2ZQQieJmP79EFACVZPoiylFZLnVhaE9FVZ0Uq30YvVXjuhRUlNtKWHhcPz/smeQpQV25VqlNex5h3e7ZDB7boqnEIfPkct57uwZBm01sBV2flmN6jMjOlaaBuy+f6U0lA4DvBKPAmyd6HovlFDjxtwdwNpJ/I6vcanz2noRVYml3ynE3lFEmn0n+qFZ6UvxI7h86KEoPjg7nD8SUSmaeHBRDbb0bO07e5S/Kd2pXYyL+Wa32DAPmDM5/rgz/EBrgR8DKd4NFEwSq0V70BAK2ImW3mseJmK0+gP2RDQcvWWx5hAIXE2gnjjZKmyXt0MWiEWtxDRTwhisgXroYcy26iF8C76uCM+XBNE=",
       "signed_by": "ssh-keygen",
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALhN9LaYeONh8GES7nbFBvpCIom6bqvDG-Px-jxuWUy1ksf14K9WbSf-u0WkzysrgBTdUw2UgB6lAWAdp3yqpoJT5vJtkZ01OUjELG79DRh7JtzfY3F7WrWJVRWpoDDynOdqpHS-pBkllkPtufU4Yo-3H_itdrzXmvVPipkkvgBSTypuvOsNqluBKckg5u_SiwzrO0dCWyMflN4XEjndJZLz1HvQPRQ-DkOH97EX7do7r0omEZpwArWI-Fz2XBvjCocz4dZ9MOeLabSQSf0aBMj0ioAudQiDHCZfRkK7p8zhKuN2f2fuI1tdc75gaWef46MSjd2aDPn1BgicM3xgRNFnJCrFVd6UWWHwk7WfpHsTaOyffmtJhCjVeqCr2EsTIc3EmAmBMYvn0XanEssHqmekMa6ZHXkwGv_SZOeQr_YqYjZ1e1x6rSd-4R4Rm67MWV7Xa2tjFKP5_8QGxZJlHPjYz-R3O5pCs5OlF2S8Wc4yd4m0EXupwtYJK4Hn2DmNIwAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGAR9J2sRV1_zBWIHVoPZ-2ZJoHy7_om_pjSLr46TIIaKSqwAjbOlGfbS9QJaLizGlbmvdrv89g21lGpjgEIX78IZTSid8rWrX3dzcvIPypFE2K-tQ1xc0AqHBz-Jh_cseMSaTXUcZZ6eWzCqyI_nCzLLRd4UhG62HVxf7VzKirNkhZuJSjPPWKnXkxDqBD-02VtyzUP3_BbkJQJrT3U_R90gIiaDHW9y1YbAuHMDuSqNnfDRJ4r53P9Qd_AxrfwEI_CCA5AVJmML_oZB8crhoAOpmiHWEKVDKfEVWvEcM2CcqZL45I5GOTjm8Gx-RNeI2YyrYHVIUZM6w2kgMQKD9lszNrW0tC-Jvt9tmw0f8wLVOOdaK21Q0pQkIcH6LW-vfqwNMphzSU9m3xql2wVW66VoasfTvwBcVYyRNHKHISHo-6epca4pdZMMBWn8uR6tMoChvaAX6OuPQaYLghaaLNfa7dDGcPXNAW2JrXQf4v1FnnLoeXlY516L8EKIra3lMW",
-      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nnonce=101112131415161718191a1b1c1d1e1f\n",
-      "approval_id": "apr-86285d28b018c6da5e158cece7e8cd9a7c616efa"
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMdD3KMSJqQEnqFqmyD6ZzfrXsEOHimn2YPevr9MJz4ro2iEi1kAGWyZJUoB2hcX2odSAidn0Sik4mENRamupdIqjct_wcBPX4ee5J-CwF4Vb02dFn9Sj2hODO9By0wiJg1gO7OSMtd9OlRxToR3tf-VO1kDRg9rZlBCJ4mY_v0QUAJVk-iLKUVkudWFoT0VVnRSrfRi9VeO6FFSU20pYeFw_P-yZ5ClBXblWqU17HmHd7tkMHtuiqcQh8-Ry3nu7BkGbTWwFXZ-WY3qMyM6VpoG7L5_pTSUDgO8Eo8CbJ3oei-UUOPG3B3A2kn8jq9xqfPaehFViaXfKcTeUUSafSf6oVnpS_EjuHzooSg-ODucPxJRKZp4cFENtvRs7Tt7lL8p3aldjIv5ZrfYMA-YMzn-uDP8QGuBHwMp3g0UTBKrRXvQEArYiZbeax4mYrT6A_ZENBy9ZbHmEAhcTaCeONkqbJe3QxaIRa3ENFPCGKyBeuhhzLbqIXwLvq4Iz5cE0QAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi01MTIAAAGAL_wytvTIth4SbZOJn2g5A_-NNDPSVsn-ZCAzhZLvHyMu7Pya7ITR80XThk2Z_uiizSFOI4E5Wj_n_iYCCrbPT13kzsLkp_5VLfmNbnR60Xnw5ioM3WVjTSGrxeCpXNd93rqI1Vms2ajaSW6m891o_Aft94lAPbnJeGCty9xUICx0BgE4oqWXWwKW2x5-LtO7ykHjKHfIgW8kAlYu0X-sB60mII5IK3MH_sr_9w_4cFjRyofIlTT5hJPi07825JaVfySS6FFj7U36Sbt3f2iCRq97IBhb0bqNqF3FL-dXS_bJqSbQSnKii5R5RYIYia5CQvsZSs5SGfTVefcqgPBbabmis1f7LsN7W-wUB_T0bvdl6vl9Rk8JTb9t0AdJfb8bDEmZyITBd7ntN9du6zW3_B1x8BLYJk2T3q5VNaiZ8_r9PrLKOQcZeRKJ-o0KZhNhOTDOzDlt30W6SjEvbWFO7X0pBe3pg55O6whX7TVOUiOE87IRC4-PFZ9MKDGdLM77",
+      "canonical": "pilot-approval-v1\ntype=period\nbinding=scope\nenvironment=prod\noperations=apply,preview\ncomponents=host-monitoring,ntp\nhosts=db-1.example.test,web-1.example.test\nnot-before=2026-12-29T05:00:00Z\nexpires=2026-12-29T09:00:00Z\nmax-uses=3\nattachments=-\nnonce=101112131415161718191a1b1c1d1e1f\n",
+      "approval_id": "apr-8dc18868345c4355473cca57f14e09d4826b3643"
     },
     {
       "name": "revocation signed by ssh-keygen with rsa-3072",
       "kind": "revocation",
       "key_type": "ssh-rsa",
-      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4TfS2mHjjYfBhEu52xQb6QiKJum6rwxvj8fo8bllMtZLH9eCvVm0n/rtFpM8rK4AU3VMNlIAepQFgHad8qqaCU+bybZGdNTlIxCxu/Q0Yeybc32Nxe1q1iVUVqaAw8pznaqR0vqQZJZZD7bn1OGKPtx/4rXa815r1T4qZJL4AUk8qbrzrDapbgSnJIObv0osM6ztHQlsjH5TeFxI53SWS89R70D0UPg5Dh/exF+3aO69KJhGacAK1iPhc9lwb4wqHM+HWfTDni2m0kEn9GgTI9IqALnUIgxwmX0ZCu6fM4Srjdn9n7iNbXXO+YGlnn+OjEo3dmgz59QYInDN8YETRZyQqxVXelFlh8JO1n6R7E2jsn35rSYQo1Xqgq9hLEyHNxJgJgTGL59F2pxLLB6pnpDGumR15MBr/0mTnkK/2KmI2dXtceq0nfuEeEZuuzFle12trYxSj+f/EBsWSZRz42M/kdzuaQrOTpRdkvFnOMneJtBF7qcLWCSuB59g5jSM=",
+      "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDHQ9yjEiakBJ6hapsg+mc3617BDh4pp9mD3r6/TCc+K6NohItZABlsmSVKAdoXF9qHUgInZ9EopOJhDUWprqXSKo3Lf8HAT1+HnuSfgsBeFW9NnRZ/Uo9oTgzvQctMIiYNYDuzkjLXfTpUcU6Ed7X/lTtZA0YPa2ZQQieJmP79EFACVZPoiylFZLnVhaE9FVZ0Uq30YvVXjuhRUlNtKWHhcPz/smeQpQV25VqlNex5h3e7ZDB7boqnEIfPkct57uwZBm01sBV2flmN6jMjOlaaBuy+f6U0lA4DvBKPAmyd6HovlFDjxtwdwNpJ/I6vcanz2noRVYml3ynE3lFEmn0n+qFZ6UvxI7h86KEoPjg7nD8SUSmaeHBRDbb0bO07e5S/Kd2pXYyL+Wa32DAPmDM5/rgz/EBrgR8DKd4NFEwSq0V70BAK2ImW3mseJmK0+gP2RDQcvWWx5hAIXE2gnjjZKmyXt0MWiEWtxDRTwhisgXroYcy26iF8C76uCM+XBNE=",
       "signed_by": "ssh-keygen",
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALhN9LaYeONh8GES7nbFBvpCIom6bqvDG-Px-jxuWUy1ksf14K9WbSf-u0WkzysrgBTdUw2UgB6lAWAdp3yqpoJT5vJtkZ01OUjELG79DRh7JtzfY3F7WrWJVRWpoDDynOdqpHS-pBkllkPtufU4Yo-3H_itdrzXmvVPipkkvgBSTypuvOsNqluBKckg5u_SiwzrO0dCWyMflN4XEjndJZLz1HvQPRQ-DkOH97EX7do7r0omEZpwArWI-Fz2XBvjCocz4dZ9MOeLabSQSf0aBMj0ioAudQiDHCZfRkK7p8zhKuN2f2fuI1tdc75gaWef46MSjd2aDPn1BgicM3xgRNFnJCrFVd6UWWHwk7WfpHsTaOyffmtJhCjVeqCr2EsTIc3EmAmBMYvn0XanEssHqmekMa6ZHXkwGv_SZOeQr_YqYjZ1e1x6rSd-4R4Rm67MWV7Xa2tjFKP5_8QGxZJlHPjYz-R3O5pCs5OlF2S8Wc4yd4m0EXupwtYJK4Hn2DmNIwAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAAGUAAAADHJzYS1zaGEyLTUxMgAAAYBov32nKIk20jUtx--mP2fq6jUF8B3vxuCcrOf571sD6MEAZYaBo7UhWhwFZoLVMq7MbDjkgdcqH8UyrTFX9fXT3z_3owIgyA1xP3NGJB0c4yVBN4X3lTb1nVBJ4q47zBkusn_GoLRtBu5HoLjXai666vDwVA106rx6DU2xTjYT4T8I27b5m492pCcut084gmNMlMDkeHwgGgFI0OX4Z4IXE64psIDE9tRVW_0NWrDzUug5iVphLO5sZADhZFmVjywmVA0LH_hRUouAKvDCVhMPcVMr7yGRyoaitFx74Y9h93CnAIsbSbfFh6mn_jzDHIyfwrVjfZXVly8ZQigeMWdJJIxwgFgifApqrgcds2UyGvthVNh4fFFdkwZpcCa2oliaYN2tuBylRdonoD1FlrnwMLkFWRLf2BBO4P5rrSg7UrdpgQBqFgOblHIufCg7As509aAhEm2McOr5OD_lQ6XJKpGETv3ICF1cDZ58M0pcdyxMqPOiSkZet_kEh_bYJB8",
-      "canonical": "pilot-revocation-v1\napproval-id=apr-86285d28b018c6da5e158cece7e8cd9a7c616efa\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMdD3KMSJqQEnqFqmyD6ZzfrXsEOHimn2YPevr9MJz4ro2iEi1kAGWyZJUoB2hcX2odSAidn0Sik4mENRamupdIqjct_wcBPX4ee5J-CwF4Vb02dFn9Sj2hODO9By0wiJg1gO7OSMtd9OlRxToR3tf-VO1kDRg9rZlBCJ4mY_v0QUAJVk-iLKUVkudWFoT0VVnRSrfRi9VeO6FFSU20pYeFw_P-yZ5ClBXblWqU17HmHd7tkMHtuiqcQh8-Ry3nu7BkGbTWwFXZ-WY3qMyM6VpoG7L5_pTSUDgO8Eo8CbJ3oei-UUOPG3B3A2kn8jq9xqfPaehFViaXfKcTeUUSafSf6oVnpS_EjuHzooSg-ODucPxJRKZp4cFENtvRs7Tt7lL8p3aldjIv5ZrfYMA-YMzn-uDP8QGuBHwMp3g0UTBKrRXvQEArYiZbeax4mYrT6A_ZENBy9ZbHmEAhcTaCeONkqbJe3QxaIRa3ENFPCGKyBeuhhzLbqIXwLvq4Iz5cE0QAAABNwaWxvdC1yZXZvY2F0aW9uLXYxAAAAAAAAAAZzaGE1MTIAAAGUAAAADHJzYS1zaGEyLTUxMgAAAYCPM-WiX3GzKUqfngLmIJxE4AIHhBKW_epOR8bstZM1UFS6bvRfVEI2CtgxP9n0fDwlC1hH8LHNw_iWEcG6P6zfvNhC1SIR3VhBglI6Ly5_lKlXmNHk9kHoEeVyx3y6FENHmggSyXCvZ-eCHMowvTazRLXtmHk_Zbae3a5LmHLlyzhKh1KAdAXJkkLJWwsth_BFoSM23A8TAFKjPnXp21Prs_P2a-PXTbB1gfC5IvpDvk8OcIVu93XnXvSfND1HUOAlG2hkuAUNaChPzvCDmnQsh6F8SDPJ5SBF0zqmn5RyHZ0-aKRQT3R7NWNsTPlS4MBhtGKna5rLJejcsrJm0mlF9wyqMC9PuqKrdMyqiNZwN_Lgy2Gq6L-iZ0SOReFG-gkiM-g6Y5Z5EtDS8jo9SY3sA68ffT3lMuaa62dBNCFYkw4ALZ3V1z8TWe5jRmxtxy1P3lA4EnGGCvbw-v0TOp9At7U77g2CDpFqeaUehxUHsb9W05RxEeIxoW2O8nxHXNg",
+      "canonical": "pilot-revocation-v1\napproval-id=apr-8dc18868345c4355473cca57f14e09d4826b3643\nenvironment=prod\ntime=2026-12-29T05:00:00Z\n"
     }
   ],
   "invalid_signed": [
@@ -472,196 +689,252 @@
       "name": "components changed to the wildcard after signing",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPSoKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPSoKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "signature_invalid"
     },
     {
       "name": "environment changed after signing",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1zdGFnaW5nCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "signature_invalid"
     },
     {
       "name": "expiry moved later after signing",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI3LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI3LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "signature_invalid"
     },
     {
       "name": "nonce changed after signing",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPWZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "signature_invalid"
+    },
+    {
+      "name": "attachments removed after signing",
+      "kind": "approval",
+      "signature_genuine": false,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9NDA0MTQyNDM0NDQ1NDY0NzQ4NDk0YTRiNGM0ZDRlNGYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAP2j_m8lsTL_ofC43UszqITptMMfYDhuMRDsBcUh7yeOY7qwE2xbrIUb_VqMKsGWTyQRihSPT6PlsO7JLl7lfCQ",
+      "code": "signature_invalid"
+    },
+    {
+      "name": "attachment digest replaced after signing",
+      "kind": "approval",
+      "signature_genuine": false,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPXNlY3JldHMtZGVjcnlwdGlvbi1rZXk6c2hhMjU2OmMzM2RjMzA0NzlkYzMwNzg4MmZhOTNlMWYwYjZhNGJmZTRjOTYwYWY0ODBiNTAzZTI4YjIyYTk3MTU3ZmQzN2Qsc3NoLWRlcGxveS1rZXk6c2hhMjU2OmMzM2RjMzA0NzlkYzMwNzg4MmZhOTNlMWYwYjZhNGJmZTRjOTYwYWY0ODBiNTAzZTI4YjIyYTk3MTU3ZmQzN2QKbm9uY2U9NDA0MTQyNDM0NDQ1NDY0NzQ4NDk0YTRiNGM0ZDRlNGYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAP2j_m8lsTL_ofC43UszqITptMMfYDhuMRDsBcUh7yeOY7qwE2xbrIUb_VqMKsGWTyQRihSPT6PlsO7JLl7lfCQ",
+      "code": "signature_invalid"
+    },
+    {
+      "name": "attachment added after signing",
+      "kind": "approval",
+      "signature_genuine": false,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPXNzaC1kZXBsb3kta2V5OnNoYTI1Njo0MTlmMDQ3NWIwMWQ1NWYwYmI0ZDM4NjYwMWY3NmI0YTk2NDlkMjNkNTZmZGFkMTUxYmQwZjFmNGI3NWRhMzQ1Cm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
+      "code": "signature_invalid"
+    },
+    {
+      "name": "attachments line missing from signed content",
+      "kind": "approval",
+      "signature_genuine": true,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA4G9lQ35017Vpy6X6zwX9xLh7zr3LwUP4etxq8FceCwP8m0wNLBrWfP7TZVV3y6bvfcAThrCZF3_jdbpq2-G-Bg",
+      "code": "malformed"
+    },
+    {
+      "name": "attachments empty in signed content",
+      "kind": "approval",
+      "signature_genuine": true,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPQpub25jZT0xMDExMTIxMzE0MTUxNjE3MTgxOTFhMWIxYzFkMWUxZgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAWIRxjQ1n4u9LzfqnsOMCIDs82oTl-91z98kXV5DeAtmvQvtU8wopWzNn_9305wO9qMJMTGVvjC2AuQ_RwvGDCQ",
+      "code": "field_invalid"
+    },
+    {
+      "name": "attachment with sha512 in signed content",
+      "kind": "approval",
+      "signature_genuine": true,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPXNzaC1kZXBsb3kta2V5OnNoYTUxMjo0MTlmMDQ3NWIwMWQ1NWYwYmI0ZDM4NjYwMWY3NmI0YTk2NDlkMjNkNTZmZGFkMTUxYmQwZjFmNGI3NWRhMzQ1NDE5ZjA0NzViMDFkNTVmMGJiNGQzODY2MDFmNzZiNGE5NjQ5ZDIzZDU2ZmRhZDE1MWJkMGYxZjRiNzVkYTM0NQpub25jZT0xMDExMTIxMzE0MTUxNjE3MTgxOTFhMWIxYzFkMWUxZgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAYaEFr_tdznbHe8gxBEqM7HU6QDon-q_a3n8751r-KyyMmvhwwrXaxMBh1uiIpIoRdwqOB-MQqIXIl7CTNnkLAg",
+      "code": "field_invalid"
+    },
+    {
+      "name": "FIDO security key sk-ssh-ed25519@openssh.com",
+      "kind": "approval",
+      "signature_genuine": true,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgiJx_8zonMZfKH9Y4eOXKFGYnTtWWbtif0mcPQulwuxkAAAAEc3NoOgAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAAAZwAAABpzay1zc2gtZWQyNTUxOUBvcGVuc3NoLmNvbQAAAEAKU4i1QxphjVFYDYuEYysXFM8-RlISap4zxtHBp1kWcRx6pg3YBp51AH0Ie-leDq_U0YxNdUoXzPLFHcKPXbsLAQAAAAc",
+      "code": "key_type_unsupported"
+    },
+    {
+      "name": "FIDO security key sk-ecdsa-sha2-nistp256@openssh.com",
+      "kind": "approval",
+      "signature_genuine": true,
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQAAAAhuaXN0cDI1NgAAAEEE2RD3rTbYvEKF2hFU-6TXMBmPSTpcUn5QDuWXM4JyYzMAEcfwbJunVYebCTLaNzKGGpdiGzYnaHE2o9oMQpO35gAAAARzc2g6AAAAEXBpbG90LWFwcHJvdmFsLXYxAAAAAAAAAAZzaGE1MTIAAAB5AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAABKAAAAIQDeeEkp3WyS93pLREWyQarmWbRahBH_SQKLtRImwy1JeQAAACEAtrikaw5eQlHO13rwBCeyxqEGFeOleG2ViS_ZdtRhUswBAAAABw",
+      "code": "key_type_unsupported"
     },
     {
       "name": "signature of one approval attached to another",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCm5vbmNlPTAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1vbmUtdGltZQpiaW5kaW5nPXBsYW4KZW52aXJvbm1lbnQ9cHJvZApwbGFuLWlkPXBsYW4tMjAyNjEyMjktMDAwMQpwbGFuLWRpZ2VzdD1zaGEyNTY6M2Y2YTBjOWQxZTJiNGE1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MDExMjIzMzQ0NTU2Njc3ODg5OTAwYWFiYmNjZApub3QtYmVmb3JlPS0KZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0tCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MDAwMTAyMDMwNDA1MDYwNzA4MDkwYTBiMGMwZDBlMGYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "signature_invalid"
     },
     {
       "name": "public key replaced by another key",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg5I0VQgK3_VQsc-ETT0UkyPrwzJjXRv3fE8_3-FukH8AAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAguQnN_fEEOgyRVSaZmdtxDoep7WFcESdl_614vE3Ug34AAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "signature_invalid"
     },
     {
       "name": "approval offered as a revocation",
       "kind": "revocation",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "namespace_mismatch"
     },
     {
       "name": "revocation offered as an approval",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4YzZkYTVlMTU4Y2VjZTdlOGNkOWE3YzYxNmVmYQplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEA6fAmV7TRP6warRXzi0hq5lnZNwR4OJfNbBJOWh-MSSGz-xvdBR1UX5bOvWr90A9JmPefw7NsKmlxWzOu8d4QF",
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjNDM1NTQ3M2NjYTU3ZjE0ZTA5ZDQ4MjZiMzY0MwplbnZpcm9ubWVudD1wcm9kCnRpbWU9MjAyNi0xMi0yOVQwNTowMDowMFoK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDclYTLOdO-jgDagcQQ_0X9y3etKc2sLIblQmeU9dH9gugYbuj2pYUYy-5WPJ5qlUSqfVzMEmon-YYTCzEENl0F",
       "code": "namespace_mismatch"
     },
     {
       "name": "approval relabelled as a revocation",
       "kind": "revocation",
       "signature_genuine": false,
-      "token": "pilot-revocation-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-revocation-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "namespace_mismatch"
     },
     {
       "name": "signature made for the git namespace",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQGPKmlWOrkNyvHN2IaMM30W_gmxysX0OZNGhMmdBD6YmvQZgZHRQe0IBaeYdvkaA68hFu9u_q74LsLcA_p3P9w8",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQCOjOCrYDzPBiHhCcsfovomOYf5cX8_1uBFdSjSY0JXAq7lwAk-J2DtyeSR1m-uf50EUEgat2HEF5DizlzbTHQQ",
       "code": "namespace_mismatch"
     },
     {
       "name": "signature made for the file namespace",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAAEZmlsZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAED95xD2Y3Ne0Qg-v_DXWfbSi-R_Cz0aepnJUEKJz45eS4nJ5FzLbag9UINyBUH1kYM09Zza9btSpYrl6EyzOeEG",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAAEZmlsZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBJhV67x3fpSbermFXgI-vafH9UMrUO3p9QotdWpq3ElxMnb8vnWOnRFNGFS34UkqTvNWE0L1053RCiKrhkpPcG",
       "code": "namespace_mismatch"
     },
     {
       "name": "expiry line missing from signed content",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKbWF4LXVzZXM9Mwpub25jZT0xMDExMTIxMzE0MTUxNjE3MTgxOTFhMWIxYzFkMWUxZgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAamlIpAIYVoqIoyznEGnL8RH4Ekw4vcP9d-GoEDYU3fZ2lWzXfN4ttZ-eitlyc9u7LUICU-F0Ko6UK6vwIBcZCQ",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKbWF4LXVzZXM9MwphdHRhY2htZW50cz0tCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAHxP-Ixz1NuMc0h7sS9tVbreFfDzphV_6BVur3dpAEzUE95KBjK0mU7jmK34YQHs_1RSJwpQlCYmz_ZfOLUNqCA",
       "code": "malformed"
     },
     {
       "name": "expiry set to none in signed content",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0tCm1heC11c2VzPTMKbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAYG5Co0zw9IjpezdqjYcD4ez37HMnsZjCQyLA4aroJlj7kqUhRq68eGLzbHulOQlSdcQ2NCF_mVO8-BvlB4tUCw",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0tCm1heC11c2VzPTMKYXR0YWNobWVudHM9LQpub25jZT0xMDExMTIxMzE0MTUxNjE3MTgxOTFhMWIxYzFkMWUxZgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA1MFogryLlWrviH1FRWEu3QZDpCQiFoFHzsPzxZB4GKrhf0pA1Aml7nQD5ml6cVd9fDxfR3Of0ZyW2lczJ1LQDw",
       "code": "field_invalid"
     },
     {
       "name": "wildcard written as an empty list in signed content",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPQpob3N0cz1kYi0xLmV4YW1wbGUudGVzdCx3ZWItMS5leGFtcGxlLnRlc3QKbm90LWJlZm9yZT0yMDI2LTEyLTI5VDA1OjAwOjAwWgpleHBpcmVzPTIwMjYtMTItMjlUMDk6MDA6MDBaCm1heC11c2VzPTMKbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAQsXfiS9j2u2vQlOPOmFM3IOi8Fui2q-76VSQ6cfV8SOik9i3JfIw7hjMdJGXeLMArcFjeATMJ2Z52Xs8151MBA",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPQpob3N0cz1kYi0xLmV4YW1wbGUudGVzdCx3ZWItMS5leGFtcGxlLnRlc3QKbm90LWJlZm9yZT0yMDI2LTEyLTI5VDA1OjAwOjAwWgpleHBpcmVzPTIwMjYtMTItMjlUMDk6MDA6MDBaCm1heC11c2VzPTMKYXR0YWNobWVudHM9LQpub25jZT0xMDExMTIxMzE0MTUxNjE3MTgxOTFhMWIxYzFkMWUxZgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABANI8D3_bxauS9YWXYg7Pc1ZLyhEDFwL741YGQOohmryUE_NZb1pTbgbPuuQozmVrdHS9SoV7qEOJIr2pTAs0BCg",
       "code": "field_invalid"
     },
     {
       "name": "scope field left out of signed content",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCmNvbXBvbmVudHM9aG9zdC1tb25pdG9yaW5nLG50cApob3N0cz1kYi0xLmV4YW1wbGUudGVzdCx3ZWItMS5leGFtcGxlLnRlc3QKbm90LWJlZm9yZT0yMDI2LTEyLTI5VDA1OjAwOjAwWgpleHBpcmVzPTIwMjYtMTItMjlUMDk6MDA6MDBaCm1heC11c2VzPTMKbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA6ni-xfZl6EmGpfaIXNtCL8Fx2LTkrXpMjNWrOxE310xxSbZEpY0x4II7mbc1TVeLNbq7_ih69KZMUw-eHGPyAQ",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCmNvbXBvbmVudHM9aG9zdC1tb25pdG9yaW5nLG50cApob3N0cz1kYi0xLmV4YW1wbGUudGVzdCx3ZWItMS5leGFtcGxlLnRlc3QKbm90LWJlZm9yZT0yMDI2LTEyLTI5VDA1OjAwOjAwWgpleHBpcmVzPTIwMjYtMTItMjlUMDk6MDA6MDBaCm1heC11c2VzPTMKYXR0YWNobWVudHM9LQpub25jZT0xMDExMTIxMzE0MTUxNjE3MTgxOTFhMWIxYzFkMWUxZgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAAeqnxVtWeLQYvmwan5nrHhBts_lgBRJY-KObEIM3_7wwUWcNr_brdnDra4x4rTwyZgQ0wJklVWLGO8Tri6IzCw",
       "code": "malformed"
     },
     {
       "name": "signed content of format version 2",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjIKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAIzFYIljz8aMYIhG5OM42VsLLBHtLTEGeY77s_ry3BKmaIiO5I4FQaZBaO7nsnApjFmQ60kU8iN_hwoLZiDh1CA",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjIKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAGYMDTcxRvdumqfUkFp5QvzOSWZal-pYdLQZo3s1RWXos_-ewTgXYhTNREHDoREIgpjF2FgPSu8ldxhxorYAbDw",
       "code": "format_version_unsupported"
     },
     {
       "name": "string of format version 2",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v2.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v2.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "format_version_unsupported"
     },
     {
       "name": "revocation naming an approval id prefix",
       "kind": "revocation",
       "signature_genuine": true,
-      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItODYyODVkMjhiMDE4CmVudmlyb25tZW50PXByb2QKdGltZT0yMDI2LTEyLTI5VDA1OjAwOjAwWgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDojSri_5sRaJcP6VPQ6-YqSohXDJf6swPDK2I5fCxY18PKzOUtuig5dav1vvhfDtIBglltXdMwmzubUQUR_OMJ",
+      "token": "pilot-revocation-v1.cGlsb3QtcmV2b2NhdGlvbi12MQphcHByb3ZhbC1pZD1hcHItOGRjMTg4NjgzNDVjCmVudmlyb25tZW50PXByb2QKdGltZT0yMDI2LTEyLTI5VDA1OjAwOjAwWgo.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAATcGlsb3QtcmV2b2NhdGlvbi12MQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAnLI1Q5QViT_tBPmbvMlosYi3BK5WXk6tbtNyoaPiolihavEIqlnBBbbE4LsV3bq10Adg9ynPzH75XwNTeqLgC",
       "code": "field_invalid"
     },
     {
       "name": "RSA 2048 key",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAMh9XvuNruRlFPEoqaUKhppTaPqcjtdtqslON6y87kPD7O7O0NXuK2e5m_v_CI--0uYKx3jpqGeQ5kdg9kfYWKW-8hzs7xuz1OVJDDk9cx3uhq4eIm5XNgoKA1YoXbf-Z3Ady3bo34O5YeHvr5X_ecgTk2fLX7GXo5kgGzOUcmdsXRmyuIC1h3vpIAj68DKbtPh-BvcaS0353yrSOJIEVajJ9jjcSI9ei7TkYytHz8tKutClC5hNJCdknPpJ0lQiGEm1B7MH8A0fsT292AGCT0fGWGnpfVQ0nEcYBqz_aagsvdTeU4xAoyr3zrMqnt0lzeoyrrKUTgPNpyaMB15Crw8AAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAARQAAAAMcnNhLXNoYTItNTEyAAABAJ8sbvLRwQr0TqopG1VECEuuhoa7c6PbcsW1KWS-fc8X_VFvRpFRniF6On-hdz-SwFAbCnaw0Q-olyAGFfCA3FcnJASV_OHFIshLTe85O30zEMpVUaYTpKOCwJK9rcPxPtv7XVVe5mrgNLiyfxqGBSCloE-m9uR5EAE92MVn9bj4PG0U7RZE2pDUK0-UlW7u3JdrDTIITgCB0iBd0Ol40urIGS99MWyUhQl0wwDn8Ng2Y-xp3FJ-yDaWaM4la0FS_O7OmWVlnrkjZJtlXnbmLUbCzTiN1R1yHP3VIS4W7UDx46Cc3bS7Lf7W1dE5PAVb_HgeLa1oQsDV0ZjOFFG4GHM",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAORx9uQeVPO48oThnWQF7NTRay_6Z7ch1d86Y1zZNJwEXkgIzMy-ZU9S_-VXHXtON-P_5fmxXYZYZ7d03YkUmFLWQ7P1TTRwJYFA8MmsT-6p_8jrkdYITUTmAJlZzU2DVnkZLSlcFR5AzhzftX6VM3tePc2y8ZELF6e6_rvOj-DyE5ERjhfjJHjm_gWJ9mkuKDpAgtNigb0UJlxwlIweFNM6XcYJguQCzuHetoXPjkKfQHOFRieufGQ44y9MiG4hI7X-zvHkhWGWBN7365kkgc0XgvdWYUA-TvkSlkCiG1wpR01znXHTzSJNv-FF1I7fiNxnWMPQ5Nkobn069ZXBPM0AAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAARQAAAAMcnNhLXNoYTItNTEyAAABADJeGStZI_HmWE7L7CaeYTjDxJW7i6-n1ZMvBm-ft-hyXF7GsvfX-HnqR2wNLMIZo744ZENszVVXMxZd_cq9da3FI9Cz9QaNsO4Cx62ZXzZ6hxh-NHVVeDgpTmwDqQ-_szSHSCFUiM6f8GLKRODx5dE09UEFaOWUv6eVBHmz33v9wjiyqTyEzyEurryVv7DZ4bRshOcLM-iM08GvS_9PGkgpZbKi_AO1l19JWisO6dXXJxgYNpG1Ng2TsLZtyciA0xV1q9FwM92riyqPEwb1Z-wcLHftO4J2wyVbCw8JPsl3gJYvg6AB71lAWNWoQG3pnbP3HbUs-MjYosgvuMiMgtg",
       "code": "key_type_unsupported"
     },
     {
       "name": "ECDSA P-384 key",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAIgAAAATZWNkc2Etc2hhMi1uaXN0cDM4NAAAAAhuaXN0cDM4NAAAAGEEp1TkTChveQUDCj58333EZQCQPsqtprML7mJHKFay8pa0DI9cJ_QZAm4zNuSDCmMlvKPMgwAEnMbOXHaV2bQU0wuuM13W7c3C7unyJVzgGFeZdFpCOq5DPxeq0ZrNuKyHAAAAEXBpbG90LWFwcHJvdmFsLXYxAAAAAAAAAAZzaGE1MTIAAACDAAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAABoAAAAMB7hWPZVVEi1my3MOT-JnqMxOHjAtcFWHdIS_zkJ5haSp-efOwKYqVzBfBa_6CH3_wAAADAI3rYQC2eX-maGuQdAsRj8q0RXNgVMtQOLyC55WDyETBi-XG76amgxX68AAywiVzY",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAIgAAAATZWNkc2Etc2hhMi1uaXN0cDM4NAAAAAhuaXN0cDM4NAAAAGEEF6SCb3Kn6_b2lun2rsxH0K_M2GEdLoL01SDxIy-ZBie3jYRMMirixRYJNUjuHJ8WsUOe1tM72o8j7ab0bqB_CTAoDbPk3-d0jX5iJEvhplohU3Uf9xmZJiVWBHoeE6dwAAAAEXBpbG90LWFwcHJvdmFsLXYxAAAAAAAAAAZzaGE1MTIAAACDAAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAABoAAAAMGXzOjW4ToVSK9YUtaboDr8bsLbcE2HyMV61VNmwyh2RXnjtqKJJ9YFAn7xXGA2NFgAAADAuxMuoRLYWPPe0gJGw40y-WeAhLOKTwrdGlbF4AmtTJUX8bQjpvt41EXiiLTlrpE0",
       "code": "key_type_unsupported"
     },
     {
       "name": "ECDSA P-521 key",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAKwAAAATZWNkc2Etc2hhMi1uaXN0cDUyMQAAAAhuaXN0cDUyMQAAAIUEAFM3WAqrZcLNDiLLLhKpp9H6y5K5253sUm_qOxV-YdMuuFc-HAOsQjAq8rkA0OfLi5ECRyp-57fI6Lj8F9uwUkUHAMOPDFZKxQRILHFlJHm9R9iGYXJro8QH0jX-4fonMyhJawXxMQXlyorSCLkwK2UaWWPhw350RfaMCvGjwJRH3UvVAAAAEXBpbG90LWFwcHJvdmFsLXYxAAAAAAAAAAZzaGE1MTIAAACnAAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAACMAAAAQgHMLi6dsQ7H5z1-qEDvB1sxmAgBCpfSPNSS6gqndzWN0uVdjBUvD5hik9YFb5LiagNYGBfxBOhi2yRukZPqrqavzgAAAEIAtIJFd3zLcn5cSuxu9hKoTfJnx89zu9r4YqFbHsV38bz0ZJoxPn41S-BT-JQ8A8M58Jy7alLOLC5xnhY3Q9qKh-k",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAKwAAAATZWNkc2Etc2hhMi1uaXN0cDUyMQAAAAhuaXN0cDUyMQAAAIUEAdGq0Sodp8Sv9dblYiaFjypKWvtWoTv2IYGJogh8aqF6M6yIUOZmPZndlaQMEpbcaHiIVQmPdBdDmwNe-hpLG4TvACCNKhbo9t7reWODdbnCn62k0tobpp6w5Q9VuZ2yNF3xUJ45ib2YqL5eGIwma30WS8Jvbfh-FgMSAMgVvqVNsOnuAAAAEXBpbG90LWFwcHJvdmFsLXYxAAAAAAAAAAZzaGE1MTIAAACmAAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAACLAAAAQWUpps7jPSr7cwqVZ1_YLC78FATh4x7bU56kAzIWR2M83pxLOKgQnJEDWhcnMSjuov-4P-BKYyShXwRHrREVpsDpAAAAQgC4giJIBMz3Y4XEktJYHXeIlB0yVGXhDIlmBMAuUNP2GetPNU5xv6uCQTNwHPF6i3sRyG5fkc0oBt8O3LjCFn0A_w",
       "code": "key_type_unsupported"
     },
     {
       "name": "RSA 3072 key signing with rsa-sha2-256",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMvmoFWA9tS4iJKqD68HU2IgjkRYcA7Lh67LZIFIRSErzA2DJZPiH6fxhfa0vAgFWyChe0CO6mansiBGMbKI5lB-j7I-4SsZRK-BYSQV4Tuz0mMsGCj-WC_irBUxUaPByPI69s0MSgluUIw4hDmJCOzlzz36RgkF2AxLU1HXUOcuivdjT5bDta8DQV0SmB3rUIJ_XBVBZQQxbo_ze87qU1kPB9fR0TKGx138qJWKXB99vH5HVMnLhvYnKtiUf-W8w2Vhuln8SqqKksXe8EIN-Q9ey1rz5wllaSUEVzrQ6Gy86YRJ7Tz96dW415IdPRvef1FeW6-TCRrlKjF84JryC5vehbVjmXC-1kVDmHGiV-MX1PgzIU_VD8jEGnDHx8is3Rly9aZxAc_LHgn56PKBE8ha4unai9WQl40nsq4r-a5xabPXIRj0C6ILlU5LbDafbyWCMS4rpaL4zDXOZR0hdkQ5Kjy6V9v7KsMdobydfb6ADlYaZh6h1K9u1TEI49HwvwAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi0yNTYAAAGAQPzVctTMW9-JTMuGQoVLiii6YqsdlQXIcyHNbaa9NLGvAc-iMNVOdxmEu4vMuWO9-m7B3xyu0ucI2JrqRrwq-8CsSiwZ1Z8eYrDZmGT9mDjxIIXM9VxDCOpvzY6RBJwk2Au7xZG0XWucGb8hWKJK26lScAKJcmoYxBo1M-mnricKdNZGv0HxA4y2j8_Ixss4twE6cCkxj4R4buZl145qGW6UVVBFEXqLbkIUmHEFG0UqZN6qysV3bJgvK6e_GnzsPE1pznYsuF0VUS1QGu6jrZH8K0ECeO3dT7tMZ1vI7iZ0MCkypS61PrE-MjKHGVyiaAwBT8mjGgRoJbbMGuumtMrg-yIF9IBCPtkRtK5LRXgGGH2PBGzWf3-oyO7mo2FINqVICI3Lwh2ujgLUn-vtpDSiH3a3dcqg7kjTUSLKI5IB14jMSgielWFz0nxlnY5qwo6bUmHOJvuTPC8UOCbViXjpxrKW53mcL4dm-i-kHAogWsbKS4a8qKP02myT22iH",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABlAAAAAxyc2Etc2hhMi0yNTYAAAGAEHrp18OTxhVSra-_4bvfngFuTlcVQmdTXz-0k8EKHZrxOztWMV9hB_MIdXglwLI5DSyGNOpeasp0AU-M5QYJLX8RYbDpJe_KJwUG4sc2mK28lWdVEFoE2rRBMnEUJG8B4uKi1hUICTvqEy_j3ZDUlmzXeredMRuGqQkcvkPnG0cyoOBN-vO63e5EzCyEp2I4nYqp0drjH0cgm_gDQTsbNwIc-ZMzMv-3e6-T61z8N67tf4sjRYOGESwuk5p035GTUSZeg-kWofbaaR-jn6DYnOzxVCb0P-HMTyUTQWQ6eNN0yZTzMdW7oh5DPAPXhWV52S0oK2e87ft_xuO6h_L2cb525Hxs_M9cjuQpZRMDivRDRjh9PaYDT3GFyUS5wO11s8wNaqjK6tONyRm47-Yts1dbrNqXbFcjHZ3wYpnX4c3TWkltgsFvfSmY0Qnc3l_sTupvz4qkabM5AqUzTR13K-CSED4NLnaWLofxA4aYW-eqzQsE2n4SfmiHbrPXeG-B",
       "code": "key_type_unsupported"
     },
     {
       "name": "RSA 3072 key signing with ssh-rsa (SHA-1)",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBAMvmoFWA9tS4iJKqD68HU2IgjkRYcA7Lh67LZIFIRSErzA2DJZPiH6fxhfa0vAgFWyChe0CO6mansiBGMbKI5lB-j7I-4SsZRK-BYSQV4Tuz0mMsGCj-WC_irBUxUaPByPI69s0MSgluUIw4hDmJCOzlzz36RgkF2AxLU1HXUOcuivdjT5bDta8DQV0SmB3rUIJ_XBVBZQQxbo_ze87qU1kPB9fR0TKGx138qJWKXB99vH5HVMnLhvYnKtiUf-W8w2Vhuln8SqqKksXe8EIN-Q9ey1rz5wllaSUEVzrQ6Gy86YRJ7Tz96dW415IdPRvef1FeW6-TCRrlKjF84JryC5vehbVjmXC-1kVDmHGiV-MX1PgzIU_VD8jEGnDHx8is3Rly9aZxAc_LHgn56PKBE8ha4unai9WQl40nsq4r-a5xabPXIRj0C6ILlU5LbDafbyWCMS4rpaL4zDXOZR0hdkQ5Kjy6V9v7KsMdobydfb6ADlYaZh6h1K9u1TEI49HwvwAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABjwAAAAdzc2gtcnNhAAABgIRvaDb42a0OLThRzgdnhO0msW_FVITpAhVo9MGvROJ81ItaWMZVvOUeS8ejNNaZUTtYdWzhCwUuRRkG19E8bgSJl6SNHsqU8qRAUwimoKdQAmkonUtAFVqGcpTAuD2ugeaaFew4WxbKr74la3nSVm4dKREs9ms_fgVmFNJoAY38ZQ0P_TNm1XZFIQIHzkeWJqdzyrzD0P9Yzj6PDkzvZZZ376hW3yI8P3VFhvYvvcIinzECGdVTkEt060Dm9yTJclrHcQVG_y2O9JljPZzgVLDapSoCl_PLljYdnD82yAF3pdcwOXYFNaMM67DtPoSlfrEyFbc20wmBeWwmZbexHjczqgqyW_1GYZ3y6wEzIwpMzN97gKEIp11dncEF3TAN_mUPGCDBzJZG1lvs31Cov2Ih8NORnTXV7oCzJH5a4UCT_wlPlRdlHuTq6GiFSqg9g2X9xczbJaf-FBf4nTz29Ytjj4AAYPEQovzDh97czMmtbRyvqn25SqdDXutgYb5m1w",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALjKuNZxd39nILVIyx6r7h1dhDlJreXtw8VKlIK-3-5k3BAEMBJHGjKZSpehcEQqLmPLxtxZMiYaHPz_c5YXURmPdEnvBgsAVmqIOLUoNneeHC1fqalVJexvrjFtrIt5Kdn_0SICzOVCZjy09J7Cr3r3tOL99dC-s25aOvfSLYFmP9_N4A1GCJynEkkUkCCwSHXv33rGBnVtTOcpe-96ilTL9ZEwV18vdaXNYOGcCePE_ORNc_fpRvXXw7kN3cYnNdXrNAyXqz1_MsFEo3zRNLzvGPx0pTuFqT-vWMlvgFqwgXc4ob3oxCyQ3YlvQVOQiqiRCyiup1HYfQ0FAE7_WdxDBbA_PnibqtsaoGBNAAOZ2XZYmaQs882wEmF7LT750Jxmx9ttxo_ukTQa7MJI9rZegJB2c6LxU2vR2JSDeYkEjaYLBC_VfHjTA-DJRvbECKdFWhics-7b-4MUqv9JFtPbklKQmIbeqrd5Nr8IGX8slutt5lCdDTfuDZ46kNMqgQAAABFwaWxvdC1hcHByb3ZhbC12MQAAAAAAAAAGc2hhNTEyAAABjwAAAAdzc2gtcnNhAAABgIwIuw1wiHbWLDcddIZwriljRUnJKRC11pJ65tqTBo85MhlPoIs_FFV-7Qh7bIY4slgnbTqNhTW4c9VDkWbpnz71YRtGhIcFy66IbFQ_HQAaHcWL4p7S9LI_LTGsVF9l1FPFsHAbEQ4dI-t5YDt7RUtn7VkZORtG20adO5JKdC2YYJyfRof12M56gZ1DnQ7yEL8b1sh9qWasffY950grPCrgEArdvdR-RopqTQiMRIJcr5KPC-TACHw7JIr3ugbvL5sbl5-Kz4y8c1qgLvdtkcbPqdsR0zwBIbILAUiPAMoc6jJ7CCLap9rXF0xJJheVRz2JkMHV71upBCXPeLax-3iZBCi_RzrH2cqmLPvL7jWyOO9DPK_22q7meErmQWGkklD1-9oW2XhnTwtJYDEFyjCbOO2fMY0xE30XLLWMchwsv8tAnC8vzBlLO5rISpNC4BRlC80BdFJIXczu2FKSmVUgkrkGHnf7WT-5s2UVZ7uGFV-WhHA_uVyxChPeB-jHdg",
       "code": "key_type_unsupported"
     },
     {
       "name": "ssh-keygen signature with message hash sha256",
       "kind": "approval",
       "signature_genuine": true,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgjtXuXUBjM16Nn8yMlWOT7oFGwLWZZtsUoK2St3bcf8MAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTI1NgAAAFMAAAALc3NoLWVkMjU1MTkAAABAlFB4RSXp6QlfEK9TTvkPCDK7i-m00gVS1WLkt1z4IZtAVYuyWtQgqhs0H8E-nER98MsFlqNj-aEoTBCibwWoBw",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgH52MsaRpEbO3Az0rCqD7mrwLj098YUuN1NvzjiK3v-UAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTI1NgAAAFMAAAALc3NoLWVkMjU1MTkAAABAB1b1ydqFoJIU6gv7CKk80KCouErX2zGAXCA8oQgXiCeaJhVfHEpHNGk-5SbJk9lRTBB6hHxfXruRs3kZaduNDg",
       "code": "key_type_unsupported"
     },
     {
       "name": "base64 with padding",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg=.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK=.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "malformed"
     },
     {
       "name": "line feed inside the string",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QK\nYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDlDhmN2BfYRCDg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QK\nYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJx_Qgk2NlZiAw",
       "code": "malformed"
     },
     {
       "name": "signature part missing",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK",
       "code": "malformed"
     },
     {
       "name": "signature truncated",
       "kind": "approval",
       "signature_genuine": false,
-      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCm5vbmNlPTEwMTExMjEzMTQxNTE2MTcxODE5MWExYjFjMWQxZTFmCg.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9J72mE9YDQ7ilzeSDXG21S5mYCgAF_ZxFUC_A9msWpMAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAOcQtZBca2zKrKT6bnOJJxWET2mTbCtnzOojG3PPjE3r9YXgLSO8eNtrKVJAZOpEtNKmtf0QYDl",
+      "token": "pilot-approval-v1.cGlsb3QtYXBwcm92YWwtdjEKdHlwZT1wZXJpb2QKYmluZGluZz1zY29wZQplbnZpcm9ubWVudD1wcm9kCm9wZXJhdGlvbnM9YXBwbHkscHJldmlldwpjb21wb25lbnRzPWhvc3QtbW9uaXRvcmluZyxudHAKaG9zdHM9ZGItMS5leGFtcGxlLnRlc3Qsd2ViLTEuZXhhbXBsZS50ZXN0Cm5vdC1iZWZvcmU9MjAyNi0xMi0yOVQwNTowMDowMFoKZXhwaXJlcz0yMDI2LTEyLTI5VDA5OjAwOjAwWgptYXgtdXNlcz0zCmF0dGFjaG1lbnRzPS0Kbm9uY2U9MTAxMTEyMTMxNDE1MTYxNzE4MTkxYTFiMWMxZDFlMWYK.U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgFH2Bcazp9jOK61UEdsxTra5SfuF8Jy-Pgd-zBsRsJ8EAAAARcGlsb3QtYXBwcm92YWwtdjEAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAA8ye9r-Mfgio72AtmhFVggO-dXHbusi3TrgXfjxssfWy0BwE7j84TXF9jR7e389QaF_2l-HEdJ",
       "code": "malformed"
     }
   ]

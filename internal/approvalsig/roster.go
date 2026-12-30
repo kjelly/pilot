@@ -32,8 +32,9 @@ type Approver struct {
 	Identity string
 	// PublicKey is the approver's signing key.
 	PublicKey ssh.PublicKey
-	// Namespaces lists what the key may sign (NamespaceApproval,
-	// NamespaceRevocation). Empty means both, as in OpenSSH.
+	// Namespaces lists what the key may sign: namespaces of the purposes
+	// this package signs (NamespaceApproval, NamespaceRevocation). Empty
+	// means every purpose, as in OpenSSH.
 	Namespaces []string
 	// ValidAfter and ValidBefore bound when the key is accepted, both ends
 	// included, as in OpenSSH. The zero time means no bound.
@@ -126,13 +127,13 @@ func ParseAllowedSigners(r io.Reader) ([]Approver, error) {
 				switch k {
 				case "namespaces":
 					ap.Namespaces = strings.Split(v, ",")
-					for _, ns := range ap.Namespaces {
-						if ns != NamespaceApproval && ns != NamespaceRevocation {
-							return bad("namespaces may only list %s and %s", NamespaceApproval, NamespaceRevocation)
+					for i, ns := range ap.Namespaces {
+						if _, ok := purposeOf(ns); !ok {
+							return bad("namespaces may only list the namespaces pilot signs, written in full")
 						}
-					}
-					if len(ap.Namespaces) > 2 || (len(ap.Namespaces) == 2 && ap.Namespaces[0] == ap.Namespaces[1]) {
-						return bad("namespaces lists a namespace twice")
+						if slices.Contains(ap.Namespaces[:i], ns) {
+							return bad("namespaces lists a namespace twice")
+						}
 					}
 				case "valid-after", "valid-before":
 					t, ok := rosterTime(v)
@@ -257,7 +258,7 @@ func (r *Roster) Lookup(environment string, key ssh.PublicKey, namespace string,
 	if key == nil {
 		return Approver{}, refuse(CodeSignerUnknown, "no key")
 	}
-	if namespace != NamespaceApproval && namespace != NamespaceRevocation {
+	if _, ok := purposeOf(namespace); !ok {
 		return Approver{}, refuse(CodeNamespaceMismatch, "not a pilot namespace")
 	}
 	blob := key.Marshal()

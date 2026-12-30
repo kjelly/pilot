@@ -38,6 +38,11 @@ type vectorSet struct {
 	Names []string `json:"names,omitempty"`
 }
 
+type vectorAttachment struct {
+	Kind   string `json:"kind"`
+	SHA256 string `json:"sha256"`
+}
+
 type vectorFields struct {
 	Type        string     `json:"type,omitempty"`
 	Binding     string     `json:"binding,omitempty"`
@@ -50,7 +55,9 @@ type vectorFields struct {
 	NotBefore   string     `json:"not_before,omitempty"`
 	Expires     string     `json:"expires,omitempty"`
 	MaxUses     int        `json:"max_uses,omitempty"`
-	Nonce       string     `json:"nonce,omitempty"`
+	// Attachments is in canonical order; absent means none.
+	Attachments []vectorAttachment `json:"attachments,omitempty"`
+	Nonce       string             `json:"nonce,omitempty"`
 	// revocations
 	ApprovalID string `json:"approval_id,omitempty"`
 	Time       string `json:"time,omitempty"`
@@ -118,8 +125,13 @@ func timeVector(t time.Time) string {
 }
 
 func approvalFields(a Approval) vectorFields {
+	var attachments []vectorAttachment
+	for _, at := range a.Attachments {
+		attachments = append(attachments, vectorAttachment(at))
+	}
 	return vectorFields{
-		Type: string(a.Type), Binding: string(a.Binding), Environment: a.Environment,
+		Attachments: attachments,
+		Type:        string(a.Type), Binding: string(a.Binding), Environment: a.Environment,
 		PlanID: a.PlanID, PlanDigest: a.PlanDigest,
 		Operations: setVector(a.Operations), Components: setVector(a.Components), Hosts: setVector(a.Hosts),
 		NotBefore: timeVector(a.NotBefore), Expires: timeVector(a.Expires), MaxUses: a.MaxUses, Nonce: a.Nonce,
@@ -144,8 +156,13 @@ func fieldsApproval(t *testing.T, f vectorFields) Approval {
 		}
 		return Set{All: v.All, Names: v.Names}
 	}
+	var attachments []Attachment
+	for _, at := range f.Attachments {
+		attachments = append(attachments, Attachment(at))
+	}
 	return Approval{
-		Type: Type(f.Type), Binding: Binding(f.Binding), Environment: f.Environment,
+		Attachments: attachments,
+		Type:        Type(f.Type), Binding: Binding(f.Binding), Environment: f.Environment,
 		PlanID: f.PlanID, PlanDigest: f.PlanDigest,
 		Operations: set(f.Operations), Components: set(f.Components), Hosts: set(f.Hosts),
 		NotBefore: parse(f.NotBefore), Expires: parse(f.Expires), MaxUses: f.MaxUses, Nonce: f.Nonce,
@@ -164,6 +181,9 @@ func canonicalVectors(t *testing.T) ([]canonicalVector, []invalidCanonicalVector
 	uses := periodWildcard()
 	uses.MaxUses, uses.NotBefore = 1, t0
 	extra["period-wildcard-with-not-before-and-one-use"] = uses
+	full := periodPlan()
+	full.Attachments = manyAttachments(MaxAttachments)
+	extra["period-plan-with-the-most-attachments"] = full
 	hosts := periodScope()
 	hosts.Operations, hosts.Components, hosts.MaxUses, hosts.NotBefore = AllOf(), Only("ntp"), 0, time.Time{}
 	extra["period-scope-all-operations-one-component"] = hosts
@@ -219,6 +239,18 @@ func canonicalVectors(t *testing.T) ([]canonicalVector, []invalidCanonicalVector
 		{"approval content offered as a revocation", "revocation", s(scope), CodeNamespaceMismatch},
 		{"revocation with an approval id prefix", "revocation", s(replaceLine(t, rb, "approval-id", id[:16])), CodeFieldInvalid},
 		{"revocation without a time", "revocation", s(dropLine(t, rb, "time")), CodeMalformed},
+		{"attachments line missing", "approval", s(dropLine(t, scope, "attachments")), CodeMalformed},
+		{"attachments empty instead of the none marker", "approval", s(replaceLine(t, scope, "attachments", "")), CodeFieldInvalid},
+		{"attachments after the nonce", "approval", s(dropLine(t, scope, "attachments")) + "attachments=-\n", CodeMalformed},
+		{"attachment digest in upper case", "approval", s(replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+strings.ToUpper(digestA))), CodeFieldInvalid},
+		{"attachment kind in upper case", "approval", s(replaceLine(t, scope, "attachments", "SSH-deploy-key:sha256:"+digestA)), CodeFieldInvalid},
+		{"attachment with sha512", "approval", s(replaceLine(t, scope, "attachments", "ssh-deploy-key:sha512:"+digestA+digestA)), CodeFieldInvalid},
+		{"attachment without a digest algorithm", "approval", s(replaceLine(t, scope, "attachments", "ssh-deploy-key:"+digestA)), CodeFieldInvalid},
+		{"attachment digest one character short", "approval", s(replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+digestA[:63])), CodeFieldInvalid},
+		{"attachment kind listed twice", "approval", s(replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+digestA+",ssh-deploy-key:sha256:"+digestB)), CodeFieldInvalid},
+		{"attachments not sorted", "approval", s(replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+digestA+",secrets-decryption-key:sha256:"+digestB)), CodeMalformed},
+		{"nine attachments", "approval", s(replaceLine(t, scope, "attachments", encodeList(manyAttachments(MaxAttachments+1)))), CodeFieldInvalid},
+		{"attachments on a revocation", "revocation", s(rb) + "attachments=-\n", CodeMalformed},
 	}
 	return good, bad
 }
@@ -236,6 +268,7 @@ func generateVectors(t *testing.T) vectorFile {
 	}
 	scope, plan := mustCanonical(t, periodScope()), mustCanonical(t, oneTime())
 	wild := mustCanonical(t, periodWildcard())
+	attached := mustCanonical(t, oneTimeAttached())
 	scopeID := idOf(scope)
 	rev, _ := Revocation{ApprovalID: scopeID, Environment: "prod", Time: t0}.MarshalCanonical()
 
@@ -249,6 +282,7 @@ func generateVectors(t *testing.T) vectorFile {
 			{"one-time", "approval", NamespaceApproval, plan},
 			{"period-scope", "approval", NamespaceApproval, scope},
 			{"period-wildcard", "approval", NamespaceApproval, wild},
+			{"one-time-with-two-attachments", "approval", NamespaceApproval, attached},
 			{"revocation", "revocation", NamespaceRevocation, rev},
 		} {
 			v := signedVector{Name: c.name + " signed by pilot with " + kn, Kind: c.kind, KeyType: k.signer.PublicKey().Type(),
@@ -299,6 +333,28 @@ func generateVectors(t *testing.T) vectorFile {
 		encodeToken(NamespaceApproval, replaceLine(t, scope, "expires", "2027-12-29T09:00:00Z"), blob), CodeSignatureInvalid)
 	add("nonce changed after signing", "approval", false,
 		encodeToken(NamespaceApproval, replaceLine(t, scope, "nonce", "ffffffffffffffffffffffffffffffff"), blob), CodeSignatureInvalid)
+	{
+		_, attachedBlob, _ := decodeToken(signRaw(t, ed, NamespaceApproval, attached), NamespaceApproval)
+		add("attachments removed after signing", "approval", false,
+			encodeToken(NamespaceApproval, replaceLine(t, attached, "attachments", "-"), attachedBlob), CodeSignatureInvalid)
+		add("attachment digest replaced after signing", "approval", false,
+			encodeToken(NamespaceApproval, replaceLine(t, attached, "attachments",
+				"secrets-decryption-key:sha256:"+digestB+",ssh-deploy-key:sha256:"+digestB), attachedBlob), CodeSignatureInvalid)
+		add("attachment added after signing", "approval", false,
+			encodeToken(NamespaceApproval, replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+digestA), blob), CodeSignatureInvalid)
+	}
+	add("attachments line missing from signed content", "approval", true,
+		signRaw(t, ed, NamespaceApproval, dropLine(t, scope, "attachments")), CodeMalformed)
+	add("attachments empty in signed content", "approval", true,
+		signRaw(t, ed, NamespaceApproval, replaceLine(t, scope, "attachments", "")), CodeFieldInvalid)
+	add("attachment with sha512 in signed content", "approval", true,
+		signRaw(t, ed, NamespaceApproval, replaceLine(t, scope, "attachments", "ssh-deploy-key:sha512:"+digestA+digestA)), CodeFieldInvalid)
+	for _, sk := range []string{ssh.KeyAlgoSKED25519, ssh.KeyAlgoSKECDSA256} {
+		// A FIDO key's signature, complete with its flags and counter, so
+		// the refusal rests on the key type alone.
+		add("FIDO security key "+sk, "approval", true,
+			encodeToken(NamespaceApproval, scope, securityKeyBlob(t, sk, NamespaceApproval, scope)), CodeKeyTypeUnsupported)
+	}
 	add("signature of one approval attached to another", "approval", false,
 		encodeToken(NamespaceApproval, plan, blob), CodeSignatureInvalid)
 	{
@@ -480,6 +536,23 @@ func TestVectors(t *testing.T) {
 			_, _, _, err := verifyVector(v.Kind, v.Token)
 			wantCode(t, err, v.Code)
 		})
+	}
+	for _, sk := range []string{ssh.KeyAlgoSKED25519, ssh.KeyAlgoSKECDSA256} {
+		found := false
+		for _, v := range f.InvalidSigned {
+			_, blob, err := decodeToken(v.Token, NamespaceApproval)
+			if err != nil || v.Code != CodeKeyTypeUnsupported || !v.SignatureGenuine {
+				continue
+			}
+			if keyBlob, _, ok := readString(blob[min(len(blob), len(sigMagic)+4):]); ok {
+				if pub, err := ssh.ParsePublicKey(keyBlob); err == nil && pub.Type() == sk {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no invalid signed vector carries a genuine signature by a %s key", sk)
+		}
 	}
 	for _, code := range []Code{CodeSignatureInvalid, CodeNamespaceMismatch, CodeMalformed, CodeFieldInvalid, CodeFormatVersionUnsupported, CodeKeyTypeUnsupported} {
 		if codes[code] == 0 {

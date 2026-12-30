@@ -28,8 +28,10 @@ const (
 )
 
 // signatureFormat returns the one signature algorithm allowed for pub, or a
-// refusal when its type is not on the list. Certificates, hardware-backed
-// ("sk-") keys, other curves, DSA and short RSA keys all end here.
+// refusal when its type is not on the list. Certificates, the FIDO security
+// key types ("sk-"), other curves, DSA and short RSA keys all end here. A key
+// held in a PIV or PKCS#11 token, a TPM or a Secure Enclave is a plain ECDSA
+// P-256 or RSA key on the wire and is accepted as one.
 func signatureFormat(pub ssh.PublicKey) (string, error) {
 	// Read the key from its wire form: a key handed out by an agent is an
 	// opaque blob with a type label, and the label is not what decides.
@@ -86,10 +88,14 @@ func signedData(namespace string, message []byte) []byte {
 	return appendString(b, h[:])
 }
 
-// signBlob signs message under namespace and returns the binary signature
+// signBlob signs message under namespace, which must be the namespace of a
+// purpose on the table (purpose.go), and returns the binary signature
 // blob (what ssh-keygen wraps in its "BEGIN SSH SIGNATURE" armor). The
 // signer may hold the key itself or be an SSH agent's signer.
 func signBlob(signer ssh.Signer, namespace string, message []byte) ([]byte, error) {
+	if _, ok := purposeOf(namespace); !ok {
+		return nil, refuse(CodeNamespaceMismatch, "not a pilot namespace")
+	}
 	pub := signer.PublicKey()
 	format, err := signatureFormat(pub)
 	if err != nil {
@@ -135,6 +141,9 @@ func signBlob(signer ssh.Signer, namespace string, message []byte) ([]byte, erro
 func verifyBlob(blob []byte, namespace string, message []byte) (ssh.PublicKey, error) {
 	bad := func(what string) (ssh.PublicKey, error) {
 		return nil, refuse(CodeMalformed, "signature: %s", what)
+	}
+	if _, ok := purposeOf(namespace); !ok {
+		return nil, refuse(CodeNamespaceMismatch, "not a pilot namespace")
 	}
 	rest, ok := bytes.CutPrefix(blob, []byte(sigMagic))
 	if !ok {

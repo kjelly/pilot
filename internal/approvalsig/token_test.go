@@ -195,6 +195,9 @@ func forgeries(field, value string) []string {
 			return nil // a one-time approval cannot carry a count
 		}
 		return pick("-", "1000000")
+	case "attachments":
+		// Dropped, replaced by another ciphertext's digest, and added to.
+		return pick("-", "ssh-deploy-key:sha256:"+digestB, "ssh-deploy-key:sha256:"+digestA+",z-extra:sha256:"+digestB)
 	case "nonce":
 		return pick("ffffffffffffffffffffffffffffffff")
 	}
@@ -418,15 +421,13 @@ func TestUnsupportedKeysAndAlgorithmsAreRefused(t *testing.T) {
 		wantCode(t, verify(buildBlob(k.PublicKey().Marshal(), NamespaceApproval, "x", sigHash, ssh.KeyAlgoED25519, make([]byte, 64))), CodeMalformed)
 	})
 
-	t.Run("hardware-backed (sk) key", func(t *testing.T) {
-		pub := appendString(nil, []byte(ssh.KeyAlgoSKED25519))
-		pub = appendString(pub, make([]byte, 32))
-		pub = appendString(pub, []byte("ssh:"))
-		if _, err := ssh.ParsePublicKey(pub); err != nil {
-			t.Fatalf("control: the crafted sk key does not parse: %v", err)
-		}
-		wantCode(t, verify(buildBlob(pub, NamespaceApproval, "", sigHash, ssh.KeyAlgoSKED25519, make([]byte, 64))), CodeKeyTypeUnsupported)
-	})
+	// FIDO security key types are refused although the signature, with its
+	// flags and counter, is genuine (securityKeyBlob checks that it is).
+	for _, sk := range []string{ssh.KeyAlgoSKED25519, ssh.KeyAlgoSKECDSA256} {
+		t.Run("FIDO security key "+sk, func(t *testing.T) {
+			wantCode(t, verify(securityKeyBlob(t, sk, NamespaceApproval, payload)), CodeKeyTypeUnsupported)
+		})
+	}
 
 	t.Run("certificate", func(t *testing.T) {
 		k := key("ed25519")
@@ -550,4 +551,42 @@ func TestNamespaceOfAString(t *testing.T) {
 	wantCode(t, err, CodeFormatVersionUnsupported)
 	_, err = Namespace("hello")
 	wantCode(t, err, CodeMalformed)
+}
+
+// A program that cannot take delivery of attachments must refuse an
+// approval that has any; RequireNoAttachments is how it does.
+func TestRequireNoAttachments(t *testing.T) {
+	for name, a := range samples() {
+		t.Run(name, func(t *testing.T) {
+			v, err := VerifyApproval(mustSign(t, a))
+			if err != nil {
+				t.Fatalf("an approval with or without attachments must verify: %v", err)
+			}
+			err = v.RequireNoAttachments()
+			if len(a.Attachments) == 0 {
+				if err != nil {
+					t.Fatalf("an approval without attachments was refused: %v", err)
+				}
+				return
+			}
+			wantCode(t, err, CodeAttachmentsUnsupported)
+			if len(v.Attachments) != len(a.Attachments) {
+				t.Fatalf("verified approval has %d attachments, signed %d", len(v.Attachments), len(a.Attachments))
+			}
+			for _, at := range v.Attachments {
+				if strings.Contains(err.Error(), at.SHA256) {
+					t.Fatalf("the refusal repeats a digest: %v", err)
+				}
+			}
+		})
+	}
+	seen := 0
+	for _, a := range samples() {
+		if len(a.Attachments) != 0 {
+			seen++
+		}
+	}
+	if seen == 0 || seen == len(samples()) {
+		t.Fatalf("the samples do not cover both an approval with attachments and one without")
+	}
 }

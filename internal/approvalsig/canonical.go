@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"regexp"
 	"slices"
@@ -15,9 +16,11 @@ import (
 // FormatVersion is the only format version this package signs and accepts.
 const FormatVersion = 1
 
-// The two namespaces. Each is at once the SSH signature namespace, the first
-// line of the signed content and the first part of the output string, and
-// each carries the format version.
+// The namespaces of the two purposes this package signs. Each is at once the
+// SSH signature namespace, the first line of the signed content and the
+// first part of the output string, and each carries the format version. The
+// table in purpose.go is what the code consults; these constants name its
+// entries for callers.
 const (
 	NamespaceApproval   = "pilot-approval-v1"
 	NamespaceRevocation = "pilot-revocation-v1"
@@ -60,7 +63,13 @@ const (
 	// NonceLen is the length of a nonce in characters (16 random bytes in
 	// lowercase hexadecimal).
 	NonceLen = 32
+	// MaxAttachments is the largest number of attachment digests an
+	// approval can carry.
+	MaxAttachments = 8
 )
+
+// attachmentHash is the one digest algorithm of an attachment.
+const attachmentHash = "sha256"
 
 // timeLayout is the one way a time is written: UTC, whole seconds.
 const timeLayout = "2006-01-02T15:04:05Z"
@@ -71,7 +80,7 @@ var (
 	opaqueRe = regexp.MustCompile(`^[A-Za-z0-9._:+/=@-]{1,256}$`)
 	nonceRe  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	idRe     = regexp.MustCompile(`^apr-[0-9a-f]{40}$`)
-	headerRe = regexp.MustCompile(`^pilot-(approval|revocation)-v([0-9]{1,9})$`)
+	sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // Set is a scope field: either all values, or a list of names. The zero Set
@@ -128,6 +137,89 @@ func decodeSet(field, v string) (Set, error) {
 	return Set{Names: strings.Split(v, ",")}, nil
 }
 
+// Attachment is the digest of one encrypted secret that travels with an
+// approval. The signature covers the digest, so the ciphertext cannot be
+// swapped; the ciphertext itself is not part of the signed content or of the
+// signed string. This package gives the kind no meaning and knows nothing
+// of the ciphertext's format.
+type Attachment struct {
+	// Kind says what the attachment is, in the caller's own terms. It
+	// follows the rule for names, and an approval carries at most one
+	// attachment of a kind.
+	Kind string
+	// SHA256 is the SHA-256 of the ciphertext: 64 lowercase hexadecimal
+	// characters.
+	SHA256 string
+}
+
+// AttachmentOf returns the Attachment of kind for ciphertext.
+func AttachmentOf(kind string, ciphertext []byte) Attachment {
+	sum := sha256.Sum256(ciphertext)
+	return Attachment{Kind: kind, SHA256: hex.EncodeToString(sum[:])}
+}
+
+// Matches reports whether ciphertext is what the attachment's digest was
+// computed from. The comparison takes the same time whatever the bytes are.
+func (at Attachment) Matches(ciphertext []byte) bool {
+	want, err := hex.DecodeString(at.SHA256)
+	if err != nil || len(want) != sha256.Size || !sha256Re.MatchString(at.SHA256) {
+		return false
+	}
+	sum := sha256.Sum256(ciphertext)
+	return subtle.ConstantTimeCompare(sum[:], want) == 1
+}
+
+func (at Attachment) encode() string {
+	return at.Kind + ":" + attachmentHash + ":" + at.SHA256
+}
+
+func encodeAttachments(list []Attachment) (string, error) {
+	if len(list) == 0 {
+		return none, nil
+	}
+	if len(list) > MaxAttachments {
+		return "", refuse(CodeFieldInvalid, "attachments: at most %d are allowed", MaxAttachments)
+	}
+	kinds := map[string]bool{}
+	items := make([]string, len(list))
+	for i, at := range list {
+		if !nameRe.MatchString(at.Kind) {
+			return "", refuse(CodeFieldInvalid, "attachments: entry %d does not have a valid kind", i+1)
+		}
+		if !sha256Re.MatchString(at.SHA256) {
+			return "", refuse(CodeFieldInvalid, "attachments: entry %d does not have a %s digest of 64 lowercase hexadecimal characters", i+1, attachmentHash)
+		}
+		if kinds[at.Kind] {
+			return "", refuse(CodeFieldInvalid, "attachments: a kind is listed twice")
+		}
+		kinds[at.Kind] = true
+		items[i] = at.encode()
+	}
+	slices.Sort(items)
+	return strings.Join(items, ","), nil
+}
+
+func decodeAttachments(v string) ([]Attachment, error) {
+	if v == none {
+		return nil, nil
+	}
+	if v == "" {
+		return nil, refuse(CodeFieldInvalid, "attachments: an empty value is invalid; write the marker for none")
+	}
+	var out []Attachment
+	for i, item := range strings.Split(v, ",") {
+		part := strings.Split(item, ":")
+		if len(part) != 3 {
+			return nil, refuse(CodeFieldInvalid, "attachments: entry %d is not kind:%s:digest", i+1, attachmentHash)
+		}
+		if part[1] != attachmentHash {
+			return nil, refuse(CodeFieldInvalid, "attachments: entry %d does not use %s", i+1, attachmentHash)
+		}
+		out = append(out, Attachment{Kind: part[0], SHA256: part[2]})
+	}
+	return out, nil
+}
+
 // Approval is the signed content of an approval.
 type Approval struct {
 	// Type is one-time or period.
@@ -158,6 +250,11 @@ type Approval struct {
 	// MaxUses is optional and only allowed on a period approval; 0 means no
 	// limit is stated.
 	MaxUses int
+	// Attachments lists the digests of the encrypted secrets that travel
+	// with the approval; empty means none. A program that cannot take
+	// delivery of the ciphertexts must refuse an approval that has any
+	// (VerifiedApproval.RequireNoAttachments).
+	Attachments []Attachment
 	// Nonce makes two otherwise equal approvals distinct. See NewNonce.
 	Nonce string
 }
@@ -287,6 +384,12 @@ func (a Approval) MarshalCanonical() ([]byte, error) {
 	}
 	line("max-uses", maxUses)
 
+	attachments, err := encodeAttachments(a.Attachments)
+	if err != nil {
+		return nil, err
+	}
+	line("attachments", attachments)
+
 	if !nonceRe.MatchString(a.Nonce) {
 		return nil, refuse(CodeFieldInvalid, "nonce: %d lowercase hexadecimal characters are required", NonceLen)
 	}
@@ -308,17 +411,8 @@ func fields(b []byte, want string) ([][2]string, error) {
 		return nil, refuse(CodeMalformed, "signed content does not end with a line feed")
 	}
 	lines := strings.Split(string(b[:len(b)-1]), "\n")
-	header := lines[0]
-	if header != want {
-		m := headerRe.FindStringSubmatch(header)
-		switch {
-		case m == nil:
-			return nil, refuse(CodeMalformed, "signed content does not start with a pilot format header")
-		case "pilot-"+m[1]+"-v1" != want:
-			return nil, refuse(CodeNamespaceMismatch, "signed content is a %s, not what %s signs", m[1], want)
-		default:
-			return nil, refuse(CodeFormatVersionUnsupported, "signed content states format version %s; this implementation supports version %d", m[2], FormatVersion)
-		}
+	if err := checkNamespace("signed content", lines[0], want); err != nil {
+		return nil, err
 	}
 	out := make([][2]string, 0, len(lines)-1)
 	for i, l := range lines[1:] {
@@ -423,6 +517,9 @@ func ParseApproval(b []byte) (Approval, error) {
 			err = refuse(CodeFieldInvalid, "max-uses: must be a count from 1 to %d, or the marker for none", MaxUsesLimit)
 		}
 		a.MaxUses = n
+	}
+	if get("attachments") {
+		a.Attachments, err = decodeAttachments(v)
 	}
 	if get("nonce") {
 		a.Nonce = v
