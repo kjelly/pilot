@@ -10,15 +10,28 @@ import (
 // MaxTokenLen is the longest signed string accepted, in characters. A signed
 // approval with an RSA-4096 key and a short scope is about 2,000 characters;
 // the limit leaves room for long host lists and stays far below the size of
-// a CI trigger input.
+// a CI trigger input. The limit binds the producers as well as the verifier:
+// SignApproval, SignRevocation and FromSSHSignature never return a longer
+// string, they refuse with CodeTooLarge.
 const MaxTokenLen = 16384
 
 var b64 = base64.RawURLEncoding.Strict()
 
 // encodeToken joins the three parts into the one-line output form. Every
-// character is a letter, a digit, "-", "_" or ".".
-func encodeToken(namespace string, payload, sigBlob []byte) string {
-	return namespace + "." + b64.EncodeToString(payload) + "." + b64.EncodeToString(sigBlob)
+// character is a letter, a digit, "-", "_" or ".". It checks its own output
+// with the verifier's decodeToken (the way signBlob checks its signature with
+// verifyBlob), so a string it returns is one the verifier does not refuse for
+// its shape or size; a string that would be too long is refused with
+// CodeTooLarge and "" is returned.
+func encodeToken(namespace string, payload, sigBlob []byte) (string, error) {
+	s := namespace + "." + b64.EncodeToString(payload) + "." + b64.EncodeToString(sigBlob)
+	if _, _, err := decodeToken(s, namespace); err != nil {
+		if CodeOf(err) == CodeTooLarge {
+			return "", refuse(CodeTooLarge, "the signed string would be %d characters, longer than %d", len(s), MaxTokenLen)
+		}
+		return "", err
+	}
+	return s, nil
 }
 
 func decodePart(what, s string) ([]byte, error) {
@@ -194,7 +207,9 @@ func SSHSignature(token string) (namespace string, message, armored []byte, err 
 // FromSSHSignature builds the one-line signed string from a message and an
 // armored signature made by "ssh-keygen -Y sign -n <namespace>" over it. The
 // result is not verified; pass it to the verify function of its purpose
-// (VerifyApproval, VerifyRevocation).
+// (VerifyApproval, VerifyRevocation). It returns a string the verifier does not
+// refuse for its shape or size: more than MaxTokenLen characters is refused
+// with CodeTooLarge, an empty message or signature with CodeMalformed.
 func FromSSHSignature(namespace string, message, armored []byte) (string, error) {
 	if _, ok := purposeOf(namespace); !ok {
 		return "", refuse(CodeNamespaceMismatch, "not a pilot namespace")
@@ -203,5 +218,5 @@ func FromSSHSignature(namespace string, message, armored []byte) (string, error)
 	if err != nil {
 		return "", err
 	}
-	return encodeToken(namespace, message, blob), nil
+	return encodeToken(namespace, message, blob)
 }

@@ -94,13 +94,14 @@ func checkNamespace(what, got, want string) error {
 
 // signPayload signs payload, which must already be the canonical signed
 // content of the purpose of namespace, and returns the one-line signed
-// string.
+// string. A string longer than MaxTokenLen is refused with CodeTooLarge, not
+// returned.
 func signPayload(signer ssh.Signer, namespace string, payload []byte) (string, error) {
 	blob, err := signBlob(signer, namespace, payload)
 	if err != nil {
 		return "", err
 	}
-	return encodeToken(namespace, payload, blob), nil
+	return encodeToken(namespace, payload, blob)
 }
 
 // verifyToken checks a signed string offered as the purpose of namespace:

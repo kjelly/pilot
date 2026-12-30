@@ -323,25 +323,25 @@ func generateVectors(t *testing.T) vectorFile {
 		f.InvalidSigned = append(f.InvalidSigned, invalidSignedVector{Name: name, Kind: kind, SignatureGenuine: genuine, Token: token, Code: code})
 	}
 	raw := func(signer ssh.Signer, algo, ns, hash string, payload []byte) string {
-		return encodeToken(NamespaceApproval, payload, rawBlob(t, signer, algo, ns, hash, payload))
+		return rawToken(NamespaceApproval, payload, rawBlob(t, signer, algo, ns, hash, payload))
 	}
 	add("components changed to the wildcard after signing", "approval", false,
-		encodeToken(NamespaceApproval, replaceLine(t, scope, "components", "*"), blob), CodeSignatureInvalid)
+		rawToken(NamespaceApproval, replaceLine(t, scope, "components", "*"), blob), CodeSignatureInvalid)
 	add("environment changed after signing", "approval", false,
-		encodeToken(NamespaceApproval, replaceLine(t, scope, "environment", "staging"), blob), CodeSignatureInvalid)
+		rawToken(NamespaceApproval, replaceLine(t, scope, "environment", "staging"), blob), CodeSignatureInvalid)
 	add("expiry moved later after signing", "approval", false,
-		encodeToken(NamespaceApproval, replaceLine(t, scope, "expires", "2027-12-29T09:00:00Z"), blob), CodeSignatureInvalid)
+		rawToken(NamespaceApproval, replaceLine(t, scope, "expires", "2027-12-29T09:00:00Z"), blob), CodeSignatureInvalid)
 	add("nonce changed after signing", "approval", false,
-		encodeToken(NamespaceApproval, replaceLine(t, scope, "nonce", "ffffffffffffffffffffffffffffffff"), blob), CodeSignatureInvalid)
+		rawToken(NamespaceApproval, replaceLine(t, scope, "nonce", "ffffffffffffffffffffffffffffffff"), blob), CodeSignatureInvalid)
 	{
 		_, attachedBlob, _ := decodeToken(signRaw(t, ed, NamespaceApproval, attached), NamespaceApproval)
 		add("attachments removed after signing", "approval", false,
-			encodeToken(NamespaceApproval, replaceLine(t, attached, "attachments", "-"), attachedBlob), CodeSignatureInvalid)
+			rawToken(NamespaceApproval, replaceLine(t, attached, "attachments", "-"), attachedBlob), CodeSignatureInvalid)
 		add("attachment digest replaced after signing", "approval", false,
-			encodeToken(NamespaceApproval, replaceLine(t, attached, "attachments",
+			rawToken(NamespaceApproval, replaceLine(t, attached, "attachments",
 				"secrets-decryption-key:sha256:"+digestB+",ssh-deploy-key:sha256:"+digestB), attachedBlob), CodeSignatureInvalid)
 		add("attachment added after signing", "approval", false,
-			encodeToken(NamespaceApproval, replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+digestA), blob), CodeSignatureInvalid)
+			rawToken(NamespaceApproval, replaceLine(t, scope, "attachments", "ssh-deploy-key:sha256:"+digestA), blob), CodeSignatureInvalid)
 	}
 	add("attachments line missing from signed content", "approval", true,
 		signRaw(t, ed, NamespaceApproval, dropLine(t, scope, "attachments")), CodeMalformed)
@@ -353,16 +353,16 @@ func generateVectors(t *testing.T) vectorFile {
 		// A FIDO key's signature, complete with its flags and counter, so
 		// the refusal rests on the key type alone.
 		add("FIDO security key "+sk, "approval", true,
-			encodeToken(NamespaceApproval, scope, securityKeyBlob(t, sk, NamespaceApproval, scope)), CodeKeyTypeUnsupported)
+			rawToken(NamespaceApproval, scope, securityKeyBlob(t, sk, NamespaceApproval, scope)), CodeKeyTypeUnsupported)
 	}
 	add("signature of one approval attached to another", "approval", false,
-		encodeToken(NamespaceApproval, plan, blob), CodeSignatureInvalid)
+		rawToken(NamespaceApproval, plan, blob), CodeSignatureInvalid)
 	{
 		_, afterKey, _ := readString(blob[len(sigMagic)+4:])
 		swapped := append([]byte(sigMagic), 0, 0, 0, sigVersion)
 		swapped = appendString(swapped, key("ed25519-other").signer.PublicKey().Marshal())
 		add("public key replaced by another key", "approval", false,
-			encodeToken(NamespaceApproval, scope, append(swapped, afterKey...)), CodeSignatureInvalid)
+			rawToken(NamespaceApproval, scope, append(swapped, afterKey...)), CodeSignatureInvalid)
 	}
 	add("approval offered as a revocation", "revocation", true, good1, CodeNamespaceMismatch)
 	add("revocation offered as an approval", "approval", true, goodRev, CodeNamespaceMismatch)

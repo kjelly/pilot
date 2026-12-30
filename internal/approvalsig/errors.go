@@ -16,7 +16,9 @@ const (
 	// not shaped as the format requires (wrong characters, a missing or
 	// misplaced field, trailing data, a non-canonical encoding).
 	CodeMalformed Code = "malformed"
-	// CodeTooLarge: the string is longer than MaxTokenLen.
+	// CodeTooLarge: the string is longer than MaxTokenLen. Verifying refuses
+	// such a string; signing refuses to produce one (the host list, or the
+	// signature of a large key, does not fit).
 	CodeTooLarge Code = "too_large"
 	// CodeFormatVersionUnsupported: the string or the signed content states
 	// a format version this package does not implement.

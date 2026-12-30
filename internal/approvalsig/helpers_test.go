@@ -283,7 +283,7 @@ func signRaw(t *testing.T, signer ssh.Signer, namespace string, payload []byte) 
 	if err != nil {
 		t.Fatalf("signBlob: %v", err)
 	}
-	return encodeToken(namespace, payload, blob)
+	return rawToken(namespace, payload, blob)
 }
 
 func wantCode(t *testing.T, err error, want Code) {
@@ -323,4 +323,10 @@ func dropLine(t *testing.T, payload []byte, key string) []byte {
 		t.Fatalf("no line %s= in payload", key)
 	}
 	return []byte(strings.Join(out, "\n"))
+}
+
+// rawToken joins the three parts with none of encodeToken's checks, so tests
+// can present the strings a hostile or broken producer would make.
+func rawToken(namespace string, payload, sigBlob []byte) string {
+	return namespace + "." + b64.EncodeToString(payload) + "." + b64.EncodeToString(sigBlob)
 }

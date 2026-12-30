@@ -279,6 +279,14 @@ check it against `ssh-keygen` in both directions.
 - A verifier ignores white space and a byte order mark around the string
   (they come from copy and paste) and nothing inside it. A string longer than
   16,384 characters is refused.
+- Signing and `FromSSHSignature` never produce more than 16,384 characters:
+  they check their own output the way a verifier reads it and refuse with
+  `too_large` instead of returning a string the verifier would refuse (they
+  return no string). How many hosts fit depends on the key type, because the
+  signature blob is part of the string: about 370 hosts with RSA 3072 and
+  about 390 with Ed25519 (measured with 28-character names and a short
+  scope). `FromSSHSignature` also refuses an empty message or an empty
+  signature as `malformed`.
 
 Verification, in this order: the shape of the string and its namespace; the
 signature blob; the key type; the namespace, hash and algorithm in the blob;
@@ -338,7 +346,7 @@ Codes are stable; the text after them is not.
 | Code | Meaning |
 |---|---|
 | `malformed` | the string, the signature blob or the signed content is not shaped as the format requires, including a missing field and a non-canonical spelling |
-| `too_large` | the string is longer than 16,384 characters |
+| `too_large` | the string is longer than 16,384 characters; also what signing and `FromSSHSignature` answer when the string they would make is longer |
 | `format_version_unsupported` | the string or the signed content states another format version |
 | `namespace_mismatch` | the signature was made for another purpose |
 | `key_type_unsupported` | key type, key size, signature algorithm or message hash not on the list |

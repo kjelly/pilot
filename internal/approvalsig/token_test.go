@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/pem"
+	"fmt"
 	"io"
 	"reflect"
 	"regexp"
@@ -139,7 +141,7 @@ func TestTamperingWithAnyFieldIsRefused(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := VerifyApproval(encodeToken(NamespaceApproval, payload, blob)); err != nil {
+			if _, err := VerifyApproval(rawToken(NamespaceApproval, payload, blob)); err != nil {
 				t.Fatalf("control: re-encoded token does not verify: %v", err)
 			}
 			for _, line := range strings.Split(strings.TrimSuffix(string(payload), "\n"), "\n")[1:] {
@@ -152,7 +154,7 @@ func TestTamperingWithAnyFieldIsRefused(t *testing.T) {
 						if _, err := ParseApproval(p); err != nil {
 							t.Fatalf("forgery is not valid content, the test proves nothing: %v", err)
 						}
-						_, err := VerifyApproval(encodeToken(NamespaceApproval, p, blob))
+						_, err := VerifyApproval(rawToken(NamespaceApproval, p, blob))
 						wantCode(t, err, CodeSignatureInvalid)
 					})
 				}
@@ -217,7 +219,7 @@ func TestTypeAndBindingCannotBeSwapped(t *testing.T) {
 	if _, err := ParseApproval(p); err != nil {
 		t.Fatalf("forgery is not valid content: %v", err)
 	}
-	_, err = VerifyApproval(encodeToken(NamespaceApproval, p, blob))
+	_, err = VerifyApproval(rawToken(NamespaceApproval, p, blob))
 	wantCode(t, err, CodeSignatureInvalid)
 }
 
@@ -239,7 +241,7 @@ func TestSignatureFromAnotherKeyIsRefused(t *testing.T) {
 			swapped = binary.BigEndian.AppendUint32(swapped, sigVersion)
 			swapped = appendString(swapped, key("ed25519-other").signer.PublicKey().Marshal())
 			swapped = append(swapped, afterKey...)
-			_, err = VerifyApproval(encodeToken(NamespaceApproval, payload, swapped))
+			_, err = VerifyApproval(rawToken(NamespaceApproval, payload, swapped))
 			if kn == "ed25519" {
 				wantCode(t, err, CodeSignatureInvalid)
 			} else {
@@ -285,7 +287,7 @@ func TestNamespacesCannotStandInForEachOther(t *testing.T) {
 	t.Run("namespace rewritten inside the signature", func(t *testing.T) {
 		payload, blob, _ := decodeToken(approval, NamespaceApproval)
 		forged := bytes.Replace(blob, appendString(nil, []byte(NamespaceApproval)), appendString(nil, []byte(NamespaceRevocation)), 1)
-		_, err := VerifyRevocation(encodeToken(NamespaceRevocation, payload, forged))
+		_, err := VerifyRevocation(rawToken(NamespaceRevocation, payload, forged))
 		wantCode(t, err, CodeSignatureInvalid)
 	})
 	t.Run("revocation content signed under the approval namespace", func(t *testing.T) {
@@ -301,7 +303,7 @@ func TestNamespacesCannotStandInForEachOther(t *testing.T) {
 		t.Run("signature made for namespace "+ns, func(t *testing.T) {
 			payload := mustCanonical(t, periodScope())
 			blob := rawBlob(t, signer, "", ns, sigHash, payload)
-			_, err := VerifyApproval(encodeToken(NamespaceApproval, payload, blob))
+			_, err := VerifyApproval(rawToken(NamespaceApproval, payload, blob))
 			wantCode(t, err, CodeNamespaceMismatch)
 		})
 	}
@@ -377,14 +379,14 @@ func TestFormatVersionInTheStringIsChecked(t *testing.T) {
 	payload, blob, _ := decodeToken(token, NamespaceApproval)
 	v2 := append([]byte(nil), blob...)
 	binary.BigEndian.PutUint32(v2[len(sigMagic):], 2)
-	_, err = VerifyApproval(encodeToken(NamespaceApproval, payload, v2))
+	_, err = VerifyApproval(rawToken(NamespaceApproval, payload, v2))
 	wantCode(t, err, CodeFormatVersionUnsupported)
 }
 
 func TestUnsupportedKeysAndAlgorithmsAreRefused(t *testing.T) {
 	payload := mustCanonical(t, oneTime())
 	verify := func(blob []byte) error {
-		_, err := VerifyApproval(encodeToken(NamespaceApproval, payload, blob))
+		_, err := VerifyApproval(rawToken(NamespaceApproval, payload, blob))
 		return err
 	}
 
@@ -588,5 +590,208 @@ func TestRequireNoAttachments(t *testing.T) {
 	}
 	if seen == 0 || seen == len(samples()) {
 		t.Fatalf("the samples do not cover both an approval with attachments and one without")
+	}
+}
+
+// hostsNamed returns n distinct, same-length host names.
+func hostsNamed(n int) []string {
+	hosts := make([]string, n)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("worker-%04d.prod.example.test", i)
+	}
+	return hosts
+}
+
+// A signed string the producer returns is one the verifier accepts. The host
+// list grows until the producer refuses: every earlier string is within the
+// limit and verifies, the first refusal is too_large and returns no string.
+func TestSigningNeverReturnsWhatTheVerifierRefusesAsTooLarge(t *testing.T) {
+	for _, kn := range supported {
+		for _, via := range []string{"key", "agent"} {
+			t.Run(kn+"/"+via, func(t *testing.T) {
+				signer := key(kn).signer
+				if via == "agent" {
+					signer = agentSigner(t, key(kn))
+				}
+				signed := 0
+				for n := 200; ; n++ {
+					a := periodScope()
+					a.Hosts = Only(hostsNamed(n)...)
+					tok, err := SignApproval(signer, a)
+					if err != nil {
+						wantCode(t, err, CodeTooLarge)
+						if tok != "" {
+							t.Fatalf("a refusal returned a string of %d characters", len(tok))
+						}
+						if signed == 0 {
+							t.Fatal("the refusal came before any string was signed; the test proves nothing")
+						}
+						return
+					}
+					if len(tok) > MaxTokenLen {
+						t.Fatalf("%d hosts: signed a string of %d characters, over the limit %d", n, len(tok), MaxTokenLen)
+					}
+					if _, err := VerifyApproval(tok); err != nil {
+						t.Fatalf("%d hosts: the string the producer returned is refused: %v", n, err)
+					}
+					signed++
+				}
+			})
+		}
+	}
+}
+
+// A signed string of exactly MaxTokenLen characters is signed, verifies and
+// converts both ways; one character more is refused as too_large.
+func TestSignedStringAtTheLimit(t *testing.T) {
+	signer := key("ed25519").signer // the signature blob has a fixed size
+	base := periodScope()
+	base.Hosts = Only("h")
+	basePayload := mustCanonical(t, base)
+	blob, err := signBlob(signer, NamespaceApproval, basePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With the host name padded to the right length the string is exactly
+	// MaxTokenLen characters. Unpadded base64 grows in steps of 4, 2 and 3, so
+	// look for the payload length that lands on it.
+	fixed := len(NamespaceApproval) + 2 + b64.EncodedLen(len(blob))
+	payloadLen := -1
+	for l := len(basePayload); l < 2*MaxTokenLen; l++ {
+		if fixed+b64.EncodedLen(l) == MaxTokenLen {
+			payloadLen = l
+		}
+	}
+	if payloadLen < 0 {
+		t.Fatal("no payload length lands exactly on the limit")
+	}
+	// Spread the length over a host list; the last name's first label takes the
+	// remainder, which is shorter than one more name.
+	hosts := 1
+	payloadOf := func(n int) int {
+		a := periodScope()
+		a.Hosts = Only(hostsNamed(n)...)
+		return len(mustCanonical(t, a))
+	}
+	for payloadOf(hosts+1) <= payloadLen {
+		hosts++
+	}
+	// withPad has exactly pad more bytes of payload than the plain list: the
+	// last name's first label grows by pad letters.
+	withPad := func(pad int) Approval {
+		names := hostsNamed(hosts)
+		names[hosts-1] = strings.Repeat("x", pad) + names[hosts-1]
+		a := periodScope()
+		a.Hosts = Only(names...)
+		return a
+	}
+	pad := payloadLen - payloadOf(hosts)
+	if got := len(mustCanonical(t, withPad(pad))); got != payloadLen {
+		t.Fatalf("payload is %d bytes, want %d", got, payloadLen)
+	}
+
+	tok, err := SignApproval(signer, withPad(pad))
+	if err != nil {
+		t.Fatalf("a string of exactly the limit is refused: %v", err)
+	}
+	if len(tok) != MaxTokenLen {
+		t.Fatalf("the string is %d characters, the test wanted %d", len(tok), MaxTokenLen)
+	}
+	if _, err := VerifyApproval(tok); err != nil {
+		t.Fatalf("the string at the limit does not verify: %v", err)
+	}
+	namespace, message, armored, err := SSHSignature(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := FromSSHSignature(namespace, message, armored)
+	if err != nil || back != tok {
+		t.Fatalf("round trip at the limit: %q, %v", back, err)
+	}
+
+	// Growing the payload by one byte or two does not always add a character
+	// (unpadded base64), so grow until the string is longer.
+	for extra := 1; ; extra++ {
+		over, err := SignApproval(signer, withPad(pad+extra))
+		if err == nil {
+			if len(over) > MaxTokenLen {
+				t.Fatalf("a string of %d characters was returned", len(over))
+			}
+			continue
+		}
+		wantCode(t, err, CodeTooLarge)
+		if over != "" {
+			t.Fatalf("a refusal returned a string of %d characters", len(over))
+		}
+		return
+	}
+}
+
+// FromSSHSignature holds the same limits as the verifier, and returns what a
+// verifier does not refuse for its shape.
+func TestFromSSHSignatureRefusesWhatVerifyingWouldRefuse(t *testing.T) {
+	signer := key("ed25519").signer
+	big := periodScope()
+	big.Hosts = Only(hostsNamed(500)...)
+	bigPayload := mustCanonical(t, big)
+	bigBlob, err := signBlob(signer, NamespaceApproval, bigPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	small := mustCanonical(t, periodScope())
+	smallBlob, err := signBlob(signer, NamespaceApproval, small)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("longer than the limit", func(t *testing.T) {
+		tok, err := FromSSHSignature(NamespaceApproval, bigPayload, armor(bigBlob))
+		wantCode(t, err, CodeTooLarge)
+		if tok != "" {
+			t.Fatalf("a refusal returned a string of %d characters", len(tok))
+		}
+	})
+	t.Run("empty message", func(t *testing.T) {
+		tok, err := FromSSHSignature(NamespaceApproval, nil, armor(smallBlob))
+		wantCode(t, err, CodeMalformed)
+		if tok != "" {
+			t.Fatalf("a refusal returned %q", tok)
+		}
+	})
+	t.Run("armor without a signature", func(t *testing.T) {
+		tok, err := FromSSHSignature(NamespaceApproval, small, pem.EncodeToMemory(&pem.Block{Type: pemType}))
+		wantCode(t, err, CodeMalformed)
+		if tok != "" {
+			t.Fatalf("a refusal returned %q", tok)
+		}
+	})
+	t.Run("control: the same call with a small message", func(t *testing.T) {
+		tok, err := FromSSHSignature(NamespaceApproval, small, armor(smallBlob))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyApproval(tok); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// rawToken is what the tests use for strings a producer must not make; it has
+// to build the very string encodeToken does for valid input, or those tests
+// prove nothing about real strings.
+func TestRawTokenAgreesWithEncodeToken(t *testing.T) {
+	for _, kn := range supported {
+		payload := mustCanonical(t, periodScope())
+		blob, err := signBlob(key(kn).signer, NamespaceApproval, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := encodeToken(NamespaceApproval, payload, blob)
+		if err != nil {
+			t.Fatalf("%s: %v", kn, err)
+		}
+		if want := rawToken(NamespaceApproval, payload, blob); got != want {
+			t.Fatalf("%s: encodeToken and rawToken differ:\n%s\n%s", kn, got, want)
+		}
 	}
 }
