@@ -36,7 +36,8 @@
 | **`pilot hotfix wazuh-agent-skew`：移除版本比 manager 新的 Wazuh agent，之後可用 `pilot deploy` 重裝** | [`runbooks/hotfix-wazuh-agent-skew.md`](./runbooks/hotfix-wazuh-agent-skew.md) |
 | **`pilot hotfix wazuh-manager-upgrade`：把 Wazuh manager 從 4.14.1 受控升級到 4.14.11（#476 的根因修正）** | [`runbooks/hotfix-wazuh-manager-upgrade.md`](./runbooks/hotfix-wazuh-manager-upgrade.md) |
 | **`pilot hotfix wazuh-manager-migrate`：把 Wazuh manager（含全部資料）從 A 主機冷搬到 B 主機，A 保留且不再被套用** | [`runbooks/hotfix-wazuh-manager-migrate.md`](./runbooks/hotfix-wazuh-manager-migrate.md) |
-| **核准與作廢的簽署格式（正規內容、SSH 簽章、核准編號、核准者名單、拒絕碼、測試向量；#706）** | [`approval-signature-format.md`](./approval-signature-format.md)；實作在 `internal/approvalsig`，目前只有格式與驗證，簽署工具與 apply 前的檢查尚未實作 |
+| **核准與作廢的簽署格式（正規內容、SSH 簽章、核准編號、核准者名單、拒絕碼、測試向量；#706）** | [`approval-signature-format.md`](./approval-signature-format.md)；實作在 `internal/approvalsig`，apply 前的檢查尚未實作 |
+| **核准者在自己的電腦上簽署核准與作廢（`pilot-approve`：安裝、金鑰代理、簽署、檢視、拒絕代碼、平台支援狀態；#706）** | [`pilot-approve.md`](./pilot-approve.md)；送出命令尚未提供，簽好的字串要自行送出 |
 | **S3 相容物件儲存（SeaweedFS）** | [`runbooks/seaweedfs-s3.md`](./runbooks/seaweedfs-s3.md) |
 | **跨主機通用備份到 S3（restic），含 FreeIPA 災難復原(DR)演練** | [`runbooks/restic-backup.md`](./runbooks/restic-backup.md) |
 | **被監控主機的監控 agent（node_exporter，強制 Basic Auth）** | [`runbooks/host-monitoring.md`](./runbooks/host-monitoring.md) |

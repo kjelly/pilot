@@ -1,4 +1,4 @@
-.PHONY: build test clean vet lint pilot-mcp-cross mcp-remote-test help install install-callback-user install-callback-system uninstall-callback test-callback test-prereq pilot-cli-image pilot-cli-test-image
+.PHONY: build test clean vet lint pilot-mcp-cross pilot-approve-cross mcp-remote-test help install install-callback-user install-callback-system uninstall-callback test-callback test-prereq pilot-cli-image pilot-cli-test-image
 
 BIN := pilot
 PKG := ./cmd/pilot
@@ -58,6 +58,15 @@ pilot-mcp-cross: ## Build pilot-mcp for linux and darwin (amd64, arm64)
 	@for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
 		echo "pilot-mcp $$t"; \
 		GOOS=$${t%/*} GOARCH=$${t#*/} CGO_ENABLED=0 go build -o /dev/null ./cmd/pilot-mcp || exit 1; \
+	done
+
+# pilot-approve runs on the approver's machine: Linux, macOS or Windows
+# (kjelly/pilot#706). vet type-checks the tests for each platform as well.
+pilot-approve-cross: ## Build pilot-approve for linux, darwin and windows (amd64, arm64)
+	@for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do \
+		echo "pilot-approve $$t"; \
+		GOOS=$${t%/*} GOARCH=$${t#*/} CGO_ENABLED=0 go build -o /dev/null ./cmd/pilot-approve || exit 1; \
+		GOOS=$${t%/*} GOARCH=$${t#*/} CGO_ENABLED=0 go vet ./cmd/pilot-approve || exit 1; \
 	done
 
 # pilot-mcp against a real sshd on 127.0.0.1, whose docker is a stand-in
