@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kjelly/pilot/internal/execfile"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -210,7 +211,8 @@ func runHostFirewallPlaybook(t *testing.T, o hfwPlaybookOpts) hfwPlaybookRun {
 		}
 	}
 	write := func(rel string, body []byte, mode os.FileMode) {
-		if err := os.WriteFile(filepath.Join(dir, rel), body, mode); err != nil {
+		// execfile: the fake helper written here is executed, by tests that run in parallel (#546).
+		if err := execfile.WriteFile(filepath.Join(dir, rel), body, mode); err != nil {
 			t.Fatal(err)
 		}
 	}
