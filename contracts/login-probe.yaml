@@ -54,6 +54,14 @@ groupVars:
   # generates and keeps its own key pair (see group_vars/login-probe.example.yml).
   - {name: login_probe_ssh_private_key, type: string, required: false, secret: true}
 endpoints: []
+# The probe logs in over ssh to every host of login_probe_target_group (default: the
+# freeipa-client role) on login_probe_ssh_port (default 22). The flow table names roles and
+# fixed ports, so a non-default login_probe_target_group or login_probe_ssh_port is not
+# followed and needs an operator policy rule.
+connects:
+  - component: freeipa-client
+    endpoints: [ssh]
+    reason: "login-probe-apply.yml probes a real ssh login to every host of login_probe_target_group, default freeipa-client, on login_probe_ssh_port, default 22"
 diagnostics:
   runtime: {kind: systemd, name: pilot-login-probe.service}
   logs: {source: systemd, lookback: 30m}

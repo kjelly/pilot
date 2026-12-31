@@ -1,7 +1,7 @@
 package hostfirewall
 
 // Repo-wide guards for the flow table (kjelly/pilot#660). The firewall opens what
-// the contracts declare, so the contracts have to be complete. Three scans read
+// the contracts declare, so the contracts have to be complete. Scans read
 // playbooks/apply and the contracts and fail when a playbook does something the
 // contracts do not say:
 //
@@ -9,20 +9,30 @@ package hostfirewall
 //     endpoint of the component whose playbook publishes it, with the same port
 //     and protocol, and a port that comes from a variable is that endpoint's
 //     portVar or a literal the playbook itself defines;
+//   - native listeners (listeners_test.go): every listener an apply playbook, task
+//     file or template writes for a daemon it installs (config keys, command line
+//     flags, nginx, rsyslog inputs, systemd sockets, sshd) is a declared endpoint of
+//     the component that owns the file, with the same protocol, and a port from an
+//     input of the component is that endpoint's portVar;
 //   - cross-role group references: a playbook that reads another role's group
 //     (groups['x'], groups.get('x'), or a variable naming a group) is a consumer
-//     of that role, so the contract says it depends on, binds to, or connects to
-//     that role's component;
+//     of that role, so the contract says it connects to it: a providerEndpoint
+//     dependency, a binding or a connects entry (a sameHosts or planOnly dependency
+//     is placement, not a connection, and does not count);
 //   - port variables: an endpoint's portVar default, the contract's port and the
 //     playbook's own `default(N)` are one number.
 //
 // What none of them can see: a connection built from a URL variable (loki_url,
-// an S3 endpoint the operator typed), a daemon the playbook installs natively
-// whose port lives in its package (rsyslog 514, node_exporter 9100, unbound 53,
-// chrony 123, sshd 22), and the ports of upstream tarballs a playbook unpacks
-// (the Wazuh compose file; only the three ports the migration helper names are
-// cross-checked). Those are declared by hand and reviewed with the contract;
-// docs/runbooks/host-firewall.md lists the same limits for operators.
+// an S3 endpoint the operator typed), a callback configured by hand on the provider
+// (Keycloak's Backchannel logout URL, an Alertmanager receiver), a peer a playbook looks
+// up at run time (a host name an inventory variable or a DNS answer picks), a value an
+// `-e` override moves (kc_monitor_port, login_probe_ssh_port), a daemon the playbook
+// installs natively whose port lives in its package (rsyslog 514, node_exporter 9100,
+// unbound 53, chrony 123, sshd 22), a listener written in a script or data file under
+// playbooks/apply/files, and the ports of upstream tarballs a playbook unpacks (the Wazuh
+// compose file; only the three ports the migration helper names are cross-checked). Those are
+// declared by hand and reviewed with the contract; docs/runbooks/host-firewall.md lists the
+// same limits for operators.
 
 import (
 	"fmt"
@@ -181,13 +191,14 @@ type publishedPort struct {
 }
 
 var (
-	templateToken  = regexp.MustCompile(`\{\{.*?\}\}`)
-	templateVarRe  = regexp.MustCompile(`^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\s*default\(\s*['"]?(\d+)['"]?\s*(?:,\s*(?:true|false)\s*)?\))?\s*\}\}$`)
-	defaultNumber  = regexp.MustCompile(`\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*default\(\s*['"]?(\d+)['"]?\s*(?:,\s*(?:true|false)\s*)?\)\s*\}\}`)
-	dockerModules  = []string{"community.docker.docker_container", "docker_container", "ansible.builtin.docker_container"}
-	groupLiteral   = regexp.MustCompile(`groups\s*(?:\[\s*['"]([A-Za-z0-9_.-]+)['"]\s*\]|\.get\(\s*['"]([A-Za-z0-9_.-]+)['"])`)
-	groupVariable  = regexp.MustCompile(`groups\s*(?:\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]|\.get\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,)])`)
-	variableString = regexp.MustCompile(`^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*default\(\s*['"]([A-Za-z0-9_.-]+)['"]\s*\)\s*\}\}$`)
+	templateToken   = regexp.MustCompile(`\{\{.*?\}\}`)
+	templateVarRe   = regexp.MustCompile(`^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\s*default\(\s*['"]?(\d+)['"]?\s*(?:,\s*(?:true|false)\s*)?\))?\s*\}\}$`)
+	defaultNumber   = regexp.MustCompile(`\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*default\(\s*['"]?(\d+)['"]?\s*(?:,\s*(?:true|false)\s*)?\)\s*\}\}`)
+	dockerModules   = []string{"community.docker.docker_container", "docker_container", "ansible.builtin.docker_container"}
+	groupLiteral    = regexp.MustCompile(`groups\s*(?:\[\s*['"]([A-Za-z0-9_.-]+)['"]\s*\]|\.get\(\s*['"]([A-Za-z0-9_.-]+)['"])`)
+	groupVariable   = regexp.MustCompile(`groups\s*(?:\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]|\.get\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,)])`)
+	allDigitsString = regexp.MustCompile(`^[0-9]+$`)
+	variableString  = regexp.MustCompile(`^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*default\(\s*['"]([A-Za-z0-9_.-]+)['"]\s*\)\s*\}\}$`)
 )
 
 func atoi(text string) int {
@@ -195,8 +206,9 @@ func atoi(text string) int {
 	return n
 }
 
-// fileNumbers collects every variable the file itself gives a number: `name: 8095`
-// and `name: "{{ name | default(8095) }}"`.
+// fileNumbers collects every variable the file itself gives a number: `name: 8095`,
+// `name: "8095"` (a numeric string is a number to Ansible's `| int` and to every port
+// reader) and `name: "{{ name | default(8095) }}"`.
 func fileNumbers(doc any) map[string]int {
 	numbers := map[string]int{}
 	walkPairs(doc, func(key string, value any) {
@@ -204,7 +216,9 @@ func fileNumbers(doc any) map[string]int {
 		case int:
 			numbers[key] = typed
 		case string:
-			if m := templateVarRe.FindStringSubmatch(strings.TrimSpace(typed)); m != nil && m[1] == key && m[2] != "" {
+			if allDigitsString.MatchString(strings.TrimSpace(typed)) { // `kc_monitor_port: "7291"`
+				numbers[key] = atoi(strings.TrimSpace(typed))
+			} else if m := templateVarRe.FindStringSubmatch(strings.TrimSpace(typed)); m != nil && m[1] == key && m[2] != "" {
 				n, _ := strconv.Atoi(m[2])
 				numbers[key] = n
 			}
@@ -386,12 +400,19 @@ func groupReferences(t testing.TB, file string, doc any, owners []contract.Contr
 	return refs
 }
 
-// coveredRoles are the roles a component's contract says it connects to or reads:
-// its own, those of its dependencies, bindings and connects, and the components that
-// share its hosts.
+// coveredRoles are the roles a component's contract says it connects to over the
+// network: its own, and those of the providers it reaches through a providerEndpoint
+// dependency, a binding or a connects entry. A sameHosts or planOnly dependency says
+// where the component is placed or in what order it is applied, never that it opens a
+// connection, so it does not cover a read of that role's group (a playbook that reads
+// the group of a sameHosts provider connects to those hosts for nothing the contract
+// states).
 func coveredRoles(owner contract.Contract, byID map[string]contract.Contract) map[string]bool {
 	roles := map[string]bool{owner.Role: true}
 	for _, dependency := range owner.Dependencies {
+		if dependency.Relation != "providerEndpoint" {
+			continue
+		}
 		if provider, ok := byID[dependency.Component]; ok {
 			roles[provider.Role] = true
 		}
@@ -528,6 +549,8 @@ var groupReferenceAllowlist = map[string]string{
 	"playbooks/apply/audit-log-forwarding-apply.yml wazuh-manager": "The forward target falls back to the wazuh-manager host only when the log-server group is empty. " +
 		"The wazuh-manager contract declares no TCP syslog listener (its 514/udp is local-only: the pipeline is outbound), so nothing in the contracts says a receiver exists there; " +
 		"a fleet shaped that way opens the port in the operator policy. Follow-up: decide whether that shape is still supported.",
+	"playbooks/apply/freeipa-ca-trust-apply.yml freeipa-server": "Only names the CA source host, a planOnly dependency (ordering, not a connection): the CA certificate is read from that host by a delegate_to task that runs on the controller's connection " +
+		"(tasks/freeipa-ca-trust.yml) and copied to the target from there; the target never connects to the FreeIPA server for it.",
 	"playbooks/apply/freeipa-identity-apply.yml freeipa-client":                    "Ansible connects from the controller to the clients (delegate_to) to refresh their SSSD caches; there is no host-to-host connection to open.",
 	"playbooks/apply/freeipa-identity-apply.yml freeipa-server-replica":            "Same: the controller reaches the replicas to refresh caches; no host-to-host connection.",
 	"playbooks/apply/tasks/freeipa-ssh-cache-preflight.yml freeipa-client":         "Reads the clients to decide which of them the controller must reach; no host-to-host connection.",

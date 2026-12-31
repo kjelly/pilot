@@ -10,8 +10,9 @@
 #   fw-query     docker, host-monitoring, thanos-query, restic-backup,
 #                audit-log-forwarding, host-firewall: reaches the Prometheus sidecar and
 #                the S3 gateway on fw-hub, and is reached by Grafana and Prometheus.
-#   fw-client-a  host-monitoring, restic-backup, audit-log-forwarding, host-firewall: the
-#                host that is added to the inventory LAST, in the order the Issue asks for:
+#   fw-client-a  host-monitoring, restic-backup, audit-log-forwarding, linux-servers,
+#                host-firewall: the host that is added to the inventory LAST, in the order
+#                the Issue asks for:
 #
 #     1. edit the inventory: fw-client-a gets its groups (the rendered inventory of the
 #        first two nodes is the starting point; fw-client-a's groups are the edit)
@@ -26,6 +27,18 @@
 #   prometheus, ...) pass with the firewall on; a policy that is only the management SSH
 #   rule with `to: [any]` is enough; removing fw-client-a from the inventory and reconciling
 #   takes its allows away.
+#
+#   The two groups keycloak (on fw-hub) and linux-servers (on fw-client-a) are there for ONE
+#   derived rule, auto-pam-oidc-sshd.backchannelLogout: pam-oidc-sshd's keycloak-ssh-monitor
+#   listens on 7291 on a linux-servers host, and the Keycloak host calls it back
+#   (contracts/keycloak.yaml connects). They put fw-client-a in the provider role and fw-hub
+#   in the consumer role, so the machine chain can show that fw-client-a allows tcp/7291 from
+#   fw-hub's address and from no other host (fw-query is not in keycloak, and is not given
+#   it). The rule is checked in the kernel rules, not by a connection: the monitor service
+#   is never started by its apply playbook. Keycloak needs a keycloak-db host this topology
+#   does not have, so a site.yml deploy cannot include the keycloak role here: deploy the
+#   components the chain checks one at a time (pilot deploy --component <id>), or add a
+#   keycloak-db node.
 #
 # The policy file is the only per-run input the repository cannot carry: its management
 # endpoint is the network the vm-target controller connects from. A complete policy:
@@ -60,6 +73,7 @@ nodes:
       - prometheus
       - dashboard
       - log-server
+      - keycloak
       - audit-log-forwarding
       - restic-backup
       - restic-maintainer
@@ -91,4 +105,5 @@ nodes:
       - host-monitoring
       - restic-backup
       - audit-log-forwarding
+      - linux-servers
       - host-firewall

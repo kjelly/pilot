@@ -69,9 +69,14 @@ endpoints:
   - name: gateway-socket
     scheme: unix
     path: /run/pilot/access-gateway.sock
-  # Portal users reach the gateway through sshd.
-  - {name: ssh, scheme: tcp, port: 22, audience: users}
+  # Portal users reach the gateway through sshd, and so does the Directory (`pilot
+  # directory-session` runs ssh to the Gateway FQDN it resolved, port 22: ssh_config
+  # in pilot-access-directory-apply.yml step 13), hence peers-and-users.
+  - {name: ssh, scheme: tcp, port: 22, audience: peers-and-users}
 connects:
+  - component: pilot-access-target-policy
+    endpoints: [ssh]
+    reason: "the Gateway's transport connects over ssh (port 22) to every transport target the portal scope names; the hosts that run pilot-access-target-policy are those targets. The sshd side Match Address list is the operator's pilot_access_target_gateway_addresses, the derived firewall source is the gateway host's host_firewall_source_address / ansible_host"
   - component: pilot-session-store
     endpoints: [session-store-ingest]
     reason: "the gateway uploads terminal recordings to pilot_access_gateway_effective_recording_session_store_url"

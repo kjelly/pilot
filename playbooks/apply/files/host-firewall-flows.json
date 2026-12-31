@@ -145,6 +145,26 @@
       ]
     },
     {
+      "id": "auto-freeipa-client.ssh",
+      "provider": "freeipa-client",
+      "provider_roles": [
+        "freeipa-client"
+      ],
+      "endpoint": "ssh",
+      "proto": "tcp",
+      "port": 22,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "login-probe",
+          "roles": [
+            "login-probe"
+          ],
+          "via": "connect"
+        }
+      ]
+    },
+    {
       "id": "auto-freeipa-nfs-server.nfs",
       "provider": "freeipa-nfs-server",
       "provider_roles": [
@@ -917,6 +937,26 @@
       "consumers": []
     },
     {
+      "id": "auto-pam-oidc-sshd.backchannelLogout",
+      "provider": "pam-oidc-sshd",
+      "provider_roles": [
+        "linux-servers"
+      ],
+      "endpoint": "backchannelLogout",
+      "proto": "tcp",
+      "port": 7291,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "keycloak",
+          "roles": [
+            "keycloak"
+          ],
+          "via": "connect"
+        }
+      ]
+    },
+    {
       "id": "auto-pilot-access-directory.ssh",
       "provider": "pilot-access-directory",
       "provider_roles": [
@@ -937,8 +977,16 @@
       "endpoint": "ssh",
       "proto": "tcp",
       "port": 22,
-      "audience": "users",
-      "consumers": []
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "pilot-access-directory",
+          "roles": [
+            "pilot-access-directory"
+          ],
+          "via": "connect"
+        }
+      ]
     },
     {
       "id": "auto-pilot-access-target-policy.ssh",
@@ -949,8 +997,16 @@
       "endpoint": "ssh",
       "proto": "tcp",
       "port": 22,
-      "audience": "users",
-      "consumers": []
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "pilot-access-gateway",
+          "roles": [
+            "pilot-access-gateway"
+          ],
+          "via": "connect"
+        }
+      ]
     },
     {
       "id": "auto-pilot-session-store.session-store-ingest",

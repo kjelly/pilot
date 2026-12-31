@@ -17,6 +17,15 @@ bindings:
     sourceSelection: exactlyOne
     from: {component: keycloak, endpoint: oidc}
 hostCardinality: one-or-more
+# keycloak-ssh-monitor listens on 0.0.0.0:7291 and Keycloak calls its backchannel logout
+# URL there (docs/runbooks/pam-oidc-sshd.md section 1.2). The port is the play variable
+# kc_monitor_port ("7291" in pam-oidc-sshd-apply.yml), which is not an inventory input,
+# so the endpoint has no portVar and a fixed port; `-e kc_monitor_port=...` is not followed
+# and needs an operator policy rule. The consumer is keycloak's connects entry (a
+# dependency the other way round would be a deploy cycle: this component already
+# depends on keycloak).
+endpoints:
+  - {name: backchannelLogout, scheme: http, port: 7291, audience: peers}
 resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 2}
 groupVars:
   - {name: keycloak_server_url, type: string, required: true, secret: false}

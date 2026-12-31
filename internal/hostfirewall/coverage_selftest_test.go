@@ -123,8 +123,8 @@ func TestGroupReadScanFires(t *testing.T) {
 		"its own role":         {components, "{{ groups['web'] }}"},
 		"an environment group": {components, "{{ groups['prod'] }}"},
 		"the pseudo group all": {components, "{{ groups['all'] }}"},
-		"a dependency's role": {with(func(c *contract.Contract) {
-			c.Dependencies = []contract.Dependency{{Component: "db", Relation: "planOnly"}}
+		"a providerEndpoint dependency's role": {with(func(c *contract.Contract) {
+			c.Dependencies = []contract.Dependency{{Component: "db", Relation: "providerEndpoint"}}
 		}), "{{ groups['db'] }}"},
 		"a binding's role": {with(func(c *contract.Contract) {
 			c.Bindings = []contract.Binding{{From: contract.BindingFrom{Component: "db", Endpoint: "x"}}}
@@ -143,7 +143,25 @@ func TestGroupReadScanFires(t *testing.T) {
 		"another role, subscript form": {"{{ groups['db'] }}", "reads group db"},
 		"another role, get form":       {"{{ groups.get('cache', []) }}", "reads group cache"},
 		"in a when condition":          {"{{ 'x' if groups['db'] | length > 0 else 'y' }}", "reads group db"},
-		"a double quoted name":         {`{{ groups["db"] }}`, "reads group db"},
+	} {
+		t.Run("fires: "+name, func(t *testing.T) {
+			containsAll(t, problems(components, map[string]string{web: reads(tc.expr)}, nil), tc.want)
+		})
+	}
+	// A sameHosts or planOnly dependency says where a component is placed or in what order it is
+	// applied, never that it connects: a playbook that reads the group of such a provider (login-probe
+	// reading freeipa-client, freeipa-ca-trust reading freeipa-server) is reading hosts the contract
+	// does not say it connects to.
+	for _, relation := range []string{"sameHosts", "planOnly"} {
+		t.Run("fires: a "+relation+" dependency does not declare a connection", func(t *testing.T) {
+			comps := with(func(c *contract.Contract) {
+				c.Dependencies = []contract.Dependency{{Component: "db", Relation: relation}}
+			})
+			containsAll(t, problems(comps, map[string]string{web: reads("{{ groups['db'] }}")}, nil), "reads group db")
+		})
+	}
+	for name, tc := range map[string]struct{ expr, want string }{
+		"a double quoted name": {`{{ groups["db"] }}`, "reads group db"},
 	} {
 		t.Run("fires: "+name, func(t *testing.T) {
 			containsAll(t, problems(components, map[string]string{web: reads(tc.expr)}, nil), tc.want)

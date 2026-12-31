@@ -157,3 +157,47 @@ func TestFlowTableShape(t *testing.T) {
 		t.Fatalf("round trip lost endpoints: %d != %d", len(decoded.Endpoints), len(table.Endpoints))
 	}
 }
+
+// TestFlowTableCarriesTheConnectionsAPlaybookMakesNatively (kjelly/pilot#660, merge-gate P1): each
+// connection below is made by an apply playbook (a native listener, an ssh hop) and is declared by a
+// connects entry, so the table lists the consumer and the policy that holds only the management SSH
+// rule does not cut it. One row per connection; the provider's role, port, protocol and audience are
+// what the firewall opens.
+func TestFlowTableCarriesTheConnectionsAPlaybookMakesNatively(t *testing.T) {
+	table := Build(loadComponents(t))
+	byID := map[string]Endpoint{}
+	for _, endpoint := range table.Endpoints {
+		byID[endpoint.ID] = endpoint
+	}
+	for _, want := range []struct {
+		id, providerRole, audience, consumer, consumerRole string
+		port                                               int
+	}{
+		// keycloak-ssh-monitor (0.0.0.0:7291, pam-oidc-sshd-apply.yml): Keycloak's backchannel logout calls it
+		{"auto-pam-oidc-sshd.backchannelLogout", "linux-servers", "peers", "keycloak", "keycloak", 7291},
+		// the Directory's ssh hop to the Gateway (pilot-access-directory-apply.yml ssh_config, port 22)
+		{"auto-pilot-access-gateway.ssh", "pilot-access-gateway", "peers-and-users", "pilot-access-directory", "pilot-access-directory", 22},
+		// login-probe's real ssh login to the freeipa-client hosts (login-probe-apply.yml, port 22)
+		{"auto-freeipa-client.ssh", "freeipa-client", "peers-and-users", "login-probe", "login-probe", 22},
+		// the Gateway's transport to the hosts that run pilot-access-target-policy (port 22)
+		{"auto-pilot-access-target-policy.ssh", "pilot-access-target-policy", "peers-and-users", "pilot-access-gateway", "pilot-access-gateway", 22},
+	} {
+		endpoint, ok := byID[want.id]
+		if !ok {
+			t.Errorf("the flow table has no %s", want.id)
+			continue
+		}
+		if endpoint.Proto != "tcp" || endpoint.Port != want.port || endpoint.Audience != want.audience || strings.Join(endpoint.ProviderRoles, ",") != want.providerRole {
+			t.Errorf("%s = %s/%d audience %s provider roles %v, want tcp/%d audience %s role %s", want.id, endpoint.Proto, endpoint.Port, endpoint.Audience, endpoint.ProviderRoles, want.port, want.audience, want.providerRole)
+		}
+		found := false
+		for _, consumer := range endpoint.Consumers {
+			if consumer.Component == want.consumer {
+				found = consumer.Via == "connect" && strings.Join(consumer.Roles, ",") == want.consumerRole
+			}
+		}
+		if !found {
+			t.Errorf("%s: consumers %+v, want %s (roles %s) via connect", want.id, endpoint.Consumers, want.consumer, want.consumerRole)
+		}
+	}
+}

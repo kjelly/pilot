@@ -77,6 +77,12 @@ groupVars:
   # session or the 5 s PAM window is armed (#262/#263). warn/off remove that line.
   - {name: freeipa_client_sssd_password_expiry_policy, type: string, required: false, secret: false, validation: "^(warn|renew|off)$"}
   - {name: freeipa_client_sssd_password_expiry_warning_days, type: integer, required: false, secret: false}
+# The enrolled host's own sshd. Other components log in to it: the login-probe hosts ssh to
+# every host of their target group, by default this role (login-probe's connects entry).
+# People and the Ansible controller connect too, which the inventory cannot tell, so those
+# are operator policy rules (peers-and-users).
+endpoints:
+  - {name: ssh, scheme: tcp, port: 22, audience: peers-and-users}
 connects:
   - component: freeipa-server-replica
     endpoints: [ldap, kerberosTcp, kerberosUdp, kpasswdUdp, kpasswdTcp, httpBootstrap, https]

@@ -632,3 +632,60 @@ func TestRegression_HostFirewallFlowTableVersionGate(t *testing.T) {
 		})
 	}
 }
+
+// TestRegression_HostFirewallOpensTheBackchannelLogoutPortOnlyToKeycloak (kjelly/pilot#660,
+// merge gate P1): keycloak-ssh-monitor listens on 0.0.0.0:7291 and Keycloak calls it back, so a
+// policy that holds nothing but the management SSH rule must still let the Keycloak host reach
+// that port on a pam-oidc-sshd host, and nobody else. The contract (pam-oidc-sshd's endpoint,
+// keycloak's connects entry) is the only place the connection is written.
+func TestRegression_HostFirewallOpensTheBackchannelLogoutPortOnlyToKeycloak(t *testing.T) {
+	t.Parallel()
+	hosts := map[string]map[string]any{
+		"kc":    {"ansible_host": "192.0.2.20"},
+		"pam":   {"ansible_host": "10.0.3.5"},
+		"third": {"ansible_host": "10.0.3.6"},
+	}
+	groups := map[string][]string{
+		"keycloak":      {"kc"},
+		"linux-servers": {"pam", "third"},
+		"host-firewall": {"kc", "pam", "third"},
+	}
+	o := hfwOpts{
+		Inventory: hfwInventory(groups, hosts, nil),
+		ExtraVars: []string{"host_firewall_policy_file=" + hfwPolicy(t)}, // one management SSH rule, to: [any]
+	}
+	run := runHostFirewallPreTasks(t, o)
+	if run.Failed {
+		t.Fatalf("pre_tasks failed:\n%s", run.Raw)
+	}
+	const id = "auto-pam-oidc-sshd.backchannelLogout"
+	rules, _, refused := hfwDerive(t, run.Requests["pam"], "10.0.3.5")
+	if refused != "" {
+		t.Fatalf("the helper refused the data: %s", refused)
+	}
+	if got := sourcesOf(rules, id); !reflect.DeepEqual(got, []string{"192.0.2.20/32"}) {
+		t.Errorf("sources allowed to the monitor on pam = %v, want only the Keycloak host 192.0.2.20/32 (rules %v)", got, rules)
+	}
+	for _, rule := range rules {
+		if rule[0] == id && (rule[3] != "tcp" || fmt.Sprint(rule[4]) != "7291") {
+			t.Errorf("rule %v is not tcp/7291", rule)
+		}
+	}
+	// the hosts that are not linux-servers provide nothing on that port
+	for _, host := range []string{"kc"} {
+		for _, flow := range autoOf(t, run, host)["flows"].([]any) {
+			if flow.(map[string]any)["id"] == id {
+				t.Errorf("%s is not a pam-oidc-sshd host but was handed the monitor's flow", host)
+			}
+		}
+	}
+	// and the whole run applies: the new derived rule is part of a policy the helper accepts
+	fleet := hfwInventory(groups, hosts, map[string]map[string]any{"host-firewall": {"host_firewall_policy_file": hfwPolicy(t)}})
+	applied := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: fleet})
+	if applied.Failed {
+		t.Fatalf("the apply failed:\n%s", applied.Output)
+	}
+	if got := applied.calls("apply"); !reflect.DeepEqual(got, []string{"kc", "pam", "third"}) {
+		t.Errorf("apply was called on %v, want every host\n%s", got, applied.Output)
+	}
+}
