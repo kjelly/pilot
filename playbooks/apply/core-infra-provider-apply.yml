@@ -105,6 +105,14 @@
               except ValueError:
                   bad.append(entry)
                   continue
+              # ip_network also takes 10.0.0.0/255.0.0.0, a hostmask and
+              # /08, which chronyd's allow directive does not parse (and
+              # the restart then takes the server down). Only the form
+              # chrony reads is accepted: the canonical CIDR, or a bare
+              # address.
+              if entry != str(net) and entry != str(net.network_address):
+                  bad.append(entry + ' (write ' + str(net) + ')')
+                  continue
               nets[net.version].append(net)
           bad += [str(n) for v in (4, 6) for n in ipaddress.collapse_addresses(nets[v]) if n.prefixlen == 0]
           print(json.dumps(bad))
@@ -121,7 +129,8 @@
           - (ntp_allow_networks_check.stdout | from_json) | length == 0
         fail_msg: >-
           ntp_allow_networks={{ ntp_allow_network_list }}: {{ ntp_allow_networks_check.stdout | from_json }}
-          is not a network in CIDR form (host bits must be zero), or allows every address.
+          is not a network in canonical CIDR form (decimal prefix length, host bits zero, lower-case
+          IPv6; or a single address), or allows every address.
 
   tasks:
     ### NTP role

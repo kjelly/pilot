@@ -343,6 +343,12 @@ func TestRegression_NTPServerAllowNetworks(t *testing.T) {
 		{"everyone in two halves", []string{"0.0.0.0/1", "128.0.0.0/1"}, ""},
 		{"host bits set", []string{"10.1.2.3/8"}, ""},
 		{"not a network", []string{"office"}, ""},
+		{"bare address", []string{"10.1.2.3", "fd00::1"}, "allow 10.1.2.3\nallow fd00::1\n"},
+		{"netmask", []string{"10.0.0.0/255.0.0.0"}, ""},
+		{"hostmask", []string{"10.0.0.0/0.255.255.255"}, ""},
+		{"zero-padded prefix", []string{"10.0.0.0/08"}, ""},
+		{"upper-case IPv6", []string{"FD00::/8"}, ""},
+		{"non-canonical bare IPv6", []string{"FD00::1"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
