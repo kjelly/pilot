@@ -27,7 +27,7 @@ jobs:
         run: |
           test -c /dev/kvm
           python3 -m pip install 'ansible-core==2.19.2' PyYAML
-          ANSIBLE_COLLECTIONS_PATH="$PWD/.verification/collections" ansible-galaxy collection install ansible.posix -p .verification/collections
+          scripts/install-ansible-collections.sh images/ansible-collections.lock .verification/collections
           sudo env "PATH=$PATH" "ANSIBLE_COLLECTIONS_PATH=$PWD/.verification/collections" ansible-doc -t callback ansible.posix.json > /dev/null
           sudo apt-get update
           sudo apt-get install -y qemu-kvm libvirt-daemon-system libvirt-clients cloud-image-utils acl
