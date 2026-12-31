@@ -80,6 +80,13 @@ KEYCLOAK_ISSUER = https://idp.infra.internal:8080/realms/master
 3. **Front channel logout**: OFF
 4. **Save**
 
+> **防火牆**:這個 URL 的 port(7291)是 pam-oidc-sshd 主機上 `keycloak-ssh-monitor` 監聽的 port,由 Keycloak 主機連入。
+> 啟用 host-firewall 時,inventory 的 `keycloak` group 主機會被自動放行到 `linux-servers` 主機的 tcp/7291
+> (contract:`pam-oidc-sshd` 的 `backchannelLogout` endpoint 與 keycloak 的 `connects`),政策不必另寫。限制:
+> `-e kc_monitor_port=…` 改掉 port 時防火牆仍只放行 7291;Keycloak 不在 inventory 時要在政策放行它的位址。
+> 另外,這支 apply playbook 只安裝 `keycloak-ssh-monitor` 的 binary 與 systemd unit(`daemon-reload`),不 enable 也不 start 它:
+> 要接收 backchannel logout,要在主機上自行啟動服務(現況,這裡沒有修)。見 `docs/runbooks/host-firewall.md` §1.1。
+
 ### 1.3 建立測試 user
 1. 進入 **Users** → **Add user**
 2. **Username**: `testuser`（必須與 bastion VM 上的 Linux username 完全一致）
