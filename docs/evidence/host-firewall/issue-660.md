@@ -867,7 +867,7 @@ Login-probe target selection (`fw-hub` put in `login-probe`, `fw-query` and `fw-
   /32 on tcp/22, on `fw-query` only (`changed=1` there, `changed=0` on the other two), and all three hosts showed
   the warning that the second entry names no inventory host and no allow is derived for it.
 - The same inventory applied: `fw-query` `changed=2`, the others `changed=0`; `fw-query` had the /32 rule for
-  port 22 next to the management rule, `fw-client-a` had only the management rule. A second apply was `changed=0`.
+  port 22 next to the management rule, `fw-client-a` had only the management rule for that port. A second apply was `changed=0`.
 - No explicit list and `fw-client-a` in `login_probe_exclude_targets` (preview, on top of the applied state):
   `changed=0` on all hosts, so `fw-client-a` still gets no rule.
 - No explicit list and no exclusion (preview): the rule is added on `fw-client-a` as well.
@@ -878,8 +878,8 @@ preview of `fw-client-a`):
 - Management endpoint narrowed to the controller's address: the preview warned that the gateway host `fw-hub`
   connects on tcp/22, that no rule in the policy allows its address, and what to add; no
   `auto-pilot-access-target-policy.ssh` rule was planned.
-- The same policy plus an endpoint with `fw-hub`'s address and an allow rule for ssh from it: no warning.
-- The unmodified policy (management network, which contains the gateway's address): no warning.
+- The same policy plus an endpoint with `fw-hub`'s address and an allow rule for ssh from it: no gateway warning.
+- The unmodified policy (management network, which contains the gateway's address): no gateway warning.
 
 Explicit but invalid inputs, each as a real apply limited to `fw-hub` (the `PILOT` iptables lines of `fw-hub` were
 compared before and after and were identical):
@@ -900,6 +900,59 @@ Conditions:
 - The baseline also showed one rule for tcp/7291 on `fw-client-a`, from `fw-hub`'s address as a /32, and none on
   the other hosts. No listener was started and no connection was tried on this candidate.
 
+Operation order of #660 (criterion 9) on this candidate `e7beeccb`, on a third set of three fresh Ubuntu 24.04
+vm-targets of the topology above, driven with `pilot reconcile --component host-firewall` (`--preview-only`, then
+`--force`) and `pilot deploy --component` from a disposable workspace; no `ansible-playbook` fallback. Policy: the one
+management SSH rule with `to: [any]`. Deployed with the firewall on: docker, host-monitoring, seaweedfs-s3, log-server,
+audit-log-forwarding, alertmanager, prometheus (with `pilot reconcile --component prometheus`; `pilot deploy` refuses
+it as a day-2 reconciler), thanos-query, dashboard, log-shipping, restic-backup, restic-maintenance, in several
+invocations, not one site-wide deploy. Not deployed: keycloak, pam-oidc-sshd, freeipa-ca-trust. Every run below had
+`failed=0` and `unreachable=0` on every host. Connections were probed with a 5 second TCP connect; every probed port
+on `fw-hub` was listening (checked on the host and through its own address).
+
+- Two existing hosts (`fw-hub`, `fw-query` in the inventory; `fw-client-a` up but not listed): reconcile `changed=5`
+  on both; deploy of the components; reconcile again `changed=2` on both (the Docker chain and bridge rules, no derived
+  rule added); once more `changed=0`.
+- `fw-client-a` added to the inventory, before any reconcile: it could reach none of 514, 8333, 9333, 3000, 9090,
+  10901 on `fw-hub` (timeouts); `fw-query` reached 10901.
+- `reconcile --limit fw-hub,fw-query`: the preview listed three added rules on `fw-hub` for the client's address
+  (514, 8333 and 8080); applied, `fw-hub` `changed=2`, `fw-query` `changed=0`. The client then reached 514 and 8333
+  and still timed out on 9333, 3000, 9090 and 10901. A further `--limit fw-hub` reconcile was `changed=0`.
+- Deploy of the client's components (host-monitoring, audit-log-forwarding, restic-backup, `--limit fw-client-a`) and
+  a prometheus reconcile; then reconcile of all hosts: only the client changed (`changed=5`), the next run was
+  `changed=0` on all three.
+- With the firewall on: the three node_exporter targets were up in Prometheus; Thanos Query listed the sidecar store
+  without an error; a log line sent on the client arrived under the log-server root on `fw-hub`; a restic backup from
+  the client succeeded and its snapshot was listed.
+- Component specs with the firewall on: host-firewall 18/0, docker 16/0 (with `--allow-isolated-mutation`),
+  log-server 17/0, audit-log-forwarding 69/0, host-monitoring 33/0, restic-backup 39/0, restic-maintenance 10/0,
+  alertmanager 10/0, dashboard 14/0, log-shipping 9/0. Rows that failed, each rerun by hand:
+  - seaweedfs-s3 C6-C8 (5/3): they expect anonymous S3 access; this inventory configures S3 credentials and the
+    gateway answered 403 on loopback.
+  - prometheus C16-C19: DCGM exporter rows; the topology has no GPU exporter. They read a local file or loopback.
+  - prometheus C22 and thanos-query C13: they need a block that the specs say exists only about three hours after
+    deployment; this was not waited for. A bucket listing from the Thanos containers succeeded.
+- Still denied at the end: the client to `fw-hub` on 9333, 3000 and 9090. `fw-client-a` had exactly one rule for
+  tcp/7291, from `fw-hub`'s address as a /32; nothing listens there, so no connection was tested.
+- `fw-client-a` removed from the inventory and reconciled: the preview listed the three rules as removed; applied,
+  `fw-hub` `changed=2` and its rules differed by exactly those three (and their three Docker-chain counterparts),
+  `fw-query` unchanged; new connections from the client to 514 and 8333 timed out; the next run was `changed=0`.
+  The removed host kept its own firewall.
+- Client put back and reconciled (514 and 8333 open again), then `host_firewall_state: absent` on all hosts: first
+  run `changed=4` on each, second `changed=0`; no `PILOT` chain, unit, helper or state directory was left.
+
+What went wrong in this run:
+
+- The workspace was first given Thanos S3 keys different from the restic keys, while the gateway's single identity
+  uses the restic keys; prometheus C9 and thanos-query C8 and C14 failed with an unknown access key. After the keys
+  were made equal and prometheus and thanos-query redeployed, the three rows passed and a firewall reconcile was
+  `changed=0`. Until then Thanos's use of S3 across hosts proved nothing.
+- The first deploy invocation named prometheus and was refused before any play. The first docker verify stopped
+  because row C5 needs the isolated-mutation runner.
+- The `keycloak` and `linux-servers` groups also derive tcp/8080 on `fw-hub` for the client (the Keycloak OIDC
+  endpoint). No Keycloak runs here, and 8080 on `fw-hub` is published by the SeaweedFS container, so the client could
+  connect to that port while the rule existed. The rule follows the inventory; the port collision is this topology's.
+
 One run of the first arm was discarded: the inventory path was relative to the wrong directory, ansible matched no
 hosts and ended with exit code 0 and an empty recap.
 
@@ -907,30 +960,27 @@ Earlier arms, NOT rerun on this candidate. This candidate changes the helper, th
 contracts and the flow table relative to the commits below, so these are history of the change, not results for
 this tree:
 
-- On `59a35147`, with `pilot reconcile` and `pilot deploy` from a disposable workspace: the order required by #660
-  (reconcile of two existing hosts, deploy with the firewall on, reconcile of all hosts, a third host added last;
-  514 and 8333 open for the new client after the reconcile of the existing hosts and before its deploy; removing the
-  client removed its rules on the hub); the component specs with the firewall on (host-firewall 18/0, docker 16/0,
-  log-server 17/0, audit-log-forwarding 69/0, host-monitoring 33/0, restic-backup 39/0, restic-maintenance 10/0,
-  alertmanager 10/0, dashboard 14/0, log-shipping 9/0; seaweedfs-s3 C6-C8, prometheus C16-C19 and C22 and
-  thanos-query C13 failed for reasons read from the specs); the refusal arms with a change pending on all hosts
-  (unusable source address, management path not allowed, missing policy file, unreachable host: no host changed);
-  `host_firewall_state: absent` on all hosts.
+- On `59a35147`: the refusal arms with a change pending on all hosts (unusable source address, management path not
+  allowed, missing policy file, unreachable host: no host changed). The operation order that also ran on that commit
+  is superseded by the run on this candidate above.
 - On `b0f8197e`: the tcp/7291 arm with a stand-in listener on `fw-client-a` (HTTP 200 from `fw-hub`, timeout from
   `fw-query`, the rule gone after `fw-hub` left the `keycloak` group) and its control on `b5bb7b05`.
 
 ## Not covered / limits (fill in)
 
-- Everything under "Earlier arms" above for this tree: the #660 operation order with `pilot reconcile` and
-  `pilot deploy`, the component specs with the firewall on, a connection through a derived rule, `state: absent`.
-  The machine chain on this candidate covers apply, the 18 spec rows and idempotency only.
-- The arms on this candidate show planned and installed rules and preview text. No login-probe, gateway, RELP
-  listener or exporter change was deployed, and no connection was tried through or against a rule.
+- The refusal arms with a change pending on every host and a connection to a listener on tcp/7291 were not rerun on
+  this tree (see "Earlier arms"). The refusals rerun here ran with nothing pending.
+- The operation order ran with per-component deploys and `--force`/`--preview-only`; a site-wide `pilot deploy` and the
+  interactive wizard were not driven. Whether an already established connection of a removed host survives was not
+  checked. Drop counters and packet captures were not used; failing rows were attributed by rerunning them by hand.
+- The selection, gateway, refusal and condition arms show planned and installed rules and preview text. No
+  login-probe, gateway or RELP listener was deployed for them, and they tried no connection.
 - Not exercised on VMs, covered by repository tests only: the other narrowed relations (alertmanager to
   agent-controller, freeipa-client to replicas, the DNS endpoints and `freeipa_dns_client_servers`, the session
   store ingest, `thanos_query_store_group`, `dcgm_exporter_targets`), an ambiguous or malformed `login_probe_targets`
-  entry, `login_probe_host`, a non-default `login_probe_target_group` or `login_probe_ssh_port`, and a host that
-  carries rules derived by the earlier version of this change being reconciled with this one.
+  entry, `login_probe_host`, a non-default `login_probe_target_group` or `login_probe_ssh_port`.
+- A host that carries rules derived by an earlier version of this change being reconciled with this one was not
+  exercised and has no test of its own.
 - The gateway arm was a preview; the operator rule was not applied and no transport session was opened.
 - Automatic rollback after a failed confirmation, reboot replay and interrupted confirms were not exercised for this
   change; they are recorded for #653 in [issue-653.md](issue-653.md).
@@ -941,7 +991,6 @@ this tree:
 - The spec checklist (C1-C6, the 18/0 verify of the machine chain) checks the chain structure, the unit and the pending
   state; no row checks that a derived `auto-*` rule is present or that a consumer can connect.
 - Upgrading a host that already carries a policy applied by the first version (#653) was not exercised on the VMs.
-- The reconcile wizard and its preview screens were not driven on this candidate.
 - The real Keycloak backchannel logout was never exercised: no Keycloak was deployed and `keycloak-ssh-monitor` is
   never started by its apply playbook.
 - A positive `host_firewall_source_address` override (NAT, multiple NICs) was not exercised on the VMs.
