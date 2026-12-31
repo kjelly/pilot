@@ -63,7 +63,7 @@ definitions shipped beside it; there is no personal installation. Codex invocati
   `.claude/settings.json` is versioned), so personal and per-session choices apply.
 - Role models and effort live only in the native role definitions under
   `platforms/<platform>/agents/`: Codex roles `gpt-6.1-sol` / `high`; Claude roles
-  `claude-sonnet-5-5` / `xhigh`. `cmd/pilot/cmd/agent_skill_consistency_test.go`
+  `sonnet` / `xhigh`. `cmd/pilot/cmd/agent_skill_consistency_test.go`
   keeps the three platform copies of each role and the installed `.codex/agents` /
   `.claude/agents` files identical.
 - Delegate by the configured native role name, with a fresh independent context.

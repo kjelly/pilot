@@ -2,7 +2,7 @@
 name: issue-reviewer
 description: Independently review a GitHub Issue fix on a specific commit, before a PR is created (and again before it is marked Ready).
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-5-5
+model: sonnet
 effort: xhigh
 ---
 

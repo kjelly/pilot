@@ -2,7 +2,7 @@
 name: pr-sa
 description: Independent PR or branch architecture/root-cause analysis; use before fixing a Draft PR, after repeated findings, or for review investigations.
 tools: Read, Grep, Glob, Bash
-model: claude-opus-5-5
+model: opus
 effort: xhigh
 ---
 

@@ -1,6 +1,6 @@
 # Platform portability
 
-The shared `SKILL.md` follows the Agent Skills YAML frontmatter contract; the same workflow instructions serve all three platforms, with native role definitions adapted to each agent host. This skill is repository-local to pilot: there is no installer and no personal installation. Models are pinned only inside the native role definitions (Codex roles `gpt-6.1-sol` / `high`, Claude SA `claude-opus-5-5` / `xhigh`, other Claude roles `claude-sonnet-5-5` / `xhigh`); the orchestrator keeps the invoking session's model, and `cmd/pilot/cmd/agent_skill_consistency_test.go` keeps the platform copies, the `.codex/agents` copies and the `.claude` symlinks identical.
+The shared `SKILL.md` follows the Agent Skills YAML frontmatter contract; the same workflow instructions serve all three platforms, with native role definitions adapted to each agent host. This skill is repository-local to pilot: there is no installer and no personal installation. Models are pinned only inside the native role definitions (Codex roles `gpt-6.1-sol` / `high`, Claude SA `opus` / `xhigh`, other Claude roles `sonnet` / `xhigh`); the orchestrator keeps the invoking session's model, and `cmd/pilot/cmd/agent_skill_consistency_test.go` keeps the platform copies, the `.codex/agents` copies and the `.claude` symlinks identical.
 
 | Platform | Skill directory | Role definitions |
 | --- | --- | --- |

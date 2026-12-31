@@ -2,7 +2,7 @@
 name: pr-reviewer
 description: Independent read-only review of a PR or branch HEAD, blocking P0/P1/P2 findings and semantic regressions.
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-5-5
+model: sonnet
 effort: xhigh
 ---
 

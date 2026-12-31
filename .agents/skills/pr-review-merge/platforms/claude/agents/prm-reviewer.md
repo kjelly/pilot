@@ -2,7 +2,7 @@
 name: prm-reviewer
 description: Independently review exactly one open non-Draft GitHub PR and return HEAD/Base SHA-bound P0–P4 findings and a verdict, without editing, commenting or merging.
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-5-5
+model: sonnet
 effort: xhigh
 ---
 

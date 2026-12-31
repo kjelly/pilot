@@ -457,9 +457,9 @@ class RealRoleDefinitions(unittest.TestCase):
 
     def test_every_real_role_definition_has_its_pins_in_the_header(self):
         header = load_module(SCRIPT).role_header
-        for platform, pattern, model, effort in (("claude", ".claude/agents/*.md", "claude-", "effort"),
-                                                 ("codex", ".codex/agents/*.toml", "gpt-", "model_reasoning_effort"),
-                                                 ("agy", ".agents/skills/*/platforms/agy/agents/*.md", "inherit", None)):
+        for platform, pattern, model, effort in (("claude", ".claude/agents/*.md", ("opus", "sonnet"), "effort"),
+                                                 ("codex", ".codex/agents/*.toml", ("gpt-",), "model_reasoning_effort"),
+                                                 ("agy", ".agents/skills/*/platforms/agy/agents/*.md", ("inherit",), None)):
             roles = [p for p in sorted(REPO.glob(pattern)) if p.name.split("-")[0] in ("issue", "pr", "prm")]
             self.assertEqual(8, len(roles), platform)
             for path in roles:
@@ -491,8 +491,9 @@ class RealRoleDefinitions(unittest.TestCase):
                 rc, out = snap(r, "verify-role", "--snapshot", snapshot, "--repo", str(r.path),
                                "--platform", platform, f"--role={role}")
                 # The base file is the role as fdb6f03e shipped it: the Claude pr-coder was `effort: xhigh`
-                # there and is `high` since 2026-11-13, so verify-role must report that pin difference.
-                pins_differ = (role, platform) == ("pr-coder", "claude")
+                # there and is `high` since 2026-11-13, and every Claude role now names a model alias instead of
+                # the full model ID, so verify-role must report that pin difference for the Claude roles.
+                pins_differ = platform == "claude"
                 self.assertEqual((3, "DRIFT", digest(older), digest(REPO / path), pins_differ),
                                  (rc, out["status"], out["checkout_sha256"], out["snapshot_sha256"], out["pins_differ"]))
                 self.assertTrue(all(out["pins"]["checkout"].values()), "the model and effort pins parse")

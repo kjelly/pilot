@@ -2,7 +2,7 @@
 name: prm-dependency
 description: Read-only analysis of dependencies, overlapping PRs, merge ordering and cross-PR regressions; never edits or merges.
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-5-5
+model: sonnet
 effort: xhigh
 ---
 
