@@ -201,9 +201,10 @@
         fail_msg: >-
           {{ ntp_client_conf_path }} does not exist on {{ inventory_hostname }}; nothing was changed.
           {% if not ntp_client_chronyd_stat.stat.exists -%}
-          chrony is not installed and this run does not install it: run without --tags, or include C1.
+          chrony is not installed and this run does not install it: include C1, or run without --tags and --skip-tags.
           {%- else -%}
-          chrony is installed but its configuration file was removed: reinstall the package and run again.
+          chrony is installed but its configuration file was removed: remove the package with its configuration
+          ({{ 'dnf remove chrony' if ansible_os_family == 'RedHat' else 'apt-get purge chrony' }}), then run again without --tags.
           {%- endif %}
       tags: [C2, C3, C4, C5, C6]
 

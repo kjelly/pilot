@@ -114,7 +114,7 @@ func ntpClientCells() []ntpClientCell {
 	g4 := "Gate G4"
 	g5 := "Gate G5"
 	includeC1 := []string{"include C1", "does not install it"}
-	reinstall := []string{"reinstall the package"}
+	repurge := []string{"apt-get purge chrony", "run again without --tags"}
 
 	// A selection with no tag of this play reads nothing and changes nothing.
 	add(ntpClientCell{name: "A unrelated tag", state: ntpClientNoChrony, tags: unrelated, conf: "keep", changed: ntpClientChangedNone})
@@ -131,10 +131,11 @@ func ntpClientCells() []ntpClientCell {
 	add(ntpClientCell{name: "A all tags", state: ntpClientNoChrony, conf: "managed", up: 2, changed: ntpClientChangedSome})
 	add(ntpClientCell{name: "A check, no tags", state: ntpClientNoChrony, check: true, conf: "keep", changed: ntpClientChangedNone})
 
-	// The package without its configuration file: reinstall, whatever the selection.
-	add(ntpClientCell{name: "F all tags", state: ntpClientNoConfFile, fail: g4, text: reinstall, not: []string{"include C1"}, conf: "keep"})
-	add(ntpClientCell{name: "F check, no tags", state: ntpClientNoConfFile, check: true, fail: g4, text: reinstall, conf: "keep"})
-	add(ntpClientCell{name: "F C3", state: ntpClientNoConfFile, tags: []string{"C3"}, fail: g4, text: reinstall, conf: "keep"})
+	// The package without its configuration file: a reinstall does not bring it back on Ubuntu (ucf
+	// keeps the deletion), so the gate names the purge, whatever the selection.
+	add(ntpClientCell{name: "F all tags", state: ntpClientNoConfFile, fail: g4, text: repurge, not: []string{"include C1"}, conf: "keep"})
+	add(ntpClientCell{name: "F check, no tags", state: ntpClientNoConfFile, check: true, fail: g4, text: repurge, conf: "keep"})
+	add(ntpClientCell{name: "F C3", state: ntpClientNoConfFile, tags: []string{"C3"}, fail: g4, text: repurge, conf: "keep"})
 	add(ntpClientCell{name: "F C1", state: ntpClientNoConfFile, tags: []string{"C1"}, conf: "keep", changed: ntpClientChangedNone})
 	add(ntpClientCell{name: "F unrelated tag", state: ntpClientNoConfFile, tags: unrelated, conf: "keep", changed: ntpClientChangedNone})
 

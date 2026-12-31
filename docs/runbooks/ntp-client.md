@@ -60,14 +60,14 @@ NTP server 建議 1 台或 3 台以上：只有 2 台而彼此時間不一致時
 | `Gate G1` | 主機同時在 `ntp` 或 FreeIPA server／replica group，從 `ntp-client` 移除 |
 | `Gate G3` | `ntp` group 是空的又沒設 `ntp_client_servers`，或清單裡有格式錯誤、重複、loopback |
 | `Gate G4`，訊息是 `chrony is not installed and this run does not install it` | 主機沒有 chrony，而這次的 `--tags` 或 `--skip-tags` 沒有選到 C1：不帶 `--tags` 重跑，或把 C1 加進 `--tags`。沒有東西被改動 |
-| `Gate G4`，訊息是 `chrony is installed but its configuration file was removed: reinstall the package` | 套件在，設定檔不見了：重新安裝套件後再跑。沒有東西被改動 |
+| `Gate G4`，訊息是 `chrony is installed but its configuration file was removed` | 套件在，設定檔不見了。先移除套件（Ubuntu：`apt-get purge chrony`，`/etc/chrony` 會一起刪掉；EL：`dnf remove chrony`），再不帶 `--tags` 重跑 apply，C1 會連同設定檔裝回來。Ubuntu 上 `apt-get install --reinstall` 不會補回被刪的 `chrony.conf`。gate 擋下時沒有東西被改動 |
 | `Gate G5`，訊息是 `... is not what this playbook writes ... Include C3, or run without --tags` | 只選了 C4、C5 或 C6，而 `chrony.conf` 不是 C3 會寫的內容（發行版預設檔、被人改過、或期望清單改了還沒套用）：把 C3 加進 `--tags`，或不帶 `--tags`。沒有重啟任何東西 |
 | apply 失敗，訊息是 `chronyd follows <來源>, which is not one of [...]` | chronyd 跟隨的來源不在期望清單裡，通常是只選了 C5 而沒有 C4，chronyd 還在跑舊設定：把 C4 加進 `--tags`，或不帶 `--tags`。期望的 server 仍被選為來源但停止回應時不是這個訊息，是上面的 `Check that the server is running` |
+| verify C3 FAIL | `chrony.conf` 的 `server` 行與期望清單不同：被人改過，或 `ntp_client_servers`／`ntp` group 改了還沒重新 apply，或 verify 用的 inventory 與 apply 不是同一份（`-e ntp_client_servers` 只給了 apply）。確認 inventory 後重跑 apply |
+| verify C5 FAIL | server 停了或被擋，主機還在用自己的時鐘走，修好 server 後會自己恢復，不必重跑 apply；或跟隨的來源不在期望清單裡（先看 C3、C4，再重跑 apply） |
 
 Gate G1–G3 檢查的是輸入，標 `always`：任何涵蓋這台主機的 run 都會在它停下來，與 tag 無關（含 `site.yml` 的 `--tags`）。
 G4、G5 帶 C2–C6 的 tag，所以 `--skip-tags C2`…`C6` 會連它們一起略過，行為與加 gate 之前相同；支援的略過只有 `--skip-tags C1`。
-| verify C3 FAIL | `chrony.conf` 的 `server` 行與期望清單不同：被人改過，或 `ntp_client_servers`／`ntp` group 改了還沒重新 apply，或 verify 用的 inventory 與 apply 不是同一份（`-e ntp_client_servers` 只給了 apply）。確認 inventory 後重跑 apply |
-| verify C5 FAIL | server 停了或被擋，主機還在用自己的時鐘走，修好 server 後會自己恢復，不必重跑 apply；或跟隨的來源不在期望清單裡（先看 C3、C4，再重跑 apply） |
 
 **停用**：把主機移出 `ntp-client` 不會改動主機。要回到原本的設定，在主機上把
 `<chrony.conf>.pre-ntp-client.bak` 複製回 `chrony.conf`（Ubuntu 是 `/etc/chrony/chrony.conf`，EL9 是
