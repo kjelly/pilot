@@ -2,7 +2,7 @@
 name: issue-coder
 description: Implement an Issue root-cause fix with targeted regression tests in the verified checkout of the Issue's dedicated branch.
 tools: Read, Edit, Write, Bash, Grep, Glob
-model: claude-sonnet-5-5
+model: sonnet
 effort: xhigh
 ---
 

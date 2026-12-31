@@ -2,7 +2,7 @@
 name: pr-coder
 description: Implement a root-cause fix and regression tests on the exact existing PR branch in the verified checkout Root assigns.
 tools: Read, Edit, Write, Bash, Grep, Glob
-model: claude-sonnet-5-5
+model: sonnet
 effort: high
 ---
 

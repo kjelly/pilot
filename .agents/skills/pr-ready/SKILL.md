@@ -61,8 +61,8 @@ definitions shipped beside it; there is no personal installation. Codex invocati
   `.claude/settings.json` is versioned), so personal and per-session choices apply.
 - Role models and effort live only in the native role definitions under
   `platforms/<platform>/agents/`: Codex roles `gpt-6.1-sol` / `high`; Claude SA
-  `claude-opus-5-5` / `xhigh`; Claude Reviewer `claude-sonnet-5-5` / `xhigh`;
-  Claude Coder `claude-sonnet-5-5` / `high` (lowered from `xhigh` on 2026-11-13 as
+  `opus` / `xhigh`; Claude Reviewer `sonnet` / `xhigh`;
+  Claude Coder `sonnet` / `high` (lowered from `xhigh` on 2026-11-13 as
   a measured trial: Root records every role run in the evidence's `agent_runs`, and
   `scripts/effort_report.py` compares reviewer rounds and P0-P2 findings per PR by
   Coder effort; if the `high` cohort needs more rounds, restore `xhigh`).

@@ -2,7 +2,7 @@
 name: issue-sa
 description: Independently analyze GitHub Issue root cause, impact, dependencies, acceptance criteria and regression risk, without source edits.
 tools: Read, Grep, Glob, Bash
-model: claude-opus-5-5
+model: opus
 effort: xhigh
 ---
 
