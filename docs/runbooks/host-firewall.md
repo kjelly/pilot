@@ -40,22 +40,53 @@ host-firewall 是 day-2 的 reconciler:只由 `pilot reconcile --component host-
 - 提供者 role 的每台主機,對連線它的元件 role 的**其他**主機放行該 endpoint 的協定與 port,規則 id 是
   `auto-<元件>.<endpoint>`。計畫結果的 `auto_rules` 列出新增與移除(`count`、`added_count`、`removed_count`,
   清單最多 20 筆),不用讀完整的 iptables 規則。
-- 來源位址是各主機的 `host_firewall_source_address`,沒設才用 `ansible_host`;兩者都不是單一 IPv4 位址
-  (主機名稱、IPv6、網段、loopback)就在任何變更之前拒絕並指名主機。不解析 DNS。
+- 來源只含**真的會連到這台主機的那些主機**,不是持有連線 role 的每一台:連線依 inventory 與設定縮小——log-server 只開
+  `siem_receiver_relp_enabled` 對應的 514 或 20514、Alertmanager 只在 `alertmanager_forward_to_agent_controller: true` 時連 agent-controller、
+  Prometheus 在有明確 `node_exporter_targets`／`dcgm_exporter_targets` 清單時不推導、freeipa-dns-client 設了 `freeipa_dns_client_servers`
+  就不推導、`freeipa_client_topology_mode: single` 不連 replica、thanos-query 的 `thanos_query_store_group` 指名的 group 才是目標。
+  設定寫成「推導不出」的(明確清單)時,預覽有警告指名該主機與輸入,要不要放行由你在政策寫。
+- login-probe 到目標的 tcp/22 依 probe 實際會登入的主機算:`login_probe_targets`、`login_probe_target_group`、`login_probe_exclude_targets`、
+  `login_probe_ssh_port`、`freeipa_domain`、各主機的 `login_probe_host`(與 `login-probe-apply.yml` 同一套規則,測試對真實 playbook 比對)。
+  算不出對應 inventory 主機的項目(寫了不在 inventory 的 FQDN、IP 位址、兩台主機符合、port 不在 1–65535、probe 本身會拒絕的設定)**不產生規則**,
+  每台主機的預覽都有警告 `login-probe host <probe>: login_probe_targets entry '<項目>' …`,絕不退回「整個 freeipa-client group」。
+  要放行這種目標,在政策寫一條來源為 probe 主機位址的 tcp/22 規則,或把項目改成 inventory 主機的 FQDN。
+- 來源位址是各主機的 `host_firewall_source_address`,沒設(未定義、null、空字串)才用 `ansible_host`;
+  兩者都不是單一 IPv4 位址(主機名稱、IPv6、網段、loopback)就在任何變更之前拒絕並指名主機。不解析 DNS。
+  **明確但不合法**的值(`host_firewall_source_address: false`、`0`、清單、前後有空白)同樣拒絕並指名變數,不會悄悄退回 `ansible_host`;
+  port 變數、條件輸入、`host_firewall_rollback_seconds`、`host_firewall_allow_ufw` 也是同樣的規則。
 - port 隨 `portVar`(例如 log-server 的 `siem_receiver_tcp_port`)走。
 - `--limit` 只決定改哪些主機:規則一律由完整 inventory 算,尚未部署的主機也算(inventory 寫了就放行)。
 - 主機之間的 SSH 與 listener 也來自 contract:`pam-oidc-sshd` 的 keycloak-ssh-monitor(tcp 7291,Keycloak 的 backchannel logout 回呼)
-  對 inventory 的 `keycloak` 主機放行;Directory 到 Gateway(`pilot-access-gateway` 的 tcp 22)、login-probe 到 `freeipa-client` 主機
-  (tcp 22)、Gateway 到有 `pilot-access-target-policy` 的 transport target(tcp 22)各放行來源角色的主機。這四個 endpoint 同時給人連
-  (SSH)或只給元件(7291),給人連的部分仍是政策的事。
+  對 inventory 的 `keycloak` 主機放行(已知殘留:playbook 只安裝 `keycloak-ssh-monitor` 而不啟動它,Keycloak 的回呼 URL 是手動設定,
+  所以每台 `linux-servers` 主機都開 7291);Directory 到 Gateway(`pilot-access-gateway` 的 tcp 22)、login-probe 到它選到的 `freeipa-client` 主機
+  (tcp 22,見上)各放行來源角色的主機。這些 endpoint 同時給人連(SSH)或只給元件(7291),給人連的部分仍是政策的事。
+- **Gateway 到 transport target(`pilot-access-target-policy` 主機,tcp 22)不自動推導**:哪些主機是某個 Gateway scope 的 transport target 在
+  FreeIPA hostgroup,不在 inventory。target 主機的預覽對每台 Gateway 主機警告:
+  `auto-pilot-access-target-policy.ssh (tcp/22): pilot-access-gateway host gw1 (10.0.1.10) connects to this host when this host is a transport target
+  in the gateway's portal scope (FreeIPA) and pilot_access_gateway_transport_enabled is true on that gateway, and no rule in the policy allows 10.0.1.10 on tcp/22.
+  This allow is not derived from the inventory; add it to the policy: …`。照警告在政策加一條規則,例如:
+
+  ```yaml
+  endpoints:
+    gateways: {hosts: [10.0.1.10]}         # Gateway 主機的 host_firewall_source_address 或 ansible_host
+  services:
+    ssh: {tcp: [22]}
+  allow:
+    - {id: gateway-transport, from: [gateways], to: [any], services: [ssh]}
+  ```
+
+  管理規則的來源網段已含 Gateway 位址時不用另寫;警告對沒有這種規則的 target 主機持續出現,不會讓套用失敗。
 - 「人」連的服務(Grafana、Keycloak、Wazuh dashboard、reverse proxy、NTP、DNS 給使用者網段、gateway 的 SSH)
   不自動開:政策沒有放行它的協定與 port 時,計畫結果的 `warnings` 指出是哪個 endpoint(「沒有任何規則放行,沒有人連得到」)。同時給主機與人連的服務(DNS、
   Alertmanager API、Thanos query、Keycloak OIDC)只有自動規則放行時,計畫結果的 `notes` 說「only components can reach it; no operator rule allows
   users」:服務對元件是可連的,只是沒有規則讓人連,要不要讓人連由你決定(政策加一條放行該協定與 port 的規則就不再提示;這不是警告,不影響套用)。
 - 角色或主機從 inventory 拿掉,下次 reconcile 就不再放行。
   被拿掉的那台主機自己的防火牆會留著;要解除,先在它還列在 inventory 時設 `host_firewall_state: absent` 再 reconcile。
-- 不涵蓋(要寫在政策):Ansible 從 controller 連到主機的 SSH(不是主機對主機)、由變數指定 group 或 port 的連線
-  (`thanos_query_store_group` 非預設值、`login_probe_target_group` 非預設值、`login_probe_ssh_port` 非 22),
+- 不涵蓋(要寫在政策):Ansible 從 controller 連到主機的 SSH(不是主機對主機)、指到 inventory 以外的連線
+  (`alertmanager_target_host`、`loki_target_host`、`thanos_query_target_host`、`siem_forward_host`、`thanos_s3_target_host` 填的位址)、
+  經 reverse proxy 或 8443 的 Keycloak 連線、外部 restic repository 與外部 Thanos 的 S3 endpoint、兩台以上 NFS server 或 session store 時
+  每台都放行(NFS client 由名冊決定)、dns tier 超過三台、Prometheus 寫死的 `:9100`、`:9400` 與 sidecar port、primary 到 replica 的
+  389、88、464、80、443(`freeipa-server-replica` 沒有宣告 `connects`),
   `-e kc_monitor_port=…` 改掉的 7291(`kc_monitor_port` 是 play 變數,不是 inventory 輸入,流量表固定 7291),
   不在 inventory 的 Keycloak(外部的 Keycloak 主機要在政策放行它到 7291)、internal-endpoint 的 `tls.port` 不是 443、
   `pilot_access_target_gateway_addresses`(target 端 sshd 的 `Match Address` 名單由操作者給,防火牆的來源則是 Gateway 主機的

@@ -98,24 +98,54 @@ ufw 或手動 iptables 的放行規則不會生效。
   allows users`,意思是服務可連(元件那一半已由自動規則放行),但沒有任何規則讓人連;它不是「沒有人連得到」,所以字句與 users 的警告不同。
   註記與警告都不會讓計畫或套用失敗,政策加一條放行該協定與 port 的規則(來源不限)就消失;`peers-and-users` 的 endpoint 若 inventory
   裡沒有任何主機持有連線它的 role(沒有自動規則),就沒有人連得到它,這時是警告。
-- **來源位址**:`host_firewall_source_address`(IPv4)優先,否則 `ansible_host` 必須是 IPv4 位址;
-  主機名稱、IPv6、網段、loopback、`0.0.0.0`、群播、空值一律拒絕並指名主機(不解析 DNS,規則不能依賴套用當下的名稱查詢),
-  在任何變更之前。只有「會成為來源」的主機需要位址。
-- **port**:endpoint 有 `portVar` 時讀這台主機的該變數(整數 1–65535 或十進位字串,空值與未設用 contract 預設),
-  其餘不合法的值拒絕。contract 的 port 與 playbook 的預設值一致由 `internal/hostfirewall` 的測試鎖住。
+- **範圍(scope)與條件**:一條自動規則的來源只是「真的會連到這台主機的那些主機」,不是「持有連線 role 的每一台」。
+  流量表的每個連線方有 `scope`:`role`(預設,連線 role 的每台其他主機)、`group-input`(消費者的 `thanos_query_store_group`
+  這類輸入指名的 group,沒設用 contract 的預設 group)、`login-probe-targets`(login-probe 實際選到的目標,見下)、
+  `operator`(inventory 決定不了,不推導,見下)。連線方與 endpoint 另可帶 `when` 條件(contract 的 `firewall.when`:
+  布林、字串、清單輸入的 equals、notEquals、empty、nonEmpty),條件不成立就不開、不警告;「沒設」的值就是消費者或提供者 playbook
+  自己的預設(`default(x)` 只在未定義時,`default(x, true)` 連空字串、null 也算沒設;流量表記錄用哪一種,
+  `internal/hostfirewall` 的 `TestRegression_FirewallUnsetValuesMatchThePlaybooks` 對 playbook 的文字鎖住)。現有的條件:
+  `alertmanager_forward_to_agent_controller`(Alertmanager 轉送到 agent-controller)、`siem_receiver_relp_enabled`
+  (log-server 的 514 與 20514 擇一)、`freeipa_client_topology_mode`(`single` 不連 replica)、
+  `node_exporter_targets`／`dcgm_exporter_targets`(明確清單時 Prometheus 連的是清單,不推導,預覽警告)、
+  `freeipa_dns_client_servers`(明確設了就不連 inventory 裡的 DNS server,同樣警告)、`freeipa_setup_dns`(提供 DNS 的
+  FreeIPA 主機)、`pilot_access_gateway_recording_session_store_url`(沒設就沒有錄影轉送)。條件的輸入值是**明確但不合法**時(型別
+  不對、不在 `allowed` 內、`0`、`false` 當字串)拒絕並指名主機與輸入,不當成「沒設」。
+- **login-probe 的 tcp/22**:`pilot-host-firewall.py` 以和 `login-probe-apply.yml` 相同的規則算出每台 probe 主機實際登入的主機:
+  `login_probe_targets` 的 `name=host[:port]` 項目(`host` 以不分大小寫與每台 inventory 主機的名稱、`<名稱>.<freeipa_domain>`、
+  `login_probe_host` 比對;IP 位址不拿來比 `ansible_host`)、沒有明確項目時 `login_probe_target_group`(預設 `freeipa-client`)的每台主機、
+  `login_probe_exclude_targets`、`login_probe_ssh_port`。算不出對應主機的項目(沒有這台主機、兩台以上符合、port 不在 1–65535、項目不合 probe 自己的格式、
+  group 為空或有大寫名稱而 probe 會拒絕執行)**不產生規則**,每台主機的預覽都有一則警告指名 probe 主機與項目;絕不退回「整個 group」。
+  `login-probe-apply.yml` 的選擇與這裡的算法由 `internal/spec` 的 `TestRegression_FirewallLoginProbeSelectionMatchesTheProbe`
+  對真實 playbook 的 task 比對。
+- **Gateway 到 transport target 的 SSH 是操作者政策**:`pilot-access-target-policy` 主機的 sshd 只對 Gateway 的位址開放,但哪些主機是某個 Gateway
+  scope 的 transport target 在 FreeIPA hostgroup,不在 inventory,所以防火牆**不推導**這條規則。target 主機的預覽對每台 Gateway 主機警告
+  `<flow> (tcp/22): pilot-access-gateway host <名稱> (<位址>) connects to this host when this host is a transport target …, and no rule in the
+  policy allows <位址> on tcp/22 …`,政策裡有一條規則放行該位址的 tcp/22(或管理規則的來源網段已含它)就消失。
+- **來源位址**:`host_firewall_source_address`(IPv4)優先,否則 `ansible_host` 必須是 IPv4 位址;只有「未定義、null、空字串」算沒設。
+  **明確但不合法**的值(`false`、`0`、`true`、清單、前後有空白、主機名稱、IPv6、網段、loopback、`0.0.0.0`、群播)一律拒絕並指名主機與變數
+  (不解析 DNS,規則不能依賴套用當下的名稱查詢),在任何變更之前;不會退回 `ansible_host`(P2:`host_firewall_source_address: false` 原本被
+  當成沒設)。`ansible_host` 同樣只有未定義、null、空字串算沒設。只有「會成為來源」的主機需要位址。
+- **port 與其他輸入由 helper 驗證**:endpoint 有 `portVar` 時讀這台主機的該變數(整數 1–65535 或十進位字串,未定義、null、空字串用 contract 預設),
+  `false`、`0`、清單、前後有空白、超出範圍一律拒絕並指名變數;`host_firewall_rollback_seconds`(30–900,未設 120)與 `host_firewall_allow_ufw`(布林)也一樣。
+  playbook 與 template 對 inventory 的值只做「有沒有定義」的判斷,不做 `default`、`bool`、`int`、`or`(
+  `internal/spec` 的 `TestRegression_HostFirewallRequestPassesInventoryValuesRaw`)。contract 的 port 與 playbook 的預設值一致由 `internal/hostfirewall` 的測試鎖住。
 - **`--limit` 不縮小自動規則**:資料只取 `groups` 與 inventory 變數(不讀其他主機的 gathered facts,過期的 fact 快取不影響),
   所以 `--limit` 只決定改哪些主機,不改每台主機規則的內容。尚未部署的主機也算:inventory 寫了就放行。
 - **移除**:role 或主機從 inventory 拿掉,下次套用就不再放行(計畫結果的 `auto_rules.removed` 列出)。
 - **原生 listener 與主機對主機的 SSH 也是 contract 的事**:playbook 自己啟動的 listener 與 ssh 連線若沒有宣告,防火牆就不知道
-  要開。`pam-oidc-sshd` 的 `backchannelLogout`(tcp 7291,`audience: peers`,連線的一方是 keycloak 的 `connects`)、
-  `pilot-access-gateway.ssh`(Directory 的 `connects`)、`freeipa-client.ssh`(login-probe 的 `connects`)、
-  `pilot-access-target-policy.ssh`(Gateway 的 `connects`)是這個原則的例子;`internal/hostfirewall` 的測試讀 playbook、task 檔與 template,
+  要開。`pam-oidc-sshd` 的 `backchannelLogout`(tcp 7291,`audience: peers`,連線的一方是 keycloak 的 `connects`;維持 role 對 role 的決定,
+  已知殘留:playbook 只安裝 `keycloak-ssh-monitor` 而不啟動它,Keycloak 的 Backchannel logout URL 是手動設定,所以每台 `linux-servers` 主機都對
+  keycloak 主機開 7291)、`pilot-access-gateway.ssh`(Directory 的 `connects`)、`freeipa-client.ssh`(login-probe 的 `connects`,scope
+  `login-probe-targets`)、`pilot-access-target-policy.ssh`(Gateway 的 `connects`,scope `operator`:只提示,不推導)是這個原則的例子;`internal/hostfirewall` 的測試讀 playbook、task 檔與 template,
   listener 沒有對應的 endpoint 就失敗(見 AGENTS.md §5.7)。它看不到:`-e` 覆寫(`kc_monitor_port`、`login_probe_ssh_port`、
   `login_probe_target_group`)、provider 端手動設定的回呼(Keycloak 的 Backchannel logout URL 要指到這個 port)、執行時才決定的對象、
   腳本與資料檔裡的 listener。
 - **不涵蓋**(留給操作者政策):Ansible 從 controller 連到主機的 SSH、
-  由變數指定 group 或 port 的連線(`thanos_query_store_group` 非預設值、`login_probe_target_group` 非預設值、
-  `login_probe_ssh_port` 非 22、`kc_monitor_port` 被 `-e` 改掉)、不在 inventory 的 Keycloak 對 7291 的連線、
+  `kc_monitor_port` 被 `-e` 改掉、指到 inventory 以外的連線(`alertmanager_target_host`、`loki_target_host`、`thanos_query_target_host`、`siem_forward_host`、
+  `thanos_s3_target_host` 填的位址)、經 reverse proxy 或 8443 的 Keycloak 連線、外部 restic repository 或外部 Thanos 的 S3 endpoint、
+  兩台以上 NFS server 或 session store 時每台都放行、dns tier 超過三台(`[:3]`)、Prometheus 寫死的 `:9100`、`:9400`、sidecar port、
+  不在 inventory 的 Keycloak 對 7291 的連線、primary 到 replica 的 389、88、464、80、443(`freeipa-server-replica` 的 `connects` 沒有宣告)、
   internal-endpoint 的 `tls.port` 不是 443、
   `pilot_access_target_gateway_addresses`(target 端 sshd 的 `Match Address` 是操作者的名單,防火牆的來源是 Gateway 主機的
   `host_firewall_source_address` 或 `ansible_host`)、可選的 log-server 外部設備 syslog 接收埠(`siem_network_syslog_*`)、
@@ -156,7 +186,7 @@ ufw 或手動 iptables 的放行規則不會生效。
   需要 console 或舊位址處理。管理端點用 `cidrs` 可避免。
 - Docker 在套用後才安裝,或之後新增 Docker network,需要重新套用;重開機時 Docker 沒有起來,
   `PILOT-FW-DOCKER` 不會建立,Docker 回來後需要重新套用。
-- 自動規則只涵蓋 §1.8 的連線;其餘(SSH、可選的外部設備 syslog、由變數指定 group 的連線)要在政策裡寫。
+- 自動規則只涵蓋 §1.8 的連線;其餘(Ansible 的 SSH、可選的外部設備 syslog、Gateway 到 transport target、由 URL 或明確清單指定對象的連線)要在政策裡寫。
   已經套用 v1.0 政策的主機,下一次 reconcile 會多出自動規則(計畫結果的 `auto_rules.added` 列出)。
 - 有 Docker 的主機上,非 Docker 的 DNAT 轉發同樣預設拒絕。
 - 確認只證明 SSH 可連,政策漏列的其他服務不會自動還原。
@@ -172,3 +202,4 @@ ufw 或手動 iptables 的放行規則不會生效。
 | 2026-12-25 | #653 | §1.7 第 5 項改寫:`confirm` 先覆寫 `boot.sh` 再更新 `committed.json`,中間失敗(磁碟寫滿)時 timer 還原了規則,但重開機用舊的確認紀錄加新的 `boot.sh`,把未確認的規則(撤銷方向則是已撤銷的規則)放行回來。改成每個變更一個版本目錄、`current` 指標是唯一生效點(見 §1.7 第 5 項)。C5 改查 `current/boot.sh`,C6 改為「沒有 `pending` 指標,或 `pending` 與 `current` 同一版本」;兩者 Expected 不變(0),只是路徑與判斷隨狀態配置而變 |
 | 2026-12-28 | #660 | 新增 §1.8:inventory 與 contract 算出的最低必要放行(`auto-` 規則、`audience`、`connects`、`host_firewall_source_address`、流量表);§1.6:`any` 可用在 `from` 與 `to`,政策可以只有一條管理 SSH 規則,規則 id 不能以 `auto-` 開頭,SSH 路徑檢查只算操作者規則;§1.5:`host_firewall_policy_file` 在 `present` 時必填且檔案必須存在;§1.7 第 7 項:第一台主機被變更之前每台目標主機都先通過唯讀檢查(含 `rollback_seconds` 範圍與「上一次的變更已確認」,`apply` 不再有自己的拒絕),任何一台拒絕或連不上就沒有主機被變更;§1.8:`peers-and-users` endpoint 只有自動規則放行時,計畫以註記(`notes`,不是警告)指出「只有元件連得到、沒有規則讓人連」、新增兩項不涵蓋(reverse-proxy 的 upstream、全 fleet 對 dns tier 的查詢);§1 與 §5:套用入口改為 `pilot reconcile --component host-firewall`(不在 site.yml、不在 `pilot deploy`)。checklist 與 Expected 不變 |
 | 2026-12-31 | #660 | §1.8:原生 listener 與主機對主機的 SSH 也由 contract 宣告並進流量表——`pam-oidc-sshd` 的 Keycloak backchannel logout(tcp 7291,keycloak 的 `connects`)、Directory 到 Gateway、login-probe 到 `freeipa-client`、Gateway 到 `pilot-access-target-policy`(三條 SSH 的 audience 為 `peers-and-users`);更正「沒有主機對主機的 SSH」的說法;「不涵蓋」更新(`-e` 覆寫的 `kc_monitor_port`、非預設的 `login_probe_*`、不在 inventory 的 Keycloak、internal-endpoint 的 `tls.port` 非 443)。checklist 與 Expected 不變 |
+| 2026-12-31 | #660 | §1.8(merge gate 第三輪):自動規則的來源只含真的會連線的主機——連線方有 `scope`(`role`、`group-input`、`login-probe-targets`、`operator`)與 `when` 條件,「沒設」的值是 playbook 自己的預設;login-probe 到目標的 tcp/22 依 `login_probe_targets`、`login_probe_target_group`、`login_probe_exclude_targets`、`login_probe_ssh_port`、`freeipa_domain`、`login_probe_host` 精確計算,算不出對應主機的項目不產生規則並在預覽警告(不再開給整個 freeipa-client group);Gateway 到 transport target 的 tcp/22 撤回,改由操作者政策填寫,預覽指名缺的規則;`host_firewall_source_address`、`ansible_host`、port 變數、條件輸入、`host_firewall_rollback_seconds`、`host_firewall_allow_ufw` 的**明確但不合法**值(`false`、`0`、清單、前後空白)一律拒絕並指名,不再當成沒設;另收窄:agent-controller webhook(`alertmanager_forward_to_agent_controller`)、Prometheus 對 host-monitoring 與 dcgm-exporter(明確 targets 清單時)、dns 對 freeipa-dns-client、freeipa-client 對 replica(`single`)、log-server 的 syslog 與 RELP(依 `siem_receiver_relp_enabled`)、DNS endpoint(依 `freeipa_setup_dns`)、session store ingest(依 URL)、Prometheus sidecar(依 `thanos_query_store_group`);freeipa-dns-client 只連 freeipa-server 的 DNS endpoint。流量表 schema 升到 2。checklist 與 Expected 不變 |

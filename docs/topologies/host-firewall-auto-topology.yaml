@@ -32,9 +32,10 @@
 #   derived rule, auto-pam-oidc-sshd.backchannelLogout: pam-oidc-sshd's keycloak-ssh-monitor
 #   listens on 7291 on a linux-servers host, and the Keycloak host calls it back
 #   (contracts/keycloak.yaml connects). They put fw-client-a in the provider role and fw-hub
-#   in the consumer role, so the machine chain can show that fw-client-a allows tcp/7291 from
-#   fw-hub's address and from no other host (fw-query is not in keycloak, and is not given
-#   it). The rule is checked in the kernel rules, not by a connection: the monitor service
+#   in the consumer role, so a plan of fw-client-a lists that rule (auto_rules.added) with
+#   fw-hub's address as its source and no other host's (fw-query is not in keycloak, and is not
+#   given it). Nothing in the machine chain checks this rule: docs/verification/host-firewall.md
+#   has no row for a derived rule, and the rule is not exercised by a connection, because the monitor service
 #   is never started by its apply playbook. Keycloak needs a keycloak-db host this topology
 #   does not have, so a site.yml deploy cannot include the keycloak role here: deploy the
 #   components the chain checks one at a time (pilot deploy --component <id>), or add a
