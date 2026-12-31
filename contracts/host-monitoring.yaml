@@ -37,7 +37,7 @@ groupVars:
   - {name: node_exporter_basic_auth_user, type: string, required: false, default: "prometheus", secret: false}
   - {name: node_exporter_basic_auth_password, type: string, required: true, secret: true}
 endpoints:
-  - {name: metrics, scheme: http, port: 9100}
+  - {name: metrics, scheme: http, port: 9100, portVar: node_exporter_port}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

@@ -18,6 +18,10 @@ hostCardinality: exactly-one
 resources: {minCPU: 2, minRAMMiB: 2048, minDiskGiB: 20, diskPaths: [/var/lib/pilot/seaweedfs]}
 endpoints:
   - {name: s3, scheme: http, port: 8333}
+  # The same container publishes the master, volume and filer HTTP ports; no other host uses them.
+  - {name: master, scheme: http, port: 9333, audience: local}
+  - {name: volume, scheme: http, port: 8080, audience: local}
+  - {name: filer, scheme: http, port: 8888, audience: local}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: vm, idempotency: required}
 lifecycle:

@@ -1,0 +1,1499 @@
+{
+  "schema_version": 2,
+  "endpoints": [
+    {
+      "id": "auto-agent-controller.webhook",
+      "provider": "agent-controller",
+      "provider_roles": [
+        "agent-controller"
+      ],
+      "endpoint": "webhook",
+      "proto": "tcp",
+      "port": 8090,
+      "port_var": "agent_controller_listen_port",
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "alertmanager",
+          "roles": [
+            "alertmanager"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "alertmanager_forward_to_agent_controller",
+              "op": "equals",
+              "type": "boolean",
+              "value": true,
+              "unset_when": "undefined",
+              "unset": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-alertmanager.api",
+      "provider": "alertmanager",
+      "provider_roles": [
+        "alertmanager"
+      ],
+      "endpoint": "api",
+      "proto": "tcp",
+      "port": 9093,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "detection-engine",
+          "roles": [
+            "detection-engine"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "prometheus",
+          "roles": [
+            "prometheus"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-dashboard.grafana",
+      "provider": "dashboard",
+      "provider_roles": [
+        "dashboard"
+      ],
+      "endpoint": "grafana",
+      "proto": "tcp",
+      "port": 3000,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-dashboard.loki",
+      "provider": "dashboard",
+      "provider_roles": [
+        "dashboard"
+      ],
+      "endpoint": "loki",
+      "proto": "tcp",
+      "port": 3100,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "log-shipping",
+          "roles": [
+            "log-server",
+            "wazuh-manager"
+          ],
+          "first_non_empty": true,
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-dcgm-exporter.metrics",
+      "provider": "dcgm-exporter",
+      "provider_roles": [
+        "dcgm-exporter"
+      ],
+      "endpoint": "metrics",
+      "proto": "tcp",
+      "port": 9400,
+      "port_var": "dcgm_exporter_port",
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "prometheus",
+          "roles": [
+            "prometheus"
+          ],
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "dcgm_exporter_targets",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-dns.dnsTcp",
+      "provider": "dns",
+      "provider_roles": [
+        "dns"
+      ],
+      "endpoint": "dnsTcp",
+      "proto": "tcp",
+      "port": 53,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "freeipa-dns-client",
+          "roles": [
+            "freeipa-dns-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-dns.dnsUdp",
+      "provider": "dns",
+      "provider_roles": [
+        "dns"
+      ],
+      "endpoint": "dnsUdp",
+      "proto": "udp",
+      "port": 53,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "freeipa-dns-client",
+          "roles": [
+            "freeipa-dns-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-client.ssh",
+      "provider": "freeipa-client",
+      "provider_roles": [
+        "freeipa-client"
+      ],
+      "endpoint": "ssh",
+      "proto": "tcp",
+      "port": 22,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "login-probe",
+          "roles": [
+            "login-probe"
+          ],
+          "via": "connect",
+          "scope": "login-probe-targets",
+          "selector": {
+            "target_group_unset": "freeipa-client",
+            "ssh_port_unset": 22,
+            "domain_unset": "ipa.pilot.internal"
+          }
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-nfs-server.nfs",
+      "provider": "freeipa-nfs-server",
+      "provider_roles": [
+        "freeipa-nfs-server"
+      ],
+      "endpoint": "nfs",
+      "proto": "tcp",
+      "port": 2049,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-nfs-client",
+          "roles": [
+            "freeipa-nfs-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.dnsTcp",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "dnsTcp",
+      "proto": "tcp",
+      "port": 53,
+      "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
+      "consumers": [
+        {
+          "component": "dns",
+          "roles": [
+            "dns"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-dns-client",
+          "roles": [
+            "freeipa-dns-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        },
+        {
+          "component": "internal-endpoint",
+          "roles": [
+            "freeipa-server"
+          ],
+          "via": "connect",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.dnsUdp",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "dnsUdp",
+      "proto": "udp",
+      "port": 53,
+      "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
+      "consumers": [
+        {
+          "component": "dns",
+          "roles": [
+            "dns"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-dns-client",
+          "roles": [
+            "freeipa-dns-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        },
+        {
+          "component": "internal-endpoint",
+          "roles": [
+            "freeipa-server"
+          ],
+          "via": "connect",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.httpBootstrap",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "httpBootstrap",
+      "proto": "tcp",
+      "port": 80,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.https",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "https",
+      "proto": "tcp",
+      "port": 443,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.kerberosTcp",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "kerberosTcp",
+      "proto": "tcp",
+      "port": 88,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.kerberosUdp",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "kerberosUdp",
+      "proto": "udp",
+      "port": 88,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.kpasswdTcp",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "kpasswdTcp",
+      "proto": "tcp",
+      "port": 464,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.kpasswdUdp",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "kpasswdUdp",
+      "proto": "udp",
+      "port": 464,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.ldap",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "ldap",
+      "proto": "tcp",
+      "port": 389,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server-replica.ldaps",
+      "provider": "freeipa-server-replica",
+      "provider_roles": [
+        "freeipa-server-replica"
+      ],
+      "endpoint": "ldaps",
+      "proto": "tcp",
+      "port": 636,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-server",
+          "roles": [
+            "freeipa-server"
+          ],
+          "via": "connect",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.dnsTcp",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "dnsTcp",
+      "proto": "tcp",
+      "port": 53,
+      "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
+      "consumers": [
+        {
+          "component": "dns",
+          "roles": [
+            "dns"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-dns-client",
+          "roles": [
+            "freeipa-dns-client"
+          ],
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.dnsUdp",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "dnsUdp",
+      "proto": "udp",
+      "port": 53,
+      "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
+      "consumers": [
+        {
+          "component": "dns",
+          "roles": [
+            "dns"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-dns-client",
+          "roles": [
+            "freeipa-dns-client"
+          ],
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.httpBootstrap",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "httpBootstrap",
+      "proto": "tcp",
+      "port": 80,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.https",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "https",
+      "proto": "tcp",
+      "port": 443,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.kerberosTcp",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "kerberosTcp",
+      "proto": "tcp",
+      "port": 88,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.kerberosUdp",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "kerberosUdp",
+      "proto": "udp",
+      "port": 88,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.kpasswdTcp",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "kpasswdTcp",
+      "proto": "tcp",
+      "port": 464,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.kpasswdUdp",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "kpasswdUdp",
+      "proto": "udp",
+      "port": 464,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.ldap",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "ldap",
+      "proto": "tcp",
+      "port": 389,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-client",
+          "roles": [
+            "freeipa-client"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-freeipa-server.ldaps",
+      "provider": "freeipa-server",
+      "provider_roles": [
+        "freeipa-server"
+      ],
+      "endpoint": "ldaps",
+      "proto": "tcp",
+      "port": 636,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "freeipa-nfs-server",
+          "roles": [
+            "freeipa-nfs-server"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "freeipa-server-replica",
+          "roles": [
+            "freeipa-server-replica"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-host-monitoring.metrics",
+      "provider": "host-monitoring",
+      "provider_roles": [
+        "host-monitoring"
+      ],
+      "endpoint": "metrics",
+      "proto": "tcp",
+      "port": 9100,
+      "port_var": "node_exporter_port",
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "prometheus",
+          "roles": [
+            "prometheus"
+          ],
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "node_exporter_targets",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-keycloak.https",
+      "provider": "keycloak",
+      "provider_roles": [
+        "keycloak"
+      ],
+      "endpoint": "https",
+      "proto": "tcp",
+      "port": 8443,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-keycloak.oidc",
+      "provider": "keycloak",
+      "provider_roles": [
+        "keycloak"
+      ],
+      "endpoint": "oidc",
+      "proto": "tcp",
+      "port": 8080,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "pam-oidc-sshd",
+          "roles": [
+            "linux-servers"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-log-server.relp",
+      "provider": "log-server",
+      "provider_roles": [
+        "log-server"
+      ],
+      "endpoint": "relp",
+      "proto": "tcp",
+      "port": 20514,
+      "port_var": "siem_relp_port",
+      "audience": "peers",
+      "when": [
+        {
+          "input": "siem_receiver_relp_enabled",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": false
+        }
+      ],
+      "consumers": [
+        {
+          "component": "audit-log-forwarding",
+          "roles": [
+            "audit-log-forwarding"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "wazuh-manager",
+          "roles": [
+            "wazuh-manager"
+          ],
+          "via": "connect",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-log-server.syslog",
+      "provider": "log-server",
+      "provider_roles": [
+        "log-server"
+      ],
+      "endpoint": "syslog",
+      "proto": "tcp",
+      "port": 514,
+      "port_var": "siem_receiver_tcp_port",
+      "audience": "peers",
+      "when": [
+        {
+          "input": "siem_receiver_relp_enabled",
+          "op": "equals",
+          "type": "boolean",
+          "value": false,
+          "unset_when": "undefined",
+          "unset": false
+        }
+      ],
+      "consumers": [
+        {
+          "component": "audit-log-forwarding",
+          "roles": [
+            "audit-log-forwarding"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "wazuh-manager",
+          "roles": [
+            "wazuh-manager"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-ntp.ntp",
+      "provider": "ntp",
+      "provider_roles": [
+        "ntp"
+      ],
+      "endpoint": "ntp",
+      "proto": "udp",
+      "port": 123,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-pam-oidc-sshd.backchannelLogout",
+      "provider": "pam-oidc-sshd",
+      "provider_roles": [
+        "linux-servers"
+      ],
+      "endpoint": "backchannelLogout",
+      "proto": "tcp",
+      "port": 7291,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "keycloak",
+          "roles": [
+            "keycloak"
+          ],
+          "via": "connect",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-pilot-access-directory.ssh",
+      "provider": "pilot-access-directory",
+      "provider_roles": [
+        "pilot-access-directory"
+      ],
+      "endpoint": "ssh",
+      "proto": "tcp",
+      "port": 22,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-pilot-access-gateway.ssh",
+      "provider": "pilot-access-gateway",
+      "provider_roles": [
+        "pilot-access-gateway"
+      ],
+      "endpoint": "ssh",
+      "proto": "tcp",
+      "port": 22,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "pilot-access-directory",
+          "roles": [
+            "pilot-access-directory"
+          ],
+          "via": "connect",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-pilot-access-target-policy.ssh",
+      "provider": "pilot-access-target-policy",
+      "provider_roles": [
+        "pilot-access-target-policy"
+      ],
+      "endpoint": "ssh",
+      "proto": "tcp",
+      "port": 22,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "pilot-access-gateway",
+          "roles": [
+            "pilot-access-gateway"
+          ],
+          "via": "connect",
+          "scope": "operator",
+          "why": "when this host is a transport target in the gateway's portal scope (FreeIPA) and pilot_access_gateway_transport_enabled is true on that gateway"
+        }
+      ]
+    },
+    {
+      "id": "auto-pilot-session-store.session-store-ingest",
+      "provider": "pilot-session-store",
+      "provider_roles": [
+        "pilot-session-store"
+      ],
+      "endpoint": "session-store-ingest",
+      "proto": "tcp",
+      "port": 18443,
+      "port_var": "pilot_session_store_ingest_port",
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "pilot-access-gateway",
+          "roles": [
+            "pilot-access-gateway"
+          ],
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "pilot_access_gateway_recording_session_store_url",
+              "op": "nonEmpty",
+              "type": "string",
+              "unset_when": "empty",
+              "unset": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "auto-prometheus.prometheus",
+      "provider": "prometheus",
+      "provider_roles": [
+        "prometheus"
+      ],
+      "endpoint": "prometheus",
+      "proto": "tcp",
+      "port": 9090,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-prometheus.sidecar",
+      "provider": "prometheus",
+      "provider_roles": [
+        "prometheus"
+      ],
+      "endpoint": "sidecar",
+      "proto": "tcp",
+      "port": 10901,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "thanos-query",
+          "roles": [
+            "thanos-query"
+          ],
+          "via": "connect",
+          "scope": "group-input",
+          "input": "thanos_query_store_group",
+          "unset_when": "undefined",
+          "unset_value": "prometheus"
+        }
+      ]
+    },
+    {
+      "id": "auto-reverse-proxy.http",
+      "provider": "reverse-proxy",
+      "provider_roles": [
+        "reverse-proxy"
+      ],
+      "endpoint": "http",
+      "proto": "tcp",
+      "port": 80,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-reverse-proxy.https",
+      "provider": "reverse-proxy",
+      "provider_roles": [
+        "reverse-proxy"
+      ],
+      "endpoint": "https",
+      "proto": "tcp",
+      "port": 443,
+      "audience": "users",
+      "consumers": []
+    },
+    {
+      "id": "auto-seaweedfs-s3.s3",
+      "provider": "seaweedfs-s3",
+      "provider_roles": [
+        "seaweedfs-s3"
+      ],
+      "endpoint": "s3",
+      "proto": "tcp",
+      "port": 8333,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "prometheus",
+          "roles": [
+            "prometheus"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "restic-backup",
+          "roles": [
+            "restic-backup"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "restic-maintenance",
+          "roles": [
+            "restic-maintainer"
+          ],
+          "via": "connect",
+          "scope": "role"
+        },
+        {
+          "component": "thanos-query",
+          "roles": [
+            "thanos-query"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-thanos-query.query",
+      "provider": "thanos-query",
+      "provider_roles": [
+        "thanos-query"
+      ],
+      "endpoint": "query",
+      "proto": "tcp",
+      "port": 10912,
+      "audience": "peers-and-users",
+      "consumers": [
+        {
+          "component": "dashboard",
+          "roles": [
+            "dashboard"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        },
+        {
+          "component": "detection-engine",
+          "roles": [
+            "detection-engine"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-wazuh-manager.agent",
+      "provider": "wazuh-manager",
+      "provider_roles": [
+        "wazuh-manager"
+      ],
+      "endpoint": "agent",
+      "proto": "tcp",
+      "port": 1514,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "wazuh-fim",
+          "roles": [
+            "wazuh-fim"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-wazuh-manager.agentAuth",
+      "provider": "wazuh-manager",
+      "provider_roles": [
+        "wazuh-manager"
+      ],
+      "endpoint": "agentAuth",
+      "proto": "tcp",
+      "port": 1515,
+      "audience": "peers",
+      "consumers": [
+        {
+          "component": "wazuh-fim",
+          "roles": [
+            "wazuh-fim"
+          ],
+          "via": "dependency",
+          "scope": "role"
+        }
+      ]
+    },
+    {
+      "id": "auto-wazuh-manager.dashboard",
+      "provider": "wazuh-manager",
+      "provider_roles": [
+        "wazuh-manager"
+      ],
+      "endpoint": "dashboard",
+      "proto": "tcp",
+      "port": 8443,
+      "audience": "users",
+      "consumers": []
+    }
+  ]
+}

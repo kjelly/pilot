@@ -2,6 +2,6 @@
 
 | Record | Tested commit | Outcome | Finished (UTC) | Verify |
 |---|---|---|---|---|
-| [issue-653.md](issue-653.md) | `5fcb77a43af8fa6595c866884d4f546edfeba635` | success | 2026-12-24 08:23 | PASS 6/0/0 |
+| [issue-660.md](issue-660.md) | `e7beeccba0d82586c0b96593a109f8f452b31310` | success | 2026-12-31 08:10 | PASS 18/0/0 |
 
-Written by `pilot 0.2.0 vm-target test --evidence-record`. Specs and runbooks link here; the record above is rewritten in place for each candidate of a change, and `git log -- docs/evidence/host-firewall` is the history.
+Written by `pilot 0.2.0 vm-target topology --evidence-record`. Specs and runbooks link here; the record above is rewritten in place for each candidate of a change, and `git log -- docs/evidence/host-firewall` is the history.

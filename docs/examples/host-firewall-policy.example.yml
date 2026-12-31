@@ -1,57 +1,38 @@
 # Vendor-neutral inbound policy. All addresses are examples: replace them.
-# The management endpoint must cover the address pilot connects from.
+#
+# What the components of this inventory need from each other (identity, DNS, monitoring, backup, log
+# forwarding, ...) is opened automatically from the component contracts and the inventory
+# (docs/verification/host-firewall.md section 1.8): do not list it here.
+# What is left for this file: who may manage the hosts, and which networks people use services from.
 schema_version: 1
 default_inbound: deny
 
 endpoints:
   management:
     cidrs: [10.10.0.0/24]
-  ipa:
-    hosts: [192.168.100.10]
   nexus:
     hosts: [192.168.100.20]
-  clients:
-    cidrs: [192.168.101.0/24]
+  staff:
+    cidrs: [192.168.200.0/24]
 
 services:
   ssh:
     tcp: [22]
-  dns:
-    tcp: [53]
-    udp: [53]
-  freeipa:
-    tcp: [80, 443, 389, 636, 88, 464]
-    udp: [88, 464]
-  nfs:
-    tcp: [2049]
-  wazuh:
-    tcp: [1514, 1515]
-  s3:
-    tcp: [8333]
+  web:
+    # Grafana, Keycloak and the Wazuh dashboard on the nexus host: services people open in a browser.
+    tcp: [3000, 8080, 8443]
 
 allow:
+  # Required: the SSH session pilot manages the host over must be allowed explicitly, and only the
+  # rules written here count for that. `to: [any]` applies on every host and says nothing about
+  # which address the host is reached on, so this one rule is a complete policy on its own.
   - id: management-ssh
     from: [management]
-    to: [ipa, nexus, clients]
+    to: [any]
     services: [ssh]
 
-  - id: identity
-    description: 用戶端與 Nexus 存取中央身分驗證及 DNS 服務
-    from: [clients, nexus]
-    to: [ipa]
-    services: [freeipa, dns]
-
-  - id: shared-storage
-    from: [clients]
+  - id: staff-web
+    description: Staff browse the dashboards on the nexus host
+    from: [staff]
     to: [nexus]
-    services: [nfs]
-
-  - id: monitoring
-    from: [ipa, clients]
-    to: [nexus]
-    services: [wazuh]
-
-  - id: backup
-    from: [ipa, clients]
-    to: [nexus]
-    services: [s3]
+    services: [web]

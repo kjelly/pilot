@@ -54,6 +54,17 @@ groupVars:
   # generates and keeps its own key pair (see group_vars/login-probe.example.yml).
   - {name: login_probe_ssh_private_key, type: string, required: false, secret: true}
 endpoints: []
+# The probe logs in over ssh to the targets login-probe-apply.yml's "Compute the probe targets"
+# task lists: login_probe_targets, else every host of login_probe_target_group (default
+# freeipa-client), on the entry's port or login_probe_ssh_port (default 22). The host firewall
+# computes that exact target set from the inventory (scope login-probe-targets,
+# docs/verification/host-firewall.md section 1.8), so only the hosts a probe really connects to
+# get an allow; an entry that names no inventory host gets none and a preview warning.
+connects:
+  - component: freeipa-client
+    endpoints: [ssh]
+    reason: "login-probe-apply.yml probes a real ssh login to the targets its 'Compute the probe targets' task lists: login_probe_targets, else every host of login_probe_target_group (default freeipa-client), on the entry's port or login_probe_ssh_port (default 22)"
+    firewall: {scope: login-probe-targets}
 diagnostics:
   runtime: {kind: systemd, name: pilot-login-probe.service}
   logs: {source: systemd, lookback: 30m}

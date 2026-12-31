@@ -28,6 +28,7 @@ type fixtureContract struct {
 	Dependencies        []fixtureDependency `yaml:"dependencies"`
 	Conflicts           []string            `yaml:"conflicts"`
 	Bindings            []fixtureBinding    `yaml:"bindings"`
+	Connects            []fixtureConnect    `yaml:"connects"`
 	OS                  []fixtureOS         `yaml:"os"`
 	HostCardinality     string              `yaml:"hostCardinality"`
 	Resources           fixtureResources    `yaml:"resources"`
@@ -69,12 +70,36 @@ type fixturePlaybooks struct {
 }
 
 type fixtureDependency struct {
-	Component           string   `yaml:"component"`
-	Required            bool     `yaml:"required"`
-	Relation            string   `yaml:"relation"`
-	Reason              string   `yaml:"reason"`
-	Endpoints           []string `yaml:"endpoints"`
-	ApplyBeforeConsumer bool     `yaml:"applyBeforeConsumer"`
+	Component           string               `yaml:"component"`
+	Required            bool                 `yaml:"required"`
+	Relation            string               `yaml:"relation"`
+	Reason              string               `yaml:"reason"`
+	Endpoints           []string             `yaml:"endpoints"`
+	ApplyBeforeConsumer bool                 `yaml:"applyBeforeConsumer"`
+	Firewall            *fixtureFlowFirewall `yaml:"firewall"`
+}
+
+type fixtureFlowFirewall struct {
+	Scope      string                     `yaml:"scope"`
+	Why        string                     `yaml:"why"`
+	Input      string                     `yaml:"input"`
+	UnsetWhen  string                     `yaml:"unsetWhen"`
+	UnsetValue any                        `yaml:"unsetValue"`
+	When       []fixtureFirewallCondition `yaml:"when"`
+}
+
+type fixtureFirewallCondition struct {
+	Input      string   `yaml:"input"`
+	Operator   string   `yaml:"operator"`
+	Value      any      `yaml:"value"`
+	Allowed    []string `yaml:"allowed"`
+	UnsetWhen  string   `yaml:"unsetWhen"`
+	UnsetValue any      `yaml:"unsetValue"`
+	Otherwise  string   `yaml:"otherwise"`
+}
+
+type fixtureEndpointFirewall struct {
+	When []fixtureFirewallCondition `yaml:"when"`
 }
 
 type fixtureBinding struct {
@@ -123,11 +148,21 @@ type fixtureInputCondition struct {
 }
 
 type fixtureEndpoint struct {
-	Name        string              `yaml:"name"`
-	Scheme      string              `yaml:"scheme"`
-	Port        int                 `yaml:"port"`
-	Path        string              `yaml:"path"`
-	AutoPublish *fixtureAutoPublish `yaml:"autoPublish"`
+	Name        string                   `yaml:"name"`
+	Scheme      string                   `yaml:"scheme"`
+	Port        int                      `yaml:"port"`
+	Path        string                   `yaml:"path"`
+	PortVar     string                   `yaml:"portVar"`
+	Audience    string                   `yaml:"audience"`
+	AutoPublish *fixtureAutoPublish      `yaml:"autoPublish"`
+	Firewall    *fixtureEndpointFirewall `yaml:"firewall"`
+}
+
+type fixtureConnect struct {
+	Component string               `yaml:"component"`
+	Endpoints []string             `yaml:"endpoints"`
+	Reason    string               `yaml:"reason"`
+	Firewall  *fixtureFlowFirewall `yaml:"firewall"`
 }
 
 type fixtureAutoPublish struct {

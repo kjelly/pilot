@@ -24,7 +24,13 @@ groupVars:
   - {name: keycloak_db_password, type: string, required: true, secret: true}
   - {name: keycloak_admin_password, type: string, required: true, secret: true}
 endpoints:
-  - {name: oidc, scheme: http, port: 8080, autoPublish: {eligible: false, reason: "KC_HOSTNAME is hardcoded to idp.infra.internal in keycloak-apply.yml; fronting it under a different internal-endpoint FQDN would issue OIDC tokens whose iss claim doesn't match the URL clients used to reach it. Revisit once kc_issuer_hostname is derived from the endpoint manifest instead of fixed"}}
+  - {name: oidc, scheme: http, port: 8080, audience: peers-and-users, autoPublish: {eligible: false, reason: "KC_HOSTNAME is hardcoded to idp.infra.internal in keycloak-apply.yml; fronting it under a different internal-endpoint FQDN would issue OIDC tokens whose iss claim doesn't match the URL clients used to reach it. Revisit once kc_issuer_hostname is derived from the endpoint manifest instead of fixed"}}
+  # keycloak-apply.yml also publishes 8443:8443 (people with a browser).
+  - {name: https, scheme: https, port: 8443, audience: users}
+connects:
+  - component: pam-oidc-sshd
+    endpoints: [backchannelLogout]
+    reason: "Keycloak calls the Backchannel logout URL of the ssh-pam-client (http://<host>:7291/backchannel-logout, docs/runbooks/pam-oidc-sshd.md section 1.2) on every linux-servers host that runs keycloak-ssh-monitor"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

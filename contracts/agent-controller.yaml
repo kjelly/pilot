@@ -12,7 +12,7 @@ regressionTests:
 conflicts: []
 dependencies: []
 endpoints:
-  - {name: webhook, scheme: http, port: 8090, autoPublish: {eligible: false, reason: "single-consumer Alertmanager webhook receiver behind its own bearer-token auth (spec §5; real Alertmanager webhook_configs can only send a static Authorization header, not compute a body HMAC), not yet a general internal-endpoint publish candidate"}}
+  - {name: webhook, scheme: http, port: 8090, portVar: agent_controller_listen_port, autoPublish: {eligible: false, reason: "single-consumer Alertmanager webhook receiver behind its own bearer-token auth (spec §5; real Alertmanager webhook_configs can only send a static Authorization header, not compute a body HMAC), not yet a general internal-endpoint publish candidate"}}
 os:
   - {distro: ubuntu, versions: ["24.04"]}
 hostCardinality: exactly-one

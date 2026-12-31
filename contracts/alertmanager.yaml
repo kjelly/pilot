@@ -14,7 +14,9 @@ dependencies:
 hostCardinality: exactly-one
 resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 2}
 endpoints:
-  - {name: api, scheme: http, port: 9093, autoPublish: {eligible: false, reason: "no auth of its own; same operational-surface exclusion as prometheus"}}
+  - {name: api, scheme: http, port: 9093, audience: peers-and-users, autoPublish: {eligible: false, reason: "no auth of its own; same operational-surface exclusion as prometheus"}}
+  # Published as 127.0.0.1:<alertmanager_teams_proxy_port>:8095 for the Alertmanager container only.
+  - {name: teamsProxy, scheme: http, port: 8095, portVar: alertmanager_teams_proxy_port, audience: local}
 diagnostics:
   runtime: {kind: docker, name: pilot-alertmanager}
   readiness: {endpoint: api, path: /-/ready}
@@ -46,7 +48,19 @@ groupVars:
   - {name: alertmanager_teams_webhook_url, type: string, required: false, secret: true}
   - {name: alertmanager_version, type: string, required: false}
   - {name: docker_network_name, type: string, required: false}
-  - {name: alertmanager_teams_proxy_port, type: integer, required: false}
+  - {name: alertmanager_teams_proxy_port, type: integer, required: false, default: 8095, secret: false}
+  # alertmanager-apply.yml mirrors alerts to the Agent Controller only when this is true
+  # (`default(false) | bool`); it is read from the inventory, not declared in a play vars.
+  - {name: alertmanager_forward_to_agent_controller, type: boolean, required: false, default: false, secret: false}
+# Alertmanager mirrors every alert to the Agent Controller webhook (the URL is
+# alertmanager_agent_controller_webhook_url, a vault URL the CI checks cannot read).
+connects:
+  - component: agent-controller
+    endpoints: [webhook]
+    reason: "alertmanager_agent_controller_webhook_url mirrors alerts to the controller webhook (alertmanager-apply.yml agent controller mirror)"
+    firewall:
+      when:
+        - {input: alertmanager_forward_to_agent_controller, operator: equals, value: true, unsetWhen: undefined}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: vm, idempotency: required}
 traceability:

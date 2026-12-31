@@ -1,0 +1,110 @@
+{#-
+  The inventory data pilot-host-firewall.py needs to derive this host's inbound allows
+  (docs/verification/host-firewall.md section 1.8), as one JSON document.
+
+  Only what the inventory says is read, and every inventory value is passed on RAW:
+  nothing here runs a filter (default, bool, int, string, lower, trim) or `or` over an
+  inventory value, because each of those turns an explicit but invalid value (false, 0,
+  [], a number where a string belongs) into "unset" before the helper can refuse it.
+  Only key presence is tested here (`is defined`); what is unset, what is valid and what
+  is refused is the helper's job, before any change
+  (TestRegression_HostFirewallRequestPassesInventoryValuesRaw).
+
+  Another host's gathered facts are never read: they are stale or missing on a host the
+  run has not reached, and --limit does not shrink `groups`, so what this renders is the
+  same whatever the run is limited to.
+
+  Flows are cut down to the endpoints this host provides (its group_names against the
+  provider roles) plus the flows whose targets the consumer's inventory inputs select
+  (group-input and login-probe-targets scopes: the target set is whatever the consumer is
+  configured to connect to, on any host). Each host is written once, [name, {inputs}],
+  and a role is a list of indexes into that table, so a large inventory stays within one
+  command argument. `vars` holds the inputs of THIS host the flows read (port variables
+  and endpoint conditions); `hosts` holds, per host, only the keys the inventory defines.
+-#}
+{%- set table = lookup('ansible.builtin.file', 'host-firewall-flows.json') | from_json -%}
+{%- set mine = hostvars[inventory_hostname] -%}
+{%- set flows = [] -%}
+{%- set roles = [] -%}
+{%- set selfvars = {} -%}
+{%- set host_inputs = {} -%}
+{%- set probe_consumers = [] -%}
+{%- for endpoint in table.endpoints -%}
+{%- set provider = (endpoint.provider_roles | intersect(group_names)) | length > 0 -%}
+{%- set selected = (endpoint.consumers | selectattr('scope', 'in', ['group-input', 'login-probe-targets']) | list | length) > 0 -%}
+{%- if provider or selected -%}
+{%- set consumers = [] -%}
+{%- for consumer in endpoint.consumers -%}
+{%- set c = {'component': consumer.component, 'roles': consumer.roles, 'first_non_empty': consumer.first_non_empty | default(false), 'scope': consumer.scope} -%}
+{%- for k in ['input', 'unset_when', 'unset_value', 'why', 'when', 'selector'] -%}
+{%- if consumer[k] is defined -%}{%- set _ = c.update({k: consumer[k]}) -%}{%- endif -%}
+{%- endfor -%}
+{%- set _ = consumers.append(c) -%}
+{%- for role in consumer.roles -%}
+{%- if role not in roles -%}{%- set _ = roles.append(role) -%}{%- endif -%}
+{%- set wanted = host_inputs.get(role, []) -%}
+{%- for cond in consumer.when | default([]) -%}{%- if cond.input not in wanted -%}{%- set _ = wanted.append(cond.input) -%}{%- endif -%}{%- endfor -%}
+{%- if consumer.scope == 'group-input' and consumer.input not in wanted -%}{%- set _ = wanted.append(consumer.input) -%}{%- endif -%}
+{%- set _ = host_inputs.update({role: wanted}) -%}
+{%- endfor -%}
+{%- if consumer.scope == 'login-probe-targets' -%}{%- set _ = probe_consumers.append(consumer) -%}{%- endif -%}
+{%- endfor -%}
+{%- set item = {'id': endpoint.id, 'proto': endpoint.proto, 'port': endpoint.port, 'audience': endpoint.audience, 'provider': provider, 'consumers': consumers} -%}
+{%- if endpoint.port_var | default('') != '' -%}
+{%- set _ = item.update({'port_var': endpoint.port_var}) -%}
+{%- if mine[endpoint.port_var] is defined -%}{%- set _ = selfvars.update({endpoint.port_var: mine[endpoint.port_var]}) -%}{%- endif -%}
+{%- endif -%}
+{%- if endpoint.when is defined -%}
+{%- set _ = item.update({'when': endpoint.when}) -%}
+{%- for cond in endpoint.when -%}{%- if mine[cond.input] is defined -%}{%- set _ = selfvars.update({cond.input: mine[cond.input]}) -%}{%- endif -%}{%- endfor -%}
+{%- endif -%}
+{%- set _ = flows.append(item) -%}
+{%- endif -%}
+{%- endfor -%}
+{#- hosts: [name, {key: raw value}] once per host; only keys the inventory defines -#}
+{%- set hosts = [] -%}
+{%- set index = {} -%}
+{%- set members = {} -%}
+{%- for role in roles -%}
+{%- set indexes = [] -%}
+{%- for name in groups.get(role, []) -%}
+{%- if name not in index -%}{%- set _ = index.update({name: hosts | length}) -%}{%- set _ = hosts.append([name, {}]) -%}{%- endif -%}
+{%- set given = hosts[index[name]][1] -%}
+{%- for key in ['host_firewall_source_address', 'ansible_host'] + host_inputs.get(role, []) -%}
+{%- if key not in given and hostvars[name][key] is defined -%}{%- set _ = given.update({key: hostvars[name][key]}) -%}{%- endif -%}
+{%- endfor -%}
+{%- set _ = indexes.append(index[name]) -%}
+{%- endfor -%}
+{%- set _ = members.update({role: indexes}) -%}
+{%- endfor -%}
+{#- the groups the selectors name: membership is data selection only; the helper validates the raw value and refuses a non-string -#}
+{%- set named = {} -%}
+{%- for flow in flows -%}{%- for c in flow.consumers if c.scope == 'group-input' -%}{%- for role in c.roles -%}{%- for p in groups.get(role, []) -%}
+{%- set raw = hostvars[p][c.input] if hostvars[p][c.input] is defined else none -%}
+{%- set g = raw if (raw is string and (raw != '' or c.unset_when == 'undefined')) else c.unset_value -%}
+{%- if g is string and g not in named -%}{%- set _ = named.update({g: groups.get(g, [])}) -%}{%- endif -%}
+{%- endfor -%}{%- endfor -%}{%- endfor -%}{%- endfor -%}
+{#- login-probe: every probe host's selection inputs, and every inventory name the entries can map to -#}
+{%- set probes = [] -%}
+{%- set names = [] -%}
+{%- set probe_hosts = {} -%}
+{%- if probe_consumers | length > 0 -%}
+{%- set sel = probe_consumers[0] -%}
+{%- for role in sel.roles -%}{%- for p in groups.get(role, []) | sort -%}
+{%- set pv = {'name': p} -%}
+{%- for key in ['login_probe_targets', 'login_probe_target_group', 'login_probe_ssh_port', 'freeipa_domain', 'login_probe_exclude_targets'] -%}
+{%- if hostvars[p][key] is defined -%}{%- set _ = pv.update({key: hostvars[p][key]}) -%}{%- endif -%}
+{%- endfor -%}
+{%- set _ = probes.append(pv) -%}
+{%- set g = pv.login_probe_target_group if (pv.login_probe_target_group is defined and pv.login_probe_target_group is string and pv.login_probe_target_group != '') else sel.selector.target_group_unset -%}
+{%- if g not in named -%}{%- set _ = named.update({g: groups.get(g, [])}) -%}{%- endif -%}
+{%- endfor -%}{%- endfor -%}
+{%- if probes | length > 0 -%}
+{%- for h in groups.get('all', []) -%}
+{%- set _ = names.append(h) -%}
+{%- if hostvars[h].login_probe_host is defined -%}{%- set _ = probe_hosts.update({h: hostvars[h].login_probe_host}) -%}{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endif -%}
+{{ {'self': inventory_hostname, 'flows': flows, 'hosts': hosts, 'members': members, 'vars': selfvars,
+    'groups': named, 'probes': probes, 'names': names, 'login_probe_hosts': probe_hosts} | to_json }}

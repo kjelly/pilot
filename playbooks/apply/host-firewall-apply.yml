@@ -5,13 +5,22 @@
 # Lockout safety lives in files/pilot-host-firewall.py: the management SSH
 # session must be explicitly allowed, a rollback timer is armed on the host
 # before the first change, and only a NEW SSH connection can confirm.
-- name: Host inbound firewall
+# Two plays over the same hosts, in this order:
+#   1. every targeted host passes the read-only checks (inputs, the inventory
+#      data, the helper's plan) before ANY host is changed: a later host that
+#      refuses (a bad source address or port, a missing policy file, a policy
+#      that would lock its SSH session out, an unreachable host) stops the run
+#      while nothing has been applied anywhere. any_errors_fatal is what makes
+#      one host's refusal everyone's (an unreachable host counts too), and a gate
+#      of the second play asks again, so a behaviour of a future ansible-core
+#      that let the run continue still cannot change a host.
+#   2. one host at a time: confirm only proves SSH, so a policy that forgot a
+#      service must not reach the whole group before anyone notices.
+- name: Host inbound firewall - check every targeted host before the first change
   hosts: "{{ target_group | default('host-firewall') }}"
   become: true
   gather_facts: true
-  # One host at a time: confirm only proves SSH, so a policy that forgot a
-  # service must not reach the whole group before anyone notices.
-  serial: 1
+  any_errors_fatal: true
   vars:
     stage: sandbox
     confirm_staging: false
@@ -69,18 +78,56 @@
           - host_firewall_state == 'absent' or (host_firewall_policy_file | default('')).startswith('/')
         fail_msg: >-
           host_firewall_state must be present|absent, and present needs
-          host_firewall_policy_file (absolute path on the controller).
+          host_firewall_policy_file (absolute path on the controller): the policy
+          is what keeps the current SSH session allowed once the default is deny.
+
+    - name: "Gate: the policy file exists on the controller and is not empty"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (lookup('ansible.builtin.file', host_firewall_policy_file, errors='ignore') | default('', true) | length) > 0
+        fail_msg: >-
+          host_firewall_policy_file {{ host_firewall_policy_file }} does not exist
+          or is empty on the controller; nothing was changed on {{ inventory_hostname }}.
+      when: host_firewall_state == 'present'
+
+    - name: "Gate: the flow table is a version this playbook reads"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (lookup('ansible.builtin.file', 'host-firewall-flows.json') | from_json).schema_version == 2
+        fail_msg: >-
+          files/host-firewall-flows.json is not schema_version 2; regenerate it with
+          go test ./internal/hostfirewall -run TestFlowTableIsUpToDate -update.
+      when: host_firewall_state == 'present'
+
+    - name: "Derive the inventory data for the allows pilot computes"
+      tags: [always]
+      ansible.builtin.set_fact:
+        host_firewall_auto: "{{ lookup('ansible.builtin.template', 'host-firewall-auto-input.json.j2') | from_json }}"
+      when: host_firewall_state == 'present'
 
     - name: "Build the request"
       tags: [always]
       ansible.builtin.set_fact:
-        host_firewall_request:
-          state: "{{ host_firewall_state }}"
-          rollback_seconds: "{{ host_firewall_rollback_seconds | int }}"
-          allow_ufw: "{{ host_firewall_allow_ufw | bool }}"
-          policy_b64: >-
-            {{ (lookup('file', host_firewall_policy_file) | b64encode)
-               if host_firewall_state == 'present' else '' }}
+        host_firewall_request: >-
+          {{ {'state': host_firewall_state,
+              'rollback_seconds': host_firewall_rollback_seconds,
+              'allow_ufw': host_firewall_allow_ufw,
+              'policy_b64': (lookup('ansible.builtin.file', host_firewall_policy_file) | b64encode)
+                            if host_firewall_state == 'present' else ''}
+             | combine({'auto': host_firewall_auto} if host_firewall_state == 'present' else {}) }}
+
+    - name: "Gate: the plan request fits one command argument"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (host_firewall_request | to_json | b64encode | length) < 120000
+        fail_msg: >-
+          the request for {{ inventory_hostname }} is
+          {{ host_firewall_request | to_json | b64encode | length }} characters, over the 120000
+          one command argument can carry: too many hosts hold the roles that connect
+          to the components on this host. Nothing was changed.
 
   tasks:
     - name: "Plan: compile the policy and check the management SSH path (read only)"
@@ -95,15 +142,17 @@
       failed_when: host_firewall_plan.rc != 0
       check_mode: false
 
-    - name: "Report policy warnings and removed rules that another rule still allows"
+    - name: "Report policy warnings, notes and removed rules that another rule still allows"
       tags: [always]
       ansible.builtin.debug:
         msg:
           warnings: "{{ (host_firewall_plan.stdout | from_json).warnings }}"
+          notes: "{{ (host_firewall_plan.stdout | from_json).notes }}"
           removed_but_still_allowed: >-
             {{ (host_firewall_plan.stdout | from_json).removed_but_still_allowed }}
       when: >-
         (host_firewall_plan.stdout | from_json).warnings | length > 0 or
+        (host_firewall_plan.stdout | from_json).notes | length > 0 or
         (host_firewall_plan.stdout | from_json).removed_but_still_allowed | length > 0
 
     - name: "Preview: report what a real run would change"
@@ -112,6 +161,78 @@
         msg: "{{ host_firewall_plan.stdout | from_json }}"
       changed_when: (host_firewall_plan.stdout | from_json).changed
       when: ansible_check_mode
+
+    - name: "Record that this host passed every read-only check"
+      tags: [always]
+      ansible.builtin.set_fact:
+        host_firewall_checked: true
+
+- name: Host inbound firewall - change one host at a time
+  hosts: "{{ target_group | default('host-firewall') }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+  pre_tasks:
+    - name: "Gate: stage must be sandbox|staging|prod and confirmed"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires a matching confirm_staging=true / confirm_prod=true."
+
+    - name: "Gate: stage must match this host's inventory environment group"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。
+
+    - name: "Gate: prod requires recent staging attestation"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: no staging attestation within 168h."
+      when: stage == 'prod'
+
+    # Linear in the hosts (a host reads its own fact and two list lengths, not every other host's
+    # variables). A host that failed or could not be reached in the first play is no longer in
+    # ansible_play_hosts (the hosts still active, which serial does not narrow), while
+    # ansible_play_hosts_all is every targeted host, --limit applied: the lengths differ as soon as
+    # one host did not pass. The fact is the host's own record that it did.
+    - name: "Gate: every targeted host passed the read-only checks before the first change"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts | length == ansible_play_hosts_all | length
+          - host_firewall_checked | default(false) | bool
+        fail_msg: >-
+          not every targeted host passed the read-only checks of the first play, so no host
+          is changed. Nothing was changed on {{ inventory_hostname }}.
+
+  tasks:
+    - name: "Plan again, right before this host changes (read only)"
+      tags: [always]
+      ansible.builtin.script:
+        cmd: >-
+          files/pilot-host-firewall.py plan
+          {{ host_firewall_request | to_json | b64encode }}
+        executable: /usr/bin/python3
+      register: host_firewall_plan
+      changed_when: false
+      failed_when: host_firewall_plan.rc != 0
+      check_mode: false
 
     - name: "Install the helper and boot unit"
       tags: [always]

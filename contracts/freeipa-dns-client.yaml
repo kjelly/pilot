@@ -18,14 +18,26 @@ regressionTests:
   - internal/spec/freeipa_dns_client_effective_resolver_regression_test.go
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies:
-  - {component: freeipa-server, required: true, relation: providerEndpoint}
+  # The resolver baseline only queries DNS (dig in tasks/freeipa-dns-providers-live.yml, the
+  # resolver configuration): no Kerberos, LDAP or HTTP, so only the DNS endpoints are flows. The
+  # servers are the explicit freeipa_dns_client_servers, else the inventory's DNS-serving
+  # FreeIPA hosts; an explicit list is addresses the firewall does not map, so it derives
+  # nothing and warns (the live NS probe of every provider runs only while the list is empty).
+  - component: freeipa-server
+    required: true
+    relation: providerEndpoint
+    endpoints: [dnsTcp, dnsUdp]
+    reason: "the resolver baseline only queries DNS (dig, tasks/freeipa-dns-providers-live.yml; resolv.conf): no Kerberos, LDAP or HTTP"
+    firewall:
+      when:
+        - {input: freeipa_dns_client_servers, operator: empty, unsetWhen: empty, otherwise: warn}
   - {component: freeipa-server-replica, required: false, relation: planOnly,
      reason: "optional extra DNS-providing host, considered as a fallback nameserver unless that replica's own freeipa_setup_dns is false (default true, as the replica install), and, when it leaves it unset, only once FreeIPA's NS records list it (tasks/freeipa-dns-providers-live.yml); the apply playbook walks groups['freeipa-server-replica'] itself, no explicit binding needed"}
 bindings:
   - input: freeipa_dns_client_servers
     requiredWhenDependencySelected: false
     sourceSelection: all
-    from: {component: freeipa-server, endpoint: https}
+    from: {component: freeipa-server, endpoint: dnsTcp}
 hostCardinality: one-or-more
 resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 1}
 groupVars:
@@ -35,6 +47,19 @@ groupVars:
   # groups['freeipa-server']/groups['freeipa-server-replica']" — see the
   # apply playbook's pre_tasks and the spec's §1.5.
   - {name: freeipa_dns_client_servers, type: stringList, required: false, secret: false}
+connects:
+  - component: dns
+    endpoints: [dnsTcp, dnsUdp]
+    reason: "tasks/freeipa-dns-client-resolver.yml puts the dns tier (tasks/dns-tier-endpoints.yml) first in the resolver list"
+    firewall:
+      when:
+        - {input: freeipa_dns_client_servers, operator: empty, unsetWhen: empty, otherwise: warn}
+  - component: freeipa-server-replica
+    endpoints: [dnsTcp, dnsUdp]
+    reason: "the resolver list includes the replicas of the FreeIPA server pool (tasks/freeipa-server-pool.yml)"
+    firewall:
+      when:
+        - {input: freeipa_dns_client_servers, operator: empty, unsetWhen: empty, otherwise: warn}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

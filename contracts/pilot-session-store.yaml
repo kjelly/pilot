@@ -43,6 +43,7 @@ endpoints:
   - name: session-store-ingest
     scheme: https
     port: 18443
+    portVar: pilot_session_store_ingest_port
   - name: session-store-read-socket
     scheme: unix
     path: /run/pilot-session-store/session-store.sock

@@ -36,6 +36,12 @@ endpoints:
   - name: directory-socket
     scheme: unix
     path: /run/pilot/access-directory.sock
+  # Portal users reach the directory through sshd.
+  - {name: ssh, scheme: tcp, port: 22, audience: users}
+connects:
+  - component: pilot-access-gateway
+    endpoints: [ssh]
+    reason: "`pilot directory-session` runs ssh from the Directory host to the Gateway FQDN /v1/connect/resolve returned (cmd/pilot/cmd/directory_ssh.go, ssh_config of pilot-access-directory-apply.yml step 13, port 22)"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

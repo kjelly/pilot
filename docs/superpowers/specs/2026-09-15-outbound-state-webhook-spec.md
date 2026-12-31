@@ -634,6 +634,8 @@ const (
     EffectStorageNFSIdentity  Effect = "storage.nfs.identity"
 
     EffectMonitoringScrapeTargets Effect = "monitoring.scrape_targets"
+
+    EffectNetworkFirewall     Effect = "network.firewall"
 )
 ```
 
@@ -663,6 +665,7 @@ Effect 宣告規則：
 | `prometheus` | `monitoring.scrape_targets` |
 | `thanos-query` | `network.endpoints`（2026-10-12：Query 服務 alias / upstream 連線設定，見 dashboard delivery spec） |
 | `dashboard` | `network.endpoints`（2026-10-12：Grafana datasource endpoint 設定，見 dashboard delivery spec） |
+| `host-firewall` | `network.firewall`（2026-12-28：kjelly/pilot#660 把 `host-firewall` 登記為 reconcile 元件；它改變的是主機 inbound 防火牆規則，不屬於上面任何一個 domain，所以新增這個 effect） |
 
 這張表與設計基準 commit 的 `Reconcile: true` entries MUST 完全相等。若 implementation 時 `deployCatalog` 又新增其他 reconciler，實作 PR MUST 先擴充 known registry、在本表記錄設計決定，再補 contract effects；不得由實作者臨場猜一個字串只為讓 test PASS。
 

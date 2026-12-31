@@ -185,7 +185,10 @@ func filterHosts(hosts []string, filter map[string]bool) []string {
 
 // selectEndpoints returns provider's endpoints, restricted to filter
 // (dependency.Endpoints) when non-empty, always excluding unix-socket
-// endpoints — those are same-host only and have no network path to probe.
+// endpoints — those are same-host only and have no network path to probe — and
+// endpoints whose audience is local or users: nothing in the inventory connects
+// to a loopback-only or users-only listener from another host, so a probe of it
+// would fail (or prove nothing) for a reason that is not a connectivity gap.
 // Order is stable (by name) regardless of YAML authoring order.
 func selectEndpoints(all []contract.Endpoint, filter []string) []contract.Endpoint {
 	var allowed map[string]bool
@@ -197,7 +200,7 @@ func selectEndpoints(all []contract.Endpoint, filter []string) []contract.Endpoi
 	}
 	out := make([]contract.Endpoint, 0, len(all))
 	for _, e := range all {
-		if e.Scheme == "unix" {
+		if e.Scheme == "unix" || !e.ReachedByPeers() {
 			continue
 		}
 		if allowed != nil && !allowed[e.Name] {

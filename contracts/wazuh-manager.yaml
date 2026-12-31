@@ -20,7 +20,7 @@ regressionTests:
   - cmd/pilot/cmd/tag_coverage_test.go
 dependencies:
   - {component: docker, required: true, relation: sameHosts}
-  - {component: log-server, required: false, relation: providerEndpoint}
+  - {component: log-server, required: false, relation: providerEndpoint, endpoints: [syslog]}
 bindings:
   - input: siem_forward_host
     requiredWhenDependencySelected: true
@@ -51,7 +51,17 @@ endpoints:
   # access to the manager's own agent ports; confirmed live 2026-08-15 that
   # "wazuh" collides with it (DNS-ownership-collision gate correctly blocks
   # the auto-suggested candidate).
-  - {name: dashboard, scheme: https, port: 8443, autoPublish: {eligible: true, subdomain: wazuh-dashboard}}
+  - {name: dashboard, scheme: https, port: 8443, audience: users, autoPublish: {eligible: true, subdomain: wazuh-dashboard}}
+  # The upstream wazuh-docker compose (a tarball, not visible to the CI port scan) also publishes
+  # the API, the indexer and 514/udp; no other host connects to them.
+  - {name: api, scheme: https, port: 55000, audience: local}
+  - {name: indexer, scheme: https, port: 9200, audience: local}
+  - {name: syslogUdp, scheme: udp, port: 514, audience: local}
+# siem_forward_transport=relp forwards over the RELP receiver instead of the plain TCP one.
+connects:
+  - component: log-server
+    endpoints: [relp]
+    reason: "wazuh-manager forwards alerts to log-server over RELP when siem_forward_transport=relp"
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 lifecycle:

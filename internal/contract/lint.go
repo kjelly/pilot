@@ -46,7 +46,10 @@ func ValidateBundleReferences(root string, catalog Catalog) error {
 	if err := validateBindingEndpoints(byID); err != nil {
 		return err
 	}
-	return validateDependencyEndpoints(byID)
+	if err := validateDependencyEndpoints(byID); err != nil {
+		return err
+	}
+	return validateFlowEndpoints(byID)
 }
 
 func validateContractFiles(root string, component Contract) ([]string, error) {

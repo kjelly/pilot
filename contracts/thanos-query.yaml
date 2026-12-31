@@ -44,7 +44,20 @@ endpoints:
   # detection-engine-spec §9/§10 host-facing port is 10912
   # (thanos_query_http_port default in thanos-query-apply.yml). Detection
   # Engine and any other consumer must connect to 10912, never 10902.
-  - {name: query, scheme: http, port: 10912, autoPublish: {eligible: false, reason: "no auth of its own; same operational-surface exclusion as prometheus"}}
+  - {name: query, scheme: http, port: 10912, audience: peers-and-users, autoPublish: {eligible: false, reason: "no auth of its own; same operational-surface exclusion as prometheus"}}
+  # The store gateway, compactor and query gRPC ports are published too; only this host uses them.
+  - {name: storeGrpc, scheme: grpc, port: 10903, audience: local}
+  - {name: storeHttp, scheme: http, port: 10904, audience: local}
+  - {name: compactHttp, scheme: http, port: 10905, audience: local}
+  - {name: queryGrpc, scheme: grpc, port: 10911, audience: local}
+# Query reads every site's Thanos Sidecar (--store=<host>:<sidecar port>) from the hosts of
+# thanos_query_store_group (default prometheus): the firewall derives the allow only for the
+# sidecars of the hosts of the group the consumer names (scope group-input).
+connects:
+  - component: prometheus
+    endpoints: [sidecar]
+    reason: "thanos-query-apply.yml --store flags for the hosts of thanos_query_store_group (default prometheus)"
+    firewall: {scope: group-input, input: thanos_query_store_group, unsetWhen: undefined, unsetValue: prometheus}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

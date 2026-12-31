@@ -34,6 +34,19 @@ groupVars:
   - {name: ipa_dns_forwarders, type: stringOrStringList, required: false}
   - {name: freeipa_server_ip, type: string, required: true, secret: false}
   - {name: ipa_admin_password, type: string, required: true, secret: true}
+# A replica serves the same ports as the primary (freeipa-server.yaml). FreeIPA runs on EL, which
+# host-firewall does not manage, so these are declared for the connection table and never installed.
+endpoints:
+  - {name: ldap, scheme: ldap, port: 389}
+  - {name: ldaps, scheme: ldaps, port: 636}
+  - {name: kerberosTcp, scheme: tcp, port: 88}
+  - {name: kerberosUdp, scheme: udp, port: 88}
+  - {name: kpasswdUdp, scheme: udp, port: 464}
+  - {name: kpasswdTcp, scheme: tcp, port: 464}
+  - {name: dnsTcp, scheme: tcp, port: 53, firewall: {when: [{input: freeipa_setup_dns, operator: equals, value: true, unsetWhen: undefined, unsetValue: true}]}}
+  - {name: dnsUdp, scheme: udp, port: 53, firewall: {when: [{input: freeipa_setup_dns, operator: equals, value: true, unsetWhen: undefined, unsetValue: true}]}}
+  - {name: httpBootstrap, scheme: http, port: 80}
+  - {name: https, scheme: https, port: 443}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

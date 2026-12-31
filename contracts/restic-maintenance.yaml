@@ -36,6 +36,10 @@ groupVars:
   - {name: restic_maintenance_schedule, type: string, required: false, default: "*-*-* 05:00:00", secret: false}
   - {name: restic_lock_retry, type: string, required: false, secret: false}
 endpoints: []
+connects:
+  - component: seaweedfs-s3
+    endpoints: [s3]
+    reason: "restic-maintenance-apply.yml runs restic forget/prune against the repository on the inventory S3 host (tasks/restic-repositories.yml)"
 stagePolicy: {variable: stage, default: sandbox}
 experimental: false
 evidenceRequirement: {targetTest: vm, idempotency: required}
