@@ -90,13 +90,18 @@ group 每台主機的 `ansible_host`），由 row 指令裡的 Jinja 在 `pilot 
 | C2 | `NTP client — enable and start chrony` |
 | C3 | `NTP client — write chrony.conf` |
 | C4 | `NTP client — decide whether chrony runs this configuration`、`NTP client — restart chrony when it does not run this configuration` |
-| C5、C6 | `NTP client — wait until the host follows one of the servers` |
+| C5、C6 | `NTP client — wait until the host follows one of the servers`：被跟隨（`*`）且 reach 最後一位非 0 的來源必須在期望清單裡 |
+| （選 tag 的前置） | `Gate G4: chrony is installed and has its configuration file`（帶 C2–C6 任一個 tag 時）：沒有 chrony 設定檔就拒絕，沒有 chrony 時指名 C1。`Gate G5: the restart decision and the wait act on the configuration C3 writes`（帶 C3–C6 任一個 tag 時）：這次沒有選 C3、而設定檔又不是 C3 會寫的內容就拒絕 |
 
 伺服器清單的推導（C3、C5 的期望值）：`NTP client — resolve the servers`。
+
+`NTP client — gather facts`、兩個 stat 與讀設定檔的 slurp 標 `always`（slurp 只在檔案存在時執行），所以 `site.yml`
+帶 tag 匯入、`--tags`、`--skip-tags C1` 的 run 讀到的狀態都是這次 run 自己讀的。沒有 chrony 的主機在 `--check` 預覽時，只有選到
+C1（含不帶 `--tags`）才預告安裝並結束預覽，其他選擇照 apply 一樣由 G4 拒絕。
 
 ## 變更紀錄
 
 | 日期 | PR | 驗收語意變更 |
 |------|----|--------------|
 | 2026-12-28 | feat/ntp-client | 初版 |
-| 2026-12-31 | feat/ntp-client | v1.1：C3 比對 `server` 行與期望清單（原本只要有 `server` 行）、C5 比對被跟隨的來源屬於期望清單（原本任何 `*` 來源都通過）；期望清單由 row 內的 Jinja 依 inventory 算出，沒有 inventory 時印 1；C4 與 Expected 不變，仍是 6 列 |
+| 2026-12-31 | feat/ntp-client | v1.1：C3 比對 `server` 行與期望清單（原本只要有 `server` 行）、C5 比對被跟隨的來源屬於期望清單（原本任何 `*` 來源都通過）；期望清單由 row 內的 Jinja 依 inventory 算出，沒有 inventory 時印 1；C4 與 Expected 不變，仍是 6 列；apply 加上 G4、G5 與 `always` 的 fact 與狀態讀取，帶 `--tags` 的 run 不再讀這次沒有建立的狀態（見 §6）；C1–C6 的 Expected 與列數不變 |

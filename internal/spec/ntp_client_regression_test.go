@@ -29,7 +29,8 @@ const ntpClientStoppedChronyc = "506 Cannot talk to daemon"
 // file after that. A server listed in NTP_SILENT never answers. A unit that is
 // not active (or NTP_DEAD: a daemon that never answers) gets the captured 506
 // line and status 1. NTP_NOISE puts a line that is not a source before the
-// list, until the daemon was (re)started.
+// list, until the daemon was (re)started. A server listed in NTP_STALE is the one chronyd
+// follows but that stopped answering (reach 360: the last digit, the last 3 polls, is 0).
 const ntpClientChronycShim = `#!/bin/sh
 if [ -n "$NTP_DEAD" ] || [ ! -e "$FAKE_SYSTEMCTL_DIR/chrony.service.active" ]; then
   echo "` + ntpClientStoppedChronyc + `"
@@ -42,6 +43,9 @@ else
   [ -n "$NTP_NOISE" ] && echo "Warning: this line is not a source"
 fi
 for n in $names; do
+  case " $NTP_STALE " in
+    *" $n "*) echo "^,*,$n,3,6,360,9,0.000019986,0.000151207,0.000262433"; continue ;;
+  esac
   case " $NTP_SILENT " in
     *" $n "*) echo "^,?,$n,0,6,0,4294967295,0.000000000,0.000000000,0.000000000" ;;
     *) echo "^,*,$n,3,6,17,9,0.000019986,0.000151207,0.000262433" ;;
@@ -70,32 +74,61 @@ func TestRegression_NTPClientSpec(t *testing.T) {
 	}
 }
 
-// ntpClientTransform drops the package installs and root ownership.
-func ntpClientTransform(play map[string]any) {
-	var walk func(tasks []any) []any
-	walk = func(tasks []any) []any {
-		var kept []any
-		for _, raw := range tasks {
-			m := raw.(map[string]any)
-			if name, _ := m["name"].(string); strings.Contains(name, "install chrony") {
-				continue
-			}
-			for _, section := range []string{"block", "rescue"} {
-				if nested, ok := m[section].([]any); ok {
-					m[section] = walk(nested)
+// ntpClientFakeInstall stands in for the package install on the temp root: a host without the
+// package gets the distribution's configuration, the unit file and chronyd; one that has it is
+// left alone.
+const ntpClientFakeInstall = `r="$1"
+if [ -e "$r/pkg" ]; then echo same; exit 0; fi
+mkdir -p "$r/etc/chrony" "$r/usr/sbin" "$r/etc/systemd/system"
+printf '%s' "$2" > "$r/etc/chrony/chrony.conf"
+printf '[Service]\n' > "$r/etc/systemd/system/chrony.service"
+: > "$r/usr/sbin/chronyd"
+: > "$r/pkg"
+echo installed`
+
+// ntpClientTransform replaces each package install by a fake one that keeps the tags and the
+// condition of the production task (a selection that skips or leaves out the install skips the
+// fake too), and drops root ownership.
+func ntpClientTransform(h *resticHarness) func(play map[string]any) {
+	return func(play map[string]any) {
+		var walk func(tasks []any) []any
+		walk = func(tasks []any) []any {
+			var kept []any
+			for _, raw := range tasks {
+				m := raw.(map[string]any)
+				if name, _ := m["name"].(string); strings.Contains(name, "install chrony") {
+					fake := map[string]any{
+						"name": name + " (fake package)",
+						"ansible.builtin.command": map[string]any{
+							"argv": []any{"sh", "-c", ntpClientFakeInstall, "sh", h.root, ntpClientDistro},
+						},
+						"register":     "ntp_client_fake_install",
+						"changed_when": "ntp_client_fake_install.stdout == 'installed'",
+						"tags":         m["tags"],
+					}
+					if w, ok := m["when"]; ok {
+						fake["when"] = w
+					}
+					kept = append(kept, fake)
+					continue
 				}
-			}
-			for _, v := range m {
-				if args, ok := v.(map[string]any); ok {
-					delete(args, "owner")
-					delete(args, "group")
+				for _, section := range []string{"block", "rescue"} {
+					if nested, ok := m[section].([]any); ok {
+						m[section] = walk(nested)
+					}
 				}
+				for _, v := range m {
+					if args, ok := v.(map[string]any); ok {
+						delete(args, "owner")
+						delete(args, "group")
+					}
+				}
+				kept = append(kept, m)
 			}
-			kept = append(kept, m)
+			return kept
 		}
-		return kept
+		play["tasks"] = walk(play["tasks"].([]any))
 	}
-	play["tasks"] = walk(play["tasks"].([]any))
 }
 
 func newNTPClientHarness(t *testing.T) *resticHarness {
@@ -103,6 +136,8 @@ func newNTPClientHarness(t *testing.T) *resticHarness {
 	h := newResticHarness(t)
 	h.write("shim/systemctl-bin/chronyc", ntpClientChronycShim, 0o755)
 	h.write("etc/chrony/chrony.conf", ntpClientDistro, 0o644)
+	h.write("usr/sbin/chronyd", "", 0o755)
+	h.write("pkg", "", 0o644)
 	h.write("running", "192.0.2.123\n", 0o644)
 	h.seedUnit("chrony.service", "[Service]\n", true, true)
 	return h
@@ -112,6 +147,7 @@ func ntpClientOpts(h *resticHarness, silent string, extra map[string]any) restic
 	vars := map[string]any{
 		"ansible_os_family":       "Debian",
 		"ntp_client_conf_path":    h.p("etc/chrony/chrony.conf"),
+		"ntp_client_chronyd_path": h.p("usr/sbin/chronyd"),
 		"ntp_client_sync_retries": 1,
 	}
 	for k, v := range extra {
@@ -122,7 +158,7 @@ func ntpClientOpts(h *resticHarness, silent string, extra map[string]any) restic
 		Groups:    map[string][]string{"ntp-client": {"localhost"}, "ntp": {"time-1", "time-2"}},
 		HostVars:  map[string]map[string]any{"time-1": {"ansible_host": "10.0.0.5"}},
 		Extra:     vars,
-		Transform: ntpClientTransform,
+		Transform: ntpClientTransform(h),
 		Env: []string{
 			"NTP_CONF=" + h.p("etc/chrony/chrony.conf"), "NTP_RUNNING=" + h.p("running"), "NTP_SILENT=" + silent,
 		},
@@ -224,9 +260,7 @@ func TestRegression_NTPClientApply(t *testing.T) {
 	t.Run("a preview on a host without chrony ends without a failure", func(t *testing.T) {
 		t.Parallel()
 		h := newNTPClientHarness(t)
-		if err := os.Remove(h.p("etc/chrony/chrony.conf")); err != nil {
-			t.Fatal(err)
-		}
+		ntpClientSeed(t, h, ntpClientNoChrony)
 		opts := ntpClientOpts(h, "", nil)
 		opts.Check = true
 		if run := h.run(opts); run.Failed() || h.exists("etc/chrony/chrony.conf") || len(h.callsMatching("restart")) != 0 {

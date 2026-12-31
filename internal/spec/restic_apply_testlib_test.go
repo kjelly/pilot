@@ -369,6 +369,11 @@ type resticRunOpts struct {
 	HostVars map[string]map[string]any // per inventory host (other hosts need no connection: they are not run)
 	Extra    map[string]any            // extra vars (-e), over the redirected paths
 	Env      []string                  // extra environment for ansible-playbook
+	// SkipTags is passed to ansible-playbook as --skip-tags.
+	SkipTags []string
+	// ImportTags runs the play through an import_playbook with these tags (the shape of
+	// site.yml) instead of directly.
+	ImportTags []string
 	// FactCacheDir turns on what the repo's Ansible config does in production:
 	// gathering smart into a one-hour jsonfile fact cache in this directory. The
 	// cached facts of a host are visible to the play even without fact gathering,
@@ -580,12 +585,19 @@ func (h *resticHarness) run(o resticRunOpts) resticRun {
 		h.t.Fatal(err)
 	}
 
-	args := []string{"-i", invPath, playPath, "-e", "@" + varsPath}
+	entry := playPath
+	if len(o.ImportTags) > 0 {
+		entry = writeYAML("import.yml", []map[string]any{{"import_playbook": playPath, "tags": o.ImportTags}})
+	}
+	args := []string{"-i", invPath, entry, "-e", "@" + varsPath}
 	if o.Check {
 		args = append(args, "--check")
 	}
 	if len(o.Tags) > 0 {
 		args = append(args, "--tags", strings.Join(o.Tags, ","))
+	}
+	if len(o.SkipTags) > 0 {
+		args = append(args, "--skip-tags", strings.Join(o.SkipTags, ","))
 	}
 	cmd := exec.Command("ansible-playbook", args...)
 	path := h.bin + string(os.PathListSeparator) + os.Getenv("PATH")
