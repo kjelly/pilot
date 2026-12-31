@@ -276,7 +276,7 @@ func TestFirewallUnsetValueCheckFires(t *testing.T) {
 				}
 				text := string(raw)
 				if reading.File == "playbooks/apply/thanos-query-apply.yml" {
-					text = strings.Replace(text, "default('prometheus')", "default('prom')", -1)
+					text = strings.ReplaceAll(text, "default('prometheus')", "default('prom')")
 				}
 				dest := filepath.Join(copyRoot, reading.File)
 				if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
