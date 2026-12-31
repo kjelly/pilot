@@ -1026,8 +1026,6 @@ Scanned every captured step output for 0 secret-named value(s): no hit among sca
 
 ## Failure paths and arms (fill in)
 
-> Carried over from the record for `0f0eb81cb88b`; re-check against this candidate.
-
 Run on a second set of three fresh VMs of the same shape, from the same copy of the tested commit
 (`git archive`), with `ansible-playbook` and `pilot verify` by hand.
 
@@ -1049,8 +1047,6 @@ Run on a second set of three fresh VMs of the same shape, from the same copy of 
 | E2 | Same, once `chronyc sources` showed the client synchronised; nothing was done on it | it had synchronised by itself; apply on both clients `changed=0`, verify PASS 12/12 |
 
 ## Not covered / limits (fill in)
-
-> Carried over from the record for `0f0eb81cb88b`; re-check against this candidate.
 
 - `playbooks/site.yml` was not run; the chain imports the two playbooks in the same order. Its placement
   and tags are checked by `TestSiteYMLHostRolesAreImportedOrStandalone`.
