@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "endpoints": [
     {
       "id": "auto-agent-controller.webhook",
@@ -18,7 +18,18 @@
           "roles": [
             "alertmanager"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "alertmanager_forward_to_agent_controller",
+              "op": "equals",
+              "type": "boolean",
+              "value": true,
+              "unset_when": "undefined",
+              "unset": false
+            }
+          ]
         }
       ]
     },
@@ -38,14 +49,16 @@
           "roles": [
             "detection-engine"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "prometheus",
           "roles": [
             "prometheus"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -79,7 +92,8 @@
             "wazuh-manager"
           ],
           "first_non_empty": true,
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -100,7 +114,18 @@
           "roles": [
             "prometheus"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "dcgm_exporter_targets",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         }
       ]
     },
@@ -120,7 +145,18 @@
           "roles": [
             "freeipa-dns-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         }
       ]
     },
@@ -140,7 +176,18 @@
           "roles": [
             "freeipa-dns-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         }
       ]
     },
@@ -160,7 +207,13 @@
           "roles": [
             "login-probe"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "login-probe-targets",
+          "selector": {
+            "target_group_unset": "freeipa-client",
+            "ssh_port_unset": 22,
+            "domain_unset": "ipa.pilot.internal"
+          }
         }
       ]
     },
@@ -180,7 +233,8 @@
           "roles": [
             "freeipa-nfs-client"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -194,27 +248,50 @@
       "proto": "tcp",
       "port": 53,
       "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
       "consumers": [
         {
           "component": "dns",
           "roles": [
             "dns"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "freeipa-dns-client",
           "roles": [
             "freeipa-dns-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         },
         {
           "component": "internal-endpoint",
           "roles": [
             "freeipa-server"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         }
       ]
     },
@@ -228,27 +305,50 @@
       "proto": "udp",
       "port": 53,
       "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
       "consumers": [
         {
           "component": "dns",
           "roles": [
             "dns"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "freeipa-dns-client",
           "roles": [
             "freeipa-dns-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         },
         {
           "component": "internal-endpoint",
           "roles": [
             "freeipa-server"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         }
       ]
     },
@@ -268,7 +368,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -288,7 +404,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -308,7 +440,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -328,7 +476,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -348,7 +512,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -368,7 +548,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -388,7 +584,23 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_client_topology_mode",
+              "op": "notEquals",
+              "type": "string",
+              "value": "single",
+              "allowed": [
+                "auto",
+                "single",
+                "ha"
+              ],
+              "unset_when": "undefined",
+              "unset": "auto"
+            }
+          ]
         }
       ]
     },
@@ -408,7 +620,8 @@
           "roles": [
             "freeipa-server"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         }
       ]
     },
@@ -422,34 +635,58 @@
       "proto": "tcp",
       "port": 53,
       "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
       "consumers": [
         {
           "component": "dns",
           "roles": [
             "dns"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "freeipa-dns-client",
           "roles": [
             "freeipa-dns-client"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -463,34 +700,58 @@
       "proto": "udp",
       "port": 53,
       "audience": "peers",
+      "when": [
+        {
+          "input": "freeipa_setup_dns",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": true
+        }
+      ],
       "consumers": [
         {
           "component": "dns",
           "roles": [
             "dns"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "freeipa-dns-client",
           "roles": [
             "freeipa-dns-client"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "freeipa_dns_client_servers",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -510,28 +771,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -551,28 +808,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -592,28 +845,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -633,28 +882,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -674,28 +919,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -715,28 +956,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -756,28 +993,24 @@
           "roles": [
             "freeipa-client"
           ],
-          "via": "dependency"
-        },
-        {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -793,25 +1026,20 @@
       "audience": "peers",
       "consumers": [
         {
-          "component": "freeipa-dns-client",
-          "roles": [
-            "freeipa-dns-client"
-          ],
-          "via": "dependency"
-        },
-        {
           "component": "freeipa-nfs-server",
           "roles": [
             "freeipa-nfs-server"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "freeipa-server-replica",
           "roles": [
             "freeipa-server-replica"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -832,7 +1060,18 @@
           "roles": [
             "prometheus"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role",
+          "when": [
+            {
+              "input": "node_exporter_targets",
+              "op": "empty",
+              "type": "stringList",
+              "unset_when": "empty",
+              "unset": null,
+              "otherwise": "warn"
+            }
+          ]
         }
       ]
     },
@@ -864,7 +1103,8 @@
           "roles": [
             "linux-servers"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -879,20 +1119,32 @@
       "port": 20514,
       "port_var": "siem_relp_port",
       "audience": "peers",
+      "when": [
+        {
+          "input": "siem_receiver_relp_enabled",
+          "op": "equals",
+          "type": "boolean",
+          "value": true,
+          "unset_when": "undefined",
+          "unset": false
+        }
+      ],
       "consumers": [
         {
           "component": "audit-log-forwarding",
           "roles": [
             "audit-log-forwarding"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "wazuh-manager",
           "roles": [
             "wazuh-manager"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         }
       ]
     },
@@ -907,20 +1159,32 @@
       "port": 514,
       "port_var": "siem_receiver_tcp_port",
       "audience": "peers",
+      "when": [
+        {
+          "input": "siem_receiver_relp_enabled",
+          "op": "equals",
+          "type": "boolean",
+          "value": false,
+          "unset_when": "undefined",
+          "unset": false
+        }
+      ],
       "consumers": [
         {
           "component": "audit-log-forwarding",
           "roles": [
             "audit-log-forwarding"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "wazuh-manager",
           "roles": [
             "wazuh-manager"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -952,7 +1216,8 @@
           "roles": [
             "keycloak"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         }
       ]
     },
@@ -984,7 +1249,8 @@
           "roles": [
             "pilot-access-directory"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         }
       ]
     },
@@ -1004,7 +1270,9 @@
           "roles": [
             "pilot-access-gateway"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "operator",
+          "why": "when this host is a transport target in the gateway's portal scope (FreeIPA) and pilot_access_gateway_transport_enabled is true on that gateway"
         }
       ]
     },
@@ -1025,7 +1293,17 @@
           "roles": [
             "pilot-access-gateway"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role",
+          "when": [
+            {
+              "input": "pilot_access_gateway_recording_session_store_url",
+              "op": "nonEmpty",
+              "type": "string",
+              "unset_when": "empty",
+              "unset": null
+            }
+          ]
         }
       ]
     },
@@ -1057,7 +1335,11 @@
           "roles": [
             "thanos-query"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "group-input",
+          "input": "thanos_query_store_group",
+          "unset_when": "undefined",
+          "unset_value": "prometheus"
         }
       ]
     },
@@ -1101,28 +1383,32 @@
           "roles": [
             "prometheus"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "restic-backup",
           "roles": [
             "restic-backup"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "restic-maintenance",
           "roles": [
             "restic-maintainer"
           ],
-          "via": "connect"
+          "via": "connect",
+          "scope": "role"
         },
         {
           "component": "thanos-query",
           "roles": [
             "thanos-query"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -1142,14 +1428,16 @@
           "roles": [
             "dashboard"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         },
         {
           "component": "detection-engine",
           "roles": [
             "detection-engine"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -1169,7 +1457,8 @@
           "roles": [
             "wazuh-fim"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },
@@ -1189,7 +1478,8 @@
           "roles": [
             "wazuh-fim"
           ],
-          "via": "dependency"
+          "via": "dependency",
+          "scope": "role"
         }
       ]
     },

@@ -236,67 +236,162 @@ def compile_policy(policy, local, bridges=(), derived=()):
 # contracts; everything is validated and computed here, before any change.
 
 AUTO_AUDIENCES = ('peers', 'users', 'peers-and-users')
+AUTO_SCOPES = ('role', 'operator', 'group-input', 'login-probe-targets')
 AUTO_PREFIX_RE = re.compile(r'auto-[A-Za-z0-9][A-Za-z0-9._-]*')
 MAX_AUTO_LISTED = 20
 
+# docs/verification/host-firewall.md section 1.8, "an explicit value is not unset": of every
+# inventory value the helper reads, only an absent key, null and "" mean "unset" (a condition
+# declared unsetWhen undefined: only an absent key). Anything else of the wrong type or form is
+# refused by name before any change; nothing here coerces a value the way a consumer playbook's
+# `default(x, true) | int` or `| bool` would, because that is how false, 0 or [] became "unset".
 
-def source_address(host, value):
+
+def shown(value):
+    return repr(value)[:60]
+
+
+def is_unset(present, value, mode='empty'):
+    """mode empty: absent, null or ''; mode undefined: only an absent key."""
+    if not present:
+        return True
+    return mode == 'empty' and (value is None or (isinstance(value, str) and value == ''))
+
+
+def strict_int(value, what, low, high):
+    """An integer from low to high: a JSON/YAML number, an integer-valued float, or plain decimal text."""
+    number = None
+    if isinstance(value, bool):
+        pass
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():  # ansible-inventory --list writes 22.0
+        number = int(value)
+    elif isinstance(value, str) and re.fullmatch(r'0|[1-9][0-9]*', value):  # no strip: ' 22 ' is refused
+        number = int(value)
+    require(number is not None, '%s is %s %s, not an integer from %d to %d'
+            % (what, type(value).__name__, shown(value), low, high))
+    require(low <= number <= high, '%s is %d, not an integer from %d to %d' % (what, number, low, high))
+    return number
+
+
+BOOL_TRUE, BOOL_FALSE = ('true', 'yes', 'on', '1'), ('false', 'no', 'off', '0')
+
+
+def strict_bool(value, what):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.lower() in BOOL_TRUE + BOOL_FALSE:
+        return value.lower() in BOOL_TRUE
+    raise Refused('%s is %s %s, not a boolean (true/false/yes/no/on/off/1/0)'
+                  % (what, type(value).__name__, shown(value)))
+
+
+def source_address(host, given):
     """The one IPv4 address other hosts reach this host from, or a refusal naming the host.
 
-    The inventory name is never resolved: a rule that depends on DNS at apply time
-    is not a rule anyone reviewed. host_firewall_source_address wins over ansible_host.
+    given is what the inventory defines of the host's host_firewall_source_address and ansible_host.
+    The inventory name is never resolved: a rule that depends on DNS at apply time is not a rule
+    anyone reviewed. host_firewall_source_address wins over ansible_host, but only while it is
+    unset ("" or null mean unset): an override that is set and unusable (false, 0, a list,
+    whitespace, a number) is refused, never replaced by ansible_host.
     """
     hint = ('set host_firewall_source_address to the single IPv4 address %s is reached from '
             '(it wins over ansible_host)' % host)
-    require(isinstance(value, str) and value.strip(),
-            'host %s has no usable source address: neither host_firewall_source_address nor ansible_host '
-            'is set; %s' % (host, hint))
+    key = None
+    for candidate in ('host_firewall_source_address', 'ansible_host'):
+        if not is_unset(candidate in given, given.get(candidate)):
+            key = candidate
+            break
+    require(key is not None, 'host %s has no usable source address: neither host_firewall_source_address '
+            'nor ansible_host is set; %s' % (host, hint))
+    value = given[key]
+    require(isinstance(value, str),
+            'host %s has no usable source address: %s is %s %s, not an IPv4 address; leave '
+            'host_firewall_source_address unset or "" to use ansible_host; %s'
+            % (host, key, type(value).__name__, shown(value), hint))
     try:
-        found = ipaddress.IPv4Address(value.strip())
+        found = ipaddress.IPv4Address(value)  # no strip: surrounding whitespace is refused
     except ValueError:
-        raise Refused('host %s has no usable source address: %r is not an IPv4 address (a name, an IPv6 '
-                      'address or a network is not accepted); %s' % (host, value.strip()[:80], hint))
+        raise Refused('host %s has no usable source address: %s %r is not an IPv4 address (a name, an IPv6 '
+                      'address or a network is not accepted); %s' % (host, key, value[:80], hint))
     require(not (found.is_loopback or found.is_unspecified or found.is_multicast
                  or found == ipaddress.IPv4Address('255.255.255.255')),
-            'host %s has no usable source address: %s is not an address other hosts connect from; %s'
-            % (host, found, hint))
+            'host %s has no usable source address: %s %s is not an address other hosts connect from; %s'
+            % (host, key, found, hint))
     return found
 
 
 def auto_port(flow, values):
     """The port a flow listens on: the port variable when this host sets one, else the contract's."""
     var = flow.get('port_var')
-    value = values.get(var) if var else None
-    if value is None or value == '':
+    if not var or is_unset(var in values, values.get(var)):
         return flow['port']
-    ok = (type(value) is int and not isinstance(value, bool)) or \
-        (isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*', value.strip()) is not None)
-    require(ok and 0 < int(value) < 65536,
-            '%s: %s is %r, not a port from 1 to 65535' % (flow['id'], var, value if ok else str(value)[:40]))
-    return int(value)
+    return strict_int(values[var], '%s: %s' % (flow['id'], var), 1, 65535)
+
+
+CONDITION_OPS = ('equals', 'notEquals', 'empty', 'nonEmpty')
+CONDITION_TYPES = ('boolean', 'string', 'stringList', 'integer')
+UNSET_MODES = ('undefined', 'empty')
+
+
+def check_condition(condition, where):
+    known_keys(condition, ('input', 'op', 'type', 'value', 'allowed', 'unset_when', 'unset', 'otherwise'), where)
+    require(isinstance(condition.get('input'), str) and condition['input'], where + ': input must be a variable name')
+    require(condition.get('op') in CONDITION_OPS, where + ': op must be one of ' + ', '.join(CONDITION_OPS))
+    require(condition.get('type') in CONDITION_TYPES, where + ': type must be one of ' + ', '.join(CONDITION_TYPES))
+    require(condition.get('unset_when') in UNSET_MODES, where + ': unset_when must be undefined or empty')
+    require('unset' in condition, where + ': unset is required')
+    require(condition.get('otherwise', 'silent') in ('silent', 'warn'), where + ': otherwise must be silent or warn')
+    allowed = condition.get('allowed', [])
+    require(isinstance(allowed, list) and all(isinstance(a, str) for a in allowed), where + ': allowed must be a list of strings')
+
+
+def check_conditions(conditions, where):
+    require(isinstance(conditions, list), where + ': when must be a list')
+    for index, condition in enumerate(conditions):
+        check_condition(condition, '%s when[%d]' % (where, index))
 
 
 def check_auto(auto):
     """Validate the inventory-derived input; return it unchanged.
 
-    hosts is [[name, address]] once per host; members maps a role to indexes into it,
-    so a host that holds several roles is written down once.
+    hosts is [[name, {inventory key: raw value}]] once per host; members maps a role to indexes
+    into it, so a host that holds several roles is written down once. vars holds this host's own
+    inputs the flows read; groups the member lists of the groups a selector names; probes, names
+    and login_probe_hosts the login-probe selection data.
     """
-    known_keys(auto, ('self', 'flows', 'hosts', 'members', 'ports'), 'inventory data')
+    known_keys(auto, ('self', 'flows', 'hosts', 'members', 'vars', 'groups', 'probes', 'names',
+                      'login_probe_hosts'), 'inventory data')
+    for key in ('self', 'flows', 'hosts', 'members', 'vars', 'groups', 'probes', 'names', 'login_probe_hosts'):
+        require(key in auto, 'inventory data: %s is missing' % key)
     require(isinstance(auto['self'], str) and auto['self'], 'inventory data: self must be a host name')
-    require(isinstance(auto.get('hosts'), list) and all(
-        isinstance(h, list) and len(h) == 2 and isinstance(h[0], str) and h[0] for h in auto['hosts']),
-        'inventory data: hosts must be a list of [name, address]')
-    require(isinstance(auto.get('members'), dict), 'inventory data: members must be a mapping')
-    require(isinstance(auto.get('ports'), dict), 'inventory data: ports must be a mapping')
-    require(isinstance(auto.get('flows'), list), 'inventory data: flows must be a list')
+    require(isinstance(auto['hosts'], list) and all(
+        isinstance(h, list) and len(h) == 2 and isinstance(h[0], str) and h[0]
+        and isinstance(h[1], dict) and all(isinstance(k, str) for k in h[1]) for h in auto['hosts']),
+        'inventory data: hosts must be a list of [name, {inventory key: value}]')
+    require(isinstance(auto['members'], dict), 'inventory data: members must be a mapping')
+    require(isinstance(auto['vars'], dict), 'inventory data: vars must be a mapping')
+    require(isinstance(auto['flows'], list), 'inventory data: flows must be a list')
+    require(isinstance(auto['groups'], dict) and all(
+        isinstance(g, str) and isinstance(m, list) and all(isinstance(n, str) for n in m)
+        for g, m in auto['groups'].items()), 'inventory data: groups must map a group name to a list of host names')
+    require(isinstance(auto['names'], list) and all(isinstance(n, str) for n in auto['names']),
+            'inventory data: names must be a list of host names')
+    require(isinstance(auto['probes'], list) and all(
+        isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'] for p in auto['probes']),
+        'inventory data: probes must be a list of login-probe hosts')
+    require(isinstance(auto['login_probe_hosts'], dict) and all(isinstance(k, str) for k in auto['login_probe_hosts']),
+            'inventory data: login_probe_hosts must be a mapping')
     for role, indexes in auto['members'].items():
         require(isinstance(indexes, list) and all(
             type(i) is int and 0 <= i < len(auto['hosts']) for i in indexes),
             'inventory data: members of %s must be indexes into hosts' % role)
     seen = set()
     for flow in auto['flows']:
-        known_keys(flow, ('id', 'proto', 'port', 'port_var', 'audience', 'consumers'), 'flow')
+        known_keys(flow, ('id', 'proto', 'port', 'port_var', 'audience', 'provider', 'when', 'consumers'), 'flow')
         require(isinstance(flow.get('id'), str) and AUTO_PREFIX_RE.fullmatch(flow['id']),
                 'flow id %r is not auto-<component>.<endpoint>' % flow.get('id'))
         require(flow['id'] not in seen, 'flow %s is listed twice' % flow['id'])
@@ -307,12 +402,32 @@ def check_auto(auto):
         require(flow.get('audience') in AUTO_AUDIENCES, 'flow %s: audience must be one of %s'
                 % (flow['id'], ', '.join(AUTO_AUDIENCES)))
         require(isinstance(flow.get('port_var', ''), str), 'flow %s: port_var must be a variable name' % flow['id'])
+        require(isinstance(flow.get('provider'), bool), 'flow %s: provider must be true or false' % flow['id'])
+        check_conditions(flow.get('when', []), 'flow %s' % flow['id'])
         require(isinstance(flow.get('consumers'), list), 'flow %s: consumers must be a list' % flow['id'])
         for consumer in flow['consumers']:
-            known_keys(consumer, ('roles', 'first_non_empty'), 'flow %s consumer' % flow['id'])
+            where = 'flow %s consumer' % flow['id']
+            known_keys(consumer, ('component', 'roles', 'first_non_empty', 'scope', 'input', 'unset_when',
+                                  'unset_value', 'why', 'when', 'selector'), where)
+            require(isinstance(consumer.get('component'), str) and consumer['component'], where + ' needs a component')
             require(isinstance(consumer.get('roles'), list) and consumer['roles']
                     and all(isinstance(r, str) and r for r in consumer['roles']),
                     'flow %s: a consumer needs a non-empty list of roles' % flow['id'])
+            require(consumer.get('scope') in AUTO_SCOPES, '%s: scope must be one of %s' % (where, ', '.join(AUTO_SCOPES)))
+            check_conditions(consumer.get('when', []), where)
+            if consumer['scope'] == 'group-input':
+                require(isinstance(consumer.get('input'), str) and consumer['input']
+                        and consumer.get('unset_when') in UNSET_MODES and isinstance(consumer.get('unset_value'), str)
+                        and consumer['unset_value'], where + ': a group-input scope needs input, unset_when and unset_value')
+            if consumer['scope'] == 'operator':
+                require(isinstance(consumer.get('why'), str) and consumer['why'], where + ': an operator scope needs why')
+            if consumer['scope'] == 'login-probe-targets':
+                selector = consumer.get('selector')
+                known_keys(selector, ('target_group_unset', 'ssh_port_unset', 'domain_unset'), where + ' selector')
+                require(isinstance(selector.get('target_group_unset'), str) and selector['target_group_unset']
+                        and type(selector.get('ssh_port_unset')) is int and 0 < selector['ssh_port_unset'] < 65536
+                        and isinstance(selector.get('domain_unset'), str) and selector['domain_unset'],
+                        where + ': the selector needs target_group_unset, ssh_port_unset and domain_unset')
     return auto
 
 
@@ -326,64 +441,299 @@ def consumer_hosts(consumer, members):
     return [i for role in consumer['roles'] for i in members.get(role, [])]
 
 
-def auto_rules(auto, local):
-    """The derived allows for this host: ({(id, source, dest, proto, port)}, {id: port}).
+def condition_holds(condition, given, where):
+    """Does the condition hold for the inputs in given (a host's inventory values)?
 
-    One allow per (flow, collapsed source network) with any local address as the
-    destination: the contract says which port a component serves, not which of the
-    host's addresses it answers on. The host never allows itself. An address two
-    hosts share is one source.
+    An unset input reads the condition's declared unset value; any other value must be of the
+    input's type or the run is refused, so a false or a 0 is never read as "unset".
+    """
+    present, raw = condition['input'] in given, given.get(condition['input'])
+    what = '%s: %s' % (where, condition['input'])
+    if is_unset(present, raw, condition['unset_when']):
+        value = condition.get('unset')
+    elif condition['type'] == 'boolean':
+        value = strict_bool(raw, what)
+    elif condition['type'] == 'integer':
+        value = strict_int(raw, what, -(2 ** 63), 2 ** 63 - 1)
+    elif condition['type'] == 'string':
+        require(isinstance(raw, str), '%s is %s %s, not a string' % (what, type(raw).__name__, shown(raw)))
+        allowed = condition.get('allowed') or []
+        require(not allowed or raw in allowed, '%s is %r, not one of %s' % (what, raw[:40], ', '.join(allowed)))
+        value = raw
+    else:
+        require(isinstance(raw, list) and all(isinstance(x, str) for x in raw),
+                '%s is %s %s, not a list of strings' % (what, type(raw).__name__, shown(raw)))
+        value = raw
+    if condition['op'] == 'equals':
+        return value == condition['value']
+    if condition['op'] == 'notEquals':
+        return value != condition['value']
+    empty = value is None or value == '' or value == []
+    return empty if condition['op'] == 'empty' else not empty
+
+
+def group_input_value(consumer, name, given):
+    """The group a group-input consumer host names: its string input, or the declared unset group."""
+    key = consumer['input']
+    if is_unset(key in given, given.get(key), consumer['unset_when']):
+        return consumer['unset_value']
+    raw = given[key]
+    require(isinstance(raw, str), 'host %s: %s is %s %s, not a group name' % (name, key, type(raw).__name__, shown(raw)))
+    return raw
+
+
+# ---- login-probe's target selection ----------------------------------------
+# login-probe-apply.yml decides which hosts a probe host logs in to ("Compute the probe targets",
+# and the two gates before it). The firewall derives the allow from the same inputs, so the
+# patterns below are written as the playbook writes them and
+# internal/spec TestRegression_FirewallLoginProbeSelectionMatchesTheProbe compares them with the
+# playbook's text and runs the real playbook tasks and this code on the same inventories.
+
+PROBE_ENTRY_PATTERN = '^[a-z0-9][a-z0-9._-]*=[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$'
+PROBE_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]*$'
+
+T_UNMAPPED = ("login-probe host {probe}: login_probe_targets entry {entry!r} ({proto}/{port}) names no inventory host "
+              "(compared with every inventory name, <name>.{domain} and login_probe_host); no allow is derived for it on any "
+              "host. An IP address is never matched against ansible_host: write the host's FQDN, or add an operator rule on "
+              "the host it names")
+T_AMBIGUOUS = ("login-probe host {probe}: login_probe_targets entry {entry!r} matches more than one inventory host "
+               "({hosts}); no allow is derived for it; make the entry or login_probe_host unique")
+T_PORT = "login-probe host {probe}: login_probe_targets entry {entry!r} has port {port}, not 1-65535; no allow is derived for it"
+T_BADENTRY = ("login-probe host {probe}: login_probe_targets entry {entry!r} is not name=host[:port]; login-probe-apply.yml "
+              "refuses the run, so {probe} probes nothing and no allow is derived from it")
+T_BADNAMES = ("login-probe host {probe}: login_probe_target_group {group} has inventory names that are not lower-case host "
+              "names ({names}); login-probe-apply.yml refuses the run, so no allow is derived from {probe}")
+T_EMPTYGROUP = "login-probe host {probe}: login_probe_target_group {group} has no hosts in the inventory; no allow is derived from {probe}"
+T_OPERATOR = ("{flow} ({proto}/{port}): {component} host {host} ({addr}) connects to this host {why}, and no rule in the "
+              "policy allows {addr} on {proto}/{port}. This allow is not derived from the inventory; add it to the policy: an "
+              "endpoint with hosts: [{addr}], a service with {proto}: [{port}], and an allow rule from that endpoint to any "
+              "with that service")
+T_EXPLICIT = ("{flow} ({proto}/{port}): {component} host {host} ({addr}) sets {input} (an explicit list pilot does not map "
+              "to inventory hosts), so whether it connects to this host is not derived; if it does, add an operator rule "
+              "allowing {addr} on {proto}/{port}")
+T_USERS_NOT_SELECTED = ("{label} is for components and users; no component in this inventory is configured to connect to "
+                        "this host on it and no rule in the policy allows it: nobody can reach it")
+
+
+def probe_targets(probe, auto, selector):
+    """The (inventory host, port) pairs one login-probe host really logs in to, and the warnings.
+
+    Mirrors login-probe-apply.yml. A value the consumer playbook would silently coerce is refused;
+    one the playbook itself refuses (a bad entry, a group with upper-case names) gives a warning and
+    nothing derived from that probe host. An explicit entry maps to the one inventory host whose
+    name, <name>.<domain> or login_probe_host it names; none or several map nothing and warn.
+    """
+    name = probe['name']
+    where = 'login-probe host %s' % name
+
+    def unset(key):
+        return is_unset(key in probe, probe.get(key))
+
+    def listing(key):
+        value = probe[key]
+        if isinstance(value, str):
+            return [value]
+        require(isinstance(value, list) and all(isinstance(x, str) for x in value),
+                '%s: %s is %s %s, not a list of names' % (where, key, type(value).__name__, shown(value)))
+        return value
+
+    if unset('login_probe_targets'):
+        targets = []
+    else:
+        value = probe['login_probe_targets']
+        require(isinstance(value, list) and all(isinstance(x, str) for x in value),
+                '%s: login_probe_targets is %s %s, not a list of name=host[:port] strings'
+                % (where, type(value).__name__, shown(value)))
+        targets = value
+    if unset('login_probe_target_group'):
+        group = selector['target_group_unset']
+    else:
+        group = probe['login_probe_target_group']
+        require(isinstance(group, str) and group,
+                '%s: login_probe_target_group is %s %s, not a group name' % (where, type(group).__name__, shown(group)))
+    if unset('login_probe_ssh_port'):
+        port = selector['ssh_port_unset']
+    else:
+        port = strict_int(probe['login_probe_ssh_port'], where + ': login_probe_ssh_port', 1, 65535)
+    if unset('freeipa_domain'):
+        domain = selector['domain_unset']
+    else:
+        domain = probe['freeipa_domain']
+        require(isinstance(domain, str),
+                '%s: freeipa_domain is %s %s, not a domain name' % (where, type(domain).__name__, shown(domain)))
+    domain = domain.lower()
+    exclude = [] if unset('login_probe_exclude_targets') else [x.lower() for x in listing('login_probe_exclude_targets')]
+
+    def probe_host(host):
+        """login_probe_host of an inventory host, lower case; None while unset."""
+        hosts = auto['login_probe_hosts']
+        if is_unset(host in hosts, hosts.get(host)):
+            return None
+        value = hosts[host]
+        require(isinstance(value, str), 'host %s: login_probe_host is %s %s, not a host name'
+                % (host, type(value).__name__, shown(value)))
+        return value.lower()
+
+    def fqdn(host):
+        low = host.lower()
+        return low if low.endswith('.' + domain) else low + '.' + domain
+
+    warnings, mapped = [], []
+    if targets:
+        bad = [entry for entry in targets if not re.match(PROBE_ENTRY_PATTERN, entry)]
+        if bad:
+            return [], [T_BADENTRY.format(probe=name, entry=entry) for entry in bad]
+        for entry in targets:
+            entry_name, rest = entry.split('=', 1)
+            host_part, _, port_part = rest.partition(':')
+            if entry_name.lower() in exclude or host_part.lower() in exclude:
+                continue
+            entry_port = int(port_part) if port_part else port
+            if not 1 <= entry_port <= 65535:
+                warnings.append(T_PORT.format(probe=name, entry=entry, port=entry_port))
+                continue
+            wanted = host_part.lower()
+            found = sorted({h for h in auto['names']
+                            if wanted in {h.lower(), fqdn(h)} | ({probe_host(h)} - {None})})
+            if len(found) == 1:
+                mapped.append((found[0], entry_port))
+            elif found:
+                warnings.append(T_AMBIGUOUS.format(probe=name, entry=entry, hosts=', '.join(found)))
+            else:
+                warnings.append(T_UNMAPPED.format(probe=name, entry=entry, proto='tcp', port=entry_port, domain=domain))
+        return mapped, warnings
+    members = sorted(auto['groups'].get(group, []))
+    if not members:
+        return [], [T_EMPTYGROUP.format(probe=name, group=group)]
+    badnames = [h for h in members if not re.match(PROBE_NAME_PATTERN, h)]
+    if badnames:
+        return [], [T_BADNAMES.format(probe=name, group=group, names=', '.join(badnames))]
+    for h in members:
+        low = h.lower()
+        host = probe_host(h) or fqdn(h)
+        if low not in exclude and host not in exclude:
+            mapped.append((h, port))
+    return mapped, warnings
+
+
+def auto_derive(auto, local):
+    """(compiled rules, {id: [ports]}, warnings, operator needs) for this host.
+
+    compiled is {(id, source, dest, proto, port)}: one allow per (flow, port, collapsed source
+    network) with any local address as the destination (the contract says which port a component
+    serves, not which of the host's addresses it answers on). The host never allows itself, and an
+    address two hosts share is one source. operator needs are the connections the inventory cannot
+    decide (scope operator): (flow, consumer, host, address, port), for auto_report to check against
+    the policy.
     """
     auto = check_auto(auto)
     mine = {ipaddress.IPv4Address(a) for a in local}
-    compiled, ports = set(), {}
+    self_name = auto['self']
+    by_name = {name: given for name, given in auto['hosts']}
+    compiled, ports, warnings, needs = set(), {}, [], []
     for flow in auto['flows']:
-        port = ports[flow['id']] = auto_port(flow, auto['ports'])
-        indexes = sorted({i for c in flow['consumers'] for i in consumer_hosts(c, auto['members'])})
-        sources = set()
-        for name, value in (auto['hosts'][i] for i in indexes):
-            if name != auto['self']:
-                sources.add(source_address(name, value))
-        networks = [ipaddress.IPv4Network(str(a)) for a in sorted(sources - mine)]
-        for net in ipaddress.collapse_addresses(networks):
-            compiled.add((flow['id'], str(net), str(ANY), flow['proto'], port))
+        default_port = auto_port(flow, auto['vars'])
+        ports[flow['id']] = set()
+        if not all(condition_holds(c, auto['vars'], 'this host (%s)' % self_name) for c in flow.get('when', [])):
+            continue  # the provider is not listening for its peers: silent
+        pairs = set()  # (IPv4Address, port)
+        for consumer in flow['consumers']:
+            scope = consumer['scope']
+            if scope == 'login-probe-targets':
+                for probe in auto['probes']:
+                    mapped, notes = probe_targets(probe, auto, consumer['selector'])
+                    warnings.extend(notes)
+                    for target, port in mapped:
+                        if target == self_name and probe['name'] != self_name:
+                            pairs.add((source_address(probe['name'], by_name[probe['name']]), port))
+                continue
+            if scope in ('role', 'operator') and not flow['provider']:
+                continue
+            for i in consumer_hosts(consumer, auto['members']):
+                name, given = auto['hosts'][i]
+                if name == self_name:
+                    continue
+                failed = [c for c in consumer.get('when', []) if not condition_holds(c, given, 'host %s' % name)]
+                if failed:
+                    for condition in failed:
+                        if flow['provider'] and condition.get('otherwise') == 'warn':
+                            warnings.append(T_EXPLICIT.format(
+                                flow=flow['id'], proto=flow['proto'], port=default_port, component=consumer['component'],
+                                host=name, addr=source_address(name, given), input=condition['input']))
+                    continue
+                if scope == 'operator':
+                    needs.append((flow, consumer, name, source_address(name, given), default_port))
+                    continue
+                if scope == 'group-input':
+                    group = group_input_value(consumer, name, given)
+                    if self_name not in auto['groups'].get(group, []):
+                        continue
+                pairs.add((source_address(name, given), default_port))
+        for port in sorted({p for _, p in pairs}):
+            nets = [ipaddress.IPv4Network(str(a)) for a in sorted({a for a, p in pairs if p == port} - mine)]
+            for net in ipaddress.collapse_addresses(nets):
+                compiled.add((flow['id'], str(net), str(ANY), flow['proto'], port))
+                ports[flow['id']].add(port)
+    return compiled, {k: sorted(v) for k, v in ports.items()}, sorted(set(warnings)), needs
+
+
+def auto_rules(auto, local):
+    """The derived allows for this host: ({(id, source, dest, proto, port)}, {id: [ports]})."""
+    compiled, ports, _, _ = auto_derive(auto, local)
     return compiled, ports
 
 
-def users_report(auto, ruleset):
-    """(warnings, notes) about endpoints people connect to that the operator's rules open for nobody.
+def auto_report(auto, ruleset, local):
+    """(warnings, notes) about the derived allows and the endpoints the policy leaves closed.
 
-    audience users has no component source, so no derived allow exists for it: without an operator
-    rule the endpoint is closed to everyone, a warning on every plan.
-
-    audience peers-and-users is open for its components when a consuming host exists (the derived
-    allows), which is a note, not a warning: the endpoint is reachable, and whether people connect
-    as well is the operator's knowledge. It is still said in the preview, in words that cannot be
-    mistaken for "nobody can reach it": only components can reach it, no operator rule allows
-    users. With no consuming host in the inventory nothing opens it and it is the warning.
+    warnings: what the selection could not map (login-probe entries, explicit lists), the
+    connections only the operator can allow (scope operator) that no rule in the policy allows,
+    and the endpoints people connect to that no rule opens. audience users has no component
+    source, so no derived allow exists for it: without an operator rule it is closed to everyone.
+    audience peers-and-users is open for its components when a consuming host is selected, which
+    is a note, not a warning: the endpoint is reachable, and whether people connect as well is the
+    operator's knowledge. It is still said in the preview, in words that cannot be mistaken for
+    "nobody can reach it": only components can reach it, no operator rule allows users.
 
     Neither ever fails a run.
     """
-    opened = {(r['proto'], r['port']) for r in operator_rules(ruleset)}
-    derived = collections.Counter(r['id'] for r in ruleset['rules'] if r['id'].startswith(AUTO_PREFIX))
-    warnings, notes = [], []
+    _, ports, warnings, needs = auto_derive(auto, local)
+    auto = check_auto(auto)
+    operator = operator_rules(ruleset)
+    warnings = list(warnings)
+    for flow, consumer, host, addr, port in needs:
+        covered = any(r['proto'] == flow['proto'] and r['port'] == port and addr in ipaddress.ip_network(r['source'])
+                      for r in operator)
+        if not covered:
+            warnings.append(T_OPERATOR.format(flow=flow['id'], proto=flow['proto'], port=port, component=consumer['component'],
+                                              host=host, addr=addr, why=consumer['why']))
+    derived = collections.Counter((r['id'], r['port']) for r in ruleset['rules'] if r['id'].startswith(AUTO_PREFIX))
+    opened = {(r['proto'], r['port']) for r in operator}
+    notes = []
     for flow in auto['flows']:
-        if flow['audience'] not in ('users', 'peers-and-users'):
+        if not flow['provider'] or flow['audience'] not in ('users', 'peers-and-users'):
             continue
-        port = auto_port(flow, auto['ports'])
-        if (flow['proto'], port) in opened:
+        if not all(condition_holds(c, auto['vars'], 'this host (%s)' % auto['self']) for c in flow.get('when', [])):
             continue
-        label = 'endpoint %s (%s/%d)' % (flow['id'], flow['proto'], port)
-        if flow['audience'] == 'users':
-            warnings.append('%s is for users, but no rule in the policy allows it from any source; '
-                            'add an allow rule for the addresses people connect from' % label)
-        elif derived[flow['id']]:
-            notes.append('%s: only components can reach it (%d source network(s) allowed by the derived rules); '
-                         'no operator rule allows users' % (label, derived[flow['id']]))
-        else:
-            warnings.append('%s is for components and users, but no host holds a consuming role and no rule in '
-                            'the policy allows it: nobody can reach it' % label)
-    return warnings, notes
+        if any(need[0]['id'] == flow['id'] for need in needs):
+            continue  # the operator-rule warning above already says what is missing
+        for port in ports[flow['id']] or [auto_port(flow, auto['vars'])]:
+            if (flow['proto'], port) in opened:
+                continue
+            label = 'endpoint %s (%s/%d)' % (flow['id'], flow['proto'], port)
+            if flow['audience'] == 'users':
+                warnings.append('%s is for users, but no rule in the policy allows it from any source; '
+                                'add an allow rule for the addresses people connect from' % label)
+            elif derived[(flow['id'], port)]:
+                notes.append('%s: only components can reach it (%d source network(s) allowed by the derived rules); '
+                             'no operator rule allows users' % (label, derived[(flow['id'], port)]))
+            elif any(auto['hosts'][i][0] != auto['self'] for c in flow['consumers']
+                     for i in consumer_hosts(c, auto['members'])):
+                warnings.append(T_USERS_NOT_SELECTED.format(label=label))
+            else:
+                warnings.append('%s is for components and users, but no host holds a consuming role and no rule in '
+                                'the policy allows it: nobody can reach it' % label)
+    return sorted(set(warnings)), notes
 
 
 def auto_diff(previous, desired):
@@ -863,23 +1213,25 @@ def check_ufw(request):
 
 
 def desired(request):
-    """(ruleset or None when absent, warnings).
+    """(ruleset or None when absent, warnings, notes).
 
     The allows derived from the inventory (request['auto']) are computed before the
-    policy is compiled and joined to it by union; the warnings about what the
-    operator's own rules leave closed look at the policy's rules alone.
+    policy is compiled and joined to it by union; what the selection could not map and
+    what the operator's own rules leave closed (auto_report) look at the policy's rules
+    alone.
     """
     if request['state'] == 'absent':
-        return None, []
+        return None, [], []
     policy = load_policy(base64.b64decode(request['policy_b64']).decode('utf-8'))
     local = local_addresses()
     auto = request.get('auto')
     derived = auto_rules(auto, local)[0] if auto is not None else set()
     ruleset = compile_policy(policy, local, docker_bridges(), derived)
-    warnings = lint(parse_policy(policy))
+    warnings, notes = lint(parse_policy(policy)), []
     if auto is not None:
-        warnings = warnings + users_report(auto, ruleset)[0]
-    return ruleset, warnings
+        report = auto_report(auto, ruleset, local)
+        warnings, notes = warnings + report[0], report[1]
+    return ruleset, warnings, notes
 
 
 def check_change_allowed(request):
@@ -895,8 +1247,11 @@ def check_change_allowed(request):
       after the change, which does not exist before it
     - restore (boot): the management address still being local is a fact about the next boot
     """
-    seconds = request.get('rollback_seconds')
-    require(type(seconds) is int and 30 <= seconds <= 900, 'rollback_seconds must be 30-900')
+    unset = is_unset('rollback_seconds' in request, request.get('rollback_seconds'))
+    request['rollback_seconds'] = 120 if unset else strict_int(
+        request['rollback_seconds'], 'host_firewall_rollback_seconds', 30, 900)
+    unset = is_unset('allow_ufw' in request, request.get('allow_ufw'))
+    request['allow_ufw'] = False if unset else strict_bool(request['allow_ufw'], 'host_firewall_allow_ufw')
     require(pending() is None, 'an unconfirmed change is pending; wait for it to be rolled back')
 
 
@@ -905,12 +1260,9 @@ def plan(request):
     check_change_allowed(request)
     check_ufw(request)
     table = filter_table()  # a firewall that cannot be read is not "converged"
-    ruleset, warnings = desired(request)
+    ruleset, warnings, notes = desired(request)
     if ruleset is not None:
         check_management_path(ruleset, client, server, port)
-    notes = []
-    if ruleset is not None and request.get('auto') is not None:
-        notes = users_report(request['auto'], ruleset)[1]
     change, committed = confirmed()
     if ruleset is not None and any(a == server and dynamic for _, a, dynamic in address_table()):
         warnings = warnings + [

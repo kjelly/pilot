@@ -74,12 +74,22 @@ endpoints:
   # in pilot-access-directory-apply.yml step 13), hence peers-and-users.
   - {name: ssh, scheme: tcp, port: 22, audience: peers-and-users}
 connects:
+  # Which hosts are transport targets is FreeIPA state (the portal scope's hostgroup), not
+  # inventory, and the transport is off unless pilot_access_gateway_transport_enabled is true:
+  # the firewall derives nothing for this relation and the preview of each target host names the
+  # operator rule it needs (scope operator).
   - component: pilot-access-target-policy
     endpoints: [ssh]
     reason: "the Gateway's transport connects over ssh (port 22) to every transport target the portal scope names; the hosts that run pilot-access-target-policy are those targets. The sshd side Match Address list is the operator's pilot_access_target_gateway_addresses, the derived firewall source is the gateway host's host_firewall_source_address / ansible_host"
+    firewall:
+      scope: operator
+      why: "when this host is a transport target in the gateway's portal scope (FreeIPA) and pilot_access_gateway_transport_enabled is true on that gateway"
   - component: pilot-session-store
     endpoints: [session-store-ingest]
     reason: "the gateway uploads terminal recordings to pilot_access_gateway_effective_recording_session_store_url"
+    firewall:
+      when:
+        - {input: pilot_access_gateway_recording_session_store_url, operator: nonEmpty, unsetWhen: empty}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

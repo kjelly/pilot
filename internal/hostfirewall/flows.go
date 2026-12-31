@@ -27,8 +27,17 @@ import (
 const FlowFile = "playbooks/apply/files/host-firewall-flows.json"
 
 // SchemaVersion is the version of the table's JSON shape; the playbook refuses a
-// table it does not understand.
-const SchemaVersion = 1
+// table it does not understand. Version 2 added the scope of every consumer, the
+// conditions of consumers and endpoints, and the login-probe selector
+// (docs/verification/host-firewall.md section 1.8).
+const SchemaVersion = 2
+
+// Login-probe's own defaults, the unset values of the inputs its target selection reads. The
+// first two are the login-probe contract's groupVar defaults (read from the contract, so they
+// cannot drift); the domain is the literal login-probe-apply.yml puts behind freeipa_domain.
+// internal/spec TestRegression_FirewallLoginProbeSelectionMatchesTheProbe runs the real playbook
+// and the real selector on the same inventories.
+const loginProbeDomainDefault = "ipa.pilot.internal"
 
 // IDPrefix starts the id of every rule derived from the inventory. The policy
 // parser reserves it, so an operator rule can never be mistaken for one.
@@ -42,21 +51,62 @@ type Consumer struct {
 	Roles         []string `json:"roles"`
 	FirstNonEmpty bool     `json:"first_non_empty,omitempty"`
 	Via           string   `json:"via"`
+	// Scope says which hosts the allow is computed for: role (the consumer role connects to the
+	// provider role), operator (nothing is derived, the preview names the missing rule),
+	// group-input (the provider hosts of the group the consumer's Input names) or
+	// login-probe-targets (login-probe's exact target set, see Selector). Always written.
+	Scope string `json:"scope"`
+	// Input, UnsetWhen and UnsetValue describe a group-input scope: the consumer's string input
+	// and the group used when it is unset.
+	Input      string `json:"input,omitempty"`
+	UnsetWhen  string `json:"unset_when,omitempty"`
+	UnsetValue any    `json:"unset_value,omitempty"`
+	// Why is the preview text of an operator scope.
+	Why string `json:"why,omitempty"`
+	// When holds conditions on the consumer host's own inputs; all must hold for the consumer host
+	// to be a source.
+	When     []Condition    `json:"when,omitempty"`
+	Selector *ProbeSelector `json:"selector,omitempty"`
+}
+
+// Condition is one input condition of a flow. Type is the groupVar's type, Unset the value the
+// condition reads while its input is unset (the contract default, else the declared unsetValue,
+// else null for empty and nonEmpty), and UnsetWhen says what unset means: undefined (the playbook
+// says default(x)) or empty (default(x, true)).
+type Condition struct {
+	Input     string   `json:"input"`
+	Op        string   `json:"op"`
+	Type      string   `json:"type"`
+	Value     any      `json:"value,omitempty"`
+	Allowed   []string `json:"allowed,omitempty"`
+	UnsetWhen string   `json:"unset_when"`
+	Unset     any      `json:"unset"`
+	Otherwise string   `json:"otherwise,omitempty"`
+}
+
+// ProbeSelector carries the unset values of login-probe's target selection inputs.
+type ProbeSelector struct {
+	TargetGroupUnset string `json:"target_group_unset"`
+	SSHPortUnset     int    `json:"ssh_port_unset"`
+	DomainUnset      string `json:"domain_unset"`
 }
 
 // Endpoint is one network endpoint of a provider component that is not local to
 // its host: audience is peers, users or peers-and-users. Consumers is empty for a
 // users-only endpoint.
 type Endpoint struct {
-	ID            string     `json:"id"`
-	Provider      string     `json:"provider"`
-	ProviderRoles []string   `json:"provider_roles"`
-	Endpoint      string     `json:"endpoint"`
-	Proto         string     `json:"proto"`
-	Port          int        `json:"port"`
-	PortVar       string     `json:"port_var,omitempty"`
-	Audience      string     `json:"audience"`
-	Consumers     []Consumer `json:"consumers"`
+	ID            string   `json:"id"`
+	Provider      string   `json:"provider"`
+	ProviderRoles []string `json:"provider_roles"`
+	Endpoint      string   `json:"endpoint"`
+	Proto         string   `json:"proto"`
+	Port          int      `json:"port"`
+	PortVar       string   `json:"port_var,omitempty"`
+	Audience      string   `json:"audience"`
+	// When holds conditions on the provider host's own inputs under which the endpoint is
+	// listening for its peers at all.
+	When      []Condition `json:"when,omitempty"`
+	Consumers []Consumer  `json:"consumers"`
 }
 
 // Table is the generated flow table.
@@ -76,17 +126,44 @@ func Build(components []contract.Contract) Table {
 	type key struct{ provider, endpoint string }
 	consumers := make(map[key][]Consumer)
 	for _, flow := range contract.Flows(components) {
-		roles := contract.RolesOf(byID[flow.Consumer])
+		consumer := byID[flow.Consumer]
+		roles := contract.RolesOf(consumer)
 		k := key{flow.Provider, flow.Endpoint}
-		consumers[k] = append(consumers[k], Consumer{
+		entry := Consumer{
 			Component:     flow.Consumer,
 			Roles:         append([]string(nil), roles.Groups...),
 			FirstNonEmpty: roles.FirstNonEmpty,
 			Via:           flow.Via,
-		})
+			Scope:         flow.Firewall.EffectiveScope(),
+		}
+		if firewall := flow.Firewall; firewall != nil {
+			vars := groupVars(consumer)
+			switch entry.Scope {
+			case contract.FirewallScopeOperator:
+				entry.Why = firewall.Why
+			case contract.FirewallScopeGroupInput:
+				input := vars[firewall.Input]
+				entry.Input = firewall.Input
+				entry.UnsetWhen = firewall.UnsetWhen
+				entry.UnsetValue = input.Default
+				if input.Default == nil {
+					entry.UnsetValue = firewall.UnsetValue
+				}
+			case contract.FirewallScopeLoginProbeTargets:
+				probe := groupVars(consumer)
+				entry.Selector = &ProbeSelector{
+					TargetGroupUnset: asString(probe["login_probe_target_group"].Default),
+					SSHPortUnset:     asInt(probe["login_probe_ssh_port"].Default),
+					DomainUnset:      loginProbeDomainDefault,
+				}
+			}
+			entry.When = conditions(firewall.When, vars)
+		}
+		consumers[k] = append(consumers[k], entry)
 	}
 	table := Table{SchemaVersion: SchemaVersion, Endpoints: []Endpoint{}}
 	for _, provider := range components {
+		vars := groupVars(provider)
 		for _, endpoint := range provider.Endpoints {
 			if endpoint.Scheme == "unix" || endpoint.EffectiveAudience() == contract.AudienceLocal {
 				continue
@@ -95,6 +172,10 @@ func Build(components []contract.Contract) Table {
 			sort.Slice(list, func(i, j int) bool { return list[i].Component < list[j].Component })
 			if list == nil {
 				list = []Consumer{}
+			}
+			var when []Condition
+			if endpoint.Firewall != nil {
+				when = conditions(endpoint.Firewall.When, vars)
 			}
 			table.Endpoints = append(table.Endpoints, Endpoint{
 				ID:            IDPrefix + provider.ID + "." + endpoint.Name,
@@ -105,6 +186,7 @@ func Build(components []contract.Contract) Table {
 				Port:          endpoint.Port,
 				PortVar:       endpoint.PortVar,
 				Audience:      endpoint.EffectiveAudience(),
+				When:          when,
 				Consumers:     list,
 			})
 		}
@@ -120,4 +202,42 @@ func (t Table) JSON() ([]byte, error) {
 		return nil, fmt.Errorf("marshal the host firewall flow table: %w", err)
 	}
 	return append(out, '\n'), nil
+}
+
+func groupVars(component contract.Contract) map[string]contract.GroupVar {
+	vars := make(map[string]contract.GroupVar, len(component.GroupVars))
+	for _, groupVar := range component.GroupVars {
+		vars[groupVar.Name] = groupVar
+	}
+	return vars
+}
+
+// conditions turns the contract's conditions into the table's, resolving each unset value from the
+// groupVar's contract default or the condition's own unsetValue.
+func conditions(list []contract.FirewallCondition, vars map[string]contract.GroupVar) []Condition {
+	var out []Condition
+	for _, condition := range list {
+		input := vars[condition.Input]
+		out = append(out, Condition{
+			Input:     condition.Input,
+			Op:        condition.Operator,
+			Type:      input.Type,
+			Value:     condition.Value,
+			Allowed:   append([]string(nil), condition.Allowed...),
+			UnsetWhen: condition.UnsetWhen,
+			Unset:     contract.FirewallConditionUnset(condition, input),
+			Otherwise: condition.Otherwise,
+		})
+	}
+	return out
+}
+
+func asString(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+func asInt(value any) int {
+	n, _ := contract.NormalizeInteger(value)
+	return int(n)
 }

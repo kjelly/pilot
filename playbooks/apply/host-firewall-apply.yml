@@ -95,9 +95,9 @@
       tags: [always]
       ansible.builtin.assert:
         that:
-          - (lookup('ansible.builtin.file', 'host-firewall-flows.json') | from_json).schema_version == 1
+          - (lookup('ansible.builtin.file', 'host-firewall-flows.json') | from_json).schema_version == 2
         fail_msg: >-
-          files/host-firewall-flows.json is not schema_version 1; regenerate it with
+          files/host-firewall-flows.json is not schema_version 2; regenerate it with
           go test ./internal/hostfirewall -run TestFlowTableIsUpToDate -update.
       when: host_firewall_state == 'present'
 
@@ -112,8 +112,8 @@
       ansible.builtin.set_fact:
         host_firewall_request: >-
           {{ {'state': host_firewall_state,
-              'rollback_seconds': host_firewall_rollback_seconds | int,
-              'allow_ufw': host_firewall_allow_ufw | bool,
+              'rollback_seconds': host_firewall_rollback_seconds,
+              'allow_ufw': host_firewall_allow_ufw,
               'policy_b64': (lookup('ansible.builtin.file', host_firewall_policy_file) | b64encode)
                             if host_firewall_state == 'present' else ''}
              | combine({'auto': host_firewall_auto} if host_firewall_state == 'present' else {}) }}

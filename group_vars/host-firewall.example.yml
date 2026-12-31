@@ -8,7 +8,9 @@
 # host_firewall_policy_file: /srv/pilot/host-firewall-policy.yml
 
 # Per host (host_vars): the single IPv4 address other hosts connect to this one from, when ansible_host is
-# not that address (a name, a bastion, an IPv6 address). It wins over ansible_host.
+# not that address (a name, a bastion, an IPv6 address). It wins over ansible_host. Leave it unset (or null,
+# or empty) to use ansible_host; a value that is set but is not one IPv4 address (false, 0, a list, a name)
+# is refused before any change, never replaced by ansible_host.
 # host_firewall_source_address: 192.168.100.20
 
 # present (default) or absent. absent removes everything pilot installed.

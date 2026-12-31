@@ -583,32 +583,64 @@ class Kernel(OnHost):
         self.assertEqual(1, [c[0] for c in self.kernel()['calls']].count('systemd-run'))
 
     def test_rollback_seconds_must_be_30_to_900(self):
-        for seconds in (29, 901, 0, -5, '120', 120.0, True, None):
-            with self.subTest(seconds=seconds), self.assertRaisesRegex(hfw.Refused, '30-900'):
+        for seconds in (29, 901, 0, -5, True, 60.5, 'abc', ' 60', [60], {}, False):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(
+                    hfw.Refused, 'host_firewall_rollback_seconds is .*from 30 to 900'):
                 hfw.apply(self.request(rollback_seconds=seconds))
         self.assertEqual([], self.pilot_chains())
         self.assertIsNone(self.kernel()['timer'])
-        for seconds in (30, 900):
+        # plain decimal text and an integer-valued float are numbers; null, "" and a missing key are unset (120)
+        for seconds in (30, 900, '60', 60.0):
             self.reboot()
             hfw.apply(self.request(rollback_seconds=seconds))
             self.assertTrue(self.has('PILOT-FW-IN'))
             self.assertEqual(0, self.fire_timer().returncode)
 
-    def test_plan_refuses_what_apply_refuses_before_any_change(self):
-        # one function (check_change_allowed) is both: a preview and every host's plan refuse an
-        # out-of-range rollback_seconds, a missing one and an unconfirmed change, in the same words
-        for seconds in (29, 901, 0, -5, '120', 120.0, True, None):
-            with self.subTest(seconds=seconds), self.assertRaisesRegex(hfw.Refused, 'rollback_seconds must be 30-900'):
-                hfw.plan(self.request(rollback_seconds=seconds))
+    def test_an_unset_rollback_seconds_is_the_contract_default_and_a_set_one_is_never_replaced_by_it(self):
+        for seconds in (None, ''):
+            with self.subTest(seconds=seconds):
+                request = self.request(rollback_seconds=seconds)
+                hfw.plan(request)
+                self.assertEqual(120, request['rollback_seconds'])
         request = self.request()
         del request['rollback_seconds']
-        with self.assertRaisesRegex(hfw.Refused, 'rollback_seconds must be 30-900'):
-            hfw.plan(request)
-        for seconds in (30, 900):
+        hfw.plan(request)
+        self.assertEqual(120, request['rollback_seconds'])
+        request = self.request(rollback_seconds='60')
+        hfw.plan(request)
+        self.assertEqual(60, request['rollback_seconds'])
+        self.assertEqual([], self.pilot_chains())
+
+    def test_plan_refuses_what_apply_refuses_before_any_change(self):
+        # one function (check_change_allowed) is both: a preview and every host's plan refuse an
+        # out-of-range or invalid rollback_seconds and an unconfirmed change, in the same words
+        for seconds in (29, 901, 0, -5, True, 60.5, 'abc', False, [30]):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(
+                    hfw.Refused, 'host_firewall_rollback_seconds is .*from 30 to 900'):
+                hfw.plan(self.request(rollback_seconds=seconds))
+        for seconds in (30, 900, '300', 300.0):
             hfw.plan(self.request(rollback_seconds=seconds))
         self.assertEqual([], self.pilot_chains())
         self.assertIsNone(self.kernel()['timer'])
         self.assertIsNone(hfw.pending())
+
+    def test_allow_ufw_is_a_boolean_or_unset_and_is_judged_even_when_ufw_is_inactive(self):
+        # ufw is inactive on this host; garbage is still refused, not read as false
+        for value in ('garbage', 2, -1, 1.5, [], {}, 'tru'):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    hfw.Refused, 'host_firewall_allow_ufw is .*not a boolean'):
+                hfw.plan(self.request(allow_ufw=value))
+        for value, want in ((True, True), ('yes', True), ('ON', True), (1, True), ('1', True),
+                            (False, False), ('no', False), (0, False), ('', False), (None, False)):
+            with self.subTest(value=value):
+                request = self.request(allow_ufw=value)
+                hfw.plan(request)
+                self.assertIs(want, request['allow_ufw'])
+        request = self.request()
+        del request['allow_ufw']
+        hfw.plan(request)
+        self.assertIs(False, request['allow_ufw'])
+        self.assertEqual([], self.pilot_chains())
 
     def test_plan_refuses_while_a_change_waits_for_its_confirmation(self):
         hfw.plan(self.request())  # nothing pending: a plan is fine
@@ -2624,26 +2656,56 @@ class WritesAreDeclared(Explorer):
 
 # The inventory-derived allows (docs/verification/host-firewall.md section 1.8).
 
-def flow(ident='auto-log-server.syslog', proto='tcp', port=514, audience='peers', port_var='', roles=('fleet',), **more):
-    body = {'id': ident, 'proto': proto, 'port': port, 'audience': audience,
-            'consumers': [{'roles': list(roles)}]}
-    if port_var:
-        body['port_var'] = port_var
+def consumer(roles=('fleet',), scope='role', component='audit-log-forwarding', **more):
+    body = {'component': component, 'roles': list(roles), 'scope': scope}
     body.update(more)
     return body
 
 
-def auto_input(flows=None, members=None, addresses=None, ports=None, me='hub'):
-    """Inventory data in the shape the playbook sends: a host table and role -> indexes into it."""
+def flow(ident='auto-log-server.syslog', proto='tcp', port=514, audience='peers', port_var='', roles=('fleet',),
+         provider=True, when=None, scope='role', consumers=None, **more):
+    body = {'id': ident, 'proto': proto, 'port': port, 'audience': audience, 'provider': provider,
+            'consumers': [consumer(roles, scope)] if consumers is None else consumers}
+    if port_var:
+        body['port_var'] = port_var
+    if when:
+        body['when'] = when
+    body.update(more)
+    return body
+
+
+def condition(input_, op='equals', type_='boolean', value=None, unset=None, unset_when='undefined', **more):
+    body = {'input': input_, 'op': op, 'type': type_, 'unset_when': unset_when, 'unset': unset}
+    if value is not None:
+        body['value'] = value
+    body.update(more)
+    return body
+
+
+def auto_input(flows=None, members=None, addresses=None, ports=None, me='hub', given=None, groups=None,
+               probes=None, names=None, probe_hosts=None):
+    """Inventory data in the shape the playbook sends: a host table and role -> indexes into it.
+
+    addresses maps a host to its ansible_host (None: the key is absent); given maps a host to more
+    inventory keys (host_firewall_source_address, condition inputs ...); ports is this host's vars.
+    """
     members = {'fleet': ['hub', 'a', 'b']} if members is None else members
-    names = sorted({h for hosts_ in members.values() for h in hosts_})
+    names_ = sorted({h for hosts_ in members.values() for h in hosts_})
     default = {'hub': '192.0.2.5', 'a': '10.0.1.10', 'b': '10.0.1.11'}
-    addresses = {h: default.get(h, '10.9.9.9') for h in names} if addresses is None else addresses
-    table = sorted(set(names) | set(addresses))
+    addresses = {h: default.get(h, '10.9.9.9') for h in names_} if addresses is None else addresses
+    table = sorted(set(names_) | set(addresses))
+    given = given or {}
+
+    def keys(host):
+        body = {} if addresses.get(host) is None else {'ansible_host': addresses[host]}
+        body.update(given.get(host, {}))
+        return body
     return {'self': me, 'flows': [flow()] if flows is None else flows,
-            'hosts': [[h, addresses.get(h)] for h in table],
+            'hosts': [[h, keys(h)] for h in table],
             'members': {role: [table.index(h) for h in hosts_] for role, hosts_ in members.items()},
-            'ports': {} if ports is None else ports}
+            'vars': {} if ports is None else ports,
+            'groups': groups or {}, 'probes': probes or [], 'names': names or [],
+            'login_probe_hosts': probe_hosts or {}}
 
 
 def derived(auto, local=LOCAL):
@@ -2700,7 +2762,7 @@ class DerivedAllows(unittest.TestCase):
         rules, ports = derived(auto_input())
         # a and b are adjacent addresses: one collapsed network, destination any local address
         self.assertEqual([('auto-log-server.syslog', '10.0.1.10/31', '0.0.0.0/0', 'tcp', 514)], rules)
-        self.assertEqual({'auto-log-server.syslog': 514}, ports)
+        self.assertEqual({'auto-log-server.syslog': [514]}, ports)
 
     def test_the_host_never_allows_itself_and_a_shared_address_is_one_source(self):
         auto = auto_input(addresses={'hub': '192.0.2.5', 'a': '10.0.1.10', 'b': '10.0.1.10'})
@@ -2727,7 +2789,8 @@ class DerivedAllows(unittest.TestCase):
         self.assertEqual([('auto-dns.dnsUdp', '10.0.1.10/31', '0.0.0.0/0', 'udp', 53)], derived(auto)[0])
 
     def test_first_non_empty_takes_the_first_role_that_has_hosts(self):
-        consumer = {'roles': ['log-server', 'wazuh-manager'], 'first_non_empty': True}
+        consumer = {'component': 'log-shipping', 'scope': 'role', 'roles': ['log-server', 'wazuh-manager'],
+                    'first_non_empty': True}
         for name, members, want in (
                 ('both', {'log-server': ['a'], 'wazuh-manager': ['b']}, ['10.0.1.10/32']),
                 ('only the fallback', {'log-server': [], 'wazuh-manager': ['b']}, ['10.0.1.11/32']),
@@ -2741,39 +2804,73 @@ class DerivedAllows(unittest.TestCase):
         self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto)[0]])
 
     def test_the_port_comes_from_the_variable_when_this_host_sets_one(self):
-        cases = (('unset', None, 514), ('empty', '', 514), ('integer', 2514, 2514), ('decimal string', '2514', 2514))
+        cases = (('unset', None, 514), ('empty', '', 514), ('integer', 2514, 2514), ('decimal string', '2514', 2514),
+                 ('integer valued float (ansible-inventory --list)', 2514.0, 2514))
         for name, value, want in cases:
             with self.subTest(name):
-                auto = auto_input(flows=[flow(port_var='siem_receiver_tcp_port')], ports={'siem_receiver_tcp_port': value})
+                ports = {} if value is None else {'siem_receiver_tcp_port': value}
+                auto = auto_input(flows=[flow(port_var='siem_receiver_tcp_port')], ports=ports)
                 self.assertEqual(want, derived(auto)[0][0][4])
+        # null is unset too, like a missing key
+        auto = auto_input(flows=[flow(port_var='siem_receiver_tcp_port')], ports={'siem_receiver_tcp_port': None})
+        self.assertEqual(514, derived(auto)[0][0][4])
         # a flow without a port variable ignores the variables
         auto = auto_input(ports={'siem_receiver_tcp_port': 2514})
         self.assertEqual(514, derived(auto)[0][0][4])
 
     def test_every_bad_port_is_refused_naming_the_flow_and_the_variable(self):
-        for name, value in (('zero', 0), ('too big', 65536), ('negative', -1), ('boolean', True), ('word', 'abc'),
-                            ('leading zero', '0514'), ('float', 514.5), ('list', [514]), ('range', '1-5'),
-                            ('blank', ' ')):
+        # an explicit value that is not a port is refused; false, 0 and [] are values, not "unset"
+        for name, value in (('zero', 0), ('too big', 65536), ('negative', -1), ('boolean', True), ('false', False),
+                            ('word', 'abc'), ('leading zero', '0514'), ('float', 514.5), ('list', [514]),
+                            ('empty list', []), ('range', '1-5'), ('blank', ' '), ('padded', ' 514 '),
+                            ('too big text', '70000'), ('mapping', {})):
             with self.subTest(name):
                 auto = auto_input(flows=[flow(port_var='siem_receiver_tcp_port')], ports={'siem_receiver_tcp_port': value})
-                with self.assertRaisesRegex(hfw.Refused, 'auto-log-server.syslog: siem_receiver_tcp_port is .* not a port'):
+                with self.assertRaisesRegex(hfw.Refused, 'auto-log-server.syslog: siem_receiver_tcp_port is .*not an integer from 1 to 65535'):
                     derived(auto)
 
     def test_every_unusable_source_address_is_refused_naming_the_host(self):
         for name, value in (('name', 'web1.example.com'), ('ipv6', '2001:db8::1'), ('network', '10.0.1.0/24'),
                             ('loopback', '127.0.0.1'), ('unspecified', '0.0.0.0'), ('multicast', '224.0.0.1'),
                             ('broadcast', '255.255.255.255'), ('empty', ''), ('blank', '  '), ('none', None),
-                            ('number', 167838986), ('leading zero', '10.0.01.5'), ('port', '10.0.1.10:22')):
+                            ('number', 167838986), ('leading zero', '10.0.01.5'), ('port', '10.0.1.10:22'),
+                            ('padded', ' 10.0.1.10 ')):
             with self.subTest(name):
                 auto = auto_input(addresses={'hub': '192.0.2.5', 'a': value, 'b': '10.0.1.11'})
                 with self.assertRaisesRegex(hfw.Refused, 'host a has no usable source address.*host_firewall_source_address'):
                     derived(auto)
-        # whitespace around a real address is not a reason to refuse
-        auto = auto_input(addresses={'hub': '192.0.2.5', 'a': ' 10.0.1.10 ', 'b': '10.0.1.11'})
-        self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto)[0]])
         # a host nothing derives a rule from may have no address at all
         auto = auto_input(members={'fleet': ['hub', 'a'], 'other': ['z']}, addresses={'hub': '192.0.2.5', 'a': '10.0.1.10'})
         self.assertEqual(1, len(derived(auto)[0]))
+
+    def test_an_explicit_but_invalid_source_override_is_refused_and_never_replaced_by_ansible_host(self):
+        # merge gate round 3, P2-B: false and 0 used to fall back to ansible_host silently
+        for name, value in (('false', False), ('zero', 0), ('empty list', []), ('empty mapping', {}), ('true', True),
+                            ('blank', '  '), ('number', 123), ('list', ['10.0.1.77']), ('padded', ' 10.0.1.77 '),
+                            ('name', 'a.example.net'), ('ipv6', '::1'), ('network', '10.0.1.0/24')):
+            with self.subTest(name):
+                auto = auto_input(given={'a': {'host_firewall_source_address': value}})
+                with self.assertRaisesRegex(hfw.Refused, 'host a has no usable source address: '
+                                                         'host_firewall_source_address'):
+                    derived(auto)
+        # unset means unset: absent, null and "" use ansible_host; a set override wins over it
+        for name, given in (('absent', {}), ('null', {'host_firewall_source_address': None}),
+                            ('empty string', {'host_firewall_source_address': ''})):
+            with self.subTest(name):
+                self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto_input(given={'a': given}))[0]])
+        auto = auto_input(given={'a': {'host_firewall_source_address': '10.0.1.99'}})
+        self.assertEqual(['10.0.1.11/32', '10.0.1.99/32'], [r[1] for r in derived(auto)[0]])
+
+    def test_an_invalid_ansible_host_is_refused_naming_ansible_host(self):
+        for value in (False, 0, [], 12):
+            with self.subTest(value=value):
+                auto = auto_input(addresses={'hub': '192.0.2.5', 'a': value, 'b': '10.0.1.11'})
+                with self.assertRaisesRegex(hfw.Refused, 'host a has no usable source address: ansible_host is '):
+                    derived(auto)
+        # neither key set
+        auto = auto_input(addresses={'hub': '192.0.2.5', 'a': None, 'b': '10.0.1.11'})
+        with self.assertRaisesRegex(hfw.Refused, 'neither host_firewall_source_address nor ansible_host is set'):
+            derived(auto)
 
     def test_the_inventory_data_is_validated(self):
         bad = {
@@ -2789,11 +2886,28 @@ class DerivedAllows(unittest.TestCase):
             'consumers': lambda a: a['flows'][0].update(consumers=None),
             'empty roles': lambda a: a['flows'][0]['consumers'][0].update(roles=[]),
             'consumer key': lambda a: a['flows'][0]['consumers'][0].update(host='a'),
+            'consumer scope': lambda a: a['flows'][0]['consumers'][0].update(scope='everyone'),
+            'consumer component': lambda a: a['flows'][0]['consumers'][0].pop('component'),
+            'provider flag': lambda a: a['flows'][0].update(provider='yes'),
+            'operator without why': lambda a: a['flows'][0]['consumers'][0].update(scope='operator'),
+            'group-input without its input': lambda a: a['flows'][0]['consumers'][0].update(scope='group-input'),
+            'probe without a selector': lambda a: a['flows'][0]['consumers'][0].update(scope='login-probe-targets'),
+            'condition op': lambda a: a['flows'][0].update(when=[condition('x', op='contains')]),
+            'condition type': lambda a: a['flows'][0].update(when=[condition('x', type_='objectList')]),
+            'condition unset mode': lambda a: a['flows'][0].update(when=[condition('x', unset_when='never')]),
+            'condition key': lambda a: a['flows'][0].update(when=[dict(condition('x'), extra=1)]),
+            'vars': lambda a: a.update(vars=[]),
+            'groups': lambda a: a.update(groups={'g': 'not-a-list'}),
+            'names': lambda a: a.update(names=[1]),
+            'probes': lambda a: a.update(probes=[{'no': 'name'}]),
+            'host keys': lambda a: a['hosts'][0].__setitem__(1, ['not', 'a', 'dict']),
+            'old shape': lambda a: a.update(ports={}),
             'members': lambda a: a.update(members=[]),
             'member index': lambda a: a['members'].update(fleet=[99]),
             'member index type': lambda a: a['members'].update(fleet=['a']),
             'member bool': lambda a: a['members'].update(fleet=[True]),
             'host entry': lambda a: a['hosts'].append(['only-a-name']),
+            'host without inputs': lambda a: a['hosts'].append(['only-a-name', 'address']),
             'self': lambda a: a.update({'self': ''}),
         }
         for name, break_it in bad.items():
@@ -2814,22 +2928,22 @@ class DerivedAllows(unittest.TestCase):
         auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', roles=('fleet',)),
                                  flow('auto-log-server.syslog', 'tcp', 514, 'peers')])
         ssh = {'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}
-        warnings, notes = hfw.users_report(auto, self.ruleset_for(auto, ssh))
+        warnings, notes = hfw.auto_report(auto, self.ruleset_for(auto, ssh), LOCAL)
         self.assertEqual(1, len(warnings), warnings)
         self.assertIn('auto-dashboard.grafana (tcp/3000) is for users, but no rule in the policy allows it', warnings[0])
         self.assertEqual([], notes)
         # an operator rule for the proto and port, from any source, closes the warning
         grafana = {'id': 'grafana', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 3000}
-        self.assertEqual(([], []), hfw.users_report(auto, self.ruleset_for(auto, ssh, grafana)))
+        self.assertEqual(([], []), hfw.auto_report(auto, self.ruleset_for(auto, ssh, grafana), LOCAL))
         # a derived allow with the same id never counts as the operator's rule
         derived_only = {'rules': [{'id': 'auto-dashboard.grafana', 'source': '10.0.1.0/24', 'dest': '0.0.0.0/0',
                                    'proto': 'tcp', 'port': 3000}]}
-        self.assertEqual(['auto-dashboard.grafana'], [w.split(' ')[1] for w in hfw.users_report(auto, derived_only)[0]])
+        self.assertEqual(['auto-dashboard.grafana'], [w.split(' ')[1] for w in hfw.auto_report(auto, derived_only, LOCAL)[0]])
 
     def test_a_peers_and_users_endpoint_only_components_reach_is_a_note_not_a_warning(self):
         auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users')])
         ssh = {'id': 'ssh', 'source': '10.0.0.0/24', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 22}
-        warnings, notes = hfw.users_report(auto, self.ruleset_for(auto, ssh))
+        warnings, notes = hfw.auto_report(auto, self.ruleset_for(auto, ssh), LOCAL)
         self.assertEqual([], warnings)
         self.assertEqual(1, len(notes), notes)
         # worded so that it cannot be read as "nobody can reach it"
@@ -2838,13 +2952,13 @@ class DerivedAllows(unittest.TestCase):
         self.assertNotIn('nobody', notes[0])
         # an operator rule for the proto and port closes the note
         users = {'id': 'oidc', 'source': '10.7.0.0/16', 'dest': '192.0.2.5/32', 'proto': 'tcp', 'port': 8080}
-        self.assertEqual(([], []), hfw.users_report(auto, self.ruleset_for(auto, ssh, users)))
+        self.assertEqual(([], []), hfw.auto_report(auto, self.ruleset_for(auto, ssh, users), LOCAL))
 
     def test_a_peers_and_users_endpoint_nothing_opens_is_the_warning(self):
         # no host holds a consuming role: no derived allow exists, so nobody can reach it
         auto = auto_input(flows=[flow('auto-keycloak.oidc', 'tcp', 8080, 'peers-and-users', roles=('nobody',))],
                           members={'fleet': ['hub', 'a', 'b'], 'nobody': []})
-        warnings, notes = hfw.users_report(auto, self.ruleset_for(auto))
+        warnings, notes = hfw.auto_report(auto, self.ruleset_for(auto), LOCAL)
         self.assertEqual([], notes)
         self.assertEqual(1, len(warnings), warnings)
         self.assertIn('nobody can reach it', warnings[0])
@@ -2853,9 +2967,9 @@ class DerivedAllows(unittest.TestCase):
         auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users', port_var='grafana_port')],
                           ports={'grafana_port': 3001})
         operator = {'id': 'g', 'source': '0.0.0.0/0', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 3000}
-        self.assertEqual(1, len(hfw.users_report(auto, self.ruleset_for(auto, operator))[0]))
+        self.assertEqual(1, len(hfw.auto_report(auto, self.ruleset_for(auto, operator), LOCAL)[0]))
         operator['port'] = 3001
-        self.assertEqual(([], []), hfw.users_report(auto, self.ruleset_for(auto, operator)))
+        self.assertEqual(([], []), hfw.auto_report(auto, self.ruleset_for(auto, operator), LOCAL))
 
     def test_auto_diff_counts_exactly_and_lists_a_bounded_sample(self):
         def rules(*sources, ident='auto-x.y'):
@@ -2922,6 +3036,334 @@ class DerivedAllows(unittest.TestCase):
         self.assertEqual(derived(one), derived(two))
 
 
+class ConditionsAndScopes(unittest.TestCase):
+    """The conditions, group selectors and operator scope of docs/verification/host-firewall.md section 1.8.
+
+    Each case has one input that fires the condition and one that does not; a value of the wrong
+    type is refused by name, never read as "unset" (merge gate round 3, class B).
+    """
+
+    RELP = condition('siem_receiver_relp_enabled', value=True, unset=False)
+    PLAIN = condition('siem_receiver_relp_enabled', value=False, unset=False)
+    TOPOLOGY = condition('freeipa_client_topology_mode', 'notEquals', 'string', 'single', 'auto', allowed=['auto', 'single', 'ha'])
+    TARGETS = condition('node_exporter_targets', 'empty', 'stringList', unset_when='empty', otherwise='warn')
+    STORE_URL = condition('pilot_access_gateway_recording_session_store_url', 'nonEmpty', 'string', unset_when='empty')
+
+    def rules(self, **kwargs):
+        return [(r[0], r[1], r[4]) for r in derived(auto_input(**kwargs))[0]]
+
+    def test_a_provider_side_condition_gates_the_endpoint_silently(self):
+        relp = flow('auto-log-server.relp', port=20514, when=[self.RELP])
+        plain = flow('auto-log-server.syslog', when=[self.PLAIN])
+        for name, hub_vars, want_relp, want_plain in (
+                ('unset is the contract default (RELP off)', None, False, True),
+                ('RELP on', True, True, False),
+                ('RELP explicitly off', False, False, True),
+                ('yes is a boolean', 'yes', True, False),
+                ('text false', 'false', False, True)):
+            with self.subTest(name):
+                ports = {} if hub_vars is None else {'siem_receiver_relp_enabled': hub_vars}
+                got = {r[0] for r in derived(auto_input(flows=[relp, plain], ports=ports))[0]}
+                self.assertEqual(want_relp, 'auto-log-server.relp' in got, got)
+                self.assertEqual(want_plain, 'auto-log-server.syslog' in got, got)
+
+    def test_a_provider_side_condition_refuses_what_is_not_the_inputs_type(self):
+        relp = flow('auto-log-server.relp', port=20514, when=[self.RELP])
+        for value in ('garbage', '', None, 2, [], {}, 1.5):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(hfw.Refused, 'this host \\(hub\\): siem_receiver_relp_enabled is .*not a boolean'):
+                    derived(auto_input(flows=[relp], ports={'siem_receiver_relp_enabled': value}))
+
+    def test_a_consumer_side_condition_selects_which_consumer_hosts_are_sources(self):
+        topology = flow('auto-freeipa-server-replica.ldap', 'tcp', 389,
+                        consumers=[consumer(('fleet',), when=[self.TOPOLOGY])])
+        for name, mode, want in (('unset is auto', None, ['10.0.1.10/31']),
+                                 ('auto', 'auto', ['10.0.1.10/31']),
+                                 ('ha', 'ha', ['10.0.1.10/31']),
+                                 ('single: the primary only, no replica is contacted', 'single', [])):
+            with self.subTest(name):
+                given = {} if mode is None else {'a': {'freeipa_client_topology_mode': mode},
+                                                 'b': {'freeipa_client_topology_mode': mode}}
+                self.assertEqual(want, [r[1] for r in derived(auto_input(flows=[topology], given=given))[0]])
+        # host b says single, host a says nothing: only a is a source
+        given = {'b': {'freeipa_client_topology_mode': 'single'}}
+        self.assertEqual(['10.0.1.10/32'], [r[1] for r in derived(auto_input(flows=[topology], given=given))[0]])
+
+    def test_a_closed_set_input_refuses_every_other_value(self):
+        topology = flow('auto-freeipa-server-replica.ldap', 'tcp', 389,
+                        consumers=[consumer(('fleet',), when=[self.TOPOLOGY])])
+        for value in ('SINGLE', '', 'other', False, 0, [], None, 1):
+            with self.subTest(value=value):
+                given = {'a': {'freeipa_client_topology_mode': value}}
+                with self.assertRaisesRegex(hfw.Refused, 'host a: freeipa_client_topology_mode is '):
+                    derived(auto_input(flows=[topology], given=given))
+
+    def test_an_explicit_target_list_derives_nothing_and_warns_on_the_provider(self):
+        metrics = flow('auto-host-monitoring.metrics', 'tcp', 9100, consumers=[consumer(('fleet',), component='prometheus', when=[self.TARGETS])])
+        for name, value in (('unset', None), ('empty list', []), ('null', 'null'), ('empty string', '')):
+            with self.subTest(name):
+                given = {} if value is None else {'a': {'node_exporter_targets': None if value == 'null' else value},
+                                                  'b': {'node_exporter_targets': None if value == 'null' else value}}
+                auto = auto_input(flows=[metrics], given=given)
+                rules, _, warnings, _ = hfw.auto_derive(auto, LOCAL)
+                self.assertEqual(['10.0.1.10/31'], [r[1] for r in rules])
+                self.assertEqual([], warnings)
+        given = {'a': {'node_exporter_targets': ['10.0.1.77:9100']}}
+        rules, _, warnings, _ = hfw.auto_derive(auto_input(flows=[metrics], given=given), LOCAL)
+        self.assertEqual(['10.0.1.11/32'], [r[1] for r in rules])
+        self.assertEqual([hfw.T_EXPLICIT.format(
+            flow='auto-host-monitoring.metrics', proto='tcp', port=9100, component='prometheus', host='a',
+            addr='10.0.1.10', input='node_exporter_targets')], warnings)
+        # the explicit list wins on a host that is not the provider too, silently
+        rules, _, warnings, _ = hfw.auto_derive(auto_input(flows=[dict(metrics, provider=False)], given=given), LOCAL)
+        self.assertEqual(([], []), (list(rules), warnings))
+
+    def test_a_list_input_that_is_not_a_list_of_strings_is_refused(self):
+        metrics = flow('auto-host-monitoring.metrics', 'tcp', 9100, consumers=[consumer(('fleet',), when=[self.TARGETS])])
+        for value in ('a:9100', False, 0, {'a': 1}, [1], 7):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(hfw.Refused, 'host a: node_exporter_targets is .*not a list of strings'):
+                    derived(auto_input(flows=[metrics], given={'a': {'node_exporter_targets': value}}))
+
+    def test_a_non_empty_url_input_is_the_condition_and_empty_means_unset(self):
+        ingest = flow('auto-pilot-session-store.session-store-ingest', 'tcp', 18443,
+                      consumers=[consumer(('fleet',), component='pilot-access-gateway', when=[self.STORE_URL])])
+        for name, given, want in (('unset', {}, 0), ('empty', {'a': {'pilot_access_gateway_recording_session_store_url': ''},
+                                                              'b': {'pilot_access_gateway_recording_session_store_url': None}}, 0),
+                                  ('a url on a', {'a': {'pilot_access_gateway_recording_session_store_url': 'https://s:18443'}}, 1)):
+            with self.subTest(name):
+                self.assertEqual(want, len(derived(auto_input(flows=[ingest], given=given))[0]))
+        with self.assertRaisesRegex(hfw.Refused, 'pilot_access_gateway_recording_session_store_url is bool False, not a string'):
+            derived(auto_input(flows=[ingest], given={'a': {'pilot_access_gateway_recording_session_store_url': False}}))
+
+    def test_a_group_input_selects_the_provider_hosts_the_consumer_connects_to(self):
+        store = consumer(('fleet',), 'group-input', 'thanos-query', input='thanos_query_store_group',
+                         unset_when='undefined', unset_value='prometheus')
+        sidecar = flow('auto-prometheus.sidecar', 'tcp', 10901, provider=False, consumers=[store])
+        groups = {'prometheus': ['hub'], 'edge': ['other']}
+        # the default group is prometheus: the hub is in it, so every consumer host is a source
+        self.assertEqual(['10.0.1.10/31'], [r[1] for r in derived(auto_input(flows=[sidecar], groups=groups))[0]])
+        # a consumer that names another group connects to that group's hosts only
+        named = {'a': {'thanos_query_store_group': 'edge'}, 'b': {'thanos_query_store_group': 'edge'}}
+        self.assertEqual([], list(derived(auto_input(flows=[sidecar], groups=groups, given=named))[0]))
+        mixed = {'a': {'thanos_query_store_group': 'edge'}}
+        self.assertEqual(['10.0.1.11/32'], [r[1] for r in derived(auto_input(flows=[sidecar], groups=groups, given=mixed))[0]])
+        # a group nobody is in derives nothing, silently
+        gone = {'a': {'thanos_query_store_group': 'no-such-group'}, 'b': {'thanos_query_store_group': 'no-such-group'}}
+        self.assertEqual([], list(derived(auto_input(flows=[sidecar], groups=groups, given=gone))[0]))
+        # "" is a value in undefined mode (the playbook default does not replace it): group "" has no hosts
+        blank = {'a': {'thanos_query_store_group': ''}, 'b': {'thanos_query_store_group': ''}}
+        self.assertEqual([], list(derived(auto_input(flows=[sidecar], groups=groups, given=blank))[0]))
+        for value in (False, 0, [], ['prometheus']):
+            with self.subTest(value=value):
+                bad = {'a': {'thanos_query_store_group': value}}
+                with self.assertRaisesRegex(hfw.Refused, 'host a: thanos_query_store_group is .*not a group name'):
+                    derived(auto_input(flows=[sidecar], groups=groups, given=bad))
+
+    def test_a_group_input_flow_is_derived_on_a_host_that_holds_no_provider_role(self):
+        # the target set is whatever the consumer is configured to connect to (D1): the host is in the
+        # named group but is not a prometheus host
+        store = consumer(('fleet',), 'group-input', 'thanos-query', input='thanos_query_store_group',
+                         unset_when='undefined', unset_value='prometheus')
+        sidecar = flow('auto-prometheus.sidecar', 'tcp', 10901, provider=False, consumers=[store])
+        named = {'a': {'thanos_query_store_group': 'edge'}}
+        got = derived(auto_input(flows=[sidecar], groups={'prometheus': [], 'edge': ['hub']}, given=named))[0]
+        self.assertEqual(['10.0.1.10/32'], [r[1] for r in got])
+
+    def operator_fleet(self, hosts=('gw1',), addresses=None):
+        why = 'when this host is a transport target in the gateway portal scope'
+        policy_flow = flow('auto-pilot-access-target-policy.ssh', 'tcp', 22, 'peers-and-users', roles=(),
+                           consumers=[consumer(('gw',), 'operator', 'pilot-access-gateway', why=why)])
+        return auto_input(flows=[policy_flow], me='t1', members={'gw': list(hosts), 'tp': ['t1']},
+                          addresses=addresses or {'gw1': '192.0.2.5', 't1': '10.5.0.9'})
+
+    def management(self, source='10.0.0.0/24', port=22):
+        return {'id': 'ssh', 'source': source, 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': port}
+
+    def report(self, auto, *operator):
+        return hfw.auto_report(auto, {'rules': list(operator), 'bridges': []}, ['10.5.0.9'])
+
+    def test_an_operator_scope_derives_nothing_and_the_preview_names_the_missing_rule(self):
+        auto = self.operator_fleet()
+        self.assertEqual([], list(derived(auto, ['10.5.0.9'])[0]))
+        warnings, notes = self.report(auto, self.management())
+        want = hfw.T_OPERATOR.format(
+            flow='auto-pilot-access-target-policy.ssh', proto='tcp', port=22, component='pilot-access-gateway', host='gw1',
+            addr='192.0.2.5', why='when this host is a transport target in the gateway portal scope')
+        self.assertEqual([want], warnings)
+        self.assertEqual([], notes)
+        self.assertIn('gw1 (192.0.2.5) connects to this host when this host is a transport target', want)
+        self.assertIn('no rule in the policy allows 192.0.2.5 on tcp/22', want)
+
+    def test_an_operator_rule_that_covers_the_gateway_closes_the_warning_and_only_that_rule_does(self):
+        auto = self.operator_fleet()
+        covers = {'id': 'gw', 'source': '192.0.2.5/32', 'dest': '0.0.0.0/0', 'proto': 'tcp', 'port': 22}
+        self.assertEqual(([], []), self.report(auto, covers))
+        # a management rule whose source network contains the gateway counts: it allows it already
+        self.assertEqual(([], []), self.report(auto, self.management('192.0.2.0/24')))
+        # another host, another port and another protocol do not
+        for name, rule in (('another host', dict(covers, source='192.0.2.6/32')),
+                           ('another port', dict(covers, port=2222)),
+                           ('another protocol', dict(covers, proto='udp'))):
+            with self.subTest(name):
+                warnings, _ = self.report(auto, rule)
+                self.assertEqual(1, len(warnings), warnings)
+                self.assertIn('no rule in the policy allows 192.0.2.5 on tcp/22', warnings[0])
+        # a derived allow of the same id never counts as the operator's rule
+        warnings, _ = hfw.auto_report(auto, {'rules': [dict(covers, id='auto-pilot-access-target-policy.ssh')], 'bridges': []},
+                                      ['10.5.0.9'])
+        self.assertEqual(1, len(warnings))
+
+    def test_every_gateway_host_is_named_once_and_no_gateway_means_no_warning(self):
+        warnings, _ = self.report(self.operator_fleet(('gw1', 'gw2'), {'gw1': '192.0.2.5', 'gw2': '192.0.2.6', 't1': '10.5.0.9'}))
+        self.assertEqual(2, len(warnings), warnings)
+        self.assertEqual({'gw1', 'gw2'}, {'gw1' if 'gw1 (' in w else 'gw2' for w in warnings})
+        # a provider host with no gateway in the inventory has nothing to warn about, only the old
+        # "no host holds a consuming role" words for the endpoint people reach
+        warnings, _ = self.report(self.operator_fleet(()))
+        self.assertTrue(all('nobody can reach it' in w for w in warnings), warnings)
+
+    def test_a_gateway_with_an_invalid_source_address_is_refused(self):
+        auto = self.operator_fleet()
+        auto['hosts'][[h[0] for h in auto['hosts']].index('gw1')][1]['host_firewall_source_address'] = False
+        with self.assertRaisesRegex(hfw.Refused, 'host gw1 has no usable source address: host_firewall_source_address is bool False'):
+            self.report(auto)
+
+    def test_an_operator_scope_is_not_evaluated_on_a_host_that_provides_nothing(self):
+        auto = self.operator_fleet()
+        auto['flows'][0]['provider'] = False
+        self.assertEqual(([], []), self.report(auto))
+
+    def test_a_consumer_condition_gates_an_operator_scope_too(self):
+        auto = self.operator_fleet()
+        auto['flows'][0]['consumers'][0]['when'] = [condition('pilot_access_gateway_transport_enabled', value=True, unset=False)]
+        self.assertEqual([], [w for w in self.report(auto)[0] if 'connects to this host' in w])
+        gw = auto['hosts'][[h[0] for h in auto['hosts']].index('gw1')][1]
+        gw['pilot_access_gateway_transport_enabled'] = True
+        self.assertEqual(1, len([w for w in self.report(auto)[0] if 'connects to this host' in w]))
+
+
+class LoginProbeSelection(unittest.TestCase):
+    """probe_targets mirrors login-probe-apply.yml; internal/spec runs the real playbook on the same
+    inventories (TestRegression_FirewallLoginProbeSelectionMatchesTheProbe)."""
+
+    SELECTOR = {'target_group_unset': 'freeipa-client', 'ssh_port_unset': 22, 'domain_unset': 'ipa.example'}
+
+    def targets(self, probe=None, names=('p1', 'web01', 'web02'), groups=None, probe_hosts=None):
+        auto = auto_input(groups={'freeipa-client': ['web01', 'web02']} if groups is None else groups,
+                          names=list(names), probe_hosts=probe_hosts or {})
+        return hfw.probe_targets(dict({'name': 'p1'}, **(probe or {})), auto, self.SELECTOR)
+
+    def test_the_default_is_every_host_of_the_default_group_on_port_22(self):
+        self.assertEqual(([('web01', 22), ('web02', 22)], []), self.targets())
+
+    def test_an_explicit_entry_selects_exactly_the_host_it_names(self):
+        for entry, want in (('web01=web01.ipa.example', [('web01', 22)]),
+                            ('web01=web01', [('web01', 22)]),
+                            ('x=WEB01.IPA.EXAMPLE', [('web01', 22)]),
+                            ('web01=web01.ipa.example:2222', [('web01', 2222)])):
+            with self.subTest(entry):
+                self.assertEqual((want, []), self.targets({'login_probe_targets': [entry]}))
+
+    def test_an_entry_with_no_inventory_host_derives_nothing_and_warns_never_the_whole_group(self):
+        for entry in ('ghost=ghost.ipa.example', 'x=203.0.113.9', 'web=10.0.0.5'):
+            with self.subTest(entry):
+                mapped, warnings = self.targets({'login_probe_targets': [entry]})
+                self.assertEqual([], mapped)
+                self.assertEqual([hfw.T_UNMAPPED.format(probe='p1', entry=entry, proto='tcp', port=22, domain='ipa.example')], warnings)
+        # an IP literal is never matched against ansible_host (the connection address is not an identity)
+        auto = auto_input(groups={'freeipa-client': ['web01']}, names=['p1', 'web01'], given={'web01': {'ansible_host': '10.0.1.10'}})
+        mapped, warnings = hfw.probe_targets({'name': 'p1', 'login_probe_targets': ['w=10.0.1.10']}, auto, self.SELECTOR)
+        self.assertEqual(([], 1), (mapped, len(warnings)))
+
+    def test_an_entry_two_hosts_match_is_ambiguous_and_derives_nothing(self):
+        mapped, warnings = self.targets({'login_probe_targets': ['w=shared.ipa.example']}, names=('p1', 'web01', 'web02'),
+                                        probe_hosts={'web01': 'shared.ipa.example', 'web02': 'SHARED.ipa.example'})
+        self.assertEqual([], mapped)
+        self.assertEqual([hfw.T_AMBIGUOUS.format(probe='p1', entry='w=shared.ipa.example', hosts='web01, web02')], warnings)
+
+    def test_login_probe_host_is_a_name_an_entry_can_use(self):
+        mapped, _ = self.targets({'login_probe_targets': ['w=front.example.net']}, probe_hosts={'web02': 'front.example.net'})
+        self.assertEqual([('web02', 22)], mapped)
+
+    def test_exclusions_remove_entries_by_name_or_host_before_mapping(self):
+        entries = ['web01=web01.ipa.example', 'web02=web02.ipa.example']
+        self.assertEqual([('web02', 22)], self.targets({'login_probe_targets': entries, 'login_probe_exclude_targets': ['web01']})[0])
+        self.assertEqual([('web01', 22)], self.targets({'login_probe_targets': entries, 'login_probe_exclude_targets': 'WEB02.ipa.example'})[0])
+        self.assertEqual([('web02', 22)], self.targets({'login_probe_exclude_targets': ['web01']})[0])
+
+    def test_a_bad_entry_or_a_bad_inventory_name_is_what_the_probe_refuses_so_nothing_is_derived(self):
+        mapped, warnings = self.targets({'login_probe_targets': ['web01=web01.ipa.example', 'Bad Entry']})
+        self.assertEqual(([], [hfw.T_BADENTRY.format(probe='p1', entry='Bad Entry')]), (mapped, warnings))
+        # the entry format is the playbook's exactly: a lower-case name, an FQDN that starts alphanumeric, a port of up to 5 digits
+        for entry in ('Web01=web01.ipa.example', 'web01=-web01.ipa.example', 'web01=web01.ipa.example:123456', 'web01=web01_x', '=web01.ipa.example',
+                      'web01=web01.ipa.example:', ' web01=web01.ipa.example'):
+            with self.subTest(entry=entry):
+                self.assertEqual(([], [hfw.T_BADENTRY.format(probe='p1', entry=entry)]),
+                                 self.targets({'login_probe_targets': [entry]}))
+        mapped, warnings = self.targets(groups={'freeipa-client': ['web01', 'Web02']})
+        self.assertEqual(([], [hfw.T_BADNAMES.format(probe='p1', group='freeipa-client', names='Web02')]), (mapped, warnings))
+        self.assertEqual(([], [hfw.T_EMPTYGROUP.format(probe='p1', group='freeipa-client')]), self.targets(groups={}))
+        mapped, warnings = self.targets({'login_probe_targets': ['a=web01.ipa.example:99999']})
+        self.assertEqual(([], [hfw.T_PORT.format(probe='p1', entry='a=web01.ipa.example:99999', port=99999)]), (mapped, warnings))
+
+    def test_the_group_and_port_inputs_move_the_selection(self):
+        self.assertEqual([('web03', 2200)], self.targets(
+            {'login_probe_target_group': 'linux', 'login_probe_ssh_port': 2200}, groups={'linux': ['web03']})[0])
+        self.assertEqual([('web01', 22), ('web02', 22)], self.targets({'login_probe_target_group': ''})[0])
+        self.assertEqual([('web01', 22)], self.targets({'login_probe_targets': ['a=web01', 'b=nobody.x'],
+                                                        'login_probe_ssh_port': ''})[0])
+
+    def test_a_value_the_probe_playbook_would_coerce_is_refused_by_name(self):
+        for key, value, pattern in (
+                ('login_probe_ssh_port', 0, 'login_probe_ssh_port is 0'),
+                ('login_probe_ssh_port', 'abc', 'login_probe_ssh_port is str'),
+                ('login_probe_ssh_port', False, 'login_probe_ssh_port is bool'),
+                ('login_probe_ssh_port', 70000, 'login_probe_ssh_port is 70000'),
+                ('login_probe_targets', False, 'login_probe_targets is bool'),
+                ('login_probe_targets', 'web01=x', 'login_probe_targets is str'),
+                ('login_probe_target_group', 5, 'login_probe_target_group is int'),
+                ('login_probe_target_group', False, 'login_probe_target_group is bool'),
+                ('freeipa_domain', 5, 'freeipa_domain is int'),
+                ('login_probe_exclude_targets', 5, 'login_probe_exclude_targets is int')):
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(hfw.Refused, 'login-probe host p1: ' + pattern):
+                    self.targets({key: value})
+        with self.assertRaisesRegex(hfw.Refused, 'host web01: login_probe_host is bool False, not a host name'):
+            self.targets({'login_probe_targets': ['a=web01']}, probe_hosts={'web01': False})
+
+    def derive_on(self, me, auto):
+        rules, _, warnings, _ = hfw.auto_derive(auto, ['10.5.0.9'])
+        return sorted(r[1] for r in rules), warnings
+
+    def test_only_the_selected_hosts_get_an_allow_from_the_probe_host(self):
+        probe_flow = flow('auto-freeipa-client.ssh', 'tcp', 22, 'peers-and-users', provider=False, roles=(),
+                          consumers=[consumer(('probe',), 'login-probe-targets', 'login-probe', selector=self.SELECTOR)])
+        for me, want in (('web01', ['192.0.2.30/32']), ('web02', [])):
+            with self.subTest(me):
+                auto = auto_input(flows=[probe_flow], me=me, members={'probe': ['p1']},
+                                  addresses={'p1': '192.0.2.30', 'web01': '10.0.1.1', 'web02': '10.0.1.2'},
+                                  groups={'freeipa-client': ['web01', 'web02']}, names=['p1', 'web01', 'web02'],
+                                  probes=[{'name': 'p1', 'login_probe_targets': ['web01=web01.ipa.example']}])
+                self.assertEqual((want, []), self.derive_on(me, auto))
+
+    def test_the_warnings_reach_every_host_and_a_probe_host_is_never_its_own_source(self):
+        probe_flow = flow('auto-freeipa-client.ssh', 'tcp', 22, 'peers-and-users', provider=False, roles=(),
+                          consumers=[consumer(('probe',), 'login-probe-targets', 'login-probe', selector=self.SELECTOR)])
+        for me in ('p1', 'web01', 'unrelated'):
+            with self.subTest(me):
+                auto = auto_input(flows=[probe_flow], me=me, members={'probe': ['p1']},
+                                  addresses={'p1': '192.0.2.30'}, groups={'freeipa-client': ['p1']},
+                                  names=['p1', 'web01', 'unrelated'],
+                                  probes=[{'name': 'p1', 'login_probe_targets': ['ghost=ghost.ipa.example']}])
+                rules, warnings = self.derive_on(me, auto)
+                self.assertEqual([], rules)
+                self.assertEqual(1, len(warnings), warnings)
+        auto = auto_input(flows=[probe_flow], me='p1', members={'probe': ['p1']}, addresses={'p1': '192.0.2.30'},
+                          groups={'freeipa-client': ['p1']}, names=['p1'], probes=[{'name': 'p1'}])
+        self.assertEqual(([], []), self.derive_on('p1', auto))
+
+
 class DerivedAllowsOnHost(OnHost):
     def request_with(self, auto=None, policy=POLICY, **more):
         return self.request(policy, auto=auto_input() if auto is None else auto, **more)
@@ -2977,6 +3419,38 @@ class DerivedAllowsOnHost(OnHost):
                 with self.assertRaisesRegex(hfw.Refused, 'no rule explicitly allows the management SSH session'):
                     call(self.request_with(auto, POLICY_SSH_ONLY.replace('services: [ssh]', 'services: [web]')))
                 self.assert_untouched()
+
+    def operator_auto(self, gateway='10.7.0.5'):
+        why = "when this host is a transport target in the gateway's portal scope"
+        policy_flow = flow('auto-pilot-access-target-policy.ssh', 'tcp', 22, 'peers-and-users', roles=(),
+                           consumers=[consumer(('gw',), 'operator', 'pilot-access-gateway', why=why)])
+        return auto_input(flows=[policy_flow], me='hub', members={'gw': ['gw1'], 'tp': ['hub']},
+                          addresses={'gw1': gateway, 'hub': '192.0.2.5'})
+
+    def test_an_operator_relation_derives_no_rule_and_the_plan_names_the_missing_one(self):
+        auto = self.operator_auto()
+        plan = hfw.plan(self.request_with(auto))
+        self.assertEqual(0, plan['auto_rules']['count'])
+        want = hfw.T_OPERATOR.format(
+            flow='auto-pilot-access-target-policy.ssh', proto='tcp', port=22, component='pilot-access-gateway', host='gw1',
+            addr='10.7.0.5', why="when this host is a transport target in the gateway's portal scope")
+        self.assertIn(want, plan['warnings'])
+        self.assertFalse([r for r in plan['rules'] if '10.7.0.5' in r])
+        # the policy that allows the gateway closes the warning; one for another address does not
+        for source, closed in (('10.7.0.5', True), ('10.7.0.0/24', True), ('10.7.0.6', False)):
+            with self.subTest(source=source):
+                kind = 'cidrs' if '/' in source else 'hosts'
+                policy = POLICY.replace('node: {hosts: [192.0.2.5]}',
+                                        'node: {hosts: [192.0.2.5]}\n  gw: {%s: [%s]}' % (kind, source)
+                                        ).replace('allow:\n', 'allow:\n  - {id: gw, from: [gw], to: [node], services: [ssh]}\n')
+                plan = hfw.plan(self.request_with(auto, policy))
+                self.assertEqual(not closed, want in plan['warnings'], plan['warnings'])
+        # an invalid source address on the gateway is refused, not skipped
+        bad = self.operator_auto()
+        [h for h in bad['hosts'] if h[0] == 'gw1'][0][1]['host_firewall_source_address'] = 0
+        with self.assertRaisesRegex(hfw.Refused, 'host gw1 has no usable source address: host_firewall_source_address is int 0'):
+            hfw.plan(self.request_with(bad))
+        self.assert_untouched()
 
     def test_users_endpoint_warning_reaches_the_plan(self):
         auto = auto_input(flows=[flow('auto-dashboard.grafana', 'tcp', 3000, 'users')])

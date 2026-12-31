@@ -201,3 +201,57 @@ func TestFlowTableCarriesTheConnectionsAPlaybookMakesNatively(t *testing.T) {
 		}
 	}
 }
+
+// TestFlowTableCarriesTheScopeAndConditionsOfTheNarrowedFlows (kjelly/pilot#660, merge-gate
+// round 3): the flows the gate found broader than the real connection carry the narrowing in the
+// table, and the two that cannot be derived say so.
+func TestFlowTableCarriesTheScopeAndConditionsOfTheNarrowedFlows(t *testing.T) {
+	table := Build(loadComponents(t))
+	if table.SchemaVersion != 2 {
+		t.Fatalf("schema_version = %d, want 2", table.SchemaVersion)
+	}
+	consumerOf := func(id, component string) (Endpoint, Consumer) {
+		for _, endpoint := range table.Endpoints {
+			if endpoint.ID != id {
+				continue
+			}
+			for _, consumer := range endpoint.Consumers {
+				if consumer.Component == component {
+					return endpoint, consumer
+				}
+			}
+		}
+		t.Fatalf("no %s consumer %s in the table", id, component)
+		return Endpoint{}, Consumer{}
+	}
+	if _, c := consumerOf("auto-freeipa-client.ssh", "login-probe"); c.Scope != "login-probe-targets" || c.Selector == nil || c.Selector.SSHPortUnset != 22 {
+		t.Errorf("login-probe ssh consumer = %+v, want scope login-probe-targets with a selector whose unset port is 22", c)
+	}
+	if _, c := consumerOf("auto-pilot-access-target-policy.ssh", "pilot-access-gateway"); c.Scope != "operator" || strings.TrimSpace(c.Why) == "" {
+		t.Errorf("gateway -> target-policy consumer = %+v, want scope operator with a reason", c)
+	}
+	if _, c := consumerOf("auto-pam-oidc-sshd.backchannelLogout", "keycloak"); c.Scope != "role" {
+		t.Errorf("keycloak -> pam-oidc-sshd consumer = %+v, want the decided role x role allow (7291)", c)
+	}
+	if _, c := consumerOf("auto-prometheus.sidecar", "thanos-query"); c.Scope != "group-input" || c.Input != "thanos_query_store_group" || c.UnsetValue != "prometheus" {
+		t.Errorf("thanos-query -> prometheus consumer = %+v, want a group-input scope on thanos_query_store_group defaulting to prometheus", c)
+	}
+	if e, _ := consumerOf("auto-log-server.relp", "audit-log-forwarding"); len(e.When) != 1 || e.When[0].Input != "siem_receiver_relp_enabled" || e.When[0].Value != true {
+		t.Errorf("log-server relp endpoint when = %+v, want siem_receiver_relp_enabled equals true", e.When)
+	}
+	if _, c := consumerOf("auto-agent-controller.webhook", "alertmanager"); len(c.When) != 1 || c.When[0].Input != "alertmanager_forward_to_agent_controller" {
+		t.Errorf("alertmanager -> agent-controller consumer when = %+v, want alertmanager_forward_to_agent_controller", c.When)
+	}
+	// freeipa-dns-client reaches the DNS endpoints only: the other freeipa-server endpoints are
+	// not a connection it makes
+	for _, endpoint := range table.Endpoints {
+		if !strings.HasPrefix(endpoint.ID, "auto-freeipa-server.") {
+			continue
+		}
+		for _, consumer := range endpoint.Consumers {
+			if consumer.Component == "freeipa-dns-client" && endpoint.ID != "auto-freeipa-server.dnsTcp" && endpoint.ID != "auto-freeipa-server.dnsUdp" {
+				t.Errorf("freeipa-dns-client is a consumer of %s, which it does not connect to", endpoint.ID)
+			}
+		}
+	}
+}

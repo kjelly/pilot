@@ -352,6 +352,9 @@ type Dependency struct {
 	// Explicitly include this managed provider in the consumer's approved
 	// apply plan. Ordinary endpoint bindings retain their existing behavior.
 	ApplyBeforeConsumer bool `yaml:"applyBeforeConsumer"`
+	// Firewall says how the host firewall derives the allows of the flows this
+	// dependency produces; only a providerEndpoint dependency may carry it.
+	Firewall *FlowFirewall `yaml:"firewall"`
 }
 
 // Binding maps a provider endpoint to one component input.
@@ -430,6 +433,9 @@ type Endpoint struct {
 	// empty means AudiencePeers.
 	Audience    string       `yaml:"audience"`
 	AutoPublish *AutoPublish `yaml:"autoPublish"`
+	// Firewall holds the provider-side conditions under which the endpoint is
+	// listening at all (a listener only a setting turns on).
+	Firewall *EndpointFirewall `yaml:"firewall"`
 }
 
 // Endpoint audiences. They decide what the host firewall and the network
@@ -491,6 +497,8 @@ type Connect struct {
 	Component string   `yaml:"component"`
 	Endpoints []string `yaml:"endpoints"`
 	Reason    string   `yaml:"reason"`
+	// Firewall says how the host firewall derives the allows of this connection.
+	Firewall *FlowFirewall `yaml:"firewall"`
 }
 
 // AutoPublish declares whether an http/https endpoint is a candidate for the
@@ -862,6 +870,9 @@ func validateLocal(contract Contract) error {
 		return err
 	}
 	if err := validateConnects(contract.ID, contract.Connects); err != nil {
+		return err
+	}
+	if err := validateFirewall(contract); err != nil {
 		return err
 	}
 	if err := validateDiagnostics(contract.Diagnostics, contract.Endpoints, contract.Specs, contract.GroupVars); err != nil {

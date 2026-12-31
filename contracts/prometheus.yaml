@@ -15,10 +15,23 @@ dependencies:
   - {component: docker, required: true, relation: sameHosts}
   - {component: seaweedfs-s3, required: true, relation: providerEndpoint}
   - {component: alertmanager, required: true, relation: providerEndpoint}
-  - {component: host-monitoring, required: false, relation: providerEndpoint,
-     reason: "genuinely optional forever, not just deferred — a site can validly have zero node_exporter hosts; scrape targets auto-expand from the host-monitoring group when present (see docs/verification/prometheus.md §1.5)"}
-  - {component: dcgm-exporter, required: false, relation: providerEndpoint,
-     reason: "genuinely optional forever, not just deferred — a site can validly have zero GPU hosts; scrape targets auto-expand from the dcgm-exporter group when present (see docs/verification/prometheus.md §1.5, C16-C19)"}
+  # The scrape targets auto-expand from the provider group only while the explicit list is empty
+  # (prometheus-apply.yml `node_exporter_targets | default([], true)`); an explicit list is a set of
+  # addresses the firewall does not map to hosts, so it derives nothing and warns.
+  - component: host-monitoring
+    required: false
+    relation: providerEndpoint
+    reason: "genuinely optional forever, not just deferred — a site can validly have zero node_exporter hosts; scrape targets auto-expand from the host-monitoring group when present (see docs/verification/prometheus.md §1.5)"
+    firewall:
+      when:
+        - {input: node_exporter_targets, operator: empty, unsetWhen: empty, otherwise: warn}
+  - component: dcgm-exporter
+    required: false
+    relation: providerEndpoint
+    reason: "genuinely optional forever, not just deferred — a site can validly have zero GPU hosts; scrape targets auto-expand from the dcgm-exporter group when present (see docs/verification/prometheus.md §1.5, C16-C19)"
+    firewall:
+      when:
+        - {input: dcgm_exporter_targets, operator: empty, unsetWhen: empty, otherwise: warn}
 bindings:
   - input: thanos_s3_target_host
     requiredWhenDependencySelected: true

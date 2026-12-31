@@ -87,6 +87,11 @@ connects:
   - component: freeipa-server-replica
     endpoints: [ldap, kerberosTcp, kerberosUdp, kpasswdUdp, kpasswdTcp, httpBootstrap, https]
     reason: "the client's server pool (tasks/freeipa-server-pool.yml) lists the replicas next to the primary; the endpoints are the ones it already uses on the primary"
+    # freeipa_client_topology_mode single means the primary only (tasks/freeipa-server-pool.yml:
+    # default 'auto', legal values auto|single|ha), so no replica is ever contacted.
+    firewall:
+      when:
+        - {input: freeipa_client_topology_mode, operator: notEquals, value: single, allowed: [auto, single, ha], unsetWhen: undefined, unsetValue: auto}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:

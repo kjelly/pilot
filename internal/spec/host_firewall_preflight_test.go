@@ -594,3 +594,62 @@ func TestRegression_HostFirewallPreviewSaysWhichEndpointsOnlyComponentsReach(t *
 		})
 	}
 }
+
+// G-op (kjelly/pilot#660, merge-gate round 3, P2-A2): the Gateway -> transport target SSH
+// connection is operator policy, not derived: the transport target's sshd decides whether it is
+// reachable from the gateway only through the operator's own scope (FreeIPA hostgroups), which the
+// inventory does not carry. The preview of the target says which rule is missing, and goes quiet
+// once the policy has a rule that allows the gateway; nothing is derived either way, and it never
+// fails or stops the run.
+func TestRegression_HostFirewallPreviewNamesTheOperatorRuleTheGatewayNeeds(t *testing.T) {
+	t.Parallel()
+	const flow = "auto-pilot-access-target-policy.ssh (tcp/22): pilot-access-gateway host n2-a (10.0.1.10) connects to this host"
+	fleet := func(t *testing.T, policy string) map[string]any {
+		inv := hfwPreflightFleet(t, func(_ map[string]map[string]any, groups map[string][]string) {
+			groups["pilot-access-gateway"] = []string{"n2-a"}
+			groups["pilot-access-target-policy"] = []string{"n1-hub"}
+		})
+		if policy != "" {
+			path := filepath.Join(t.TempDir(), "policy.yml")
+			if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			inv["all"].(map[string]any)["children"].(map[string]any)["host-firewall"].(map[string]any)["vars"] = map[string]any{"host_firewall_policy_file": path}
+		}
+		return inv
+	}
+	policyWith := func(extra string) string {
+		return hfwPolicyBody + extra
+	}
+	for _, tc := range []struct {
+		name       string
+		policy     string
+		wantsAlert bool
+	}{
+		{"only the management rule: the preview names the missing rule", "", true},
+		{"a rule for the gateway's address closes it", policyWith("  - {id: gw, from: [gw], to: [any], services: [ssh]}\n"), false},
+		{"a rule for another address does not", policyWith("  - {id: gw, from: [gw], to: [any], services: [ssh]}\n"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy := tc.policy
+			if policy != "" {
+				address := "10.0.1.10"
+				if tc.wantsAlert {
+					address = "10.0.1.77"
+				}
+				policy = strings.Replace(policy, "endpoints:\n", "endpoints:\n  gw: {hosts: ["+address+"]}\n", 1)
+			}
+			run := runHostFirewallPlaybook(t, hfwPlaybookOpts{Inventory: fleet(t, policy)})
+			if run.Failed {
+				t.Fatalf("an operator-policy note failed the run\n%s", run.Output)
+			}
+			if got := strings.Contains(run.Output, flow); got != tc.wantsAlert {
+				t.Errorf("the preview names the gateway rule = %v, want %v\n%s", got, tc.wantsAlert, run.Output)
+			}
+			if tc.wantsAlert && !strings.Contains(run.Output, "no rule in the policy allows 10.0.1.10 on tcp/22") {
+				t.Errorf("the warning does not say which rule is missing:\n%s", run.Output)
+			}
+		})
+	}
+}

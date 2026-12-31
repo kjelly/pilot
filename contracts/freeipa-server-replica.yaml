@@ -43,8 +43,8 @@ endpoints:
   - {name: kerberosUdp, scheme: udp, port: 88}
   - {name: kpasswdUdp, scheme: udp, port: 464}
   - {name: kpasswdTcp, scheme: tcp, port: 464}
-  - {name: dnsTcp, scheme: tcp, port: 53}
-  - {name: dnsUdp, scheme: udp, port: 53}
+  - {name: dnsTcp, scheme: tcp, port: 53, firewall: {when: [{input: freeipa_setup_dns, operator: equals, value: true, unsetWhen: undefined, unsetValue: true}]}}
+  - {name: dnsUdp, scheme: udp, port: 53, firewall: {when: [{input: freeipa_setup_dns, operator: equals, value: true, unsetWhen: undefined, unsetValue: true}]}}
   - {name: httpBootstrap, scheme: http, port: 80}
   - {name: https, scheme: https, port: 443}
 stagePolicy: {variable: stage, default: sandbox}

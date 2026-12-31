@@ -200,9 +200,18 @@ func runHostFirewallPreTasks(t *testing.T, o hfwOpts) hfwRun {
 	return run
 }
 
-// hfwDerive feeds a request's inventory data to the real helper and returns what it
-// derives for a host whose addresses are local, or its refusal.
-func hfwDerive(t *testing.T, request map[string]any, local string) (rules [][]any, ports map[string]any, refused string) {
+// hfwDerived is everything the helper's auto_derive returns for one host.
+type hfwDerived struct {
+	Rules         [][]any        `json:"rules"`
+	Ports         map[string]any `json:"ports"`
+	Warnings      []string       `json:"warnings"`
+	OperatorNeeds [][]any        `json:"operator_needs"`
+	Refused       string         `json:"refused"`
+}
+
+// hfwDeriveAll feeds a request's inventory data to the real helper and returns what it derives for
+// a host whose addresses are local, or its refusal.
+func hfwDeriveAll(t *testing.T, request map[string]any, local string) hfwDerived {
 	t.Helper()
 	script := `
 import importlib.util, json, sys
@@ -211,8 +220,9 @@ hfw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hfw)
 request = json.load(sys.stdin)
 try:
-    rules, ports = hfw.auto_rules(request['auto'], sys.argv[2].split(','))
-    print(json.dumps({'rules': sorted(rules), 'ports': ports}))
+    rules, ports, warnings, needs = hfw.auto_derive(request['auto'], sys.argv[2].split(','))
+    print(json.dumps({'rules': sorted(rules), 'ports': ports, 'warnings': warnings,
+                      'operator_needs': [[n[0]['id'], n[2], str(n[3]), n[4]] for n in needs]}))
 except hfw.Refused as error:
     print(json.dumps({'refused': str(error)}))
 `
@@ -223,14 +233,17 @@ except hfw.Refused as error:
 	if err != nil {
 		t.Fatalf("helper: %v\n%s", err, out)
 	}
-	var result struct {
-		Rules   [][]any        `json:"rules"`
-		Ports   map[string]any `json:"ports"`
-		Refused string         `json:"refused"`
-	}
+	var result hfwDerived
 	if err := json.Unmarshal(out, &result); err != nil {
 		t.Fatalf("helper output %q: %v", out, err)
 	}
+	return result
+}
+
+// hfwDerive is hfwDeriveAll without the warnings.
+func hfwDerive(t *testing.T, request map[string]any, local string) (rules [][]any, ports map[string]any, refused string) {
+	t.Helper()
+	result := hfwDeriveAll(t, request, local)
 	return result.Rules, result.Ports, result.Refused
 }
 
@@ -325,6 +338,20 @@ func autoOf(t *testing.T, run hfwRun, host string) map[string]any {
 	return auto
 }
 
+func flowIDs(auto map[string]any, provided bool) []string {
+	var ids []string
+	for _, f := range auto["flows"].([]any) {
+		flow := f.(map[string]any)
+		if flow["provider"] == provided {
+			ids = append(ids, flow["id"].(string))
+		}
+	}
+	return ids
+}
+
+func providedIDs(auto map[string]any) []string { return flowIDs(auto, true) }
+func selectedIDs(auto map[string]any) []string { return flowIDs(auto, false) }
+
 func sourcesOf(rules [][]any, id string) []string {
 	var out []string
 	for _, rule := range rules {
@@ -345,13 +372,14 @@ func TestRegression_HostFirewallAutoInputComesFromTheInventory(t *testing.T) {
 		t.Fatalf("pre_tasks failed:\n%s", run.Raw)
 	}
 	hub := autoOf(t, run, "hub")
-	flows, _ := hub["flows"].([]any)
-	var ids []string
-	for _, f := range flows {
-		ids = append(ids, f.(map[string]any)["id"].(string))
+	if got := providedIDs(hub); !reflect.DeepEqual(got, []string{"auto-log-server.relp", "auto-log-server.syslog"}) {
+		t.Errorf("hub provides %v, want the log server's two endpoints and nothing else", got)
 	}
-	if !reflect.DeepEqual(ids, []string{"auto-log-server.relp", "auto-log-server.syslog"}) {
-		t.Errorf("hub provides %v, want the log server's two endpoints and nothing else", ids)
+	// the flows whose targets a consumer's inventory inputs select (login-probe, thanos-query's store
+	// group) are listed on every host, as not provided: the target set is whatever the consumer is
+	// configured to connect to
+	if got := selectedIDs(hub); !reflect.DeepEqual(got, []string{"auto-freeipa-client.ssh", "auto-prometheus.sidecar"}) {
+		t.Errorf("hub lists the selector flows %v", got)
 	}
 	rules, _, refused := hfwDerive(t, run.Requests["hub"], "192.0.2.5")
 	if refused != "" {
@@ -362,9 +390,9 @@ func TestRegression_HostFirewallAutoInputComesFromTheInventory(t *testing.T) {
 	if got := sourcesOf(rules, "auto-log-server.syslog"); !reflect.DeepEqual(got, []string{"10.0.1.10/32", "10.0.1.99/32", "10.0.2.5/32"}) {
 		t.Errorf("syslog sources = %v", got)
 	}
-	// a host that provides nothing any role connects to gets no inventory flows
-	if flows := autoOf(t, run, "a")["flows"].([]any); len(flows) != 0 {
-		t.Errorf("a provides no endpoint but got flows %v", flows)
+	// a host that provides nothing any role connects to provides no flow
+	if got := providedIDs(autoOf(t, run, "a")); len(got) != 0 {
+		t.Errorf("a provides no endpoint but got flows %v", got)
 	}
 	// the maintainer connects to the gateway, and so do the backup hosts
 	rules, _, _ = hfwDerive(t, run.Requests["store"], "192.0.2.6")
@@ -428,6 +456,9 @@ func TestRegression_HostFirewallAutoInputIgnoresGatheredFacts(t *testing.T) {
 	}
 }
 
+// nilPortVar marks a port variable the inventory sets to null.
+type nilPortVar struct{}
+
 // TestRegression_HostFirewallPortVariablesAreReadFromTheInventory: a port variable
 // set for this host moves the flow; unset leaves the contract's port.
 func TestRegression_HostFirewallPortVariablesAreReadFromTheInventory(t *testing.T) {
@@ -442,12 +473,15 @@ func TestRegression_HostFirewallPortVariablesAreReadFromTheInventory(t *testing.
 		{name: "host variable", hostVar: 2514, want: float64(2514)},
 		{name: "extra variable wins", hostVar: 2514, extra: []string{"siem_receiver_tcp_port=3514"}, want: "3514"},
 		{name: "empty string is unset", hostVar: "", want: nil},
+		{name: "null is unset", hostVar: nilPortVar{}, want: nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			o := hfwFleet(t, func(hosts map[string]map[string]any, _ map[string][]string) {
-				if tc.hostVar != nil {
+				if _, isNull := tc.hostVar.(nilPortVar); isNull {
+					hosts["hub"]["siem_receiver_tcp_port"] = nil
+				} else if tc.hostVar != nil {
 					hosts["hub"]["siem_receiver_tcp_port"] = tc.hostVar
 				}
 			})
@@ -456,11 +490,20 @@ func TestRegression_HostFirewallPortVariablesAreReadFromTheInventory(t *testing.
 			if run.Failed {
 				t.Fatal(run.Raw)
 			}
-			ports, _ := autoOf(t, run, "hub")["ports"].(map[string]any)
+			ports, _ := autoOf(t, run, "hub")["vars"].(map[string]any)
 			got, set := ports["siem_receiver_tcp_port"]
 			if tc.want == nil {
-				if set {
-					t.Fatalf("an unset or empty variable must not be sent, got %v", got)
+				// a variable the inventory defines is passed on raw (the helper decides what is unset);
+				// one it does not define is not sent at all
+				if tc.hostVar == nil && set {
+					t.Fatalf("an undefined variable must not be sent, got %v", got)
+				}
+				if tc.hostVar == nil {
+					return
+				}
+				_, derived, refused := hfwDerive(t, run.Requests["hub"], "192.0.2.5")
+				if refused != "" || fmt.Sprint(derived["auto-log-server.syslog"]) != "[514]" {
+					t.Fatalf("an empty or null variable is unset: refused=%q ports=%v", refused, derived)
 				}
 				return
 			}
@@ -471,7 +514,7 @@ func TestRegression_HostFirewallPortVariablesAreReadFromTheInventory(t *testing.
 			if refused != "" {
 				t.Fatal(refused)
 			}
-			if derived["auto-log-server.syslog"] == nil || fmt.Sprint(derived["auto-log-server.syslog"]) != strings.TrimSuffix(fmt.Sprint(tc.want), ".0") {
+			if derived["auto-log-server.syslog"] == nil || fmt.Sprint(derived["auto-log-server.syslog"]) != "["+strings.TrimSuffix(fmt.Sprint(tc.want), ".0")+"]" {
 				t.Errorf("the helper derived port %v, want %v", derived["auto-log-server.syslog"], tc.want)
 			}
 		})
@@ -615,7 +658,8 @@ func TestRegression_HostFirewallFlowTableVersionGate(t *testing.T) {
 		fails bool
 	}{
 		{"the committed table", good, false},
-		{"another schema version", []byte(strings.Replace(string(good), `"schema_version": 1`, `"schema_version": 2`, 1)), true},
+		{"the previous schema version", []byte(strings.Replace(string(good), `"schema_version": 2`, `"schema_version": 1`, 1)), true},
+		{"a later schema version", []byte(strings.Replace(string(good), `"schema_version": 2`, `"schema_version": 3`, 1)), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -626,7 +670,7 @@ func TestRegression_HostFirewallFlowTableVersionGate(t *testing.T) {
 			if run.Failed != tc.fails {
 				t.Fatalf("failed=%v, want %v\n%.1500s", run.Failed, tc.fails, run.Raw)
 			}
-			if tc.fails && !strings.Contains(run.Raw, "is not schema_version 1") {
+			if tc.fails && !strings.Contains(run.Raw, "is not schema_version 2") {
 				t.Errorf("the failure must say why:\n%.1500s", run.Raw)
 			}
 		})
@@ -688,4 +732,142 @@ func TestRegression_HostFirewallOpensTheBackchannelLogoutPortOnlyToKeycloak(t *t
 	if got := applied.calls("apply"); !reflect.DeepEqual(got, []string{"kc", "pam", "third"}) {
 		t.Errorf("apply was called on %v, want every host\n%s", got, applied.Output)
 	}
+}
+
+// G-B2 (kjelly/pilot#660, merge-gate round 3, P2-B): an input the operator set explicitly but
+// wrongly is refused by name before any change; it is never read as "unset" and replaced by the
+// default (host_firewall_source_address: false falling back to ansible_host was the first case).
+// The data goes through the real always-tagged pre_tasks and template, then the real helper. Each
+// invalid value has a valid or unset counterpart in the same matrix that is accepted.
+func TestRegression_HostFirewallExplicitInvalidInputsAreRefusedNotReplaced(t *testing.T) {
+	t.Parallel()
+	const syslogID = "auto-log-server.syslog"
+	type result struct {
+		refused string
+		sources []string
+	}
+	derive := func(t *testing.T, edit func(hosts map[string]map[string]any), limit string, extra ...string) result {
+		t.Helper()
+		o := hfwFleet(t, func(hosts map[string]map[string]any, _ map[string][]string) { edit(hosts) })
+		o.Limit = limit
+		o.ExtraVars = append(o.ExtraVars, extra...)
+		run := runHostFirewallPreTasks(t, o)
+		if run.Failed {
+			t.Fatalf("pre_tasks failed:\n%.2000s", run.Raw)
+		}
+		rules, _, refused := hfwDerive(t, run.Requests["hub"], "192.0.2.5")
+		return result{refused: refused, sources: sourcesOf(rules, syslogID)}
+	}
+	// the override of a consumer host (a), whether or not the run's --limit includes it
+	for _, limit := range []string{"hub", "all"} {
+		for _, tc := range []struct {
+			name    string
+			value   any
+			wants   string // refusal substring; "" = accepted
+			sources []string
+		}{
+			{name: "an address", value: "10.0.1.55", sources: []string{"10.0.1.55/32", "10.0.1.99/32", "10.0.2.5/32"}},
+			{name: "unset (null)", value: nil, sources: []string{"10.0.1.10/32", "10.0.1.99/32", "10.0.2.5/32"}},
+			{name: "empty string is unset", value: "", sources: []string{"10.0.1.10/32", "10.0.1.99/32", "10.0.2.5/32"}},
+			{name: "false", value: false, wants: "host a has no usable source address: host_firewall_source_address is bool False"},
+			{name: "true", value: true, wants: "host_firewall_source_address is bool True"},
+			{name: "zero", value: 0, wants: "host_firewall_source_address is int 0"},
+			{name: "a list", value: []any{"10.0.1.55"}, wants: "host_firewall_source_address is list"},
+			{name: "a padded address", value: " 10.0.1.55 ", wants: "host_firewall_source_address"},
+			{name: "a name", value: "a.example.invalid", wants: "host_firewall_source_address"},
+			{name: "an ipv6 address", value: "2001:db8::1", wants: "host_firewall_source_address"},
+		} {
+			t.Run(limit+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				got := derive(t, func(hosts map[string]map[string]any) { hosts["a"]["host_firewall_source_address"] = tc.value }, limit)
+				if tc.wants != "" {
+					if !strings.Contains(got.refused, tc.wants) {
+						t.Fatalf("want a refusal containing %q, got %q (sources %v)", tc.wants, got.refused, got.sources)
+					}
+					return
+				}
+				if got.refused != "" {
+					t.Fatalf("accepted value refused: %s", got.refused)
+				}
+				if !reflect.DeepEqual(got.sources, tc.sources) {
+					t.Fatalf("sources %v, want %v", got.sources, tc.sources)
+				}
+			})
+		}
+	}
+	// ansible_host is the fallback address; a wrong value there is refused too, never skipped
+	for _, tc := range []struct {
+		name  string
+		value any
+		wants string
+	}{
+		{"ansible_host false", false, "host a has no usable source address: ansible_host is bool False"},
+		{"ansible_host zero", 0, "host a has no usable source address: ansible_host is int 0"},
+		{"ansible_host a list", []any{"10.0.1.10"}, "ansible_host is list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := derive(t, func(hosts map[string]map[string]any) { hosts["a"]["ansible_host"] = tc.value }, "hub")
+			if !strings.Contains(got.refused, tc.wants) {
+				t.Fatalf("want a refusal containing %q, got %q", tc.wants, got.refused)
+			}
+		})
+	}
+	// condition and port inputs reach the helper as written and are refused when they are the wrong type
+	for _, tc := range []struct {
+		name  string
+		host  string
+		key   string
+		value any
+		wants string
+	}{
+		{"relp garbage", "hub", "siem_receiver_relp_enabled", "garbage", "siem_receiver_relp_enabled is"},
+		{"relp two", "hub", "siem_receiver_relp_enabled", 2, "siem_receiver_relp_enabled is"},
+		{"relp one is a boolean", "hub", "siem_receiver_relp_enabled", 1, ""},
+		{"syslog port false", "hub", "siem_receiver_tcp_port", false, "siem_receiver_tcp_port is bool False, not an integer from 1 to 65535"},
+		{"syslog port zero", "hub", "siem_receiver_tcp_port", 0, "siem_receiver_tcp_port is 0, not an integer from 1 to 65535"},
+		{"syslog port padded", "hub", "siem_receiver_tcp_port", " 514 ", "siem_receiver_tcp_port is"},
+		{"syslog port too big", "hub", "siem_receiver_tcp_port", 70000, "siem_receiver_tcp_port is 70000, not an integer from 1 to 65535"},
+		{"relp true is accepted", "hub", "siem_receiver_relp_enabled", true, ""},
+		{"relp text false is accepted", "hub", "siem_receiver_relp_enabled", "false", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := derive(t, func(hosts map[string]map[string]any) { hosts[tc.host][tc.key] = tc.value }, "hub")
+			if tc.wants == "" && got.refused != "" {
+				t.Fatalf("accepted value refused: %s", got.refused)
+			}
+			if tc.wants != "" && !strings.Contains(got.refused, tc.wants) {
+				t.Fatalf("want a refusal containing %q, got %q", tc.wants, got.refused)
+			}
+		})
+	}
+	// -e values are strings; the request carries them exactly as written, and the helper's own
+	// parsing decides (Python harness: rollback_seconds and allow_ufw refusals)
+	t.Run("rollback_seconds and allow_ufw travel raw", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			extra []string
+			key   string
+			want  any
+		}{
+			{[]string{"host_firewall_rollback_seconds=abc"}, "rollback_seconds", "abc"},
+			{[]string{`{"host_firewall_rollback_seconds": 0}`}, "rollback_seconds", float64(0)},
+			{[]string{`{"host_firewall_rollback_seconds": false}`}, "rollback_seconds", false},
+			{[]string{"host_firewall_allow_ufw=maybe"}, "allow_ufw", "maybe"},
+			{[]string{`{"host_firewall_allow_ufw": 0}`}, "allow_ufw", float64(0)},
+			{[]string{`{"host_firewall_rollback_seconds": 300, "host_firewall_allow_ufw": true}`}, "rollback_seconds", float64(300)},
+		} {
+			o := hfwFleet(t)
+			o.Limit = "hub"
+			o.ExtraVars = append(o.ExtraVars, tc.extra...)
+			run := runHostFirewallPreTasks(t, o)
+			if run.Failed {
+				t.Fatalf("%v: pre_tasks failed:\n%.2000s", tc.extra, run.Raw)
+			}
+			if got := run.Requests["hub"][tc.key]; !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%v: request %s = %#v, want %#v", tc.extra, tc.key, got, tc.want)
+			}
+		}
+	})
 }

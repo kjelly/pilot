@@ -25,6 +25,9 @@ type Flow struct {
 	Provider string
 	Endpoint string
 	Via      string
+	// Firewall is the firewall block of whichever relation of the consumer produces this flow and
+	// declares one (the bundle lint allows at most one); nil means scope role with no condition.
+	Firewall *FlowFirewall
 }
 
 // ConsumerRoles names the inventory groups whose hosts run a component, and
@@ -73,16 +76,29 @@ func RolesOf(component Contract) ConsumerRoles {
 // all of them; a connects entry that names an endpoint nobody can reach is
 // rejected by the bundle lint instead of being dropped here.
 func Flows(components []Contract) []Flow {
+	flows, _ := deriveFlows(components)
+	return flows
+}
+
+type flowKey struct{ consumer, provider, endpoint string }
+
+// deriveFlows is Flows plus, per flow, every firewall block of the relations that produce it (the
+// bundle lint requires at most one, so Flow.Firewall is unambiguous).
+func deriveFlows(components []Contract) ([]Flow, map[flowKey][]*FlowFirewall) {
 	byID := make(map[string]Contract, len(components))
 	for _, component := range components {
 		byID[component.ID] = component
 	}
-	type key struct{ consumer, provider, endpoint string }
+	type key = flowKey
 	best := make(map[key]string)
-	add := func(consumer, provider, endpoint, via string) {
+	blocks := make(map[key][]*FlowFirewall)
+	add := func(consumer, provider, endpoint, via string, firewall *FlowFirewall) {
 		k := key{consumer, provider, endpoint}
 		if current, seen := best[k]; !seen || flowRank(via) < flowRank(current) {
 			best[k] = via
+		}
+		if firewall != nil {
+			blocks[k] = append(blocks[k], firewall)
 		}
 	}
 	for _, consumer := range components {
@@ -97,14 +113,14 @@ func Flows(components []Contract) []Flow {
 			if len(dependency.Endpoints) > 0 {
 				for _, name := range dependency.Endpoints {
 					if endpoint, found := peerEndpoint(provider, name); found {
-						add(consumer.ID, provider.ID, endpoint.Name, FlowViaDependency)
+						add(consumer.ID, provider.ID, endpoint.Name, FlowViaDependency, dependency.Firewall)
 					}
 				}
 				continue
 			}
 			for _, endpoint := range provider.Endpoints {
 				if endpoint.Scheme != "unix" && endpoint.ReachedByPeers() {
-					add(consumer.ID, provider.ID, endpoint.Name, FlowViaDependency)
+					add(consumer.ID, provider.ID, endpoint.Name, FlowViaDependency, dependency.Firewall)
 				}
 			}
 		}
@@ -114,7 +130,7 @@ func Flows(components []Contract) []Flow {
 				continue
 			}
 			if endpoint, found := peerEndpoint(provider, binding.From.Endpoint); found {
-				add(consumer.ID, provider.ID, endpoint.Name, FlowViaBinding)
+				add(consumer.ID, provider.ID, endpoint.Name, FlowViaBinding, nil)
 			}
 		}
 		for _, connect := range consumer.Connects {
@@ -124,14 +140,18 @@ func Flows(components []Contract) []Flow {
 			}
 			for _, name := range connect.Endpoints {
 				if endpoint, found := peerEndpoint(provider, name); found {
-					add(consumer.ID, provider.ID, endpoint.Name, FlowViaConnect)
+					add(consumer.ID, provider.ID, endpoint.Name, FlowViaConnect, connect.Firewall)
 				}
 			}
 		}
 	}
 	flows := make([]Flow, 0, len(best))
 	for k, via := range best {
-		flows = append(flows, Flow{Consumer: k.consumer, Provider: k.provider, Endpoint: k.endpoint, Via: via})
+		flow := Flow{Consumer: k.consumer, Provider: k.provider, Endpoint: k.endpoint, Via: via}
+		if len(blocks[k]) > 0 {
+			flow.Firewall = blocks[k][0]
+		}
+		flows = append(flows, flow)
 	}
 	sort.Slice(flows, func(i, j int) bool {
 		a, b := flows[i], flows[j]
@@ -143,7 +163,7 @@ func Flows(components []Contract) []Flow {
 		}
 		return a.Consumer < b.Consumer
 	})
-	return flows
+	return flows, blocks
 }
 
 func flowRank(via string) int {
@@ -212,8 +232,12 @@ func validateFlowEndpoints(components map[string]Contract) error {
 		}
 	}
 	consumed := make(map[[2]string]bool)
-	for _, flow := range Flows(list) {
+	flows, blocks := deriveFlows(list)
+	for _, flow := range flows {
 		consumed[[2]string{flow.Provider, flow.Endpoint}] = true
+		if n := len(blocks[flowKey{flow.Consumer, flow.Provider, flow.Endpoint}]); n > 1 {
+			return fmt.Errorf("component %q: %s.%s is produced by more than one relation with a firewall block", flow.Consumer, flow.Provider, flow.Endpoint)
+		}
 	}
 	for _, id := range ids {
 		provider := components[id]

@@ -51,11 +51,13 @@ endpoints:
   - {name: compactHttp, scheme: http, port: 10905, audience: local}
   - {name: queryGrpc, scheme: grpc, port: 10911, audience: local}
 # Query reads every site's Thanos Sidecar (--store=<host>:<sidecar port>) from the hosts of
-# thanos_query_store_group (default prometheus). A different group is operator policy.
+# thanos_query_store_group (default prometheus): the firewall derives the allow only for the
+# sidecars of the hosts of the group the consumer names (scope group-input).
 connects:
   - component: prometheus
     endpoints: [sidecar]
     reason: "thanos-query-apply.yml --store flags for the hosts of thanos_query_store_group (default prometheus)"
+    firewall: {scope: group-input, input: thanos_query_store_group, unsetWhen: undefined, unsetValue: prometheus}
 stagePolicy: {variable: stage, default: sandbox}
 evidenceRequirement: {targetTest: topology, idempotency: required}
 traceability:
