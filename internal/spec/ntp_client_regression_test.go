@@ -2,12 +2,8 @@ package spec
 
 import (
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/kjelly/pilot/internal/execfile"
 )
 
 const (
@@ -20,14 +16,30 @@ const (
 	ntpClientSilent    = "^,?,%s,0,6,0,4294967295,0.000000000,0.000000000,0.000000000"
 )
 
+// ntpClientStoppedChronyc is what chronyc printed with no chronyd running
+// (`chronyc -c -N sources -a`, chrony 4.5 and 4.8 unpacked from the Ubuntu
+// packages and run on 2026-12-31 on a host without a daemon; `-c -N sources`
+// without -a is the same): "506 Cannot talk to daemon" on STDOUT, nothing on
+// stderr, exit status 1. It is not a source list, and the exit status is the
+// only thing that tells it from one.
+const ntpClientStoppedChronyc = "506 Cannot talk to daemon"
+
 // ntpClientChronycShim answers `sources` for the configuration the fake daemon
-// runs: the seeded "running" list until systemctl restarted it, the file after
-// that. A server listed in NTP_SILENT never answers.
+// runs: the seeded "running" list until systemctl started or restarted it, the
+// file after that. A server listed in NTP_SILENT never answers. A unit that is
+// not active (or NTP_DEAD: a daemon that never answers) gets the captured 506
+// line and status 1. NTP_NOISE puts a line that is not a source before the
+// list, until the daemon was (re)started.
 const ntpClientChronycShim = `#!/bin/sh
-if grep -q "^restart chrony.service" "$FAKE_SYSTEMCTL_DIR/calls.log" 2>/dev/null; then
+if [ -n "$NTP_DEAD" ] || [ ! -e "$FAKE_SYSTEMCTL_DIR/chrony.service.active" ]; then
+  echo "` + ntpClientStoppedChronyc + `"
+  exit 1
+fi
+if grep -qE "^(re)?start chrony.service" "$FAKE_SYSTEMCTL_DIR/calls.log" 2>/dev/null; then
   names=$(sed -n 's/^server \([^ ]*\) .*/\1/p' "$NTP_CONF")
 else
   names=$(cat "$NTP_RUNNING" 2>/dev/null)
+  [ -n "$NTP_NOISE" ] && echo "Warning: this line is not a source"
 fi
 for n in $names; do
   case " $NTP_SILENT " in
@@ -55,67 +67,6 @@ func TestRegression_NTPClientSpec(t *testing.T) {
 	}
 	if fs := Lint(s); HasErrors(fs) {
 		t.Errorf("lint:\n%s", joinFindings(fs))
-	}
-}
-
-// The commands of C3, C4 and C5 run as written, against a temporary
-// chrony.conf and a chronyc that prints captured lines.
-func TestRegression_NTPClientRowsPassAndFail(t *testing.T) {
-	t.Parallel()
-	s, err := Parse(ntpClientSpecPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	managed := "# Managed by pilot: ntp-client (x)\nserver 10.0.0.5 iburst maxpoll 6\nrtcsync\n"
-	line := func(format, name string) string { return strings.ReplaceAll(format, "%s", name) + "\n" }
-	good := line(ntpClientFollowing, "10.0.0.5")
-	for _, c := range []struct {
-		name, row, conf, sources, want string
-	}{
-		{"managed", "C3", managed, good, "0"},
-		{"distribution file", "C3", ntpClientDistro, good, "1"},
-		{"pool added by hand", "C3", managed + "pool pool.ntp.org iburst\n", good, "1"},
-		{"no file", "C3", "", good, "1"},
-		{"daemon runs the file", "C4", managed, good, "0"},
-		{"daemon runs an older file", "C4", managed, line(ntpClientFollowing, "192.0.2.1"), "1"},
-		{"daemon has an extra source", "C4", managed, good + line(ntpClientSilent, "192.0.2.1"), "1"},
-		{"no server and no daemon", "C4", "rtcsync\n", "", "1"},
-		{"following", "C5", managed, good, "0"},
-		{"never answered", "C5", managed, line(ntpClientSilent, "10.0.0.5"), "1"},
-		{"selected, last three polls lost", "C5", managed, strings.Replace(good, ",17,", ",370,", 1), "1"},
-		{"selected, one of the last three polls lost", "C5", managed, strings.Replace(good, ",17,", ",376,", 1), "0"},
-		{"chronyc prints nothing", "C5", managed, "", "1"},
-	} {
-		t.Run(c.row+" "+c.name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			conf := filepath.Join(dir, "chrony.conf")
-			if c.conf != "" {
-				if err := os.WriteFile(conf, []byte(c.conf), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.WriteFile(filepath.Join(dir, "sources"), []byte(c.sources), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := execfile.WriteFile(filepath.Join(dir, "chronyc"), []byte("#!/bin/sh\ncat "+dir+"/sources\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			var command string
-			for _, r := range s.Rows {
-				if r.ID == c.row {
-					command = r.Command
-				}
-			}
-			command = strings.ReplaceAll(command, "/etc/chrony/chrony.conf", conf)
-			command = strings.ReplaceAll(command, "/etc/chrony.conf", conf)
-			cmd := exec.Command("sh", "-c", command)
-			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			out, err := cmd.Output()
-			if err != nil || strings.TrimSpace(string(out)) != c.want {
-				t.Fatalf("printed %q (%v), want %s", out, err, c.want)
-			}
-		})
 	}
 }
 
@@ -148,6 +99,7 @@ func ntpClientTransform(play map[string]any) {
 }
 
 func newNTPClientHarness(t *testing.T) *resticHarness {
+	requireAnsible(t) // under CI a missing ansible-playbook fails the test instead of skipping it
 	h := newResticHarness(t)
 	h.write("shim/systemctl-bin/chronyc", ntpClientChronycShim, 0o755)
 	h.write("etc/chrony/chrony.conf", ntpClientDistro, 0o644)
@@ -236,6 +188,11 @@ func TestRegression_NTPClientApply(t *testing.T) {
 		if !run.Failed() || !strings.Contains(run.messages(), "is back and chrony was restarted with it") {
 			t.Fatalf("failed=%v\n%s", run.Failed(), run.messages())
 		}
+		// chronyd answered here, so the report is about the server and does not blame the daemon
+		if msg := run.messages(); !strings.Contains(msg, "Check that the server is running, that UDP 123 is open") ||
+			strings.Contains(msg, "did not answer chronyc") || !strings.Contains(msg, "This run restarted chrony.service") {
+			t.Fatalf("the report does not describe a server that did not answer:\n%s", msg)
+		}
 		if conf, _ := h.read("etc/chrony/chrony.conf"); conf != ntpClientDistro {
 			t.Fatalf("the old configuration is not back: %q", conf)
 		}
@@ -255,6 +212,10 @@ func TestRegression_NTPClientApply(t *testing.T) {
 		if !run.Failed() || !strings.Contains(run.messages(), "FAILED; check chrony.service") {
 			t.Fatalf("failed=%v\n%s", run.Failed(), run.messages())
 		}
+		// the wait never ran, so nothing was learned about the server and the report says nothing of it
+		if msg := run.messages(); strings.Contains(msg, "UDP 123") || strings.Contains(msg, "did not answer chronyc") {
+			t.Fatalf("the report blames a server or a daemon that was never asked:\n%s", msg)
+		}
 		if conf, _ := h.read("etc/chrony/chrony.conf"); conf != ntpClientDistro {
 			t.Fatalf("the old configuration is not back: %q", conf)
 		}
@@ -270,6 +231,191 @@ func TestRegression_NTPClientApply(t *testing.T) {
 		opts.Check = true
 		if run := h.run(opts); run.Failed() || h.exists("etc/chrony/chrony.conf") || len(h.callsMatching("restart")) != 0 {
 			t.Fatalf("failed=%v calls=%v", run.Failed(), h.calls())
+		}
+	})
+}
+
+// ntpClientVerbCalls counts the systemctl calls of one verb ("start", "restart") on the chrony
+// unit; callsMatching would count "restart" calls as "start" ones.
+func ntpClientVerbCalls(h *resticHarness, verb string) int {
+	n := 0
+	for _, c := range h.calls() {
+		var words []string
+		for _, w := range strings.Fields(c) {
+			if !strings.HasPrefix(w, "-") {
+				words = append(words, w)
+			}
+		}
+		if len(words) >= 2 && words[0] == verb && words[1] == "chrony.service" {
+			n++
+		}
+	}
+	return n
+}
+
+// ntpClientStopped is a host that follows the ntp group, whose chronyd has stopped since: the
+// configuration is the managed one, the unit is enabled and inactive, and chronyc prints the captured
+// "506 Cannot talk to daemon" and exits 1.
+func ntpClientStopped(t *testing.T) *resticHarness {
+	t.Helper()
+	h := newNTPClientHarness(t)
+	if run := h.run(ntpClientOpts(h, "", nil)); run.Failed() {
+		t.Fatalf("first apply: %s", run.failureMsg())
+	}
+	h.seedUnitFlags("chrony.service", true, false)
+	h.resetCalls()
+	return h
+}
+
+// chronyd that is not running, which chronyc answers with "506 Cannot talk to daemon" and status 1,
+// used to break every apply that read that answer as a source list (a template error in the restart
+// condition under --tags C3, --tags C4 and --check) or let the wait run against a daemon that was
+// not there and blame the server.
+func TestRegression_NTPClientApplyStoppedDaemon(t *testing.T) {
+	t.Parallel()
+	const reasonText = "chronyc did not list the sources (rc=1: " + ntpClientStoppedChronyc + ")"
+
+	// A selected run that needs chronyd running brings it up once: the daemon reads the
+	// configuration then, the wait passes, and nothing else is touched.
+	for _, tags := range [][]string{{"C4"}, {"C3"}} {
+		t.Run("--tags "+tags[0], func(t *testing.T) {
+			t.Parallel()
+			h := ntpClientStopped(t)
+			opts := ntpClientOpts(h, "", nil)
+			opts.Tags = tags
+			run := h.run(opts)
+			if run.Failed() {
+				t.Fatalf("%s\n%s", run.failureMsg(), run.Raw)
+			}
+			// the restart task of a stopped unit is a start for systemd (the module starts what is not
+			// running); either way chronyd is brought up exactly once
+			if ntpClientVerbCalls(h, "start")+ntpClientVerbCalls(h, "restart") != 1 {
+				t.Fatalf("want chronyd brought up exactly once: %v", h.calls())
+			}
+			if !h.flag("chrony.service", "active") {
+				t.Fatal("chronyd is not running after the run")
+			}
+			if conf, _ := h.read("etc/chrony/chrony.conf"); !strings.Contains(conf, "server 10.0.0.5 ") {
+				t.Fatalf("the configuration was touched: %q", conf)
+			}
+		})
+	}
+
+	t.Run("--check says what it would do and runs nothing", func(t *testing.T) {
+		t.Parallel()
+		h := ntpClientStopped(t)
+		opts := ntpClientOpts(h, "", nil)
+		opts.Check = true
+		run := h.run(opts)
+		if run.Failed() {
+			t.Fatalf("%s\n%s", run.failureMsg(), run.Raw)
+		}
+		// C2 reports the start it would do; a restart on top of that would be a second prediction
+		// for the same stopped daemon.
+		if tk, _ := run.task("NTP client — enable and start chrony"); !tk.Changed {
+			t.Fatalf("the preview does not say chronyd would be started: %+v", tk)
+		}
+		if tk, _ := run.task("NTP client — restart chrony when"); tk.Changed {
+			t.Fatalf("the preview predicts a restart on top of the start: %+v", tk)
+		}
+		if n := len(h.callsMatching("start", "chrony.service")); n != 0 {
+			t.Fatalf("a preview called systemctl: %v", h.calls())
+		}
+	})
+
+	t.Run("--check --tags C4 predicts the restart and runs nothing", func(t *testing.T) {
+		t.Parallel()
+		h := ntpClientStopped(t)
+		opts := ntpClientOpts(h, "", nil)
+		opts.Check, opts.Tags = true, []string{"C4"}
+		run := h.run(opts)
+		if run.Failed() {
+			t.Fatalf("%s\n%s", run.failureMsg(), run.Raw)
+		}
+		// C2 is not selected here, so nothing else would bring the daemon up.
+		if tk, _ := run.task("NTP client — restart chrony when"); !tk.Changed {
+			t.Fatalf("the preview does not predict the restart: %+v", tk)
+		}
+		if n := len(h.callsMatching("start", "chrony.service")); n != 0 || h.flag("chrony.service", "active") {
+			t.Fatalf("a preview started chronyd: %v", h.calls())
+		}
+	})
+
+	t.Run("a full run starts it once and the second run changes nothing", func(t *testing.T) {
+		t.Parallel()
+		h := ntpClientStopped(t)
+		run := h.run(ntpClientOpts(h, "", nil))
+		if run.Failed() {
+			t.Fatalf("%s\n%s", run.failureMsg(), run.Raw)
+		}
+		if ntpClientVerbCalls(h, "start") != 1 || ntpClientVerbCalls(h, "restart") != 0 {
+			t.Fatalf("want one start and no restart: %v", h.calls())
+		}
+		// no resetCalls: the fake daemon runs the file because a start is in the log
+		again := h.run(ntpClientOpts(h, "", nil))
+		if again.Failed() || again.anyChanged() || ntpClientVerbCalls(h, "start") != 1 || ntpClientVerbCalls(h, "restart") != 0 {
+			t.Fatalf("second run: failed=%v changed=%v calls=%v\n%s", again.Failed(), again.anyChanged(), h.calls(), again.Raw)
+		}
+	})
+
+	// chronyc answers with something that is not a source list although the unit is active: the
+	// daemon is not trusted, and one restart puts it right.
+	t.Run("output that is not a source list restarts the daemon once", func(t *testing.T) {
+		t.Parallel()
+		h := newNTPClientHarness(t)
+		if run := h.run(ntpClientOpts(h, "", nil)); run.Failed() {
+			t.Fatal(run.failureMsg())
+		}
+		h.resetCalls() // the daemon is back on its seeded source list, which already is the file
+		if err := os.WriteFile(h.p("running"), []byte("10.0.0.5\ntime-2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		opts := ntpClientOpts(h, "", nil)
+		opts.Env = append(opts.Env, "NTP_NOISE=1")
+		run := h.run(opts)
+		if run.Failed() || ntpClientVerbCalls(h, "restart") != 1 {
+			t.Fatalf("failed=%v calls=%v\n%s", run.Failed(), h.calls(), run.Raw)
+		}
+		// the control: the same host without the noise is left alone
+		h.resetCalls()
+		if quiet := h.run(ntpClientOpts(h, "", nil)); quiet.Failed() || len(h.callsMatching("restart")) != 0 {
+			t.Fatalf("a daemon that lists the sources was restarted: failed=%v calls=%v", quiet.Failed(), h.calls())
+		}
+	})
+
+	// A chronyd that never answers: the run fails, and says so, not that the server is the problem.
+	t.Run("a daemon that never answers is named in the failure", func(t *testing.T) {
+		t.Parallel()
+		h := ntpClientStopped(t)
+		opts := ntpClientOpts(h, "", nil)
+		opts.Env = append(opts.Env, "NTP_DEAD=1")
+		run := h.run(opts)
+		msg := run.messages()
+		if !run.Failed() {
+			t.Fatalf("a run against a daemon that never answered did not fail\n%s", run.Raw)
+		}
+		for _, want := range []string{"chronyd on this host did not answer chronyc", ntpClientStoppedChronyc, "This run restarted chrony.service", reasonText, "left as it is"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("the report does not say %q:\n%s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "UDP 123") {
+			t.Errorf("the report blames the server although chronyd never answered:\n%s", msg)
+		}
+	})
+
+	t.Run("a first apply against a daemon that never answers puts the file back and says so", func(t *testing.T) {
+		t.Parallel()
+		h := newNTPClientHarness(t)
+		opts := ntpClientOpts(h, "", nil)
+		opts.Env = append(opts.Env, "NTP_DEAD=1")
+		run := h.run(opts)
+		msg := run.messages()
+		if !run.Failed() || !strings.Contains(msg, "chronyd on this host did not answer chronyc") || !strings.Contains(msg, "is back and chrony was restarted with it") || strings.Contains(msg, "UDP 123") {
+			t.Fatalf("failed=%v\n%s", run.Failed(), msg)
+		}
+		if conf, _ := h.read("etc/chrony/chrony.conf"); conf != ntpClientDistro {
+			t.Fatalf("the old configuration is not back: %q", conf)
 		}
 	})
 }

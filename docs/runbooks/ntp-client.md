@@ -22,6 +22,8 @@
 - 使用端一律用 chrony：Ubuntu 與 EL9 只要維護一套。Ubuntu 安裝 chrony 時會移除 `systemd-timesyncd`。
 - `chrony.conf` 整份改寫：發行版預設檔列了公開 pool，留著的話主機不會只跟隨本站的 server。
 - 來源位址取 `ntp` group 主機的 `ansible_host`；client 走別的網路時設 `ntp_client_servers`。
+- apply 與驗收讀同一份「期望的 server 清單」：spec C3、C5 的 row 開頭是和 apply 逐字相同的 Jinja，`pilot verify -i`
+  由 Ansible 依 inventory 算出清單再交給 shell，所以 verify 要用與 apply 同一份 inventory。
 
 ## 2. 使用
 
@@ -40,6 +42,10 @@
 
    全站部署（`playbooks/site.yml`）會在 `ntp` 之後自動套用到 `ntp-client` 主機。
 
+   `ntp_client_servers` 要寫在 inventory 的變數裡（例如 `group_vars/ntp-client.yml`）。只在 apply 用
+   `-e ntp_client_servers=...` 給的值，verify 看不到：它的期望清單退回 `ntp` group，與主機實際設定不同時 C3、C5 會 FAIL。
+   `pilot verify --local` 沒有 inventory，C3、C5 一律 FAIL（這兩列需要 inventory 才算得出期望清單）。
+
 時鐘偏差超過 1 秒的主機，套用時系統時間會直接跳動；上面有對時間敏感的服務時，先看 `chronyc tracking`
 或 `timedatectl` 再決定時段。
 
@@ -49,10 +55,12 @@ NTP server 建議 1 台或 3 台以上：只有 2 台而彼此時間不一致時
 
 | 症狀 | 原因與處理 |
 |------|------------|
-| apply 失敗，訊息是 `does not follow [...]` | 主機約一分鐘內沒有跟上任何一台 server，原本的 `chrony.conf` 已還原並重啟。檢查 server 的 chrony、UDP 123、`ntp_allow_networks`；在 client 上可用 `chronyc sources` 看 |
+| apply 失敗，訊息是 `does not follow [...]`，後面是 `Check that the server is running, that UDP 123 is open ...` | chronyd 有回應，但約一分鐘內沒有跟上任何一台 server；若這次改過 `chrony.conf`，原本的已還原並重啟。檢查 server 的 chrony、UDP 123、`ntp_allow_networks`；在 client 上可用 `chronyc sources` 看 |
+| apply 失敗，訊息是 `chronyd on this host did not answer chronyc (rc=1: 506 Cannot talk to daemon)` | client 自己的 chronyd 起不來或沒有回應，與 server 無關：在 client 上看 `systemctl status chrony`（EL 是 `chronyd`）與 `journalctl -u chrony`。訊息會說這次有沒有重啟過它（`This run restarted ...`）與 `chrony.conf` 有沒有還原 |
 | `Gate G1` | 主機同時在 `ntp` 或 FreeIPA server／replica group，從 `ntp-client` 移除 |
 | `Gate G3` | `ntp` group 是空的又沒設 `ntp_client_servers`，或清單裡有格式錯誤、重複、loopback |
-| verify C5 FAIL | server 停了或被擋；主機還在用自己的時鐘走，修好 server 後會自己恢復，不必重跑 apply |
+| verify C3 FAIL | `chrony.conf` 的 `server` 行與期望清單不同：被人改過，或 `ntp_client_servers`／`ntp` group 改了還沒重新 apply，或 verify 用的 inventory 與 apply 不是同一份（`-e ntp_client_servers` 只給了 apply）。確認 inventory 後重跑 apply |
+| verify C5 FAIL | server 停了或被擋，主機還在用自己的時鐘走，修好 server 後會自己恢復，不必重跑 apply；或跟隨的來源不在期望清單裡（先看 C3、C4，再重跑 apply） |
 
 **停用**：把主機移出 `ntp-client` 不會改動主機。要回到原本的設定，在主機上把
 `<chrony.conf>.pre-ntp-client.bak` 複製回 `chrony.conf`（Ubuntu 是 `/etc/chrony/chrony.conf`，EL9 是
@@ -64,4 +72,6 @@ NTP server 建議 1 台或 3 台以上：只有 2 台而彼此時間不一致時
 |------|------|------|
 | `chronyc sources` 還顯示 `^*`，server 其實已經停了 | chrony 失去回應後仍保留選定的來源一段時間，`*` 不代表現在連得到 | spec C5 與 apply 另外檢查 reach 的最後一位（最近 3 次輪詢），並設 `maxpoll 6` 讓輪詢間隔不超過 64 秒 |
 | `chrony.conf` 正確，主機卻跟隨別的來源 | 檔案寫好之後沒有重啟（前一次執行中斷，或只跑部分 `--tags`） | apply 與 spec C4 比對執行中 chronyd 的來源，不同就重啟／FAIL |
+| chronyd 停了的主機，`--tags C3`、`--tags C4` 或 `--check` 的 apply 在重啟判斷出 template error | 停掉的 chronyd 讓 `chronyc` 在 **stdout** 印 `506 Cannot talk to daemon` 並以 1 結束（chrony 4.5、4.8 實測），不是來源清單，原本的條件把它當成 CSV 解析而出錯 | 重啟與否改由獨立的 `NTP client — decide whether chrony runs this configuration` 判斷：檔案改了、`chronyc` 非 0 或有不是來源的輸出、執行中的來源與期望清單不同，任一個成立就重啟；預覽時 C2 已經預告要啟動的主機不另外預告重啟 |
+| verify C3、C5 通過，主機卻跟隨不是期望清單裡的 server | 舊版 C3 只要求有 `server` 行、C5 只要求有 `*` 來源，與期望清單沒有比對 | C3、C5 與 apply 用同一份推導比對期望清單（spec v1.1） |
 | `systemctl is-enabled chronyd` 在 Ubuntu 印 `alias`，不是 `enabled` | Ubuntu 的 unit 是 `chrony.service`，`chronyd.service` 是別名 | spec C2 看 rc，不比對文字 |

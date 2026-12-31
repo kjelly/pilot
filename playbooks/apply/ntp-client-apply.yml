@@ -101,13 +101,14 @@
         ntp_client_server_list: >-
           {%- set given = ntp_client_servers | default([], true) -%}
           {%- if given is string -%}
-          {%- set given = given | regex_replace('[,\s]+', ' ') | trim | split(' ') -%}
+          {%- set given = given | regex_replace("[,\s]+", " ") | trim | split(" ") -%}
           {%- endif -%}
           {%- set derived = [] -%}
-          {%- for h in groups.get('ntp', []) -%}
+          {%- for h in groups.get("ntp", []) -%}
           {%- set _ = derived.append(hostvars[h].ansible_host | default(h, true)) -%}
           {%- endfor -%}
-          {{ (given if given | length > 0 else derived) | map('string') | map('trim') | list }}
+          {%- set servers = (given if given | length > 0 else derived) | map("string") | map("trim") | list -%}
+          {{ servers }}
       tags: [always]
 
     - name: "Gate G3: at least one usable NTP server"
@@ -211,6 +212,7 @@
             name: "{{ ntp_client_unit }}"
             state: started
             enabled: true
+          register: ntp_client_service
           tags: [C2]
 
         # The running daemon, not only the file: an earlier run may have
@@ -224,14 +226,32 @@
           check_mode: false
           tags: [C3, C4]
 
+        # A stopped chronyd answers "506 Cannot talk to daemon" on stdout with
+        # rc 1: that is not a source list, and a restart (start) repairs it.
+        # In a preview, C2 only reports that it would start chronyd, so the
+        # stopped daemon is C2's to fix there, not a restart.
+        - name: "NTP client — decide whether chrony runs this configuration"
+          ansible.builtin.set_fact:
+            ntp_client_restart_reason: >-
+              {%- set rows = ntp_client_running.stdout_lines | default([]) -%}
+              {%- set listed = rows | select('match', '^[^,]+,[^,]+,[^,]+,') | list -%}
+              {%- if (ntp_client_conf_result | default({})) is changed -%}
+              {{ ntp_client_conf_path }} changed
+              {%- elif (ntp_client_running.rc | default(1)) != 0 or listed | length != rows | length -%}
+              {%- if not (ansible_check_mode and (ntp_client_service | default({})) is changed) -%}
+              chronyc did not list the sources (rc={{ ntp_client_running.rc | default('none') }}: {{ (rows | first | default('no output'))[:120] }})
+              {%- endif -%}
+              {%- elif (listed | map('split', ',') | map(attribute=2) | sort) != (ntp_client_server_list | sort) -%}
+              chrony runs {{ listed | map('split', ',') | map(attribute=2) | sort | join(' ') }}, not {{ ntp_client_server_list | sort | join(' ') }}
+              {%- endif -%}
+          tags: [C3, C4]
+
         - name: "NTP client — restart chrony when it does not run this configuration"
           ansible.builtin.systemd:
             name: "{{ ntp_client_unit }}"
             state: restarted
-          when: >-
-            (ntp_client_conf_result | default({})) is changed
-            or (ntp_client_running.stdout_lines | default([]) | map('split', ',') | map(attribute=2) | sort)
-               != (ntp_client_server_list | sort)
+          when: (ntp_client_restart_reason | default('', true)) | length > 0
+          register: ntp_client_restart
           tags: [C3, C4]
 
         # mode,state,name,stratum,poll,reach,...  "*" is the source chrony
@@ -283,6 +303,15 @@
               {%- else -%}
               The previous {{ ntp_client_conf_path }} is back and chrony was restarted with it.
               {%- endif %}
+              {% if ntp_client_restart_reason is defined and ntp_client_restart is defined and ntp_client_restart is changed -%}
+              This run restarted {{ ntp_client_unit }} ({{ ntp_client_restart_reason }}).
+              {% endif -%}
+              {% if ntp_client_sync is defined and (ntp_client_sync.rc | default(0)) != 0 -%}
+              chronyd on this host did not answer chronyc (rc={{ ntp_client_sync.rc }}:
+              {{ (ntp_client_sync.stdout_lines | default([]) | first | default('no output'))[:120] }}); check
+              {{ ntp_client_unit }} with systemctl status and journalctl (docs/runbooks/ntp-client.md).
+              {%- elif ntp_client_sync is defined and ntp_client_sync is not skipped -%}
               Check that the server is running, that UDP 123 is open, and that ntp_allow_networks on the ntp
               hosts covers this host (docs/runbooks/ntp-client.md).
+              {%- endif %}
           tags: [always]
