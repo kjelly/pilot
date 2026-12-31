@@ -1,0 +1,375 @@
+---
+# Apply playbook for docs/verification/ntp-client.md — the `ntp-client` role:
+# make a managed host take its time from this site's NTP servers.
+#
+# The servers are the hosts of the `ntp` group (core-infra-provider-apply.yml
+# -e infra_role=ntp), reached at their ansible_host; ntp_client_servers
+# overrides them. chrony is used on Ubuntu and EL9 alike. The whole chrony.conf
+# is written, because the distribution's own file lists public pools and a host
+# that still has them would not follow the site's servers.
+#
+# A host that already runs its own time service is refused: the `ntp` group
+# (it would lose its upstream) and FreeIPA servers/replicas (their installer
+# configures chrony).
+#
+# If the host does not synchronise with one of the servers, the previous
+# chrony.conf is put back and the run fails: a wrong address or a blocked
+# UDP 123 never leaves the host without a time source.
+#
+# Usage:
+#
+#   ansible-playbook -i inventory.yml playbooks/apply/ntp-client-apply.yml --check --diff
+#   ansible-playbook -i inventory.yml playbooks/apply/ntp-client-apply.yml
+#
+# Stage gating:
+#   sandbox  default; runs immediately
+#   staging  requires -e confirm_staging=true
+#   prod     requires -e confirm_prod=true AND -e staging_attested_within_hours<=168
+- name: NTP client — follow the site's NTP servers
+  hosts: "{{ target_group | default('ntp-client') }}"
+  become: true
+  # Gathered by the always-tagged setup in pre_tasks.
+  gather_facts: false
+  vars:
+    stage: sandbox
+    confirm_staging: false
+    confirm_prod: false
+    staging_attested_within_hours: 168
+    # Ubuntu's unit is chrony.service, EL's is chronyd.service.
+    ntp_client_unit: "{{ 'chronyd.service' if ansible_os_family == 'RedHat' else 'chrony.service' }}"
+    ntp_client_conf_path: "{{ '/etc/chrony.conf' if ansible_os_family == 'RedHat' else '/etc/chrony/chrony.conf' }}"
+    ntp_client_driftfile: "{{ '/var/lib/chrony/drift' if ansible_os_family == 'RedHat' else '/var/lib/chrony/chrony.drift' }}"
+    ntp_client_marker: "# Managed by pilot: ntp-client"
+    ntp_client_sync_retries: 30
+    ntp_client_chronyd_path: /usr/sbin/chronyd
+    # What C3 writes; Gate G5 compares the file with it.
+    ntp_client_conf_content: |
+      {{ ntp_client_marker }} (ntp-client-apply.yml). Local edits are overwritten.
+      {% for server in ntp_client_server_list %}
+      server {{ server }} iburst maxpoll 6
+      {% endfor %}
+      driftfile {{ ntp_client_driftfile }}
+      makestep 1.0 3
+      rtcsync
+      logdir /var/log/chrony
+
+  pre_tasks:
+    # ── Stage gates (AGENTS.md §4.3) ────────────────────────────────────────
+    - name: "Gate: staging or prod requires explicit confirm"
+      ansible.builtin.assert:
+        that:
+          - (stage == 'sandbox') or
+            (stage == 'staging' and confirm_staging | bool) or
+            (stage == 'prod' and confirm_prod | bool)
+        fail_msg: "stage={{ stage }} requires confirm flag. Pass -e confirm_staging=true or confirm_prod=true."
+      tags: [always]
+
+    - name: "Gate: stage must match this host's inventory environment group"
+      ansible.builtin.assert:
+        that:
+          - not ('prod' in group_names and stage != 'prod')
+          - not ('staging' in group_names and stage != 'staging')
+          - not (stage in ['staging', 'prod'] and stage not in group_names)
+        fail_msg: >-
+          stage={{ stage }} 與 {{ inventory_hostname }} 的 inventory 環境 group 不一致
+          (group_names: {{ group_names }})。inventory 的 staging/prod group 只是給
+          target_group 篩選用的標籤,不會自動決定 stage——必須自己帶對的 -e stage=,
+          且要跟這台機器所屬的環境 group 一致。
+      tags: [always]
+
+    - name: "Gate: prod requires recent staging attestation"
+      ansible.builtin.assert:
+        that:
+          - (staging_attested_within_hours | int) <= 168
+        fail_msg: "prod gate: staging attestation missing or older than 168h."
+      when: stage == 'prod'
+      tags: [always]
+
+    # ── Role and platform gates ─────────────────────────────────────────────
+    - name: "Gate G1: this host does not run its own time service"
+      ansible.builtin.assert:
+        that:
+          - "'ntp' not in group_names"
+          - "'freeipa-server' not in group_names"
+          - "'freeipa-server-replica' not in group_names"
+        fail_msg: >-
+          {{ inventory_hostname }} is in the ntp-client group and also in
+          {{ group_names | intersect(['ntp', 'freeipa-server', 'freeipa-server-replica']) }}, whose own
+          playbook manages chrony on it. Remove it from ntp-client (docs/verification/ntp-client.md §1).
+      tags: [always]
+
+    # A play imported with tags gathers facts only when one of them is
+    # selected; G2 and the paths below read facts.
+    - name: "NTP client — gather facts"
+      ansible.builtin.setup:
+      tags: [always]
+
+    - name: "Gate G2: supported platform"
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family in ['Debian', 'RedHat']
+        fail_msg: "ntp-client supports Ubuntu and EL9, not {{ ansible_distribution }} {{ ansible_distribution_version }}."
+      tags: [always]
+
+    # ── Servers ─────────────────────────────────────────────────────────────
+    # A string ("10.0.0.5 10.0.0.6") is accepted as well as a list. The
+    # derivation reads inventory data only, so --limit to one client works.
+    - name: "NTP client — resolve the servers"
+      ansible.builtin.set_fact:
+        ntp_client_server_list: >-
+          {%- set given = ntp_client_servers | default([], true) -%}
+          {%- if given is string -%}
+          {%- set given = given | regex_replace("[,\s]+", " ") | trim | split(" ") -%}
+          {%- endif -%}
+          {%- set derived = [] -%}
+          {%- for h in groups.get("ntp", []) -%}
+          {%- set _ = derived.append(hostvars[h].ansible_host | default(h, true)) -%}
+          {%- endfor -%}
+          {%- set servers = (given if given | length > 0 else derived) | map("string") | map("trim") | list -%}
+          {{ servers }}
+      tags: [always]
+
+    - name: "Gate G3: at least one usable NTP server"
+      ansible.builtin.assert:
+        that:
+          - ntp_client_server_list | length > 0
+          - ntp_client_server_list | reject('match', '^[A-Za-z0-9]([A-Za-z0-9.:-]*[A-Za-z0-9])?$') | list | length == 0
+          - ntp_client_server_list | map('length') | select('gt', 253) | list | length == 0
+          - ntp_client_server_list | select('match', '(?i)^(127\.|0\.0\.0\.0$|::1$|localhost)') | list | length == 0
+          - (ntp_client_server_list | map('lower') | unique(case_sensitive=true) | length) == (ntp_client_server_list | length)
+        fail_msg: >-
+          No usable NTP server for {{ inventory_hostname }}: {{ ntp_client_server_list }}. Put a host in the
+          ntp group, or set ntp_client_servers in group_vars/ntp-client.yml. Each entry is one IP address or
+          host name of at most 253 characters, without duplicates and not a loopback address.
+      tags: [always]
+
+  tasks:
+    - name: "NTP client — is chrony installed here"
+      ansible.builtin.stat:
+        path: "{{ ntp_client_chronyd_path }}"
+        follow: true
+        get_checksum: false
+      register: ntp_client_chronyd_stat
+      tags: [always]
+
+    # Same tags as the install: any other selection reaches Gate G4.
+    - name: "NTP client — preview on a host without chrony"
+      ansible.builtin.debug:
+        msg: "Would install chrony and point {{ inventory_hostname }} at {{ ntp_client_server_list }}."
+      when: ansible_check_mode and not ntp_client_chronyd_stat.stat.exists
+      tags: [C1]
+
+    - name: "NTP client — end the preview on a host without chrony"
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode and not ntp_client_chronyd_stat.stat.exists
+      tags: [C1]
+
+    - name: "NTP client — install chrony (Ubuntu)"
+      ansible.builtin.include_tasks:
+        file: tasks/apt-package-install.yml
+        apply:
+          tags: [C1]
+      vars:
+        pilot_apt_packages: [chrony]
+        pilot_apt_policy: tolerant
+        pilot_apt_component: ntp-client
+        pilot_apt_required_sources:
+          - id: ubuntu-os
+            class: os
+      when: ansible_os_family == 'Debian'
+      tags: [C1]
+
+    - name: "NTP client — install chrony (EL)"
+      ansible.builtin.dnf:
+        name: chrony
+        state: present
+      when: ansible_os_family == 'RedHat'
+      tags: [C1]
+
+    - name: "NTP client — is chrony already configured here"
+      ansible.builtin.stat:
+        path: "{{ ntp_client_conf_path }}"
+        follow: true
+        get_checksum: false
+      register: ntp_client_conf_stat
+      tags: [always]
+
+    - name: "Gate G4: chrony is installed and has its configuration file"
+      ansible.builtin.assert:
+        that:
+          - ntp_client_conf_stat.stat.exists
+        fail_msg: >-
+          {{ ntp_client_conf_path }} does not exist on {{ inventory_hostname }}; nothing was changed.
+          {% if not ntp_client_chronyd_stat.stat.exists -%}
+          chrony is not installed and this run does not install it: include C1, or run without --tags and --skip-tags.
+          {%- else -%}
+          chrony is installed but its configuration file was removed: remove the package with its configuration
+          ({{ 'dnf remove chrony' if ansible_os_family == 'RedHat' else 'apt-get purge chrony' }}), then run again without --tags.
+          {%- endif %}
+      tags: [C2, C3, C4, C5, C6]
+
+    # Read after the install, so a host that got chrony in this run goes back
+    # to the distribution's configuration (public pools), not to no file.
+    - name: "NTP client — read the configuration in place before this run"
+      ansible.builtin.slurp:
+        src: "{{ ntp_client_conf_path }}"
+      register: ntp_client_conf_before
+      when: ntp_client_conf_stat.stat.exists and ntp_client_conf_stat.stat.isreg
+      tags: [always]
+
+    # Same tags as "write chrony.conf".
+    - name: "NTP client — this run writes chrony.conf"
+      ansible.builtin.set_fact:
+        ntp_client_writes_conf: true
+      tags: [C3]
+
+    - name: "Gate G5: the restart decision and the wait act on the configuration C3 writes"
+      ansible.builtin.assert:
+        that:
+          - ntp_client_writes_conf is defined or (ntp_client_conf_before.content | default('') | b64decode) == ntp_client_conf_content
+        fail_msg: >-
+          {{ ntp_client_conf_path }} on {{ inventory_hostname }} is not what this playbook writes for
+          {{ ntp_client_server_list }} and this run does not write it; nothing was changed. Include C3, or run
+          without --tags.
+      tags: [C3, C4, C5, C6]
+
+    - name: "NTP client — configure, with rollback"
+      block:
+        - name: "NTP client — keep the configuration pilot replaces"
+          ansible.builtin.copy:
+            src: "{{ ntp_client_conf_path }}"
+            dest: "{{ ntp_client_conf_path }}.pre-ntp-client.bak"
+            remote_src: true
+            force: false
+            owner: root
+            group: root
+            mode: "0644"
+          when: ntp_client_marker not in (ntp_client_conf_before.content | default('') | b64decode)
+          tags: [C3]
+
+        - name: "NTP client — write chrony.conf"
+          ansible.builtin.copy:
+            dest: "{{ ntp_client_conf_path }}"
+            owner: root
+            group: root
+            mode: "0644"
+            content: "{{ ntp_client_conf_content }}"
+          register: ntp_client_conf_result
+          tags: [C3]
+
+        - name: "NTP client — enable and start chrony"
+          ansible.builtin.systemd:
+            name: "{{ ntp_client_unit }}"
+            state: started
+            enabled: true
+          register: ntp_client_service
+          tags: [C2]
+
+        # The running daemon, not only the file: an earlier run may have
+        # written the file and stopped before the restart.
+        - name: "NTP client — read the sources the running chrony uses"
+          ansible.builtin.command:
+            argv: [chronyc, -c, -N, sources, -a]
+          register: ntp_client_running
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          tags: [C3, C4]
+
+        # A stopped chronyd answers "506 Cannot talk to daemon" on stdout with
+        # rc 1: that is not a source list, and a restart (start) repairs it.
+        # In a preview, C2 only reports that it would start chronyd, so the
+        # stopped daemon is C2's to fix there, not a restart.
+        - name: "NTP client — decide whether chrony runs this configuration"
+          ansible.builtin.set_fact:
+            ntp_client_restart_reason: >-
+              {%- set rows = ntp_client_running.stdout_lines | default([]) -%}
+              {%- set listed = rows | select('match', '^[^,]+,[^,]+,[^,]+,') | list -%}
+              {%- if (ntp_client_conf_result | default({})) is changed -%}
+              {{ ntp_client_conf_path }} changed
+              {%- elif (ntp_client_running.rc | default(1)) != 0 or listed | length != rows | length -%}
+              {%- if not (ansible_check_mode and (ntp_client_service | default({})) is changed) -%}
+              chronyc did not list the sources (rc={{ ntp_client_running.rc | default('none') }}: {{ (rows | first | default('no output'))[:120] }})
+              {%- endif -%}
+              {%- elif (listed | map('split', ',') | map(attribute=2) | sort) != (ntp_client_server_list | sort) -%}
+              chrony runs {{ listed | map('split', ',') | map(attribute=2) | sort | join(' ') }}, not {{ ntp_client_server_list | sort | join(' ') }}
+              {%- endif -%}
+          tags: [C3, C4]
+
+        - name: "NTP client — restart chrony when it does not run this configuration"
+          ansible.builtin.systemd:
+            name: "{{ ntp_client_unit }}"
+            state: restarted
+          when: (ntp_client_restart_reason | default('', true)) | length > 0
+          register: ntp_client_restart
+          tags: [C3, C4]
+
+        # mode,state,name,stratum,poll,reach,...  "*" is the source chrony
+        # follows; reach is octal and its last digit covers the last 3 polls.
+        - name: "NTP client — wait until the host follows one of the servers"
+          ansible.builtin.command:
+            argv: [chronyc, -c, -N, sources]
+          register: ntp_client_sync
+          until: >-
+            ntp_client_sync.stdout_lines | select('match', '^\^,\*,[^,]+,\d+,\d+,[0-7]*[1-7],')
+            | map('split', ',') | map(attribute=2) | select('in', ntp_client_server_list) | list | length > 0
+          retries: "{{ ntp_client_sync_retries }}"
+          delay: 2
+          changed_when: false
+          when: not ansible_check_mode
+          tags: [C3, C4, C5, C6]
+
+      rescue:
+        - name: "ROLLBACK — put the previous chrony.conf back"
+          ansible.builtin.copy:
+            dest: "{{ ntp_client_conf_path }}"
+            content: "{{ ntp_client_conf_before.content | b64decode }}"
+            owner: root
+            group: root
+            mode: "0644"
+          when: ntp_client_conf_result is defined and ntp_client_conf_result is changed
+          register: ntp_client_restore
+          ignore_errors: true
+          tags: [always]
+
+        - name: "ROLLBACK — restart chrony with the previous configuration"
+          ansible.builtin.systemd:
+            name: "{{ ntp_client_unit }}"
+            state: restarted
+          when:
+            - ntp_client_conf_result is defined and ntp_client_conf_result is changed
+            - ntp_client_restore is not failed
+          register: ntp_client_restore_restart
+          ignore_errors: true
+          tags: [always]
+
+        - name: "ROLLBACK — report"
+          ansible.builtin.fail:
+            msg: >-
+              {{ inventory_hostname }} does not follow {{ ntp_client_server_list }}
+              (failed step: {{ ansible_failed_task.name | default('unknown') }}).
+              {% if ntp_client_conf_result is not defined or ntp_client_conf_result is not changed -%}
+              This run did not change {{ ntp_client_conf_path }}; it was left as it is.
+              {%- elif ntp_client_restore is failed or ntp_client_restore_restart is failed -%}
+              Restoring the previous {{ ntp_client_conf_path }} FAILED; check {{ ntp_client_unit }} on the host.
+              {%- else -%}
+              The previous {{ ntp_client_conf_path }} is back and chrony was restarted with it.
+              {%- endif %}
+              {% if ntp_client_restart_reason is defined and ntp_client_restart is defined and ntp_client_restart is changed -%}
+              This run restarted {{ ntp_client_unit }} ({{ ntp_client_restart_reason }}).
+              {% endif -%}
+              {% if ntp_client_sync is defined and (ntp_client_sync.rc | default(0)) != 0 -%}
+              chronyd on this host did not answer chronyc (rc={{ ntp_client_sync.rc }}:
+              {{ (ntp_client_sync.stdout_lines | default([]) | first | default('no output'))[:120] }}); check
+              {{ ntp_client_unit }} with systemctl status and journalctl (docs/runbooks/ntp-client.md).
+              {%- elif ntp_client_sync is defined and ntp_client_sync is not skipped and
+                       (ntp_client_sync.stdout_lines | default([]) | select('match', '^\^,\*,') | map('split', ',')
+                        | map(attribute=2) | reject('in', ntp_client_server_list) | list | length > 0) -%}
+              chronyd follows {{ ntp_client_sync.stdout_lines | select('match', '^\^,\*,') | map('split', ',') | map(attribute=2) | join(' ') }},
+              which is not one of {{ ntp_client_server_list }}: it runs another configuration than {{ ntp_client_conf_path }}.
+              Include C4, or run without --tags.
+              {%- elif ntp_client_sync is defined and ntp_client_sync is not skipped -%}
+              Check that the server is running, that UDP 123 is open, and that ntp_allow_networks on the ntp
+              hosts covers this host (docs/runbooks/ntp-client.md).
+              {%- endif %}
+          tags: [always]

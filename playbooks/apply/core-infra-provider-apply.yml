@@ -79,6 +79,66 @@
         fail_msg: "prod gate: staging attestation missing or older than 168h."
       when: stage == 'prod'
 
+    # The networks chrony answers. The default is what this playbook always
+    # wrote; docs/verification/core-infra-provider.md §1.5.
+    - name: "NTP — normalize ntp_allow_networks"
+      tags: [always]
+      ansible.builtin.set_fact:
+        ntp_allow_network_list: >-
+          {%- set given = ntp_allow_networks | default(['10.0.0.0/8', '192.168.0.0/16'], true) -%}
+          {%- if given is string -%}
+          {%- set given = given | regex_replace('[,\s]+', ' ') | trim | split(' ') -%}
+          {%- endif -%}
+          {{ given | map('string') | map('trim') | list }}
+
+    - name: "NTP — parse ntp_allow_networks"
+      tags: [always]
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-c', _parse_py] + ntp_allow_network_list }}"
+      vars:
+        _parse_py: |
+          import ipaddress, json, re, sys
+          bad, nets = [], {4: [], 6: []}
+          for entry in sys.argv[1:]:
+              # Positive whitelist first: ip_network also takes an IPv6 zone
+              # id (fe80::1%eth0), possibly carrying a newline, which chronyd
+              # refuses. Digits, hex, dots, colons and one prefix only; the
+              # canonical check below does the rest.
+              if not re.fullmatch(r'[0-9a-fA-F.:]+(/[0-9.]+)?', entry):
+                  bad.append(entry)
+                  continue
+              try:
+                  net = ipaddress.ip_network(entry)
+              except ValueError:
+                  bad.append(entry)
+                  continue
+              # ip_network also takes 10.0.0.0/255.0.0.0, a hostmask and
+              # /08, which chronyd's allow directive does not parse (and
+              # the restart then takes the server down). Only the form
+              # chrony reads is accepted: the canonical CIDR, or a bare
+              # address.
+              if entry != str(net) and entry != str(net.network_address):
+                  bad.append(entry + ' (write ' + str(net) + ')')
+                  continue
+              nets[net.version].append(net)
+          bad += [str(n) for v in (4, 6) for n in ipaddress.collapse_addresses(nets[v]) if n.prefixlen == 0]
+          print(json.dumps(bad))
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      changed_when: false
+      register: ntp_allow_networks_check
+
+    - name: "Gate: ntp_allow_networks is a list of networks and not everyone"
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - (ntp_allow_networks_check.stdout | from_json) | length == 0
+        fail_msg: >-
+          ntp_allow_networks={{ ntp_allow_network_list }}: {{ ntp_allow_networks_check.stdout | from_json }}
+          is not a network in canonical CIDR form (decimal prefix length, host bits zero, lower-case
+          IPv6, no zone id; or a single address), or allows every address.
+
   tasks:
     ### NTP role
     - name: "NTP — install chrony"
@@ -112,8 +172,9 @@
           makestep 1.0 3
           rtcsync
           logdir /var/log/chrony
-          allow 10.0.0.0/8
-          allow 192.168.0.0/16
+          {% for net in ntp_allow_network_list %}
+          allow {{ net }}
+          {% endfor %}
           local stratum 3
       when: not ansible_check_mode
       notify: restart chrony

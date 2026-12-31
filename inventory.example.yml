@@ -107,6 +107,8 @@ all:
       hosts: {}                # 要用獨立主機,不能是 freeipa-server/replica;prod 至少 2 台 → hosts: { dns-1:, dns-2: }
     ntp:                       # 跑 core-infra-provider-apply.yml -e infra_role=ntp 時作用的機器
       hosts: {}
+    ntp-client:                # 時間跟隨上面 ntp 主機的機器(ntp-client-apply.yml)
+      hosts: {}                # 不可同時是 ntp 或 freeipa-server/replica → hosts: { web-1:, web-2: }
     docker:                  # docker 引擎(standalone)；playbooks/apply/docker-apply.yml
       hosts: {}              # 例:讓 web-1 兼當 docker host → 改成  hosts: { web-1: }
     keycloak:                  # keycloak-apply.yml 的預設目標(IdP)

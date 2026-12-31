@@ -133,6 +133,10 @@
   vars:
     infra_role: ntp
   tags: [infra, ntp]
+# ntp-client 排在 ntp 之後(server 要先回應,否則 client 會還原設定並失敗)、
+# FreeIPA 之前(Kerberos 需要時鐘一致)。group 是空的就自動跳過。
+- import_playbook: apply/ntp-client-apply.yml
+  tags: [infra, ntp-client]
 - import_playbook: apply/docker-apply.yml
   tags: [infra, docker]
 

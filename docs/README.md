@@ -19,6 +19,7 @@
 | **跑完整閉環** | 從 `verification/<name>.md` → `apply/<name>-apply.yml` → 對 inventory 跑 ansible-playbook | 
 | **保存 actual-run evidence** | [`actual-run-evidence.md`](./actual-run-evidence.md)：candidate revision、raw artifact、sanitized summary 與文件內容預算 |
 | 看一份完整的「spec → apply → verify → 失敗 → 修」| [`runbooks/pam-oidc-sshd.md`](./runbooks/pam-oidc-sshd.md) |
+| **讓受管主機跟隨本站的 NTP server** | [`runbooks/ntp-client.md`](./runbooks/ntp-client.md) |
 | **依一份 YAML 政策管理主機防火牆(防鎖死自動還原)** | [`runbooks/host-firewall.md`](./runbooks/host-firewall.md) |
 | spec-to-spec supplier pattern（同一 host 多 spec 如何 cross-check）| [`runbooks/sso-composition.md`](./runbooks/sso-composition.md) |
 | **管 FreeIPA 使用者/權限（名冊與機密不進 git）** | [`runbooks/freeipa-identity.md`](./runbooks/freeipa-identity.md)；已部署後以 `pilot reconcile` 調和 roster |

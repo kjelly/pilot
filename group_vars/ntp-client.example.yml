@@ -1,0 +1,16 @@
+---
+# ============================================================================
+#  group_vars/ntp-client.example.yml —— NTP 使用端(ntp-client-apply.yml)設定
+# ============================================================================
+#
+#  通常不需要這個檔案:沒設時,ntp-client 主機會跟隨 inventory 裡 ntp group 的
+#  每一台主機(用它們的 ansible_host)。
+#
+#  啟用:複製成『真實 inventory 旁邊』的 group_vars/ntp-client.yml
+#    cp group_vars/ntp-client.example.yml <inventory 目錄>/group_vars/ntp-client.yml
+# ============================================================================
+
+# NTP server 清單(IP 或主機名稱)。這些情況才需要設:
+#   - 時間伺服器不在這份 inventory 裡
+#   - client 連不到 ntp 主機的 ansible_host(例如那是管理網路或 NAT 位址)
+# ntp_client_servers: [192.168.10.5, 192.168.10.6]

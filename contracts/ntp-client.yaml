@@ -1,0 +1,31 @@
+schemaVersion: 1
+id: ntp-client
+role: ntp-client
+specs:
+  - path: docs/verification/ntp-client.md
+    rows: {all: true}
+playbooks:
+  apply: playbooks/apply/ntp-client-apply.yml
+regressionTests:
+  - internal/spec/ntp_client_regression_test.go
+  - cmd/pilot/cmd/tag_coverage_test.go
+dependencies:
+  - {component: ntp, required: false, relation: planOnly,
+     reason: "the default servers are the ntp group's hosts; the apply playbook reads groups['ntp'] itself, and ntp_client_servers can name servers outside the inventory"}
+os:
+  - {distro: ubuntu, versions: ["24.04"]}
+  - {distro: almalinux, versions: ["9"]}
+hostCardinality: one-or-more
+resources: {minCPU: 1, minRAMMiB: 512, minDiskGiB: 1}
+groupVars:
+  # Empty means "every host of the ntp group".
+  - {name: ntp_client_servers, type: stringList, required: false, secret: false}
+stagePolicy: {variable: stage, default: sandbox}
+experimental: false
+evidenceRequirement: {targetTest: topology, idempotency: required}
+traceability:
+  mode: rowTags
+  tag: {kind: bare}
+  exemptions: {}
+verification: {autoDeploy: false}
+site: {include: true, order: 25, vars: {}, tags: [infra, ntp-client], optIn: false}

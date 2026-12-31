@@ -15,5 +15,10 @@
 #   server pool.ntp.org     iburst maxsources 4
 ntp_pool: "ntp.ubuntu.com pool.ntp.org"
 
+# 這台 NTP server 回應哪些網段(CIDR,十進位前綴長度、IPv6 小寫;或單一位址)。沒設時是 10.0.0.0/8 與 192.168.0.0/16;
+# 用 172.16.0.0/12 或其他網段的主機要在這裡加上,否則 chrony 不會回應它們。
+# 設了就取代預設值,不是追加;不接受 0.0.0.0/0。
+# ntp_allow_networks: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+
 # provider 預設 chrony,通常不用改;要改得用 -e ntp_provider=...
 # (寫死在 play vars,group_vars 蓋不過去)。
