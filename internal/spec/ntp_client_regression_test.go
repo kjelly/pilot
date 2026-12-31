@@ -274,6 +274,11 @@ func TestRegression_NTPClientApply(t *testing.T) {
 	})
 }
 
+// ntpClientLongName is a valid host name of exactly n characters.
+func ntpClientLongName(n int) string {
+	return strings.Repeat("a", n)
+}
+
 func TestRegression_NTPClientGates(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -289,6 +294,8 @@ func TestRegression_NTPClientGates(t *testing.T) {
 		{"loopback", nil, []string{"127.0.0.1"}, "Gate G3", ""},
 		{"directive injection", nil, []string{"10.0.0.6 iburst\nallow all"}, "Gate G3", ""},
 		{"duplicate", nil, []string{"ntp1", "NTP1"}, "Gate G3", ""},
+		{"254 characters", nil, []string{ntpClientLongName(254)}, "Gate G3", ""},
+		{"253 characters", nil, []string{ntpClientLongName(253)}, "", ntpClientLongName(253)},
 		{"no ntp group and no servers", map[string][]string{"ntp-client": {"localhost"}}, nil, "Gate G3", ""},
 		{"ntp server", map[string][]string{"ntp-client": {"localhost"}, "ntp": {"localhost"}}, nil, "Gate G1", ""},
 		{"FreeIPA server", map[string][]string{"ntp-client": {"localhost"}, "freeipa-server": {"localhost"}}, []string{"ntp1"}, "Gate G1", ""},
@@ -349,6 +356,11 @@ func TestRegression_NTPServerAllowNetworks(t *testing.T) {
 		{"zero-padded prefix", []string{"10.0.0.0/08"}, ""},
 		{"upper-case IPv6", []string{"FD00::/8"}, ""},
 		{"non-canonical bare IPv6", []string{"FD00::1"}, ""},
+		{"zone id", []string{"fe80::1%eth0"}, ""},
+		{"zone id on a network", []string{"fe80::%eth0/64"}, ""},
+		{"zone id with a directive after a newline", []string{"::1%x\nallow all"}, ""},
+		{"null item", []any{nil}, ""},
+		{"nested list item", []any{[]string{"10.0.0.0/8"}}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()

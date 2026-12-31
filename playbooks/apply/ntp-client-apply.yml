@@ -115,12 +115,13 @@
         that:
           - ntp_client_server_list | length > 0
           - ntp_client_server_list | reject('match', '^[A-Za-z0-9]([A-Za-z0-9.:-]*[A-Za-z0-9])?$') | list | length == 0
+          - ntp_client_server_list | map('length') | select('gt', 253) | list | length == 0
           - ntp_client_server_list | select('match', '(?i)^(127\.|0\.0\.0\.0$|::1$|localhost)') | list | length == 0
           - (ntp_client_server_list | map('lower') | unique(case_sensitive=true) | length) == (ntp_client_server_list | length)
         fail_msg: >-
           No usable NTP server for {{ inventory_hostname }}: {{ ntp_client_server_list }}. Put a host in the
           ntp group, or set ntp_client_servers in group_vars/ntp-client.yml. Each entry is one IP address or
-          host name, without duplicates and not a loopback address.
+          host name of at most 253 characters, without duplicates and not a loopback address.
       tags: [always]
 
   tasks:
