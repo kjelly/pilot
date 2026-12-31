@@ -901,7 +901,8 @@ Conditions:
   the other hosts. No listener was started and no connection was tried on this candidate.
 
 Operation order of #660 (criterion 9) on this candidate `e7beeccb`, on a third set of three fresh Ubuntu 24.04
-vm-targets of the topology above, driven with `pilot reconcile --component host-firewall` (`--preview-only`, then
+vm-targets of the topology above, with a pilot binary built from a detached checkout of this commit (pilot recorded
+this commit as the source revision of every run), driven with `pilot reconcile --component host-firewall` (`--preview-only`, then
 `--force`) and `pilot deploy --component` from a disposable workspace; no `ansible-playbook` fallback. Policy: the one
 management SSH rule with `to: [any]`. Deployed with the firewall on: docker, host-monitoring, seaweedfs-s3, log-server,
 audit-log-forwarding, alertmanager, prometheus (with `pilot reconcile --component prometheus`; `pilot deploy` refuses
@@ -926,14 +927,16 @@ on `fw-hub` was listening (checked on the host and through its own address).
   the client succeeded and its snapshot was listed.
 - Component specs with the firewall on: host-firewall 18/0, docker 16/0 (with `--allow-isolated-mutation`),
   log-server 17/0, audit-log-forwarding 69/0, host-monitoring 33/0, restic-backup 39/0, restic-maintenance 10/0,
-  alertmanager 10/0, dashboard 14/0, log-shipping 9/0. Rows that failed, each rerun by hand:
+  alertmanager 10/0, dashboard 14/0, log-shipping 9/0; seaweedfs-s3 5/3, prometheus 20/5, thanos-query 13/1. Rows
+  that failed in the final runs, with the cause read from the verify output:
   - seaweedfs-s3 C6-C8 (5/3): they expect anonymous S3 access; this inventory configures S3 credentials and the
     gateway answered 403 on loopback.
   - prometheus C16-C19: DCGM exporter rows; the topology has no GPU exporter. They read a local file or loopback.
   - prometheus C22 and thanos-query C13: they need a block that the specs say exists only about three hours after
     deployment; this was not waited for. A bucket listing from the Thanos containers succeeded.
 - Still denied at the end: the client to `fw-hub` on 9333, 3000 and 9090. `fw-client-a` had exactly one rule for
-  tcp/7291, from `fw-hub`'s address as a /32; nothing listens there, so no connection was tested.
+  tcp/7291, from `fw-hub`'s address as a /32. Nothing listens there: a connect from `fw-hub` was refused and one from
+  `fw-query` timed out, which fits the rule but tests no service.
 - `fw-client-a` removed from the inventory and reconciled: the preview listed the three rules as removed; applied,
   `fw-hub` `changed=2` and its rules differed by exactly those three (and their three Docker-chain counterparts),
   `fw-query` unchanged; new connections from the client to 514 and 8333 timed out; the next run was `changed=0`.
@@ -972,7 +975,10 @@ this tree:
   this tree (see "Earlier arms"). The refusals rerun here ran with nothing pending.
 - The operation order ran with per-component deploys and `--force`/`--preview-only`; a site-wide `pilot deploy` and the
   interactive wizard were not driven. Whether an already established connection of a removed host survives was not
-  checked. Drop counters and packet captures were not used; failing rows were attributed by rerunning them by hand.
+  checked. Failing rows were attributed from the verify output; only the three key-mismatch rows and a bucket listing
+  were rerun by hand. Packet captures were not used, and no probe showed container traffic over the Docker bridge
+  being blocked before the post-deploy reconcile and allowed after it (the rule difference and the specs are the
+  evidence).
 - The selection, gateway, refusal and condition arms show planned and installed rules and preview text. No
   login-probe, gateway or RELP listener was deployed for them, and they tried no connection.
 - Not exercised on VMs, covered by repository tests only: the other narrowed relations (alertmanager to
